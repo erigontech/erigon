@@ -1095,7 +1095,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. In a new data directory, embedded Caplin stores the setting on the first start (default minimal). In a data directory from an older version, it stores the setting on the first start with a retention flag. Until then, it runs with minimal as before and stores no setting. On later starts without retention flags, it uses the stored setting.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. Pending and stored settings both prevent increases. A plain start while pending stores minimal. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1947,8 +1947,9 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		cfg.CaplinConfig.RetentionSet = pruneSet || ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) ||
+		cfg.CaplinConfig.LegacyArchiveSet = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) ||
 			ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+		cfg.CaplinConfig.RetentionSet = pruneSet || cfg.CaplinConfig.LegacyArchiveSet
 		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg.NetworkID)
 			if err != nil {
@@ -1976,7 +1977,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	cfg.CaplinConfig.RetentionAdvice = warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention.Sidecars)
+	cfg.CaplinConfig.RetentionAdvice, cfg.CaplinConfig.AdvisedRetention = warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {

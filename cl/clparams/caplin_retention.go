@@ -28,9 +28,6 @@ type CaplinFloor struct {
 }
 
 func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
-	if f.Distance == 0 {
-		return windowStart
-	}
 	return min(windowStart, currentSlot-min(currentSlot, f.Distance))
 }
 
@@ -39,7 +36,7 @@ type CaplinRetention struct {
 	Sidecars       CaplinFloor
 }
 
-func (r CaplinRetention) MayChangeTo(next CaplinRetention) bool {
+func (r CaplinRetention) MayChangeTo(next CaplinRetention, sidecarWindow uint64) bool {
 	if next.Blocks && !r.Blocks || next.States && !r.States {
 		return false
 	}
@@ -52,7 +49,7 @@ func (r CaplinRetention) MayChangeTo(next CaplinRetention) bool {
 	case old.Archive:
 		return asked.Slot >= old.Slot
 	default:
-		return asked.Distance <= old.Distance
+		return asked.Distance <= max(old.Distance, sidecarWindow)
 	}
 }
 

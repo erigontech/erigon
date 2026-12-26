@@ -91,26 +91,40 @@ var (
 	caplinRetentionPendingKey = []byte("CaplinRetentionPending")
 )
 
-func WriteCaplinRetentionPending(tx kv.RwTx) error {
-	return tx.Put(kv.DatabaseInfo, caplinRetentionPendingKey, []byte{1})
+func WriteCaplinRetentionPending(tx kv.RwTx, retention clparams.CaplinRetention) error {
+	return writeCaplinRetention(tx, caplinRetentionPendingKey, retention)
 }
 
-func ReadCaplinRetentionPending(tx kv.Tx) (bool, error) {
-	return tx.Has(kv.DatabaseInfo, caplinRetentionPendingKey)
+func ReadCaplinRetentionPending(tx kv.Tx) (*clparams.CaplinRetention, error) {
+	return readCaplinRetention(tx, caplinRetentionPendingKey)
 }
 
 func WriteCaplinRetention(tx kv.RwTx, retention clparams.CaplinRetention) error {
+	if err := writeCaplinRetention(tx, caplinRetentionKey, retention); err != nil {
+		return err
+	}
+	return tx.Delete(kv.DatabaseInfo, caplinRetentionPendingKey)
+}
+
+func writeCaplinRetention(tx kv.RwTx, key []byte, retention clparams.CaplinRetention) error {
 	value, err := json.Marshal(retention)
 	if err != nil {
 		return err
 	}
-	return tx.Put(kv.DatabaseInfo, caplinRetentionKey, value)
+	return tx.Put(kv.DatabaseInfo, key, value)
 }
 
 func ReadCaplinRetention(tx kv.Tx) (*clparams.CaplinRetention, error) {
-	value, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
+	return readCaplinRetention(tx, caplinRetentionKey)
+}
+
+func readCaplinRetention(tx kv.Tx, key []byte) (*clparams.CaplinRetention, error) {
+	value, err := tx.GetOne(kv.DatabaseInfo, key)
 	if err != nil || value == nil {
 		return nil, err
+	}
+	if bytes.Equal(key, caplinRetentionPendingKey) && bytes.Equal(value, []byte{1}) {
+		return &clparams.CaplinRetention{}, nil
 	}
 	var retention *clparams.CaplinRetention
 	if err := json.Unmarshal(value, &retention, json.RejectUnknownMembers(true)); err != nil {

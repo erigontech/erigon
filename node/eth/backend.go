@@ -308,9 +308,13 @@ func New(
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		if caplinConfig.RetentionAdvice != "" {
-			if caplinConfig.RetentionStored {
+			switch {
+			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
+				!caplinConfig.Retention.MayChangeTo(caplinConfig.AdvisedRetention, beaconCfg.DefaultSidecarWindowSlots()):
+				logger.Warn("Deprecated Caplin flags: the replacement flags " + caplinConfig.AdvisedRetention.Flags() + " need a new Caplin database")
+			case caplinConfig.RetentionStored:
 				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
-			} else if !caplinConfig.EnableEngineAPI {
+			case !caplinConfig.EnableEngineAPI:
 				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
 			}
 		}
