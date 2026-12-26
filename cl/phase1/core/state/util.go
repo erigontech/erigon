@@ -32,6 +32,11 @@ import (
 func GetIndexedAttestation(attestation *solid.Attestation, attestingIndicies []uint64) *cltypes.IndexedAttestation {
 	// Sort the attestation indicies.
 	slices.Sort(attestingIndicies)
+	return GetUnsortedIndexedAttestation(attestation, attestingIndicies)
+}
+
+// GetUnsortedIndexedAttestation is GetIndexedAttestation that keeps the order of the indices.
+func GetUnsortedIndexedAttestation(attestation *solid.Attestation, attestingIndicies []uint64) *cltypes.IndexedAttestation {
 	return &cltypes.IndexedAttestation{
 		AttestingIndices: solid.NewRawUint64List(2048*64, attestingIndicies),
 		Data:             attestation.Data,

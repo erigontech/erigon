@@ -439,7 +439,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		r := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: slot}}
 		return clparams.CaplinConfig{
 			RetentionSet: true, LegacyArchiveSet: true, Retention: r, BlobPruningDisabled: true, AdvisedRetention: r,
-			RetentionAdvice: "use " + r.Flags() + "; --caplin.blobs-no-pruning has no new form: without it, blob sidecars older than the retention are deleted",
+			RetentionAdvice: "use " + r.Flags() + "; --caplin.blobs-no-pruning has no new form: without it, Caplin deletes expired blob folders except those kept as history",
 		}
 	}
 	t.Run("override reduces pending bounded archive", func(t *testing.T) {

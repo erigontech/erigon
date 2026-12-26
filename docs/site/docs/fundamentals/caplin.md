@@ -65,7 +65,7 @@ If you have a stored setting, remove `--caplin.columns-keep-slots`, `--caplin.bl
 | `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
 | `--caplin.columns-keep-slots=K` | If `K` is below the column serving window, omit the flag. Otherwise use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
 | `--caplin.blobs-immediate-backfill` | `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) |
-| `--caplin.blobs-no-pruning` | none. Without it, blob sidecars older than the retention are deleted |
+| `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history |
 
 The older flags:
 

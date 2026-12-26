@@ -28,9 +28,6 @@ type CaplinFloor struct {
 }
 
 func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
-	if f.Distance == 0 {
-		return windowStart
-	}
 	return min(windowStart, currentSlot-min(currentSlot, f.Distance))
 }
 
