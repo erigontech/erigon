@@ -3058,9 +3058,12 @@ func TestFailedSendDoesNotReleaseANewerReservation(t *testing.T) {
 	a := newAnnounceFetchTest(t)
 	hash, peerA, peerB := [32]byte{0xea}, [64]byte{0xa}, [64]byte{0xb}
 	a.announce(t, peerA, hash)
+	first, found := a.fetch.requested.Peek(hash[:])
+	require.True(t, found)
+	batch := first.initialBatch
 	*a.now = a.now.Add(txFetchTimeout)
 	a.announce(t, peerB, hash) // A timed out; B holds the reservation now
-	a.fetch.releaseRequested(fetchPeer{a.sentryClient, peerA}, hash[:])
+	a.fetch.releaseRequested(fetchPeer{a.sentryClient, peerA}, hash[:], batch)
 	r, ok := a.fetch.requested.Get(hash[:])
 	require.True(t, ok, "A's late failure must not drop B's reservation")
 	require.Equal(t, peerB, r.peer.peerID)
@@ -3659,4 +3662,58 @@ func TestPeerReplayClaimDuringQuarantine(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPeerReplayNearDisconnectExpiry(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	from, to := [64]byte{1}, [64]byte{2}
+	peer := fetchPeer{a.sentryClient, to}
+	old, fresh := [32]byte{1}, [32]byte{2}
+	a.fetch.dropAlternate(peer)
+	a.announce(t, from, old)
+	a.announce(t, to, old)
+	*a.now = a.now.Add(disconnectedPeerMemory - time.Second)
+	a.announce(t, from, fresh)
+	a.announce(t, to, fresh)
+	*a.now = a.now.Add(time.Second)
+	a.fetch.pruneDisconnected()
+	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+	a.timeoutSweep()
+	require.Equal(t, []Hashes{fresh[:]}, a.sentHashes[2:])
+	require.Zero(t, a.fetch.replayAnnouncements)
+}
+
+func TestPeerReplayLateInitialFailure(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	id := [64]byte{1}
+	hash := [32]byte{1}
+	peer := fetchPeer{a.sentryClient, id}
+	a.onSend = func() {
+		a.fetch.dropAlternate(peer)
+		require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}))
+		*a.now = a.now.Add(txFetchTimeout)
+		a.announce(t, id, hash)
+		a.sendErr = context.DeadlineExceeded
+	}
+	hashes, batch := a.fetch.skipRecentlyRequested(hash[:], a.sentryClient, gointerfaces.ConvertHashToH512(id))
+	require.ErrorIs(t, a.fetch.requestUnknown(hashes, batch, peer), context.DeadlineExceeded)
+	require.Len(t, a.requestedFrom, 2)
+	r, ok := a.fetch.requested.Peek(hash[:])
+	require.True(t, ok, "the previous connection cannot release the replacement request")
+	require.NotNil(t, r.owner)
+	require.Same(t, r.owner, a.fetch.owners[peer])
+}
+
+func TestPeerReplayReclaimsExpiredQuotaWithoutPeerEvents(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	hash, id := [32]byte{1}, [64]byte{2}
+	a.announce(t, [64]byte{1}, hash)
+	a.fetch.dropAlternate(fetchPeer{a.sentryClient, id})
+	a.announce(t, id, hash)
+	require.Equal(t, 1, a.fetch.replayAnnouncements)
+	*a.now = a.now.Add(disconnectedPeerMemory)
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Empty(t, a.fetch.disconnected)
+	require.Zero(t, a.fetch.replayAnnouncements)
+	require.Len(t, a.requestedFrom, 1)
 }
