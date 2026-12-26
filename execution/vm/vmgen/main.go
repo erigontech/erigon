@@ -118,6 +118,9 @@ func coldOps() []fastOp {
 	}
 	ops := []fastOp{
 		{name: "SIGNEXTEND", execute: "opSignExtend", gas: "GasFastStep", pop: 2, push: 1},
+		{name: "SDIV", execute: "opSdiv", gas: "GasFastStep", pop: 2, push: 1},
+		{name: "MOD", execute: "opMod", gas: "GasFastStep", pop: 2, push: 1},
+		{name: "SMOD", execute: "opSmod", gas: "GasFastStep", pop: 2, push: 1},
 		alu("SLT", "opSlt", 2),
 		alu("SGT", "opSgt", 2),
 		alu("OR", "opOr", 2),
@@ -271,7 +274,7 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 }
 
 // outOfLine are the funcs run's inlined bodies call that Go does not inline.
-var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
+var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "SDiv", "Mod", "SMod", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
 
 // saveAroundCalls stores gasLeft and pc in callContext before each statement of body
 // that calls an outOfLine func, and loads them back after it. Neither is then live

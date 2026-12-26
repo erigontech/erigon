@@ -470,6 +470,36 @@ run:
 						pc++
 						continue run
 					}
+				case SDIV:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						x, y := stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						y.SDiv(x, y)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
+				case MOD:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						x, y := stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						y.Mod(x, y)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
+				case SMOD:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						x, y := stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						y.SMod(x, y)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				case SLT:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
@@ -1048,6 +1078,9 @@ run:
 // isColdOp marks the ops of run's second fast-path switch.
 var isColdOp = [256]bool{
 	SIGNEXTEND:     true,
+	SDIV:           true,
+	MOD:            true,
+	SMOD:           true,
 	SLT:            true,
 	SGT:            true,
 	OR:             true,
