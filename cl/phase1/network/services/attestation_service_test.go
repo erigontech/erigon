@@ -999,8 +999,10 @@ func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommi
 	t.Require().ErrorIs(err, ErrBlockNotSeen)
 }
 
-func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejected() {
+func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideTheSlotWindow() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	t.currentSlotCall.Times(0)
+	t.latestSlot = slot - 1
 	data := t.targetShufflingAttestationData(slot, epoch)
 	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
 

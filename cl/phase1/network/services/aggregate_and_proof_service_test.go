@@ -1135,11 +1135,13 @@ func TestAggregateAndProofUnseenBlockIsIgnoredBeforeCommitteeRange(t *testing.T)
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
-func TestAggregateAndProofForFailedBlockIsRejected(t *testing.T) {
+func TestAggregateAndProofForFailedBlockIsRejectedOutsideTheSlotWindow(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	data.Slot -= 3 * clparams.MainnetBeaconConfig.SlotsPerEpoch
+	fcu.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
 	require.ErrorContains(t, err, "failed validation")
