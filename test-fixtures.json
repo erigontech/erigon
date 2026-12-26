@@ -22,9 +22,9 @@
     "size": 595550902
   },
   "cl_mainnet": {
-    "url": "https://github.com/ethereum/consensus-specs/releases/download/v1.7.2/mainnet.tar.gz",
-    "sha256": "6500428842fb10efb211799db7accd2e5f95510bfa96fa51166d56edadc6a947",
-    "size": 1169161282
+    "url": "https://github.com/ethereum/consensus-specs/releases/download/v1.7.3/mainnet.tar.gz",
+    "sha256": "b9e54e55b136396bdc756a0f032384a362378903ad970b15cc89893fc2bd4b54",
+    "size": 1170318396
   },
   "ssz_specs": {
     "url": "https://github.com/ethereum/ssz-specs/releases/download/v0.2.0/ssz-test-vectors-v0.2.0.tar.gz",
