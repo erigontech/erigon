@@ -45,8 +45,8 @@ const (
 	// below, valid cells that arrive one by one do not use it up within a slot.
 	verifyBudgetBase    = 3000
 	verifyBudgetPerCell = 4
-	// keptCopies is how many queued copies of a cell always have room, the oldest ones. With two, one source that sends
-	// invalid cells before all others cannot take the place of the valid ones.
+	// The keptCopies oldest queued copies of a cell are never dropped to make room for others. With two, one source that
+	// sends invalid cells before all others cannot take the place of the valid ones.
 	keptCopies = 2
 	// After batchIntervalAfter batches, the batches of a block start at least batchInterval apart.
 	batchIntervalAfter = 50

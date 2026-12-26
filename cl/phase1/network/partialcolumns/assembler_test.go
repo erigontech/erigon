@@ -633,7 +633,7 @@ func TestAssemblerMakesRoom(t *testing.T) {
 		name   string
 		budget int
 		cells  []das.PartialCell
-		want   map[string]int
+		want   map[string]int // copies that are not among the oldest
 		err    error
 	}{
 		{name: "for each new copy", budget: 52, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
@@ -664,6 +664,11 @@ func TestAssemblerMakesRoom(t *testing.T) {
 				for blob := range blobs {
 					for column, second := range map[uint64]string{1: "second", 2: "second", 4: "large"} {
 						require.Equal(t, []string{"oldest", second}, queued[cellKey{column: column, blob: blob}][:keptCopies], "the oldest copies stay")
+					}
+				}
+				for _, cell := range tc.cells {
+					if cell.Column == 3 || cell.Column == 5 {
+						require.Contains(t, queued[cellKey{column: cell.Column, blob: cell.Blob}], "new", "the oldest copies have room")
 					}
 				}
 				copies := map[string]int{}
