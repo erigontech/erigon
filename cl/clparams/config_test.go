@@ -842,6 +842,7 @@ func TestSidecarDistanceFloors(t *testing.T) {
 		distance             uint64
 		wantBlob, wantColumn uint64
 	}{
+		{"zero distance uses the serving window", &forked, 0, window, window},
 		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
 		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
 		{"longer than the chain", &forked, 2_000_000, 0, 0},
@@ -950,6 +951,7 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
