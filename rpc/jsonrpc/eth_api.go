@@ -452,6 +452,17 @@ func (api *BaseAPI) logReader() dbservices.FullBlockReader {
 	return api._blockReader
 }
 
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, block *types.Block) error {
+	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, block.NumberU64())
+	if err != nil {
+		return err
+	}
+	if !ok || hash != block.Hash() {
+		return fmt.Errorf("block %d (%#x) is not canonical in the state view", block.NumberU64(), block.Hash())
+	}
+	return nil
+}
+
 func (api *BaseAPI) engine() rules.EngineReader {
 	return api._engine
 }

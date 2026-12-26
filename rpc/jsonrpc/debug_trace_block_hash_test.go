@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"math/big"
 	"slices"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
@@ -146,15 +148,17 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	contract := common.HexToAddress("0xc0de")
-	storeUnderGrandparentHash := []byte{
+	returnAncestorHashes := []byte{
 		byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.DUP1), byte(vm.DUP1), byte(vm.SSTORE),
-		byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.PUSH1), 64, byte(vm.PUSH1), 0, byte(vm.RETURN),
 	}
 	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
 		Config: chain.TestChainBerlinConfig,
 		Alloc: types.GenesisAlloc{
 			testAddr: {Balance: big.NewInt(common.Ether)},
-			contract: {Code: storeUnderGrandparentHash, Balance: new(big.Int)},
+			contract: {Code: returnAncestorHashes, Balance: new(big.Int)},
 		},
 	}))
 	generated, err := m.GenerateChain(3, func(i int, block *blockgen.BlockGen) {
@@ -170,11 +174,18 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(generated))
 	block := generated.Blocks[2]
-	txHash := block.Transactions()[0].Hash()
-	ancestors := []*types.Header{generated.Blocks[0].Header(), generated.Blocks[1].Header()}
-	replacements := []*types.Header{generated.Blocks[0].Header(), generated.Blocks[1].Header()}
-	replacements[0].Extra = []byte("replacement")
-	replacements[1].ParentHash = replacements[0].Hash()
+	txHash, grandparentHash, parentHash := block.Transactions()[0].Hash(), generated.Blocks[0].Hash(), generated.Blocks[1].Hash()
+	ancestorHashes := hexutil.Encode(slices.Concat(grandparentHash[:], parentHash[:]))
+	var original, replacement []*types.Header
+	for _, generatedBlock := range generated.Blocks {
+		header := generatedBlock.Header()
+		if len(replacement) == 0 {
+			header.Extra = []byte("replacement")
+		} else {
+			header.ParentHash = replacement[len(replacement)-1].Hash()
+		}
+		original, replacement = append(original, generatedBlock.Header()), append(replacement, header)
+	}
 	setCanonical := func(headers []*types.Header) {
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 			for _, header := range headers {
@@ -186,61 +197,117 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		}))
 	}
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		for _, header := range replacements {
+		for i, header := range replacement {
 			if err := rawdb.WriteHeader(tx, header); err != nil {
 				return err
 			}
-			if err := rawdb.WriteBody(tx, header.Hash(), header.Number.Uint64(), &types.Body{}); err != nil {
+			if err := rawdb.WriteBody(tx, header.Hash(), header.Number.Uint64(), generated.Blocks[i].Body()); err != nil {
 				return err
 			}
 		}
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
+	roots, err := newDebugApiForTest(m).IntermediateRoots(t.Context(), block.Hash(), nil)
+	require.NoError(t, err)
+	encodedBlock, err := rlp.EncodeToBytes(block)
+	require.NoError(t, err)
 
 	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	debugAPI := func(db kv.TemporalRoDB) *DebugAPIImpl {
 		return NewPrivateDebugAPI(base, db, nil, &rpccfg.DebugApiConfig{})
 	}
+	trace := func(result any, run func(stream *jsonstream.Stream) error) error {
+		var buf bytes.Buffer
+		stream := jsonstream.New(&buf)
+		if err := run(stream); err != nil {
+			return err
+		}
+		if err := stream.Flush(); err != nil {
+			return err
+		}
+		return json.Unmarshal(buf.Bytes(), result)
+	}
+	traceBlock := func(run func(stream *jsonstream.Stream) error) (any, error) {
+		var got []struct{ Result ethapi.ExecutionResult }
+		if err := trace(&got, run); err != nil {
+			return nil, err
+		}
+		return got[0].Result.ReturnValue, nil
+	}
 	for _, tc := range []struct {
-		name string
-		call func(t *testing.T, db kv.TemporalRoDB) any
+		name  string
+		byTxn bool
+		want  any
+		call  func(ctx context.Context, db kv.TemporalRoDB) (any, error)
 	}{
-		{"debug_traceTransaction", func(t *testing.T, db kv.TemporalRoDB) any {
+		{name: "debug_traceTransaction", byTxn: true, want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
 			var got ethapi.ExecutionResult
-			readGasTrace(t, &got, func(stream *jsonstream.Stream) error {
-				return debugAPI(db).TraceTransaction(t.Context(), txHash, nil, stream)
+			err := trace(&got, func(stream *jsonstream.Stream) error {
+				return debugAPI(db).TraceTransaction(ctx, txHash, nil, stream)
 			})
-			return got.ReturnValue
+			return got.ReturnValue, err
 		}},
-		{"debug_traceBlockByNumber", func(t *testing.T, db kv.TemporalRoDB) any {
-			var got []struct{ Result ethapi.ExecutionResult }
-			readGasTrace(t, &got, func(stream *jsonstream.Stream) error {
-				return debugAPI(db).TraceBlockByNumber(t.Context(), rpc.BlockNumber(block.NumberU64()), nil, stream)
+		{name: "debug_traceBlockByNumber", want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			return traceBlock(func(stream *jsonstream.Stream) error {
+				return debugAPI(db).TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), nil, stream)
 			})
-			return got[0].Result.ReturnValue
 		}},
-		{"debug_intermediateRoots", func(t *testing.T, db kv.TemporalRoDB) any {
-			roots, err := debugAPI(db).IntermediateRoots(t.Context(), block.Hash(), nil)
-			require.NoError(t, err)
-			return roots
+		{name: "debug_traceBlock", want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			return traceBlock(func(stream *jsonstream.Stream) error {
+				return debugAPI(db).TraceBlock(ctx, encodedBlock, &tracersConfig.TraceConfig{NoRefunds: new(true)}, stream)
+			})
 		}},
-		{"ots", func(t *testing.T, db kv.TemporalRoDB) any {
-			tx, err := db.BeginTemporalRo(t.Context())
-			require.NoError(t, err)
+		{name: "debug_intermediateRoots", want: roots, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			return debugAPI(db).IntermediateRoots(ctx, block.Hash(), nil)
+		}},
+		{name: "ots", byTxn: true, want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			tx, err := db.BeginTemporalRo(ctx)
+			if err != nil {
+				return nil, err
+			}
 			defer tx.Rollback()
-			result, err := NewOtterscanAPI(base, db, 25).runTracer(t.Context(), tx, txHash, nil)
-			require.NoError(t, err)
-			return common.BytesToHash(result.ReturnData)
+			result, err := NewOtterscanAPI(base, db, 25).runTracer(ctx, tx, txHash, nil)
+			if err != nil {
+				return nil, err
+			}
+			return hexutil.Encode(result.ReturnData), nil
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			want := tc.call(t, m.DB)
-			tx, err := m.DB.BeginTemporalRo(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			setCanonical(replacements)
-			defer setCanonical(ancestors)
-			require.Equal(t, want, tc.call(t, historyViewDB{TemporalRoDB: m.DB, tx: tx}))
-		})
+		for _, reorg := range []struct {
+			name          string
+			headers       []*types.Header
+			replacesBlock bool
+		}{
+			{name: "ancestors replaced", headers: replacement[:2]},
+			{name: "traced block replaced", headers: replacement, replacesBlock: true},
+		} {
+			t.Run(tc.name+"/"+reorg.name, func(t *testing.T) {
+				tx, err := m.DB.BeginTemporalRo(t.Context())
+				require.NoError(t, err)
+				defer tx.Rollback()
+				setCanonical(reorg.headers)
+				defer setCanonical(original)
+				got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: tx})
+				if tc.byTxn && reorg.replacesBlock {
+					require.ErrorContains(t, err, "not canonical in the state view")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			})
+		}
 	}
+	t.Run("debug_traceTransaction/another transaction at the index", func(t *testing.T) {
+		tx, err := m.DB.BeginTemporalRo(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		blockNum, txNum, ok, err := base._txnReader.TxnLookup(t.Context(), tx, txHash)
+		require.NoError(t, err)
+		require.True(t, ok)
+		base._txnReader = staticTxnReader{TxnReader: base._txnReader, blockNumber: blockNum, txNum: txNum}
+		err = trace(new(ethapi.ExecutionResult), func(stream *jsonstream.Stream) error {
+			return debugAPI(m.DB).TraceTransaction(t.Context(), common.Hash{1}, nil, stream)
+		})
+		require.ErrorContains(t, err, "not found")
+	})
 }

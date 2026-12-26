@@ -92,7 +92,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	defer tx.Rollback()
 
-	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
+	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.logReader())
 	if err != nil {
 		return err
 	}
@@ -143,14 +143,14 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	}
 	defer tx.Rollback()
 
-	parentNum, parentHash, parentIsLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api._blockReader)
+	parentNum, parentHash, parentIsLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api.logReader())
 	if err != nil {
 		return err
 	}
 	// The header of the canonical block passed the chain's own checks, so once the block is executed, and while
 	// its history is kept, it is traced as debug_traceBlockByHash traces it. The hash covers the header only, so
 	// the transactions must be the header's as well.
-	canonicalHash, _, err := api._blockReader.CanonicalHash(ctx, tx, parentNum+1)
+	canonicalHash, _, err := api.logReader().CanonicalHash(ctx, tx, parentNum+1)
 	if err != nil {
 		return err
 	}
@@ -419,12 +419,15 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		stream.WriteNil()
 		return nil
 	}
+	if err := api.requireCanonicalInView(ctx, tx, block); err != nil {
+		return err
+	}
 
 	txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum)
 	if err != nil {
 		return err
 	}
-	if txnIndex >= block.Transactions().Len() {
+	if txnIndex >= block.Transactions().Len() || block.Transactions()[txnIndex].Hash() != hash {
 		return fmt.Errorf("transaction %#x not found", hash)
 	}
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txnIndex)); err != nil {

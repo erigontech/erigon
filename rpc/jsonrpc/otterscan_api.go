@@ -159,6 +159,9 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	if txn == nil {
 		return nil, fmt.Errorf("transaction %#x not found", hash)
 	}
+	if err := api.requireCanonicalInView(ctx, tx, block); err != nil {
+		return nil, err
+	}
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, block.NumberU64(), txIndex); err != nil {
 		return nil, err
 	}
