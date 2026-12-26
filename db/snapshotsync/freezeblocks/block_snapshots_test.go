@@ -73,6 +73,111 @@ func TestBlockRetireUsesRetireToBlock(t *testing.T) {
 	require.False(t, can)
 }
 
+func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 200_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 165_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	txns := signTxns(t, 200)
+	for from := uint64(100_000); from < 200_000; from += 1_000 {
+		base := (from - 100_000) / 1_000 * 2
+		createTestTxnSegment(t, from, from+1_000, d, version.V1_0, base, txns[base:base+2], logger)
+		if from >= 165_000 {
+			createTestBodySegment(t, from, from+1_000, d, version.V1_0, base, map[uint64]uint32{from: 2}, logger)
+		}
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	for range 3 {
+		ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+		require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	}
+	v := s.View()
+	defer v.Close()
+	require.Len(t, v.Txs(), 74)
+	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path)
+}
+
+func createTestBodiesAndTransactions(t *testing.T, d string, start, end uint64, logger log.Logger) {
+	t.Helper()
+	txns := signTxns(t, int((end-start)/1_000)*2)
+	for from := start; from < end; from += 1_000 {
+		base := (from - start) / 1_000 * 2
+		createTestTxnSegment(t, from, from+1_000, d, version.V1_0, base, txns[base:base+2], logger)
+		createTestBodySegment(t, from, from+1_000, d, version.V1_0, base, map[uint64]uint32{from: 2}, logger)
+	}
+}
+
+func TestMergeHeadersWhenTransactionsAlreadyHaveTheOutputPath(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 165_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	for from := uint64(100_000); from < 200_000; from += 1_000 {
+		createTestHeaderSegment(t, from, from+1_000, d, version.V1_0, logger)
+		if from < 110_000 || from >= 120_000 && from < 165_000 {
+			createTestSegmentFile(t, from, from+1_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+		}
+	}
+	createTestSegmentFile(t, 110_000, 120_000, snaptype2.Enums.Transactions, d, snaptype2.Transactions.Versions().Current, logger)
+	createTestBodiesAndTransactions(t, d, 165_000, 200_000, logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []snapshotsync.Range{snapshotsync.NewRange(100_000, 200_000)}, ranges)
+	path := snaptype2.Transactions.FileInfo(d, 110_000, 120_000).Path
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+
+	require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	require.FileExists(t, snaptype2.Headers.FileInfo(d, 110_000, 120_000).Path)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+func TestMergeContinuesAfterARangeWithoutBodiesForTheTransactionIndex(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 300_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 200_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	for from := uint64(100_000); from < 200_000; from += 1_000 {
+		createTestSegmentFile(t, from, from+1_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	}
+	before, err := os.ReadDir(d)
+	require.NoError(t, err)
+	createTestBodiesAndTransactions(t, d, 200_000, 300_000, logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []snapshotsync.Range{snapshotsync.NewRange(100_000, 200_000), snapshotsync.NewRange(200_000, 300_000)}, ranges)
+
+	require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	for _, file := range before {
+		require.FileExists(t, filepath.Join(d, file.Name()))
+	}
+	for _, typ := range s.Types() {
+		require.NoFileExists(t, typ.FileInfo(d, 100_000, 200_000).Path)
+	}
+	require.FileExists(t, snaptype2.Bodies.FileInfo(d, 200_000, 300_000).Path)
+	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 200_000, 300_000).Path)
+}
+
 func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
@@ -97,6 +202,17 @@ func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	before := snapshots.View()
+	defer before.Close()
+	for range 5 {
+		merged, err := br.MergeBlocks(ctx, log.LvlInfo, dbservices.NoopSeederClient{})
+		require.NoError(t, err)
+		require.False(t, merged)
+	}
+	after := snapshots.View()
+	defer after.Close()
+	require.Equal(t, before.Generation(), after.Generation())
+
 	passes := 0
 	require.NoError(t, br.BuildFiles(ctx, 0, 0, log.LvlInfo, dbservices.NoopSeederClient{}, func() error {
 		passes++

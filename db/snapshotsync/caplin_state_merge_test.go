@@ -352,6 +352,30 @@ func TestMergeCaplinStateLeavesFilesAroundAGap(t *testing.T) {
 	require.Equal(t, before, stateFiles(t, dirs, kv.BlockRoot))
 }
 
+func TestMergeCaplinStateMergesASmallerRangeBeforeAGap(t *testing.T) {
+	for _, span := range []uint64{10_000, 100_000} {
+		t.Run(fmt.Sprintf("target=%d", 10*span), func(t *testing.T) {
+			dirs := newMergeTestDirs(t)
+			writeStateRanges(t, dirs, kv.BlockRoot, span, span, 5*span)
+			writeStateRanges(t, dirs, kv.BlockRoot, span, 6*span, 10*span)
+			kept := stateFiles(t, dirs, kv.BlockRoot)
+			writeStateRanges(t, dirs, kv.BlockRoot, span/10, 0, span)
+			s := openMergeTestSnapshots(t, dirs)
+
+			require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+			require.NoError(t, s.OpenFolder())
+			view := s.View()
+			defer view.Close()
+			merged, ok := view.VisibleSegment(0, kv.BlockRoot)
+			require.True(t, ok)
+			require.Equal(t, NewRange(0, span), merged.Range)
+			require.EqualValues(t, span, merged.Src().Count())
+			requireStateRows(t, s, kv.BlockRoot, 0, span, 2)
+			require.ElementsMatch(t, append(kept, merged.Src().FilePath(), merged.Src().Index().FilePath()), stateFiles(t, dirs, kv.BlockRoot))
+		})
+	}
+}
+
 func TestMergeCaplinStateDownloaderNamesAndFailedSeed(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
