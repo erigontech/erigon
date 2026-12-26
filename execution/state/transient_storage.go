@@ -20,12 +20,13 @@
 package state
 
 import (
-	"hash/maphash"
 	"math/bits"
 	"unsafe"
 
-	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/common/maphash"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // TransientKey is an EIP-1153 slot key. It stays a raw word, not an interned StorageKey:
@@ -39,9 +40,6 @@ type transientStorage map[accounts.Address]*transientSlots
 // hashes a 32-byte map key even in a one-group map, and the scan is cheaper.
 const transientScanLimit = 32
 
-// transientSeed keeps the index hash unknown to a contract that picks its keys.
-var transientSeed = maphash.MakeSeed()
-
 // transientSlots only appends, so a slot index stays valid for the journal until
 // the transaction ends.
 type transientSlots struct {
@@ -50,7 +48,7 @@ type transientSlots struct {
 	addEpoch  uint64         // journal.slotEpoch of the latest entry for slots added
 	keys      []TransientKey // the key of each slot
 	// index is an open-addressing table of slot+1 (0 is empty), at most half full.
-	// A miss probes this small table only, not the keys. nil until len(keys) > transientScanLimit.
+	// nil until len(keys) > transientScanLimit.
 	index []uint32
 }
 
@@ -177,5 +175,5 @@ func (s *transientSlots) insert(slot int) {
 }
 
 func transientHash(key *TransientKey) uint64 {
-	return maphash.Bytes(transientSeed, unsafe.Slice((*byte)(unsafe.Pointer(key)), unsafe.Sizeof(*key)))
+	return maphash.Hash(unsafe.Slice((*byte)(unsafe.Pointer(key)), unsafe.Sizeof(*key)))
 }
