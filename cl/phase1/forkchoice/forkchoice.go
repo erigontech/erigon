@@ -218,8 +218,7 @@ type ForkChoiceStore struct {
 	voteTally         voteTally
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
-	eth2Roots *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
-	// Its unfinalized ancestors have no NotValidated payload status left.
+	eth2Roots     *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
 	validatedHead common.Hash
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
@@ -1489,27 +1488,15 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	f.validateAncestorsLocked(headRoot)
 }
 
-// validateAncestorsLocked clears optimistic status along a pre-Gloas head's beacon chain.
 // A block with a cached VALID verdict can still have optimistic ancestors.
 func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
-	finalized := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	finalizedSlot := f.computeStartSlotAtEpoch(finalized.Epoch)
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
-	reachedFinality := false
 	for root := head; ; {
-		reachedFinality = reachedFinality || root == finalized.Root
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
-			if !reachedFinality {
-				return
-			}
 			break
 		}
-		if block.Block.Body.ExecutionPayload == nil {
-			break
-		}
-		reachedFinality = reachedFinality || block.Block.Slot < finalizedSlot
 		for hasValidated && validated.Block.Slot > block.Block.Slot {
 			validatedRoot = validated.Block.ParentRoot
 			validated, hasValidated = f.forkGraph.GetBlock(validatedRoot)
@@ -1517,15 +1504,25 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
-		switch status, _ := f.payloadStatusAuthority(root); status {
-		case execution_client.PayloadStatusNotValidated:
-			f.markPayloadStatusLocked(root, block.Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
-		case execution_client.PayloadStatusNone:
-			f.forkGraph.MarkPayloadAccepted(root, true)
+		if payload := block.Block.Body.ExecutionPayload; payload != nil {
+			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
+}
+
+func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
+	switch status, _ := f.payloadStatusAuthority(root); status {
+	case execution_client.PayloadStatusNotValidated:
+		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+	case execution_client.PayloadStatusNone:
+		if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
+			guard.WithRetainedBlock(root, func(func(common.Hash) bool) { f.forkGraph.MarkPayloadAccepted(root, true) })
+		} else {
+			f.forkGraph.MarkPayloadAccepted(root, true)
+		}
+	}
 }
 
 func (f *ForkChoiceStore) markPayloadStatusLocked(blockRoot common.Hash, executionBlockHash common.Hash, status execution_client.PayloadStatus) execution_client.PayloadStatus {

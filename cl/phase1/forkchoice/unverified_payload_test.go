@@ -34,16 +34,22 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-type missingBlockGraph struct {
+// pruneAfterVerdictGraph prunes a block right after the caller read the verdict of its payload.
+type pruneAfterVerdictGraph struct {
 	fork_graph.ForkGraph
-	missing common.Hash
+	retainedBlockGuard
+	root common.Hash
+	slot uint64
 }
 
-func (g missingBlockGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	if root == g.missing {
-		return nil, false
+func (g pruneAfterVerdictGraph) PayloadAccepted(root common.Hash) (verified, ok bool) {
+	verified, ok = g.ForkGraph.PayloadAccepted(root)
+	if root == g.root {
+		if err := g.ForkGraph.Prune(g.slot + 1); err != nil {
+			panic(err)
+		}
 	}
-	return g.ForkGraph.GetBlock(root)
+	return verified, ok
 }
 
 func importUnverifiedBlocks(t *testing.T, store *ForkChoiceStore, blocks []*cltypes.SignedBeaconBlock) []common.Hash {
@@ -162,6 +168,50 @@ func TestValidVerdictCoversUnverifiedAncestors(t *testing.T) {
 	}
 }
 
+func TestValidGloasPayloadCoversUnverifiedPreGloasAncestors(t *testing.T) {
+	store, block := buildExAnteStorePendingLast(t, nil)
+	selfConsistentPayload(t, block)
+	require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+	root := mustRoot(t, block)
+	graph := newOptimisticTestGraph(store)
+	graph.blocks[root] = block
+	unverified := &cltypes.Eth1Block{BlockHash: common.Hash{111}, ParentHash: block.Block.Body.ExecutionPayload.BlockHash, SlotNumber: block.Block.Slot + 1}
+	graph.addBlock(common.Hash{77}, unverified).Block.ParentRoot = root
+	head := &cltypes.Eth1Block{BlockHash: common.Hash{112}, ParentHash: unverified.BlockHash, SlotNumber: block.Block.Slot + 2}
+	graph.addBlock(common.Hash{78}, head).Block.ParentRoot = common.Hash{77}
+	require.True(t, store.IsRootOptimistic(root))
+
+	_, recorded := store.RecordGloasPayloadResult(common.Hash{78}, head, execution_client.PayloadStatusValidated, nil)
+
+	require.True(t, recorded)
+	require.False(t, store.IsRootOptimistic(root))
+}
+
+func TestValidHeadLeavesNoVerdictForPrunedBlock(t *testing.T) {
+	for _, status := range []execution_client.PayloadStatus{execution_client.PayloadStatusNone, execution_client.PayloadStatusNotValidated} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store := newBlockTestStore(t, anchor)
+			roots := importUnverifiedBlocks(t, store, blocks[:3])
+			if status != execution_client.PayloadStatusNone {
+				store.MarkPayloadStatus(roots[0], blocks[0].Block.Body.ExecutionPayload.BlockHash, status)
+			}
+			headState, err := store.GetStateAtBlockRoot(roots[2])
+			require.NoError(t, err)
+			graph := store.forkGraph
+			require.NoError(t, graph.DumpBeaconStateOnDisk(roots[2], headState, true))
+			store.forkGraph = pruneAfterVerdictGraph{ForkGraph: graph, retainedBlockGuard: graph.(retainedBlockGuard), root: roots[0], slot: blocks[0].Block.Slot}
+
+			store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
+
+			_, retained := graph.GetHeader(roots[0])
+			require.False(t, retained)
+			_, accepted := graph.PayloadAccepted(roots[0])
+			require.False(t, accepted)
+		})
+	}
+}
+
 func TestValidHeadCoversFinalizedAndOlderBlocks(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
@@ -172,23 +222,6 @@ func TestValidHeadCoversFinalizedAndOlderBlocks(t *testing.T) {
 
 	requireOptimistic(t, store, false, roots...)
 	require.Equal(t, roots[3], store.validatedHead)
-}
-
-func TestValidHeadWithMissingUnfinalizedAncestorIsRetried(t *testing.T) {
-	blocks, anchor, _ := tests.GetBellatrixRandom()
-	store := newBlockTestStore(t, anchor)
-	roots := importUnverifiedBlocks(t, store, blocks[:4])
-	head, headHash := roots[3], blocks[3].Block.Body.ExecutionPayload.BlockHash
-
-	graph := store.forkGraph
-	store.forkGraph = missingBlockGraph{ForkGraph: graph, missing: roots[1]}
-	store.OnHeadPayloadValidated(head, headHash)
-	require.Empty(t, store.validatedHead)
-
-	store.forkGraph = graph
-	requireOptimistic(t, store, true, roots[:2]...)
-	store.OnHeadPayloadValidated(head, headHash)
-	requireOptimistic(t, store, false, roots...)
 }
 
 func TestValidHeadKeepsExecutionHashesCached(t *testing.T) {
