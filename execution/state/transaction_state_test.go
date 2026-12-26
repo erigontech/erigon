@@ -1883,15 +1883,12 @@ func TestAcquireExecHoldsTheBlocksBlockState(t *testing.T) {
 	require.Same(t, bs, ts.blockState)
 }
 
-// Close hands back everything a call collected, origin cells included, so the
-// next state takes them from the pools instead of the heap.
+// Close drops the origins a call collected.
 func TestCloseReleasesOriginCells(t *testing.T) {
 	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
 	ts.recordStorageOrigin(accounts.InternAddress([20]byte{0xc0, 0xde}), accounts.InternKey([32]byte{1}), uint256.Int{})
 	ts.Close()
-	if !ts.origins.IsEmpty() {
-		t.Fatal("Close kept the origin cells")
-	}
+	require.Empty(t, ts.origins.slots, "Close kept the origins")
 }
 
 // A versioned state hands a finished tx to a StateWriter: the touched empty account is removed.
