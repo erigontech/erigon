@@ -322,9 +322,10 @@ def coverageEndFrom : List Span → Coverage → Coverage × Bool
   | f :: rest, acc =>
       if f.startTxNum = acc then coverageEndFrom rest f.endTxNum else (acc, true)
 
-/-- The contiguous coverage end of a span list. The first span seeds the walk
-    whatever its start, as the implementation does — a bounded node's oldest
-    file need not begin at zero. -/
+/-- The contiguous coverage end of a span list, seeded by the first span. A
+    bounded node's oldest file need not begin at zero, so the seed is not fixed
+    at zero; but neither is the oldest file the floor the node serves from, and
+    seeding there is what `publishedRun` refuses. -/
 def coverageEnd : List Span → Coverage × Bool
   | [] => (0, false)
   | f :: rest => coverageEndFrom rest f.endTxNum
@@ -333,6 +334,49 @@ def coverageEnd : List Span → Coverage × Bool
     overlap. -/
 def tiles (fs : List Span) (frontier : Coverage) : Bool :=
   !(coverageEnd fs).2 && decide ((coverageEnd fs).1 = frontier)
+
+/-- The contiguous prefix itself, seeded at `acc`. `coverageEnd` reports where
+    such a walk stops; this is what it kept. -/
+def prefixFrom : List Span → Coverage → List Span
+  | [], _ => []
+  | f :: rest, acc =>
+      if f.startTxNum = acc then f :: prefixFrom rest f.endTxNum else []
+
+/-- The spans that reach above a floor. One lying entirely below it serves no
+    coordinate the node answers for, so it cannot seed the walk. -/
+def atOrAbove (floor : Coverage) (fs : List Span) : List Span :=
+  fs.filter (fun f => decide (floor < f.endTxNum))
+
+/-- **The run a generation publishes is seeded at the floor it serves from, not
+    at the oldest file it holds.** Only some constituents are prunable, so a
+    bounded node holds the unprunable ones below that floor and holds them
+    alone, acquiring them in no particular order. Seeding on whichever of those
+    arrived lowest publishes that island and hides every span above the hole it
+    leaves, which reports a coordinate the node holds as absent. -/
+def publishedRun (floor : Coverage) (fs : List Span) : List Span :=
+  match atOrAbove floor fs with
+  | [] => []
+  | f :: rest => f :: prefixFrom rest f.endTxNum
+
+/-- **An island below the floor does not displace the run above it.** The
+    oldest-file walk stops at the hole the island leaves and keeps only the
+    island; the floor-seeded walk keeps the run that covers what the node
+    serves. -/
+theorem an_island_below_the_floor_does_not_displace_the_run
+    (floor : Coverage) (i f g : Span)
+    (hi : i.endTxNum ≤ floor)
+    (hhole : i.endTxNum < f.startTxNum)
+    (hf : floor < f.endTxNum)
+    (hjoin : g.startTxNum = f.endTxNum) :
+    publishedRun floor [i, f, g] = [f, g] ∧ (coverageEnd [i, f, g]).2 = true := by
+  have hgs : floor < g.startTxNum := by rw [hjoin]; exact hf
+  have hg : floor < g.endTxNum := Nat.lt_trans hgs g.wf
+  have hinot : ¬ floor < i.endTxNum := Nat.not_lt.mpr hi
+  have hatOr : atOrAbove floor [i, f, g] = [f, g] := by
+    simp [atOrAbove, hinot, hf, hg]
+  refine ⟨?_, ?_⟩
+  · simp [publishedRun, hatOr, prefixFrom, hjoin]
+  · simp [coverageEnd, coverageEndFrom, (Nat.ne_of_lt hhole).symm]
 
 /-- The tip rule, as `fileset.StalePastTip` states it. -/
 def pastTip (tip : TxNum) (f : Span) : Bool := decide (tip < f.endTxNum)

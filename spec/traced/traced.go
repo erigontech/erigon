@@ -1498,6 +1498,52 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 	},
 }
 
+// SnapshotsyncCompleteFrom is the recorded translation of 4 rules into
+// db/snapshotsync/snapshots.go, completeFrom.
+//
+// Rules carried:
+//   - Coordinates.an_island_below_the_floor_does_not_displace_the_run, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.atOrAbove, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.prefixFrom, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.publishedRun, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 27aa36079f36faf5; a test runs it.
+var SnapshotsyncCompleteFrom = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "completeFrom",
+	Hash:     "27aa36079f36faf5",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_island_below_the_floor_does_not_displace_the_run,
+		Coordinates_atOrAbove,
+		Coordinates_prefixFrom,
+		Coordinates_publishedRun,
+	},
+}
+
+// SnapshotsyncTruncateAtGap is the recorded translation of 4 rules into
+// db/snapshotsync/snapshots.go, truncateAtGap.
+//
+// Rules carried:
+//   - Coordinates.an_island_below_the_floor_does_not_displace_the_run, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.atOrAbove, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.prefixFrom, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.publishedRun, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 78752192efb87dae; a test runs it.
+var SnapshotsyncTruncateAtGap = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "truncateAtGap",
+	Hash:     "78752192efb87dae",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_island_below_the_floor_does_not_displace_the_run,
+		Coordinates_atOrAbove,
+		Coordinates_prefixFrom,
+		Coordinates_publishedRun,
+	},
+}
+
 // SnapshotsyncIsStateHistory is the recorded translation of 4 rules into
 // db/snapshotsync/snapshotsync.go, isStateHistory.
 //

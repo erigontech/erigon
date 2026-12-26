@@ -387,6 +387,31 @@ invisible; the insertion overlay is read while it is being written, and there it
 is not. The rows go in first, which makes the intermediate state "a block that
 is not there yet" rather than "a block short of its transactions".
 
+## The published run is seeded at the floor, not the oldest file
+
+A generation publishes a contiguous run, because the readers downstream take its
+last span as the bound of everything below it. Which run is a choice, and the
+oldest file on disk is the wrong way to make it.
+
+Not every constituent is prunable. A bounded node keeps the unprunable ones
+below the floor it serves from and keeps them alone, acquiring them in whatever
+order they arrive. Seeding the walk at the lowest span held therefore lets one
+early arrival decide the run: the walk starts on that island, stops at the hole
+above it, and publishes a short low prefix. Everything the node actually serves
+is then hidden, and a read for a coordinate it holds reports absent.
+
+So the seed is the floor of complete coverage — the lowest coordinate at which
+every declared constituent is present. The floor seeds the walk and does not
+bound it: spans below the floor that are contiguous with the run are published
+with it, so a node that has acquired the unprunable constituents all the way
+down serves them. What the floor excludes is only an island the hole has cut
+off, and a hole in the run above the floor still stops the walk, because
+coverage genuinely ends there.
+
+A hole in that run is itself a defect rather than a state to tolerate. The one
+that produces it is retiring a span while the span that covers it cannot be
+read — see `LOOKUP.md`, where a level must never turn unreadable into absent.
+
 ## What this is for
 
 The point of writing the relations down is to be able to **check** them. The

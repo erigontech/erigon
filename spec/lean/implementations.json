@@ -709,6 +709,30 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/snapshotsync/snapshots.go",
+    "decl": "completeFrom",
+    "rules": [
+      "Coordinates.an_island_below_the_floor_does_not_displace_the_run",
+      "Coordinates.atOrAbove",
+      "Coordinates.prefixFrom",
+      "Coordinates.publishedRun"
+    ],
+    "hash": "27aa36079f36faf5",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/snapshots.go",
+    "decl": "truncateAtGap",
+    "rules": [
+      "Coordinates.an_island_below_the_floor_does_not_displace_the_run",
+      "Coordinates.atOrAbove",
+      "Coordinates.prefixFrom",
+      "Coordinates.publishedRun"
+    ],
+    "hash": "78752192efb87dae",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/snapshotsync/snapshotsync.go",
     "decl": "isStateHistory",
     "rules": [

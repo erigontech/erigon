@@ -2844,8 +2844,8 @@ func requireHidingKeepsSpans(t *testing.T, dir string, layout map[snaptype.Enum]
 	}
 	hidden := s.mergedFilesNotInEveryType()
 	for _, typ := range snaptype2.BlockSnapshotTypes {
-		before := truncateAtGap(buildVisibleSegments(s.dirty[typ.Enum()], nil))
-		after := truncateAtGap(buildVisibleSegments(s.dirty[typ.Enum()], hidden))
+		before := truncateAtGap(buildVisibleSegments(s.dirty[typ.Enum()], nil), 0)
+		after := truncateAtGap(buildVisibleSegments(s.dirty[typ.Enum()], hidden), 0)
 		if len(before) == 0 {
 			continue
 		}
@@ -3137,4 +3137,60 @@ func TestViewJoinPinsTheSameGeneration(t *testing.T) {
 		"the pass's own view is unchanged by a later generation")
 	require.Equal(before, len(worker.Segments(snaptype2.Headers)),
 		"the joined view is unchanged by a later generation")
+}
+
+// Only bodies and transactions are prunable, so a pruned node back-fills
+// headers below the point where it holds a complete set and holds them alone.
+// Those arrive out of order; seeding the contiguous walk on the lowest file on
+// disk lets one early arrival re-seed it, so a hole above that arrival
+// truncates the published list to the headers-only island and a reader reports
+// a header the node holds as absent.
+func TestBackFillBelowCompleteCoverageKeepsThePublishedRun(t *testing.T) {
+	logger := log.New()
+	dir, require := t.TempDir(), require.New(t)
+	createFile := func(from, to uint64, name snaptype.Type) {
+		createTestSegmentFile(t, from, to, name.Enum(), dir, version.V1_0, logger)
+	}
+	for i := uint64(2); i < 6; i++ {
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Headers)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Bodies)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Transactions)
+	}
+	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
+	s := NewBaseRoSnapshots(cfg, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(s.OpenFolder())
+	require.Len(s.visible.Load().segments[snaptype2.Enums.Headers], 4)
+
+	createFile(0, 500_000, snaptype2.Headers)
+	require.NoError(s.OpenFolder())
+
+	require.Len(s.visible.Load().segments[snaptype2.Enums.Headers], 4,
+		"a headers-only island must not displace the run of complete coverage")
+}
+
+// Complete coverage seeds the walk; it does not bound it. Once the back-fill
+// closes the hole, the headers below that point are contiguous with the run
+// and are served, so a node that has fetched every header down to zero reads
+// them even though it holds no bodies there.
+func TestBackFillThatClosesTheHoleJoinsThePublishedRun(t *testing.T) {
+	logger := log.New()
+	dir, require := t.TempDir(), require.New(t)
+	createFile := func(from, to uint64, name snaptype.Type) {
+		createTestSegmentFile(t, from, to, name.Enum(), dir, version.V1_0, logger)
+	}
+	for i := uint64(2); i < 6; i++ {
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Headers)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Bodies)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Transactions)
+	}
+	createFile(0, 500_000, snaptype2.Headers)
+	createFile(500_000, 1_000_000, snaptype2.Headers)
+	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
+	s := NewBaseRoSnapshots(cfg, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(s.OpenFolder())
+
+	require.Len(s.visible.Load().segments[snaptype2.Enums.Headers], 6,
+		"headers contiguous below complete coverage are published with the run")
 }

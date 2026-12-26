@@ -968,19 +968,43 @@ func dirtyReachesWithoutHole(dirtySegments *btree.BTreeG[*DirtySegment], slot ui
 	return reached
 }
 
-func truncateAtGap(segments VisibleSegments) VisibleSegments {
-	// protect from gaps
-	if len(segments) > 0 {
-		prevEnd := segments[0].from
-		for i, seg := range segments {
-			if seg.from != prevEnd {
-				return segments[:i]
-			}
-			prevEnd = seg.to
+// completeFrom is the lowest block every type with segments covers. Only
+// bodies and transactions are prunable, so a pruned node back-fills headers
+// below that point and holds them alone; those cannot seed the walk.
+func completeFrom(untruncated []VisibleSegments, enums []snaptype.Enum) uint64 {
+	var floor uint64
+	for _, t := range enums {
+		if segs := untruncated[t]; len(segs) > 0 {
+			floor = max(floor, segs[0].from)
 		}
 	}
+	return floor
+}
 
-	return segments
+// truncateAtGap returns the contiguous run of segments that covers floor. The
+// run is found from the floor outwards rather than from the lowest file up: a
+// node back-fills below its floor out of order, and seeding on an early
+// arrival would publish that island and hide everything above the hole.
+func truncateAtGap(segments VisibleSegments, floor uint64) VisibleSegments {
+	if len(segments) == 0 {
+		return segments
+	}
+	seed := 0
+	for i, seg := range segments {
+		if seg.to > floor {
+			seed = i
+			break
+		}
+	}
+	lo := seed
+	for lo > 0 && segments[lo-1].to == segments[lo].from {
+		lo--
+	}
+	hi := seed + 1
+	for hi < len(segments) && segments[hi].from == segments[hi-1].to {
+		hi++
+	}
+	return segments[lo:hi]
 }
 
 // indexedDirtyFilePaths returns the files of the indexed dirty segment named like path, relative to snapDir, or nil.
@@ -1036,10 +1060,10 @@ func (s *BaseRoSnapshots) mergedFilesNotInEveryType() map[*DirtySegment]bool {
 		}
 		// The largest first: a nested candidate that would shorten the span is left visible on its own.
 		slices.SortFunc(candidates, func(a, b *DirtySegment) int { return cmp.Compare(b.to-b.from, a.to-a.from) })
-		before := truncateAtGap(buildVisibleSegments(s.dirty[t], nil))
+		before := truncateAtGap(buildVisibleSegments(s.dirty[t], nil), 0)
 		for _, sn := range candidates {
 			hidden[sn] = true
-			after := truncateAtGap(buildVisibleSegments(s.dirty[t], hidden))
+			after := truncateAtGap(buildVisibleSegments(s.dirty[t], hidden), 0)
 			if !keepsEveryEnd(before, after) {
 				delete(hidden, sn)
 			}
@@ -1118,8 +1142,13 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 	maxVisibleBlocks := make([]uint64, 0, len(s.types))
 
 	hidden := s.mergedFilesNotInEveryType()
+	untruncated := make([]VisibleSegments, snaptype.MaxEnum)
 	for _, t := range s.enums {
-		newVisibleSegments := truncateAtGap(buildVisibleSegments(s.dirty[t], hidden))
+		untruncated[t] = buildVisibleSegments(s.dirty[t], hidden)
+	}
+	floor := completeFrom(untruncated, s.enums)
+	for _, t := range s.enums {
+		newVisibleSegments := truncateAtGap(untruncated[t], floor)
 		if len(newVisibleSegments) > 0 && slices.Contains(s.anchoredAtLowestDirty, t) && !dirtyReachesWithoutHole(s.dirty[t], newVisibleSegments[0].from) {
 			newVisibleSegments = nil
 		}
