@@ -57,7 +57,7 @@ func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 			slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
 			slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
 
-			service := NewAttesterSlashingService(store)
+			service := NewAttesterSlashingService(store, &cfg)
 			err = service.ProcessMessage(t.Context(), nil, slashing)
 
 			require.ErrorIs(t, err, ErrIgnore)
@@ -95,7 +95,7 @@ func TestAttesterSlashingServiceIgnoresSlashingFromGloas(t *testing.T) {
 		copy(att.Signature[:], key.Sign(signingRoot[:]).Bytes())
 	}
 
-	err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+	err = NewAttesterSlashingService(store, &cfg).ProcessMessage(t.Context(), nil, slashing)
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
@@ -125,13 +125,13 @@ func TestAttesterSlashingServiceIzar(t *testing.T) {
 
 	t.Run("valid xmss slashing accepted", func(t *testing.T) {
 		store, opPool := newStore(t)
-		require.NoError(t, NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
+		require.NoError(t, NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
 		require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
 	})
 
 	t.Run("invalid xmss signature rejected", func(t *testing.T) {
 		store, opPool := newStore(t)
-		err := NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, newSlashing(f.committee[1]))
+		err := NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, newSlashing(f.committee[1]))
 		require.ErrorIs(t, err, pq.ErrInvalidSignature)
 		require.NotErrorIs(t, err, ErrIgnore)
 		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
@@ -144,9 +144,24 @@ func TestAttesterSlashingServiceIzar(t *testing.T) {
 			slashing.Attestation_1.AttestingIndices.Append(i)
 		}
 		slashing.Attestation_2.AttestingIndices.Append(f.cfg.MaxAttesterSlashingSignaturesPerBlock)
-		err := NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+		err := NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, slashing)
 		require.ErrorContains(t, err, "too many attester slashing signatures")
 		require.NotErrorIs(t, err, ErrIgnore)
 		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+	})
+
+	t.Run("signature limit applies to gossip, not to fork choice", func(t *testing.T) {
+		limit := f.cfg.MaxAttesterSlashingSignaturesPerBlock
+		t.Cleanup(func() { f.cfg.MaxAttesterSlashingSignaturesPerBlock = limit })
+		f.cfg.MaxAttesterSlashingSignaturesPerBlock = 1
+		store, opPool := newStore(t)
+		slashing := newSlashing(f.committee[0])
+
+		err := NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, slashing)
+		require.ErrorContains(t, err, "too many attester slashing signatures: 2 > 1")
+		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+
+		require.NoError(t, store.OnAttesterSlashing(slashing, false, true))
+		require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
 	})
 }
