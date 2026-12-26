@@ -80,14 +80,14 @@ type blockImportRootSnapshot struct {
 	PendingConsolidations        *blockImportDigest              `json:"pending_consolidations,omitempty"`
 	PendingDeposits              *blockImportDigest              `json:"pending_deposits,omitempty"`
 	PendingPartialWithdrawals    *blockImportDigest              `json:"pending_partial_withdrawals,omitempty"`
+	ProposerLookahead            *blockImportDigest              `json:"proposer_lookahead,omitempty"`
 	PayloadTimelinessVotes       *blockImportPayloadVoteSummary  `json:"payload_timeliness_votes,omitempty"`
 	PayloadDataAvailabilityVotes *blockImportPayloadVoteSummary  `json:"payload_data_availability_votes,omitempty"`
 }
 
 type blockImportEpochSnapshot struct {
-	Epoch             uint64             `json:"epoch"`
-	Participation     *blockImportDigest `json:"participation,omitempty"`
-	ProposerLookahead *blockImportDigest `json:"proposer_lookahead,omitempty"`
+	Epoch         uint64             `json:"epoch"`
+	Participation *blockImportDigest `json:"participation,omitempty"`
 }
 
 type blockImportChildren struct {
@@ -210,16 +210,6 @@ func captureBlockImportSnapshot(store *ForkChoiceStore, roots []common.Hash, epo
 		if participation, ok := store.participation.Peek(epoch); ok {
 			epochSnapshot.Participation = digestBlockImportBytes(participation.Length(), participation.Bytes())
 		}
-		for _, root := range trackedRoots {
-			header, ok := store.forkGraph.GetHeader(root)
-			if !ok || header.Slot/store.beaconCfg.SlotsPerEpoch != epoch {
-				continue
-			}
-			if lookahead, ok := store.proposerLookahead.Peek(root); ok {
-				epochSnapshot.ProposerLookahead = digestBlockImportBytes(lookahead.Length(), lookahead.Bytes())
-				break
-			}
-		}
 		snapshot.Epochs = append(snapshot.Epochs, epochSnapshot)
 	}
 
@@ -321,6 +311,9 @@ func captureBlockImportRootSnapshot(store *ForkChoiceStore, root common.Hash) (b
 			return blockImportRootSnapshot{}, err
 		}
 		snapshot.PendingPartialWithdrawals = digest
+	}
+	if value, ok := store.proposerLookahead.Peek(root); ok {
+		snapshot.ProposerLookahead = digestBlockImportBytes(value.Length(), value.Bytes())
 	}
 	if value, ok := store.payloadTimelinessVote.Load(root); ok {
 		snapshot.PayloadTimelinessVotes = summarizeBlockImportPayloadVotes(value.([clparams.PtcSize]int8))
