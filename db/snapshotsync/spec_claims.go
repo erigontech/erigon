@@ -40,6 +40,9 @@ var _ = traced.Coordinates_publishedRun
 var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
+var _ = traced.Ownership_an_unadvertisable_set_is_neither_readable_nor_gone
+var _ = traced.Ownership_the_metainfo_arrives_only_while_establishing
+var _ = traced.Ownership_unadvertisable
 var _ = traced.Quorum_demote
 var _ = traced.Quorum_floorFor
 var _ = traced.Quorum_hasQuorum
@@ -67,6 +70,9 @@ var _ = (*CanonicalView).quorum
 
 // Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling
 var _ = CanonicalSlot
+
+// Ownership.an_unadvertisable_set_is_neither_readable_nor_gone, Ownership.the_metainfo_arrives_only_while_establishing, Ownership.unadvertisable
+var _ = MoveSupersededToMerged
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = NewPruneKeeper
@@ -97,6 +103,9 @@ var _ = isStateSnapshot
 
 // Coordinates.an_incomplete_span_is_not_an_absent_one
 var _ = keepUnindexedlyCovered
+
+// Ownership.an_unadvertisable_set_is_neither_readable_nor_gone, Ownership.the_metainfo_arrives_only_while_establishing, Ownership.unadvertisable
+var _ = moveToMerged
 
 // Coordinates.an_island_below_the_floor_does_not_displace_the_run, Coordinates.atOrAbove, Coordinates.prefixFrom, Coordinates.publishedRun
 var _ = truncateAtGap

@@ -226,4 +226,38 @@ theorem release_is_group_wise
   rw [hmiss] at hon
   simp at hon
 
+/-- A coordinate holding its primary with no metainfo beside it. The manifest is
+    built by scanning metainfo, so nothing advertises such a file and no peer can
+    be told where to fetch it. -/
+def unadvertisable (w : World) (c : Coord) : Bool :=
+  w.onDisk c Member.primary && !w.onDisk c Member.metainfo
+
+/-- **An unadvertisable set is neither readable nor gone.** With metainfo
+    declared, the missing sidecar denies `publish`, and the surviving primary
+    denies `finish`. The state is therefore legal only while the set is
+    establishing, where `add` can still close the gap; reached any other way the
+    bytes sit on disk advertised by nothing, which is the shape a destruction
+    takes when it unlinks the metainfo before the primary. -/
+theorem an_unadvertisable_set_is_neither_readable_nor_gone
+    (pub : Manifest) (w : World) (c : Coord)
+    (hdecl : w.declared c Member.metainfo = true)
+    (hun : unadvertisable w c = true) :
+    (∀ a, ¬ allowed pub w (Step.publish a c)) ∧
+      (∀ a, ¬ allowed pub w (Step.finish a c)) := by
+  simp only [unadvertisable, Bool.and_eq_true, Bool.not_eq_true'] at hun
+  obtain ⟨hprim, hmeta⟩ := hun
+  refine ⟨release_is_group_wise pub w c Member.metainfo hdecl hmeta, ?_⟩
+  intro a hall
+  obtain ⟨_, _, hnone, _⟩ := hall
+  rw [hnone Member.primary] at hprim
+  simp at hprim
+
+/-- **The gap can only be closed while establishing.** `add` is the sole step
+    that puts a member on disk, so a set that is not establishing will never
+    acquire the metainfo it lacks. -/
+theorem the_metainfo_arrives_only_while_establishing
+    (pub : Manifest) (w : World) (a : Actor) (c : Coord)
+    (h : allowed pub w (Step.add a c Member.metainfo)) :
+    ∃ g, w.state c = SetState.establishing a g := h
+
 end Archival

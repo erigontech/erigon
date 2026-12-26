@@ -2729,6 +2729,9 @@ func moveToMerged(root string, toDel []string) (moved []string) {
 		}
 		moved = append(moved, f)
 		if err := os.Rename(f+".torrent", held+".torrent"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Held bytes are fetched by info-hash, so bytes no sidecar names are
+			// reachable by nobody. Drop the pair rather than strand the data.
+			_ = dir.RemoveFile(held)
 			_ = dir.RemoveFile(f + ".torrent")
 		}
 	}

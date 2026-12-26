@@ -710,6 +710,17 @@
   },
   {
     "file": "db/snapshotsync/snapshots.go",
+    "decl": "MoveSupersededToMerged",
+    "rules": [
+      "Ownership.an_unadvertisable_set_is_neither_readable_nor_gone",
+      "Ownership.the_metainfo_arrives_only_while_establishing",
+      "Ownership.unadvertisable"
+    ],
+    "hash": "51a01d9e070f8076",
+    "evidence": "untested"
+  },
+  {
+    "file": "db/snapshotsync/snapshots.go",
     "decl": "completeFrom",
     "rules": [
       "Coordinates.an_island_below_the_floor_does_not_displace_the_run",
@@ -736,6 +747,17 @@
       "Coordinates.an_incomplete_span_is_not_an_absent_one"
     ],
     "hash": "bb88e0d89ba2ee01",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/snapshots.go",
+    "decl": "moveToMerged",
+    "rules": [
+      "Ownership.an_unadvertisable_set_is_neither_readable_nor_gone",
+      "Ownership.the_metainfo_arrives_only_while_establishing",
+      "Ownership.unadvertisable"
+    ],
+    "hash": "80c9535e9518d6c1",
     "evidence": "exercised"
   },
   {

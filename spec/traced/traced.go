@@ -1498,6 +1498,29 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 	},
 }
 
+// SnapshotsyncMoveSupersededToMerged is the recorded translation of 3 rules
+// into db/snapshotsync/snapshots.go, MoveSupersededToMerged.
+//
+// Rules carried:
+//   - Ownership.an_unadvertisable_set_is_neither_readable_nor_gone, in spec/lean/Archival/Ownership.lean
+//   - Ownership.the_metainfo_arrives_only_while_establishing, in spec/lean/Archival/Ownership.lean
+//   - Ownership.unadvertisable, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync.MoveSupersededToMerged].
+//
+// Code hash 51a01d9e070f8076; no test runs it.
+var SnapshotsyncMoveSupersededToMerged = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "MoveSupersededToMerged",
+	Hash:     "51a01d9e070f8076",
+	Evidence: "untested",
+	Rules: []Rule{
+		Ownership_an_unadvertisable_set_is_neither_readable_nor_gone,
+		Ownership_the_metainfo_arrives_only_while_establishing,
+		Ownership_unadvertisable,
+	},
+}
+
 // SnapshotsyncCompleteFrom is the recorded translation of 4 rules into
 // db/snapshotsync/snapshots.go, completeFrom.
 //
@@ -1552,6 +1575,27 @@ var SnapshotsyncKeepUnindexedlyCovered = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_an_incomplete_span_is_not_an_absent_one,
+	},
+}
+
+// SnapshotsyncMoveToMerged is the recorded translation of 3 rules into
+// db/snapshotsync/snapshots.go, moveToMerged.
+//
+// Rules carried:
+//   - Ownership.an_unadvertisable_set_is_neither_readable_nor_gone, in spec/lean/Archival/Ownership.lean
+//   - Ownership.the_metainfo_arrives_only_while_establishing, in spec/lean/Archival/Ownership.lean
+//   - Ownership.unadvertisable, in spec/lean/Archival/Ownership.lean
+//
+// Code hash 80c9535e9518d6c1; a test runs it.
+var SnapshotsyncMoveToMerged = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "moveToMerged",
+	Hash:     "80c9535e9518d6c1",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_an_unadvertisable_set_is_neither_readable_nor_gone,
+		Ownership_the_metainfo_arrives_only_while_establishing,
+		Ownership_unadvertisable,
 	},
 }
 

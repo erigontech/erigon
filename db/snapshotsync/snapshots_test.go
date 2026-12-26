@@ -3222,3 +3222,20 @@ func TestMoveToMergedAcceptsPathsRelativeToTheRoot(t *testing.T) {
 		require.FileExists(t, held+".torrent", "the sidecar moves with the bytes")
 	}
 }
+
+func TestMoveToMergedLeavesNoDataBehindWhenTheSidecarCannotFollow(t *testing.T) {
+	root := t.TempDir()
+	rel := "v1.1-003597-003598-headers.seg"
+	p := filepath.Join(root, rel)
+	require.NoError(t, os.WriteFile(p, []byte("payload"), 0o644))
+	require.NoError(t, os.WriteFile(p+".torrent", []byte("meta"), 0o644))
+
+	held := filepath.Join(root, snaptype.MergedDirName, rel)
+	require.NoError(t, os.MkdirAll(held+".torrent", 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(held+".torrent", "blocker"), nil, 0o644))
+
+	moveToMerged(root, []string{rel})
+
+	require.NoFileExists(t, held, "bytes no sidecar can address must not be left on disk")
+	require.NoFileExists(t, p+".torrent", "the orphaned sidecar goes after the bytes it named")
+}

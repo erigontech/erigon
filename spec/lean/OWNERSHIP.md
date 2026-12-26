@@ -60,6 +60,25 @@ serving is refused because a reader holds it. An accessor built from one
 generation and a primary from another is the same corruption either way, so the
 refusal is worth stating twice rather than inferring one from the other.
 
+## A data file with no metainfo is stranded
+
+The metainfo sidecar is not an optimisation beside the data; it is the member
+that makes the data reachable. A manifest is built by scanning metainfo, so a
+primary whose sidecar is absent is advertised by nothing — no peer can be told
+where to fetch it, and nothing will ever ask.
+
+Such a coordinate can go neither forward nor back. Publication needs every
+declared member, so the set cannot become readable; destruction ends only when
+no member survives, so the set cannot become absent either. The one state in
+which the gap is legal is establishing, where the sidecar is still on its way
+and `add` can close it. Anywhere else the bytes occupy disk permanently while
+serving no reader.
+
+This bounds the order of a destruction as much as of a build. A set is taken
+apart primary-first or not at all: removing the sidecar first leaves exactly
+the stranded shape above, and the remaining data file is no longer even
+nameable by the step that would have removed it.
+
 ## Where it is enforced
 
 Every producer that writes a set under a name asks the question before
