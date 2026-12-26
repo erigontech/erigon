@@ -709,7 +709,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	defer stateSn.Close()
-	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(log.Root(), stateSn, vt); err != nil {
+	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(ctx, log.Root(), stateSn, vt); err != nil {
 		return err
 	}
 
