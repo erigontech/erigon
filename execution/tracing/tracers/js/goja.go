@@ -465,7 +465,7 @@ func (t *jsTracer) OnCodeChangeV2(addr accounts.Address, _ accounts.CodeHash, pr
 		t.onError("codeChange", err)
 		return
 	}
-	codeValue, err := t.toBuf(t.vm, prevCode)
+	codeValue, err := t.toBuf(t.vm, bytes.Clone(prevCode))
 	if err != nil {
 		t.onError("codeChange", err)
 		return
