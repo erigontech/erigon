@@ -18,6 +18,7 @@ package fork_graph
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -198,7 +199,7 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 }
 
 func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
-	for _, verdict := range []string{"none", "before the failure", "after the failure"} {
+	for _, verdict := range []string{"none", "before the failure", "after the failure", "during the retry"} {
 		t.Run("payload verdict "+verdict, func(t *testing.T) {
 			blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 			blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
@@ -227,7 +228,19 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 				graph.MarkHeaderAsInvalid(rootC)
 			}
 
+			var imported atomic.Bool
+			var marks sync.WaitGroup
+			if verdict == "during the retry" {
+				marks.Go(func() {
+					for done := false; !done; {
+						done = imported.Load()
+						graph.MarkHeaderAsInvalid(rootC)
+					}
+				})
+			}
 			_, status, err = graph.AddChainSegment(blockC, true)
+			imported.Store(true)
+			marks.Wait()
 			require.NoError(t, err)
 			require.Equal(t, Success, status)
 			require.False(t, graph.FailedStateTransition(rootC))
@@ -244,12 +257,16 @@ func TestForkGraphIsPayloadProcessed(t *testing.T) {
 	require.NoError(t, err)
 
 	unknown, invalidated, verified, notVerified := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	withHeader, err := anchorState.BlockRoot()
+	require.NoError(t, err)
 	graph.MarkHeaderAsInvalid(invalidated)
+	graph.MarkHeaderAsInvalid(withHeader)
 	graph.MarkPayloadAccepted(verified, true)
 	graph.MarkPayloadAccepted(notVerified, false)
 
 	require.False(t, graph.IsPayloadProcessed(unknown))
 	require.True(t, graph.IsPayloadProcessed(invalidated))
+	require.True(t, graph.IsPayloadProcessed(withHeader))
 	require.True(t, graph.IsBlockInvalid(invalidated))
 	require.False(t, graph.FailedStateTransition(invalidated), "a verdict on the payload is not a failed state transition")
 	require.True(t, graph.IsPayloadProcessed(verified))

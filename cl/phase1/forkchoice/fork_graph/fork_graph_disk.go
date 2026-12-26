@@ -130,6 +130,7 @@ type forkGraphDisk struct {
 	// recorded here, so the block-keyed pruning below never reaches it. Roots
 	// marked with no header to take a slot from are stored as slotUnknown.
 	badBlocks           sync.Map // common.Hash -> badBlock
+	badBlocksMu         sync.Mutex
 	unavailablePayloads sync.Map
 	acceptedPayloads    sync.Map
 	childrenMu          sync.RWMutex
@@ -649,6 +650,8 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	if header, ok := f.GetHeader(blockRoot); ok {
 		slot = header.Slot
 	}
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
 	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot), payloadInvalidated: true})
 }
 
@@ -657,18 +660,29 @@ func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	return invalid
 }
 
+func (f *forkGraphDisk) markFailedTransition(blockRoot common.Hash, slot uint64) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true, payloadInvalidated: f.payloadInvalidated(blockRoot)})
+}
+
 func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
 	value, ok := f.badBlocks.Load(blockRoot)
-	if !ok || !value.(badBlock).failedTransition {
+	if !ok {
 		return
 	}
 	bad := value.(badBlock)
+	if !bad.failedTransition {
+		return
+	}
 	if !bad.payloadInvalidated {
-		f.badBlocks.CompareAndDelete(blockRoot, value)
+		f.badBlocks.Delete(blockRoot)
 		return
 	}
 	bad.failedTransition = false
-	f.badBlocks.CompareAndSwap(blockRoot, value, bad)
+	f.badBlocks.Store(blockRoot, bad)
 }
 
 func (f *forkGraphDisk) payloadInvalidated(blockRoot common.Hash) bool {
@@ -683,11 +697,8 @@ func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
 
 // IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
 func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {
-	if f.payloadInvalidated(blockRoot) {
-		return true
-	}
 	verified, _ := f.PayloadAccepted(blockRoot)
-	return verified
+	return verified || f.payloadInvalidated(blockRoot)
 }
 
 func (f *forkGraphDisk) MarkPayloadUnavailable(blockRoot common.Hash) {
