@@ -21,8 +21,6 @@ package state
 
 import (
 	"context"
-	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -404,11 +402,9 @@ func TestDumpReadsCodeAsOfTheBlock(t *testing.T) {
 	writeCode(1, []byte{1, 1})
 	writeCode(2, []byte{2, 2})
 
-	var dump struct {
-		Accounts map[string]DumpAccount `json:"accounts"`
-	}
-	require.NoError(t, json.Unmarshal(NewDumper(tx, rawdbv3.TxNums, 1).DefaultDump(), &dump))
-	acc := dump.Accounts[strings.ToLower(addr.Value().Hex())]
+	dump, err := NewDumper(tx, rawdbv3.TxNums, 1).IteratorDump(false, false, common.Address{}, 0)
+	require.NoError(t, err)
+	acc := dump.Accounts[addr.Value()]
 	require.Equal(t, hexutil.Bytes{1, 1}, acc.Code)
 	require.Equal(t, hexutil.Bytes(crypto.Keccak256([]byte{1, 1})), acc.CodeHash)
 }
