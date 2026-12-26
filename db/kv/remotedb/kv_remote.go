@@ -75,6 +75,7 @@ type tx struct {
 	streams                []kv.Closer
 	viewID, id             uint64
 	historyFilesGeneration *uint64
+	rolledBack             bool
 }
 
 type remoteCursor struct {
@@ -456,6 +457,10 @@ func (tx *tx) Commit() error {
 }
 
 func (tx *tx) Rollback() {
+	if tx.rolledBack {
+		return
+	}
+	tx.rolledBack = true
 	// don't close opened cursors - just close stream, server will cleanup everything well
 	tx.closeGrpcStream()
 	tx.db.roTxsLimiter.Release(1)

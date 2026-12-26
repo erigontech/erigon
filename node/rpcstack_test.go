@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -479,7 +480,11 @@ func TestRPCAdmissionHandler(t *testing.T) {
 	})
 
 	t.Run("allows requests under the limit", func(t *testing.T) {
-		h := newRPCAdmissionHandler(5, okHandler)
+		h := newRPCAdmissionHandler(5, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.True(t, kv.IsRequestAcquire(r.Context()))
+			assert.False(t, kv.IsNonBlockingAcquire(r.Context()), "a remote database would refuse the request")
+			okHandler(w, r)
+		}))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil))
 		assert.Equal(t, http.StatusOK, rec.Code)
