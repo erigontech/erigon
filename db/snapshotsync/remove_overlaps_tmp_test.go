@@ -24,8 +24,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snaptype"
 	snaptype2 "github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -172,4 +175,40 @@ func TestRemoveOverlapsSurvivesUnsweepableTmp(t *testing.T) {
 	s.removeFile = func(string) error { return errors.New("permission denied") }
 
 	require.NoError(t, s.RemoveOverlaps(nil), "a leftover .tmp must not fail a completed merge")
+}
+
+// buildVisibleSegments requires an index, so a merge output is unreadable until
+// its accessor lands. Unlinking the subsets it covers in that window leaves the
+// range served by nothing: the published run then stops at the hole, and a
+// reader reports a block the node holds as absent.
+func TestRemoveOverlapsKeepsASubsetWhoseCoverHasNoIndex(t *testing.T) {
+	snapDir, logger := t.TempDir(), log.New()
+	createTestSegmentFile(t, 0, 500_000, snaptype2.Headers.Enum(), snapDir, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 1_000_000, snaptype2.Headers.Enum(), snapDir, version.V1_0, logger)
+
+	// The accessor each file is looked up by carries its own current version,
+	// which is not the segment's: move the built index onto that name for the
+	// subset, and leave the cover with none at all.
+	atLookupName := func(name string) {
+		fi, _, ok := snaptype.ParseFileName(snapDir, name)
+		require.True(t, ok)
+		built := filepath.Join(snapDir, snaptype.IdxFileName(version.V1_0, fi.From, fi.To, snaptype2.Headers.Name()))
+		for _, want := range fi.Type.IdxFileNames(fi.From, fi.To) {
+			require.NoError(t, os.Rename(built, filepath.Join(snapDir, want)))
+		}
+	}
+	atLookupName("v1.0-000000-000500-headers.seg")
+	coverIdx := filepath.Join(snapDir, snaptype.IdxFileName(version.V1_0, 0, 1_000_000, snaptype2.Headers.Name()))
+	require.NoError(t, dir.RemoveFile(coverIdx))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},
+		snapDir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	t.Cleanup(s.Close)
+	s.KeepUnindexedlyCovered()
+	require.NoError(t, s.OpenFolder())
+
+	require.NoError(t, s.RemoveOverlaps(nil))
+
+	require.FileExists(t, filepath.Join(snapDir, "v1.0-000000-000500-headers.seg"),
+		"an indexed subset must outlive RemoveOverlaps while its only cover is unreadable")
 }

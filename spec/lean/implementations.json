@@ -722,6 +722,24 @@
   },
   {
     "file": "db/snapshotsync/snapshots.go",
+    "decl": "isIndexedOnDisk",
+    "rules": [
+      "Coordinates.an_incomplete_span_is_not_an_absent_one"
+    ],
+    "hash": "63c7be9bdf3b5916",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/snapshots.go",
+    "decl": "keepUnindexedlyCovered",
+    "rules": [
+      "Coordinates.an_incomplete_span_is_not_an_absent_one"
+    ],
+    "hash": "bb88e0d89ba2ee01",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/snapshots.go",
     "decl": "truncateAtGap",
     "rules": [
       "Coordinates.an_island_below_the_floor_does_not_displace_the_run",

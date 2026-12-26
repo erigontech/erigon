@@ -637,8 +637,8 @@ type BaseRoSnapshots struct {
 	producerMarks atomic.Pointer[ProducerMarks]
 	operators     map[snaptype.Enum]*retireOperators
 	alignMin      bool // do we want to align all visible segments to the minimum available
-	// keepUnindexedlyCovered opts RemoveOverlaps into refusing to unlink a subset whose only
-	// covering superset has no index. EL relies on the plain behaviour; caplin state does not.
+	// keepUnindexedlyCovered opts RemoveOverlaps into refusing to unlink a subset whose
+	// only covering superset has no index, which buildVisibleSegments cannot read.
 	keepUnindexedlyCovered bool
 	anchoredAtLowestDirty  []snaptype.Enum
 
@@ -1360,6 +1360,13 @@ func (s *BaseRoSnapshots) WalkDirtySegments(segtype snaptype.Enum, f func(*Dirty
 		}
 		return true
 	})
+}
+
+// KeepUnindexedlyCovered makes RemoveOverlaps hold a subset back while its only
+// cover has no index. Without it the merge unlinks what it covers before the
+// cover can be read, and the range is served by nothing in between.
+func (s *BaseRoSnapshots) KeepUnindexedlyCovered() {
+	s.keepUnindexedlyCovered = true
 }
 
 func (s *BaseRoSnapshots) AnchorVisibleAtLowestDirty(segtype snaptype.Enum) {

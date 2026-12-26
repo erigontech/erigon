@@ -32,6 +32,7 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Coordinates_an_incomplete_span_is_not_an_absent_one
 var _ = traced.Coordinates_an_island_below_the_floor_does_not_displace_the_run
 var _ = traced.Coordinates_atOrAbove
 var _ = traced.Coordinates_prefixFrom
@@ -82,6 +83,9 @@ var _ = canonicalName
 // Coordinates.an_island_below_the_floor_does_not_displace_the_run, Coordinates.atOrAbove, Coordinates.prefixFrom, Coordinates.publishedRun
 var _ = completeFrom
 
+// Coordinates.an_incomplete_span_is_not_an_absent_one
+var _ = isIndexedOnDisk
+
 // Retention.Spelling, Retention.a_decision_that_reads_the_spelling_is_not_about_the_member, Retention.decidesByMember, Retention.refusing_one_member_of_a_run_holes_it
 var _ = isStateHistory
 
@@ -90,6 +94,9 @@ var _ = isStateHistoryRel
 
 // Retention.Spelling, Retention.a_decision_that_reads_the_spelling_is_not_about_the_member, Retention.decidesByMember, Retention.refusing_one_member_of_a_run_holes_it
 var _ = isStateSnapshot
+
+// Coordinates.an_incomplete_span_is_not_an_absent_one
+var _ = keepUnindexedlyCovered
 
 // Coordinates.an_island_below_the_floor_does_not_displace_the_run, Coordinates.atOrAbove, Coordinates.prefixFrom, Coordinates.publishedRun
 var _ = truncateAtGap

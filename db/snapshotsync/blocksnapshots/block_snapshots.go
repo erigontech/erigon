@@ -34,7 +34,9 @@ type RoSnapshots struct {
 //   - gaps are not allowed
 //   - segment have [from:to) semantic
 func NewRoSnapshots(cfg ethconfig.BlocksFreezing, snapDir string, logger log.Logger) *RoSnapshots {
-	return &RoSnapshots{*snapshotsync.NewBaseRoSnapshots(cfg, snapDir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)}
+	s := &RoSnapshots{*snapshotsync.NewBaseRoSnapshots(cfg, snapDir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)}
+	s.KeepUnindexedlyCovered()
+	return s
 }
 
 type View struct {

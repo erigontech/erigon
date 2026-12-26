@@ -1521,6 +1521,40 @@ var SnapshotsyncCompleteFrom = Translation{
 	},
 }
 
+// SnapshotsyncIsIndexedOnDisk is the recorded translation of one rule into
+// db/snapshotsync/snapshots.go, isIndexedOnDisk.
+//
+// Rules carried:
+//   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 63c7be9bdf3b5916; a test runs it.
+var SnapshotsyncIsIndexedOnDisk = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "isIndexedOnDisk",
+	Hash:     "63c7be9bdf3b5916",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_incomplete_span_is_not_an_absent_one,
+	},
+}
+
+// SnapshotsyncKeepUnindexedlyCovered is the recorded translation of one
+// rule into db/snapshotsync/snapshots.go, keepUnindexedlyCovered.
+//
+// Rules carried:
+//   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash bb88e0d89ba2ee01; a test runs it.
+var SnapshotsyncKeepUnindexedlyCovered = Translation{
+	File:     "db/snapshotsync/snapshots.go",
+	Decl:     "keepUnindexedlyCovered",
+	Hash:     "bb88e0d89ba2ee01",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_incomplete_span_is_not_an_absent_one,
+	},
+}
+
 // SnapshotsyncTruncateAtGap is the recorded translation of 4 rules into
 // db/snapshotsync/snapshots.go, truncateAtGap.
 //
