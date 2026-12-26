@@ -230,7 +230,7 @@ func (budget *blockAccessListDecodeBudget) takeItem() error {
 		return nil
 	}
 	if budget.remaining == 0 {
-		return fmt.Errorf("%w: block access list too large", ErrInvalidBlockAccessList)
+		return ErrBlockAccessListTooLarge
 	}
 	budget.remaining--
 	return nil
@@ -803,6 +803,9 @@ func encodingSizeHashList(hashes []common.Hash) int {
 
 // ErrInvalidBlockAccessList marks a well-formed but semantically invalid block access list.
 var ErrInvalidBlockAccessList = errors.New("invalid block access list")
+
+// ErrBlockAccessListTooLarge marks a block access list with more items than its block gas limit allows.
+var ErrBlockAccessListTooLarge = fmt.Errorf("%w: block access list too large", ErrInvalidBlockAccessList)
 
 func decodeBlockAccessList(out *BlockAccessList, s *rlp.Stream, budget *blockAccessListDecodeBudget) error {
 	size, err := s.List()
