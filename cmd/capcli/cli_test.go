@@ -337,7 +337,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 	type commandCase struct {
 		name          string
 		wantErr       bool
-		needSalt      bool
 		needBeaconSeg bool
 		needBlobSeg   bool
 		needStateSeg  bool
@@ -351,8 +350,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 	cases := []commandCase{
 		{
-			name:     "DumpSnapshots",
-			needSalt: true,
+			name: "DumpSnapshots",
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpSnapshots{
 					chainCfg:     chainCfg{Chain: networkname.Mainnet},
@@ -428,7 +426,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:          "DumpBlobsSnapshots",
-			needSalt:      true,
 			needBeaconSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpBlobsSnapshots{
@@ -476,7 +473,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:         "DumpStateSnapshots",
-			needSalt:     true,
 			needStateSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpStateSnapshots{
@@ -495,10 +491,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 			defer cancel()
 
 			dirs := datadir.New(t.TempDir())
-			if tc.needSalt {
-				_, err := snaptype.LoadSalt(dirs.Snap, true, log.New())
-				require.NoError(t, err)
-			}
 			if tc.needBeaconSeg {
 				writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, dummyWord)
 			}

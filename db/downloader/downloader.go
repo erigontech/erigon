@@ -451,7 +451,6 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 			return nil
 		}
 		if isPrivate(name) {
-			d.dropTorrent(name)
 			return nil
 		}
 		t, complete, new, err := d.addTorrentIfComplete(name)
@@ -1166,9 +1165,6 @@ func (d *Downloader) testStartSingleDownloadNoWait(
 	return err
 }
 
-// Moves data aside so a download can't reuse it. Only legal while the initial download is
-// incomplete: after that the local files are what this node built or restored, and nothing may
-// remove them.
 func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
 	complete, err := d.initialDownloadComplete()
 	if err != nil {
@@ -1181,6 +1177,10 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// Torrent in use, bad idea to proceed. This shouldn't happen since we should have found
 	// the existing name earlier.
 	panicif.True(ok)
+	return d.moveDataAside(name, preverifiedInfoHash)
+}
+
+func (d *Downloader) moveDataAside(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
 	// Ensure the data isn't reused. We're presuming the storage in use, but we can't afford
 	// to wait until another torrent is fetched, and then we mistake a non-partial file with
 	// the correct size as being complete.
@@ -1293,13 +1293,15 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	err error,
 ) {
 	if isPrivate(name) {
-		data := name
-		if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
-			data = base + ".seg"
-		}
-		keptLocal, err = d.snapshotDataExists(data)
+		data := beaconSegmentName(name)
+		keptLocal, err = existsInAnyVersion(d.filePathForName(data))
 		if err != nil || keptLocal {
 			return
+		}
+		if data != name {
+			if err = d.moveDataAside(name, preverifiedInfoHash); err != nil {
+				return
+			}
 		}
 	}
 	var download bool
@@ -1438,9 +1440,6 @@ func (d *Downloader) addedFirstDownloader(
 	name string,
 	infoHash metainfo.Hash,
 ) (afterAdd func()) {
-	// Try the webseeds for the metainfo that wasn't on disk. Nothing here relies on the data having
-	// been moved aside: after the initial download it never is, and the client completes the file
-	// by length.
 	if !localMetainfo.Ok {
 		// Yes I mean for this error to be scoped here.
 		err := d.fetchMetainfoFromWebseeds(ctx, name, infoHash)
@@ -1718,9 +1717,7 @@ func SeedableFiles(dirs datadir.Dirs, chainName string, all bool) ([]string, err
 		}
 	}
 
-	res := slices.Concat(files, l1, l2, l3, l4, l5)
-	res = slices.DeleteFunc(res, isPrivate)
-	return res, nil
+	return slices.DeleteFunc(slices.Concat(files, l1, l2, l3, l4, l5), isPrivate), nil
 }
 
 func (d *Downloader) Close() {
@@ -1799,6 +1796,37 @@ func NamesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 	return false
 }
 
+func beaconSegmentName(name string) string {
+	if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
+		return base + ".seg"
+	}
+	return name
+}
+
+func existsInAnyVersion(path string) (bool, error) {
+	want, _, ok := snaptype.ParseFileName("", filepath.Base(path))
+	if !ok {
+		return dir.FileExist(path)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		file, _, ok := snaptype.ParseFileName("", entry.Name())
+		if !ok || file.Ext != ".seg" || file.Type == nil {
+			continue
+		}
+		if file.From == want.From && file.To == want.To && want.Type != nil && file.Type.Enum() == want.Type.Enum() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (_ storage.TorrentImpl, err error) {
 	defer func() {
 		if err != nil {
@@ -1829,9 +1857,8 @@ func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Inf
 		if err != nil {
 			return storage.TorrentImpl{}, err
 		}
-		own := p == filepath.Join(s.dir, s.name)
-		if base, isIndex := strings.CutSuffix(p, ".idx"); isIndex && exists == own {
-			if exists, err = dir.FileExist(base + ".seg"); err != nil {
+		if !exists && p != filepath.Join(s.dir, s.name) {
+			if exists, err = existsInAnyVersion(beaconSegmentName(p)); err != nil {
 				return storage.TorrentImpl{}, err
 			}
 		}

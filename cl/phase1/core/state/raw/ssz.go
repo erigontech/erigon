@@ -240,8 +240,6 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
-	b.validatorPQPositions = nil
-	b.validatorPQRemoved = false
 	if b.version.IsHezeLineage() {
 		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
 		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)

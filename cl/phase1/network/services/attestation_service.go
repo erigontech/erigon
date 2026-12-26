@@ -177,10 +177,11 @@ func attestationSignatureData(
 	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// Committee members are active, so their indices were created before the finalized checkpoint and the head state has the same keys.
 		var err error
-		pubKey, err = headState.ValidatorPublicKey(int(validatorIndex))
+		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
 			return fmt.Errorf("unable to get public key: %w", err)
 		}
+		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())
 		if err != nil {
 			return fmt.Errorf("unable to get the domain: %w", err)
@@ -378,6 +379,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	// (a client MAY queue attestations for processing once block is retrieved).
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	if !ok {
+		// [REJECT] The block being voted for passes validation.
+		if s.forkchoiceStore.FailedStateTransition(root) {
+			return fmt.Errorf("block %v failed validation", root)
+		}
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
 				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {

@@ -235,37 +235,39 @@ func TestStartFetchingBlocksMissedByGossipKeepsAnUnfetchedWindow(t *testing.T) {
 }
 
 func TestStartFetchingBlocksMissedByGossipReturnsAfterCancelWithoutErrorReader(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SecondsPerSlot = 1
-	sentinel := &failingRequestSentinel{}
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
-	cfg := &Cfg{
-		beaconCfg:  &beaconCfg,
-		ethClock:   clock,
-		forkChoice: &forkchoice.ForkChoiceStore{},
-		rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
-	errCh := make(chan error)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, errCh)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		sentinel := &failingRequestSentinel{}
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+		errCh := make(chan error)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, errCh)
+		}()
 
-	// Cancel only after a request has failed; cancelling during the initial wait returns before the error send.
-	require.Eventually(t, func() bool {
-		return sentinel.calls.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond)
-	cancel()
+		// Cancel only after a request has failed; cancelling during the initial wait returns before the error send.
+		require.Eventually(t, func() bool {
+			return sentinel.calls.Load() > 0
+		}, 5*time.Second, 10*time.Millisecond)
+		cancel()
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fetch goroutine did not return after cancellation")
-	}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fetch goroutine did not return after cancellation")
+		}
+	})
 }
 
 // ChainTipSync can wait a slot or longer for the next block, and validators attest to the head the beacon API serves

@@ -110,11 +110,11 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
 		log.Debug("block below anchor slot", "slot", block.Slot, "hash", blockRoot)
-		f.badBlocks.Store(blockRoot, block.Slot)
+		f.badBlocks.Store(blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(blockRoot, block.Slot)
+		f.badBlocks.Store(blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 
@@ -311,7 +311,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 		return nil, PreValidated, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(s.blockRoot, block.Slot)
+		f.badBlocks.Store(s.blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 
@@ -322,7 +322,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 	if s.transitionErr != nil {
 		f.blocks.Delete(s.blockRoot)
 		if !errors.Is(s.transitionErr, eth2.ErrInvalidBlockSignature) {
-			f.badBlocks.Store(s.blockRoot, block.Slot)
+			f.badBlocks.Store(s.blockRoot, badBlock{slot: block.Slot, failedTransition: true})
 		}
 		return nil, InvalidBlock, s.transitionErr
 	}
