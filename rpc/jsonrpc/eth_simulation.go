@@ -267,7 +267,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 				if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
 					return nil, err
 				}
-				return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+				return api.getLogsV3(ctx, nil, tx, from, to, crit, 0, 0)
 			},
 			SystemCall: func(number uint64) protocolrules.SystemCall {
 				return func(contract accounts.Address, data []byte) ([]byte, error) {
