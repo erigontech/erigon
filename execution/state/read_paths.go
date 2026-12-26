@@ -288,7 +288,12 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			return
 		}
 	}
+	readUnrecorded(s, addr, path, key, commited, skipStorage, r)
+}
 
+// readUnrecorded is readCore for a cell the caller already found in neither the write set
+// nor (warm) the read set.
+func readUnrecorded(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	destructed, sdRes, ok := s.readSelfDestructMemo(addr)
 	// An in-flight self-destruct may burn a field whose own cell already reads as Done.
 	if ok && sdRes.Status() == MVReadResultDependency {
@@ -1422,7 +1427,7 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 		return tr.Val, tr.Source, tr.Version, true, nil
 	}
 	var r readPathResult
-	readCore(s, addr, StoragePath, key, false, false, &r)
+	readUnrecorded(s, addr, StoragePath, key, false, false, &r)
 	if r.err != nil {
 		return uint256.Int{}, r.source, r.version, false, r.err
 	}
