@@ -144,6 +144,10 @@ func pumpStreamLoop[TMessage any](
 		return err
 	}
 
+	// Clear stream-specific state before reconnecting, including on an observer panic.
+	if lifecycle, ok := stream.(interface{ OnStreamEnd() }); ok {
+		defer lifecycle.OnStreamEnd()
+	}
 	for ctx.Err() == nil {
 		req := messageFactory()
 		err := stream.RecvMsg(req)

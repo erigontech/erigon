@@ -218,13 +218,7 @@ type peerEventStream struct {
 	onEnd func()
 }
 
-func (s *peerEventStream) RecvMsg(msg any) error {
-	err := s.ClientStream.RecvMsg(msg)
-	if err != nil {
-		s.onEnd()
-	}
-	return err
-}
+func (s *peerEventStream) OnStreamEnd() { s.onEnd() }
 
 func (ml *MessageListener) listenPeerEvents(ctx context.Context, suffix string, onEnd func(), handler func(*sentryproto.PeerEvent) error) {
 	streamFactory := func(ctx context.Context, sentryClient sentryproto.SentryClient) (grpc.ClientStream, error) {

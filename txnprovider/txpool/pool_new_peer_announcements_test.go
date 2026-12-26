@@ -531,7 +531,7 @@ func TestPeerStreamRestartClearsOnlyItsOwnRetries(t *testing.T) {
 	for _, p := range []pendingFetch{f.pending[0], f.waiting[0]} {
 		r, ok := f.requested.Get(p.hash[:])
 		require.True(t, ok)
-		f.addAlternate(r, lost) // buffered before the missing disconnect
+		f.rememberAnnouncer(r, lost, p.hash[:]) // buffered before the missing disconnect
 		require.Equal(t, []fetchPeer{other}, r.alternates)
 	}
 	replay, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
@@ -545,8 +545,8 @@ func TestPeerStreamRestartClearsOnlyItsOwnRetries(t *testing.T) {
 	f.wg.Wait()
 	require.Equal(t, 2, waitingPeers(pool))
 	r, _ := f.requested.Get(f.pending[0].hash[:])
-	f.addAlternate(r, reconnected)
-	f.addAlternate(r, lost)
+	f.rememberAnnouncer(r, reconnected, f.pending[0].hash[:])
+	f.rememberAnnouncer(r, lost, f.pending[0].hash[:])
 	require.Equal(t, []fetchPeer{other, reconnected}, r.alternates)
 	replay.Close()
 	require.ErrorIs(t, <-done, io.EOF)

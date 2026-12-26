@@ -47,6 +47,20 @@ import (
 )
 
 func TestPeerTrackerStreamOverflowReplay(t *testing.T) {
+	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
+		first.Err(status.Error(codes.ResourceExhausted, "peer event queue overflow"))
+	})
+}
+
+func TestPeerTrackerStreamObserverPanic(t *testing.T) {
+	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
+		// A malformed event reaches the observer without a peer ID.
+		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect}))
+	})
+}
+
+func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS[*sentryproto.PeerEvent])) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		test := newMessageListenerTest(t)
 		defer test.ctxCancel()
@@ -66,7 +80,7 @@ func TestPeerTrackerStreamOverflowReplay(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, tracker.ListPeers(), 2)
 		tracker.BlockNumMissing(keep, 100)
-		first.Err(status.Error(codes.ResourceExhausted, "peer event queue overflow"))
+		end(first)
 		synctest.Wait()
 		require.Empty(t, tracker.ListPeers())
 		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))

@@ -154,16 +154,27 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
+func (psp *peerSyncProgress) hasMissingRange() bool {
+	return psp.minMissingBlockNum != 0 && !psp.minMissingBlockNumTsExpired() || !psp.maxMissingBALNumTsExpired()
+}
+
 // Only replayed peers become eligible again. A replay may itself be
 // interrupted, so keep progress up to the largest observed live set.
 func (pt *PeerTracker) resetPeers() {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
+	limit := max(len(pt.peerSyncProgresses), len(pt.previousProgress))
+	// A newly replayed peer with no progress must not displace a missing range.
+	for id, progress := range pt.peerSyncProgresses {
+		if !progress.hasMissingRange() {
+			delete(pt.peerSyncProgresses, id)
+		}
+	}
 	for id, progress := range pt.previousProgress {
-		if len(pt.peerSyncProgresses) >= len(pt.previousProgress) {
+		if len(pt.peerSyncProgresses) >= limit {
 			break
 		}
-		if _, live := pt.peerSyncProgresses[id]; !live {
+		if _, live := pt.peerSyncProgresses[id]; !live && progress.hasMissingRange() {
 			pt.peerSyncProgresses[id] = progress
 		}
 	}
