@@ -104,7 +104,6 @@ func newVerifyingPackingFixture(t *testing.T) *verifyingPackingFixture {
 		validator.SetPublicKey([48]byte(bls.CompressPublicKey(f.keys[index/packingCommitteeSize][index%packingCommitteeSize].PublicKey())))
 		return validator.View(), nil
 	}).AnyTimes()
-	f.state.EXPECT().ValidatorLength().Return(2 * packingCommitteeSize).AnyTimes()
 	f.state.EXPECT().GetDomain(f.cfg.DomainBeaconAttester, gomock.Any()).Return(f.domain, nil).AnyTimes()
 	f.state.EXPECT().BaseRewardPerIncrement().Return(uint64(1000)).AnyTimes()
 	f.state.EXPECT().GetAttestationParticipationFlagIndicies(gomock.Any(), gomock.Any(), gomock.Any(), false).Return([]uint8{0, 1, 2}, nil).AnyTimes()

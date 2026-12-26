@@ -36,17 +36,6 @@ func TestIsValidIndexedAttestationRejectsOversizedGloasIndicesBeforeLookup(t *te
 	require.ErrorContains(t, err, "too many attesting indices")
 }
 
-func TestValidateIndexedAttestationRejectsUnknownValidatorBeforeIzar(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	s := New(&cfg)
-	s.SetVersion(clparams.HezeVersion)
-	require.NoError(t, s.AddValidator(solid.NewValidator(), 0))
-	attestation := cltypes.NewIndexedAttestationWithConfig(clparams.HezeVersion, &cfg)
-	attestation.AttestingIndices = solid.NewRawUint64List(2, []uint64{0, 1})
-
-	require.ErrorContains(t, ValidateIndexedAttestation(s, attestation), "attesting index 1 is out of range")
-}
-
 func TestValidateIndexedAttestationIndicesSaturatesConfigLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxValidatorsPerCommittee = 1 << 63

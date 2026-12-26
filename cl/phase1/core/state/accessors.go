@@ -178,39 +178,28 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 	return
 }
 
-func ValidateIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) error {
-	inds := att.AttestingIndices
-	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
-		return err
-	}
-	if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
-		return fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
-	}
-	if b.Version() < clparams.IzarVersion {
-		return nil
-	}
-	if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
-		got := 0
-		if att.XMSSSignatures != nil {
-			got = att.XMSSSignatures.Len()
-		}
-		return fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
-	}
-	return nil
-}
-
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
 	valid, _, _, err := IsValidIndexedAttestationWithStats(b, att)
 	return valid, err
 }
 
 func IsValidIndexedAttestationWithStats(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (valid bool, fresh, cacheHits uint64, err error) {
-	if err := ValidateIndexedAttestation(b, att); err != nil {
+	inds := att.AttestingIndices
+	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
 		return false, 0, 0, err
 	}
-	inds := att.AttestingIndices
 
 	if b.Version() >= clparams.IzarVersion {
+		if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
+			return false, 0, 0, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+		}
+		if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
+			got := 0
+			if att.XMSSSignatures != nil {
+				got = att.XMSSSignatures.Len()
+			}
+			return false, 0, 0, fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
+		}
 		domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
 		if err != nil {
 			return false, 0, 0, fmt.Errorf("unable to get the domain: %w", err)

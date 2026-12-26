@@ -293,43 +293,34 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) error {
 	signedBid := body.GetSignedExecutionPayloadBid()
 	if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
-		if err := VerifyPQBidSignature(s, signedBid); err != nil {
+		_, signingRoot, pubkey, err := state.ExecutionPayloadBidSignatureSet(s, signedBid)
+		if err != nil {
 			return err
 		}
+		if err := pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedBid.XMSSSignature); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidExecutionPayloadBid, err)
+		}
 	}
-	return forEachProcess(s, body.GetProposerSlashings(), VerifyPQProposerSlashingSignatures)
-}
-
-func VerifyPQBidSignature(s abstract.BeaconState, signedBid *cltypes.SignedExecutionPayloadBid) error {
-	_, signingRoot, pubkey, err := state.ExecutionPayloadBidSignatureSet(s, signedBid)
-	if err != nil {
-		return err
-	}
-	if err := pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedBid.XMSSSignature); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidExecutionPayloadBid, err)
-	}
-	return nil
-}
-
-func VerifyPQProposerSlashingSignatures(s abstract.BeaconState, slashing *cltypes.ProposerSlashing) error {
-	proposer, err := s.ValidatorForValidatorIndex(int(slashing.Header1.Header.ProposerIndex))
-	if err != nil {
-		return err
-	}
-	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
-		domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconProposer, state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot))
+	return solid.RangeErr[*cltypes.ProposerSlashing](body.GetProposerSlashings(), func(_ int, slashing *cltypes.ProposerSlashing, _ int) error {
+		proposer, err := s.ValidatorForValidatorIndex(int(slashing.Header1.Header.ProposerIndex))
 		if err != nil {
-			return fmt.Errorf("unable to get domain: %w", err)
+			return err
 		}
-		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
-		if err != nil {
-			return fmt.Errorf("unable to compute signing root: %w", err)
+		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
+			domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconProposer, state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot))
+			if err != nil {
+				return fmt.Errorf("unable to get domain: %w", err)
+			}
+			signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+			if err != nil {
+				return fmt.Errorf("unable to compute signing root: %w", err)
+			}
+			if err := pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature); err != nil {
+				return fmt.Errorf("proposer slashing: %w", err)
+			}
 		}
-		if err := pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature); err != nil {
-			return fmt.Errorf("proposer slashing: %w", err)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {

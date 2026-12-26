@@ -17,7 +17,6 @@
 package consensus_tests
 
 import (
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -26,13 +25,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
@@ -75,70 +72,6 @@ func transitionStateWithPrecomputedCheck(t *testing.T, impl machine.Interface, b
 	return transitionErr
 }
 
-const blsSettingIgnored = 2
-
-type unsignedMachine struct{ eth2.Impl }
-
-func (*unsignedMachine) VerifyBlockSignature(abstract.BeaconState, *cltypes.SignedBeaconBlock) error {
-	return nil
-}
-
-func (*unsignedMachine) ProcessAttestations(s abstract.BeaconState, attestations *solid.ListSSZ[*solid.Attestation], parentSlot uint64) error {
-	if err := new(eth2.Impl).ProcessAttestations(s, attestations, parentSlot); err != nil {
-		return err
-	}
-	return solid.RangeErr(attestations, func(_ int, att *solid.Attestation, _ int) error {
-		indices, err := s.GetAttestingIndicies(att, true)
-		if err != nil {
-			return err
-		}
-		return state.ValidateIndexedAttestation(s, state.GetIndexedAttestation(att, indices))
-	})
-}
-
-func (*unsignedMachine) ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.SyncAggregate) error {
-	return new(eth2.Impl).ProcessSyncAggregate(s, sync)
-}
-
-func (*unsignedMachine) ProcessBlsToExecutionChange(s abstract.BeaconState, change *cltypes.SignedBLSToExecutionChange) error {
-	return new(eth2.Impl).ProcessBlsToExecutionChange(s, change)
-}
-
-func (m *unsignedMachine) ProcessAttesterSlashing(s abstract.BeaconState, slashing *cltypes.AttesterSlashing) error {
-	if !cltypes.IsSlashableAttestationData(slashing.Attestation_1.Data, slashing.Attestation_2.Data) {
-		return errors.New("attestation data not slashable")
-	}
-	for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
-		if err := state.ValidateIndexedAttestation(s, att); err != nil {
-			return err
-		}
-	}
-	return m.SlashAttesters(s, slashing)
-}
-
-var unsignedValidatingMachine = &unsignedMachine{eth2.Impl{FullValidation: true}}
-
-func machineForCase(root fs.FS, c spectest.TestCase) (machine.Interface, error) {
-	var meta struct {
-		BlsSetting int `yaml:"bls_setting"`
-	}
-	if err := spectest.ReadMeta(root, "meta.yaml", &meta); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	if meta.BlsSetting == blsSettingIgnored {
-		return unsignedValidatingMachine, nil
-	}
-	return c.Machine, nil
-}
-
-func transitionStateForBlsSetting(t *testing.T, impl machine.Interface, beaconState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock, blsSetting int) error {
-	t.Helper()
-	if blsSetting == blsSettingIgnored {
-		return machine.TransitionStateForReplay(unsignedValidatingMachine, beaconState, block)
-	}
-	return transitionStateWithPrecomputedCheck(t, impl, beaconState, block)
-}
-
 func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
 	var meta struct {
 		PostFork   string `yaml:"post_fork"`
@@ -175,6 +108,10 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 	case clparams.IzarVersion:
 		startState.BeaconConfig().IzarForkEpoch = meta.ForkEpoch
 	}
+	impl := c.Machine
+	if meta.BlsSetting == 2 {
+		impl = transition.DefaultMachine
+	}
 	startSlot := startState.Slot()
 	blockIndex := 0
 	var transitionErr error
@@ -194,7 +131,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 			break
 		}
 		blockIndex++
-		transitionErr = transitionStateForBlsSetting(t, c.Machine, startState, block, meta.BlsSetting)
+		transitionErr = transitionStateWithPrecomputedCheck(t, impl, startState, block)
 		if transitionErr != nil {
 			if !expectedError {
 				return fmt.Errorf("cannot transition state: %w. slot=%d. start_slot=%d", transitionErr, block.Block.Slot, startSlot)
