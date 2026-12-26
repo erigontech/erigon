@@ -172,10 +172,8 @@ func (emptyBlobStore) ReadBlobSidecars(context.Context, uint64, common.Hash) ([]
 }
 
 func (b *BlobArchiveStoreFill) fill(ctx context.Context, db kv.RoDB, blocks freezeblocks.BeaconSnapshotReader, store blob_storage.BlobStorage, frozenBlobs uint64) error {
-	// The API serves slots below the frontier from blob segments, so a store write there would
-	// never be read.
 	if b.FromSlot < frozenBlobs {
-		return fmt.Errorf("slots below %d are served from blob segments, which this command does not repair; use --from-slot=%d or later", frozenBlobs, frozenBlobs)
+		return fmt.Errorf("this command does not repair slots below %d, the end of the last blob segment; use --from-slot=%d or later", frozenBlobs, frozenBlobs)
 	}
 	if err := db.View(ctx, func(tx kv.Tx) error { return checkRangeIndexed(ctx, tx, b.FromSlot, b.ToSlot) }); err != nil {
 		return err

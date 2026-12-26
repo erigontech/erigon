@@ -21,6 +21,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/sentinel/handlers"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 type SentinelConfig struct {
@@ -34,4 +35,5 @@ type SentinelConfig struct {
 	SubscribeAllTopics bool // Capture all topics
 	ActiveIndicies     uint64
 	EnvelopeRebuilder  handlers.EnvelopeRebuilder
+	BlobSegments       freezeblocks.BlobSegmentReader
 }

@@ -1207,9 +1207,6 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	return err
 }
 
-// storeCheckFloor is the lowest slot the store check scans. Below the frozen blob frontier the API
-// serves sidecars from segments and the store holds none by design, so a slot there could only be
-// reported as a false mismatch, and --remove-mismatched would delete what the store holds.
 func storeCheckFloor(beaconConfig *clparams.BeaconChainConfig, frozenBlobs uint64) uint64 {
 	return max(beaconConfig.DenebForkEpoch*beaconConfig.SlotsPerEpoch, frozenBlobs)
 }

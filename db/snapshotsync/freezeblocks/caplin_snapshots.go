@@ -632,8 +632,26 @@ func (s *CaplinSnapshots) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar,
 	return sidecars, nil
 }
 
-// FrozenBlobs is exclusive - the first slot NOT frozen - because its consumers compare
-// with `slot < FrozenBlobs()` and resume dumping at it. Do not swap in a To-1 accessor.
+type BlobSegmentReader interface {
+	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
+}
+
+func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) (sidecars []*cltypes.BlobSidecar, decoded bool, err error) {
+	if segments == nil {
+		return nil, false, nil
+	}
+	sidecars, err = segments.ReadBlobSidecars(slot)
+	if err != nil || len(sidecars) == 0 {
+		return nil, false, err
+	}
+	root, err := sidecars[0].SignedBlockHeader.Header.HashSSZ()
+	if err != nil || root != blockRoot {
+		return nil, true, err
+	}
+	return sidecars, true, nil
+}
+
+// Do not swap in a To-1 accessor.
 func (s *CaplinSnapshots) FrozenBlobs() uint64 {
 	if s.beaconCfg.DenebForkEpoch == math.MaxUint64 {
 		return 0

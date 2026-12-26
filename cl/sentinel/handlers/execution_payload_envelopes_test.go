@@ -424,7 +424,7 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -614,7 +614,7 @@ func TestExecutionPayloadEnvelopesByRootHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -734,7 +734,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMissingCanonicalEnvelope(t *test
 	rebuilder := &testEnvelopeRebuilder{envelopes: map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{root: envelope}}
 	fcMock := mock_services.NewForkChoiceStorageMock(t)
 	fcMock.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, rebuilder)
 
 	roots := solid.NewHashList(int(beaconCfg.MaxRequestPayloads))
 	roots.Append(root)
@@ -817,7 +817,7 @@ func TestExecutionPayloadEnvelopesByRootServesStoredEnvelopesBeforeRebuilds(t *t
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.SetEnvelope(roots.Get(1), storedEnvelope)
 	rebuilder := &testEnvelopeRebuilder{err: context.DeadlineExceeded}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := newRootHandlerTestStream(roots, peer.ID("history-peer"))
 	rebuilder.onRebuild = func() { stream.expired = true }
 
@@ -849,7 +849,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildBudgetIsPerPeer(t *testing.T) {
 	storedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
 	storedEnvelope.Message.BuilderIndex = 99
 	fc.SetEnvelope(roots.Get(0), storedEnvelope)
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	run := func(peerID peer.ID) []uint64 {
 		return readEnvelopeBuilderIndices(t, newRootHandlerTestStream(roots, peerID).run(t, c), cfg)
 	}
@@ -897,7 +897,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildBudgetIgnoresCheapRejections(t *t
 	}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 
 	data := newRootHandlerTestStream(roots, peer.ID("history-peer")).run(t, c)
 	require.Equal(t, []uint64{999}, readEnvelopeBuilderIndices(t, data, cfg))
@@ -926,7 +926,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMoreThanThirtyTwoEnvelopes(t *te
 	rebuilder := &testEnvelopeRebuilder{envelopes: envelopes}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	now := time.Now()
 	c.rateLimiter.now = func() time.Time { return now }
 
@@ -966,7 +966,7 @@ func TestExecutionPayloadEnvelopesByRootContinuesAfterRebuildError(t *testing.T)
 			fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 			fc.SetEnvelope(roots.Get(1), storedEnvelope)
 			rebuilder := &testEnvelopeRebuilder{err: test.err}
-			c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+			c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 
 			data := newRootHandlerTestStream(roots, peer.ID("history-peer")).run(t, c)
 			require.Equal(t, []uint64{99}, readEnvelopeBuilderIndices(t, data, cfg))
@@ -995,7 +995,7 @@ func TestExecutionPayloadEnvelopesByRootSkipsOutsideServeWindow(t *testing.T) {
 	rebuilder := &testEnvelopeRebuilder{envelopes: map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{root: envelope}}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: currentEpoch}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	roots := solid.NewHashList(int(cfg.MaxRequestPayloads))
 	roots.Append(root)
 
@@ -1022,7 +1022,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 	fcMock.HeadSlotVal = startSlot + 2
 	fcMock.LowestAvailableSlotVal = new(uint64)
 	*fcMock.LowestAvailableSlotVal = startSlot + 2
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, rebuilder)
 
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: startSlot, Count: 2}))
@@ -1321,7 +1321,7 @@ func TestExecutionPayloadEnvelopesByRangeSkipsEmptyHistoricalPayload(t *testing.
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.HeadVal = roots[3]
 	fc.HeadSlotVal = startSlot + 3
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := &rangeHandlerTestStream{
 		envelopeHandlerStream: &envelopeHandlerStream{conn: &remotePeerConn{peerID: peer.ID("history-peer")}, protocol: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1)},
 		startSlot:             startSlot,
@@ -1385,7 +1385,7 @@ func newRangeHistoryHandler(t *testing.T, blockCount, requestCount int) (*Consen
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.HeadVal = roots[len(roots)-1]
 	fc.HeadSlotVal = startSlot + uint64(len(roots)-1)
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := &rangeHandlerTestStream{
 		envelopeHandlerStream: &envelopeHandlerStream{
 			conn:     &remotePeerConn{peerID: peer.ID("history-peer")},
@@ -1501,7 +1501,7 @@ func TestExecutionPayloadEnvelopesByRootHandler_PreGloas(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1553,7 +1553,7 @@ func TestExecutionPayloadEnvelopesByRootHandlerRejectsOverLimit(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1611,7 +1611,7 @@ func TestExecutionPayloadEnvelopesByRangeHandler_PreGloas(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1674,7 +1674,7 @@ func newRootHistoryHandler(t *testing.T) (*ConsensusHandlers, *clparams.BeaconCh
 	rebuilder := &testEnvelopeRebuilder{envelopes: envelopes}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	return c, cfg, roots, rebuilder
 }
 
@@ -1783,7 +1783,7 @@ func TestExecutionPayloadEnvelopesDecodeErrorsReturnInvalidRequest(t *testing.T)
 
 	c := NewConsensusHandlers(
 		ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil,
-		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1850,7 +1850,7 @@ func TestExecutionPayloadEnvelopesTransportAndCancelErrorsNotMappedToInvalidRequ
 
 	c := NewConsensusHandlers(
 		t.Context(), store, indiciesDB, nil, &clparams.NetworkConfig{}, nil,
-		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 
 	transportErr := errors.New("stream reset by transport")
