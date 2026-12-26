@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -41,14 +42,16 @@ import (
 )
 
 func TestRunMigrationsForDBRejectsMissingChaindataWithoutPendingMigration(t *testing.T) {
-	logger := log.New()
-	dataDir := useTestDatadir(t)
-	missingPath := filepath.Join(dataDir, "missing-chaindata")
-	markMigrationsAppliedExcept(t, dataDir, logger)
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		dataDir := useTestDatadir(t)
+		missingPath := filepath.Join(dataDir, "missing-chaindata")
+		markMigrationsAppliedExcept(t, dataDir, logger)
 
-	err := runMigrationsForDB(dbcfg.ChainDB, missingPath, logger)
-	require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
-	require.NoDirExists(t, missingPath)
+		err := runMigrationsForDB(dbcfg.ChainDB, missingPath, logger)
+		require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
+		require.NoDirExists(t, missingPath)
+	})
 }
 
 func TestRunMigrationsForDBRejectsNonChaindataWithoutPendingMigration(t *testing.T) {
@@ -67,14 +70,16 @@ func TestRunMigrationsForDBRejectsNonChaindataWithoutPendingMigration(t *testing
 }
 
 func TestRunMigrationsForDBRejectsConsensusDirectoryWithoutDatabase(t *testing.T) {
-	logger := log.New()
-	dataDir := useTestDatadir(t)
-	consensusPath := filepath.Join(dataDir, "aura")
-	require.NoError(t, os.Mkdir(consensusPath, 0o755))
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		dataDir := useTestDatadir(t)
+		consensusPath := filepath.Join(dataDir, "aura")
+		require.NoError(t, os.Mkdir(consensusPath, 0o755))
 
-	err := runMigrationsForDB(dbcfg.ConsensusDB, consensusPath, logger)
-	require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
-	require.NoFileExists(t, filepath.Join(consensusPath, "mdbx.dat"))
+		err := runMigrationsForDB(dbcfg.ConsensusDB, consensusPath, logger)
+		require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
+		require.NoFileExists(t, filepath.Join(consensusPath, "mdbx.dat"))
+	})
 }
 
 func TestRunMigrationsForDBCreatesMissingConsensusTable(t *testing.T) {
@@ -211,7 +216,9 @@ func TestMdbxCommandsReturnOpenErrors(t *testing.T) {
 		require.Error(t, fToMdbx(t.Context(), log.New(), notDir))
 	})
 	t.Run("mdbx_top_dup", func(t *testing.T) {
-		require.Error(t, mdbxTopDup(t.Context(), missing, kv.TxLookup, log.New()))
+		synctest.Test(t, func(t *testing.T) {
+			require.Error(t, mdbxTopDup(t.Context(), missing, kv.TxLookup, log.New()))
+		})
 	})
 }
 

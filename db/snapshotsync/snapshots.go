@@ -2009,6 +2009,9 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 			if segment.IsIndexed() {
 				return true
 			}
+			if t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum && hasWrongWordCount(segment) {
+				return true
+			}
 			// Skip if a merge/dump/another recovery is already building this
 			// (type, range); otherwise claim it so we don't double-build.
 			from, to := segment.From(), segment.To()

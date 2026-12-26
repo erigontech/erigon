@@ -249,6 +249,27 @@ func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 	require.Empty(t, d.deleted)
 }
 
+func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
+	donor := datadir.New(t.TempDir())
+	writeStateFiles(t, donor, 100_000, 100_000)
+	for _, snapgen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapgen=%t", snapgen), func(t *testing.T) {
+			d := &rawNameDownloader{}
+			a, dirs, to := stateMergeAntiquary(t, d, snapgen)
+			require.NoError(t, os.CopyFS(dirs.SnapCaplin, os.DirFS(donor.SnapCaplin)))
+
+			require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+
+			require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 10_000),
+				stateDownloaderNames(kv.BalancesDump, 100_000, 10_000)...), d.deleted)
+			require.ElementsMatch(t, []string{
+				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
+				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
+			}, d.seeded)
+		})
+	}
+}
+
 func TestDumpCaplinStateIfDueWritesTenThousandSlotFiles(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeStateFiles(t, dirs, 10_000, 10_000)

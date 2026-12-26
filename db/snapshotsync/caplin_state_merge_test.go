@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -35,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -59,7 +61,7 @@ func writeStateRanges(t *testing.T, dirs datadir.Dirs, table string, width uint6
 	t.Helper()
 	for i := 1; i < len(bounds); i++ {
 		for from := bounds[i-1]; from < bounds[i]; from += width {
-			require.NoError(t, dumpCaplinState(t.Context(), table, mergeTestGetters[table], from, from+width, 0, dirs, 1, log.LvlDebug, log.New(), false))
+			require.NoError(t, dumpCaplinState(t.Context(), table, mergeTestGetters[table], from, from+width, 0, dirs, 1, log.LvlDebug, log.New(), false, nil))
 		}
 	}
 }
@@ -103,24 +105,113 @@ func stateDownloaderKeys(t *testing.T, dirs datadir.Dirs, table string) (keys []
 	return keys
 }
 
-func writeShortBlockRootFile(t *testing.T, dirs datadir.Dirs) {
+func writeBlockRootWords(t *testing.T, dirs datadir.Dirs, path string, from, to uint64) {
 	t.Helper()
-	f, _, ok := snaptype.ParseFileName(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+".seg")
-	require.True(t, ok)
-	compressor, err := seg.NewCompressor(t.Context(), "short", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	compressor, err := seg.NewCompressor(t.Context(), "roots", path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
 	require.NoError(t, err)
 	defer compressor.Close()
-	for slot := range uint64(9_999) {
+	for slot := from; slot < to; slot++ {
 		_, root, err := slotRootGetter(slot)
 		require.NoError(t, err)
 		require.NoError(t, compressor.AddUncompressedWord(root))
 	}
 	require.NoError(t, compressor.Compress())
+}
+
+func writeShortBlockRootFile(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
+	f, _, ok := snaptype.ParseFileName(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+".seg")
+	require.True(t, ok)
+	writeBlockRootWords(t, dirs, f.Path, 0, 9_999)
 	require.NoError(t, simpleIdx(t.Context(), f, 0, nil, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
 func firstMergedStateFile(dirs datadir.Dirs, table string) string {
 	return filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+table+".seg")
+}
+
+func openBlockRootsWithUnindexedOutput(t *testing.T, dirs datadir.Dirs, firstSlot uint64) *CaplinStateSnapshots {
+	t.Helper()
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 50_000).Path, 0, 50_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 50_000, 100_000)
+	writeBlockRootWords(t, dirs, firstMergedStateFile(dirs, kv.BlockRoot), firstSlot, 100_000)
+	noRow := func(uint64) ([]byte, []byte, error) { return nil, nil, nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: noRow}}
+	return openTestCaplinStateSnapshotsWithTypes(t, dirs, types, log.New())
+}
+
+func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"delete succeeds", nil},
+		{"delete fails", errors.New("delete failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := newMergeTestDirs(t)
+			s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
+			dumpAndReopen(t, s, dirs, 100_000, 10_000)
+			require.NoError(t, s.RemoveOverlaps(nil))
+			short, ok := FindOpenSegment(s.dirty[snaptype.BlockRoot.Enum()], filepath.Base(firstMergedStateFile(dirs, kv.BlockRoot)))
+			require.True(t, ok)
+
+			err := s.MergeCaplinState(t.Context(), nil, func(context.Context, []string) error { return tc.err })
+			require.ErrorIs(t, err, tc.err)
+			if short.Decompressor != nil {
+				t.Error("short output is still open")
+			}
+			require.NoError(t, s.OpenFolder())
+			require.NoError(t, s.RemoveOverlaps(nil))
+			require.Equal(t, []Range{{0, 100_000}}, s.visibleRangesForType(kv.BlockRoot))
+			requireStateRows(t, s, kv.BlockRoot, 0, 1, 1)
+		})
+	}
+}
+
+func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 200_000)
+	s := openBlockRootsWithUnindexedOutput(t, dirs, 0)
+	wide := firstMergedStateFile(dirs, kv.BlockRoot)
+	builds := 0
+	s.SetIndexBuilder(snaptype.BlockRoot, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, salt uint32, cfg *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
+		if info.Path == wide {
+			builds++
+			return errors.New("cannot index wide file")
+		}
+		return simpleIdx(ctx, info, salt, cfg, tmpDir, p, lvl, logger)
+	}))
+	dumpAndReopen(t, s, dirs, 200_000, 10_000)
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.Equal(t, 1, builds)
+	require.FileExists(t, wide)
+
+	err := s.MergeCaplinState(t.Context(), nil, nil)
+	assert.FileExists(t, wide)
+	assert.Equal(t, 1, builds)
+	require.NoError(t, err)
+	require.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}, {100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+}
+
+func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
+	require.NoError(t, s.RemoveOverlaps(nil))
+
+	assert.FileExists(t, firstMergedStateFile(dirs, kv.BlockRoot))
+	assert.NoFileExists(t, filepath.Join(dirs.SnapCaplin, snaptype.BlockRoot.IdxFileNames(0, 100_000)[0]))
+	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 50_000).Path)
+	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 50_000, 100_000).Path)
+	_, want, err := slotRootGetter(0)
+	require.NoError(t, err)
+	for _, sn := range []*CaplinStateSnapshots{s, openTestCaplinStateSnapshots(t, dirs, kv.BlockRoot, log.New())} {
+		assert.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}}, sn.visibleRangesForType(kv.BlockRoot))
+		got, err := sn.Get(kv.BlockRoot, 0)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
 }
 
 func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {

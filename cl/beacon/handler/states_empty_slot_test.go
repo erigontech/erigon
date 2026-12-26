@@ -414,7 +414,7 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 	require.Equal(t, clparams.FuluVersion, f.state.Version())
 	f.fcu.StateAtBlockRootVal[f.parentRoot] = f.parent
 
-	requireJSONData(t, proposerLookaheadIndices(f.state.GetProposerLookahead()), f.get(t, "/proposer_lookahead").Data)
+	requireProposerLookaheadJSONAndSSZ(t, f.server, strconv.FormatUint(slot, 10), false, true, f.state.GetProposerLookahead())
 	testEmptySlotFullState(t, f)
 }
 

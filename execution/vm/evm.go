@@ -20,6 +20,7 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -71,6 +72,10 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
 	if !delegated {
 		return code, nil
+	}
+	if evm.depth == 0 && evm.FrameContext != nil && bytes.Equal(code.Bytes, types.FrameKeyedAccountCode) {
+		// A frame at a keyed account runs the default code: nothing is loaded from the delegate.
+		return accounts.EmptyCode, nil
 	}
 	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
@@ -186,7 +191,8 @@ type EVM struct {
 	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
+	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
