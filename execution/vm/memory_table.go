@@ -101,3 +101,11 @@ func memoryRevert(callContext *CallContext) (uint64, bool) {
 func memoryLog(callContext *CallContext) (uint64, bool) {
 	return calcMemSize64(callContext.Stack.back2(0, 1))
 }
+
+func memoryHasClaim(callContext *CallContext) (uint64, bool) {
+	n, ok := hasClaimLength(callContext.Stack.back(2))
+	if !ok {
+		return 0, false
+	}
+	return calcMemSize64WithUint(callContext.Stack.back(1), n)
+}
