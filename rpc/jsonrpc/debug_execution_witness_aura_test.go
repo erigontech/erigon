@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -36,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
@@ -193,6 +196,61 @@ func TestExecutionWitnessAuRaCanonicalHashError(t *testing.T) {
 	base._blockReader = unreadCanonicalHash{FullBlockReader: base._blockReader, number: 1, err: unread}
 	_, err = c.witnessOn(base, 4)
 	require.ErrorIs(t, err, unread)
+}
+
+// stopsRebuild stops the marked request in the first log query of its engine copy, which the copy makes while it
+// rebuilds the epochs.
+type stopsRebuild struct {
+	*merge.Merge
+	stop func()
+}
+
+type marked struct{}
+
+func (e stopsRebuild) ForReplay(history aura.ChainHistory) rules.Engine {
+	logs := history.Logs
+	history.Logs = func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+		if history.Ctx.Value(marked{}) != nil {
+			e.stop()
+		}
+		return logs(contract, topic, from, to)
+	}
+	return e.Merge.ForReplay(history)
+}
+
+// TestExecutionWitnessAuRaWaitEndsWithRequest checks that a request which waits for another request's rebuild returns
+// its own context error when it ends, while the other one is still rebuilding.
+func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	c.extend(t, a, b, a, b)
+	stopped, release := make(chan struct{}), make(chan struct{})
+	base := newBaseApiForTest(c.m)
+	base._engine = stopsRebuild{Merge: merge.New(c.newEngine(t)), stop: sync.OnceFunc(func() { close(stopped); <-release })}
+	api := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{})
+	block := rpc.BlockNumberOrHashWithNumber(4)
+	rebuilt := make(chan error, 1)
+	go func() {
+		_, err := api.ExecutionWitness(context.WithValue(t.Context(), marked{}, true), block, nil)
+		rebuilt <- err
+	}()
+	<-stopped
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() {
+		_, err := api.ExecutionWitness(ctx, block, nil)
+		waited <- err
+	}()
+	select {
+	case err := <-waited:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(10 * time.Second):
+		t.Error("the request still waits after its context ended")
+	}
+	close(release)
+	require.NoError(t, <-rebuilt)
 }
 
 // TestAuRaReplayFromSharedEpochs checks, on chains with validator set changes, that requests in any order on one engine,

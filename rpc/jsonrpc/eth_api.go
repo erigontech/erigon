@@ -472,6 +472,7 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 		return engine
 	}
 	return e.ForReplay(aura.ChainHistory{
+		Ctx: ctx,
 		Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
 			crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
 			if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
