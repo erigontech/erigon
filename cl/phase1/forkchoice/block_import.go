@@ -187,9 +187,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
 		return false, err
 	}
-	if _, ok := f.proposerLookahead.Get(blockEpoch); !ok {
-		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
-	}
+	f.proposerLookahead.Add(blockRoot, prepared.proposerLookahead)
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)

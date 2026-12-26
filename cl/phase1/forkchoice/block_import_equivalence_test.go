@@ -210,8 +210,15 @@ func captureBlockImportSnapshot(store *ForkChoiceStore, roots []common.Hash, epo
 		if participation, ok := store.participation.Peek(epoch); ok {
 			epochSnapshot.Participation = digestBlockImportBytes(participation.Length(), participation.Bytes())
 		}
-		if lookahead, ok := store.proposerLookahead.Peek(epoch); ok {
-			epochSnapshot.ProposerLookahead = digestBlockImportBytes(lookahead.Length(), lookahead.Bytes())
+		for _, root := range trackedRoots {
+			header, ok := store.forkGraph.GetHeader(root)
+			if !ok || header.Slot/store.beaconCfg.SlotsPerEpoch != epoch {
+				continue
+			}
+			if lookahead, ok := store.proposerLookahead.Peek(root); ok {
+				epochSnapshot.ProposerLookahead = digestBlockImportBytes(lookahead.Length(), lookahead.Bytes())
+				break
+			}
 		}
 		snapshot.Epochs = append(snapshot.Epochs, epochSnapshot)
 	}
