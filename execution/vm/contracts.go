@@ -29,6 +29,7 @@ import (
 	"maps"
 	"math/big"
 	"math/bits"
+	"runtime"
 	"slices"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -775,10 +776,9 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192), largeModExpPrefersBigInt(exp, mod):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
-		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
-		// which pay the least gas; larger exponents pay enough gas for math/big too.
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
@@ -800,6 +800,13 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 		}
 	}
 	return dst, nil
+}
+
+// math/big is faster than evmone on amd64 for large odd moduli with exponents of 16 bytes and more,
+// where its 4-bit window pays off. On arm64 evmone stays faster, and for an even modulus evmone
+// reduces the exponent first, which math/big does not do.
+func largeModExpPrefersBigInt(exp, mod []byte) bool {
+	return runtime.GOARCH == "amd64" && mod[len(mod)-1]&1 == 1 && len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16
 }
 
 func (c *bigModExp) Name() string {
