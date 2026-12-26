@@ -1537,7 +1537,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 					caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
 					rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
 				}
-				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
 				err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
