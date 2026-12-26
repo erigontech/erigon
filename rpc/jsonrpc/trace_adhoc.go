@@ -567,9 +567,6 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 			return
 		}
 	}
-	if gas.Execution > 500000000 {
-		gas.Execution = 500000001 - (0x8000000000000000 - gas.Execution)
-	}
 	trace := &ParityTrace{}
 	if create {
 		trResult := &CreateTraceResult{}

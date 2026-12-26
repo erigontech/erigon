@@ -2651,6 +2651,37 @@ func TestTraceCallPopulatesTraceWhenRequested(t *testing.T) {
 	require.Nil(t, result.StateDiff)
 }
 
+// The gas of a root and of a nested frame is the gas the frame received, however large.
+func TestTraceCallActionGasAbove500M(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	latest := rpc.LatestBlockNumber
+	forwarder := common.HexToAddress("0xcafe")
+	// CALL(GAS, 0xbeef, 0, 0, 0, 0, 0)
+	code := hexutil.Bytes(hexutil.MustDecode("0x6000600060006000600061beef5af100"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(forwarder): {Code: &code}}
+
+	for name, tc := range map[string]struct {
+		gas  *hexutil.Uint64
+		want uint64
+	}{
+		"supplied":              {gas: new(hexutil.Uint64(600_000_000)), want: 600_000_000 - params.TxGas},
+		"omitted without a cap": {want: 1<<63 - 1 - params.TxGas},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := api.Call(t.Context(), TraceCallParam{To: &forwarder, Gas: tc.gas}, []string{TraceTypeTrace},
+				&rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{StateOverrides: &overrides}, nil)
+			require.NoError(t, err)
+			require.Len(t, result.Trace, 2)
+			root := uint256.Int(result.Trace[0].Action.(*CallTraceAction).Gas)
+			require.Equal(t, tc.want, root.Uint64())
+			nested := uint256.Int(result.Trace[1].Action.(*CallTraceAction).Gas)
+			require.Less(t, nested.Uint64(), root.Uint64())
+			require.Greater(t, nested.Uint64(), root.Uint64()/64*62)
+		})
+	}
+}
+
 func TestTraceCallWithoutTraceTypes(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
