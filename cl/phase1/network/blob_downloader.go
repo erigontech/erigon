@@ -601,10 +601,8 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	// a bounded archive stops at its start slot or the serving window, whichever is lower
 	if !b.archiveBlobs || b.archiveFromSlot > 0 {
 		retentionSlot := b.ethClock.GetCurrentSlot()
-		blobRetentionFloor = b.beaconCfg.BlobSidecarServeRangeStartSlot(retentionSlot)
-		if b.archiveBlobs {
-			blobRetentionFloor = clparams.MinBlobRetentionFloor(b.archiveFromSlot, blobRetentionFloor)
-		} else {
+		blobRetentionFloor = b.beaconCfg.BlobBackfillFloor(retentionSlot, clparams.CaplinFloor{Archive: b.archiveBlobs, Slot: b.archiveFromSlot})
+		if !b.archiveBlobs {
 			fuluRetentionFloor = b.beaconCfg.DataColumnSidecarServeRangeStartSlot(retentionSlot)
 		}
 		targetSlot = min(currentSlot, max(targetSlot, blobRetentionFloor))

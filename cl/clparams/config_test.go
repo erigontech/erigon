@@ -519,6 +519,31 @@ func TestBlobSidecarServeRangeStartSlotHandlesShortAndInvalidChains(t *testing.T
 	require.Zero(t, cfg.BlobSidecarServeRangeStartSlot(math.MaxUint64))
 }
 
+func TestBlobBackfillFloor(t *testing.T) {
+	cfg := BeaconChainConfig{
+		SlotsPerEpoch:                    32,
+		MinEpochsForBlobSidecarsRequests: 4,
+		DenebForkEpoch:                   10,
+	}
+	for _, tc := range []struct {
+		name     string
+		slot     uint64
+		sidecars CaplinFloor
+		want     uint64
+	}{
+		{"default window", 513, CaplinFloor{}, 384},
+		{"distance above the window", 513, CaplinFloor{Distance: 256}, 384},
+		{"archive before the window", 513, CaplinFloor{Archive: true, Slot: 350}, 350},
+		{"archive inside the window", 513, CaplinFloor{Archive: true, Slot: 450}, 384},
+		{"archive from zero", 513, CaplinFloor{Archive: true}, 0},
+		{"before Deneb", 319, CaplinFloor{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, cfg.BlobBackfillFloor(tc.slot, tc.sidecars))
+		})
+	}
+}
+
 func TestDataColumnSidecarServeRangeStartSlotUsesFuluEpochBoundary(t *testing.T) {
 	cfg := BeaconChainConfig{
 		SlotsPerEpoch:                          16,

@@ -160,3 +160,19 @@ func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
 		})
 	}
 }
+
+func TestCaplinIntegrityUsesPendingRetention(t *testing.T) {
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+	cfg := clparams.MainnetBeaconConfig
+	retention := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteCaplinRetentionPending(tx, retention)
+	}))
+
+	genesisTime := uint64(time.Now().Unix()) - 14_000_000*cfg.SecondsPerSlot
+	floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
+	require.NoError(t, err)
+	require.Equal(t, caplinIntegrityFloors{blobs: 9_000_000, blobArchive: true}, floors)
+}

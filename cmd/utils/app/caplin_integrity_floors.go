@@ -36,10 +36,7 @@ type caplinIntegrityFloors struct {
 }
 
 func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig, currentSlot, blobsFromSlot uint64) caplinIntegrityFloors {
-	blobFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
-	if retention.Sidecars.Archive {
-		blobFloor = clparams.MinBlobRetentionFloor(retention.Sidecars.Slot, blobFloor)
-	}
+	blobFloor := beaconCfg.BlobBackfillFloor(currentSlot, retention.Sidecars)
 	floors := caplinIntegrityFloors{
 		statesFromZero: retention.States,
 		blobs:          max(blobsFromSlot, blobFloor),
@@ -57,6 +54,9 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 		if err := indexDB.View(ctx, func(tx kv.Tx) error {
 			var err error
 			retention, err = beacon_indicies.ReadCaplinRetention(tx)
+			if err == nil && retention == nil {
+				retention, err = beacon_indicies.ReadCaplinRetentionPending(tx)
+			}
 			return err
 		}); err != nil {
 			return caplinIntegrityFloors{}, fmt.Errorf("read Caplin retention: %w", err)
@@ -74,6 +74,6 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 	}
 	currentSlot := eth_clock.NewEthereumClock(*genesisTime, common.Hash{}, beaconCfg).GetCurrentSlot()
 	floors := caplinFloorsAt(*retention, beaconCfg, currentSlot, blobsFromSlot)
-	logger.Info("[integrity] using the stored Caplin retention", "flags", retention.Flags(), "blocksFrom", floors.blocks, "blobsFrom", floors.blobs)
+	logger.Info("[integrity] using Caplin retention", "flags", retention.Flags(), "blocksFrom", floors.blocks, "blobsFrom", floors.blobs)
 	return floors, nil
 }
