@@ -259,6 +259,13 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	return created || destructed || recorded
 }
 
+// A fresh slot counts for the block access list, but its zero cannot serve a
+// read after the creation has been reverted.
+func (s *ReadSet) pinnedHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey) (ReadHeader, bool) {
+	hdr, ok := s.getHeader(addr, path, key)
+	return hdr, ok && !hdr.FreshSlot
+}
+
 // readCore drives the type-independent part of a versionMap-aware read
 // (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
 // wrappers consume the result. skipStorage suppresses the storage-read fallback on a
@@ -281,7 +288,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
 			return
 		}
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && !s.hasWrite(addr, path, key) && warmSource(prHeader.Source) {
+		if prHeader, ok := s.reads.pinnedHeader(addr, path, key); ok && !s.hasWrite(addr, path, key) && warmSource(prHeader.Source) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
 			r.version = prHeader.Version
@@ -399,7 +406,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	switch res.Status() {
 	case MVReadResultDone, MVReadResultValidated:
 		hdr.Source = MapRead
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok {
+		if prHeader, ok := s.reads.pinnedHeader(addr, path, key); ok {
 			// Base-state read-once PIN: a slot already read this execution returns the
 			// SAME pinned dependency even if the floor has since moved. Re-resolving would
 			// rewrite the recorded dep to the surviving version and hide a consumed-but-
@@ -457,7 +464,8 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 				return
 			}
 			// A value below this tx is older than a creation in it.
-			if created, ok := s.ownCreateContract(addr); ok && created {
+			if s.ContractCreatedInTx(addr) {
+				hdr.FreshSlot = true
 				r.mapStorageVal = uint256.Int{}
 			}
 		}
@@ -489,7 +497,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 
 	case MVReadResultNone:
 		if !commited {
-			if prHeader, ok := s.reads.getHeader(addr, path, key); ok {
+			if prHeader, ok := s.reads.pinnedHeader(addr, path, key); ok {
 				if prHeader.Version == hdr.Version {
 					if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 						fmt.Printf("%d (%d.%d) RD (%s) %x %s\n",
@@ -783,7 +791,8 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
+	r.hdr.FreshSlot = s.ContractCreatedInTx(addr)
+	if !r.hdr.FreshSlot {
 		// A read at originIndex survives a revert, also one of fresh storage that collected no origin.
 		if tr, ok := s.reads.GetStorage(addr, key); !ok || tr.Version.TxIndex != originIndex || !s.origins.hasSlot(addr, key) {
 			s.recordStorageOrigin(addr, key, val) // origin set, published at flush (not a mid-read versionMap write)
@@ -1406,26 +1415,24 @@ func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash acc
 	}
 }
 
-// readState reads a storage slot; it is readStateForSet without the
-// SetState-only "clean" bool.
-func readState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
-	v, source, version, _, err := readStateForSet(s, addr, key)
-	return v, source, version, err
-}
-
-// readStateForSet is the SetState-specific variant.  Returns the
-// additional "clean" bool (the second return of stateObject.GetState),
-// which SetState uses to decide between deleting vs. updating the
-// versioned write on revert.
-func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
-	if vw, ok := s.writes.GetStorage(addr, key); ok {
-		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
+// The clean flag tells SetState whether a revert must drop the slot write.
+func readStorage(s *TransactionState, addr accounts.Address, key accounts.StorageKey, committed bool) (uint256.Int, ReadSource, Version, bool, error) {
+	if !committed {
+		if vw, ok := s.writes.GetStorage(addr, key); ok {
+			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
+		}
 	}
 	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
-		return tr.Val, tr.Source, tr.Version, true, nil
+		// Mask the pre-create value without replacing the dependency checked at validation.
+		if len(s.writes.createContract) != 0 && s.ContractCreatedInTx(addr) {
+			return uint256.Int{}, tr.Source, tr.Version, true, nil
+		}
+		if !tr.FreshSlot && (!committed || !s.wroteAccountLifecycle(addr)) {
+			return tr.Val, tr.Source, tr.Version, true, nil
+		}
 	}
 	var r readPathResult
-	readCore(s, addr, StoragePath, key, false, false, &r)
+	readCore(s, addr, StoragePath, key, committed, false, &r)
 	if r.err != nil {
 		return uint256.Int{}, r.source, r.version, false, r.err
 	}
@@ -1453,48 +1460,7 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 	case outcomeReturnZero, outcomeReturnEmpty, outcomeReturnDefault:
 		return uint256.Int{}, r.source, r.version, false, nil
 	default:
-		panic(fmt.Sprintf("readStateForSet: unexpected outcome %d for %x", r.outcome, addr))
-	}
-}
-
-// readCommittedState reads a storage slot with committed-view semantics.
-func readCommittedState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
-	// The pre-tx value is what the tx's first read of the slot recorded: a read after the tx's
-	// own write is served from the write set and not recorded. A tx that created or destroyed
-	// the account answers otherwise.
-	if !s.wroteAccountLifecycle(addr) {
-		if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
-	}
-	var r readPathResult
-	readCore(s, addr, StoragePath, key, true, false, &r)
-	if r.err != nil {
-		return uint256.Int{}, r.source, r.version, r.err
-	}
-	switch r.outcome {
-	case outcomeWriteSetHit:
-		return r.vwStorage.Val, r.source, r.version, nil
-	case outcomeReadSetHit:
-		tr, _ := s.reads.GetStorage(addr, key)
-		return tr.Val, r.source, r.version, nil
-	case outcomeMapDone:
-		v := r.mapStorageVal
-		if r.recordVR {
-			s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{r.hdr, v})
-		}
-		return v, r.source, r.version, nil
-	case outcomeStorageRead:
-		v := r.mapStorageVal
-		seedStorageOrigin(s, addr, key, v, &r)
-		if r.recordVR {
-			s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{r.hdr, v})
-		}
-		return v, r.source, r.version, nil
-	case outcomeReturnZero, outcomeReturnEmpty, outcomeReturnDefault:
-		return uint256.Int{}, r.source, r.version, nil
-	default:
-		panic(fmt.Sprintf("readCommittedState: unexpected outcome %d for %x", r.outcome, addr))
+		panic(fmt.Sprintf("readStorage: unexpected outcome %d for %x", r.outcome, addr))
 	}
 }
 

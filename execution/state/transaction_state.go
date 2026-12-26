@@ -1043,7 +1043,7 @@ func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allow
 // GetState retrieves a value from the given account's storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) GetState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
-	value, source, _, err := readState(ts, addr, key)
+	value, source, _, _, err := readStorage(ts, addr, key, false)
 
 	if dbg.TraceTransactionIO && (ts.trace || (dbg.TraceAccount(addr.Value()) && traceKey(key))) {
 		fmt.Printf("%d (%d.%d) GetState (%s) %x, %x=%s\n", ts.blockNum, ts.txIndex, ts.version, source, addr, key, value.Hex()[2:])
@@ -1055,7 +1055,7 @@ func (ts *TransactionState) GetState(addr accounts.Address, key accounts.Storage
 // GetCommittedState retrieves a value from the given account's committed storage trie.
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) GetCommittedState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
-	value, source, _, err := readCommittedState(ts, addr, key)
+	value, source, _, _, err := readStorage(ts, addr, key, true)
 
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetCommittedState (%s) %x, %x=%s\n", ts.blockNum, ts.txIndex, ts.version, source, addr, key, value.Hex()[2:])
@@ -1825,7 +1825,7 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetState %x, %x=%s\n", ts.blockNum, ts.txIndex, ts.version, addr, key, value.Hex())
 	}
-	prev, source, _, commited, err := readStateForSet(ts, addr, key)
+	prev, source, _, commited, err := readStorage(ts, addr, key, false)
 	if err != nil {
 		return err
 	}

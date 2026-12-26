@@ -146,9 +146,7 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 			require.NoError(t, err)
 			original, err := creating.GetCommittedState(x, k5)
 			require.NoError(t, err)
-			if !tc.readFirst {
-				require.True(t, current.IsZero())
-			}
+			require.True(t, current.IsZero())
 			require.True(t, original.IsZero())
 			if tc.reverted {
 				creating.RevertToSnapshot(snapshot, nil)
@@ -178,6 +176,66 @@ func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
 			require.Equal(t, VersionValid, validateReads(vm, creating, 1))
 		})
 	}
+}
+
+func TestStorageReadAcrossRevertedCreate(t *testing.T) {
+	t.Parallel()
+	x, written, cold, reader := slotsBeforeTheBlock()
+	vm := NewVersionMap(nil)
+	vm.WriteStorage(x, written, Version{TxIndex: 0}, *uint256.NewInt(4), true)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(x, true))
+	for _, key := range []accounts.StorageKey{cold, written} {
+		v, err := ts.GetState(x, key)
+		require.NoError(t, err)
+		require.True(t, v.IsZero())
+	}
+	ts.RevertToSnapshot(snap, nil)
+
+	current, err := ts.GetState(x, cold)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(3), current)
+	original, err := ts.GetCommittedState(x, written)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(4), original)
+	ts.PublishOrigins()
+	origin, ok := vm.LoadOriginStorage(x, cold)
+	require.True(t, ok)
+	require.Equal(t, current, origin)
+	require.Equal(t, VersionValid, validateReads(vm, ts, 1))
+}
+
+func TestCreationPreservesStorageDependency(t *testing.T) {
+	t.Parallel()
+	x, _, key, reader := slotsBeforeTheBlock()
+	vm := NewVersionMap(nil)
+	vm.WriteStorage(x, key, Version{TxIndex: 0}, *uint256.NewInt(4), true)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	before, err := ts.GetState(x, key)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(4), before)
+
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(x, true))
+	vm.WriteStorage(x, key, Version{TxIndex: 0, Incarnation: 1}, *uint256.NewInt(5), true)
+	current, err := ts.GetState(x, key)
+	require.NoError(t, err)
+	require.True(t, current.IsZero())
+	original, err := ts.GetCommittedState(x, key)
+	require.NoError(t, err)
+	require.True(t, original.IsZero())
+	ts.RevertToSnapshot(snap, nil)
+
+	current, err = ts.GetState(x, key)
+	require.NoError(t, err)
+	require.Equal(t, before, current)
+	require.Equal(t, VersionInvalid, validateReads(vm, ts, 1))
 }
 
 // Pre-Cancun, tx 1 destroys a contract with a committed slot, tx 2 credits the address, and
