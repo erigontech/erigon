@@ -422,7 +422,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// committedTransactions=0: handleCommitResult already stored the absolute
 	// lastCommittedTxNum, so the commit log must not re-add a delta.
 	logCommit := func(p commitment.CommitProgress) { pe.LogCommitments(0, stepsInDb, p) }
-	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit)
+	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit, pe.cfg.cache.spareQueue)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1638,7 +1638,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
+	if pe.execWorkers = takeWorkers(&pe.cfg.cache.workers, poolSize); pe.execWorkers != nil {
 		for _, w := range pe.execWorkers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
@@ -1649,7 +1649,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		}
 	}
 	workers := pe.execWorkers
-	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
+	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(&pe.cfg.cache.workers, workers) })
 
 	pe.pool = newTaskPool(pe, pe.execWorkers)
 	pe.execLoopGroup.Go(func() error {
