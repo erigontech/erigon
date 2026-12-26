@@ -2503,6 +2503,10 @@ type blockExecutor struct {
 	// every later task. A per-cell index costs several map operations per read on the
 	// serial execLoop; the exact cell is checked against the reader's read set instead.
 	readerByAddr map[accounts.Address][]addrReader
+	// On a BAL block most published writes match their seed cells and need no reader
+	// lookup, so the index is built from the recorded read sets on the first lookup.
+	unindexedReaders []int
+	readIndexBuilt   bool
 
 	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
 	// published, so it must be re-validated at the finalize boundary. A clean tx is
@@ -2582,6 +2586,25 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 // bits only accumulate across incarnations, so the mask over-approximates the latest read
 // set; the DependsOn re-check filters stale entries at the cost of a redundant check.
 func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
+	if be.blockState.HasBAL && !be.readIndexBuilt {
+		be.unindexedReaders = append(be.unindexedReaders, taskIdx)
+		return
+	}
+	be.addReader(taskIdx, rs)
+}
+
+func (be *blockExecutor) readers(addr accounts.Address) []addrReader {
+	if !be.readIndexBuilt {
+		be.readIndexBuilt = true
+		for _, tx := range be.unindexedReaders {
+			be.addReader(tx, be.blockIO.ReadSet(be.tasks[tx].TxIndex))
+		}
+		be.unindexedReaders = nil
+	}
+	return be.readerByAddr[addr]
+}
+
+func (be *blockExecutor) addReader(taskIdx int, rs state.ReadSet) {
 	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, _ state.ReadHeader) bool {
 		l := be.readerByAddr[a]
 		i, found := slices.BinarySearchFunc(l, taskIdx, cmpReaderTx)
@@ -2635,10 +2658,10 @@ func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 		}
 	}
 	for addr, paths := range written {
-		readers := readersAbove(be.readerByAddr[addr], writerTx)
-		if len(readers) == 0 || be.blockState.WritesAlreadySeeded(addr, ws) {
+		if be.blockState.WritesAlreadySeeded(addr, ws) {
 			continue
 		}
+		readers := readersAbove(be.readers(addr), writerTx)
 		for _, r := range readers {
 			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.blockIO.ReadSet(be.tasks[r.tx].TxIndex).DependsOnAt(ws, addr) {
 				be.revalidate[r.tx] = true
@@ -3086,7 +3109,7 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 				continue
 			}
 			seen[h.Address] = struct{}{}
-			for _, r := range readersAbove(be.readerByAddr[h.Address], changedTx) {
+			for _, r := range readersAbove(be.readers(h.Address), changedTx) {
 				set[r.tx] = struct{}{}
 			}
 		}
