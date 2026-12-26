@@ -193,7 +193,7 @@ type EVM struct {
 
 	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
 	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
-	// jumpDests keeps the shared-cache analyses of finished nested frames, so a later frame with
+	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
 	// the same code skips the shared cache. At most maxJumpDests entries.
 	jumpDests map[accounts.CodeHash]bitvec
 }
