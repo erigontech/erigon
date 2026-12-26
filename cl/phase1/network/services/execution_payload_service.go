@@ -550,27 +550,26 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 
 func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBeaconBlock, envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
 	slot := envelope.Payload.SlotNumber
+	selfBuild := envelope.BuilderIndex == clparams.BuilderIndexSelfBuild
 	err = s.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
-		if envelope.BuilderIndex == clparams.BuilderIndexSelfBuild {
-			var proposer uint64
-			if block != nil {
-				proposer = block.Block.ProposerIndex
-			} else {
-				var ok bool
-				if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
-					return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
-				}
+		var proposer uint64
+		switch {
+		case block != nil:
+			proposer = block.Block.ProposerIndex
+		case selfBuild:
+			var ok bool
+			if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
+				return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
 			}
-			validator, err := head.ValidatorForValidatorIndex(int(proposer))
-			if err != nil {
-				return err
-			}
-			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, validator.PublicKey()
-		} else {
-			if !state.IsActiveBuilder(head, envelope.BuilderIndex) {
-				return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
-			}
-			signer, pk = envelopeSigner{index: envelope.BuilderIndex}, head.GetBuilders().Get(int(envelope.BuilderIndex)).Pubkey
+		case !state.IsActiveBuilder(head, envelope.BuilderIndex):
+			return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
+		}
+		signer = envelopeSigner{index: envelope.BuilderIndex}
+		if selfBuild {
+			signer = envelopeSigner{selfBuild: true, index: proposer}
+		}
+		if pk, err = forkchoice.EnvelopeSignerPubkey(head, envelope.BuilderIndex, proposer); err != nil {
+			return err
 		}
 		domain, err = fork.ComputeDomainAtEpoch(s.beaconCfg, s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot), head.GenesisValidatorsRoot())
 		return err
