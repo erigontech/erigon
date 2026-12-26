@@ -335,11 +335,7 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-				_, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt)
-				if errors.Is(queueErr, forkchoice.ErrInvalidExecutionPayloadEnvelope) {
-					return queueErr
-				}
-				if queueErr != nil {
+				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
 					return fmt.Errorf("%w: %w", err, queueErr)
 				}
 				return err
@@ -522,6 +518,7 @@ func newPendingEnvelopeKey(blockRoot common.Hash, envelope *cltypes.SignedExecut
 	return pendingEnvelopeKey{blockRoot: blockRoot, envelopeHash: envelopeHash}, nil
 }
 
+// A signature that does not match is only ignored: the head may be on another fork.
 func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
@@ -541,11 +538,7 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
-		verdict := ErrIgnore
-		if block != nil {
-			verdict = forkchoice.ErrInvalidExecutionPayloadEnvelope
-		}
-		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", verdict, err)
+		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", ErrIgnore, err)
 	}
 	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
