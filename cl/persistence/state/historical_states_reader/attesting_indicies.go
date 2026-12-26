@@ -100,6 +100,9 @@ func (r *HistoricalStatesReader) attestingIndicies(attestation *solid.Attestatio
 func (r *HistoricalStatesReader) ComputeCommittee(mix common.Hash, indicies []uint64, slot uint64, count, index uint64) ([]uint64, error) {
 	cfg := r.cfg
 	lenIndicies := uint64(len(indicies))
+	if lenIndicies == 0 {
+		return nil, fmt.Errorf("%w: no active validator indices for epoch %d", state_accessors.ErrHistoryRebuildRequired, slot/cfg.SlotsPerEpoch)
+	}
 
 	start := (lenIndicies * index) / count
 	end := (lenIndicies * (index + 1)) / count
