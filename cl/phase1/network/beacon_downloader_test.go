@@ -661,33 +661,31 @@ func TestForwardRequestMoreEmptyP2PDoesNotInvalidateHTTPFallback(t *testing.T) {
 }
 
 func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
-	previousTimeout := forwardBeaconRequestTimeout
-	forwardBeaconRequestTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestTimeout = previousTimeout })
+	synctest.Test(t, func(t *testing.T) {
+		previousTimeout := forwardBeaconRequestTimeout
+		previousClient := beaconAPIClient
+		forwardBeaconRequestTimeout = 50 * time.Millisecond
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		defer func() {
+			forwardBeaconRequestTimeout = previousTimeout
+			beaconAPIClient = previousClient
+		}()
 
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	t.Cleanup(server.Close)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sentinel := newContextBlockingSentinel()
+		rpcClient, cfg := newContextBlockingBeaconRPC(ctx, sentinel)
+		downloader := NewForwardBeaconDownloader(ctx, rpcClient, cfg)
+		downloader.SetHTTPFallbackURL("http://beacon.invalid")
+		downloader.httpPreferred.Store(true)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sentinel := newContextBlockingSentinel()
-	rpcClient, cfg := newContextBlockingBeaconRPC(ctx, sentinel)
-	downloader := NewForwardBeaconDownloader(ctx, rpcClient, cfg)
-	downloader.SetHTTPFallbackURL(server.URL)
-	downloader.httpPreferred.Store(true)
-
-	done := make(chan struct{})
-	go func() {
+		start := time.Now()
 		downloader.RequestMore(ctx)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("preferred HTTP fallback exceeded the request window")
-	}
+		require.LessOrEqual(t, time.Since(start), 200*time.Millisecond, "preferred HTTP fallback exceeded the request window")
+	})
 }
 
 func TestForwardRequestMoreRejectsStalePreferredHTTPFallback(t *testing.T) {
