@@ -1466,13 +1466,16 @@ func (f *ForkChoiceStore) MarkPayloadInvalid(blockRoot common.Hash, executionBlo
 	f.MarkPayloadStatus(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
 }
 
-// OnHeadPayloadValidated handles a VALID forkchoice update for a pre-Gloas head whose payload has the hash
-// executionHead: the EL has validated the payloads of the head and its ancestors, so none of them is
-// optimistically imported anymore.
 func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.Hash) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if headRoot == f.validatedHead {
+		return
+	}
+	if bid := f.executionPayloadBid(headRoot); bid != nil {
+		if executionHead == bid.BlockHash || executionHead == bid.ParentBlockHash {
+			f.validateAncestorsLocked(headRoot)
+		}
 		return
 	}
 	head, ok := f.forkGraph.GetBlock(headRoot)
@@ -1516,6 +1519,7 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 	switch status, _ := f.payloadStatusAuthority(root); status {
 	case execution_client.PayloadStatusNotValidated:
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 	case execution_client.PayloadStatusNone:
 		if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
 			guard.WithRetainedBlock(root, func(func(common.Hash) bool) { f.forkGraph.MarkPayloadAccepted(root, true) })
