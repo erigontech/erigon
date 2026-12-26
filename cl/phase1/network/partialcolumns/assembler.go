@@ -327,7 +327,7 @@ func (b *block) makeRoom(s *source, n int) (dropped int) {
 	return dropped
 }
 
-// reject takes no more cells from the source. This costs budget to limit how many sources can send invalid cells.
+// reject takes no more cells from the source. This costs budget to limit how many rejected sources are stored.
 func (b *block) reject(s *source, column uint64) rejection {
 	s.rejected = true
 	b.budget--

@@ -697,7 +697,8 @@ func TestAssemblerLimitsRejectedSources(t *testing.T) {
 		for source := range badSources {
 			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
 		}
-		require.Len(t, h.rejectedSources(), badSources, "sources are reported without budget as well")
+		require.ErrorIs(t, h.addCells(fmt.Sprint(badSources-1), testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
+		require.Len(t, h.rejectedSources(), badSources+1, "sources are reported without budget as well, even twice")
 		require.Less(t, len(h.blocks[testRoot].sources), badSources, "but not stored")
 		require.ErrorIs(t, h.addCells("good", testRoot, testCells(1, 2)), errBudgetUsed)
 
@@ -1054,23 +1055,20 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 		})
 	})
 	t.Run("during a batch", func(t *testing.T) {
-		for range 20 { // a free slot and the cancelled context are ready at the same time
-			synctest.Test(t, func(t *testing.T) {
-				h := newHarness(t)
-				ctx, cancel := context.WithCancel(t.Context())
-				h.ctx = ctx
-				h.hold = make(chan struct{})
-				h.start(1, 1, 2)
-				h.send("a", testCell(1, 0))
-				synctest.Wait()
-				h.send("a", testCell(2, 0))
-				cancel()
-				close(h.hold)
-				synctest.Wait()
-				require.Equal(t, []int{1}, h.batchSizes())
-				require.Empty(t, h.verifySlots)
-			})
-		}
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			h.ctx = ctx
+			h.hold = make(chan struct{})
+			h.start(1, 1, 2)
+			h.send("a", testCell(1, 0))
+			synctest.Wait()
+			h.send("a", testCell(2, 0))
+			cancel()
+			close(h.hold)
+			synctest.Wait()
+			require.Equal(t, []int{1}, h.batchSizes())
+		})
 	})
 	t.Run("before a batch is taken", func(t *testing.T) {
 		h := newHarness(t)
@@ -1084,23 +1082,26 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 		h.requireIdle()
 	})
 	t.Run("checking the sources of a failed batch", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			h := newHarness(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			h.ctx = ctx
-			h.hold = make(chan struct{})
-			h.start(1, 1, 2, 3)
-			h.send("first", testCell(1, 0))
-			synctest.Wait()
-			h.send("bad", badCell(2, 0))
-			h.send("good", testCell(3, 0))
-			h.hold <- struct{}{}
-			synctest.Wait()
-			cancel()
-			close(h.hold)
-			synctest.Wait()
-			require.Equal(t, []int{1, 2}, h.batchSizes())
-		})
+		for range 20 { // a free slot and the cancelled context are ready at the same time
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				h.ctx = ctx
+				h.hold = make(chan struct{})
+				h.start(1, 1, 2, 3)
+				h.send("first", testCell(1, 0))
+				synctest.Wait()
+				h.send("bad", badCell(2, 0))
+				h.send("good", testCell(3, 0))
+				h.hold <- struct{}{}
+				synctest.Wait()
+				cancel()
+				close(h.hold)
+				synctest.Wait()
+				require.Equal(t, []int{1, 2}, h.batchSizes())
+				require.Empty(t, h.verifySlots)
+			})
+		}
 	})
 }
 
