@@ -39,6 +39,8 @@ To disable the embedded MCP server entirely, pass `--mcp.disable`:
 
 This mode serves two HTTP transports on the same port — **streamable HTTP** (the current MCP standard) at `/mcp` and **SSE (Server-Sent Events)** at `/sse` for older clients — and is the simplest option when you are already running a full Erigon node.
 
+The embedded server offers JSON-RPC tools only for the namespaces that `--http.api` enables (default `eth,erigon,engine`) and does not list the others. To use the Otterscan, tracing, transaction pool or P2P tools, enable their namespaces, for example `--http.api=eth,erigon,ots,trace`. This also exposes them on the HTTP JSON-RPC server. The log and metrics tools do not depend on `--http.api`.
+
 ### Standalone (`mcp` binary)
 
 A separate `mcp` binary that connects to an existing Erigon node either via its JSON-RPC endpoint or directly via the MDBX database. Supports both **stdio** (for Claude Desktop) and **HTTP** (streamable HTTP + SSE) transports.

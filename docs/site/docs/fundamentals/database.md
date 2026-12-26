@@ -92,7 +92,9 @@ In Erigon 3, `chaindata/` only holds:
 
 - The very latest state values (post-snapshot tip)
 - Recent blocks not yet folded into snapshots
-- Live txpool, peer state, sync stage progress
+- Sync stage progress
+
+The transaction pool and the peer cache are not in `chaindata/`: they live in `txpool/` and `nodes/`.
 
 Most of the bulk that other clients keep in the active database — historical state, ancient blocks, receipt logs — is in immutable snapshot files instead. This is why `chaindata/` rarely exceeds ~25 GB even on archive nodes.
 
@@ -102,7 +104,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
-- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon uses it as given. Lower `--exec.workers` instead.
+- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Erigon uses the larger of this value and a floor: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a value below the floor, with a warning; the floor also counts GOMAXPROCS commitment branch-prefetch readers, the warmup and read-ahead readers and a fixed reserve. Lowering the value reduces read concurrency only down to the floor. Lowering `--exec.workers` lowers the floor, which matters only when the value is below it. `rpcdaemon` uses the value as given.
 - **Symlinks for tiered storage.** Place `chaindata/` and `snapshots/domain/` on fast NVMe, leave `snapshots/idx/` and `snapshots/history/` on cheaper SATA. See [Optimizing Storage](optimizing-storage) for the recipe.
 
 ## Safe-to-delete subdirectories

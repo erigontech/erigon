@@ -78,7 +78,7 @@ The text of every page listed below is also available as a single file: [llms-fu
 - [Staking](https://docs.erigon.tech/staking): Run an Ethereum validator with Erigon — use the embedded Caplin consensus layer or connect an external CL client like Lighthouse or Prysm.
 - [Using Caplin as Validator](https://docs.erigon.tech/staking/caplin): Configure Erigon's embedded consensus layer to act as a full validator node without any external CL dependency.
 - [Using an external consensus client as validator](https://docs.erigon.tech/staking/external-consensus-client-as-validator): Connect Lighthouse, Prysm, Teku, or Nimbus to Erigon via the Engine API for split EL/CL validator setups.
-- [Shutter Network](https://docs.erigon.tech/staking/shutter-network): Privacy-preserving mempool protection — integrate Shutter Network to shield validator transactions from MEV.
+- [Shutter Network](https://docs.erigon.tech/staking/shutter-network): How Erigon integrates the Shutter Network encrypted mempool, which protected Gnosis Chain transactions from MEV until its decommissioning in November 2026.
 
 ## About
 
