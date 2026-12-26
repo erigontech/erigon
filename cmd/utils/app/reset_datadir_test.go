@@ -17,9 +17,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -29,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -202,9 +207,10 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 
 func newTestResetCommand() *cli.Command {
 	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	caplin, caplinBlobs := resetCaplinFlag, resetCaplinBlobsFlag
 	return &cli.Command{
 		Name:   "reset",
-		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified, &caplin, &caplinBlobs},
 		Action: resetCliAction,
 	}
 }
@@ -236,6 +242,8 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 		{title: "no marker", segment: true},
 		{title: "default", marked: true},
 		{title: "keep local", marked: true, args: []string{"--keep-local-snapshots"}, segment: true, markerAt: true},
+		{title: "caplin", marked: true, args: []string{"--caplin"}},
+		{title: "caplin keep local", marked: true, args: []string{"--caplin", "--keep-local-snapshots"}, segment: true, markerAt: true},
 	} {
 		t.Run(tc.title, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -258,4 +266,287 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 			require.Equal(t, tc.markerAt, markerErr == nil, "marker kept")
 		})
 	}
+}
+
+func newResetTestDirs(t *testing.T) datadir.Dirs {
+	t.Helper()
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	return datadir.New(t.TempDir())
+}
+
+func runTestReset(t *testing.T, dirs datadir.Dirs, args ...string) string {
+	t.Helper()
+	logs, err := runTestResetErr(t, dirs, args...)
+	require.NoError(t, err)
+	return logs
+}
+
+func runTestResetErr(t *testing.T, dirs datadir.Dirs, args ...string) (string, error) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	var logs bytes.Buffer
+	unescaped := log.FormatFunc(func(r *log.Record) []byte { return []byte(fmt.Sprintln(append([]any{r.Msg}, r.Ctx...)...)) })
+	oldHandler := log.Root().GetHandler()
+	log.Root().SetHandler(log.SyncHandler(log.StreamHandler(&logs, unescaped)))
+	defer log.Root().SetHandler(oldHandler)
+	err := newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, args...))
+	return logs.String(), err
+}
+
+func caplinStores(dirs datadir.Dirs) []string {
+	return []string{dirs.CaplinIndexing, dirs.CaplinBlobs, dirs.CaplinColumnData, dirs.CaplinLatest, dirs.CaplinHistory}
+}
+
+const (
+	staleStoresWarning = "Caplin stores left in place and may no longer match the node's files. Use --caplin to reset Caplin. Add --caplin-blobs to remove blob sidecars and data columns."
+	keptSidecars       = "Keeping caplin/blobs and caplin/column. Caplin needs the block index to serve these files. Add --caplin-blobs to remove both stores."
+	blobHistoryWarning = "Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint"
+)
+
+func newResetDatadirWithCaplin(t *testing.T) (datadir.Dirs, []string) {
+	t.Helper()
+	dirs := newResetTestDirs(t)
+	files := []string{filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")}
+	for _, store := range append(caplinStores(dirs), dirs.CaplinGenesis, dirs.Chaindata) {
+		files = append(files, filepath.Join(store, "data"))
+	}
+	for _, file := range files {
+		require.NoError(t, os.WriteFile(file, []byte("data"), 0o600))
+	}
+	return dirs, files
+}
+
+func TestResetCaplinKeepsSidecars(t *testing.T) {
+	dirs, _ := newResetDatadirWithCaplin(t)
+	logs := runTestReset(t, dirs, "--caplin")
+
+	for _, store := range []string{dirs.CaplinBlobs, dirs.CaplinColumnData, dirs.CaplinGenesis} {
+		require.FileExists(t, filepath.Join(store, "data"))
+	}
+	for _, store := range []string{dirs.CaplinIndexing, dirs.CaplinLatest, dirs.CaplinHistory} {
+		require.NoFileExists(t, filepath.Join(store, "data"))
+	}
+	require.Equal(t, 1, strings.Count(logs, keptSidecars))
+	require.NotContains(t, logs, blobHistoryWarning)
+}
+
+func TestResetCaplinDryRun(t *testing.T) {
+	dirs, files := newResetDatadirWithCaplin(t)
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		removed []string
+	}{
+		{name: "plain"},
+		{name: "caplin", args: []string{"--caplin"}, removed: []string{dirs.CaplinIndexing, dirs.CaplinLatest, dirs.CaplinHistory}},
+		{name: "all", args: []string{"--caplin", "--caplin-blobs"}, removed: caplinStores(dirs)},
+		{name: "blobs", args: []string{"--caplin-blobs"}, removed: caplinStores(dirs)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := runTestReset(t, dirs, append(tc.args, "--dry-run")...)
+			for _, file := range files {
+				require.FileExists(t, file)
+			}
+			require.FileExists(t, dirs.PreverifiedPath())
+			require.Equal(t, len(tc.removed), strings.Count(logs, "Removing Caplin dir"), "%s", logs)
+			for _, store := range tc.removed {
+				require.Contains(t, logs, "Removing Caplin dir path "+store)
+			}
+		})
+	}
+}
+
+func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	otherDisk := t.TempDir()
+	require.NoError(t, dir.RemoveFile(dirs.CaplinColumnData))
+	require.NoError(t, os.Symlink(otherDisk, dirs.CaplinColumnData))
+	removed := []string{
+		filepath.Join(dirs.CaplinIndexing, "mdbx.dat"),
+		filepath.Join(dirs.CaplinIndexing, "beacon_indicies", "mdbx.dat"),
+		filepath.Join(dirs.CaplinBlobs, "chaindata", "mdbx.dat"),
+		filepath.Join(dirs.CaplinBlobs, "1", "blob"),
+		filepath.Join(otherDisk, "1", "column"),
+		filepath.Join(dirs.CaplinLatest, "latest.ssz_snappy"),
+		filepath.Join(dirs.CaplinHistory, "mdbx.dat"),
+	}
+	kept := []string{
+		filepath.Join(dirs.CaplinGenesis, "genesis.ssz_snappy"),
+		filepath.Join(dirs.DataDir, "caplin-nodekey"),
+		filepath.Join(dirs.DataDir, "caplin", "unknown-to-reset"),
+	}
+	for _, path := range slices.Concat(removed, kept) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("data"), 0o600))
+	}
+	requireFiles := func(paths []string) {
+		t.Helper()
+		for _, path := range paths {
+			require.FileExists(t, path)
+		}
+	}
+
+	logs := runTestReset(t, dirs, "--caplin", "--caplin-blobs", "--dry-run")
+	requireFiles(slices.Concat(removed, kept))
+	for _, store := range caplinStores(dirs) {
+		require.Contains(t, logs, store, "dry run must list the store")
+	}
+	require.NotContains(t, logs, dirs.CaplinGenesis)
+	require.NotContains(t, logs, staleStoresWarning)
+	require.Equal(t, 1, strings.Count(logs, blobHistoryWarning), "dry run")
+
+	logs = runTestReset(t, dirs)
+	requireFiles(slices.Concat(removed, kept))
+	require.Equal(t, 1, strings.Count(logs, staleStoresWarning))
+	for _, store := range caplinStores(dirs) {
+		require.Contains(t, logs, store, "the warning must name the store")
+	}
+	require.NotContains(t, logs, dirs.CaplinGenesis)
+	require.NotContains(t, logs, blobHistoryWarning)
+
+	logs = runTestReset(t, dirs, "--caplin", "--caplin-blobs")
+	require.NotContains(t, logs, staleStoresWarning)
+	require.Equal(t, 1, strings.Count(logs, blobHistoryWarning), "real run")
+	for _, path := range removed {
+		require.NoFileExists(t, path)
+	}
+	requireFiles(kept)
+	require.NotContains(t, runTestReset(t, dirs), staleStoresWarning)
+	link, err := os.Lstat(dirs.CaplinColumnData)
+	require.NoError(t, err)
+	require.NotZero(t, link.Mode()&os.ModeSymlink, "a store linked to another disk keeps its link")
+
+	runTestReset(t, dirs, "--caplin", "--caplin-blobs")
+	requireFiles(kept)
+}
+
+func TestResetCaplinWithoutCaplinDataDoesNothing(t *testing.T) {
+	dirs := newResetTestDirs(t)
+
+	logs := runTestReset(t, dirs, "--caplin")
+
+	require.Contains(t, logs, "No Caplin database or hot stores")
+	require.NotContains(t, logs, keptSidecars)
+	require.NotContains(t, logs, blobHistoryWarning)
+	for _, store := range caplinStores(dirs) {
+		require.DirExists(t, store)
+		require.NotContains(t, logs, store)
+	}
+	require.NotContains(t, runTestReset(t, dirs), staleStoresWarning)
+}
+
+func TestResetCaplinWarnsAboutBlobHistory(t *testing.T) {
+	dirs := newResetTestDirs(t)
+
+	for _, tc := range []struct {
+		store string
+		warns int
+	}{
+		{store: dirs.CaplinIndexing},
+		{store: dirs.CaplinBlobs, warns: 1},
+		{store: dirs.CaplinColumnData, warns: 1},
+		{store: dirs.CaplinLatest},
+		{store: dirs.CaplinHistory},
+	} {
+		require.NoError(t, os.MkdirAll(tc.store, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(tc.store, "data"), []byte("data"), 0o600))
+
+		logs := runTestReset(t, dirs, "--caplin", "--dry-run")
+		require.Equal(t, tc.warns, strings.Count(logs, keptSidecars), tc.store)
+		require.NotContains(t, logs, blobHistoryWarning)
+
+		logs = runTestReset(t, dirs, "--caplin", "--caplin-blobs")
+		require.Equal(t, tc.warns, strings.Count(logs, blobHistoryWarning), tc.store)
+		require.NotContains(t, logs, keptSidecars)
+	}
+}
+
+func TestResetWithoutCaplinFlagSurvivesUnreadableStore(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(dirs.CaplinLatest, []byte("not a directory"), 0o600))
+
+	runTestReset(t, dirs)
+
+	require.FileExists(t, dirs.CaplinLatest)
+}
+
+func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	snapshots := []string{
+		filepath.Join(dirs.Snap, "v1.1-000100-000200-beaconblocks.seg"),
+		filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv"),
+	}
+	for _, path := range snapshots {
+		require.NoError(t, os.WriteFile(path, []byte("local build"), 0o600))
+	}
+
+	for _, store := range caplinStores(dirs) {
+		require.NoError(t, dir.RemoveFile(store))
+		require.NoError(t, os.WriteFile(store, []byte("not a directory"), 0o600))
+
+		_, err := runTestResetErr(t, dirs, "--caplin", "--caplin-blobs")
+
+		require.ErrorContains(t, err, store)
+		for _, path := range snapshots {
+			require.FileExists(t, path)
+		}
+		require.NoError(t, dir.RemoveFile(store))
+	}
+}
+
+func TestResetCaplinRefusesStoreLinkWithoutTarget(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	require.NoError(t, dir.RemoveFile(dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), dirs.CaplinBlobs))
+	snapshot := filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")
+	require.NoError(t, os.WriteFile(snapshot, []byte("local build"), 0o600))
+
+	_, err := runTestResetErr(t, dirs, "--caplin", "--caplin-blobs")
+
+	require.ErrorContains(t, err, dirs.CaplinBlobs)
+	require.FileExists(t, snapshot)
+}
+
+func TestResetCaplinIgnoresDanglingLinksInKeptStores(t *testing.T) {
+	dirs, _ := newResetDatadirWithCaplin(t)
+	require.NoError(t, dir.RemoveAll(dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), filepath.Join(dirs.CaplinColumnData, "link")))
+
+	logs := runTestReset(t, dirs, "--caplin")
+
+	require.Contains(t, logs, "Could not check Caplin stores")
+	require.NoFileExists(t, filepath.Join(dirs.CaplinLatest, "data"))
+	require.FileExists(t, filepath.Join(dirs.CaplinColumnData, "data"))
+	_, err := os.Lstat(dirs.CaplinBlobs)
+	require.NoError(t, err)
+}
+
+func TestResetCaplinRefusesDanglingLinkInsideStore(t *testing.T) {
+	dirs, files := newResetDatadirWithCaplin(t)
+	link := filepath.Join(dirs.CaplinLatest, "link")
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), link))
+
+	_, err := runTestResetErr(t, dirs, "--caplin")
+
+	require.ErrorContains(t, err, link)
+	for _, file := range files {
+		require.FileExists(t, file)
+	}
+}
+
+func TestResetCaplinRefusesParentLinkWithoutTarget(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	caplin := filepath.Dir(dirs.CaplinIndexing)
+	require.NoError(t, dir.RemoveAll(caplin))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), caplin))
+	snapshot := filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")
+	require.NoError(t, os.WriteFile(snapshot, []byte("local build"), 0o600))
+
+	_, err := runTestResetErr(t, dirs, "--caplin")
+
+	require.ErrorContains(t, err, caplin)
+	require.FileExists(t, snapshot)
 }
