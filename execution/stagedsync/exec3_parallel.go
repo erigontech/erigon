@@ -3245,10 +3245,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	txVersion := res.Version()
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
-	be.indexReads(tx, res.TxIn)
-	// This tx's writes just published; flag any successor that already read one of
-	// its cells for finalize-boundary re-validation.
-	be.markReadersDirty(tx, res.TxOut)
 
 	if res.Version().Incarnation == 0 {
 		be.blockIO.RecordWrites(txVersion, res.TxOut)
