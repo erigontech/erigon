@@ -144,12 +144,9 @@ type WorkerContext struct {
 	idle chan func()
 }
 
-// workerIdleTimeout is how long a worker's goroutine waits for the next run before it exits.
-const workerIdleTimeout = time.Minute
-
 // Go runs f on the goroutine that ran this worker's previous f, if it is idle.
 // That goroutine keeps the stack it grew, so deep EVM call chains do not pay
-// for stack growth again on every block.
+// for stack growth again on every block. Close ends the goroutine.
 func (rw *WorkerContext) Go(wg *sync.WaitGroup, f func()) {
 	wg.Add(1)
 	run := func() {
@@ -161,17 +158,10 @@ func (rw *WorkerContext) Go(wg *sync.WaitGroup, f func()) {
 		return
 	default:
 	}
+	idle := rw.idle
 	go func() {
-		timer := time.NewTimer(workerIdleTimeout)
-		defer timer.Stop()
-		for {
+		for ok := true; ok; run, ok = <-idle {
 			run()
-			timer.Reset(workerIdleTimeout)
-			select {
-			case run = <-rw.idle:
-			case <-timer.C:
-				return
-			}
 		}
 	}()
 }
@@ -324,6 +314,10 @@ func (rw *WorkerContext) Close() {
 	}
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
+	if rw.idle != nil {
+		close(rw.idle)
+		rw.idle = nil
+	}
 }
 
 func (rw *WorkerContext) flushCollector() {

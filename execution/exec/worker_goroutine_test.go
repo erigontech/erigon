@@ -17,6 +17,7 @@ func goroutineID() string {
 
 func TestWorkerGoReusesIdleGoroutine(t *testing.T) {
 	w := &WorkerContext{idle: make(chan func())}
+	t.Cleanup(func() { close(w.idle) })
 	var wg sync.WaitGroup
 	ids := map[string]struct{}{}
 	for range 100 {
