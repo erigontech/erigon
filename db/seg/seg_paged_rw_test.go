@@ -29,6 +29,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -823,4 +824,36 @@ func TestPagedReaderGetOnFirstPage(t *testing.T) {
 	v, err := g.GetFromPage([]byte("key 0"))
 	require.NoError(err)
 	require.Equal("lorem 0", string(v))
+}
+
+type gatedWriter struct {
+	multyBytesWriter
+	gate   chan struct{}
+	closed bool
+}
+
+func (w *gatedWriter) Write(p []byte) (int, error) {
+	<-w.gate
+	return w.multyBytesWriter.Write(p)
+}
+
+func (w *gatedWriter) Close() { w.closed = true }
+
+func TestPagedWriterCloseWaitsBeforeClosingParent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := &gatedWriter{multyBytesWriter: multyBytesWriter{pageSize: 4}, gate: make(chan struct{})}
+		w := NewPagedWriter(context.WithoutCancel(t.Context()), parent, true, 4)
+		for i := range 40 {
+			require.NoError(t, w.Add(fmt.Appendf(nil, "k %d", i), fmt.Appendf(nil, "v %d", i)))
+		}
+		synctest.Wait()
+
+		go w.Close()
+		synctest.Wait()
+		assert.False(t, parent.closed, "parent closed while a write to it is running")
+
+		close(parent.gate)
+		synctest.Wait()
+		assert.True(t, parent.closed)
+	})
 }

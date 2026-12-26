@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1452,6 +1453,33 @@ func (a *Aggregator) MergeWithTempDirForTest(ctx context.Context, toTxNum uint64
 	return a.mergeLoopStep(ctx, toTxNum)
 }
 
+func twoStepHistory(t *testing.T) (*History, *HistoryRoTx, HistoryRanges, []*FilesItem, []*FilesItem) {
+	t.Helper()
+	db, h := filledHistoryValues(t, false, map[string][]upd{
+		"key": {{txNum: 1}, {txNum: 17, value: []byte("value")}},
+	})
+	ps := background.NewProgressSet()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for step := range kv.Step(2) {
+			if err := h.collateBuildIntegrate(t.Context(), step, tx, ps); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ht := h.beginForTests()
+	t.Cleanup(ht.Close)
+	r := NewHistoryRanges(
+		*NewMergeRange("accounts", true, 0, 2*h.stepSize),
+		*NewMergeRange("accounts", true, 0, 2*h.stepSize),
+	)
+	indexFiles, historyFiles, err := ht.staticFilesInRange(r)
+	require.NoError(t, err)
+	require.Len(t, indexFiles, 2)
+	require.Len(t, historyFiles, 2)
+	return h, ht, r, indexFiles, historyFiles
+}
+
 func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1464,28 +1492,8 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 		{phase: "before_merge", existingOutput: true},
 	} {
 		t.Run(fmt.Sprintf("%s/existing_output=%t", tc.phase, tc.existingOutput), func(t *testing.T) {
-			db, h := filledHistoryValues(t, false, map[string][]upd{
-				"key": {{txNum: 1}, {txNum: 17, value: []byte("value")}},
-			})
+			h, ht, r, indexFiles, historyFiles := twoStepHistory(t)
 			ps := background.NewProgressSet()
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				for step := range kv.Step(2) {
-					if err := h.collateBuildIntegrate(t.Context(), step, tx, ps); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
-			ht := h.beginForTests()
-			defer ht.Close()
-			r := NewHistoryRanges(
-				*NewMergeRange("accounts", true, 0, 2*h.stepSize),
-				*NewMergeRange("accounts", true, 0, 2*h.stepSize),
-			)
-			indexFiles, historyFiles, err := ht.staticFilesInRange(r)
-			require.NoError(t, err)
-			require.Len(t, indexFiles, 2)
-			require.Len(t, historyFiles, 2)
 			outputs := []string{
 				h.vNewFilePath(0, 2), h.vAccessorNewFilePath(0, 2),
 				h.InvertedIndex.efNewFilePath(0, 2), h.InvertedIndex.efAccessorNewFilePath(0, 2),
@@ -1925,4 +1933,17 @@ func TestMergeResultFilePathsIncludesHistory(t *testing.T) {
 	mf.dHist[kv.AccountsDomain] = item("/snap/history/v1.0-accounts.0-2.v")
 	mf.dIdx[kv.AccountsDomain] = item("/snap/idx/v1.0-accounts.0-2.ef")
 	require.Equal(t, []string{"history/v1.0-accounts.0-2.v", "idx/v1.0-accounts.0-2.ef"}, mf.FilePaths("/snap"))
+}
+
+func TestHistoryMergePanicStopsPagedWriter(t *testing.T) {
+	t.Parallel()
+	h, ht, r, indexFiles, historyFiles := twoStepHistory(t)
+	h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(16)
+	h.CompressorCfg.Workers = 4
+
+	synctest.Test(t, func(t *testing.T) {
+		require.PanicsWithValue(t, fmt.Sprintf("for file: %s, not found corresponding file to merge", indexFiles[1].decompressor.FileName()), func() {
+			_, _, _ = ht.mergeFiles(context.WithoutCancel(t.Context()), indexFiles, historyFiles[:1], r, background.NewProgressSet())
+		})
+	})
 }
