@@ -50,6 +50,8 @@ type Stream struct {
 	// out is the stream's own writer, kept because jsoniter does not expose it.
 	// Nil means the caller reads the response back out of Buffer instead.
 	out io.Writer
+	// sink is set by GetSink: out never fails and is handed the buffer only once it holds sinkThreshold.
+	sink bool
 }
 
 // newStream creates a new Stream writing to out. Building the
@@ -75,6 +77,7 @@ func (s *Stream) Reset(out io.Writer) {
 	// jsoniter latches the error on the stream, so a reused one would fail every
 	// later Flush without draining.
 	s.stream.Error = nil
+	s.sink = false
 	s.stack = s.stack[:0]
 	s.separatorPending = false
 }
@@ -98,7 +101,7 @@ func (s *Stream) RawFields(fields []byte) {
 	s.beforeValue()
 	s.stream.SetBuffer(append(s.stream.Buffer(), fields...))
 	s.separatorPending = true
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }
 
 func (s *Stream) WriteHex(b []byte) {
@@ -159,7 +162,10 @@ func WriteHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
 }
 
 func streamHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
-	buf := slices.Grow(s.stream.Buffer(), 2*FlushThreshold)
+	buf := s.stream.Buffer()
+	if !s.sink {
+		buf = slices.Grow(buf, 2*FlushThreshold)
+	}
 	start := len(buf)
 	buf = append(buf, '[')
 	for i := range items {
@@ -167,7 +173,13 @@ func streamHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
 			buf = append(buf, ',')
 		}
 		buf = hexutil.AppendQuoted(buf, items[i])
-		if len(buf)-start >= FlushThreshold {
+		switch {
+		case s.sink:
+			// A sink takes the array with the buffer, at the check a separate value gets.
+			s.stream.SetBuffer(buf)
+			flushIfFull(s)
+			buf = s.stream.Buffer()
+		case len(buf)-start >= FlushThreshold:
 			s.stream.SetBuffer(buf[:start])
 			s.writeThrough(buf[start:])
 			buf = s.stream.Buffer()
@@ -184,7 +196,8 @@ func (s *Stream) WriteQuotedText(v encoding.TextAppender) {
 	start := len(s.stream.Buffer())
 	buf, err := v.AppendText(append(s.stream.Buffer(), '"'))
 	if err != nil {
-		// An empty string keeps the JSON well-formed; the latched error stops it reaching the client.
+		// An empty string keeps the JSON well-formed; the latched error stops it reaching the client,
+		// except from a sink or a stream without a writer, which still send it.
 		buf = append(s.stream.Buffer(), '"')
 		if s.stream.Error == nil {
 			s.stream.Error = err
@@ -211,9 +224,10 @@ func assertNoEscapes(text []byte) {
 }
 
 // commit takes the buffer a value was appended to, handing anything past FlushThreshold
-// straight to the writer rather than holding a whole large value in memory.
+// straight to the writer rather than holding a whole large value in memory. A sink takes it
+// with the buffer, at the flush check that follows every commit.
 func (s *Stream) commit(buf []byte, start int) {
-	if s.out != nil && len(buf)-start >= FlushThreshold {
+	if s.out != nil && !s.sink && len(buf)-start >= FlushThreshold {
 		s.stream.SetBuffer(buf[:start])
 		s.writeThrough(buf[start:])
 		return
@@ -225,6 +239,15 @@ func (s *Stream) commit(buf []byte, start int) {
 // empty-buffer check only skips a pointless zero-length Write; content is large
 // by the time we get here, so it is written either way.
 func (s *Stream) writeThrough(content []byte) {
+	if s.sink {
+		if len(s.stream.Buffer())+len(content) < sinkThreshold {
+			s.stream.SetBuffer(append(s.stream.Buffer(), content...)) // kept, as without a writer
+			return
+		}
+		s.drain()
+		_, _ = s.out.Write(content)
+		return
+	}
 	if len(s.stream.Buffer()) > 0 && s.stream.Flush() != nil {
 		// Same as flushIfFull: jsoniter latches the error, so these bytes can never
 		// reach the client and holding them only pins memory.
@@ -236,6 +259,15 @@ func (s *Stream) writeThrough(content []byte) {
 	}
 	if _, err := s.out.Write(content); err != nil {
 		s.stream.Error = err
+	}
+}
+
+// drain hands the buffer to a sink. It never fails, so it also takes what was written after an
+// encoding error latched, as a stream without a writer keeps it.
+func (s *Stream) drain() {
+	if buf := s.stream.Buffer(); len(buf) > 0 {
+		_, _ = s.out.Write(buf)
+		s.stream.SetBuffer(buf[:0])
 	}
 }
 
@@ -363,8 +395,12 @@ func (s *Stream) RewindField(mark, depth int) bool {
 	return true
 }
 
-// Flush flushes the underlying stream
+// Flush flushes the underlying stream. A sink is handed the buffer only once it holds sinkThreshold, so
+// a response that stays below it never leaves the buffer, as with a stream without a writer.
 func (s *Stream) Flush() error {
+	if s.sink {
+		return nil
+	}
 	return s.stream.Flush()
 }
 
@@ -501,5 +537,5 @@ func (s *Stream) consumeField() {
 func (s *Stream) afterValue() {
 	s.consumeField()
 	s.separatorPending = len(s.stack) > 0
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }

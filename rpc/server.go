@@ -54,9 +54,22 @@ type Server struct {
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
+	spool               answerSpool
 	bodyLimit           int64
 	trustContentLength  bool
 	bodyBuf             *bodyBuffer
+}
+
+// SetSpoolDir sets the directory where a WS or IPC answer that outgrows the stream's buffer waits
+// until it is complete, and the room its answers have there. Without it such answers are built in
+// memory, as with streaming disabled, and the limit is not read. Call it before serving.
+func (s *Server) SetSpoolDir(dir string) {
+	s.spool.dir = dir
+	if dir == "" || s.disableStreaming {
+		return
+	}
+	s.spool.limit = spoolLimit()
+	s.spool.left.Store(s.spool.limit)
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -180,6 +193,9 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 	}
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
+	if !s.disableStreaming && s.spool.dir != "" {
+		h.spool = &s.spool
+	}
 	for {
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
 		if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
