@@ -45,6 +45,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
+var errInvalidForkchoice = errors.New("invalid forkchoice state")
+
 type forkchoiceOutcome struct {
 	result ForkChoiceResult
 	err    error
@@ -851,6 +853,15 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			if !initialCycle {
 				return nil
 			}
+			// Catch-up commits inside RunLoop. Check finality after the cycle has
+			// passed block validation and before it can change the database.
+			valid, err := e.verifyForkchoiceHashes(ctx, rwtx, blockHash, finalizedHash, safeHash)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return errInvalidForkchoice
+			}
 			// Catchup: drain the agg-level collation+prune on its own RW tx.
 			roTx.Rollback()
 			if _, _, pruneErr := e.runForkchoicePrune(true); pruneErr != nil && !errors.Is(pruneErr, context.Canceled) {
@@ -913,6 +924,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return newTx, freshSD, nil
 		},
 	})
+	if errors.Is(err, errInvalidForkchoice) {
+		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{Status: ExecutionStatusInvalidForkchoice}, stateFlushingInParallel)
+		return nil
+	}
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
