@@ -194,7 +194,8 @@ func TestUnderservedSubnetPeerAdmittedAtInboundCap(t *testing.T) {
 	s.cfg.NetworkConfig = &clparams.NetworkConfig{AttSubnetKey: "attnets"}
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	// Without a fork digest every subnet has zero subscribers, so every advertised subnet is underserved.
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, errors.New("no fork digest")).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(uint64(0)).Return(common.Bytes4{}, errors.New("no fork digest")).AnyTimes()
 	s.ethClock = clock
 	validate := func() (bool, error) { return true, nil }
 

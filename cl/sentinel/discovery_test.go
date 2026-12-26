@@ -338,7 +338,7 @@ func TestUnderservedSubnetsBelowMeshLowWatermark(t *testing.T) {
 	coverage[3] = 5
 	coverage[7] = 0
 
-	require.Equal(t, []subnetSearchState{{idx: 7, wanted: 6}, {idx: 3, wanted: 1}}, underservedSubnets(&coverage))
+	require.Equal(t, []subnetSearchState{{idx: 7, wanted: 6}, {idx: 3, wanted: 1}}, underservedSubnets(coverage[:]))
 }
 
 func TestPeerCoveringSubnetBelowMeshLowWatermarkIsWanted(t *testing.T) {
@@ -349,13 +349,13 @@ func TestPeerCoveringSubnetBelowMeshLowWatermarkIsWanted(t *testing.T) {
 	peerSubnets := bitfield.NewBitvector64()
 	peerSubnets.SetBitAt(3, true)
 
-	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
+	require.False(t, coversUnderservedSubnet(peerSubnets, coverage[:]))
 	coverage[3] = 5
-	require.True(t, coversUnderservedSubnet(peerSubnets, &coverage))
+	require.True(t, coversUnderservedSubnet(peerSubnets, coverage[:]))
 	coverage[3] = 0
 	coverage[4] = 0
 	peerSubnets.SetBitAt(3, false)
-	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
+	require.False(t, coversUnderservedSubnet(peerSubnets, coverage[:]))
 }
 
 // A discv5 walk that finds no node blocks in Next; the search must still end when its context does.

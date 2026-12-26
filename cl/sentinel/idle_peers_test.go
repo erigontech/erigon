@@ -12,9 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestSelectIdlePeersTakesOnlyPeersIdleForTheWholeWindow(t *testing.T) {
@@ -97,11 +99,14 @@ func TestSubnetsOfConnectedPeersIgnoresTopicPeersThatAreGone(t *testing.T) {
 
 // idleTestSentinel returns a Sentinel whose router tracks remote subscriptions
 // without joining the subnet topics itself.
-func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time.Time) *Sentinel {
+func idleTestSentinel(t *testing.T, local host.Host, version clparams.StateVersion, lastUseful map[peer.ID]time.Time) *Sentinel {
 	t.Helper()
 	s := testSentinel(t, local)
+	s.cfg.NetworkConfig, _ = clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(7)).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(uint64(7)).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(uint64(7)).Return(version).AnyTimes()
 	s.ethClock = clock
 	ps, err := pubsub.NewGossipSub(t.Context(), local)
 	require.NoError(t, err)
@@ -112,7 +117,7 @@ func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time
 func TestEvictIdlePeersRunsOnlyAtThePeerCap(t *testing.T) {
 	local, remote := connectedPair(t)
 	now := time.Now()
-	s := idleTestSentinel(t, local, map[peer.ID]time.Time{remote.ID(): now.Add(-2 * peerIdleWindow)})
+	s := idleTestSentinel(t, local, clparams.HezeVersion, map[peer.ID]time.Time{remote.ID(): now.Add(-2 * peerIdleWindow)})
 
 	s.cfg.MaxPeerCount = 2
 	s.evictIdlePeers(now)
@@ -127,7 +132,7 @@ func TestEvictIdlePeersFreesAnInboundSlotWhenOnlyTheInboundShareIsFull(t *testin
 	local, remote := connectedPair(t)
 	now := time.Now()
 	// For remote, local is an inbound peer. A cap of 2 leaves 1 inbound slot, now taken.
-	s := idleTestSentinel(t, remote, map[peer.ID]time.Time{local.ID(): now.Add(-2 * peerIdleWindow)})
+	s := idleTestSentinel(t, remote, clparams.HezeVersion, map[peer.ID]time.Time{local.ID(): now.Add(-2 * peerIdleWindow)})
 	s.cfg.MaxPeerCount = 2
 	s.evictIdlePeers(now)
 	waitDisconnected(t, remote, local.ID())
@@ -137,7 +142,7 @@ func TestEvictIdlePeersKeepsThePeerASubnetNeeds(t *testing.T) {
 	local := newListeningHost(t)
 	now := time.Now()
 	lastUseful := map[peer.ID]time.Time{}
-	s, remotes := subnet0Sentinel(t, local, 1, lastUseful)
+	s, remotes := subnet0Sentinel(t, local, clparams.HezeVersion, 1, lastUseful)
 	lastUseful[remotes[0]] = now.Add(-2 * peerIdleWindow)
 
 	s.cfg.MaxPeerCount = 1
@@ -148,12 +153,12 @@ func TestEvictIdlePeersKeepsThePeerASubnetNeeds(t *testing.T) {
 func TestEvictIdlePeersKeepsAUsefulPeerAndAStaticPeer(t *testing.T) {
 	local, remote := connectedPair(t)
 	now := time.Now()
-	s := idleTestSentinel(t, local, map[peer.ID]time.Time{remote.ID(): now.Add(-peerIdleWindow / 2)})
+	s := idleTestSentinel(t, local, clparams.HezeVersion, map[peer.ID]time.Time{remote.ID(): now.Add(-peerIdleWindow / 2)})
 	s.cfg.MaxPeerCount = 1
 	s.evictIdlePeers(now)
 	require.Equal(t, network.Connected, local.Network().Connectedness(remote.ID()))
 
-	s = idleTestSentinel(t, local, map[peer.ID]time.Time{remote.ID(): now.Add(-2 * peerIdleWindow)})
+	s = idleTestSentinel(t, local, clparams.HezeVersion, map[peer.ID]time.Time{remote.ID(): now.Add(-2 * peerIdleWindow)})
 	s.cfg.MaxPeerCount = 1
 	s.staticPeers = map[peer.ID]struct{}{remote.ID(): {}}
 	s.evictIdlePeers(now)
@@ -186,7 +191,7 @@ func (s *creditedDuringPassP2P) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 func TestEvictIdlePeersKeepsAPeerCreditedDuringThePass(t *testing.T) {
 	local, remote := connectedPair(t)
 	now := time.Now()
-	s := idleTestSentinel(t, local, nil)
+	s := idleTestSentinel(t, local, clparams.HezeVersion, nil)
 	s.p2p = &creditedDuringPassP2P{stubP2P: s.p2p.(stubP2P), lookups: map[peer.ID]int{}, idle: now.Add(-2 * peerIdleWindow), fresh: now}
 	s.cfg.MaxPeerCount = 1
 	s.evictIdlePeers(now)
@@ -230,9 +235,9 @@ func withClosingPeer(s *Sentinel, local host.Host, closing peer.ID, lastUseful m
 	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: closing}}, ps: s.p2p.Pubsub(), lastUseful: lastUseful}
 }
 
-func subnet0Sentinel(t *testing.T, local host.Host, peerCount int, lastUseful map[peer.ID]time.Time) (*Sentinel, []peer.ID) {
+func subnet0Sentinel(t *testing.T, local host.Host, version clparams.StateVersion, peerCount int, lastUseful map[peer.ID]time.Time) (*Sentinel, []peer.ID) {
 	t.Helper()
-	s := idleTestSentinel(t, local, lastUseful)
+	s := idleTestSentinel(t, local, version, lastUseful)
 	topicName := fmt.Sprintf("/eth2/%x/%s/%s", common.Bytes4{1, 2, 3, 4}, gossip.TopicNameBeaconAttestation(0), gossip.SSZSnappyCodec)
 	remotes := make([]peer.ID, 0, peerCount)
 	for range peerCount {
@@ -267,7 +272,7 @@ func TestEvictIdlePeersCountsOnlyConnectedPeersInSubnetCoverage(t *testing.T) {
 	local := newListeningHost(t)
 	now := time.Now()
 	lastUseful := map[peer.ID]time.Time{}
-	s, remotes := subnet0Sentinel(t, local, minimumPeersPerSubnet+1, lastUseful)
+	s, remotes := subnet0Sentinel(t, local, clparams.HezeVersion, minimumPeersPerSubnet+1, lastUseful)
 	for _, pid := range remotes {
 		lastUseful[pid] = now
 	}
@@ -282,7 +287,7 @@ func TestEvictIdlePeersCountsOnlyConnectedPeersInSubnetCoverage(t *testing.T) {
 
 func TestPruneExcessPeersCountsOnlyConnectedPeersInSubnetCoverage(t *testing.T) {
 	local := newListeningHost(t)
-	s, remotes := subnet0Sentinel(t, local, 2, nil)
+	s, remotes := subnet0Sentinel(t, local, clparams.HezeVersion, 2, nil)
 	closing, last := remotes[0], remotes[1]
 	withClosingPeer(s, local, closing, nil)
 
