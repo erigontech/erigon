@@ -69,7 +69,7 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 		KeyCount:   1,
 		BucketSize: 10,
 		TmpDir:     dir,
-		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, name.String())),
+		IndexFile:  filepath.Join(dir, name.Type().IdxFileName(ver, from, to)),
 		LeafSize:   8,
 	}, logger)
 	require.NoError(t, err)
@@ -2795,33 +2795,57 @@ func TestRemoveOverlapsUnlinksOrphanedIdxAfterTheCallback(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(dir, orphan))
 }
 
+func TestRemoveOverlapsKeepsTheIdxOfADownloadingSegment(t *testing.T) {
+	for _, partVer := range []snaptype.Version{version.V1_1, version.V1_0} {
+		t.Run(partVer.String(), func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+			createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+			require.NoError(t, os.Rename(
+				filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers)),
+				filepath.Join(dir, snaptype.SegmentFileName(partVer, 0, 1_000, snaptype2.Enums.Headers)+".part")))
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+
+			require.NoError(t, s.RemoveOverlaps(nil))
+
+			require.FileExists(t, filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers.String())))
+		})
+	}
+}
+
+func TestRemoveOverlapsKeepsAReversedRangeIdx(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	reversed := filepath.Join(dir, "v1.1-000000004-000000002-headers.idx")
+	require.NoError(t, os.WriteFile(reversed, []byte{1}, 0o644))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	require.NotPanics(t, func() { require.NoError(t, s.RemoveOverlaps(nil)) })
+
+	require.FileExists(t, reversed)
+}
+
 func TestRemoveOverlapsKeepsTheIdxOfAnUnopenedSegment(t *testing.T) {
 	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
 		t.Run(typ.Name(), func(t *testing.T) {
 			logger := log.New()
 			dir := t.TempDir()
-			write := func(to uint64) []string {
-				f := typ.FileInfo(dir, 0, to)
-				c, err := seg.NewCompressor(t.Context(), "test", f.Path, dir, seg.DefaultCfg, log.LvlDebug, logger)
-				require.NoError(t, err)
-				defer c.Close()
-				c.DisableFsync()
-				require.NoError(t, c.AddWord([]byte{1}))
-				require.NoError(t, c.Compress())
-				require.NoError(t, BeaconSimpleIdx(t.Context(), f, 0, dir, &background.Progress{}, log.LvlDebug, logger))
-				return []string{f.Path, filepath.Join(dir, typ.IdxFileNames(0, to)[0])}
-			}
-			write(2_000)
+			createTestSegmentFile(t, 0, 2_000, typ.Enum(), dir, version.V1_1, logger)
 			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype.CaplinSnapshotTypes, snaptype.BeaconBlocks, false, logger)
 			defer s.Close()
 			require.NoError(t, s.OpenFolder())
-			unopened := write(1_000)
+			createTestSegmentFile(t, 0, 1_000, typ.Enum(), dir, version.V1_1, logger)
 
 			require.NoError(t, s.RemoveOverlaps(nil))
 
-			for _, f := range unopened {
-				require.FileExists(t, f)
-			}
+			require.FileExists(t, filepath.Join(dir, typ.FileName(version.V1_1, 0, 1_000)))
+			require.FileExists(t, filepath.Join(dir, typ.IdxFileNames(0, 1_000)[0]))
 		})
 	}
 }

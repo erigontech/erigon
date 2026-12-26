@@ -1668,7 +1668,6 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		return err
 	}
 	list = slices.DeleteFunc(list, notOwned)
-	segments := slices.Clone(list)
 	list, superseded := supersededEqualRangeVersions(list)
 	// A hidden file covers nothing yet: its smaller files stay until every type has its range.
 	hidden := s.hiddenFiles()
@@ -1691,8 +1690,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	}
 	idxList = slices.DeleteFunc(idxList, notOwned)
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
-	_, accessorsToRemove := findOverlaps(slices.DeleteFunc(idxList, hidden))
-	accessorsToRemove = append(accessorsToRemove, supersededIdx...)
+	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
+	accessorsToRemove := slices.Concat(coveredIdx, supersededIdx)
 
 	// Notify the seeder before deletion. Includes idx overlaps whose .seg is already gone
 	// (kill between deletes): those have no DirtySegment, so reclamation can't reach them.
@@ -1726,9 +1725,15 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
-	orphaned := slices.DeleteFunc(accessorsToRemove, func(idx snaptype.FileInfo) bool {
-		return slices.ContainsFunc(segments, func(sn snaptype.FileInfo) bool {
-			return sn.Type.Enum() == idx.Type.Enum() && sn.From == idx.From && sn.To == idx.To
+	entries, err := dir.ReadDir(s.dir)
+	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
+		if err != nil || idx.To < idx.From {
+			return true
+		}
+		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
+		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			matched, _ := filepath.Match(mask, e.Name())
+			return matched
 		})
 	})
 	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
