@@ -82,10 +82,10 @@ func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAcce
 			StorageChanges: []types.SlotChanges{slot(index), slot(index + systemHistoryLength)},
 		})
 	}
-	if number := child.Number.Uint64(); config.IsPrague(child.Time) && number != 0 {
+	if config.IsPrague(child.Time) {
 		writes = append(writes, types.AccountChanges{
 			Address:        params.HistoryStorageAddress.Value(),
-			StorageChanges: []types.SlotChanges{slot((number - 1) % systemHistoryLength)},
+			StorageChanges: []types.SlotChanges{slot((child.Number.Uint64() - 1) % systemHistoryLength)},
 		})
 	}
 	return writes
@@ -151,7 +151,7 @@ func (bra *BlockReadAheader) WarmMempool(
 	var rounds int
 	var lastErr error
 	if writes := systemCallWrites(config, child); len(writes) > 0 {
-		lastErr = bra.warmBAL(ctx, db, writes, nil, balCodeWarmupNone, len(writes))
+		lastErr = bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, writes, nil, balCodeWarmupNone, len(writes))
 	}
 	for ctx.Err() == nil {
 		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
