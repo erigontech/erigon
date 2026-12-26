@@ -533,7 +533,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		if flat {
 			entered = true
-			evm.enterLater(CALL, depth, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+			evm.enterLater(CALL, depth, caller, addr, gas, snapshot, gasTracing, contract, input, false)
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
@@ -634,7 +634,7 @@ func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input [
 		contract := Contract{caller: caller, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		if flat {
 			entered = true
-			evm.enterLater(CALLCODE, depth, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+			evm.enterLater(CALLCODE, depth, caller, addr, gas, snapshot, gasTracing, contract, input, false)
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
@@ -718,7 +718,7 @@ func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Add
 		contract := Contract{caller: callerAddress, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		if flat {
 			entered = true
-			evm.enterLater(DELEGATECALL, depth, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+			evm.enterLater(DELEGATECALL, depth, caller, addr, gas, snapshot, gasTracing, contract, input, false)
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
@@ -815,7 +815,7 @@ func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input
 		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
 		if flat {
 			entered = true
-			evm.enterLater(STATICCALL, depth, caller, addr, gas, snapshot, gasTracing, &contract, input, true)
+			evm.enterLater(STATICCALL, depth, caller, addr, gas, snapshot, gasTracing, contract, input, true)
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, true)
@@ -846,10 +846,10 @@ type callFrame struct {
 }
 
 // enterLater records a call whose callee the caller's loop runs.
-func (evm *EVM) enterLater(typ OpCode, depth int, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
+func (evm *EVM) enterLater(typ OpCode, depth int, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract Contract, input []byte, readOnly bool) {
 	f := evm.pushFrame()
 	f.typ, f.depth, f.caller, f.addr, f.gas, f.snapshot, f.gasTracing = typ, depth, caller, addr, gas, snapshot, gasTracing
-	f.contract, f.input, f.readOnly, f.child = *contract, input, readOnly, nil
+	f.contract, f.input, f.readOnly, f.child = contract, input, readOnly, nil
 }
 
 // endCall is the end of call, callCode, delegateCall or staticCall after the caller's loop ran the callee.
