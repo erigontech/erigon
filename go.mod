@@ -37,7 +37,7 @@ require (
 	github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
-	github.com/erigontech/evmone_precompiles v0.26.0
+	github.com/erigontech/evmone_precompiles v0.26.1-0.20261224073016-642be0b66d9e
 	github.com/erigontech/fastkeccak v1.2.0
 	github.com/erigontech/mdbx-go v0.43.4
 	github.com/erigontech/secp256k1 v1.4.1

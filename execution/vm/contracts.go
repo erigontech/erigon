@@ -776,10 +776,10 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192),
-		len(bytes.TrimLeft(mod, "\x00")) >= 192 && len(bytes.TrimLeft(exp, "\x00")) >= 16:
+		len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16:
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
-		// Montgomery form. From 1536-bit moduli, math/big is faster for the smallest exponents and
-		// for exponents of 128 bits and more, where its 4-bit window pays off.
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents; from
+		// 4096-bit moduli also for exponents of 128 bits and more, where its 4-bit window pays off.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
