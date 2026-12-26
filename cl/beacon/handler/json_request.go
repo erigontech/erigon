@@ -53,6 +53,19 @@ func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, li
 }
 
 func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, maxItems uint64) ([]*T, error) {
+	return decodeJSONListWith(w, r, maxBytes, maxItems, func(dec *json.Decoder, index int) (*T, error) {
+		var item *T
+		if err := dec.Decode(&item); err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return nil, nullElementError(index)
+		}
+		return item, nil
+	})
+}
+
+func decodeJSONListWith[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, maxItems uint64, decode func(*json.Decoder, int) (T, error)) ([]T, error) {
 	body := limitedRequestBody(w, r, maxBytes)
 	dec := json.NewDecoder(body)
 	first, err := dec.Token()
@@ -62,20 +75,17 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	if err != nil {
 		return nil, err
 	}
-	var list []*T
+	var list []T
 	switch first {
 	case json.Delim('['):
-		list = make([]*T, 0)
+		list = make([]T, 0)
 		for dec.More() {
 			if uint64(len(list)) >= maxItems {
 				return nil, jsonListErrorAtLimit(dec, body, maxItems, len(list) > 0)
 			}
-			var item *T
-			if err := dec.Decode(&item); err != nil {
+			item, err := decode(dec, len(list))
+			if err != nil {
 				return nil, err
-			}
-			if item == nil {
-				return nil, nullElementError(len(list))
 			}
 			list = append(list, item)
 		}

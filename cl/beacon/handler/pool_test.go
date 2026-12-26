@@ -3034,14 +3034,20 @@ func TestPoolPublishesValidItemsWithIncompleteAttestationData(t *testing.T) {
 			valid := strings.Trim(tt.body, "[]")
 			incomplete := strings.Replace(valid, `"beacon_block_root":"`+common.Hash{}.Hex()+`",`, "", 1)
 			require.NotEqual(t, valid, incomplete)
-			tt.body = "[" + incomplete + "," + valid + "," + incomplete + "]"
+			tt.body = "[" + incomplete + "," + valid + ",null," + incomplete + "]"
 			recorder := servePoolAttestations(t, handler, tt)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 			var response poolingError
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-			require.Len(t, response.Failures, 2)
-			require.Equal(t, 0, response.Failures[0].Index)
-			require.Equal(t, 2, response.Failures[1].Index)
+			require.Len(t, response.Failures, 3)
+			for i, index := range []int{0, 2, 3} {
+				require.Equal(t, index, response.Failures[i].Index)
+				if index == 2 {
+					require.Equal(t, "element at index 2 is null", response.Failures[i].Message)
+				} else {
+					require.Contains(t, response.Failures[i].Message, "missing a required field")
+				}
+			}
 		})
 	}
 }
