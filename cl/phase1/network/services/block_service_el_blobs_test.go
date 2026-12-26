@@ -545,7 +545,7 @@ func TestQueuedUnknownParentGloasBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Empty(t, *starts)
 
 	processing.err = nil
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.NoError(t, job.lastAttempt.err)
 	require.Equal(t, []elImportStart{{root: root, admitted: true}}, *starts)
 }
@@ -633,7 +633,7 @@ func TestQueuedUnknownParentFuluBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Equal(t, []elImportStart{{root: root}}, *starts)
 
 	processing.err = forkchoice.ErrEIP7594ColumnDataNotAvailable
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.ErrorIs(t, job.lastAttempt.err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
 	require.Len(t, *starts, 1)
 }
@@ -876,6 +876,8 @@ func TestGloasBlockRejectedByForkChoiceStartsNoELColumnsImport(t *testing.T) {
 			require.Empty(t, *starts)
 			require.Empty(t, columns.published)
 			requireBlockNotStored(t, f.service, f.root)
+			_, queued := f.service.blocksScheduledForLaterExecution.Load([32]byte(f.root))
+			require.Equal(t, !errors.Is(rejection, forkchoice.ErrBlockInvalid), queued)
 		})
 		t.Run("queued/"+rejection.Error(), func(t *testing.T) {
 			service, _, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 2)
@@ -891,6 +893,23 @@ func TestGloasBlockRejectedByForkChoiceStartsNoELColumnsImport(t *testing.T) {
 			requireBlockNotStored(t, service, root)
 		})
 	}
+}
+
+func TestGossipGloasBlockIsStoredByRetryAfterForkChoiceFailure(t *testing.T) {
+	f := newGloasELImport(t, 0)
+	f.processing.err = errors.New("transient")
+	require.ErrorIs(t, f.service.ProcessMessage(t.Context(), nil, f.child), ErrIgnore)
+	requireBlockNotStored(t, f.service, f.root)
+
+	f.processing.err = nil
+	job := serviceJob(t, f.service, f.root)
+	f.service.processScheduledBlock(t.Context(), f.root, job, time.Now())
+
+	require.NoError(t, job.lastAttempt.err)
+	require.Equal(t, int32(2), f.processing.calls.Load())
+	require.True(t, blockPersisted(t, f.service, f.root))
+	_, queued := f.service.blocksScheduledForLaterExecution.Load([32]byte(f.root))
+	require.False(t, queued)
 }
 
 func TestGossipGloasBlockWaitingForItsParentEnvelopeStartsELColumnsImportWhenRetryAdmitsIt(t *testing.T) {
@@ -951,6 +970,7 @@ func TestProcessMessageStartsFuluELColumnsImportBeforeAdmission(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	waitForGossipImports(t, service)
 
 	require.Equal(t, []elImportStart{{root: root, admitted: false}}, *starts)
 	require.Equal(t, int32(1), processing.calls.Load())
