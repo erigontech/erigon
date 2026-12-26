@@ -84,7 +84,7 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	signer := types.MakeSigner(cfg, blockNum, block.Time())
 
 	// Derive chain rules from the block context (matches how callBlock does it).
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, tx, api._blockReader, cfg)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api.viewReader(), cfg)
 	rules := blockCtx.Rules(cfg)
 
 	// Build msgs and callParams — identical inputs for both paths.
@@ -161,7 +161,7 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 
 	// Sequential path — uses the stateReader/cache prepared above.
 	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, cachedReader, state.NewBlockState(nil), txs, msgs,
-		callParams, header, parentNrOrHash.RequireCanonical, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
+		callParams, header, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, sequentialResults, len(txs))
 

@@ -40,7 +40,7 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txIndex)); err != nil {
 		return err
 	}
-	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), api._blockReader, tracer)
+	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), api.viewReader(), tracer)
 
 	// if block number changed, calculate all related field
 	header, err := api._blockReader.HeaderByNumber(ctx, tx, blockNum)

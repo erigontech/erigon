@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"reflect"
 	"slices"
@@ -59,6 +60,56 @@ type blockHashReader struct {
 func (r *blockHashReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
 	r.hashes = append(r.hashes, number)
 	if number != 0 && number == r.missing {
+		return common.Hash{}, false, nil
+	}
+	return r.FullBlockReader.CanonicalHash(ctx, tx, number)
+}
+
+func TestBlockTraceFailsOnMissingHash(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			testAddr: {Balance: big.NewInt(common.Ether)},
+			contract: {Code: []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)}, Balance: new(big.Int)},
+		},
+	}))
+	generated, err := m.GenerateChain(3, func(i int, block *blockgen.BlockGen) {
+		if i != 2 {
+			return
+		}
+		for nonce := range uint64(12) {
+			tx, err := types.SignTx(types.NewTransaction(nonce, contract, new(uint256.Int), 100_000, uint256.NewInt(1), nil), *types.LatestSigner(m.ChainConfig), testKey)
+			require.NoError(t, err)
+			block.AddTxWithChain(func(_ common.Hash, number uint64) (*types.Header, error) {
+				return block.PrevBlock(int(number) - 1).Header(), nil
+			}, nil, tx)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	tracer := "callTracer"
+	for _, cpus := range []int{1, 16} {
+		t.Run(fmt.Sprintf("%d cores", cpus), func(t *testing.T) {
+			withReplayCPUs(t, cpus)
+			api := newDebugApiForTest(m)
+			trace := func() error {
+				_, err := streamedResult(func(stream *jsonstream.Stream) error {
+					return api.TraceBlockByNumber(t.Context(), 3, &tracersConfig.TraceConfig{Tracer: &tracer}, stream)
+				})
+				return err
+			}
+			require.NoError(t, trace())
+			api._blockReader = &missingHashReader{FullBlockReader: api._blockReader}
+			require.ErrorContains(t, trace(), "canonical hash of block 1 not found")
+		})
+	}
+}
+
+type missingHashReader struct{ dbservices.FullBlockReader }
+
+func (r *missingHashReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
+	if number == 1 {
 		return common.Hash{}, false, nil
 	}
 	return r.FullBlockReader.CanonicalHash(ctx, tx, number)
@@ -350,6 +401,82 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				}
 			})
 		}
+	}
+	latest, blockHash := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64())), block.Hash()
+	callArgs := ethapi.CallArgs{From: &testAddr, To: &contract, Gas: new(hexutil.Uint64(100_000))}
+	ethAPI := func(db kv.TemporalRoDB) *APIImpl { return newEthApiForTest(base, db, nil, nil) }
+	traceAPI := func(db kv.TemporalRoDB) *TraceAPIImpl { return NewTraceAPI(base, db, &rpccfg.TraceApiConfig{}) }
+	for name, call := range map[string]struct {
+		want any
+		run  func(ctx context.Context, db kv.TemporalRoDB) (any, error)
+	}{
+		"eth_call": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			var got string
+			err := trace(&got, func(stream *jsonstream.Stream) error {
+				return ethAPI(db).Call(ctx, callArgs, &latest, nil, nil, stream)
+			})
+			return got, err
+		}},
+		"eth_callMany": {ancestorHashes[2:], func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := ethAPI(db).CallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{callArgs}}}, StateContext{BlockNumber: latest, TransactionIndex: new(0)}, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			return got[0][0]["value"], nil
+		}},
+		"eth_createAccessList": {grandparentHash, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := ethAPI(db).CreateAccessList(ctx, callArgs, &latest, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			return (*got.Accesslist)[0].StorageKeys[0], nil
+		}},
+		"eth_simulateV1": {hexutil.Encode(slices.Concat(parentHash[:], blockHash[:])), func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := ethAPI(db).SimulateV1(ctx, SimulationRequest{BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{callArgs}}}}, &latest)
+			if err != nil {
+				return nil, err
+			}
+			return got[0].Calls[0].ReturnData, nil
+		}},
+		"trace_call": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := traceAPI(db).Call(ctx, TraceCallParam{From: &testAddr, To: &contract, Gas: new(hexutil.Uint64(100_000))}, []string{TraceTypeTrace}, &latest, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			return got.Output.String(), nil
+		}},
+		"trace_replayTransaction": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := traceAPI(db).ReplayTransaction(ctx, txHash, []string{TraceTypeTrace}, nil)
+			if err != nil {
+				return nil, err
+			}
+			return got.Output.String(), nil
+		}},
+		"trace_replayBlockTransactions": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := traceAPI(db).ReplayBlockTransactions(ctx, latest, []string{TraceTypeTrace}, nil)
+			if err != nil {
+				return nil, err
+			}
+			return got[0].Output.String(), nil
+		}},
+		"trace_block": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			got, err := traceAPI(db).Block(ctx, rpc.BlockNumber(block.NumberU64()), nil)
+			if err != nil {
+				return nil, err
+			}
+			return got[0].Result.(*TraceResult).Output.String(), nil
+		}},
+	} {
+		t.Run(name+"/ancestors replaced", func(t *testing.T) {
+			tx, err := m.DB.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			setCanonical(replacement[:2])
+			defer setCanonical(generated.Headers)
+			got, err := call.run(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: tx})
+			require.NoError(t, err)
+			require.EqualValues(t, call.want, got)
+		})
 	}
 	t.Run("debug_traceTransaction/canonical block not executed in the view", func(t *testing.T) {
 		setExecuted := func(number uint64) {

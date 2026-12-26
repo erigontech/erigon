@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -44,13 +45,13 @@ type Resetable interface {
 }
 
 type TraceWorker struct {
-	stateReader  *state.HistoryReaderV3
-	engine       rules.EngineReader
-	headerReader dbservices.HeaderReader
-	tx           kv.Getter
-	chainConfig  *chain.Config
-	tracer       GenericTracer
-	evm          *vm.EVM
+	stateReader     *state.HistoryReaderV3
+	engine          rules.EngineReader
+	canonicalReader dbservices.CanonicalReader
+	tx              kv.Getter
+	chainConfig     *chain.Config
+	tracer          GenericTracer
+	evm             *vm.EVM
 
 	// calculated by .changeBlock()
 	blockHash common.Hash
@@ -62,18 +63,18 @@ type TraceWorker struct {
 	vmConfig  *vm.Config
 }
 
-func NewTraceWorker(tx kv.TemporalTx, cc *chain.Config, engine rules.EngineReader, br dbservices.HeaderReader, tracer GenericTracer) *TraceWorker {
+func NewTraceWorker(tx kv.TemporalTx, cc *chain.Config, engine rules.EngineReader, br dbservices.CanonicalReader, tracer GenericTracer) *TraceWorker {
 	stateReader := state.NewHistoryReaderV3(tx, 0)
 
 	ie := &TraceWorker{
-		tx:           tx,
-		engine:       engine,
-		chainConfig:  cc,
-		headerReader: br,
-		stateReader:  stateReader,
-		tracer:       tracer,
-		evm:          vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, cc, vm.Config{}),
-		vmConfig:     &vm.Config{NoBaseFee: true},
+		tx:              tx,
+		engine:          engine,
+		chainConfig:     cc,
+		canonicalReader: br,
+		stateReader:     stateReader,
+		tracer:          tracer,
+		evm:             vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, cc, vm.Config{}),
+		vmConfig:        &vm.Config{NoBaseFee: true},
 	}
 	if tracer != nil {
 		ie.vmConfig.Tracer = tracer.TracingHooks()
@@ -83,7 +84,7 @@ func NewTraceWorker(tx kv.TemporalTx, cc *chain.Config, engine rules.EngineReade
 
 func (e *TraceWorker) ChangeBlock(header *types.Header) {
 	e.blockNum = header.Number.Uint64()
-	blockCtx := transactions.NewEVMBlockContext(e.engine, header, true /* requireCanonical */, e.tx, e.headerReader, e.evm.ChainConfig())
+	blockCtx := transactions.NewEVMBlockContext(context.Background(), e.engine, header, e.tx, e.canonicalReader, e.evm.ChainConfig())
 	e.blockCtx = &blockCtx
 	e.blockHash = header.Hash()
 	e.header = header
