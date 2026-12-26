@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"strings"
 
@@ -1627,8 +1628,12 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
 
+	gasBudget := api.gasCap // shared by the whole request, as in eth_callMany: return data costs memory gas
+	if gasBudget == 0 {
+		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
+	}
 	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader, state.NewBlockState(nil),
-		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides)
+		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides, gasBudget)
 	if err != nil {
 		return nil, callError(err)
 	}
@@ -1643,7 +1648,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader, bs *state.BlockState,
 	txns []types.Transaction, msgs []*types.Message, callParams []TraceCallParam,
 	header *types.Header, requireCanonical, advanceTxNum, noBaseFee bool,
-	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides,
+	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides, gasBudget uint64,
 ) ([]*TraceCallResult, *tracing.Hooks, error) {
 	chainConfig, err := api.chainConfig(ctx, dbtx)
 	if err != nil {
@@ -1695,6 +1700,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if err := common.Stopped(ctx.Done()); err != nil {
 			return nil, nil, err
 		}
+		if gasBudget == 0 {
+			return nil, nil, clientLimitExceededError("the calls of the request used all of --rpc.gascap")
+		}
+		msg.ChangeGas(gasBudget, msg.Gas())
 
 		args := callParams[txIndex]
 		traceTypeTrace, traceTypeStateDiff, traceTypeVmTrace, err := parseTraceTypes(args.traceTypes)
@@ -1765,6 +1774,8 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
+
+		gasBudget -= execResult.ReceiptGasUsed
 
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
