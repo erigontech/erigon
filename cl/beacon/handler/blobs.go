@@ -110,7 +110,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 	}
 	tx.Rollback()
 
-	out, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot)
+	out, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot == blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -144,8 +144,8 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 		WithOptimistic(isOptimistic), nil
 }
 
-func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot, canonicalRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
-	if blockRoot == canonicalRoot && a.caplinSnapshots != nil && slot < a.caplinSnapshots.FrozenBlobs() {
+func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot common.Hash, canonical bool) ([]*cltypes.BlobSidecar, bool, error) {
+	if canonical && a.caplinSnapshots != nil && slot < a.caplinSnapshots.FrozenBlobs() {
 		sidecars, err := a.caplinSnapshots.ReadBlobSidecars(slot)
 		if err != nil {
 			return nil, false, err
@@ -270,33 +270,20 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 		return nil, err
 	}
 
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	block, canonical, isOptimistic, err := a.readConsensusBlockByRoot(ctx, tx, blockRoot)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		return nil, err
 	}
-	if slot == nil {
+	if block == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
+	slot := block.Block.Slot
 
-	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
-	}
-
-	reqVersion := a.beaconChainCfg.GetCurrentStateVersion(*slot / a.beaconChainCfg.SlotsPerEpoch)
+	reqVersion := a.beaconChainCfg.GetCurrentStateVersion(slot / a.beaconChainCfg.SlotsPerEpoch)
 	if reqVersion >= clparams.FuluVersion {
 		if !a.peerDas.IsArchivedMode() && !a.peerDas.StateReader().IsSupernode() {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("blobs are not supported for non-archived mode and non-supernode"))
 		}
-	}
-
-	// read the blobs
-	block, err := a.blockReader.ReadBlockByRoot(ctx, tx, blockRoot)
-	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
-	}
-	if block == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
 
 	var indicies []uint64
@@ -332,13 +319,13 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 
 	// collect the blobs
 	blobs := solid.NewStaticListSSZ[*cltypes.Blob](int(a.beaconChainCfg.MaxBlobCommittmentsPerBlock), int(cltypes.BYTES_PER_BLOB))
-	blobSidecars, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot)
+	blobSidecars, found, err := a.readBlobSidecars(ctx, slot, blockRoot, canonical)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 	if !found {
 		if reqVersion >= clparams.FuluVersion && len(indicies) > 0 {
-			columnBlobs, _, err := a.peerDas.BlobsFromColumns(ctx, *slot, blockRoot, indicies, false)
+			columnBlobs, _, err := a.peerDas.BlobsFromColumns(ctx, slot, blockRoot, indicies, false)
 			if err != nil && !errors.Is(err, das.ErrColumnsNotKept) {
 				return nil, blobsFromColumnsError(err)
 			}
@@ -350,8 +337,8 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		return beaconhttp.NewBeaconResponse(blobs).
-			WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()).
-			WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+			WithFinalized(canonical && slot <= a.forkchoiceStore.FinalizedSlot()).
+			WithOptimistic(isOptimistic), nil
 	}
 	for _, index := range indicies {
 		if index >= uint64(len(blobSidecars)) {
@@ -362,6 +349,6 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 	}
 
 	return beaconhttp.NewBeaconResponse(blobs).
-		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()).
-		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+		WithFinalized(canonical && slot <= a.forkchoiceStore.FinalizedSlot()).
+		WithOptimistic(isOptimistic), nil
 }
