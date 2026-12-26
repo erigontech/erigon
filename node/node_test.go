@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
@@ -121,20 +122,22 @@ func TestNodeUsedDataDir(t *testing.T) {
 	// Create a temporary folder to use as the data directory
 	dir := t.TempDir()
 
-	// Create a new node based on the data directory
-	original, originalErr := New(t.Context(), &nodecfg.Config{Dirs: datadir.New(dir)}, log.New())
-	if originalErr != nil {
-		t.Fatalf("failed to create original protocol stack: %v", originalErr)
-	}
-	defer original.Close()
-	if err := original.Start(); err != nil {
-		t.Fatalf("failed to start original protocol stack: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Create a new node based on the data directory
+		original, originalErr := New(t.Context(), &nodecfg.Config{Dirs: datadir.New(dir)}, log.New())
+		if originalErr != nil {
+			t.Fatalf("failed to create original protocol stack: %v", originalErr)
+		}
+		defer original.Close()
+		if err := original.Start(); err != nil {
+			t.Fatalf("failed to start original protocol stack: %v", err)
+		}
 
-	// Create a second node based on the same data directory and ensure failure
-	if _, err := New(t.Context(), &nodecfg.Config{Dirs: datadir.New(dir)}, log.New()); !errors.Is(err, datadir.ErrDataDirLocked) {
-		t.Fatalf("duplicate datadir failure mismatch: have %v, want %v", err, datadir.ErrDataDirLocked)
-	}
+		// Create a second node based on the same data directory and ensure failure
+		if _, err := New(t.Context(), &nodecfg.Config{Dirs: datadir.New(dir)}, log.New()); !errors.Is(err, datadir.ErrDataDirLocked) {
+			t.Fatalf("duplicate datadir failure mismatch: have %v, want %v", err, datadir.ErrDataDirLocked)
+		}
+	})
 }
 
 func TestNodeRenamesOldVersionsOnlyUnderLock(t *testing.T) {

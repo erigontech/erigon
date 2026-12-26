@@ -42,6 +42,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -344,6 +345,65 @@ func TestSubmitBlindedBlocks(t *testing.T) {
 		require.Nil(t, block)
 		require.Nil(t, bundle)
 	})
+}
+
+func TestSubmitBlindedBlocksPreDeneb(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			src := cltypes.NewEth1Block(version, mockBeaconConfig)
+			src.BlockNumber = 42
+			src.Extra = solid.NewExtraData()
+			src.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
+			if version == clparams.CapellaVersion {
+				src.Withdrawals = cltypes.NewExecutionPayloadWithdrawals(version, mockBeaconConfig)
+				src.Withdrawals.Append(&cltypes.Withdrawal{Amount: 7})
+			}
+			want, err := src.HashSSZ()
+			require.NoError(t, err)
+			data, err := json.Marshal(src)
+			require.NoError(t, err)
+			reply, err := json.Marshal(BlindedBlockResponse{Version: version.String(), Data: data})
+			require.NoError(t, err)
+
+			for _, submitted := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+				block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, submitted)
+				client := relayClientForTest(http.StatusOK, io.NopCloser(bytes.NewReader(reply)))
+				payload, bundle, requests, err := client.SubmitBlindedBlocks(t.Context(), block)
+				require.NoError(t, err)
+				require.NotNil(t, payload)
+				require.Equal(t, version, payload.Version())
+				got, err := payload.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				require.Nil(t, bundle)
+				require.Nil(t, requests)
+			}
+		})
+	}
+}
+
+func TestSubmitBlindedBlocksIgnoresBellatrixWithdrawals(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
+	for _, withdrawals := range []string{`null`, `[{"amount":"7"}]`} {
+		t.Run(withdrawals, func(t *testing.T) {
+			reply := `{"version":"bellatrix","data":{"base_fee_per_gas":"1","withdrawals":` + withdrawals + `}}`
+			client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+			payload, _, _, err := client.SubmitBlindedBlocks(t.Context(), block)
+			require.NoError(t, err)
+			require.NotNil(t, payload.Withdrawals)
+			require.Zero(t, payload.Withdrawals.Len())
+		})
+	}
+}
+
+func TestSubmitBlindedBlocksRejectsUnsupportedVersion(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
+	for _, version := range []string{"unknown", "altair", "gloas"} {
+		reply := `{"version":"` + version + `","data":{}}`
+		client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+		_, _, _, err := client.SubmitBlindedBlocks(t.Context(), block)
+		require.ErrorContains(t, err, version)
+	}
 }
 
 func TestRequestExecutionPayloadBid(t *testing.T) {
@@ -1131,9 +1191,13 @@ func TestSubmitBlindedBlocksPayloadDecodeErrorIsBounded(t *testing.T) {
 	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	require.NoError(t, json.Unmarshal(mockBlindedBlockBytes, block))
 	field := strings.Repeat("x", 1<<20)
-	for _, version := range []string{"deneb", "electra", "fulu"} {
+	for _, version := range []string{"bellatrix", "capella", "deneb", "electra", "fulu"} {
 		t.Run(version, func(t *testing.T) {
-			body := io.NopCloser(strings.NewReader(`{"version":"` + version + `","data":{"execution_payload":{"gas_limit":"` + field + `"}}}`))
+			data := `{"gas_limit":"` + field + `"}`
+			if version != "bellatrix" && version != "capella" {
+				data = `{"execution_payload":` + data + `}`
+			}
+			body := io.NopCloser(strings.NewReader(`{"version":"` + version + `","data":` + data + `}`))
 			_, _, _, err := relayClientForTest(http.StatusOK, body).SubmitBlindedBlocks(t.Context(), block)
 			require.Error(t, err)
 			require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize)

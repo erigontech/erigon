@@ -1007,7 +1007,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		if err != nil {
 			return nil, err
 		}
-		return a.emptySlotResponse(proposerLookaheadIndices(st.GetProposerLookahead()), empty).
+		return a.emptySlotResponse(st.GetProposerLookahead(), empty).
 			WithHeader("Eth-Consensus-Version", version.String()).
 			WithVersion(version), nil
 	}
@@ -1046,7 +1046,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		)
 	}
 
-	proposerLookahead, ok := a.forkchoiceStore.GetProposerLookahead(*slot)
+	proposerLookahead, ok := a.forkchoiceStore.GetProposerLookahead(blockRoot)
 	if !ok {
 		if canonicalRoot != blockRoot {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read proposer lookahead: %x", blockRoot))
@@ -1080,18 +1080,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		}
 	}
 
-	return newBeaconResponse(proposerLookaheadIndices(proposerLookahead)).
+	return newBeaconResponse(proposerLookahead).
 		WithHeader("Eth-Consensus-Version", version.String()).
 		WithVersion(version).
 		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)).
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
-}
-
-func proposerLookaheadIndices(proposerLookahead solid.Uint64VectorSSZ) []string {
-	indices := []string{}
-	proposerLookahead.Range(func(_ int, v uint64, _ int) bool {
-		indices = append(indices, strconv.FormatUint(v, 10))
-		return true
-	})
-	return indices
 }

@@ -72,6 +72,7 @@ type FrameIntrinsicGasCalcArgs struct {
 	ValueTransfersLen uint64
 	DataLen           uint64
 	DataNonZeroLen    uint64
+	ProtocolProofsLen uint64 // Sum of the proof lengths of frames that target a protocol verifier.
 }
 
 // CalcFrameIntrinsicGas charges transaction overhead before any frame executes.
@@ -82,7 +83,8 @@ func CalcFrameIntrinsicGas(args FrameIntrinsicGasCalcArgs) IntrinsicGasCalcResul
 	dataGas := (args.DataLen-args.DataNonZeroLen)*params.TxDataZeroGas + args.DataNonZeroLen*params.TxDataNonZeroGasEIP2028
 	return IntrinsicGasCalcResult{
 		ExecutionGas: base + dataGas,
-		FloorGasCost: params.FrameIntrinsicGas + floorGasPerByte*args.EncodedFramesLen,
+		FloorGasCost: params.FrameIntrinsicGas + floorGasPerByte*(args.EncodedFramesLen-args.ProtocolProofsLen) +
+			params.FrameProofFloorGasPerByte*args.ProtocolProofsLen,
 	}
 }
 

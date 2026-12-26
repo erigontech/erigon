@@ -627,6 +627,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	// distinguishes parking from a pool round-trip.
 	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
+	require.Nil(t, evm.frameStacks, "the outermost frame returns the operand stacks to the pool")
 }
 
 func TestOutermostFrameDropsLentOutput(t *testing.T) {
@@ -676,6 +677,53 @@ func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
 	want := make([]byte, 96)
 	want[63], want[95] = 1, 1 // both CALLs succeed
 	require.Equal(t, want, ret)
+}
+
+func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	c := accounts.InternAddress(common.HexToAddress("0xc"))
+	set := func(addrs ...accounts.Address) map[accounts.Address]struct{} {
+		m := map[accounts.Address]struct{}{}
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(b, a)
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, c)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, set(a, b, c), froms)
+	require.Equal(t, set(a, b, c), tos)
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(c, a)
+	froms, tos = evm.TakeTraceAddresses()
+	require.Equal(t, set(c), froms)
+	require.Equal(t, set(a), tos)
+}
+
+func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.RecordTraceAddresses()
+	evm.TakeTraceAddresses()
+	allocs := testing.AllocsPerRun(100, func() {
+		evm.RecordTraceAddresses()
+		evm.TakeTraceAddresses()
+	})
+	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
 }
 
 func TestCreate2JumpdestCache(t *testing.T) {
@@ -855,6 +903,25 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, indicator, got)
 	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
+}
+
+func TestFrameSstoreChargesItsOwnSlotInAFreshCallContext(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	account := accounts.InternAddress(common.Address{19: 0x20})
+	slot := types.FrameKeySlot(0)
+	require.NoError(t, ts.SetState(account, slot, *uint256.NewInt(1)))
+	ts.AddSlotToAccessList(account, slot)
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{}}}, uint256.Int{})
+	// A context that the pool has just allocated was never reset by putCallContext.
+	evm.spareFrame = &CallContext{}
+	gas := uint64(10_000)
+	require.NoError(t, evm.frameSstore(account, slot, *uint256.NewInt(2), &gas))
+	require.Equal(t, 10_000-params.WarmStorageReadCostEIP2929, gas, "a write to a warm slot changed in this transaction pays the warm access only")
+	stored, err := ts.GetState(account, slot)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), stored.Uint64())
 }
 
 func TestSelfDelegationBeforeActivation(t *testing.T) {

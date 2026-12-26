@@ -208,18 +208,25 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	var eth1Block *cltypes.Eth1Block
 	var blobsBundle *engine_types.BlobsBundle
 	var executionRequests *cltypes.ExecutionRequests
-	switch resp.Version {
-	case "bellatrix", "capella":
-		eth1Block = &cltypes.Eth1Block{}
-		if err := json.Unmarshal(resp.Data, block); err != nil {
+	version, err := clparams.StringToClVersion(resp.Version)
+	if err != nil {
+		return nil, nil, nil, boundedDecodeError(err)
+	}
+	switch version {
+	case clparams.BellatrixVersion, clparams.CapellaVersion:
+		eth1Block = cltypes.NewEth1Block(version, b.beaconConfig)
+		if err := json.Unmarshal(resp.Data, eth1Block); err != nil {
 			return nil, nil, nil, boundedDecodeError(err)
 		}
-	case "deneb":
+		if version == clparams.BellatrixVersion {
+			eth1Block.Withdrawals = cltypes.NewExecutionPayloadWithdrawals(version, b.beaconConfig)
+		}
+	case clparams.DenebVersion:
 		denebResp := &struct {
 			ExecutionPayload *cltypes.Eth1Block        `json:"execution_payload"`
 			BlobsBundle      *engine_types.BlobsBundle `json:"blobs_bundle"`
 		}{
-			ExecutionPayload: cltypes.NewEth1Block(clparams.DenebVersion, b.beaconConfig),
+			ExecutionPayload: cltypes.NewEth1Block(version, b.beaconConfig),
 			BlobsBundle:      &engine_types.BlobsBundle{},
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
@@ -227,8 +234,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
-	case "electra", "fulu":
-		version, _ := clparams.StringToClVersion(resp.Version)
+	case clparams.ElectraVersion, clparams.FuluVersion:
 		denebResp := &struct {
 			ExecutionPayload  *cltypes.Eth1Block         `json:"execution_payload"`
 			BlobsBundle       *engine_types.BlobsBundle  `json:"blobs_bundle"`
@@ -244,6 +250,8 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
 		executionRequests = denebResp.ExecutionRequests
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported builder response version %q", resp.Version)
 	}
 	return eth1Block, blobsBundle, executionRequests, nil
 }

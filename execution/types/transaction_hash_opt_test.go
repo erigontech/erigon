@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"testing"
 
 	"github.com/erigontech/erigon/common"
@@ -142,7 +143,7 @@ func TestFrameHashWithoutWitnesses(t *testing.T) {
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
 		}
-		signing, witness := crypto.Keccak256Hash(buf.Bytes()), crypto.Keccak256Hash(nil)
+		signing, witness := common.Hash(sha3.SumSHAKE256(buf.Bytes(), 32)), crypto.Keccak256Hash(nil)
 		if got, want := tx.Hash(), prefixedRlpHash(FrameTxType, []common.Hash{signing, witness}); got != want {
 			t.Fatalf("Frame Hash %x != signature and empty witness hash %x", got, want)
 		}
