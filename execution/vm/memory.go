@@ -183,7 +183,11 @@ func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
 	}
 	m.lastGasCost = fee
 	*gas -= cost
-	m.Resize(words * 32)
+	if size := words * 32; size > uint64(len(m.store)) && size <= m.zeroed {
+		m.store = m.store[:size]
+	} else {
+		m.Resize(size)
+	}
 	return true
 }
 
