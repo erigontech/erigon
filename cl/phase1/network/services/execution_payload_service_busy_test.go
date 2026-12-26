@@ -17,11 +17,14 @@
 package services
 
 import (
+	"errors"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -59,5 +62,40 @@ func TestExecutionPayloadServiceBusyAdmissionFloodDoesNotFillPendingQueue(t *tes
 		unknownRoot := common.Hash{2}
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, unknownRoot, 2)), ErrIgnore)
 		require.Equal(t, int32(1), impl.pending.count.Load())
+	})
+}
+
+func TestExecutionPayloadServiceImportsSignedEnvelopeAfterForgedCopiesHoldAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		blockRoot := common.Hash{1}
+		fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, 1)
+		signed := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1)
+		release := make(chan struct{})
+		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			if envelope.Signature == signed.Signature {
+				return nil
+			}
+			<-release
+			return errors.New("invalid signature")
+		}
+		verdicts := make(chan error, 2)
+		for i := range 2 {
+			forged := signEnvelope(newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1), testEnvelopeKey("builder", i+2))
+			go func() { verdicts <- service.ProcessMessage(t.Context(), nil, forged) }()
+		}
+		synctest.Wait()
+
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, signed), ErrIgnore)
+		close(release)
+		for range 2 {
+			require.ErrorIs(t, <-verdicts, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		}
+		impl.pending.processPending(t.Context())
+		synctest.Wait()
+
+		require.True(t, fcu.HasEnvelope(blockRoot), "the signed envelope is lost")
+		require.Zero(t, impl.pending.count.Load())
 	})
 }
