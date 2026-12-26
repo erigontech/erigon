@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -218,7 +219,9 @@ func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, sender, got.Value())
 
-	pooled.Sender = nil
-	_, err = api.GetPendingTransactions(t.Context())
-	require.ErrorIs(t, err, errNoPoolTxnSender)
+	for _, sender := range []*typesproto.H160{nil, {Lo: 1}} {
+		pooled.Sender = sender
+		_, err = api.GetPendingTransactions(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+	}
 }

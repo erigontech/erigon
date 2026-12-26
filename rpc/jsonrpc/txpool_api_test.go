@@ -238,12 +238,14 @@ func TestTxPoolContentIncludesBlobTxs(t *testing.T) {
 
 func TestTxPoolContentRejectsMissingSender(t *testing.T) {
 	blobRlp, _ := types.MakeBlobTxnRlp()
-	api := NewTxPoolAPI(nil, &stubPoolContentClient{all: &txpoolproto.AllReply{Txs: []*txpoolproto.AllReply_Tx{{RlpTx: blobRlp}}}})
+	for _, sender := range []*typesproto.H160{nil, {Lo: 1}} {
+		api := NewTxPoolAPI(nil, &stubPoolContentClient{all: &txpoolproto.AllReply{Txs: []*txpoolproto.AllReply_Tx{{Sender: sender, RlpTx: blobRlp}}}})
 
-	_, err := api.Content(t.Context())
-	require.ErrorIs(t, err, errNoPoolTxnSender)
-	_, err = api.Inspect(t.Context())
-	require.ErrorIs(t, err, errNoPoolTxnSender)
+		_, err := api.Content(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+		_, err = api.Inspect(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+	}
 }
 
 func TestTxPoolStatusSumsCountsWithoutWrapping(t *testing.T) {
