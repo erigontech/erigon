@@ -33,7 +33,7 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res    []byte // result of the opcode execution function
 		tracer = evm.config.Tracer
 	)
-	evm.startFrame(callContext, !anyTrace)
+	evm.startFrame(callContext, !anyTrace && evm.depth+1 >= flatDepth)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()

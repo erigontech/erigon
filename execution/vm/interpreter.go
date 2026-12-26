@@ -651,7 +651,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
-	evm.startFrame(callContext, !anyTrace)
+	evm.startFrame(callContext, !anyTrace && evm.depth+1 >= flatDepth)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
@@ -876,6 +876,10 @@ func (evm *EVM) startFrame(ctx *CallContext, flat bool) {
 	ctx.slots.misses = 0
 	ctx.flat = flat
 }
+
+// flatDepth is the depth from which run runs the callees of a frame's calls itself. Shallower
+// frames call Run, which is cheaper for a few frames, but each costs some kilobytes of Go stack.
+const flatDepth = 4
 
 var errEnterFrame = errors.New("enter call frame")
 

@@ -27,7 +27,7 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 		cost mdgas.MdGasCost
 		res  []byte // result of the opcode execution function
 	)
-	evm.startFrame(callContext, !false)
+	evm.startFrame(callContext, !false && evm.depth+1 >= flatDepth)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
