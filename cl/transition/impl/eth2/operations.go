@@ -1484,11 +1484,7 @@ func verifyAttestations(
 	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
 	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
 		// Unsorted but unique: committees of one slot are disjoint.
-		indexedAttestations = append(indexedAttestations, &cltypes.IndexedAttestation{
-			AttestingIndices: solid.NewRawUint64List(2048*64, attestingIndicies[idx]),
-			Data:             a.Data,
-			Signature:        a.Signature,
-		})
+		indexedAttestations = append(indexedAttestations, state.GetUnsortedIndexedAttestation(a, attestingIndicies[idx]))
 		return true
 	})
 

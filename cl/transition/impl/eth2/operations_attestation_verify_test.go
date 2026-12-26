@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -49,9 +48,7 @@ func attestationTestState(t testing.TB, cfg *clparams.BeaconChainConfig, keys []
 		copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
 		vals[i] = solid.NewValidatorFromParameters(pubkey, common.Hash{}, 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
 	}
-	s := electraStateWith(t, cfg, vals...)
-	s.SetFork(&cltypes.Fork{})
-	return s
+	return electraStateWith(t, cfg, vals...)
 }
 
 func attestationSigningRoot(t testing.TB, s *state.CachingBeaconState, data *solid.AttestationData) [32]byte {
@@ -98,43 +95,27 @@ func attestationTestKeys(t testing.TB, n int) []*bls.PrivateKey {
 	return keys
 }
 
-func TestVerifyAttestationsKeepsAttestingIndicesOrder(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	keys := attestationTestKeys(t, 8)
-	s := attestationTestState(t, &cfg, keys)
-	indices := []uint64{5, 1, 7, 0, 3}
-	require.False(t, slices.IsSorted(indices))
-	att := &solid.Attestation{Data: &solid.AttestationData{}}
-	att.Signature = signAttestation(t, s, att.Data, keys, indices)
-
-	got := slices.Clone(indices)
-	valid, err := verifyAttestations(s, attestationList(att), [][]uint64{got})
-	require.NoError(t, err)
-	require.True(t, valid)
-	require.Equal(t, indices, got)
-}
-
 func TestVerifyAttestationsMatchesSortedVerification(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxValidatorsPerCommittee, cfg.MaxCommitteesPerSlot = 3, 2
 	keys := attestationTestKeys(t, 8)
 	s := attestationTestState(t, &cfg, keys)
 	indices := []uint64{5, 1, 7, 0, 3}
-	oversized := make([]uint64, state.MaxIndexedAttestationIndices(&cfg, s.Version())+1)
-	for i := range oversized {
-		oversized[i] = uint64(len(oversized) - i)
-	}
+	oversized := []uint64{5, 1, 7, 0, 3, 2, 6}
+	require.Len(t, oversized, int(state.MaxIndexedAttestationIndices(&cfg, s.Version()))+1)
 
 	for _, tc := range []struct {
 		name    string
 		indices []uint64
 		signers []uint64
 		valid   bool
+		errText string
 	}{
 		{name: "valid unsorted", indices: indices, signers: indices, valid: true},
 		{name: "missing signer", indices: indices, signers: indices[1:]},
 		{name: "extra signer", indices: indices, signers: []uint64{5, 1, 7, 0, 3, 2}},
-		{name: "empty", indices: []uint64{}, signers: indices},
-		{name: "too many indices", indices: oversized, signers: indices},
+		{name: "empty", indices: []uint64{}, signers: indices, errText: "attesting indices are empty"},
+		{name: "too many indices", indices: oversized, signers: oversized, errText: "too many attesting indices"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			att := &solid.Attestation{Data: &solid.AttestationData{}}
@@ -142,9 +123,14 @@ func TestVerifyAttestationsMatchesSortedVerification(t *testing.T) {
 			wantValid, wantErr := sortedVerification(s, att, tc.indices)
 			require.Equal(t, tc.valid, wantValid)
 
-			valid, err := verifyAttestations(s, attestationList(att), [][]uint64{slices.Clone(tc.indices)})
+			got := slices.Clone(tc.indices)
+			valid, err := verifyAttestations(s, attestationList(att), [][]uint64{got})
 			require.Equal(t, wantValid, valid)
 			require.Equal(t, wantErr, err)
+			require.Equal(t, tc.indices, got)
+			if tc.errText != "" {
+				require.ErrorContains(t, err, tc.errText)
+			}
 		})
 	}
 }
@@ -206,4 +192,45 @@ func TestProcessAttestationsElectraMultiCommitteeSignature(t *testing.T) {
 			require.Equal(t, wantErr, err)
 		})
 	}
+}
+
+func TestBeaconCommitteesOfOneSlotAreDisjoint(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.TargetCommitteeSize = 2
+	vals := make([]solid.Validator, 256)
+	for i := range vals {
+		vals[i] = solid.NewValidatorFromParameters([48]byte{byte(i), 1}, common.Hash{}, 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	}
+	s := electraStateWith(t, &cfg, vals...)
+	slot := s.Slot()
+	count := s.CommitteeCount(state.Epoch(s))
+	require.GreaterOrEqual(t, count, uint64(2))
+
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	seen := make(map[uint64]bool)
+	size := 0
+	for i := range count {
+		require.NoError(t, committeeBits.SetBitAt(int(i), true))
+		committee, err := s.GetBeaconCommitee(slot, i)
+		require.NoError(t, err)
+		for _, member := range committee {
+			require.False(t, seen[uint64(member)], "validator %d is in two committees", member)
+			seen[uint64(member)] = true
+		}
+		size += len(committee)
+	}
+	bits := make([]byte, size/8+1)
+	for i := range size + 1 { // the last one is the bitlist length marker
+		bits[i/8] |= 1 << (i % 8)
+	}
+	indices, err := s.GetAttestingIndicies(&solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes(bits, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{Slot: slot},
+		CommitteeBits:   committeeBits,
+	}, true)
+	require.NoError(t, err)
+	require.Len(t, indices, size)
+	slices.Sort(indices)
+	require.Len(t, slices.Compact(indices), size)
 }
