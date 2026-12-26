@@ -1015,17 +1015,14 @@ func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejected() {
 
 type forkChoiceWithFailedMark struct {
 	*mock_services.ForkChoiceStorageMock
-	failed func() bool
+	failed bool
 }
 
-func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed() }
+func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed }
 
-func failsOnSecondLook() func() bool {
-	looks := 0
-	return func() bool {
-		looks++
-		return looks > 1
-	}
+func (f *forkChoiceWithFailedMark) HighestSeen() uint64 {
+	f.failed = true
+	return f.ForkChoiceStorageMock.HighestSeen()
 }
 
 func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMarkIsNotRejected() {
@@ -1033,7 +1030,7 @@ func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMar
 	data := t.targetShufflingAttestationData(slot, epoch)
 	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
 	service := t.attService.(*attestationService)
-	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, func() bool { return true }}
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, true}
 
 	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{Data: data},
@@ -1041,11 +1038,11 @@ func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMar
 	t.Require().NotContains(fmt.Sprint(err), "failed validation")
 }
 
-func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheChecksIsRejected() {
+func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheHeadReadIsRejected() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
 	service := t.attService.(*attestationService)
-	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, failsOnSecondLook()}
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, false}
 
 	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{Data: data},
