@@ -1447,6 +1447,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				matrixEntries := []cltypes.MatrixEntry{}
 				var anyColumnSidecar *cltypes.DataColumnSidecar
 				acceptedColumns := make([]uint64, 0, len(existingColumns))
+				var unreadableColumns []int64
 				for _, columnIndex := range existingColumns {
 					if ctx.Err() != nil {
 						return
@@ -1460,6 +1461,10 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 						if !errors.Is(err, os.ErrNotExist) {
 							retryScheduled = d.delayBlobRecovery(toRecover)
 							return
+						}
+						if errors.Is(err, blob_storage.ErrColumnUnreadable) {
+							unreadableColumns = append(unreadableColumns, int64(columnIndex))
+							continue
 						}
 						if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
 							log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
@@ -1489,7 +1494,15 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				}
 				if len(acceptedColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 {
 					log.Debug("[blobsRecover] not enough well-formed columns to recover", "slot", slot, "blockRoot", blockRoot, "acceptedColumns", len(acceptedColumns), "existingColumns", len(existingColumns))
+					if len(unreadableColumns) > 0 && ctx.Err() == nil {
+						retryScheduled = d.delayBlobRecovery(toRecover)
+					}
 					return
+				}
+				if len(unreadableColumns) > 0 {
+					if err := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, unreadableColumns...); err != nil {
+						log.Debug("[blobsRecover] failed to remove column sidecar", "err", err)
+					}
 				}
 				// recover matrix
 				beginRecoverMatrix := time.Now()

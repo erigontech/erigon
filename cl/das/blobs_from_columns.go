@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -317,9 +318,9 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 	if err == nil {
 		log.Warn("[peerdas] removing malformed column sidecar", "slot", slot, "blockRoot", blockRoot, "column", column)
 	}
-	// Recovery never rebuilds an indexed column, so an unreadable one is removed. A column that a concurrent recovery
-	// rebuilt after the read is removed too, and the next request schedules its rebuild.
-	if err == nil || indexed {
+	// Recovery never rebuilds an indexed column, so an unreadable one is removed if the other columns can rebuild it. A
+	// column that a concurrent recovery rebuilt after the read is removed too, and the next request schedules its rebuild.
+	if err == nil || indexed && (!errors.Is(err, blob_storage.ErrColumnUnreadable) || d.canRebuildListedColumn(ctx, slot, blockRoot)) {
 		if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(column)); removeErr != nil {
 			log.Warn("[peerdas] failed to remove a column that cannot serve blobs", "slot", slot, "blockRoot", blockRoot, "column", column, "err", removeErr)
 			return nil, ErrBlobsUnavailable
@@ -329,6 +330,11 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 		log.Warn("[peerdas] failed to schedule blob recovery for a column that cannot serve blobs", "slot", slot, "blockRoot", blockRoot, "column", column, "err", err)
 	}
 	return nil, ErrBlobsUnavailable
+}
+
+func (d *peerdas) canRebuildListedColumn(ctx context.Context, slot uint64, blockRoot common.Hash) bool {
+	columns, err := d.columnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+	return err == nil && len(columns) > int(d.beaconConfig.NumberOfColumns+1)/2
 }
 
 func (d *peerdas) columnIsIndexed(ctx context.Context, slot uint64, blockRoot common.Hash, column uint64) bool {
