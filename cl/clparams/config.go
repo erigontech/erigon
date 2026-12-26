@@ -547,6 +547,14 @@ func (b *BeaconChainConfig) BlobSidecarServeRangeStartSlot(currentSlot uint64) u
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForBlobSidecarsRequests, b.DenebForkEpoch)
 }
 
+func (b *BeaconChainConfig) BlobBackfillFloor(currentSlot uint64, sidecars CaplinFloor) uint64 {
+	windowStart := b.BlobSidecarServeRangeStartSlot(currentSlot)
+	if sidecars.Archive {
+		return MinBlobRetentionFloor(sidecars.Slot, windowStart)
+	}
+	return windowStart
+}
+
 // DataColumnSidecarServeRangeStartSlot returns the first slot in the mandatory data-column-serving range.
 func (b *BeaconChainConfig) DataColumnSidecarServeRangeStartSlot(currentSlot uint64) uint64 {
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForDataColumnSidecarsRequests, b.FuluForkEpoch)

@@ -271,7 +271,7 @@ func TestCheckCaplinStateReplayFailsOnChangedWord(t *testing.T) {
 			tc.corrupt(f, t)
 
 			states := openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false)
-			require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), states, openReviewBeaconSnapshots(t, f.dirs, f.cfg), f.cfg, &f.genesisRoot, &f.stateRoot, false, log.New()))
+			require.NoError(t, CheckCaplinStateWithBlocks(t.Context(), states, openReviewBeaconSnapshots(t, f.dirs, f.cfg), f.cfg, &f.genesisRoot, &f.stateRoot, true, false, log.New()))
 			require.NoError(t, CheckCaplinStateRoots(t.Context(), f.dirs, false, log.New()))
 
 			_, err := f.replay(t.Context(), t, 1, 1, true, f.blocks)
