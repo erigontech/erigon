@@ -1043,28 +1043,14 @@ func TestProcessDownloadedGloasEnvelopeCollectorReconciliation(t *testing.T) {
 	envelope.Message.BeaconBlockRoot = root
 	block := &cltypes.BeaconBlock{Slot: 64}
 
-	t.Run("busy admission retries within budget", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			store := &envelopeReadTestStore{busy: 1}
-			collector := &gloasCollectorTest{}
-			require.NoError(t, processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, true, true, false))
-			require.Equal(t, 2, store.calls)
-			require.Equal(t, 1, collector.calls)
-		})
+	t.Run("busy admission gives the batch back to sync", func(t *testing.T) {
+		store := &envelopeReadTestStore{busy: 1}
+		collector := &gloasCollectorTest{}
+		err := processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, true, true, false)
+		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
+		require.Equal(t, 1, store.calls)
+		require.Zero(t, collector.calls)
 	})
-
-	t.Run("busy admission respects cancellation", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
-			defer cancel()
-			store := &envelopeReadTestStore{busy: 1}
-			collector := &gloasCollectorTest{}
-			require.ErrorIs(t, processDownloadedGloasEnvelope(ctx, log.Root(), store, collector, block, root, envelope, true, true, false), context.DeadlineExceeded)
-			require.Equal(t, 1, store.calls)
-			require.Zero(t, collector.calls)
-		})
-	})
-
 	t.Run("exact persisted duplicate", func(t *testing.T) {
 		store := &envelopeReadTestStore{onErr: forkchoice.ErrIgnore, persisted: envelope}
 		collector := &gloasCollectorTest{}

@@ -2381,9 +2381,9 @@ func (b *columnSyncBlock) BlockSignature() common.Bytes96 {
 	return b.signature
 }
 
-func newColumnSyncBlock(block *cltypes.SignedBeaconBlock, slot uint64, root common.Hash) columnSyncBlock {
+func newColumnSyncBlock(block *cltypes.SignedBeaconBlock, root common.Hash) columnSyncBlock {
 	return columnSyncBlock{
-		version: block.Version(), slot: slot, root: root, signature: block.BlockSignature(),
+		version: block.Version(), slot: block.GetSlot(), root: root, signature: block.BlockSignature(),
 		commitments: block.GetBlobKzgCommitments(),
 	}
 }
@@ -2408,7 +2408,7 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	if slotStart := d.ethClock.GetSlotTime(block.Block.Slot); slotStart.After(start) {
 		start = slotStart
 	}
-	entry := newColumnSyncBlock(block, block.GetSlot(), blockRoot)
+	entry := newColumnSyncBlock(block, blockRoot)
 	entry.commitments = kzgCommitments.CopyWithoutRoots()
 	d.blocksToCheckSync.add(blockRoot, &entry, start.Add(d.deferredColumnSyncDelay(block)))
 	return nil
@@ -2580,6 +2580,15 @@ func (q *deferredColumnSyncs) isBackfill(root common.Hash) bool {
 	return ok
 }
 
+// A backfill can replace the entry after due returns its snapshot.
+func (q *deferredColumnSyncs) forgetIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if e := q.entries[root]; e != nil && e.block == block {
+		delete(q.entries, root)
+	}
+}
+
 func (q *deferredColumnSyncs) forget(root common.Hash) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -2692,7 +2701,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		for i, block := range due {
 			root := dueRoots[i]
 			if _, backfill := block.(*backfillColumnBlock); !backfill && block.Version() >= clparams.GloasVersion && d.forkChoice != nil && d.forkChoice.IsFinalizedPayloadEmpty(root, block.GetSlot()) {
-				d.blocksToCheckSync.forget(root)
+				d.blocksToCheckSync.forgetIfCurrent(root, block)
 				continue
 			}
 			dueRoots[n], due[n] = root, block

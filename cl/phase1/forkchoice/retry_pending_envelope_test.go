@@ -95,6 +95,7 @@ func newRetryPendingStore(t *testing.T, peerDas *das_mock.MockPeerDas) (*ForkCho
 		dataAvailableEnvelopeRetryAt:   retryAt,
 		emitters:                       beaconevents.NewEventEmitter(),
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	return f, pending
 }
 
@@ -518,9 +519,16 @@ func TestEnvelopeApplyBoundsWaitersAcrossOrigins(t *testing.T) {
 		require.False(t, envelopeApplyBusy(f, root))
 	}()
 
+	badConsensus := *envelope
+	badConsensus.Signature[0] ^= 1
+	require.ErrorContains(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), &badConsensus, false), "invalid builder signature")
 	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), ErrExecutionPayloadEnvelopeAdmissionBusy)
 	require.False(t, pending.Contains(root))
+	preparation, finish, ok := f.TryBeginPayloadPreparation(t.Context(), block.Block.Slot, block.Block.Slot)
+	require.True(t, ok)
+	defer finish()
 	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	require.NoError(t, preparation.Err(), "a parked copy must not interrupt preparation")
 	queued, ok := pending.Peek(root)
 	require.True(t, ok)
 	require.Same(t, envelope, queued)
@@ -597,15 +605,21 @@ func TestBusyEnvelopeChecksColumnsBeforeDeferring(t *testing.T) {
 }
 
 func TestPersistedEnvelopeBypassesBusyApply(t *testing.T) {
-	cfg, _, block, envelope := validAdmissionCancellationFixture(t)
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
-	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{block: block}, hasEnvelope: true}}
+	f, _ := newRetryPendingStore(t, nil)
+	f.beaconCfg, f.forkGraph = cfg, &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{block: block, state: state}, hasEnvelope: true}
 	holder, err := f.claimEnvelopeApply(t.Context(), root)
 	require.NoError(t, err)
 	waiting := applyWaitingAtTheGate(t, f, root)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
+	f.engine = engine
+	consensusErr := f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
 	err = f.OnExecutionPayload(t.Context(), envelope, false, true)
 	f.envelopeApplyAdmissions.Finish(holder, false)
 	awaitSignal(t, waiting, "the admitted waiter")
+	require.NoError(t, consensusErr)
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
@@ -806,4 +820,24 @@ func TestRetryPendingExecutionPayloadEnvelopeSlowProbesDoNotStarveTheAttempt(t *
 
 		require.NotZero(t, attempts.Load(), "the envelope must be attempted while its columns stay available")
 	})
+}
+
+func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
+	f, _ := newRetryPendingStore(t, nil)
+	root := common.Hash{1}
+	old, replacement := new(cltypes.SignedExecutionPayloadEnvelope), new(cltypes.SignedExecutionPayloadEnvelope)
+	for _, local := range []bool{false, true} {
+		add := f.addPendingEnvelope
+		if local {
+			add = f.addPendingLocalEnvelope
+		}
+		add(root, old)
+		add(root, replacement)
+		f.removePendingEnvelope(root, old, local)
+		current, fromLocal, ok := f.parkedEnvelope(root)
+		require.True(t, ok)
+		require.Equal(t, local, fromLocal)
+		require.Same(t, replacement, current)
+		f.removePendingEnvelope(root, replacement, local)
+	}
 }

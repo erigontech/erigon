@@ -1796,6 +1796,46 @@ func TestChainTipBatchPreservesTerminalParentError(t *testing.T) {
 	}
 }
 
+func TestBusyEnvelopeBatchProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, root, full, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+		parent, envelope := graph.parents[root], graph.envelopes[root]
+		delete(graph.envelopes, root)
+		cfg.rpc, _ = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+		signTestBlock(t, graph.parentState, testProposerKey(t), full)
+
+		// Hold one admission in the EL and fill the single waiter slot.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		engine.newPayloadFn = func(ctx context.Context, _ *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+			<-ctx.Done()
+			return execution_client.PayloadStatusNone, ctx.Err()
+		}
+		for range 2 {
+			go func() {
+				_ = cfg.forkChoice.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, false)
+			}()
+			synctest.Wait()
+		}
+
+		// A busy parent is not an import and must not trigger custody backfill.
+		cfg.peerDas = das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		rejected := make(map[common.Hash]error)
+		processChainTipBatch(t.Context(), t.Context(), cfg, Args{targetSlot: full.Block.Slot + 1},
+			[]*cltypes.SignedBeaconBlock{full}, make(map[common.Hash]struct{}), rejected)
+		require.ErrorIs(t, rejected[rootOf(t, full)], forkchoice.ErrParentEnvelopePending)
+		require.Empty(t, graph.added)
+
+		cfg.peerDas = nil
+		start := parent.Block.Slot - 1
+		progress, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, start, false,
+			[]*cltypes.SignedBeaconBlock{parent}, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{root: envelope})
+		require.NoError(t, err)
+		require.Equal(t, start, progress)
+		require.Equal(t, parent.Block.Slot, imported)
+	})
+}
+
 func TestChainTipBatchDefersFullChildWhileParentBusy(t *testing.T) {
 	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	parent := graph.parents[parentRoot]

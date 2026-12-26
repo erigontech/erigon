@@ -838,7 +838,7 @@ func TestSyncColumnDataWorkerDropsFinalizedEmptyBeforeScanning(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 			if peers == 0 {
 				// Backfill has independent evidence of a stored envelope.
-				backfill := &backfillColumnBlock{newColumnSyncBlock(block, 1, root)}
+				backfill := &backfillColumnBlock{newColumnSyncBlock(block, root)}
 				d.blocksToCheckSync.add(root, backfill, time.Now())
 				time.Sleep(2 * d.deferredColumnSyncTick())
 				synctest.Wait()
@@ -846,4 +846,17 @@ func TestSyncColumnDataWorkerDropsFinalizedEmptyBeforeScanning(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinalizedEmptySnapshotKeepsReplacement(t *testing.T) {
+	var queue deferredColumnSyncs
+	root, now := common.Hash{1}, time.Now()
+	queue.add(root, &columnSyncBlock{slot: 1}, now)
+	_, due := queue.due(now, 0)
+	require.Len(t, due, 1)
+	queue.forget(root)
+	replacement := &backfillColumnBlock{columnSyncBlock{slot: 1}}
+	queue.add(root, replacement, now)
+	queue.forgetIfCurrent(root, due[0])
+	require.Same(t, replacement, queue.entries[root].block)
 }

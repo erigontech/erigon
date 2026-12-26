@@ -1316,6 +1316,23 @@ func TestPostEnvelopeContentsConsensusModesPublishEnvelopeLast(t *testing.T) {
 	}
 }
 
+func TestPostEnvelopeGossipNeedsCustodyOnImportFailure(t *testing.T) {
+	for _, err := range []error{errors.New("custody lookup failed"), forkchoice.ErrIgnore} {
+		t.Run(err.Error(), func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			f.expirePendingLocal()
+			f.failImport(err)
+			f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+				return f.signedEnvelope, nil
+			}
+			response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+			require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			require.Empty(t, f.eventsOf(eventEnvelopePublish))
+			f.requireClaimReleased()
+		})
+	}
+}
+
 func TestPostEnvelopeContentsAdmissionRemainsRetryable(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1328,13 +1345,8 @@ func TestPostEnvelopeContentsAdmissionRemainsRetryable(t *testing.T) {
 			f := newEnvelopeContentsFixture(t, 0, 2)
 			f.expirePendingLocal()
 			f.failImport(tc.err)
-			response := f.postAllBlobs(true, "?broadcast_validation=gossip")
-			require.Equal(t, http.StatusServiceUnavailable, response.Code)
-			require.Empty(t, f.eventsOf(eventEnvelopePublish))
-			f.requireClaimReleased()
-
 			f.storeCustodyColumns()
-			response = f.postAllBlobs(true, "?broadcast_validation=gossip")
+			response := f.postAllBlobs(true, "?broadcast_validation=gossip")
 			require.Equal(t, http.StatusAccepted, response.Code)
 			require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 			f.requireClaimReleased()

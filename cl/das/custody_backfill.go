@@ -176,7 +176,7 @@ func (d *peerdas) backfillBlock(ctx context.Context, slot uint64) (*backfillColu
 		if err != nil || body == nil {
 			return err
 		}
-		block, err = newBackfillColumnBlock(tx, slot, root, body)
+		block, err = newBackfillColumnBlock(tx, root, body)
 		return err
 	})
 	return block, err
@@ -186,7 +186,7 @@ func (d *peerdas) backfillBlock(ctx context.Context, slot uint64) (*backfillColu
 // fetch: it predates Fulu or commits to no blobs, or it is a Gloas block whose envelope was not
 // processed (a Gloas block commits to blobs in its bid, but its columns exist only if the payload
 // was revealed).
-func newBackfillColumnBlock(tx kv.Tx, slot uint64, root common.Hash, block *cltypes.SignedBeaconBlock) (*backfillColumnBlock, error) {
+func newBackfillColumnBlock(tx kv.Tx, root common.Hash, block *cltypes.SignedBeaconBlock) (*backfillColumnBlock, error) {
 	if block.Version() < clparams.FuluVersion {
 		return nil, nil
 	}
@@ -201,7 +201,7 @@ func newBackfillColumnBlock(tx kv.Tx, slot uint64, root common.Hash, block *clty
 			return nil, err
 		}
 	}
-	return &backfillColumnBlock{newColumnSyncBlock(block, slot, root)}, nil
+	return &backfillColumnBlock{newColumnSyncBlock(block, root)}, nil
 }
 
 // backfillSideBranchBlocks queues, newest slot first, the stored blocks that are not canonical at
@@ -279,7 +279,7 @@ func (d *peerdas) sideBranchBlock(tx kv.Tx, root common.Hash) (*backfillColumnBl
 	if !ok {
 		return nil, nil
 	}
-	entry, err := newBackfillColumnBlock(tx, block.Block.Slot, root, block)
+	entry, err := newBackfillColumnBlock(tx, root, block)
 	if err != nil || entry == nil {
 		return nil, err
 	}

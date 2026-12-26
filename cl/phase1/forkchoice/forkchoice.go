@@ -283,6 +283,7 @@ type ForkChoiceStore struct {
 	// Gloas gossips the block and its envelope separately, so either can arrive first.
 	// OnBlock retries a received envelope queued under its beacon block root. Envelopes
 	// can also wait here for data columns, an EL verdict, or an index write after storage.
+	pendingEnvelopeMu        sync.Mutex // serialize replacement with conditional removal in both pending queues
 	pendingEnvelopes         *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	envelopeGossipAdmissions ExecutionPayloadEnvelopeAdmissions
 	// Booking that holds back the next retry of a pending envelope, by block root. The background retry and

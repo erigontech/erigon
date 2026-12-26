@@ -1366,19 +1366,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy),
 			errors.Is(err, forkchoice.ErrPayloadValidationInterrupted):
-			// A gossip-only POST without contents depends on local custody data.
-			if canonical && validation == BlockPublishingValidationGossip && contents == nil && needsColumns {
-				available := false
-				if a.peerDas != nil {
-					var lookupErr error
-					available, lookupErr = a.peerDas.IsDataAvailable(columnSlot, gossipKey.BeaconBlockRoot)
-					available = available && lookupErr == nil
-				}
-				if !available {
-					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
-					return
-				}
-			}
 			integrationPending = true
 		case errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
 			integrationPending = true
@@ -1429,6 +1416,20 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		default:
 			beaconhttp.WrapEndpointError(err).WriteTo(w)
 			return
+		}
+		// A stored duplicate or failed custody lookup can bypass the import's
+		// column check. Busy and interrupted imports already checked custody.
+		if canonical && validation == BlockPublishingValidationGossip && contents == nil && needsColumns && gossipValidated && !integrationPending {
+			available := false
+			if a.peerDas != nil {
+				var lookupErr error
+				available, lookupErr = a.peerDas.IsDataAvailable(columnSlot, gossipKey.BeaconBlockRoot)
+				available = available && lookupErr == nil
+			}
+			if !available {
+				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("custody columns unavailable")).WriteTo(w)
+				return
+			}
 		}
 	} else {
 		gossipValidated = true
