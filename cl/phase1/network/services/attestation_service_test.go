@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"math"
 	"slices"
@@ -1036,7 +1035,8 @@ func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMar
 	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{Data: data},
 	})
-	t.Require().NotContains(fmt.Sprint(err), "failed validation")
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorContains(err, "target block ancestor is unknown")
 }
 
 func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheHeadReadIsRejected() {

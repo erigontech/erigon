@@ -1154,9 +1154,12 @@ func TestAggregateAndProofForImportedBlockWithAnOldFailedMarkIsNotRejected(t *te
 	require.NoError(t, sd.OnHeadState(s))
 	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
 	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	fcu.HeadLacksTargetShuffling = true
 	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, true}
 
-	require.NotContains(t, fmt.Sprint(service.ProcessMessage(t.Context(), nil, agg)), "failed validation")
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "target block ancestor is unknown")
 }
 
 func TestAggregateAndProofForBlockThatFailsDuringTheHeadReadIsRejected(t *testing.T) {
