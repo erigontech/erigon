@@ -518,6 +518,7 @@ func (f *ForkChoiceStore) ViableForHeadForSpecTest() (map[ForkChoiceNode]uint64,
 	defer f.mu.Unlock()
 	currentSlot := f.slotStartsRunThrough
 	nodes, nodeChildren, _ := f.getFilteredNodeTree(justifiedCheckpoint, currentSlot)
+	nodes[ForkChoiceNode{Root: justifiedCheckpoint.Root, PayloadStatus: cltypes.PayloadStatusPending}] = struct{}{}
 	ws := f.gloasWeightTree.prepare(justifiedCheckpoint, cs)
 	leaves := make(map[ForkChoiceNode]uint64)
 	for node := range nodes {

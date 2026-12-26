@@ -2670,6 +2670,9 @@ func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
 	require.True(t, store.IsHeadOptimistic())
+	leaves, err := store.ViableForHeadForSpecTest()
+	require.NoError(t, err)
+	require.Equal(t, map[ForkChoiceNode]uint64{{Root: root, PayloadStatus: cltypes.PayloadStatusPending}: 0}, leaves)
 }
 
 func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
