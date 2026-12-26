@@ -649,7 +649,7 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	if header, ok := f.GetHeader(blockRoot); ok {
 		slot = header.Slot
 	}
-	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot)})
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot), payloadInvalidated: true})
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
@@ -662,11 +662,18 @@ func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash) {
 	if !ok || !value.(badBlock).failedTransition {
 		return
 	}
-	if value.(badBlock).slot == slotUnknown {
-		f.badBlocks.CompareAndSwap(blockRoot, value, badBlock{slot: slotUnknown})
+	bad := value.(badBlock)
+	if !bad.payloadInvalidated {
+		f.badBlocks.CompareAndDelete(blockRoot, value)
 		return
 	}
-	f.badBlocks.CompareAndDelete(blockRoot, value)
+	bad.failedTransition = false
+	f.badBlocks.CompareAndSwap(blockRoot, value, bad)
+}
+
+func (f *forkGraphDisk) payloadInvalidated(blockRoot common.Hash) bool {
+	bad, ok := f.badBlocks.Load(blockRoot)
+	return ok && bad.(badBlock).payloadInvalidated
 }
 
 func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
@@ -675,9 +682,8 @@ func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
 }
 
 // IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
-// (a bad block with an unknown slot is only ever stored for an invalidated payload).
 func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {
-	if bad, ok := f.badBlocks.Load(blockRoot); ok && bad.(badBlock).slot == slotUnknown {
+	if f.payloadInvalidated(blockRoot) {
 		return true
 	}
 	verified, _ := f.PayloadAccepted(blockRoot)
@@ -749,7 +755,8 @@ type badBlock struct {
 	slot uint64
 	// failedTransition is false for a block that is bad only because the EL rejected its payload, or because it is below
 	// the anchor or the pruned boundary.
-	failedTransition bool
+	failedTransition   bool
+	payloadInvalidated bool
 }
 
 // slotUnknown marks a bad block with no header to take a slot from, so no prune

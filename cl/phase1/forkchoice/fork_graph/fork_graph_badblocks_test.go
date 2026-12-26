@@ -17,7 +17,6 @@
 package fork_graph
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 
@@ -199,8 +198,8 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 }
 
 func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
-	for _, payloadInvalidated := range []bool{false, true} {
-		t.Run(fmt.Sprintf("payload invalidated=%t", payloadInvalidated), func(t *testing.T) {
+	for _, verdict := range []string{"none", "before the failure", "after the failure"} {
+		t.Run("payload verdict "+verdict, func(t *testing.T) {
 			blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 			blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 			anchorState := state.New(&clparams.MainnetBeaconConfig)
@@ -216,12 +215,15 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 			rootC, err := blockC.Block.HashSSZ()
 			require.NoError(t, err)
 
+			if verdict == "before the failure" {
+				graph.MarkHeaderAsInvalid(rootC)
+			}
 			disk.currentState.SetEth1DepositIndex(disk.currentState.Eth1DepositIndex() + 1)
 			_, status, err = graph.AddChainSegment(blockC, true)
 			require.Error(t, err)
 			require.Equal(t, InvalidBlock, status)
 			require.True(t, graph.FailedStateTransition(rootC))
-			if payloadInvalidated {
+			if verdict == "after the failure" {
 				graph.MarkHeaderAsInvalid(rootC)
 			}
 
@@ -229,8 +231,8 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, Success, status)
 			require.False(t, graph.FailedStateTransition(rootC))
-			require.Equal(t, payloadInvalidated, graph.IsBlockInvalid(rootC))
-			require.Equal(t, payloadInvalidated, graph.IsPayloadProcessed(rootC))
+			require.Equal(t, verdict != "none", graph.IsBlockInvalid(rootC))
+			require.Equal(t, verdict != "none", graph.IsPayloadProcessed(rootC))
 		})
 	}
 }
