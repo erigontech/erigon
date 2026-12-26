@@ -3,6 +3,7 @@ package jsonrpc
 import (
 	"fmt"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -41,6 +42,8 @@ type auraChain struct {
 	m       *execmoduletester.ExecModuleTester
 	genesis *types.Genesis
 	engine  *aura.AuRa
+	epochs  kv.RwDB    // the engine's epoch rows
+	builder *aura.AuRa // simulates the blocks to import, so the engine's copies start without rebuilt epochs
 	head    *types.Header
 	nonce   uint64
 }
@@ -89,7 +92,8 @@ func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	genesis.Alloc[auraSender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 	c := &auraChain{genesis: genesis}
-	c.engine = c.newEngine(t)
+	c.epochs, c.builder = mdbxtest.NewTestDB(t, dbcfg.ConsensusDB), c.newEngine(t)
+	c.engine = c.engineOn(t, c.epochs)
 	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))
 	c.head = c.m.Genesis.Header()
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -99,7 +103,13 @@ func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
 }
 
 func (c *auraChain) newEngine(t *testing.T) *aura.AuRa {
-	engine, err := aura.NewAuRa(c.genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	return c.engineOn(t, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+}
+
+// engineOn returns a new engine with db as its epoch store. Its copies do not use the store, so engines that only
+// serve requests can share one.
+func (c *auraChain) engineOn(t *testing.T, db kv.RwDB) *aura.AuRa {
+	engine, err := aura.NewAuRa(c.genesis.Config.Aura, db)
 	require.NoError(t, err)
 	return engine
 }
@@ -142,7 +152,7 @@ func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *c
 		txs = types.Transactions{txn}
 		c.nonce++
 	}
-	result, err := c.simulateBlocks(t, c.engine, parent.Number.Uint64(), []SimulatedBlock{block})
+	result, err := c.simulateBlocks(t, c.builder, parent.Number.Uint64(), []SimulatedBlock{block})
 	require.NoError(t, err)
 	header.Root, header.ReceiptHash, header.Bloom, header.GasUsed = result[0].StateRoot, result[0].ReceiptsRoot, *result[0].LogsBloom, uint64(result[0].GasUsed)
 	header.UncleHash, header.TxHash = empty.UncleHash, types.DeriveSha(txs)
@@ -299,7 +309,8 @@ func TestSimulateV1AuRaEpochSetAfterEpoch(t *testing.T) {
 }
 
 // TestSimulateV1AuRaPrunedHistory checks that a node without the logs the epochs are rebuilt from returns the pruning
-// error: pruned logs would look like a chain without changes.
+// error: pruned logs would look like a chain without changes. An engine whose copies rebuilt the epochs before needs
+// only the logs after the newest of them.
 func TestSimulateV1AuRaPrunedHistory(t *testing.T) {
 	a, b := common.Address{0x11}, common.Address{0x22}
 	ab := []common.Address{a, b}
@@ -308,8 +319,12 @@ func TestSimulateV1AuRaPrunedHistory(t *testing.T) {
 	api := newBaseApiForTest(c.m)
 	api._engine = merge.New(c.engine)
 	api._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
-	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, new(rpc.BlockNumberOrHashWithNumber(4)))
+	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
+	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(4)))
 	require.ErrorIs(t, err, state.ErrPruned)
+	api._engine = merge.New(c.builder)
+	_, err = newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(4)))
+	require.NoError(t, err)
 }
 
 // TestSimulateV1AuRaMissingAncestor checks that a request fails when an ancestor cannot be read by hash, whether the
@@ -341,8 +356,40 @@ func TestSimulateV1AuRaMissingAncestor(t *testing.T) {
 	}
 }
 
+// TestSimulateV1AuRaMissingAncestorSharesNothing checks that a request which fails on a missing ancestor leaves no
+// epochs for the next one: that one fails too, and once the header is back the engine answers as a new engine does.
+func TestSimulateV1AuRaMissingAncestorSharesNothing(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a, b}}, contractSet{5, []common.Address{a, b}})
+	c.extend(t, a, a, a, a, a, a)
+	want, err := c.simulate(t, c.newEngine(t), 6, b, a)
+	require.NoError(t, err)
+	var hash common.Hash
+	var number []byte
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) (err error) {
+		if hash, err = rawdb.ReadCanonicalHash(tx, 1); err != nil {
+			return err
+		}
+		if number, err = tx.GetOne(kv.HeaderNumber, hash[:]); err != nil {
+			return err
+		}
+		number = slices.Clone(number)
+		return tx.Delete(kv.HeaderNumber, hash[:])
+	}))
+	engine := c.newEngine(t)
+	for range 2 {
+		_, err = c.simulate(t, engine, 6, b, a)
+		require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
+	}
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error { return tx.Put(kv.HeaderNumber, hash[:], number) }))
+	got, err := c.simulate(t, engine, 6, b, a)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // TestSimulateV1AuRaMissingGenesisMarker checks that a request fails when the canonical genesis header is missing while
 // the API has genesis cached: the genesis epoch would get no hash, and the engine would load no validator set for it.
+// The request is on a new engine, as it would start from the epochs the first one rebuilt.
 func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
 	a := common.Address{0x11}
 	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a}})
@@ -356,6 +403,7 @@ func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(0))
 	}))
+	api._engine = merge.New(c.newEngine(t))
 	_, err = eth.SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(2)))
 	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
 }
@@ -445,47 +493,62 @@ func TestSimulateV1AuRaSetFromHistory(t *testing.T) {
 	require.Equal(t, fromEpoch[3].StateRoot, insideEpoch[2].StateRoot)
 }
 
-// TestSimulateV1AuRaEpochReplay simulates on the head of chains with validator set changes, on an engine with an empty
-// store as after snapshot sync: the epochs rebuilt from history must give the roots import gives the same blocks.
-func TestSimulateV1AuRaEpochReplay(t *testing.T) {
+// auraEpochChain is a chain with validator set changes: the signers of its blocks, and the blocks whose transaction
+// makes the first contract emit InitiateChange.
+type auraEpochChain struct {
+	name      string
+	list      []common.Address
+	contracts []contractSet
+	signers   []common.Address
+	signals   []uint64
+}
+
+func auraEpochChains() []auraEpochChain {
 	a, b, c := common.Address(chainspec.GnosisGenesisBlock().Config.Aura.Validators.Multi[0].List[0]), common.Address{0xbb}, common.Address{0xcc}
 	ab := []common.Address{a, b}
-	for _, tc := range []struct {
-		name        string
-		list        []common.Address
-		contracts   []contractSet
-		signers     []common.Address
-		signal      uint64 // the block whose transaction makes the contract emit InitiateChange
-		signalAgain uint64 // a later block that does the same
-	}{
+	return []auraEpochChain{
 		{name: "finalized by the next block", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}},
 		{name: "finalized by a later block", list: ab, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, b, a}},
 		{name: "finalized by its own block", list: []common.Address{a}, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, a}},
-		{name: "event finalized at the base", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signal: 4},
-		{name: "event not finalized", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4},
+		{name: "event finalized at the base", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signals: []uint64{4}},
+		{name: "event not finalized", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signals: []uint64{4}},
 		{name: "change right after an epoch with another set", list: ab, contracts: []contractSet{{2, []common.Address{a}}, {4, ab}}, signers: []common.Address{a, b, a, a}},
 		{name: "not finalized yet", list: ab, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, b}},
 		// A change signalled up to the block of the epoch that finalizes the change before it is never finalized.
-		{name: "event at the epoch of the change before", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 3},
-		{name: "event at the epoch of the change before, at the base", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a, b}, signal: 5, signalAgain: 6},
-		{name: "event before the change before is final", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, a, a, b, a}, signal: 3},
-		{name: "event in the first block of its set", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 2},
+		{name: "event at the epoch of the change before", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signals: []uint64{3}},
+		{name: "event at the epoch of the change before, at the base", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a, b}, signals: []uint64{5, 6}},
+		{name: "event before the change before is final", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, a, a, b, a}, signals: []uint64{3}},
+		{name: "event in the first block of its set", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signals: []uint64{2}},
 		{name: "first epoch of a contract", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}},
 		{name: "contract from genesis", list: ab, contracts: []contractSet{{0, ab}}, signers: []common.Address{a, b, a}},
 		// The engine's finality does not know a signer outside the epoch's set. It finalizes nothing while such a block
 		// is in its window, so a change that the window passes is never finalized.
 		{name: "unknown signer before an unfinalized change", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, c, a}},
 		{name: "unknown signer around a passed change", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, c, a, b}},
-	} {
+		// Several epochs: a change that is final late, two signals before the first is final, and one left pending.
+		{name: "several changes", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a, b, a, a, a, a, a, b, a, b, b, b, b, a}, signals: []uint64{4, 8, 9, 15}},
+	}
+}
+
+func (tc auraEpochChain) build(t *testing.T) *auraChain {
+	chain := newAuRaChain(t, tc.list, tc.contracts...)
+	for i, signer := range tc.signers {
+		if slices.Contains(tc.signals, uint64(i+1)) {
+			chain.signal(t, signer, common.Address{0xaa})
+		} else {
+			chain.extend(t, signer)
+		}
+	}
+	return chain
+}
+
+// TestSimulateV1AuRaEpochReplay simulates on the head of chains with validator set changes, on an engine with an empty
+// store as after snapshot sync: the epochs rebuilt from history must give the roots import gives the same blocks.
+func TestSimulateV1AuRaEpochReplay(t *testing.T) {
+	a := common.Address(chainspec.GnosisGenesisBlock().Config.Aura.Validators.Multi[0].List[0])
+	for _, tc := range auraEpochChains() {
 		t.Run(tc.name, func(t *testing.T) {
-			chain := newAuRaChain(t, tc.list, tc.contracts...)
-			for i, signer := range tc.signers {
-				if n := uint64(i + 1); n == tc.signal || n == tc.signalAgain {
-					chain.signal(t, signer, common.Address{0xaa})
-				} else {
-					chain.extend(t, signer)
-				}
-			}
+			chain := tc.build(t)
 			base := chain.head.Number.Uint64()
 			empty := chain.newEngine(t)
 			// Two blocks: a change the first one finalizes runs finalizeChange in the second.

@@ -86,11 +86,11 @@ func (s *Merge) InnerEngine() rules.Engine {
 	return s.eth1Engine
 }
 
-// ForSimulation returns the engine for one simulated chain. Only an AuRa inner engine needs its own copy, which
-// rebuilds its epochs from history.
-func (s *Merge) ForSimulation(history aura.ChainHistory) rules.Engine {
+// ForReplay returns the engine for one request that replays or simulates blocks. Only an AuRa inner engine needs its
+// own copy, which rebuilds its epochs from history.
+func (s *Merge) ForReplay(history aura.ChainHistory) rules.Engine {
 	if auraEngine, ok := s.eth1Engine.(*aura.AuRa); ok {
-		return New(auraEngine.ForSimulation(history))
+		return New(auraEngine.ForReplay(history))
 	}
 	return s
 }

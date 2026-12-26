@@ -17,8 +17,14 @@
 package aura
 
 import (
+	"context"
 	"errors"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -71,21 +77,52 @@ func TestMemoryEpochReader(t *testing.T) {
 // headerChain serves headers by number and hash, as the simulation's chain reader does.
 type headerChain struct {
 	rules.ChainHeaderReader
-	headers []*types.Header
+	headers   []*types.Header
+	canonical []*types.Header // the canonical chain where it is not headers
+	hidden    common.Hash     // a header that is not found by hash
+	failing   map[uint64]error
+	ctx       context.Context     // the request's, the test's if not set
+	read      func(number uint64) // called before a header is read by number
+	asked     func(number uint64) // called before a canonical hash is read
+	unread    uint64              // a header that is not found by number
+}
+
+func (c headerChain) CanonicalHash(number uint64) (common.Hash, bool, error) {
+	if c.asked != nil {
+		c.asked(number)
+	}
+	if err := c.failing[number]; err != nil {
+		return common.Hash{}, false, err
+	}
+	canonical := c.canonical
+	if canonical == nil {
+		canonical = c.headers
+	}
+	if number >= uint64(len(canonical)) {
+		return common.Hash{}, false, nil
+	}
+	return canonical[number].Hash(), true, nil
 }
 
 func (c headerChain) GetHeaderByNumber(number uint64) *types.Header {
+	if c.read != nil {
+		c.read(number)
+	}
 	for _, header := range c.headers {
-		if header.Number.Uint64() == number {
+		if header.Number.Uint64() == number && (c.unread == 0 || number != c.unread) {
 			return header
 		}
 	}
 	return nil
 }
 
+func (c headerChain) GetHeader(hash common.Hash, _ uint64) *types.Header {
+	return c.GetHeaderByHash(hash)
+}
+
 func (c headerChain) GetHeaderByHash(hash common.Hash) *types.Header {
 	for _, header := range c.headers {
-		if header.Hash() == hash {
+		if header.Hash() == hash && hash != c.hidden {
 			return header
 		}
 	}
@@ -125,14 +162,14 @@ func TestChangesUpTo(t *testing.T) {
 	}
 	var queries []query
 	var logs types.Logs
-	sim := node.ForSimulation(ChainHistory{Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+	sim := node.ForReplay(ChainHistory{Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
 		require.Equal(t, EVENT_NAME_HASH, topic)
 		queries = append(queries, query{contract, from, to})
 		return logs, nil
 	}}).(*AuRa)
 	changes := func(to uint64) map[uint64]types.Receipts {
 		queries = nil
-		changes, err := sim.changesUpTo(to)
+		changes, err := sim.changesUpTo(1, to)
 		require.NoError(t, err)
 		return changes
 	}
@@ -175,10 +212,10 @@ func TestChangesUpToNestedMulti(t *testing.T) {
 	}}
 	node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 	require.NoError(t, err)
-	sim := node.ForSimulation(ChainHistory{}).(*AuRa)
-	_, err = sim.changesUpTo(8)
+	sim := node.ForReplay(ChainHistory{}).(*AuRa)
+	_, err = sim.changesUpTo(1, 8)
 	require.NoError(t, err)
-	_, err = sim.changesUpTo(30)
+	_, err = sim.changesUpTo(1, 30)
 	require.ErrorIs(t, err, errNestedMulti)
 }
 
@@ -192,11 +229,11 @@ func TestChangesUpToSetAtBlockOne(t *testing.T) {
 	}}
 	node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 	require.NoError(t, err)
-	sim := node.ForSimulation(ChainHistory{Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
+	sim := node.ForReplay(ChainHistory{Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
 		t.Fatal("logs read")
 		return nil, nil
 	}}).(*AuRa)
-	changes, err := sim.changesUpTo(10)
+	changes, err := sim.changesUpTo(1, 10)
 	require.NoError(t, err)
 	require.Empty(t, changes)
 }
@@ -228,7 +265,13 @@ func TestReplayEpochsCallError(t *testing.T) {
 			cfg.Validators = &chain.ValidatorSetJson{Multi: tc.sets}
 			node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 			require.NoError(t, err)
-			sim := node.ForSimulation(ChainHistory{
+			headers := []*types.Header{{Coinbase: a}}
+			for n := uint64(1); n <= tc.base; n++ {
+				headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: a})
+			}
+			view := headerChain{headers: headers}
+			sim := node.ForReplay(ChainHistory{
+				Ctx:  t.Context(),
 				Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) { return nil, nil },
 				// Only the first call fails, so a failure that is dropped lets the rebuild go on and succeed.
 				SystemCall: func(uint64) rules.SystemCall {
@@ -239,13 +282,503 @@ func TestReplayEpochsCallError(t *testing.T) {
 						return list, nil
 					}
 				},
+				CanonicalHash: view.CanonicalHash,
 			}).(*AuRa)
-			headers := []*types.Header{{Coinbase: a}}
-			for n := uint64(1); n <= tc.base; n++ {
-				headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: a})
-			}
-			err = sim.replayEpochs(headerChain{headers: headers}, headers[tc.base].Hash(), tc.base)
+			err = sim.replayEpochs(view, headers[tc.base].Hash(), tc.base)
 			require.ErrorIs(t, err, reverted)
 		})
 	}
+}
+
+// replayFixture is an engine with contract sets at blocks 2, 4 and 7, and what its copies replay.
+type replayFixture struct {
+	t    *testing.T
+	cfg  chain.AuRaConfig
+	list []byte // the validators every set call returns
+}
+
+const replayHead = 9
+
+func newReplayFixture(t *testing.T) *replayFixture {
+	a, first, second, third := common.Address{1}, common.Address{0xaa}, common.Address{0xbb}, common.Address{0xcc}
+	list, err := NewValidatorSafeContract(first, nil).abi.Methods["getValidators"].Outputs.Pack([]common.Address{a})
+	require.NoError(t, err)
+	cfg := *chainspec.Gnosis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{
+		0: {List: []common.Address{a}}, 2: {SafeContract: &first}, 4: {SafeContract: &second}, 7: {SafeContract: &third},
+	}}
+	return &replayFixture{t: t, cfg: cfg, list: list}
+}
+
+func (f *replayFixture) node() *AuRa {
+	node, err := NewAuRa(&f.cfg, mdbxtest.NewTestDB(f.t, dbcfg.ConsensusDB))
+	require.NoError(f.t, err)
+	return node
+}
+
+// chain returns a chain of replayHead blocks, another one for each time.
+func (f *replayFixture) chain(time uint64) headerChain {
+	a := f.cfg.Validators.Multi[0].List[0]
+	headers := []*types.Header{{Coinbase: a, Time: time}}
+	for n := uint64(1); n <= replayHead; n++ {
+		headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: a})
+	}
+	return headerChain{headers: headers}
+}
+
+// await returns what arrives on c, and fails the test if nothing does, so that a copy that fails early does not hang it.
+func await[T any](t *testing.T, c <-chan T) (got T) {
+	t.Helper()
+	select {
+	case got = <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing arrived in time")
+	}
+	return got
+}
+
+// replay replays chain up to base on a copy of node and returns the copy, the first block of each log query and the
+// number of system calls it asked for. logs, if set, gives each log query its error.
+func (f *replayFixture) replay(node *AuRa, chain headerChain, base uint64, logs func(first uint64) error) (sim *AuRa, from []uint64, calls int, err error) {
+	ctx := chain.ctx
+	if ctx == nil {
+		ctx = f.t.Context()
+	}
+	sim = node.ForReplay(ChainHistory{
+		Ctx: ctx,
+		Logs: func(_ common.Address, _ common.Hash, first, _ uint64) (types.Logs, error) {
+			from = append(from, first)
+			if logs != nil {
+				return nil, logs(first)
+			}
+			return nil, nil
+		},
+		SystemCall: func(uint64) rules.SystemCall {
+			calls++
+			return func(accounts.Address, []byte) ([]byte, error) { return f.list, nil }
+		},
+		CanonicalHash: chain.CanonicalHash,
+	}).(*AuRa)
+	err = sim.replayEpochs(chain, chain.headers[base].Hash(), base)
+	return sim, from, calls, err
+}
+
+// requireRebuilt checks that got ends with what a copy of a new engine rebuilds from block 1.
+func (f *replayFixture) requireRebuilt(chain headerChain, base uint64, got *AuRa) {
+	want, _, _, err := f.replay(f.node(), chain, base, nil)
+	require.NoError(f.t, err)
+	require.Equal(f.t, want.e, got.e, "base %d", base)
+	require.Equal(f.t, want.EpochManager, got.EpochManager, "base %d", base)
+}
+
+// TestReplayEpochsShared checks a copy that starts from the epochs another copy of its engine rebuilt: for a base at,
+// above and below the other copy's, it ends with what a copy of a new engine rebuilds from block 1, and reads only the
+// history after the epoch it starts from. Epochs of another chain, and a base that is not canonical, are not shared.
+func TestReplayEpochsShared(t *testing.T) {
+	f := newReplayFixture(t)
+	const head = replayHead
+	replay := func(node *AuRa, chain headerChain, base uint64) (*AuRa, []uint64, int) {
+		sim, from, calls, err := f.replay(node, chain, base, nil)
+		require.NoError(t, err)
+		return sim, from, calls
+	}
+	main, other, node := f.chain(0), f.chain(1), f.node()
+
+	// A header that is not found is an error, and shares nothing: the finality walk reads it as nothing finalized.
+	_, _, _, err := f.replay(node, headerChain{headers: main.headers, hidden: main.headers[1].Hash()}, 5, nil)
+	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+	require.Nil(t, node.shared.last.Load().epochs)
+
+	// So is a canonical hash that is not read: of the base, of an epoch's block, or of the shared epochs' block.
+	unread := errors.New("canonical hash not read")
+	for _, number := range []uint64{5, 2} {
+		_, _, _, err = f.replay(node, headerChain{headers: main.headers, failing: map[uint64]error{number: unread}}, 5, nil)
+		require.ErrorIs(t, err, unread)
+		require.Nil(t, node.shared.last.Load().epochs)
+	}
+
+	sim, from, calls := replay(node, main, 5)
+	require.Equal(t, []uint64{0, 2, 4}, common.SortedKeys(sim.e.epochs))
+	require.Equal(t, uint64(1), from[0])
+	require.Greater(t, calls, 1)
+	shared := node.shared.last.Load()
+	require.Equal(t, uint64(5), shared.base)
+
+	_, from, _, err = f.replay(node, headerChain{headers: main.headers, failing: map[uint64]error{5: unread}}, head, nil)
+	require.ErrorIs(t, err, unread)
+	require.Empty(t, from)
+	require.Same(t, shared, node.shared.last.Load())
+
+	// What the copy stores later does not reach the shared epochs.
+	epochs, pending := maps.Clone(shared.epochs), maps.Clone(shared.pendingEpochs)
+	require.NoError(t, sim.e.PutEpoch(common.Hash{}, head+1, nil))
+	require.NoError(t, sim.e.PutPendingEpoch(common.Hash{}, head+1, nil))
+	require.Equal(t, epochs, shared.epochs)
+	require.Equal(t, pending, shared.pendingEpochs)
+
+	// The same base again: no finality walk, and the shared epochs stay as they are.
+	sim, from, calls = replay(node, main, 5)
+	f.requireRebuilt(main, 5, sim)
+	require.Equal(t, []uint64{5}, from)
+	require.Equal(t, 1, calls)
+	require.Same(t, shared, node.shared.last.Load())
+
+	// It fails if the header of the newest shared epoch is not found by number.
+	_, _, _, err = f.replay(node, headerChain{headers: main.headers, unread: 4}, 5, nil)
+	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+
+	// A base above continues after the newest epoch, and its epochs are shared from then on.
+	sim, from, _ = replay(node, main, head)
+	f.requireRebuilt(main, head, sim)
+	require.Equal(t, []uint64{5, 6}, from)
+	shared = node.shared.last.Load()
+	require.Equal(t, uint64(head), shared.base)
+
+	// A base below takes only the epochs up to it and the pending epochs up to the newest of them.
+	for base := uint64(head); base >= 1; base-- {
+		sim, _, calls = replay(node, main, base)
+		f.requireRebuilt(main, base, sim)
+		require.LessOrEqual(t, calls, 1, "base %d", base)
+		require.Same(t, shared, node.shared.last.Load())
+	}
+
+	// A base that is not canonical is refused before any log query: the history is the canonical chain's.
+	_, from, _, err = f.replay(node, headerChain{headers: other.headers, canonical: main.headers}, 5, nil)
+	require.ErrorContains(t, err, "is not canonical")
+	require.Empty(t, from)
+	require.Same(t, shared, node.shared.last.Load())
+
+	// Another chain does not use these epochs, and replaces them with its own.
+	sim, from, _ = replay(node, other, 5)
+	f.requireRebuilt(other, 5, sim)
+	require.Equal(t, uint64(1), from[0])
+	shared = node.shared.last.Load()
+	require.Equal(t, other.headers[5].Hash(), shared.baseHash)
+
+	// A chain reader that moves to another branch during the replay: the epoch found there is refused, and the copies
+	// on either branch end with what a new engine rebuilds.
+	mixed := f.node()
+	moved := headerChain{headers: slices.Clone(main.headers), canonical: main.headers}
+	moved.read = func(number uint64) {
+		if number == 7 {
+			copy(moved.headers[5:], other.headers[5:])
+		}
+	}
+	_, _, _, err = f.replay(mixed, moved, head, nil)
+	require.ErrorContains(t, err, "is not canonical")
+	for _, chain := range []headerChain{main, other} {
+		sim, _, _ = replay(mixed, chain, head)
+		f.requireRebuilt(chain, head, sim)
+	}
+
+	// A chain that ends below the shared epochs' block does not use them, is not missing a header for it, and leaves
+	// them for the next copy that has that block.
+	sim, from, _ = replay(node, headerChain{headers: other.headers[:4]}, 3)
+	f.requireRebuilt(other, 3, sim)
+	require.Equal(t, uint64(1), from[0])
+	require.Same(t, shared, node.shared.last.Load())
+	sim, from, calls = replay(node, other, 5)
+	f.requireRebuilt(other, 5, sim)
+	require.Equal(t, []uint64{5}, from)
+	require.Equal(t, 1, calls)
+}
+
+// TestReplayEpochsLateFinality checks a copy that starts from epochs shared for a block between two changes and the
+// block where the first one is final: it does not take the pending epoch of the second change, which a rebuild from
+// block 1 skips once the first one is final.
+func TestReplayEpochsLateFinality(t *testing.T) {
+	a, b, first, second := common.Address{1}, common.Address{2}, common.Address{0xaa}, common.Address{0xbb}
+	ab := []common.Address{a, b}
+	list, err := NewValidatorSafeContract(first, nil).abi.Methods["getValidators"].Outputs.Pack(ab)
+	require.NoError(t, err)
+	cfg := *chainspec.Gnosis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{0: {List: ab}, 4: {SafeContract: &first}, 6: {SafeContract: &second}}}
+	f := &replayFixture{t: t, cfg: cfg, list: list}
+	// Only block 8 has the second signer, so the change of block 4 is final there.
+	headers := []*types.Header{{Coinbase: a}}
+	for n := uint64(1); n <= replayHead; n++ {
+		signer := a
+		if n == 8 {
+			signer = b
+		}
+		headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: signer})
+	}
+	view, node := headerChain{headers: headers}, f.node()
+	sim, _, _, err := f.replay(node, view, 7, nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4, 6}, common.SortedKeys(sim.e.pendingEpochs))
+	sim, _, _, err = f.replay(node, view, replayHead, nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 8}, common.SortedKeys(sim.e.epochs))
+	f.requireRebuilt(view, replayHead, sim)
+}
+
+// TestReplayEpochsOneRebuild checks copies of one engine that replay at the same time above the shared epochs' block,
+// or with none shared: one replays from there and the others wait and start from its epochs, also when the first one
+// fails. A copy at or below the shared epochs' block, or one that shares none, does not wait.
+func TestReplayEpochsOneRebuild(t *testing.T) {
+	f := newReplayFixture(t)
+	main := f.chain(0)
+	const copies = 16
+	failed := errors.New("logs not read")
+	for _, tc := range []struct {
+		name   string
+		base   func(i int) uint64
+		fail   bool   // the first rebuild fails
+		shared uint64 // the block epochs are shared for before the copies start, if not 0
+	}{
+		{"same base", func(int) uint64 { return replayHead }, false, 0},
+		{"different bases", func(i int) uint64 { return 3 + uint64(i)%(replayHead-2) }, false, 0},
+		{"first rebuild fails", func(int) uint64 { return replayHead }, true, 0},
+		{"epochs shared for block 1", func(int) uint64 { return replayHead }, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := f.node()
+			if tc.shared != 0 {
+				_, _, _, err := f.replay(node, main, tc.shared, nil)
+				require.NoError(t, err)
+			}
+			var started, done sync.WaitGroup
+			var rebuilds, failures atomic.Int32
+			sims := make([]*AuRa, copies)
+			started.Add(copies)
+			for i := range copies {
+				done.Go(func() {
+					started.Done()
+					var err error
+					sims[i], _, _, err = f.replay(node, main, tc.base(i), func(first uint64) error {
+						// Only a rebuild from block 1 asks for the logs of block 1 here: every base is past the first epoch.
+						if first != 1 {
+							return nil
+						}
+						rebuild := rebuilds.Add(1)
+						started.Wait()
+						time.Sleep(50 * time.Millisecond) // lets the other copies reach their own rebuild, if nothing holds them
+						if tc.fail && rebuild == 1 {
+							return failed
+						}
+						return nil
+					})
+					if err != nil {
+						sims[i] = nil
+						failures.Add(1)
+					}
+				})
+			}
+			done.Wait()
+			want := int32(1)
+			if tc.fail {
+				want = 2
+			}
+			require.Equal(t, want, rebuilds.Load())
+			require.Equal(t, want-1, failures.Load())
+			for i, sim := range sims {
+				if sim != nil {
+					f.requireRebuilt(main, tc.base(i), sim)
+				}
+			}
+		})
+	}
+
+	// With the slot held by another copy, these do not wait: a base at and below the shared epochs' block, and a
+	// chain that ends below it.
+	t.Run("no wait", func(t *testing.T) {
+		node := f.node()
+		_, _, _, err := f.replay(node, main, 5, nil)
+		require.NoError(t, err)
+		node.shared.slot <- struct{}{}
+		defer func() { <-node.shared.slot }()
+		replayed := make(chan error)
+		go func() {
+			for _, base := range []uint64{5, 4} {
+				_, _, _, err := f.replay(node, main, base, nil)
+				replayed <- err
+			}
+			_, _, _, err := f.replay(node, headerChain{headers: main.headers[:4]}, 3, nil)
+			replayed <- err
+		}()
+		for range 3 {
+			select {
+			case err := <-replayed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("a copy waited for the rebuild")
+			}
+		}
+	})
+
+	// A copy that waited fails if it cannot read the canonical hash of the block the first one shared its epochs for.
+	t.Run("canonical hash not read after the wait", func(t *testing.T) {
+		node := f.node()
+		rebuilding, release, rebuilt, waited := make(chan struct{}), make(chan struct{}), make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, _, _, err := f.replay(node, main, 5, func(first uint64) error {
+				if first == 1 {
+					close(rebuilding)
+					<-release
+				}
+				return nil
+			})
+			rebuilt <- err
+		}()
+		<-rebuilding
+		unread := errors.New("canonical hash not read")
+		go func() {
+			_, _, _, err := f.replay(node, headerChain{headers: main.headers, failing: map[uint64]error{5: unread}}, replayHead, nil)
+			waited <- err
+		}()
+		time.Sleep(50 * time.Millisecond) // lets the second copy reach the wait
+		close(release)
+		require.NoError(t, <-rebuilt)
+		require.ErrorIs(t, <-waited, unread)
+		require.Equal(t, uint64(5), node.shared.last.Load().base)
+	})
+
+	// The first copy shares each epoch as it finds it, and a copy that waits looks again each time. While the first
+	// one is stopped before the epochs of blocks 4 and 7, what is shared equals a rebuild up to the epoch before, and
+	// the copies that need no more return: those that waited from the start, and one that comes then. The same when
+	// the copies start with the epochs of another chain shared.
+	for name, prior := range map[string]*headerChain{"epochs shared on the way": nil, "epochs shared on the way, after another chain": new(f.chain(1))} {
+		t.Run(name, func(t *testing.T) {
+			node := f.node()
+			if prior != nil {
+				_, _, _, err := f.replay(node, *prior, replayHead, nil)
+				require.NoError(t, err)
+			}
+			started, hold, looked, rebuilt := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			reached := map[uint64]chan struct{}{4: make(chan struct{}), 7: make(chan struct{})}
+			release := map[uint64]chan struct{}{4: make(chan struct{}), 7: make(chan struct{})}
+			stops := map[uint64]func(){}
+			for number := range reached {
+				stops[number] = sync.OnceFunc(func() { close(reached[number]); <-release[number] })
+			}
+			first := main
+			first.read = func(number uint64) {
+				if stop := stops[number]; stop != nil {
+					stop()
+				}
+			}
+			go func() {
+				_, _, _, err := f.replay(node, first, replayHead, func(first uint64) error {
+					if first == 1 {
+						close(started)
+						<-hold
+					}
+					return nil
+				})
+				rebuilt <- err
+			}()
+			await(t, started)
+			replayed := map[uint64]chan *AuRa{2: make(chan *AuRa, 2), 4: make(chan *AuRa, 1)}
+			replay := func(base uint64, view headerChain) {
+				sim, _, _, err := f.replay(node, view, base, nil)
+				if err != nil {
+					sim = nil
+				}
+				replayed[base] <- sim
+			}
+			requireShared := func(base uint64) {
+				shared := node.shared.last.Load()
+				require.Equal(t, base, shared.base)
+				want, _, _, err := f.replay(f.node(), main, base, nil)
+				require.NoError(t, err)
+				require.Equal(t, want.e.epochs, shared.epochs)
+				require.Equal(t, want.e.pendingEpochs, shared.pendingEpochs)
+			}
+			requireReplayed := func(base uint64) {
+				select {
+				case sim := <-replayed[base]:
+					require.NotNil(t, sim)
+					f.requireRebuilt(main, base, sim)
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the copy at base %d waited for more than the epochs it needs", base)
+				}
+			}
+			seen := sync.OnceFunc(func() { close(looked) })
+			above := main
+			above.asked = func(number uint64) {
+				if number == 2 {
+					seen()
+				}
+			}
+			go replay(2, main)
+			go replay(4, above)
+			time.Sleep(50 * time.Millisecond) // lets the two copies reach the wait
+			close(hold)
+			await(t, reached[4])
+			requireShared(2)
+			requireReplayed(2)
+			go replay(2, main)
+			requireReplayed(2)
+			await(t, looked) // the copy at base 4 has seen the epochs of block 2, and waits on
+			close(release[4])
+			await(t, reached[7])
+			requireShared(4)
+			requireReplayed(4)
+			close(release[7])
+			require.NoError(t, await(t, rebuilt))
+			require.Equal(t, uint64(replayHead), node.shared.last.Load().base)
+		})
+	}
+
+	// A copy that gets the slot after another one shared the epochs it needs gives the slot back before its own log
+	// queries, and replaces nothing. With the slot free and the epochs shared it takes either way out of the wait, so
+	// the case is repeated.
+	t.Run("slot given back", func(t *testing.T) {
+		for range 20 {
+			node := f.node()
+			_, _, _, err := f.replay(node, main, 5, nil)
+			require.NoError(t, err)
+			shareAbove := sync.OnceFunc(func() {
+				_, _, _, err := f.replay(node, main, replayHead, nil)
+				require.NoError(t, err)
+			})
+			// The epochs of the head are shared while the copy looks at those of block 5, so it goes to wait.
+			view := main
+			view.asked = func(number uint64) {
+				if number == 5 {
+					shareAbove()
+				}
+			}
+			held := 0
+			sim, _, _, err := f.replay(node, view, 8, func(uint64) error {
+				select {
+				case node.shared.slot <- struct{}{}:
+					<-node.shared.slot
+				default:
+					held++
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.Zero(t, held)
+			f.requireRebuilt(main, 8, sim)
+			require.Equal(t, uint64(replayHead), node.shared.last.Load().base)
+		}
+	})
+
+	// A copy whose request ends stops at its next block, also inside the walk of a change that is not finalized, here
+	// by signers outside the set, and the next copy goes on from the epochs it shared.
+	t.Run("the first copy's request ends", func(t *testing.T) {
+		node := f.node()
+		headers := slices.Clone(main.headers[:3])
+		for n := uint64(3); n <= 6; n++ {
+			headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: common.Address{0xee}})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		view := headerChain{headers: headers, ctx: ctx}
+		view.read = func(number uint64) {
+			if number == 5 {
+				cancel()
+			}
+		}
+		_, _, _, err := f.replay(node, view, 6, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, uint64(2), node.shared.last.Load().base)
+		view = headerChain{headers: headers}
+		sim, from, _, err := f.replay(node, view, 6, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), from[0])
+		f.requireRebuilt(view, 6, sim)
+	})
 }
