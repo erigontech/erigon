@@ -67,7 +67,7 @@ func decodeUint64s(buf []byte) []uint64 {
 }
 
 func (b *RewardsCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := c.ReadBeaconState(root, spectest.PreSsz)
+	preState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PreSsz)
 	if err != nil {
 		return err
 	}

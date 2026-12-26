@@ -43,11 +43,11 @@ func NewEpochProcessing(fn func(s abstract.BeaconState) error) *EpochProcessing 
 }
 
 func (b *EpochProcessing) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
-	testState, err := c.ReadBeaconState(root, spectest.PreSsz)
+	testState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PreSsz)
 	require.NoError(t, err)
 	freezeSibling(t, testState)
 
-	expectedState, err := c.ReadBeaconState(root, spectest.PostSsz)
+	expectedState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PostSsz)
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
 		return err

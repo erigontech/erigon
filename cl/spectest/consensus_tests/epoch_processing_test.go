@@ -34,12 +34,19 @@ func stateFixtureFile(t *testing.T, s *state.CachingBeaconState) *fstest.MapFile
 	return &fstest.MapFile{Data: data}
 }
 
+func useMinimalPreset(t *testing.T) {
+	t.Helper()
+	saved := clparams.MainnetBeaconConfig
+	t.Cleanup(func() { clparams.MainnetBeaconConfig = saved })
+	spectest.ApplyMinimalConfig(&clparams.MainnetBeaconConfig)
+}
+
 func TestMinimalDenebRegistryUpdates(t *testing.T) {
+	useMinimalPreset(t)
 	for active, limit := range map[int]int{32: 2, 96: 3, 160: 4} {
 		t.Run(strconv.Itoa(active), func(t *testing.T) {
 			t.Parallel()
 			cfg := clparams.MainnetBeaconConfig
-			clparams.ApplyMinimalPreset(&cfg)
 			s := state.New(&cfg)
 			s.SetVersion(clparams.DenebVersion)
 			s.SetLatestExecutionPayloadHeader(cltypes.NewEth1Header(clparams.DenebVersion))
@@ -63,11 +70,11 @@ func TestMinimalDenebRegistryUpdates(t *testing.T) {
 }
 
 func TestMinimalElectraPendingDeposits(t *testing.T) {
+	useMinimalPreset(t)
 	for active, carry := range map[int]uint64{1: 64_000_000_000, 129: 128_000_000_000} {
 		t.Run(strconv.Itoa(active), func(t *testing.T) {
 			t.Parallel()
 			cfg := clparams.MainnetBeaconConfig
-			clparams.ApplyMinimalPreset(&cfg)
 			s := state.New(&cfg)
 			s.SetVersion(clparams.ElectraVersion)
 			s.SetLatestExecutionPayloadHeader(cltypes.NewEth1Header(clparams.ElectraVersion))
@@ -99,11 +106,10 @@ func TestIzarEpochProcessing(t *testing.T) {
 		{"attesting_set_update", "mainnet", "", 0},
 	} {
 		t.Run(tc.handler+"/"+tc.preset, func(t *testing.T) {
-			t.Parallel()
-			cfg := clparams.MainnetBeaconConfig
 			if tc.preset == "minimal" {
-				clparams.ApplyMinimalPreset(&cfg)
+				useMinimalPreset(t)
 			}
+			cfg := clparams.MainnetBeaconConfig
 			s := state.New(&cfg)
 			s.SetVersion(clparams.IzarVersion)
 			addEpochValidator(t, s, solid.NewValidatorPQ(), 2_048_000_000_000)

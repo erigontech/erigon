@@ -2,6 +2,7 @@ package spectest
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"strings"
 
@@ -43,6 +44,9 @@ func ReadTestCases(root fs.FS) (out []TestCase, err error) {
 		pathList := strings.Split(path, "/")
 		if len(pathList) != 6 {
 			return nil
+		}
+		if pathList[0] != Preset {
+			return fmt.Errorf("case of preset %q in a %q run: %s", pathList[0], Preset, path)
 		}
 		c := TestCase{
 			ConfigName:    pathList[0],

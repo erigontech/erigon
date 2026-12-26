@@ -55,22 +55,6 @@ func ReadBeaconState(root fs.FS, version clparams.StateVersion, name string) (*s
 	return readBeaconState(root, version, name, &config)
 }
 
-func (t *TestCase) ReadBeaconState(root fs.FS, name string) (*state.CachingBeaconState, error) {
-	config := clparams.MainnetBeaconConfig
-	if t.ConfigName == "minimal" {
-		clparams.ApplyMinimalPreset(&config)
-		config.MinPerEpochChurnLimit = 2
-		config.ChurnLimitQuotient = 32
-		config.MaxPerEpochActivationChurnLimit = 4
-		config.MinPerEpochChurnLimitElectra = 64_000_000_000
-		config.MaxPerEpochActivationExitChurnLimit = 128_000_000_000
-		config.ChurnLimitQuotientGloas = 16
-		config.ConsolidationChurnLimitQuotient = 32
-		config.MaxPerEpochActivationChurnLimitGloas = 128_000_000_000
-	}
-	return readBeaconState(root, t.Version(), name, &config)
-}
-
 func readBeaconState(root fs.FS, version clparams.StateVersion, name string, config *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
 	sszSnappy, err := fs.ReadFile(root, name)
 	if err != nil {
