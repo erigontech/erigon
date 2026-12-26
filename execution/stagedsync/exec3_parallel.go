@@ -276,9 +276,6 @@ func (pe *parallelExecutor) foldTx(ctx context.Context, rwTx kv.TemporalTx, r *t
 	if err := pe.rs.ApplyStateWrites(ctx, rwTx, r.blockNum, r.txNum, r.writes); err != nil {
 		return fmt.Errorf("fold state block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
 	}
-	if err := pe.rs.ApplyTxIndexes(rwTx, r.txNum, r.receipt, r.cumulativeBlobGasUsed, r.logs, r.traceFroms, r.traceTos, r.isFinalize); err != nil {
-		return fmt.Errorf("fold index block=%d txNum=%d: %w", r.blockNum, r.txNum, err)
-	}
 	return nil
 }
 
@@ -3246,8 +3243,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
 	be.indexReads(tx, res.TxIn)
-	// This tx's writes just published; flag any successor that already read one of
-	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut)
 
 	if res.Version().Incarnation == 0 {
