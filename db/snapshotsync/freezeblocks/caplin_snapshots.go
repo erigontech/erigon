@@ -150,6 +150,10 @@ func (s *CaplinSnapshots) OpenBeaconBlocks() error {
 	})
 }
 
+func (s *CaplinSnapshots) OpenFolderOptimistically() error {
+	return s.openFolder(true, nil)
+}
+
 func (s *CaplinSnapshots) openFolder(optimistic bool, fileFilter func(snaptype.FileInfo) bool) error {
 	files, err := snapshotsync.AllTypedSegments(s.Dir(), s.Types())
 	if err != nil {
@@ -504,7 +508,7 @@ func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Lo
 	if s == nil {
 		return nil
 	}
-	if err := s.openFolder(true, nil); err != nil {
+	if err := s.OpenFolderOptimistically(); err != nil {
 		return err
 	}
 	return s.IndexMissed(ctx, "caplin", s.tmpdir, nil, logger)
@@ -642,17 +646,6 @@ func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot c
 		return nil, true, err
 	}
 	return sidecars, true, nil
-}
-
-func ReadBlobSidecars(ctx context.Context, segments BlobSegmentReader, store blob_storage.BlobStorage, slot uint64, blockRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
-	frozen, _, err := ReadFrozenBlobSidecars(segments, slot, blockRoot)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(frozen) > 0 {
-		return frozen, true, nil
-	}
-	return store.ReadBlobSidecars(ctx, slot, blockRoot)
 }
 
 // Do not swap in a To-1 accessor.

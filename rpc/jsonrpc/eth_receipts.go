@@ -211,7 +211,8 @@ func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters
 }
 
 // GetLogs implements eth_getLogs. Returns an array of logs matching a given filter object.
-func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (LogsResult, error) {
+func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (_ LogsResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return LogsResult{}, err
 	}
@@ -556,7 +557,8 @@ func logIndexClauses(crit filters.FilterCriteria) [][]kv.IndexKey {
 }
 
 // GetTransactionReceipt implements eth_getTransactionReceipt. Returns the receipt of a transaction given the transaction's hash.
-func (api *APIImpl) GetTransactionReceipt(ctx context.Context, txnHash common.Hash) (*ethutils.RPCReceipt, error) {
+func (api *APIImpl) GetTransactionReceipt(ctx context.Context, txnHash common.Hash) (_ *ethutils.RPCReceipt, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -638,7 +640,8 @@ func (api *APIImpl) GetTransactionReceipt(ctx context.Context, txnHash common.Ha
 }
 
 // GetBlockReceipts - receipts for individual block
-func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.BlockNumberOrHash) (ethutils.RPCReceipts, error) {
+func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.BlockNumberOrHash) (_ ethutils.RPCReceipts, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err

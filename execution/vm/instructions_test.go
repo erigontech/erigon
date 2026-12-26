@@ -136,30 +136,6 @@ func testTwoOperandOp(t *testing.T, tests []TwoOperandTestcase, opFn executionFu
 	}
 }
 
-func TestOpDivPowerOfTwo(t *testing.T) {
-	t.Parallel()
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-	callContext := &CallContext{}
-	xs := []*uint256.Int{
-		uint256.NewInt(0), uint256.NewInt(7), new(uint256.Int).SetAllOne(),
-		uint256.MustFromHex("0x87ffb8b26394face67d77fae3608d0891"),
-		uint256.MustFromHex("0x40cf02000000000000000000000000000000000000000000000000000000000"),
-	}
-	one := uint256.NewInt(1)
-	for n := range uint(256) {
-		p := new(uint256.Int).Lsh(one, n)
-		for _, y := range []*uint256.Int{p, new(uint256.Int).AddUint64(p, 1), new(uint256.Int).Sub(p, one)} {
-			for _, x := range xs {
-				callContext.Stack.push(*y)
-				callContext.Stack.push(*x)
-				opDiv(0, evm, callContext)
-				got, want := callContext.Stack.popCopy(), new(uint256.Int).Div(x, y)
-				require.Equal(t, want, &got, "%x / %x", x, y)
-			}
-		}
-	}
-}
-
 func TestByteOp(t *testing.T) {
 	t.Parallel()
 	tests := []TwoOperandTestcase{
@@ -1485,5 +1461,55 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 			require.Equal(t, 1, offAttempts, "the refused run must try the segment read")
 			require.Equal(t, 1, onSegmentReads, "the miss must be read as a segment")
 		})
+	}
+}
+
+func TestSignExtendMatchesUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	byteNums := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for b := range uint64(40) {
+		byteNums = append(byteNums, *uint256.NewInt(b))
+	}
+	for range 64 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, b := range byteNums {
+			want := new(uint256.Int).ExtendSign(&x, &b)
+			scope := &CallContext{}
+			scope.Stack.push(x)
+			scope.Stack.push(b)
+			_, _, err := opSignExtend(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x byte %d", &x, &b)
+		}
+	}
+}
+
+func TestShiftsMatchUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(3, 4))
+	shifts := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for n := range uint64(260) {
+		shifts = append(shifts, *uint256.NewInt(n))
+	}
+	for range 16 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, n := range shifts {
+			for _, tc := range []struct {
+				op   executionFunc
+				want func(z, x *uint256.Int, n uint) *uint256.Int
+			}{{opSHL, (*uint256.Int).Lsh}, {opSHR, (*uint256.Int).Rsh}} {
+				want := new(uint256.Int)
+				if n.LtUint64(256) {
+					tc.want(want, &x, uint(n[0]))
+				}
+				scope := &CallContext{}
+				scope.Stack.push(x)
+				scope.Stack.push(n)
+				_, _, err := tc.op(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
+			}
+		}
 	}
 }

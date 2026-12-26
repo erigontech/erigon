@@ -66,6 +66,21 @@ func TestBitListBitsIgnoresBackingBytesPastLength(t *testing.T) {
 	require.Equal(t, 1, bitlist.Bits())
 }
 
+func TestBitListGetOnIndices(t *testing.T) {
+	for _, tc := range []struct {
+		data []byte
+		want []int
+	}{
+		{nil, nil},
+		{[]byte{0b1}, nil},
+		{[]byte{0b1101}, []int{0, 2}},
+		{[]byte{0b10000001, 0b1}, []int{0, 7}},
+		{[]byte{0, 0b101}, []int{8}},
+	} {
+		require.Equal(t, tc.want, solid.BitlistFromBytes(tc.data, 32).GetOnIndices())
+	}
+}
+
 func TestBitListMergeIgnoresBackingBytesPastLength(t *testing.T) {
 	padded := solid.NewBitList(1, 2048)
 	padded.Set(0, 0b00000010)
