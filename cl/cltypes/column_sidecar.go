@@ -36,7 +36,7 @@ type DataColumnSidecar struct {
 	Index                        uint64                         `json:"index,string"` // index of the column
 	Column                       *solid.ListSSZ[*Cell]          `json:"column"`
 	KzgProofs                    *solid.ListSSZ[*KZGProof]      `json:"kzg_proofs"`
-	Slot                         uint64                         `json:"slot"`                                      // [New in Gloas:EIP7732]
+	Slot                         uint64                         `json:"slot,string"`                               // [New in Gloas:EIP7732]
 	BeaconBlockRoot              common.Hash                    `json:"beacon_block_root"`                         // [New in Gloas:EIP7732]
 	KzgCommitments               *solid.ListSSZ[*KZGCommitment] `json:"kzg_commitments,omitempty"`                 // [Removed in Gloas:EIP7732]
 	SignedBlockHeader            *SignedBeaconBlockHeader       `json:"signed_block_header,omitempty"`             // [Removed in Gloas:EIP7732]

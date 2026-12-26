@@ -6439,6 +6439,28 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransaction","params":["0
 | --- | --- |
 | DATA | Binary-encoded transaction, or `0x` if the transaction is not found |
 
+### debug_getRawTransactions
+
+Returns an array of EIP-2718 binary-encoded transactions from a single block, in block order. Each item is the same encoding that `debug_getRawTransaction` returns for that transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, block hash or EIP-1898 object. `"pending"` returns `null` while the node has a pending block, and the latest executed block otherwise |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransactions","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA | Array of EIP-2718 binary-encoded transactions, `[]` for a block without transactions, or `null` if the block is not found |
+
 ### debug_getBadBlocks
 
 Returns the most recent bad blocks that the node has seen and rejected.

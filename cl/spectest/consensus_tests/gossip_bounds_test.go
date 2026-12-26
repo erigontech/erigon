@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
@@ -36,6 +38,20 @@ func TestGossipCurrentSlotRejectsInvalidTimeConfig(t *testing.T) {
 	beaconState = state.New(&config)
 	_, ok = gossipCurrentSlot(beaconState, 0)
 	require.False(t, ok)
+}
+
+func TestAttesterSlashingDisabledFromGloasWithClockDisparity(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	config.GloasForkEpoch = 1
+	beaconState := state.New(&config)
+	require.NoError(t, beaconState.SetSlot(31))
+	// Both attestations have the same data, so a slashing that passes the fork guard is rejected.
+	slashing := cltypes.NewAttesterSlashing(clparams.FuluVersion)
+	slashing.Attestation_1.Data = &solid.AttestationData{}
+	slashing.Attestation_2.Data = &solid.AttestationData{}
+
+	require.Equal(t, "reject", validateAttesterSlashing(beaconState, slashing, 383_499, nil))
+	require.Equal(t, "ignore", validateAttesterSlashing(beaconState, slashing, 383_500, nil))
 }
 
 func TestGossipSyncSubcommitteePublicKeysRejectsInvalidBounds(t *testing.T) {
