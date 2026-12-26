@@ -3403,3 +3403,36 @@ func TestPeerReplayDiscardsStaleAnnouncements(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerReplayRefreshAtCapacity(t *testing.T) {
+	for _, limit := range []string{"peer", "global"} {
+		t.Run(limit, func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			hash, extra := [32]byte{1}, [32]byte{2}
+			from, to := [64]byte{1}, [64]byte{2}
+			peer := fetchPeer{a.sentryClient, to}
+			a.announce(t, from, hash, extra)
+			a.announce(t, to, hash)
+			a.fetch.dropSentryAlternates(a.sentryClient)
+			a.announce(t, to, hash)
+			if limit == "peer" {
+				for i := 1; i < maxAlternatesPerPeer; i++ {
+					key := [32]byte{0xff, byte(i), byte(i >> 8)}
+					a.fetch.disconnected[peer].replay[key] = *a.now
+				}
+				a.fetch.replayAnnouncements = maxAlternatesPerPeer
+			} else {
+				// Other peers have consumed the remaining capacity.
+				a.fetch.replayAnnouncements = maxFetchRequests
+			}
+			before := a.fetch.replayAnnouncements
+			*a.now = a.now.Add(time.Second)
+			a.fetch.requested.Set(hash[:], &fetchRequest{peer: fetchPeer{a.sentryClient, from}, at: *a.now})
+			a.announce(t, to, hash, extra)
+			require.Equal(t, before, a.fetch.replayAnnouncements)
+			require.NotContains(t, a.fetch.disconnected[peer].replay, extra)
+			require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+			require.Equal(t, 1, a.fetch.alternatesOf[peer])
+		})
+	}
+}

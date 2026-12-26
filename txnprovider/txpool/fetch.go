@@ -599,17 +599,22 @@ func (f *Fetch) keepAnnouncersOfTracked(hashes, unknown Hashes, sentryClient sen
 }
 
 func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) {
-	if d, gone := f.disconnected[peer]; gone {
-		if d.replay != nil && len(d.replay) < maxAlternatesPerPeer && f.replayAnnouncements < maxFetchRequests {
-			key := [32]byte(hash)
-			if _, seen := d.replay[key]; !seen {
-				f.replayAnnouncements++
-			}
-			d.replay[key] = r.at
-		}
+	d, gone := f.disconnected[peer]
+	if !gone {
+		f.addAlternate(r, peer)
 		return
 	}
-	f.addAlternate(r, peer)
+	if d.replay == nil {
+		return
+	}
+	key := [32]byte(hash)
+	if _, seen := d.replay[key]; !seen {
+		if len(d.replay) >= maxAlternatesPerPeer || f.replayAnnouncements >= maxFetchRequests {
+			return
+		}
+		f.replayAnnouncements++
+	}
+	d.replay[key] = r.at
 }
 
 // addAlternate keeps an announcer to ask after the requested peer.
