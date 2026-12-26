@@ -156,7 +156,7 @@ func TestValidPayloadCoversUnverifiedAncestors(t *testing.T) {
 }
 
 func TestValidGloasVerdictCoversPreGloasAncestors(t *testing.T) {
-	notValidatedRoot, siblingRoot, unverifiedRoot, gloasRoot, headRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	notValidatedRoot, siblingRoot, unverifiedRoot, gloasRoot, headRoot, twinRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}, common.Hash{6}
 	gloasHash, headHash := common.Hash{0xe, 4}, common.Hash{0xe, 5}
 	head := &cltypes.Eth1Block{BlockHash: headHash, ParentHash: gloasHash, SlotNumber: 5}
 	for _, tc := range []struct {
@@ -183,20 +183,25 @@ func TestValidGloasVerdictCoversPreGloasAncestors(t *testing.T) {
 			graph := newOptimisticTestGraph(store)
 			notValidated, unverified := newInvalidAncestorsBlock(store.beaconCfg, 1), newInvalidAncestorsBlock(store.beaconCfg, 3)
 			unverified.Block.ParentRoot = notValidatedRoot
-			graph.blocks[notValidatedRoot], graph.blocks[unverifiedRoot] = notValidated, unverified
-			payload := notValidated.Block.Body.ExecutionPayload
-			store.MarkPayloadStatus(notValidatedRoot, payload.BlockHash, execution_client.PayloadStatusNotValidated)
-			store.trackOptimisticPayloadLocked(notValidatedRoot, payload, payloadInBeaconBlock)
-			require.NoError(t, store.optimisticStore.AddOptimisticCandidate(notValidatedRoot, notValidated.Block))
-			graph.addBlock(siblingRoot, &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 2}, ParentHash: payload.BlockHash, SlotNumber: 2}).Block.ParentRoot = notValidatedRoot
+			twin := newInvalidAncestorsBlock(store.beaconCfg, 3)
+			twin.Block.ParentRoot, twin.Block.ProposerIndex = notValidatedRoot, 1
+			graph.blocks[unverifiedRoot] = unverified
+			for root, block := range map[common.Hash]*cltypes.SignedBeaconBlock{notValidatedRoot: notValidated, twinRoot: twin} {
+				graph.blocks[root] = block
+				payload := block.Block.Body.ExecutionPayload
+				store.MarkPayloadStatus(root, payload.BlockHash, execution_client.PayloadStatusNotValidated)
+				store.trackOptimisticPayloadLocked(root, payload, payloadInBeaconBlock)
+				require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+			}
+			graph.addBlock(siblingRoot, &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 2}, ParentHash: notValidated.Block.Body.ExecutionPayload.BlockHash, SlotNumber: 2}).Block.ParentRoot = notValidatedRoot
 			graph.addBlock(gloasRoot, &cltypes.Eth1Block{BlockHash: gloasHash, ParentHash: common.Hash{0xe, 3}, SlotNumber: 4}).Block.ParentRoot = unverifiedRoot
 			graph.addBlock(headRoot, head).Block.ParentRoot = gloasRoot
-			requireOptimistic(t, store, true, notValidatedRoot, siblingRoot, unverifiedRoot)
+			requireOptimistic(t, store, true, notValidatedRoot, siblingRoot, unverifiedRoot, gloasRoot, twinRoot)
 
 			tc.validate(t, store)
 			store.payloadStatusByRoot.Purge()
 
-			requireOptimistic(t, store, tc.optimistic, notValidatedRoot, siblingRoot, unverifiedRoot)
+			requireOptimistic(t, store, tc.optimistic, notValidatedRoot, siblingRoot, unverifiedRoot, gloasRoot, twinRoot)
 		})
 	}
 }

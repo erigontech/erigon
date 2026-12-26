@@ -1519,7 +1519,6 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 	switch status, _ := f.payloadStatusAuthority(root); status {
 	case execution_client.PayloadStatusNotValidated:
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
-		f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 	case execution_client.PayloadStatusNone:
 		if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
 			guard.WithRetainedBlock(root, func(func(common.Hash) bool) { f.forkGraph.MarkPayloadAccepted(root, true) })
@@ -1527,6 +1526,7 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 			f.forkGraph.MarkPayloadAccepted(root, true)
 		}
 	}
+	f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 }
 
 func (f *ForkChoiceStore) markPayloadStatusLocked(blockRoot common.Hash, executionBlockHash common.Hash, status execution_client.PayloadStatus) execution_client.PayloadStatus {
