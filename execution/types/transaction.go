@@ -158,6 +158,20 @@ func (t BinaryTransactions) Len() int {
 }
 
 func (t BinaryTransactions) EncodeIndex(i int, w *bytes.Buffer) {
+	// Under the EIP-8141 tree hash a frame transaction's trie leaf is
+	// FRAME_TX_TYPE || hash_tree_root, not its wire bytes. These raw bytes come
+	// from a payload or a peer and may be RLP (treehash only) or SSZ (ssz flag);
+	// UnmarshalTransactionFromBinary decodes either form. Validation on this path
+	// must match the leaf Transactions.EncodeIndex produces, or a block carrying a
+	// frame transaction fails its transactions-root check before execution.
+	if raw := t[i]; frameSSZTreeHashEnabled() && len(raw) > 0 && raw[0] == FrameTxType {
+		if tx, err := UnmarshalTransactionFromBinary(raw, false); err == nil {
+			if ftx, ok := tx.(*FrameTransaction); ok {
+				w.Write(ftx.sszTxTrieValue())
+				return
+			}
+		}
+	}
 	w.Write(t[i])
 }
 

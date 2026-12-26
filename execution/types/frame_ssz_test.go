@@ -291,3 +291,38 @@ func TestFrameSSZEncodeIndexSwitch(t *testing.T) {
 	r2 := &Receipt{Type: FrameTxType, CumulativeGasUsed: 21001, Payer: &payer, FrameReceipts: r.FrameReceipts}
 	require.NotEqual(t, r.sszReceiptRoot(), r2.sszReceiptRoot())
 }
+
+// A block carrying a frame transaction validates its transactions root from the
+// raw payload/peer bytes (BinaryTransactions), which must match the root the
+// block builder derived from decoded transactions, or engine_newPayload rejects
+// it as an invalid block hash before execution.
+func TestFrameSSZBinaryTxRootMatchesDecoded(t *testing.T) {
+	t1 := repByte(0x22)
+	tx := &FrameTransaction{
+		ChainID: *uint256.NewInt(1), Nonce: 5, SenderAddress: repByte(0x11),
+		Frames:  []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000)}},
+		Fees:    FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
+	}
+	for _, m := range []struct {
+		name string
+		set  func(bool)
+	}{
+		{"treehash", SetFrameSSZTreeHash},
+		{"ssz", SetFrameSSZWire},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			m.set(true)
+			defer m.set(false)
+			var buf bytes.Buffer
+			require.NoError(t, tx.MarshalBinary(&buf))
+			decoded := DeriveSha(Transactions{tx})
+			raw := DeriveSha(BinaryTransactions{buf.Bytes()})
+			require.Equal(t, decoded, raw, "raw-bytes tx root must match the decoded tx root")
+			// With the flag off the raw bytes are hashed as-is (RLP), a different root.
+			SetFrameSSZTreeHash(false)
+			SetFrameSSZWire(false)
+			require.NotEqual(t, decoded, DeriveSha(BinaryTransactions{buf.Bytes()}))
+			m.set(true)
+		})
+	}
+}
