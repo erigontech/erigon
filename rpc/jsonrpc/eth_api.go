@@ -165,6 +165,7 @@ type BaseAPI struct {
 	blockTxnHashesLRU *cache.HashByteLRU[*blockTxnHashes]
 
 	filters                   *rpchelper.Filters
+	latestNumber              atomic.Pointer[latestBlockNumber]
 	_chainConfig              atomic.Pointer[chain.Config]
 	_genesis                  atomic.Pointer[types.Block]
 	_pruneMode                atomic.Pointer[prune.Mode]

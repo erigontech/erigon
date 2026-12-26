@@ -2490,6 +2490,24 @@ func TestBlockNumber_PublishCycleDuringTxAcquisition(t *testing.T) {
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
 }
 
+// TestBlockNumber_KeptAnswerFollowsOverlayPublish pins that a kept eth_blockNumber answer is not
+// served across an overlay publish: the head moves while the committed db view stays the same.
+func TestBlockNumber_KeptAnswerFollowsOverlayPublish(t *testing.T) {
+	t.Parallel()
+	h := newOverlayAheadHarness(t, false)
+	api := newEthApiForTest(h.base, h.m.DB, nil, nil)
+
+	got, err := api.BlockNumber(h.m.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Uint64(h.overlayHeader.Number.Uint64()), got)
+
+	h.events.PublishOverlay(nil)
+	h.doms.Close()
+	got, err = api.BlockNumber(h.m.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Uint64(overlayRaceChainSize), got, "an unpublished overlay moves the head back to the committed one")
+}
+
 // TestBlockNumber_OpensNoTemporalTx pins that eth_blockNumber and
 // erigon_blockNumber read the head markers on a plain db tx: opening a temporal
 // tx pins every state and block file, which these lookups never read.

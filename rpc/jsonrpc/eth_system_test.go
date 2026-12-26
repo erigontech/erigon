@@ -1018,3 +1018,30 @@ func TestSyncingWithoutAPinReportsTheCurrentBlock(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, hexutil.Uint64(150), status["startingBlock"])
 }
+
+func TestBlockNumberReusesTheAnswerWhileTheViewDoesNotChange(t *testing.T) {
+	t.Parallel()
+
+	m := newLogsTestModule(t)
+	chainPack, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack.Slice(0, 1)))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+
+	number, err := api.BlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Uint64(1), number)
+
+	kept := api.latestNumber.Load()
+	require.NotNil(t, kept, "the answer is kept with the view it was read from")
+	api.latestNumber.Store(&latestBlockNumber{viewID: kept.viewID, overlay: kept.overlay, number: 42})
+	number, err = api.BlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Uint64(42), number, "the same view is answered from the kept number")
+
+	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
+	number, err = api.BlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Uint64(2), number, "a commit changes the view")
+}
