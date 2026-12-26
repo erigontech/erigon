@@ -2700,9 +2700,16 @@ func MoveSupersededToMerged(root string, toDel []string) (moved []string) {
 // moveToMerged moves superseded files under root's merged directory,
 // preserving each path relative to root because that relative path is the
 // torrent's info.Name. Returns the sources that were moved.
+//
+// An entry may be absolute or given relative to root in slash form, because the
+// two onDelete callers differ: a merge passes merger.FilePaths, RemoveOverlaps
+// passes toRelativePaths.
 func moveToMerged(root string, toDel []string) (moved []string) {
 	moved = make([]string, 0, len(toDel))
 	for _, f := range toDel {
+		if !filepath.IsAbs(f) {
+			f = filepath.Join(root, filepath.FromSlash(f))
+		}
 		rel, err := filepath.Rel(root, f)
 		if err != nil || !filepath.IsLocal(rel) {
 			if err := dir.RemoveFile(f); err == nil || errors.Is(err, os.ErrNotExist) {

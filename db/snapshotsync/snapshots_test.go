@@ -3194,3 +3194,31 @@ func TestBackFillThatClosesTheHoleJoinsThePublishedRun(t *testing.T) {
 	require.Len(s.visible.Load().segments[snaptype2.Enums.Headers], 6,
 		"headers contiguous below complete coverage are published with the run")
 }
+
+// RemoveOverlaps hands onDelete slash-form paths relative to the snapshots
+// root, so the mover has to accept that form. Resolving it as given makes
+// filepath.Rel fail, and the fallback then unlinks against the process working
+// directory instead: nothing moves, nothing is removed, and the caller is told
+// it succeeded. Downloader.Delete goes on to drop the sidecar, which leaves a
+// data file no manifest can advertise.
+func TestMoveToMergedAcceptsPathsRelativeToTheRoot(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "domain"), 0o755))
+
+	rels := []string{"v1.1-003597-003598-headers.seg", "domain/v2.0-accounts.0-256.kv"}
+	for _, rel := range rels {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(t, os.WriteFile(p, []byte("payload"), 0o644))
+		require.NoError(t, os.WriteFile(p+".torrent", []byte("meta"), 0o644))
+	}
+
+	require.Len(t, moveToMerged(root, rels), len(rels))
+
+	for _, rel := range rels {
+		require.NoFileExists(t, filepath.Join(root, filepath.FromSlash(rel)),
+			"%s must leave the canonical scan", rel)
+		held := filepath.Join(root, snaptype.MergedDirName, filepath.FromSlash(rel))
+		require.FileExists(t, held, "quarantined bytes must remain servable at %s", held)
+		require.FileExists(t, held+".torrent", "the sidecar moves with the bytes")
+	}
+}
