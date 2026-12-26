@@ -1360,7 +1360,7 @@ func TestBlockhashRecordsAHeaderReadError(t *testing.T) {
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 9, byte(BLOCKHASH)}
 
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.runFramesRun(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, readErr)
 	require.ErrorIs(t, ts.StateReadError(), readErr)
 }

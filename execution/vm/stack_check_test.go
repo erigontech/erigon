@@ -304,12 +304,12 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, cfg)
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
-		f := evm.run
+		f := evm.runFramesRun
 		switch {
 		case traced:
-			f = evm.runTraced
+			f = evm.runFramesTraced
 		case hooked:
-			f = evm.runHooked
+			f = evm.runFramesHooked
 		}
 		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
 		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
@@ -543,9 +543,9 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 				evm.jt = &jt
 				contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 				contract.Code = append(append([]byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE)}, c.args...), byte(c.op))
-				f := evm.run
+				f := evm.runFramesRun
 				if traced {
-					f = evm.runTraced
+					f = evm.runFramesTraced
 				}
 				_, _, _, err := f(contract, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 				if traced {
@@ -577,13 +577,13 @@ func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
 					// length 0, data offset 1, then the memory offset; return MSIZE
 					c.Code = slices.Concat([]byte{byte(PUSH0), byte(PUSH1), 1}, memOffset,
 						[]byte{byte(op), byte(MSIZE), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)})
-					f := evm.runTraced
+					f := evm.runFramesTraced
 					if !traced {
 						jt := *evm.jt
 						jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) {
 							return 0, nil, errors.New("jump table copy")
 						}
-						evm.jt, f = &jt, evm.run
+						evm.jt, f = &jt, evm.runFramesRun
 					}
 					ret, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 					if op == RETURNDATACOPY {
@@ -611,9 +611,9 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	evm.jt = &jt
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0xab, byte(PUSH1), 31, byte(MSTORE8)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.runFramesRun(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.NoError(t, err)
-	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err = evm.runFramesTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, errJumpTable)
 }
 
@@ -633,9 +633,9 @@ func TestRunTakesMemoryGrowFastPath(t *testing.T) {
 		evm.jt = &jt
 		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		c.Code = code
-		_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err := evm.runFramesRun(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 		require.NoError(t, err, "%s", op)
-		_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err = evm.runFramesTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 		require.ErrorIs(t, err, errJumpTable, "%s", op)
 		ts.Close()
 	}
@@ -649,7 +649,7 @@ func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.runFramesRun(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	var invalid *ErrInvalidOpCode
 	require.ErrorAs(t, err, &invalid)
 }
@@ -666,10 +666,22 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
-			_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+			_, _, _, err := evm.runFramesRun(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 			ts.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)
 		}
 	}
+}
+
+func (evm *EVM) runFramesRun(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, _, _ bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	return evm.runFrames(contract, gas, input, readOnly, loopRun, false, false)
+}
+
+func (evm *EVM) runFramesHooked(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, _, _ bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	return evm.runFrames(contract, gas, input, readOnly, loopHooked, true, false)
+}
+
+func (evm *EVM) runFramesTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	return evm.runFrames(contract, gas, input, readOnly, loopTraced, debug, trace)
 }

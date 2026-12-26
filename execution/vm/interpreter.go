@@ -606,57 +606,35 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
 	// Contract proofs must consult their restricted jump table for every opcode.
 	// Both generated loops inline some instructions that proofs forbid.
+	loop := loopRun
 	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
-		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
+		loop = loopTraced
+	} else if debug {
+		loop = loopHooked
 	}
-	if debug {
-		return evm.runHooked(&contract, gas, input, readOnly, true, false)
-	}
-	return evm.run(&contract, gas, input, readOnly, false, false)
+	return evm.runFrames(&contract, gas, input, readOnly, loop, debug, trace)
 }
 
-// keepsFastPath reports whether runHooked can serve tracer: it emits no gas change
-// and no fault, and no opcode hook for the ops of its fast path.
-func keepsFastPath(tracer *tracing.Hooks) bool {
-	return !tracer.HasGasChangeHook() && !tracer.HasFaultHook() && !tracer.WantsAnyOpcode(fastPathMask)
-}
+type loopKind uint8
 
-// anyTrace is true here; execution/vm/vmgen sets it to false in run.
-const anyTrace = true
+const (
+	loopRun loopKind = iota
+	loopHooked
+	loopTraced
+)
 
-// fastPath is false here; execution/vm/vmgen sets it to true in run and runHooked.
-const fastPath = false
-
-// runTraced is Run's loop with the tracing code. execution/vm/vmgen generates
-// run in vm_run_gen.go from it, with anyTrace false and the fast-path switch,
-// and runHooked in vm_run_hooked_gen.go, with the switch and the tracing code.
-func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+// runFrames runs the frame of contract. In run, the frame's calls return errEnterFrame and
+// runFrames runs their callees itself, so the Go stack does not grow with the call depth.
+func (evm *EVM) runFrames(contract *Contract, gas mdgas.MdGas, input []byte, readOnly bool, loop loopKind, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil
-
-	var (
-		op          OpCode // current opcode
-		callContext = evm.getCallContext(contract, input, gas)
-		// For optimisation reason we're using uint64 as the program counter.
-		// It's theoretically possible to go above 2^64. The YP defines the PC
-		// to be uint256. Practically much less so feasible.
-		pc   = uint64(0) // program counter
-		cost mdgas.MdGasCost
-		// copies used by tracer
-		pcCopy  uint64 // needed for the deferred Tracer
-		oldGas  mdgas.MdGas
-		callGas mdgas.MdGasCost
-		logged  bool   // deferred Tracer should ignore already logged steps
-		res     []byte // result of the opcode execution function
-		tracer  = evm.config.Tracer
-	)
-	evm.startFrame(callContext, !anyTrace)
-	frame0, frameBase := callContext, len(evm.frameStacks.frames)
-	if anyTrace && debug {
-		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+	ctx := evm.getCallContext(contract, input, gas)
+	evm.startFrame(ctx, loop == loopRun)
+	if debug {
+		tracer := evm.config.Tracer
+		ctx.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
 	}
-
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
 	// This makes also sure that the readOnly flag isn't removed for child calls.
 	restoreReadonly := readOnly && !evm.readOnly
@@ -665,8 +643,9 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	}
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
+	frame0, frameBase := ctx, len(evm.frameStacks.frames)
 	defer func() {
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+		if len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -684,9 +663,56 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		}
 		evm.depth--
 	}()
+	var pc uint64
+	for {
+		switch loop {
+		case loopRun:
+			ret, err = evm.run(ctx, pc, false, false)
+		case loopHooked:
+			ret, err = evm.runHooked(ctx, pc, true, false)
+		default:
+			ret, err = evm.runTraced(ctx, pc, debug, trace)
+		}
+		if len(evm.frameStacks.frames) == frameBase {
+			break
+		}
+		ctx, pc, ret, err = evm.switchFrame(ctx, ret, err)
+	}
+	if errors.Is(err, errStopToken) {
+		err = nil // clear stop token error
+	}
+	return ret, frame0.Gas(), mdgas.MdGasUsage{}, err
+}
 
-	// Register this defer last so the tracer sees the stack and memory
-	// before evm.putCallContext resets them.
+// keepsFastPath reports whether runHooked can serve tracer: it emits no gas change
+// and no fault, and no opcode hook for the ops of its fast path.
+func keepsFastPath(tracer *tracing.Hooks) bool {
+	return !tracer.HasGasChangeHook() && !tracer.HasFaultHook() && !tracer.WantsAnyOpcode(fastPathMask)
+}
+
+// anyTrace is true here; execution/vm/vmgen sets it to false in run.
+const anyTrace = true
+
+// fastPath is false here; execution/vm/vmgen sets it to true in run and runHooked.
+const fastPath = false
+
+// runTraced is the loop of runFrames with the tracing code. It runs the frame of callContext from pc
+// until it stops, fails or, in run, opens a callee. execution/vm/vmgen generates
+// run in vm_run_gen.go from it, with anyTrace false and the fast-path switch,
+// and runHooked in vm_run_hooked_gen.go, with the switch and the tracing code.
+func (evm *EVM) runTraced(callContext *CallContext, pc uint64, debug, trace bool) (res []byte, err error) {
+	var (
+		op       OpCode // current opcode
+		contract = &callContext.Contract
+		cost     mdgas.MdGasCost
+		// copies used by tracer
+		pcCopy  uint64 // needed for the deferred Tracer
+		oldGas  mdgas.MdGas
+		callGas mdgas.MdGasCost
+		logged  bool // deferred Tracer should ignore already logged steps
+		tracer  = evm.config.Tracer
+	)
+	// The tracer sees the stack and memory before runFrames releases the frame.
 	if anyTrace && debug {
 		defer func() {
 			if err == nil {
@@ -694,9 +720,9 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 			}
 			switch {
 			case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):
-				tracer.EmitOpcode(pcCopy, byte(op), oldGas, cost, frame0, evm.returnData, evm.depth, VMErrorFromErr(err))
+				tracer.EmitOpcode(pcCopy, byte(op), oldGas, cost, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))
 			case tracer.HasOpcodeHook() && tracer.HasFaultHook():
-				tracer.EmitFault(pcCopy, byte(op), oldGas, cost, frame0, evm.depth, VMErrorFromErr(err))
+				tracer.EmitFault(pcCopy, byte(op), oldGas, cost, callContext, evm.depth, VMErrorFromErr(err))
 			}
 		}()
 	}
@@ -706,169 +732,146 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// the execution of one of the operations or until the done flag is set by the
 	// parent context.
 
+	// Hoist to locals so the compiler sees them as loop-invariant.
+	stack := callContext.Stack.view()
+	// Checked once here, so Go drops the nil checks on stack.data inside the loop.
+	if stack.data == nil {
+		panic("frame without an operand stack")
+	}
 	jt := evm.jt
-frames:
+	// The fast path keeps gas in a register. It is stored back before the generic
+	// path and after the loop, and reloaded after each generic op.
+	gasLeft := callContext.gas
+
+run:
 	for {
-		// Hoist to locals so the compiler sees them as loop-invariant.
-		stack := callContext.Stack.view()
-		// Checked once here, so Go drops the nil checks on stack.data inside the loop.
-		if stack.data == nil {
-			panic("frame without an operand stack")
+		// Past the end of the code is STOP. Exiting here, out of line, spares
+		// every op a taken jump in GetOp.
+		if fastPath && pc >= uint64(len(contract.Code)) {
+			res, err = nil, errStopToken
+			break run
 		}
-		// The fast path keeps gas in a register. It is stored back before the generic
-		// path and after the loop, and reloaded after each generic op.
-		gasLeft := callContext.gas
+		op = contract.GetOp(pc)
+		// The hottest constant-gas opcodes run inline, without the jump table and
+		// its indirect call. A failed check falls through to the generic path,
+		// which reports the error.
+		if fastPath {
+			// execution/vm/vmgen inserts the fastOps switch here.
+			callContext.gas = gasLeft
+		}
+		callContext.cacheGen++
+		callContext.savedPC = pc
+		if anyTrace && debug {
+			// Capture pre-execution values for tracing.
+			logged = false
+			pcCopy = pc
+			oldGas = callContext.Gas()
+			callContext.refund = evm.intraBlockState.GetRefund()
+		}
+		// Get the operation from the jump table and validate the stack to ensure there are
+		// enough stack items available to perform the operation.
+		operation := &jt[op]
+		cost = mdgas.MdGasCost{Execution: operation.constantGas} // For tracing
+		// Valid iff numPop <= sLen <= maxStack, as one unsigned range check:
+		// a stack shallower than numPop wraps negative and fails the compare.
+		if sLen := stack.len(); uint(sLen-operation.numPop) > uint(operation.maxStack-operation.numPop) {
+			return nil, stackBoundsErr(sLen, operation)
+		}
+		// for tracing: this gas consumption event is emitted below in the debug section.
+		if callContext.gas < cost.Execution {
+			return nil, ErrOutOfGas
+		} else {
+			callContext.gas -= cost.Execution
+		}
 
-	run:
-		for {
-			// Past the end of the code is STOP. Exiting here, out of line, spares
-			// every op a taken jump in GetOp.
-			if fastPath && pc >= uint64(len(contract.Code)) {
-				res, err = nil, errStopToken
-				break run
-			}
-			op = contract.GetOp(pc)
-			// The hottest constant-gas opcodes run inline, without the jump table and
-			// its indirect call. A failed check falls through to the generic path,
-			// which reports the error.
-			if fastPath {
-				// execution/vm/vmgen inserts the fastOps switch here.
-				callContext.gas = gasLeft
-			}
-			callContext.cacheGen++
-			callContext.savedPC = pc
-			if anyTrace && debug {
-				// Capture pre-execution values for tracing.
-				logged = false
-				pcCopy = pc
-				oldGas = callContext.Gas()
-				callContext.refund = evm.intraBlockState.GetRefund()
-			}
-			// Get the operation from the jump table and validate the stack to ensure there are
-			// enough stack items available to perform the operation.
-			operation := &jt[op]
-			cost = mdgas.MdGasCost{Execution: operation.constantGas} // For tracing
-			// Valid iff numPop <= sLen <= maxStack, as one unsigned range check:
-			// a stack shallower than numPop wraps negative and fails the compare.
-			if sLen := stack.len(); uint(sLen-operation.numPop) > uint(operation.maxStack-operation.numPop) {
-				res, err = nil, stackBoundsErr(sLen, operation)
-				goto failed
-			}
-			// for tracing: this gas consumption event is emitted below in the debug section.
-			if callContext.gas < cost.Execution {
-				res, err = nil, ErrOutOfGas
-				goto failed
-			} else {
-				callContext.gas -= cost.Execution
-			}
-
-			// All ops with a dynamic memory usage also has a dynamic gas cost.
-			var memorySize uint64
-			if operation.dynamicGas != nil {
-				// calculate the new memory size and expand the memory to fit
-				// the operation
-				// Memory check needs to be done prior to evaluating the dynamic gas portion,
-				// to detect calculation overflows
-				if operation.memorySize != nil {
-					memSize, overflow := operation.memorySize(callContext)
-					if overflow {
-						res, err = nil, ErrGasUintOverflow
-						goto failed
-					}
-					// memory is expanded in words of 32 bytes. Gas
-					// is also calculated in words.
-					if memorySize, overflow = math.SafeMul(ToWordSize(memSize), 32); overflow {
-						res, err = nil, ErrGasUintOverflow
-						goto failed
-					}
+		// All ops with a dynamic memory usage also has a dynamic gas cost.
+		var memorySize uint64
+		if operation.dynamicGas != nil {
+			// calculate the new memory size and expand the memory to fit
+			// the operation
+			// Memory check needs to be done prior to evaluating the dynamic gas portion,
+			// to detect calculation overflows
+			if operation.memorySize != nil {
+				memSize, overflow := operation.memorySize(callContext)
+				if overflow {
+					return nil, ErrGasUintOverflow
 				}
-				// Reset callGasTemp so we can detect if dynamicGas sets it (CALL variants)
-				evm.callGasTemp = 0
-				// Consume the gas and return an error if not enough gas is available.
-				// cost is explicitly set so that the capture state defer method can get the proper cost
-				var dynamicCost mdgas.MdGasCost
-				dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
-				if err != nil {
-					// Proof target checks run before the call's gas is calculated.
-					if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
-						err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
-					}
-					res = nil
-					goto failed
-				}
-				if anyTrace {
-					cost = cost.Plus(dynamicCost)
-					callGas = cost
-					callGas.Execution -= evm.CallGasTemp()
-					if dbg.TraceDynamicGas && dynamicCost != (mdgas.MdGasCost{}) {
-						gasCost := traceGas(op, callGas, cost)
-						fmt.Printf("%d (%d.%d) Dynamic Gas: %d %d (%s)\n", evm.intraBlockState.BlockNumber(), evm.intraBlockState.TxIndex(), evm.intraBlockState.Incarnation(), gasCost.Execution, gasCost.State, op)
-					}
-				}
-				if callContext.gas < dynamicCost.Execution {
-					res, err = nil, ErrOutOfGas
-					goto failed
-				}
-				callContext.gas -= dynamicCost.Execution
-				if dynamicCost.State != 0 && !applyStateGas(callContext, dynamicCost.State) {
-					res, err = nil, ErrOutOfGas
-					goto failed
+				// memory is expanded in words of 32 bytes. Gas
+				// is also calculated in words.
+				if memorySize, overflow = math.SafeMul(ToWordSize(memSize), 32); overflow {
+					return nil, ErrGasUintOverflow
 				}
 			}
-
-			// Do gas tracing before memory expansion
-			if anyTrace && debug {
-				if tracer.HasGasChangeHook() {
-					tracer.EmitGasChange(oldGas, callContext.Gas(), tracing.GasChangeCallOpCode)
-				}
-				if tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)) {
-					tracer.EmitOpcode(pc, byte(op), oldGas, cost, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))
-					logged = true
-				}
-			}
-
-			if memorySize > 0 {
-				callContext.Memory.Resize(memorySize)
-			}
-
-			// TODO - move this to a trace & set in the worker
-
-			if anyTrace && trace {
-				var opstr string
-				if operation.string != nil {
-					opstr = operation.string(pc, callContext)
-				} else {
-					opstr = op.String()
-				}
-
-				gasCost := traceGas(op, callGas, cost)
-				fmt.Printf("%d (%d.%d) %5d %5d %5d %s\n", evm.intraBlockState.BlockNumber(), evm.intraBlockState.TxIndex(), evm.intraBlockState.Incarnation(), pc, gasCost.Execution, gasCost.State, opstr)
-			}
-
-			// execute the operation
-			pc, res, err = operation.execute(callContext.savedPC, evm, callContext)
-			gasLeft = callContext.gas
+			// Reset callGasTemp so we can detect if dynamicGas sets it (CALL variants)
+			evm.callGasTemp = 0
+			// Consume the gas and return an error if not enough gas is available.
+			// cost is explicitly set so that the capture state defer method can get the proper cost
+			var dynamicCost mdgas.MdGasCost
+			dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
 			if err != nil {
-				break run
+				// Proof target checks run before the call's gas is calculated.
+				if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
+					err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
+				}
+				return nil, err
 			}
-			pc++
+			if anyTrace {
+				cost = cost.Plus(dynamicCost)
+				callGas = cost
+				callGas.Execution -= evm.CallGasTemp()
+				if dbg.TraceDynamicGas && dynamicCost != (mdgas.MdGasCost{}) {
+					gasCost := traceGas(op, callGas, cost)
+					fmt.Printf("%d (%d.%d) Dynamic Gas: %d %d (%s)\n", evm.intraBlockState.BlockNumber(), evm.intraBlockState.TxIndex(), evm.intraBlockState.Incarnation(), gasCost.Execution, gasCost.State, op)
+				}
+			}
+			if callContext.gas < dynamicCost.Execution {
+				return nil, ErrOutOfGas
+			}
+			callContext.gas -= dynamicCost.Execution
+			if dynamicCost.State != 0 && !applyStateGas(callContext, dynamicCost.State) {
+				return nil, ErrOutOfGas
+			}
 		}
-		// The generic path keeps callContext.gas current and jumps past this store when it fails.
-		callContext.gas = gasLeft
-	failed:
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
-			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
-			contract = &callContext.Contract
-			continue frames
+
+		// Do gas tracing before memory expansion
+		if anyTrace && debug {
+			if tracer.HasGasChangeHook() {
+				tracer.EmitGasChange(oldGas, callContext.Gas(), tracing.GasChangeCallOpCode)
+			}
+			if tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)) {
+				tracer.EmitOpcode(pc, byte(op), oldGas, cost, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))
+				logged = true
+			}
 		}
-		break
-	}
 
-	if errors.Is(err, errStopToken) {
-		err = nil // clear stop token error
-	}
+		if memorySize > 0 {
+			callContext.Memory.Resize(memorySize)
+		}
 
-	return res, callContext.Gas(), mdgas.MdGasUsage{}, err
+		// TODO - move this to a trace & set in the worker
+
+		if anyTrace && trace {
+			var opstr string
+			if operation.string != nil {
+				opstr = operation.string(pc, callContext)
+			} else {
+				opstr = op.String()
+			}
+
+			gasCost := traceGas(op, callGas, cost)
+			fmt.Printf("%d (%d.%d) %5d %5d %5d %s\n", evm.intraBlockState.BlockNumber(), evm.intraBlockState.TxIndex(), evm.intraBlockState.Incarnation(), pc, gasCost.Execution, gasCost.State, opstr)
+		}
+
+		// execute the operation
+		pc, res, err = operation.execute(callContext.savedPC, evm, callContext)
+		gasLeft = callContext.gas
+		if err != nil {
+			break run
+		}
+		pc++
+	}
+	callContext.gas = gasLeft
+	return res, err
 }
 
 func (evm *EVM) startFrame(ctx *CallContext, flat bool) {
