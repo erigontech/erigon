@@ -96,31 +96,9 @@ func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 		p.cond.Broadcast()
 	})
 	for _, w := range base {
-		goReused(&pe.runWG, func() { p.workerLoop(&poolWorker{w: w}) })
+		w.Go(&pe.runWG, func() { p.workerLoop(&poolWorker{w: w}) })
 	}
 	return p
-}
-
-// idleGoroutines hands work to goroutines that finished an earlier pool's
-// worker loop. A reused goroutine keeps the stack it grew, so deep EVM call
-// chains do not pay for stack growth again on every block.
-var idleGoroutines = make(chan func())
-
-func goReused(wg *sync.WaitGroup, f func()) {
-	wg.Add(1)
-	run := func() {
-		defer wg.Done()
-		f()
-	}
-	select {
-	case idleGoroutines <- run:
-	default:
-		go func() {
-			for ; run != nil; run = <-idleGoroutines {
-				run()
-			}
-		}()
-	}
 }
 
 func (p *taskPool) push(pt *poolTask) {

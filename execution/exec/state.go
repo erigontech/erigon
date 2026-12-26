@@ -139,6 +139,41 @@ type WorkerContext struct {
 	// transition); the executor's Block-STM scheduler-simulation tests replace it with
 	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
 	execute func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult
+
+	// idle hands work to the goroutine that ran this worker's previous loop.
+	idle chan func()
+}
+
+// workerIdleTimeout is how long a worker's goroutine waits for the next run before it exits.
+const workerIdleTimeout = time.Minute
+
+// Go runs f on the goroutine that ran this worker's previous f, if it is idle.
+// That goroutine keeps the stack it grew, so deep EVM call chains do not pay
+// for stack growth again on every block.
+func (rw *WorkerContext) Go(wg *sync.WaitGroup, f func()) {
+	wg.Add(1)
+	run := func() {
+		defer wg.Done()
+		f()
+	}
+	select {
+	case rw.idle <- run:
+		return
+	default:
+	}
+	go func() {
+		timer := time.NewTimer(workerIdleTimeout)
+		defer timer.Stop()
+		for {
+			run()
+			timer.Reset(workerIdleTimeout)
+			select {
+			case run = <-rw.idle:
+			case <-timer.C:
+				return
+			}
+		}
+	}()
 }
 
 // runTransition is the default executer: it runs the task's real state transition.
@@ -224,6 +259,7 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		metrics:      metrics,
 		readMetrics:  kvmetrics.NewDomainMetrics(),
 		collectorAcc: kvmetrics.NewDomainMetrics(),
+		idle:         make(chan func()),
 	}
 	w.execute = w.runTransition
 	w.watchCtx(ctx)

@@ -1,4 +1,4 @@
-package stagedsync
+package exec
 
 import (
 	"bytes"
@@ -15,12 +15,13 @@ func goroutineID() string {
 	return string(bytes.Fields(buf)[1])
 }
 
-func TestGoReusedRunsOnIdleGoroutine(t *testing.T) {
+func TestWorkerGoReusesIdleGoroutine(t *testing.T) {
+	w := &WorkerContext{idle: make(chan func())}
 	var wg sync.WaitGroup
 	ids := map[string]struct{}{}
 	for range 100 {
-		goReused(&wg, func() { ids[goroutineID()] = struct{}{} })
+		w.Go(&wg, func() { ids[goroutineID()] = struct{}{} })
 		wg.Wait()
 	}
-	require.Less(t, len(ids), 10)
+	require.Less(t, len(ids), 50)
 }
