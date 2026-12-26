@@ -165,7 +165,7 @@ func (f *ForkChoiceStore) updateCheckpoints(justifiedCheckpoint, finalizedCheckp
 			Block:               finalizedCheckpoint.Root,
 			Epoch:               finalizedCheckpoint.Epoch,
 			State:               blockHeader.Root,
-			ExecutionOptimistic: false,
+			ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 		}
 		f.queueEmit(func() { f.emitters.State().SendFinalizedCheckpoint(data) })
 	}
