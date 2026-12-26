@@ -453,6 +453,14 @@ func TestPrestateTracerLegacyKeepsSenderCodeChangedByDefaultCode(t *testing.T) {
 	key := bytes.Repeat([]byte{7}, 32)
 	keyClaim := types.NewFrameClaim(verifier, key, make([]byte, 32)).ProofFrame(nil, 10_000)
 	approve := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}
+	setKey := types.Frame{
+		Mode:   types.FrameSender,
+		Data:   append(append([]byte{1}, verifier[:]...), key...),
+		Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet},
+	}
+	wallet := common.HexToAddress("0x7000")
+	setDelegate := types.Frame{Mode: types.FrameSender, Data: append([]byte{0}, wallet[:]...), Limits: mdgas.MdGas{Execution: 50_000}}
+	delegated := types.AddressToECDSADisabledDelegation(accounts.InternAddress(wallet))
 	newState := func(t *testing.T, sender accounts.Address) *state.TransactionState {
 		ts := state.New(state.NewNoopReader())
 		t.Cleanup(ts.Close)
@@ -460,28 +468,26 @@ func TestPrestateTracerLegacyKeepsSenderCodeChangedByDefaultCode(t *testing.T) {
 		require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 		return ts
 	}
-	trace := func(t *testing.T, ts *state.TransactionState, tx *types.FrameTransaction, sender accounts.Address, wantCode []byte) {
+	trace := func(t *testing.T, ts *state.TransactionState, tx *types.FrameTransaction, sender accounts.Address, wantPre, wantPost []byte) {
 		t.Helper()
 		var pre prestateTrace
 		require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
 		code, err := ts.GetCode(sender)
 		require.NoError(t, err)
-		require.NotEqual(t, wantCode, code, "the transaction changed the sender's code")
-		require.Equal(t, wantCode, common.FromHex(pre[sender].Code))
+		require.Equal(t, wantPost, code)
+		require.Equal(t, wantPre, common.FromHex(pre[sender].Code))
+	}
+	newSender := func(t *testing.T) (accounts.Address, *ecdsa.PrivateKey) {
+		privateKey, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		return accounts.InternAddress(crypto.PubkeyToAddress(privateKey.PublicKey)), privateKey
 	}
 
 	t.Run("first set-key", func(t *testing.T) {
-		privateKey, err := crypto.GenerateKey()
-		require.NoError(t, err)
-		sender := accounts.InternAddress(crypto.PubkeyToAddress(privateKey.PublicKey))
-		setKey := types.Frame{
-			Mode:   types.FrameSender,
-			Data:   append(append([]byte{1}, verifier[:]...), key...),
-			Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet},
-		}
+		sender, privateKey := newSender(t)
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{keyClaim, approve, setKey}}
 		prependSenderProof(t, tx, privateKey)
-		trace(t, newState(t, sender), tx, sender, []byte{})
+		trace(t, newState(t, sender), tx, sender, []byte{}, types.FrameKeyedAccountCode)
 	})
 
 	t.Run("set-delegate after a keyed VERIFY frame", func(t *testing.T) {
@@ -491,52 +497,46 @@ func TestPrestateTracerLegacyKeepsSenderCodeChangedByDefaultCode(t *testing.T) {
 		for i, word := range types.EncodeFrameAccountKey(verifier, key) {
 			require.NoError(t, ts.SetState(sender, types.FrameKeySlot(i), word))
 		}
-		wallet := common.HexToAddress("0x7000")
-		setDelegate := types.Frame{Mode: types.FrameSender, Data: append([]byte{0}, wallet[:]...), Limits: mdgas.MdGas{Execution: 50_000}}
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{keyClaim, approve, setDelegate}}
-		trace(t, ts, tx, sender, types.FrameKeyedAccountCode)
+		trace(t, ts, tx, sender, types.FrameKeyedAccountCode, delegated)
 	})
 
 	t.Run("set-key then set-delegate", func(t *testing.T) {
-		privateKey, err := crypto.GenerateKey()
-		require.NoError(t, err)
-		sender := accounts.InternAddress(crypto.PubkeyToAddress(privateKey.PublicKey))
-		setKey := types.Frame{
-			Mode:   types.FrameSender,
-			Data:   append(append([]byte{1}, verifier[:]...), key...),
-			Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet},
-		}
-		wallet := common.HexToAddress("0x7000")
-		setDelegate := types.Frame{Mode: types.FrameSender, Data: append([]byte{0}, wallet[:]...), Limits: mdgas.MdGas{Execution: 50_000}}
+		sender, privateKey := newSender(t)
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{keyClaim, approve, setKey, setDelegate}}
 		prependSenderProof(t, tx, privateKey)
-		trace(t, newState(t, sender), tx, sender, []byte{})
+		trace(t, newState(t, sender), tx, sender, []byte{}, delegated)
 	})
 }
 
-func TestPrestateTracerLegacySetCodeTx(t *testing.T) {
-	authorityKey, err := crypto.GenerateKey()
+func TestPrestateTracerLegacySenderSignsItsOwnAuthorization(t *testing.T) {
+	senderKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	authority := accounts.InternAddress(crypto.PubkeyToAddress(authorityKey.PublicKey))
-	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	sender := accounts.InternAddress(crypto.PubkeyToAddress(senderKey.PublicKey))
 	delegate, to := common.HexToAddress("0x7000"), common.HexToAddress("0x8000")
 	ts := state.New(state.NewNoopReader())
 	t.Cleanup(ts.Close)
 	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(to), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-	auth, err := types.SignAuthorization(authorityKey, *chain.AllProtocolChanges.ChainID, delegate, 0)
+	// The sender's nonce is increased before the authorization is checked.
+	auth, err := types.SignAuthorization(senderKey, *chain.AllProtocolChanges.ChainID, delegate, 6)
 	require.NoError(t, err)
 	tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{
-		CommonTx: types.CommonTx{GasLimit: 1_000_000, To: &to}, ChainID: *chain.AllProtocolChanges.ChainID,
+		CommonTx: types.CommonTx{Nonce: 5, GasLimit: 1_000_000, To: &to}, ChainID: *chain.AllProtocolChanges.ChainID,
 	}, Authorizations: []types.Authorization{auth}}
 	tx.SetSender(sender)
 
 	var pre prestateTrace
 	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
-	code, err := ts.GetCode(authority)
+	code, err := ts.GetCode(sender)
 	require.NoError(t, err)
-	require.Equal(t, types.AddressToDelegation(accounts.InternAddress(delegate)), code, "the authorization changed the authority's code")
-	require.Contains(t, pre, sender)
+	require.Equal(t, types.AddressToDelegation(accounts.InternAddress(delegate)), code)
+	nonce, err := ts.GetNonce(sender)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), nonce)
+	require.Empty(t, common.FromHex(pre[sender].Code))
+	require.Equal(t, uint64(5), pre[sender].Nonce)
 }
 
 func prependSenderProof(t *testing.T, tx *types.FrameTransaction, key *ecdsa.PrivateKey) {

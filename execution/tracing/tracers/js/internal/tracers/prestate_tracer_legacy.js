@@ -27,9 +27,10 @@
 	// until result reads the sender's account.
 	senderStorage: {},
 
-	// senderCode holds the code the sender had before default code changed it
-	// without executing an opcode, until result reads the sender's account.
-	senderCode: undefined,
+	// codeBefore holds the code each account had before its first code change,
+	// until result reads the sender's account. For a change by an EIP-7702
+	// authorization it also holds the nonce before the authorization.
+	codeBefore: {},
 
 		// lookupAccount injects the specified account into the prestate object.
 		lookupAccount: function(addr, db) {
@@ -69,8 +70,12 @@
 		for (var idx in this.senderStorage) {
 			this.prestate[toHex(ctx.from)].storage[idx] = this.senderStorage[idx];
 		}
-		if (this.senderCode !== undefined) {
-			this.prestate[toHex(ctx.from)].code = this.senderCode;
+		var before = this.codeBefore[toHex(ctx.from)];
+		if (before !== undefined) {
+			this.prestate[toHex(ctx.from)].code = before.code;
+			if (before.nonce !== undefined) {
+				this.prestate[toHex(ctx.from)].nonce = before.nonce;
+			}
 		}
 
 		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
@@ -119,12 +124,12 @@
 	},
 
 	codeChange: function(addr, prevCode, db, ctx) {
-		// An EIP-7702 authorization changes code before ctx.from is set.
-		if (ctx.from === undefined) {
-			return;
-		}
-		if (toHex(addr) === toHex(ctx.from) && this.senderCode === undefined) {
-			this.senderCode = toHex(prevCode);
+		var acc = toHex(addr);
+		if (this.codeBefore[acc] === undefined) {
+			// An EIP-7702 authorization runs before ctx.from is set and increases the
+			// authority's nonce right after this hook.
+			var nonce = ctx.from === undefined ? db.getNonce(addr) : undefined;
+			this.codeBefore[acc] = {code: toHex(prevCode), nonce: nonce};
 		}
 	},
 
