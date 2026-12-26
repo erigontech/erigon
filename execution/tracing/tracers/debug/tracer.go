@@ -82,6 +82,7 @@ func (t *Tracer) Hooks() *tracing.Hooks {
 		// State events
 		OnAccountAccess: t.OnAccountAccess,
 		OnAccountRead:   t.OnAccountRead,
+		OnStorageAccess: t.OnStorageAccess,
 		OnBalanceChange: t.OnBalanceChange,
 		OnNonceChangeV2: t.OnNonceChangeV2,
 		OnCodeChangeV2:  t.OnCodeChangeV2,
@@ -401,6 +402,12 @@ func (t *Tracer) OnAccountRead(address accounts.Address) {
 		t.wrapped.OnAccountRead(address)
 	}
 	t.traces.Append(Trace{OnAccountRead: &OnAccountReadTrace{Address: address.Value()}})
+}
+
+func (t *Tracer) OnStorageAccess(address accounts.Address, slot accounts.StorageKey) {
+	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnStorageAccess != nil {
+		t.wrapped.OnStorageAccess(address, slot)
+	}
 }
 
 func (t *Tracer) OnBalanceChange(address accounts.Address, oldBalance, newBalance uint256.Int, reason tracing.BalanceChangeReason) {

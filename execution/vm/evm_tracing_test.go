@@ -747,7 +747,8 @@ func TestGasChangeV2ContractProof(t *testing.T) {
 			require.NoError(t, ts.SetCode(accounts.InternAddress(target), tc.code, tracing.CodeChangeUnspecified))
 			recorder := &gasTraceRecorder{t: t}
 			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
-			frame := (types.FrameClaim{Verifier: target, Key: common.Hash{1}}).ProofFrame(nil, 10_000)
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			frame := types.NewFrameClaim(target, claimKey[:], claimMsg[:]).ProofFrame(nil, 10_000)
 			evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{frame}}, uint256.Int{})
 			_, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.err)

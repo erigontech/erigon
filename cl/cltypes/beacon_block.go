@@ -997,12 +997,10 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}); err != nil {
 		return err
 	}
-	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
-		if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
-			return att.ValidateForConfig(b.beaconCfg, b.Version)
-		}); err != nil {
-			return err
-		}
+	if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
+		return att.ValidateForConfig(b.beaconCfg, b.Version)
+	}); err != nil {
+		return err
 	}
 
 	b.RandaoReveal = tmp.RandaoReveal

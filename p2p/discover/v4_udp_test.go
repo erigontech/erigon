@@ -35,6 +35,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -188,16 +189,17 @@ func TestUDPv4_pingTimeout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	key := newkey()
-	toaddr := &net.UDPAddr{IP: net.ParseIP("1.2.3.4"), Port: 2222}
-	node := enode.NewV4(&key.PublicKey, toaddr.IP, 0, toaddr.Port)
-	if _, err := test.udp.ping(node); !errors.Is(err, errTimeout) {
-		t.Error("expected timeout error, got", err)
-	}
+		key := newkey()
+		toaddr := &net.UDPAddr{IP: net.ParseIP("1.2.3.4"), Port: 2222}
+		node := enode.NewV4(&key.PublicKey, toaddr.IP, 0, toaddr.Port)
+		if _, err := test.udp.ping(node); !errors.Is(err, errTimeout) {
+			t.Error("expected timeout error, got", err)
+		}
+	})
 }
 
 type testPacket byte
@@ -209,94 +211,96 @@ func TestUDPv4_responseTimeouts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	randomDuration := func(max time.Duration) time.Duration {
-		return time.Duration(rand.Int63n(int64(max)))
-	}
-
-	var (
-		nReqs      = 200
-		nTimeouts  = 0                       // number of requests with ptype > 128
-		nilErr     = make(chan error, nReqs) // for requests that get a reply
-		timeoutErr = make(chan error, nReqs) // for requests that time out
-	)
-	for i := range nReqs {
-		// Create a matcher for a random request in udp.loop. Requests
-		// with ptype <= 128 will not get a reply and should time out.
-		// For all other requests, a reply is scheduled to arrive
-		// within the timeout window.
-		p := &replyMatcher{
-			ptype:    byte(rand.Intn(255)),
-			callback: func(v4wire.Packet) (bool, bool) { return true, true },
+		randomDuration := func(max time.Duration) time.Duration {
+			return time.Duration(rand.Int63n(int64(max)))
 		}
-		binary.BigEndian.PutUint64(p.from[:], uint64(i))
-		if p.ptype <= 128 {
-			p.errc = timeoutErr
-			test.udp.addReplyMatcher <- p
-			nTimeouts++
-		} else {
-			p.errc = nilErr
-			test.udp.addReplyMatcher <- p
-			time.AfterFunc(randomDuration(60*time.Millisecond), func() {
-				if !test.udp.handleReply(p.from, p.ip, testPacket(p.ptype)) {
-					t.Logf("not matched: %v", p)
+
+		var (
+			nReqs      = 200
+			nTimeouts  = 0                       // number of requests with ptype > 128
+			nilErr     = make(chan error, nReqs) // for requests that get a reply
+			timeoutErr = make(chan error, nReqs) // for requests that time out
+		)
+		for i := range nReqs {
+			// Create a matcher for a random request in udp.loop. Requests
+			// with ptype <= 128 will not get a reply and should time out.
+			// For all other requests, a reply is scheduled to arrive
+			// within the timeout window.
+			p := &replyMatcher{
+				ptype:    byte(rand.Intn(255)),
+				callback: func(v4wire.Packet) (bool, bool) { return true, true },
+			}
+			binary.BigEndian.PutUint64(p.from[:], uint64(i))
+			if p.ptype <= 128 {
+				p.errc = timeoutErr
+				test.udp.addReplyMatcher <- p
+				nTimeouts++
+			} else {
+				p.errc = nilErr
+				test.udp.addReplyMatcher <- p
+				time.AfterFunc(randomDuration(60*time.Millisecond), func() {
+					if !test.udp.handleReply(p.from, p.ip, testPacket(p.ptype)) {
+						t.Logf("not matched: %v", p)
+					}
+				})
+			}
+			time.Sleep(randomDuration(30 * time.Millisecond))
+		}
+
+		// Check that all timeouts were delivered and that the rest got nil errors.
+		// The replies must be delivered.
+		var (
+			recvDeadline        = time.After(20 * time.Second)
+			nTimeoutsRecv, nNil = 0, 0
+		)
+		for i := range nReqs {
+			select {
+			case err := <-timeoutErr:
+				if !errors.Is(err, errTimeout) {
+					t.Fatalf("got non-timeout error on timeoutErr %d: %v", i, err)
 				}
-			})
-		}
-		time.Sleep(randomDuration(30 * time.Millisecond))
-	}
-
-	// Check that all timeouts were delivered and that the rest got nil errors.
-	// The replies must be delivered.
-	var (
-		recvDeadline        = time.After(20 * time.Second)
-		nTimeoutsRecv, nNil = 0, 0
-	)
-	for i := range nReqs {
-		select {
-		case err := <-timeoutErr:
-			if !errors.Is(err, errTimeout) {
-				t.Fatalf("got non-timeout error on timeoutErr %d: %v", i, err)
+				nTimeoutsRecv++
+			case err := <-nilErr:
+				if err != nil {
+					t.Fatalf("got non-nil error on nilErr %d: %v", i, err)
+				}
+				nNil++
+			case <-recvDeadline:
+				t.Fatalf("exceeded recv deadline")
 			}
-			nTimeoutsRecv++
-		case err := <-nilErr:
-			if err != nil {
-				t.Fatalf("got non-nil error on nilErr %d: %v", i, err)
-			}
-			nNil++
-		case <-recvDeadline:
-			t.Fatalf("exceeded recv deadline")
 		}
-	}
-	if nTimeoutsRecv != nTimeouts {
-		t.Errorf("wrong number of timeout errors received: got %d, want %d", nTimeoutsRecv, nTimeouts)
-	}
-	if nNil != nReqs-nTimeouts {
-		t.Errorf("wrong number of successful replies: got %d, want %d", nNil, nReqs-nTimeouts)
-	}
+		if nTimeoutsRecv != nTimeouts {
+			t.Errorf("wrong number of timeout errors received: got %d, want %d", nTimeoutsRecv, nTimeouts)
+		}
+		if nNil != nReqs-nTimeouts {
+			t.Errorf("wrong number of successful replies: got %d, want %d", nNil, nReqs-nTimeouts)
+		}
+	})
 }
 
 func TestUDPv4_findnodeTimeout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	toaddr := netip.AddrPortFrom(netip.MustParseAddr("1.2.3.4"), 2222)
-	toid := enode.ID{1, 2, 3, 4}
-	target := v4wire.Pubkey{4, 5, 6, 7}
-	result, err := test.udp.findnode(toid, toaddr, target)
-	if !errors.Is(err, errTimeout) {
-		t.Error("expected timeout error, got", err)
-	}
-	if len(result) > 0 {
-		t.Error("expected empty result, got", result)
-	}
+		toaddr := netip.AddrPortFrom(netip.MustParseAddr("1.2.3.4"), 2222)
+		toid := enode.ID{1, 2, 3, 4}
+		target := v4wire.Pubkey{4, 5, 6, 7}
+		result, err := test.udp.findnode(toid, toaddr, target)
+		if !errors.Is(err, errTimeout) {
+			t.Error("expected timeout error, got", err)
+		}
+		if len(result) > 0 {
+			t.Error("expected empty result, got", result)
+		}
+	})
 }
 
 func TestUDPv4_findnode(t *testing.T) {
@@ -390,62 +394,64 @@ func TestUDPv4_findnodeMultiReply(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	rid := enode.PubkeyToIDV4(&test.remotekey.PublicKey)
-	if err := test.table.db.UpdateLastPingReceived(rid, test.remoteaddr.Addr(), time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	// queue a pending findnode request
-	resultc, errc := make(chan []*enode.Node, 1), make(chan error, 1)
-	go func() {
-		rid := v4wire.EncodePubkey(&test.remotekey.PublicKey).ID()
-		ns, err := test.udp.findnode(rid, test.remoteaddr, testTarget)
-		if err != nil && len(ns) == 0 {
-			errc <- err
-		} else {
-			resultc <- ns
+		rid := enode.PubkeyToIDV4(&test.remotekey.PublicKey)
+		if err := test.table.db.UpdateLastPingReceived(rid, test.remoteaddr.Addr(), time.Now()); err != nil {
+			t.Fatal(err)
 		}
-	}()
 
-	// wait for the findnode to be sent.
-	// after it is sent, the transport is waiting for a reply
-	test.waitPacketOut(func(p *v4wire.Findnode, to netip.AddrPort, hash []byte) {
-		if p.Target != testTarget {
-			t.Errorf("wrong target: got %v, want %v", p.Target, testTarget)
+		// queue a pending findnode request
+		resultc, errc := make(chan []*enode.Node, 1), make(chan error, 1)
+		go func() {
+			rid := v4wire.EncodePubkey(&test.remotekey.PublicKey).ID()
+			ns, err := test.udp.findnode(rid, test.remoteaddr, testTarget)
+			if err != nil && len(ns) == 0 {
+				errc <- err
+			} else {
+				resultc <- ns
+			}
+		}()
+
+		// wait for the findnode to be sent.
+		// after it is sent, the transport is waiting for a reply
+		test.waitPacketOut(func(p *v4wire.Findnode, to netip.AddrPort, hash []byte) {
+			if p.Target != testTarget {
+				t.Errorf("wrong target: got %v, want %v", p.Target, testTarget)
+			}
+		})
+
+		// send the reply as two packets.
+		list := []*enode.Node{
+			enode.MustParse("enode://ba85011c70bcc5c04d8607d3a0ed29aa6179c092cbdda10d5d32684fb33ed01bd94f588ca8f91ac48318087dcb02eaf36773a7a453f0eedd6742af668097b29c@10.0.1.16:30303?discport=30304"),
+			enode.MustParse("enode://81fa361d25f157cd421c60dcc28d8dac5ef6a89476633339c5df30287474520caca09627da18543d9079b5b288698b542d56167aa5c09111e55acdbbdf2ef799@10.0.1.16:30303"),
+			enode.MustParse("enode://9bffefd833d53fac8e652415f4973bee289e8b1a5c6c4cbe70abf817ce8a64cee11b823b66a987f51aaa9fba0d6a91b3e6bf0d5a5d1042de8e9eeea057b217f8@10.0.1.36:30301?discport=17"),
+			enode.MustParse("enode://1b5b4aa662d7cb44a7221bfba67302590b643028197a7d5214790f3bac7aaa4a3241be9e83c09cf1f6c69d007c634faae3dc1b1221793e8446c0b3a09de65960@10.0.1.16:30303"),
+		}
+		rpclist := make([]v4wire.Node, len(list))
+		for i := range list {
+			rpclist[i] = nodeToRPC(list[i])
+		}
+		test.packetIn(nil, &v4wire.Neighbors{Expiration: futureExp, Nodes: rpclist[:2]})
+		test.packetIn(nil, &v4wire.Neighbors{Expiration: futureExp, Nodes: rpclist[2:]})
+
+		// check that the sent neighbors are all returned by findnode
+		select {
+		case result := <-resultc:
+			want := make([]*enode.Node, 0, len(list)-1)
+			want = append(want, list[:2]...)
+			want = append(want, list[3:]...)
+			if !reflect.DeepEqual(result, want) {
+				t.Errorf("neighbors mismatch:\n  got:  %v\n  want: %v", result, want)
+			}
+		case err := <-errc:
+			t.Errorf("findnode error: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Error("findnode did not return within 5 seconds")
 		}
 	})
-
-	// send the reply as two packets.
-	list := []*enode.Node{
-		enode.MustParse("enode://ba85011c70bcc5c04d8607d3a0ed29aa6179c092cbdda10d5d32684fb33ed01bd94f588ca8f91ac48318087dcb02eaf36773a7a453f0eedd6742af668097b29c@10.0.1.16:30303?discport=30304"),
-		enode.MustParse("enode://81fa361d25f157cd421c60dcc28d8dac5ef6a89476633339c5df30287474520caca09627da18543d9079b5b288698b542d56167aa5c09111e55acdbbdf2ef799@10.0.1.16:30303"),
-		enode.MustParse("enode://9bffefd833d53fac8e652415f4973bee289e8b1a5c6c4cbe70abf817ce8a64cee11b823b66a987f51aaa9fba0d6a91b3e6bf0d5a5d1042de8e9eeea057b217f8@10.0.1.36:30301?discport=17"),
-		enode.MustParse("enode://1b5b4aa662d7cb44a7221bfba67302590b643028197a7d5214790f3bac7aaa4a3241be9e83c09cf1f6c69d007c634faae3dc1b1221793e8446c0b3a09de65960@10.0.1.16:30303"),
-	}
-	rpclist := make([]v4wire.Node, len(list))
-	for i := range list {
-		rpclist[i] = nodeToRPC(list[i])
-	}
-	test.packetIn(nil, &v4wire.Neighbors{Expiration: futureExp, Nodes: rpclist[:2]})
-	test.packetIn(nil, &v4wire.Neighbors{Expiration: futureExp, Nodes: rpclist[2:]})
-
-	// check that the sent neighbors are all returned by findnode
-	select {
-	case result := <-resultc:
-		want := make([]*enode.Node, 0, len(list)-1)
-		want = append(want, list[:2]...)
-		want = append(want, list[3:]...)
-		if !reflect.DeepEqual(result, want) {
-			t.Errorf("neighbors mismatch:\n  got:  %v\n  want: %v", result, want)
-		}
-	case err := <-errc:
-		t.Errorf("findnode error: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Error("findnode did not return within 5 seconds")
-	}
 }
 
 // This test checks that reply matching of pong verifies the ping hash.

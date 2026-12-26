@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -116,21 +117,23 @@ func TestDownloadHistoricalBlocksMarksAntiquaryBackfilledAtGenesis(t *testing.T)
 // If the genesis write fails, the stage must run again instead of being marked done,
 // otherwise the antiquary is never marked backfilled until a restart.
 func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
-	cfg := newGenesisStartCfg(t)
-	cfg.indiciesDB = &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("update failed"), failures: 1}
+	synctest.Test(t, func(t *testing.T) {
+		cfg := newGenesisStartCfg(t)
+		cfg.indiciesDB = &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("update failed"), failures: 1}
 
-	stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
-	start := time.Now()
-	require.ErrorContains(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}), "update failed")
-	require.GreaterOrEqual(t, time.Since(start), genesisRetryDelay, "a failed genesis start must wait before it is retried")
+		stage := ConsensusClStages().Stages[DownloadHistoricalBlocks]
+		start := time.Now()
+		require.ErrorContains(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}), "update failed")
+		require.GreaterOrEqual(t, time.Since(start), genesisRetryDelay, "a failed genesis start must wait before it is retried")
 
-	require.Equal(t, DownloadHistoricalBlocks, MetaCatchingUp(Args{hasDownloaded: cfg.hasDownloaded}))
-	require.False(t, cfg.antiquary.Backfilled())
+		require.Equal(t, DownloadHistoricalBlocks, MetaCatchingUp(Args{hasDownloaded: cfg.hasDownloaded}))
+		require.False(t, cfg.antiquary.Backfilled())
 
-	// The retry writes the genesis block and finishes the stage.
-	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
-	require.True(t, cfg.antiquary.Backfilled())
-	require.True(t, cfg.hasDownloaded)
+		// The retry writes the genesis block and finishes the stage.
+		require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
+		require.True(t, cfg.antiquary.Backfilled())
+		require.True(t, cfg.hasDownloaded)
+	})
 }
 
 // A shutdown during the wait after a failed genesis write must return the

@@ -503,7 +503,7 @@ func TestHistoricalDutiesUseSnapshotCoverage(t *testing.T) {
 			return state_accessors.SetStateProcessingProgress(tx, 95)
 		}))
 		validatorTable := state_accessors.NewStaticValidatorTable()
-		refilled, err := antiquary.FillStaticValidatorsTableIfNeeded(logger, snapshots, validatorTable)
+		refilled, err := state_accessors.FillStaticValidatorsTableIfNeeded(t.Context(), logger, snapshots, validatorTable)
 		require.NoError(t, err)
 		require.True(t, refilled)
 		require.Equal(t, snapshots.BlocksAvailable(), validatorTable.Slot())

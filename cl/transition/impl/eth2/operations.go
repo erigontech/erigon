@@ -1954,7 +1954,7 @@ func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconCha
 	if err != nil {
 		return nil, err
 	}
-	if !target.Active(state.Epoch(s)) {
+	if !target.Active(state.Epoch(s)) || target.ExitEpoch() != cfg.FarFutureEpoch {
 		return nil, nil
 	}
 	plan.targetIndex = targetIndex
@@ -2129,7 +2129,6 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		SourceIndex: sourceIndex,
 		TargetIndex: targetIndex,
 	})
-	s.RemoveValidatorPQRegistration(sourceIndex)
 	return nil
 }
 
