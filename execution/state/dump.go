@@ -166,7 +166,7 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 					return nil, err
 				}
 				if r != nil {
-					account.Code = r
+					account.Code = bytes.Clone(r)
 				}
 			}
 		}
