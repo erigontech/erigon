@@ -195,6 +195,28 @@ func TestNewForkChoiceStoreAnchorCheckpointEpoch(t *testing.T) {
 	}
 }
 
+func TestAnchorFinalityCheckpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	anchor := state.New(&cfg)
+	finalized, justified, previous := solid.Checkpoint{Epoch: 1, Root: common.Hash{1}}, solid.Checkpoint{Epoch: 3, Root: common.Hash{3}}, solid.Checkpoint{Epoch: 2, Root: common.Hash{2}}
+	anchor.SetFinalizedCheckpoint(finalized)
+	anchor.SetCurrentJustifiedCheckpoint(justified)
+	anchor.SetPreviousJustifiedCheckpoint(previous)
+	root, err := anchor.BlockRoot()
+	require.NoError(t, err)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+
+	gotFinalized, gotJustified, gotPrevious, ok := store.GetFinalityCheckpoints(root)
+	require.True(t, ok)
+	require.Equal(t, []solid.Checkpoint{finalized, justified, previous}, []solid.Checkpoint{gotFinalized, gotJustified, gotPrevious})
+
+	_, _, _, ok = store.GetFinalityCheckpoints(common.Hash{9})
+	require.False(t, ok)
+}
+
 func (g *embeddedPtcVoteForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, _ bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	root, err := block.Block.HashSSZ()
 	if err != nil {
