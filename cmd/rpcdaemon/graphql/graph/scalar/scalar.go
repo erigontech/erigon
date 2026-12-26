@@ -26,7 +26,7 @@ func UnmarshalUint64(v any) (uint64, error) {
 		}
 		u, err := strconv.ParseUint(digits, base, 64)
 		if err != nil {
-			return 0, fmt.Errorf("invalid Long %q: %w", val, err)
+			return 0, fmt.Errorf("type Long has an invalid value %q: %w", val, err)
 		}
 		return u, nil
 	case json.Number:
@@ -37,9 +37,13 @@ func UnmarshalUint64(v any) (uint64, error) {
 		}
 		return uint64(val), nil
 	case float64:
-		return 0, fmt.Errorf("type Long must be an integer, got float %s", strconv.FormatFloat(val, 'f', -1, 64))
+		return 0, fmt.Errorf("type Long must be an integer, got float %v", val)
 	default:
-		return graphql.UnmarshalUint64(v)
+		u, err := graphql.UnmarshalUint64(v)
+		if err != nil {
+			return 0, fmt.Errorf("type Long: %w", err)
+		}
+		return u, nil
 	}
 }
 
