@@ -116,6 +116,10 @@ func (c headerChain) GetHeaderByNumber(number uint64) *types.Header {
 	return nil
 }
 
+func (c headerChain) GetHeader(hash common.Hash, _ uint64) *types.Header {
+	return c.GetHeaderByHash(hash)
+}
+
 func (c headerChain) GetHeaderByHash(hash common.Hash) *types.Header {
 	for _, header := range c.headers {
 		if header.Hash() == hash && hash != c.hidden {
@@ -459,6 +463,36 @@ func TestReplayEpochsShared(t *testing.T) {
 	f.requireRebuilt(other, 5, sim)
 	require.Equal(t, []uint64{5}, from)
 	require.Equal(t, 1, calls)
+}
+
+// TestReplayEpochsLateFinality checks a copy that starts from epochs shared for a block between two changes and the
+// block where the first one is final: it does not take the pending epoch of the second change, which a rebuild from
+// block 1 skips once the first one is final.
+func TestReplayEpochsLateFinality(t *testing.T) {
+	a, b, first, second := common.Address{1}, common.Address{2}, common.Address{0xaa}, common.Address{0xbb}
+	ab := []common.Address{a, b}
+	list, err := NewValidatorSafeContract(first, nil).abi.Methods["getValidators"].Outputs.Pack(ab)
+	require.NoError(t, err)
+	cfg := *chainspec.Gnosis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{0: {List: ab}, 4: {SafeContract: &first}, 6: {SafeContract: &second}}}
+	f := &replayFixture{t: t, cfg: cfg, list: list}
+	// Only block 8 has the second signer, so the change of block 4 is final there.
+	headers := []*types.Header{{Coinbase: a}}
+	for n := uint64(1); n <= replayHead; n++ {
+		signer := a
+		if n == 8 {
+			signer = b
+		}
+		headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: signer})
+	}
+	view, node := headerChain{headers: headers}, f.node()
+	sim, _, _, err := f.replay(node, view, 7, nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4, 6}, common.SortedKeys(sim.e.pendingEpochs))
+	sim, _, _, err = f.replay(node, view, replayHead, nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 8}, common.SortedKeys(sim.e.epochs))
+	f.requireRebuilt(view, replayHead, sim)
 }
 
 // TestReplayEpochsOneRebuild checks copies of one engine that replay at the same time above the shared epochs' block,
