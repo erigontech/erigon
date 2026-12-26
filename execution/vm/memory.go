@@ -106,9 +106,13 @@ func (m *Memory) Set32(offset uint64, val *uint256.Int) {
 // revm start a frame.
 const memoryPageSize = 4 * 1024
 
+// smallMemorySize is the first capacity of a frame that needs at most that much. A deep
+// call chain keeps a memory per live frame, so a whole page each costs zeroing and GC.
+const smallMemorySize = 1024
+
 // Resize resizes the memory to size. Capacity doubles, falling back to a whole
-// memoryPageSize multiple when doubling is not enough; plain append walks a
-// ~1.25x ladder instead and pays an allocation per step.
+// memoryPageSize multiple (smallMemorySize for a small first grow) when doubling is
+// not enough; plain append walks a ~1.25x ladder instead and pays an allocation per step.
 func (m *Memory) Resize(size uint64) {
 	currLen := uint64(len(m.store))
 	if size <= currLen {
@@ -124,7 +128,11 @@ func (m *Memory) Resize(size uint64) {
 		return
 	}
 
-	store := make([]byte, size, max(uint64(cap(m.store))*2, alignUpToPage(size)))
+	minCap := alignUpToPage(size)
+	if size <= smallMemorySize {
+		minCap = smallMemorySize
+	}
+	store := make([]byte, size, max(uint64(cap(m.store))*2, minCap))
 	copy(store, m.store)
 	m.store = store
 	m.zeroed = uint64(cap(store))

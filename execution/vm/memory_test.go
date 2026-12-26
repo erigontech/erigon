@@ -125,8 +125,8 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	t.Parallel()
 	var m Memory
 	m.Resize(32)
-	if got := cap(m.store); got != memoryPageSize {
-		t.Fatalf("cold resize to 32: cap %d, want %d", got, memoryPageSize)
+	if got := cap(m.store); got != smallMemorySize {
+		t.Fatalf("cold resize to 32: cap %d, want %d", got, smallMemorySize)
 	}
 
 	m.Resize(memoryPageSize + 32)
