@@ -710,35 +710,33 @@ func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
 
 type vanishingBlockForkGraph struct {
 	*replayingEnvelopeForkGraph
-	remainingReads atomic.Int32
 }
 
 func (g *vanishingBlockForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	if g.remainingReads.Add(-1) < 0 {
-		return nil, false
-	}
-	return g.replayingEnvelopeForkGraph.GetBlock(root)
+	block, ok := g.replayingEnvelopeForkGraph.GetBlock(root)
+	g.block = nil
+	return block, ok
 }
 
 func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		blockReads int32
-		wantErr    string
+		name          string
+		blockVanishes bool
+		wantErr       string
 	}{
-		{name: "state", blockReads: 1 << 20, wantErr: "block state disappeared during commitment validation"},
-		{name: "block", blockReads: 1, wantErr: "failed to refresh block after commitment validation"},
+		{name: "state", wantErr: "block state disappeared during commitment validation"},
+		{name: "block", blockVanishes: true, wantErr: "failed to refresh block after commitment validation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
 			forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
 			signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
 			store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
-			graph := &vanishingBlockForkGraph{replayingEnvelopeForkGraph: &replayingEnvelopeForkGraph{
-				persistingEnvelopeForkGraph: baseGraph, currentStateOnce: true, returnNilState: true,
-			}}
-			graph.remainingReads.Store(tc.blockReads)
+			graph := &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, currentStateOnce: true, returnNilState: true}
 			store.forkGraph = graph
+			if tc.blockVanishes {
+				store.forkGraph = &vanishingBlockForkGraph{graph}
+			}
 			store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, false)
 			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
 			require.NoError(t, err)
@@ -761,8 +759,7 @@ func TestRejectedForgedEnvelopeDoesNotRemoveSignedReplacement(t *testing.T) {
 	forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
 	signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
 	stubBLSVerify(t)
-	store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
-	store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, returnNilState: true}
+	store, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
 	store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(blockState, common.Hash{0xff}))
 	pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
@@ -770,7 +767,6 @@ func TestRejectedForgedEnvelopeDoesNotRemoveSignedReplacement(t *testing.T) {
 	store.pendingEnvelopes = pending
 	root := signed.Message.BeaconBlockRoot
 
-	lost := 0
 	for range 20_000 {
 		pending.Add(root, forged)
 		start := make(chan struct{})
@@ -785,9 +781,7 @@ func TestRejectedForgedEnvelopeDoesNotRemoveSignedReplacement(t *testing.T) {
 		})
 		close(start)
 		wg.Wait()
-		if parked, _ := pending.Peek(root); parked != signed {
-			lost++
-		}
+		parked, _ := pending.Peek(root)
+		require.Same(t, signed, parked, "the signed copy was removed with the forged one")
 	}
-	require.Zero(t, lost, "the signed copy was removed with the forged one")
 }

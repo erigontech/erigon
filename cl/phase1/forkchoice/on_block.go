@@ -1015,15 +1015,13 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	if f.retryPendingEnvelopeError(err, pending) {
 		return
 	}
-	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
-	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
 			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 		}
 		return
 	}
+	f.forgetPendingEnvelopeArrival(pending)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
