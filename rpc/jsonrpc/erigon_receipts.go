@@ -134,6 +134,9 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return nil, err
 	}
+	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
 
 	var begin, end uint64
 
@@ -189,6 +192,24 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCriteria, logOptions filters.LogFilterOptions) (types.Logs, error) {
 	if logOptions.LogCount != 0 && logOptions.BlockCount != 0 {
 		return nil, errors.New("logs count & block count are ambigious")
+	}
+	if !logOptions.IgnoreTopicsOrder {
+		if err := crit.ValidateTopicPositions(); err != nil {
+			return nil, err
+		}
+	}
+	topicsMap := make(map[common.Hash]struct{})
+	for i := range crit.Topics {
+		for j := range crit.Topics[i] {
+			topicsMap[crit.Topics[i][j]] = struct{}{}
+		}
+	}
+	indexCrit := crit
+	if logOptions.IgnoreTopicsOrder {
+		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
+	}
+	if err := checkLogQueryLimit(indexCrit, api.logQueryLimit); err != nil {
+		return nil, err
 	}
 	ignoreTopicOrder := logOptions.IgnoreTopicsOrder
 	userProvidedCountLimit := logOptions.LogCount != 0 || logOptions.BlockCount != 0
@@ -273,16 +294,6 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	addrMap := make(map[common.Address]struct{}, len(crit.Addresses))
 	for _, v := range crit.Addresses {
 		addrMap[v] = struct{}{}
-	}
-	topicsMap := make(map[common.Hash]struct{})
-	for i := range crit.Topics {
-		for j := range crit.Topics[i] {
-			topicsMap[crit.Topics[i][j]] = struct{}{}
-		}
-	}
-	indexCrit := crit
-	if logOptions.IgnoreTopicsOrder {
-		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
 	}
 	// The Logs should retrieve from latest to oldest order=Descend
 	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, indexCrit, order.Desc)

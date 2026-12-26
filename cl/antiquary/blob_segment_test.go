@@ -139,6 +139,68 @@ func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
 	require.True(t, isBlobBacklog(from, backlogTo), "two pending segments are a catch-up")
 }
 
+func TestAntiquateBlobsWaitsForAFinalizedSlot(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	const slot = uint64(7)
+	const childSlot = uint64(limit + 1)
+	for _, tc := range []struct {
+		name      string
+		finalized uint64
+		stored    bool
+		frozen    uint64
+	}{
+		{name: "no finalized slot, blobs missing"},
+		{name: "no finalized slot, blobs stored", stored: true},
+		{name: "finalized child skips the payload", finalized: childSlot + 32, frozen: limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			dirs := datadir.New(t.TempDir())
+			writeStateFixture(t, dirs.Snap, "beaconblocks", 0, limit, logger)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch = 0
+			cfg.GloasForkEpoch = 0
+			sn := openTestCaplinSnapshots(t, &cfg, dirs)
+			t.Cleanup(sn.Close)
+
+			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+			block.Block.Slot = slot
+			block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0x01}
+			block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			child := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+			child.Block.Slot = childSlot
+			child.Block.ParentRoot = root
+			childRoot, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			reader := tests.NewMockBlockReader()
+			reader.U[slot] = block
+			reader.U[childSlot] = child
+
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
+				require.NoError(t, beacon_indicies.MarkRootCanonical(tx, childSlot, childRoot))
+				return beacon_indicies.WriteHighestFinalized(tx, tc.finalized)
+			}))
+			storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+			if tc.stored {
+				require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{{
+					SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+					CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+				}}))
+			}
+
+			a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, logger, false, false, true, true, 0, nil, nil)
+			mxBlobRetirementGapSlot.SetUint64(0)
+			require.NoError(t, a.antiquateBlobs())
+			require.Zero(t, mxBlobRetirementGapSlot.GetValueUint64())
+			require.Equal(t, tc.frozen, sn.FrozenBlobs())
+		})
+	}
+}
+
 // A sidecar file lost under a surviving count row is a hole: the segment waits for the file instead of failing the dump.
 func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
@@ -155,7 +217,8 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	root := common.Hash{byte(slot)}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
+		return beacon_indicies.WriteHighestFinalized(tx, limit)
 	}))
 	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
 	block.Block.Slot = slot
@@ -213,6 +276,9 @@ func newBlobStep(t *testing.T, denebEpoch, blocksTo uint64, blobSegmentsFrom ...
 	cfg.DenebForkEpoch = denebEpoch
 	b.cfg = &cfg
 	b.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, blocksTo)
+	}))
 	b.storage = blob_storage.NewBlobStore(b.db, afero.NewMemMapFs())
 	b.sn = b.reopen(t)
 	b.a = NewAntiquary(t.Context(), b.storage, nil, nil, b.cfg, b.dirs, nil, b.db, nil, b.sn, b.reader, nil, b.logger, false, false, true, true, 0, nil, nil)
