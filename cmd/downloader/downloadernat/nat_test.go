@@ -20,20 +20,19 @@ import (
 	"net"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/nat"
 )
 
-type slowRouter struct{ release chan struct{} }
+type slowRouter struct {
+	nat.ExtIP
+	release chan struct{}
+}
 
-func (r slowRouter) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (r slowRouter) DeleteMapping(string, int, int) error                     { return nil }
-func (r slowRouter) SupportsMapping() bool                                    { return true }
-func (r slowRouter) String() string                                           { return "slow" }
 func (r slowRouter) ExternalIP() (net.IP, error) {
 	<-r.release
 	return net.IPv4(1, 2, 3, 4), nil

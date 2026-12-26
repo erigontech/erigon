@@ -925,6 +925,7 @@ func TestCheckCaplinBlobSidecarsFollowsTheChildsPayloadStatus(t *testing.T) {
 		{"payload on chain", 7, true, integrityChain{}, false, "expected 1 sidecars, got 0"},
 		{"payload skipped by a block that is not canonical", 7, false, integrityChain{canonical: map[uint64]common.Hash{9: {0xee}}}, false, "blob snapshot slot 7: payload status: block at slot 9 is not canonical"},
 		{"payload skipped by a finalized child not frozen yet", edge, false, integrityChain{}, false, ""},
+		{"payload skipped by a child not frozen yet, no finalized slot", edge, false, integrityChain{noFinal: true}, false, "blob snapshot slot 9999: payload status: the finalized slot is not known yet"},
 		{"child in a beacon segment whose index starts past it", edge, false, integrityChain{nextBase: new(uint64(snaptype.CaplinMergeLimit + 1))}, false, "blob snapshot slot 9999: payload status: slot 10000 is before the base data id 10001"},
 		{"child in a beacon segment with a stale index", edge, false, integrityChain{nextBase: new(uint64(0))}, false, "blob snapshot slot 9999: payload status: slot 10000 is at or after the index end 10000"},
 	} {
@@ -998,6 +999,7 @@ type integrityChain struct {
 	nextBase  *uint64
 	blobs     map[uint64][]*cltypes.BlobSidecar
 	cache     *IntegrityCache
+	noFinal   bool
 }
 
 func checkCaplinBlobIntegrityChain(t *testing.T, cfg *clparams.BeaconChainConfig, chain integrityChain, blocks ...*cltypes.SignedBeaconBlock) error {
@@ -1011,8 +1013,12 @@ func checkCaplinBlobIntegrityChain(t *testing.T, cfg *clparams.BeaconChainConfig
 		if override, ok := chain.canonical[slot]; ok {
 			root = override
 		}
+		finalized := (slot/cfg.SlotsPerEpoch+2)*cfg.SlotsPerEpoch - 1
+		if chain.noFinal {
+			finalized = 0
+		}
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			if err := beacon_indicies.WriteHighestFinalized(tx, (slot/cfg.SlotsPerEpoch+2)*cfg.SlotsPerEpoch-1); err != nil {
+			if err := beacon_indicies.WriteHighestFinalized(tx, finalized); err != nil {
 				return err
 			}
 			if slot >= snaptype.CaplinMergeLimit && chain.nextBase == nil {

@@ -162,9 +162,7 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 // With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
 // override still is: checking it collects every stored slot key, and the override costs the caller no gas.
 func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long-running test")
-	}
+	lowerSimReplacedSlots(t)
 	contract := types.CreateAddress(testAddr, 0)
 	zero := hexutil.Uint64(0)
 	empty := hexutil.Bytes{}
@@ -221,9 +219,7 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 
 // A state override of an account whose storage is already removed replaces only the slots written since.
 func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long-running test")
-	}
+	lowerSimReplacedSlots(t)
 	contract := types.CreateAddress(testAddr, 0)
 	storage := make(map[common.Hash]common.Hash, maxSimReplacedSlots*6/10)
 	for i := range maxSimReplacedSlots * 6 / 10 {
@@ -449,4 +445,11 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 			})
 		}
 	}
+}
+
+// lowerSimReplacedSlots keeps the storage these tests size against the limit small.
+func lowerSimReplacedSlots(t *testing.T) {
+	prev := maxSimReplacedSlots
+	maxSimReplacedSlots = 1_000
+	t.Cleanup(func() { maxSimReplacedSlots = prev })
 }

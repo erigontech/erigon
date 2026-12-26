@@ -311,44 +311,46 @@ func (s stopOnAckServer) SubscribeReceipts(st grpc.BidiStreamingServer[remotepro
 // TestSubscribeWhileTheStreamEnds checks that a subscribe whose stream ends before the server acks its filter is
 // accepted, like one made while no stream is open, and that the next stream gets its filter.
 func TestSubscribeWhileTheStreamEnds(t *testing.T) {
-	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
-	srv := stopOnAckServer{
-		gatedAckServer:  newGatedAckServer(),
-		logsStreams:     &atomic.Int32{},
-		receiptsStreams: &atomic.Int32{},
-		opened:          make(chan struct{}, 2),
-		gotLogs:         make(chan *remoteproto.LogsFilterRequest, 16),
-		gotReceipts:     make(chan *remoteproto.ReceiptsFilterRequest, 16),
-	}
-	remoteproto.RegisterETHBACKENDServer(server, srv)
-	t.Cleanup(server.Stop)
-	go func() { _ = server.Serve(listener) }()
-	conn, err := grpc.NewClient("passthrough:///erigon", grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	f := rpchelper.New(t.Context(), rpchelper.DefaultFiltersConfig, NewRemoteBackend(remoteproto.NewETHBACKENDClient(conn), nil, nil), nil, nil, func() {}, log.New(), nil)
-	<-srv.opened
-	<-srv.opened
+	synctest.Test(t, func(t *testing.T) {
+		listener := bufconn.Listen(1024 * 1024)
+		server := grpc.NewServer()
+		srv := stopOnAckServer{
+			gatedAckServer:  newGatedAckServer(),
+			logsStreams:     &atomic.Int32{},
+			receiptsStreams: &atomic.Int32{},
+			opened:          make(chan struct{}, 2),
+			gotLogs:         make(chan *remoteproto.LogsFilterRequest, 16),
+			gotReceipts:     make(chan *remoteproto.ReceiptsFilterRequest, 16),
+		}
+		remoteproto.RegisterETHBACKENDServer(server, srv)
+		t.Cleanup(server.Stop)
+		go func() { _ = server.Serve(listener) }()
+		conn, err := grpc.NewClient("passthrough:///erigon", grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		f := rpchelper.New(t.Context(), rpchelper.DefaultFiltersConfig, NewRemoteBackend(remoteproto.NewETHBACKENDClient(conn), nil, nil), nil, nil, func() {}, log.New(), nil)
+		<-srv.opened
+		<-srv.opened
 
-	_, _, err = f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{{1}}}, rpchelper.ProtocolWS)
-	require.NoError(t, err)
-	_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{{1}}})
-	require.NoError(t, err)
-	timeout := time.After(10 * time.Second)
-	select {
-	case req := <-srv.gotLogs:
-		require.Equal(t, []common.Address{{1}}, []common.Address{gointerfaces.ConvertH160toAddress(req.Addresses[0])})
-	case <-timeout:
-		t.Fatal("the next logs stream did not get the filter")
-	}
-	select {
-	case req := <-srv.gotReceipts:
-		require.Equal(t, []common.Hash{{1}}, []common.Hash{gointerfaces.ConvertH256ToHash(req.TransactionHashes[0])})
-	case <-timeout:
-		t.Fatal("the next receipts stream did not get the filter")
-	}
+		_, _, err = f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{{1}}}, rpchelper.ProtocolWS)
+		require.NoError(t, err)
+		_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{{1}}})
+		require.NoError(t, err)
+		timeout := time.After(10 * time.Second)
+		select {
+		case req := <-srv.gotLogs:
+			require.Equal(t, []common.Address{{1}}, []common.Address{gointerfaces.ConvertH160toAddress(req.Addresses[0])})
+		case <-timeout:
+			t.Fatal("the next logs stream did not get the filter")
+		}
+		select {
+		case req := <-srv.gotReceipts:
+			require.Equal(t, []common.Hash{{1}}, []common.Hash{gointerfaces.ConvertH256ToHash(req.TransactionHashes[0])})
+		case <-timeout:
+			t.Fatal("the next receipts stream did not get the filter")
+		}
+	})
 }
 
 // endedStreamServer ends every logs and receipts stream as soon as it opens.

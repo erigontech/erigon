@@ -84,6 +84,7 @@ type ForkChoiceStorageMock struct {
 	ProposerBoostRootVal         common.Hash
 	SlotVal                      uint64
 	RejectsAttesterSlashingsFn   func(slot uint64) bool
+	RejectsStandaloneFn          func() bool
 	TimeVal                      uint64
 
 	ParticipationVal map[uint64]*solid.ParticipationBitList
@@ -110,6 +111,7 @@ type ForkChoiceStorageMock struct {
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
 	IsEnvelopeRejectedFunc                             func(common.Hash) bool
+	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
 	VerifiedPayloads                                   map[common.Hash]bool
@@ -526,6 +528,10 @@ func (f *ForkChoiceStorageMock) RejectsAttesterSlashings(slot uint64) bool {
 	return f.RejectsAttesterSlashingsFn != nil && f.RejectsAttesterSlashingsFn(slot)
 }
 
+func (f *ForkChoiceStorageMock) RejectsStandaloneAttesterSlashings() bool {
+	return f.RejectsStandaloneFn != nil && f.RejectsStandaloneFn()
+}
+
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
 	test, validateKnown bool,
@@ -863,6 +869,16 @@ func (f *ForkChoiceStorageMock) IsBlockInvalid(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) FailedStateTransition(blockRoot common.Hash) bool {
+	_, stored := f.Headers[blockRoot]
+	return f.IsBlockInvalid(blockRoot) && !stored && f.PayloadStatusByRootMap[blockRoot] != execution_client.PayloadStatusInvalidated
+}
+
+func (f *ForkChoiceStorageMock) IsPayloadProcessed(blockRoot common.Hash) bool {
+	_, ok := f.ProcessedPayloads[blockRoot]
+	return ok
+}
+
 func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	if f.HasEnvelopeFunc != nil {
 		return f.HasEnvelopeFunc(blockRoot)
@@ -969,12 +985,6 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 }
 
 func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
-}
-
-func (f *ForkChoiceStorageMock) GetInactivitiesScores(
-	blockRoot common.Hash,
-) (solid.Uint64ListSSZ, error) {
 	panic("implement me")
 }
 
