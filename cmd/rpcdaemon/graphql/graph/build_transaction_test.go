@@ -121,7 +121,35 @@ func TestBuildTransactionReadsMarshalledReceipt(t *testing.T) {
 		require.Nil(t, got.MaxFeePerBlobGas)
 		require.Nil(t, got.BlobGasUsed)
 		require.Nil(t, got.BlobGasPrice)
-		require.Empty(t, got.AccessList)
+		require.Nil(t, got.AccessList)
 		require.Empty(t, got.Logs)
 	})
+}
+
+func TestBuildTransactionWithoutAccessListEntries(t *testing.T) {
+	t.Parallel()
+
+	excessBlobGas := uint64(0)
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+	commonTx := func() types.CommonTx { return types.CommonTx{GasLimit: 21_000, To: &common.Address{0x04}} }
+	for _, tt := range []struct {
+		name string
+		txn  types.Transaction
+		want []*model.AccessTuple
+	}{
+		{"legacy", &types.LegacyTx{CommonTx: commonTx()}, nil},
+		{"accessList", &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx()}, ChainID: *uint256.NewInt(1337)}, []*model.AccessTuple{}},
+		{"dynamicFee", &types.DynamicFeeTransaction{CommonTx: commonTx(), ChainID: *uint256.NewInt(1337)}, []*model.AccessTuple{}},
+		{"frame", &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.txn.SetSender(accounts.InternAddress(common.Address{0x02}))
+			receipt := &types.Receipt{Type: tt.txn.Type(), BlockNumber: uint256.NewInt(7), TxHash: tt.txn.Hash()}
+
+			got := (&queryResolver{}).buildTransaction(&model.Block{Number: 7}, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
+
+			require.Equal(t, tt.want, got.AccessList)
+		})
+	}
 }

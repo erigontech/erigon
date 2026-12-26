@@ -153,7 +153,7 @@ func (a *ApiHandler) GetEthV1NodePeersInfos(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	return newBeaconResponse(peers), nil
+	return newBeaconResponse(peers).With("meta", map[string]int{"count": len(peers)}), nil
 }
 
 func (a *ApiHandler) GetEthV1NodePeerInfos(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -19,7 +18,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
 )
 
 // ErrForwardSyncStale is returned when forward sync makes no progress for an extended period.
@@ -39,14 +37,6 @@ func processDownloadedBlockBatches(
 		blockRoot, err := block.Block.HashSSZ()
 		if err != nil {
 			return progress, imported, fmt.Errorf("failed to hash block: %w", err)
-		}
-
-		var wasCanonicalBeforeImport bool
-		if err = cfg.indiciesDB.View(ctx, func(tx kv.Tx) error {
-			_, wasCanonicalBeforeImport, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
-			return err
-		}); err != nil {
-			return progress, imported, fmt.Errorf("failed to read signed header: %w", err)
 		}
 
 		// From Bellatrix until Gloas, the collector reads execution payloads from block bodies.
@@ -130,7 +120,7 @@ func processDownloadedBlockBatches(
 		}
 
 		// Overlapping batches can revisit a checkpoint slot with a different root.
-		if !wasCanonicalBeforeImport && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
+		if block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 && !cfg.forkChoice.HasBeaconStateOnDisk(blockRoot) {
 			st, err := cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
 			if err != nil {
 				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)

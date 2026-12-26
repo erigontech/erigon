@@ -183,7 +183,7 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 	publicKey := deposit.Data.PubKey
 	amount := deposit.Data.Amount
 	// Check if pub key is in validator set
-	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey)
+	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey[:])
 	if !has {
 		// Check if the deposit is valid
 		if valid, err := statechange.IsValidDepositSignature(deposit.Data, s.BeaconConfig()); err != nil {
@@ -1728,7 +1728,7 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 		return nil
 	}
 	// Verify pubkey exists (check validators first, then builders)
-	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey)
+	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey[:])
 	if !exist {
 		return nil
 	}
@@ -1926,7 +1926,7 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 // planValidatorPQRegistration applies the spec checks that read only the validator registry. It
 // returns nil for a request the spec ignores.
 func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconChainConfig, req *solid.ValidatorPQRegistrationRequest) (*pqRegistrationPlan, error) {
-	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey[:])
 	if !exist {
 		return nil, nil
 	}
@@ -1946,7 +1946,7 @@ func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconCha
 		return plan, nil
 	}
 	plan.consolidation = true
-	targetIndex, exist := s.ValidatorIndexByPubkey(common.Bytes48(req.PQData[32:]))
+	targetIndex, exist := s.ValidatorIndexByPubkey(req.PQData[32:])
 	if !exist || targetIndex == validatorIndex || req.SweepThreshold != 0 {
 		return nil, nil
 	}
@@ -1954,7 +1954,7 @@ func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconCha
 	if err != nil {
 		return nil, err
 	}
-	if !target.Active(state.Epoch(s)) {
+	if !target.Active(state.Epoch(s)) || target.ExitEpoch() != cfg.FarFutureEpoch {
 		return nil, nil
 	}
 	plan.targetIndex = targetIndex
@@ -2042,7 +2042,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error {
 	if isValidSwitchToCompoundingRequest(s, consolidationRequest) {
 		// source index
-		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 		if !exist {
 			log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 			return nil
@@ -2065,12 +2065,12 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		return nil
 	}
 	// source/target index and validator
-	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 		return nil
 	}
-	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey)
+	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for target pubkey", "pubkey", consolidationRequest.TargetPubKey)
 		return nil
@@ -2129,7 +2129,6 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		SourceIndex: sourceIndex,
 		TargetIndex: targetIndex,
 	})
-	s.RemoveValidatorPQRegistration(sourceIndex)
 	return nil
 }
 
@@ -2139,7 +2138,7 @@ func isValidSwitchToCompoundingRequest(s abstract.BeaconState, request *solid.Co
 		return false
 	}
 	// Verify pubkey exists
-	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey)
+	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey[:])
 	if !exist {
 		return false
 	}

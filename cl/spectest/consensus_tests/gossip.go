@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 )
@@ -192,7 +193,7 @@ func validateGossipSyncCommitteeMessage(
 		return "reject"
 	}
 	signingRoot := crypto.Sha256(message.BeaconBlockRoot[:], domain)
-	valid, err := bls.Verify(message.Signature[:], signingRoot[:], publicKey[:])
+	valid, err := bls.Verify(message.Signature[:], signingRoot[:], publicKey)
 	if err != nil || !valid {
 		return "reject"
 	}
@@ -281,7 +282,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	aggregatorPublicKey, err := beaconState.ValidatorPublicKey(int(message.AggregatorIndex))
-	if err != nil || !slices.Contains(subcommitteePublicKeys, aggregatorPublicKey) {
+	if err != nil || !slices.Contains(subcommitteePublicKeys, common.Bytes48(aggregatorPublicKey)) {
 		return "reject"
 	}
 	contributionKey := syncContributionKey{contribution.Slot, contribution.BeaconBlockRoot, contribution.SubcommitteeIndex}
@@ -300,7 +301,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	signingRoot, err := fork.ComputeSigningRoot(selectionData, domain)
-	if err != nil || !gossipSignatureValid(message.SelectionProof[:], signingRoot[:], aggregatorPublicKey[:]) {
+	if err != nil || !gossipSignatureValid(message.SelectionProof[:], signingRoot[:], aggregatorPublicKey) {
 		return "reject"
 	}
 	domain, err = beaconState.GetDomain(beaconState.BeaconConfig().DomainContributionAndProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
@@ -308,7 +309,7 @@ func validateGossipSyncContribution(
 		return "reject"
 	}
 	signingRoot, err = fork.ComputeSigningRoot(message, domain)
-	if err != nil || !gossipSignatureValid(signedContribution.Signature[:], signingRoot[:], aggregatorPublicKey[:]) {
+	if err != nil || !gossipSignatureValid(signedContribution.Signature[:], signingRoot[:], aggregatorPublicKey) {
 		return "reject"
 	}
 	participantPublicKeys := make([][]byte, 0, len(subcommitteePublicKeys))
@@ -439,7 +440,7 @@ func gossipAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase
 			return fmt.Errorf("message %d: failed to read slashing %s: %w", i, filename, err)
 		}
 
-		result := validateAttesterSlashing(beaconState, slashing, seenIndices)
+		result := validateAttesterSlashing(beaconState, slashing, msg.CurrentTimeMS, seenIndices)
 
 		if result != msg.Expected {
 			return fmt.Errorf("message %d (%s): expected %q but got %q",
@@ -459,8 +460,14 @@ func gossipAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase
 func validateAttesterSlashing(
 	s *state.CachingBeaconState,
 	slashing *cltypes.AttesterSlashing,
+	currentTimeMS uint64,
 	seenIndices map[uint64]bool,
 ) string {
+	disparityMS := uint64(eth_clock.MaximumClockDisparity.Milliseconds())
+	if slot, ok := gossipCurrentSlot(s, currentTimeMS+disparityMS); ok && s.BeaconConfig().AttesterSlashingsDisabled(slot) {
+		return "ignore"
+	}
+
 	att1 := slashing.Attestation_1
 	att2 := slashing.Attestation_2
 

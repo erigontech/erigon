@@ -72,7 +72,6 @@ func newRepairFixture(t *testing.T, from uint64, damaged ...uint64) *repairFixtu
 	unlock, err := dirs.TryFlock()
 	require.NoError(t, err)
 	unlock()
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
 	db, err := openCaplinDB(t.Context(), dirs.CaplinIndexing, false)
 	require.NoError(t, err)
 	defer db.Close()
@@ -525,7 +524,6 @@ func newBloblessRepairFixture(t *testing.T) *repairFixture {
 		from:        fillTestSlot,
 		to:          fillTestSlot + repairSpan,
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(f.dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
 	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
 	require.NoError(t, err)
 	defer db.Close()

@@ -705,7 +705,7 @@ func TestCopyTxs(t *testing.T) {
 	copies := CopyTxs(txs)
 	require.Equal(t, txs, copies)
 	copied := copies[len(copies)-1].(*FrameTransaction)
-	copied.Frames[0].Data[FrameProofHeaderSize] ^= 1
+	copied.Frames[0].Data[FrameClaim32Size] ^= 1
 	(*copied.NonceKeys.raw)[1]++
 	assert.NotEqual(t, frame.Frames, copied.Frames)
 	assert.NotEqual(t, frame.NonceKeys, copied.NonceKeys)

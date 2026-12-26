@@ -1010,10 +1010,14 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 
 	matching := solid.NewParticipationBitList(validatorLength, int(r.cfg.ValidatorRegistryLimit))
 	minInclusionDelays := make([]uint64, validatorLength)
+	headRoots := make([]common.Hash, r.cfg.SlotsPerEpoch)
 	if err := solid.RangeErr[*solid.PendingAttestation](previousAttestations, func(_ int, pa *solid.PendingAttestation, _ int) error {
-		headRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot)
-		if err != nil {
-			return err
+		headRoot := &headRoots[pa.Data.Slot%r.cfg.SlotsPerEpoch]
+		if *headRoot == (common.Hash{}) {
+			var err error
+			if *headRoot, err = r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot); err != nil {
+				return err
+			}
 		}
 		attesters, err := r.attestingIndicies(&solid.Attestation{AggregationBits: pa.AggregationBits, Data: pa.Data}, true, mix, activeIndicies)
 		if err != nil {
@@ -1022,7 +1026,7 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 		flags := cltypes.ParticipationFlags(0).Add(int(r.cfg.TimelySourceFlagIndex))
 		if pa.Data.Target.Root == targetRoot {
 			flags = flags.Add(int(r.cfg.TimelyTargetFlagIndex))
-			if pa.Data.BeaconBlockRoot == headRoot {
+			if pa.Data.BeaconBlockRoot == *headRoot {
 				flags = flags.Add(int(r.cfg.TimelyHeadFlagIndex))
 			}
 		}

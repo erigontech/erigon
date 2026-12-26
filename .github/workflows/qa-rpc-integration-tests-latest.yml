@@ -19,9 +19,11 @@ permissions:
   contents: read
   actions: read
 
-# One run at a time: overlapping runs could take the Erigon and the reference runners in opposite order
+# Shared with qa-rpc-performance-comparison-tests.yml, one run at a time: overlapping runs could take
+# the Erigon and the reference runners in opposite order
 concurrency:
-  group: ${{ github.workflow }}
+  group: rpc-latest-runners
+  queue: max
   cancel-in-progress: false
 
 jobs:

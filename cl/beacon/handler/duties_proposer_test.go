@@ -41,6 +41,7 @@ import (
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
@@ -798,7 +799,7 @@ func requireProposerDuties(t *testing.T, duties []proposerDuties, s *state.Cachi
 		require.Equal(t, expected[i], duty.ValidatorIndex, "slot %d", slot)
 		pubkey, err := s.ValidatorPublicKey(int(expected[i]))
 		require.NoError(t, err)
-		require.Equal(t, pubkey, duty.Pubkey, "slot %d", slot)
+		require.Equal(t, common.Bytes48(pubkey), duty.Pubkey, "slot %d", slot)
 	}
 }
 
@@ -848,7 +849,7 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 							require.Equal(t, expected[i], duty.ValidatorIndex)
 							pubkey, err := advancedState.ValidatorPublicKey(int(expected[i]))
 							require.NoError(t, err)
-							require.Equal(t, pubkey, duty.Pubkey)
+							require.Equal(t, common.Bytes48(pubkey), duty.Pubkey)
 						}
 					})
 				}
@@ -1613,35 +1614,59 @@ func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testi
 	}
 }
 
+// Computing the proposers of an epoch without active validators fails, so neither the upgrade
+// to Fulu nor the lookahead update can reach one. A Fulu head sets every exit only after its
+// lookahead was filled. In the upgrade case the head is still Electra and has no lookahead when
+// the exits are set.
 func TestProposerFuluLookaheadWithoutActiveValidators(t *testing.T) {
-	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	cfg := handler.beaconChainCfg
-	head, err := handler.copyHeadStateForDuties(postState)
-	require.NoError(t, err)
-	lastExit := state.Epoch(head) + 1
-	for i := range head.ValidatorLength() {
-		require.NoError(t, head.SetExitEpochForValidatorAtIndex(i, lastExit))
-	}
-	cfg.FuluForkEpoch = lastExit
-	cfg.InitializeForkSchedule()
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, lastExit*cfg.SlotsPerEpoch))
-	require.Equal(t, clparams.FuluVersion, head.Version())
-	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
-	require.NoError(t, manager.OnHeadState(head))
-	selectCurrentHead(manager)
-	fcu.StallObservedVal = true
 	for _, tc := range []struct {
-		name  string
-		epoch uint64
+		name    string
+		upgrade bool
+		offset  uint64 // requested epoch past the head, beyond MinSeedLookahead
+		exit    uint64 // exit epoch past the head, beyond MinSeedLookahead
 	}{
-		{"cached lookahead", lastExit + cfg.MinSeedLookahead},
-		{"advanced state", lastExit + cfg.MinSeedLookahead + 2},
+		{"cached lookahead", false, 0, 0},
+		{"advanced state", false, 2, 0},
+		{"upgrade to Fulu", true, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setDutiesClockEpoch(handler, tc.epoch)
+			_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+			cfg := handler.beaconChainCfg
+			headEpoch := state.Epoch(postState)
+			targetEpoch := headEpoch + cfg.MinSeedLookahead + tc.offset
+			exitEpoch := headEpoch + cfg.MinSeedLookahead + tc.exit
+			cfg.FuluForkEpoch = headEpoch
+			if tc.upgrade {
+				cfg.FuluForkEpoch = targetEpoch
+			}
+			cfg.InitializeForkSchedule()
+			head, err := handler.copyHeadStateForDuties(postState)
+			require.NoError(t, err)
+			if !tc.upgrade {
+				require.NoError(t, head.UpgradeToFulu())
+			}
+			for i := range head.ValidatorLength() {
+				require.NoError(t, head.SetExitEpochForValidatorAtIndex(i, exitEpoch))
+			}
+			// Drop the active sets the upgrade cached before the exits.
+			head, err = head.Copy()
+			require.NoError(t, err)
+			require.NotEmpty(t, head.GetActiveValidatorsIndices(exitEpoch-1))
+			require.Empty(t, head.GetActiveValidatorsIndices(targetEpoch))
+			require.NoError(t, manager.OnHeadState(head))
+			selectCurrentHead(manager)
+			fcu.StallObservedVal = true
+			setDutiesClockEpoch(handler, targetEpoch)
+
+			if targetEpoch > headEpoch+cfg.MinSeedLookahead {
+				advanced, err := head.Copy()
+				require.NoError(t, err)
+				require.ErrorIs(t, transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch), shuffling.ErrEmptyProposerIndices)
+			}
+
 			for _, version := range []string{"v1", "v2"} {
 				t.Run(version, func(t *testing.T) {
-					code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(tc.epoch, 10))
+					code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(targetEpoch, 10))
 					require.Equal(t, http.StatusServiceUnavailable, code, body)
 				})
 			}
@@ -1653,10 +1678,10 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		upgrade    bool
-		transition string
+		transition error
 	}{
-		{"on Gloas", false, "ComputeProposerIndices"},
-		{"upgrade to Gloas", true, "InitializePtcWindow"},
+		{"on Gloas", false, shuffling.ErrNoUnslashedProposers},
+		{"Fulu lookahead before Gloas", true, shuffling.ErrEmptyProposerIndices},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
@@ -1687,7 +1712,7 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 
 			advanced, err := head.Copy()
 			require.NoError(t, err)
-			require.ErrorContains(t, transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch), tc.transition)
+			require.ErrorIs(t, transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch), tc.transition)
 
 			for _, version := range []string{"v1", "v2"} {
 				t.Run(version, func(t *testing.T) {

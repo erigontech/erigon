@@ -147,7 +147,7 @@ func TestPostStateValidatorIdentities(t *testing.T) {
 			body    string
 			indices []string
 		}{
-			{`["1","` + pk.Hex() + `","99999999"]`, []string{"1", "3"}},
+			{`["1","` + common.Bytes48(pk).Hex() + `","99999999"]`, []string{"1", "3"}},
 			{``, all},
 			{`[]`, all},
 		} {
@@ -185,7 +185,7 @@ func TestPostStateValidatorIdentitiesMatchPubkeysInServedState(t *testing.T) {
 	oldKey, err := postState.ValidatorPublicKey(0)
 	require.NoError(t, err)
 	// A key that is only in the old head must not match whatever sits at its old index.
-	code, got := postValidatorIdentities(t, server, "head", `["`+oldKey.Hex()+`"]`)
+	code, got := postValidatorIdentities(t, server, "head", `["`+common.Bytes48(oldKey).Hex()+`"]`)
 	require.Equal(t, http.StatusOK, code)
 	require.Empty(t, got)
 }

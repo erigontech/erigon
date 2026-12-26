@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,12 +27,16 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -185,4 +190,33 @@ func TestGraphQLReceiptLogsHaveBlockTimestamp(t *testing.T) {
 	data, err := json.Marshal(got)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"blockTimestamp":"0x7"`)
+}
+
+type pendingPoolClient struct {
+	txpoolproto.TxpoolClient
+	reply *txpoolproto.PendingReply
+}
+
+func (c pendingPoolClient) Pending(context.Context, *emptypb.Empty, ...grpc.CallOption) (*txpoolproto.PendingReply, error) {
+	return c.reply, nil
+}
+
+// The pool already knows the sender, so no signature recovery is needed: the transaction here has no valid signature.
+func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
+	t.Parallel()
+
+	sender := common.HexToAddress("0x02")
+	var rlpTx bytes.Buffer
+	require.NoError(t, (&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{0x01}}}).MarshalBinary(&rlpTx))
+	api := &GraphQLAPIImpl{txPool: pendingPoolClient{reply: &txpoolproto.PendingReply{Txs: []*txpoolproto.PendingReply_Tx{{
+		Sender: gointerfaces.ConvertAddressToH160(sender),
+		RlpTx:  rlpTx.Bytes(),
+	}}}}}
+
+	txns, err := api.GetPendingTransactions(t.Context())
+	require.NoError(t, err)
+	require.Len(t, txns, 1)
+	got, ok := txns[0].GetSender()
+	require.True(t, ok)
+	require.Equal(t, sender, got.Value())
 }

@@ -28,7 +28,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	}
 	defer tx.Rollback()
 	currentSlot := cfg.ethClock.GetCurrentSlot()
-	if !cfg.caplinConfig.ArchiveBlocks {
+	if !cfg.caplinConfig.Retention.Blocks {
 		pruneTo, err := blockPruneSlot(tx, cfg.beaconCfg, min(args.seenSlot, currentSlot))
 		if err != nil {
 			return err
@@ -49,7 +49,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.BlobsArchiveFromSlot > 0 {
+	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
 			logger.Warn("failed to retire blob snapshots", "err", err)
 		}

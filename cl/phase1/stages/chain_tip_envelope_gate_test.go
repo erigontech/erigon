@@ -928,42 +928,44 @@ func TestChainTipBatchFullBudgetWhenAnyChildIsChecked(t *testing.T) {
 }
 
 func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) {
-	f := newEnvelopeGateFixture(t, true)
-	beaconCfg := *f.cfg.beaconCfg
-	beaconCfg.SecondsPerSlot = 2
-	f.cfg.beaconCfg = &beaconCfg
-	require.Equal(t, time.Second, uncheckedEnvelopeFetchBudget(f.cfg))
-	f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
-	f.graph.insertOnAdd = true
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeGateFixture(t, true)
+		beaconCfg := *f.cfg.beaconCfg
+		beaconCfg.SecondsPerSlot = 2
+		f.cfg.beaconCfg = &beaconCfg
+		require.Equal(t, time.Second, uncheckedEnvelopeFetchBudget(f.cfg))
+		f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
+		f.graph.insertOnAdd = true
 
-	slot := f.full.Block.Slot
-	f.cfg.forkChoice.OnTick((slot + 2) * f.cfg.beaconCfg.SecondsPerSlot * 1000 * 6)
-	setProposerLookahead(f.graph.parentState, slot, 5)
-	uncheckedParent := f.childOf(f.parent, slot, true)
-	uncheckedParent.Block.ProposerIndex = 5
-	uncheckedParent.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xdd}
-	checkedChild := f.childOf(uncheckedParent, slot+1, true)
-	f.sign(t, checkedChild)
+		slot := f.full.Block.Slot
+		f.cfg.forkChoice.OnTick((slot + 2) * f.cfg.beaconCfg.SecondsPerSlot * 1000 * 6)
+		setProposerLookahead(f.graph.parentState, slot, 5)
+		uncheckedParent := f.childOf(f.parent, slot, true)
+		uncheckedParent.Block.ProposerIndex = 5
+		uncheckedParent.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xdd}
+		checkedChild := f.childOf(uncheckedParent, slot+1, true)
+		f.sign(t, checkedChild)
 
-	fetchCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	rejected := make(map[common.Hash]error)
-	processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2}, []*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), rejected)
-	f.sentinel.requireNoBans(t)
+		fetchCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		rejected := make(map[common.Hash]error)
+		processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2}, []*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), rejected)
+		f.sentinel.requireNoBans(t)
 
-	first := f.sentinel.requests[0]
-	require.Equal(t, 2, first.roots)
-	require.LessOrEqual(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
-	var later bool
-	for _, request := range f.sentinel.requests[1:] {
-		require.Equal(t, 1, request.roots)
-		later = later || request.at.Sub(first.at) > uncheckedEnvelopeFetchBudget(f.cfg)
-	}
-	require.True(t, later)
-	require.NotErrorIs(t, rejected[rootOf(t, uncheckedParent)], errUnexpectedProposerSignature)
-	require.NotContains(t, rejected, rootOf(t, uncheckedParent))
-	require.Equal(t, 1, f.graph.added[rootOf(t, uncheckedParent)])
-	require.ErrorIs(t, rejected[rootOf(t, checkedChild)], errParentEnvelopeUnavailable)
+		first := f.sentinel.requests[0]
+		require.Equal(t, 2, first.roots)
+		require.LessOrEqual(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
+		var later bool
+		for _, request := range f.sentinel.requests[1:] {
+			require.Equal(t, 1, request.roots)
+			later = later || request.at.Sub(first.at) > uncheckedEnvelopeFetchBudget(f.cfg)
+		}
+		require.True(t, later)
+		require.NotErrorIs(t, rejected[rootOf(t, uncheckedParent)], errUnexpectedProposerSignature)
+		require.NotContains(t, rejected, rootOf(t, uncheckedParent))
+		require.Equal(t, 1, f.graph.added[rootOf(t, uncheckedParent)])
+		require.ErrorIs(t, rejected[rootOf(t, checkedChild)], errParentEnvelopeUnavailable)
+	})
 }
 
 func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
@@ -1089,42 +1091,44 @@ func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {
 }
 
 func TestChainTipBatchRequestsUncheckedRootWhenCheckedChunkStalls(t *testing.T) {
-	f := newEnvelopeGateFixture(t, true)
-	beaconCfg := *f.cfg.beaconCfg
-	beaconCfg.SecondsPerSlot = 2
-	beaconCfg.MaxRequestPayloads = 1
-	f.cfg.beaconCfg = &beaconCfg
-	f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
-	f.graph.insertOnAdd = true
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeGateFixture(t, true)
+		beaconCfg := *f.cfg.beaconCfg
+		beaconCfg.SecondsPerSlot = 2
+		beaconCfg.MaxRequestPayloads = 1
+		f.cfg.beaconCfg = &beaconCfg
+		f.cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, &beaconCfg, f.envelope)
+		f.graph.insertOnAdd = true
 
-	slot := f.full.Block.Slot
-	f.cfg.forkChoice.OnTick((slot + 2) * beaconCfg.SecondsPerSlot * 1000 * 6)
-	setProposerLookahead(f.graph.parentState, slot, 5)
-	uncheckedParent := f.childOf(f.parent, slot, true)
-	uncheckedParent.Block.ProposerIndex = 5
-	uncheckedParent.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xdd}
-	checkedChild := f.childOf(uncheckedParent, slot+1, true)
-	f.sign(t, checkedChild)
-	checkedRoot := rootOf(t, uncheckedParent)
+		slot := f.full.Block.Slot
+		f.cfg.forkChoice.OnTick((slot + 2) * beaconCfg.SecondsPerSlot * 1000 * 6)
+		setProposerLookahead(f.graph.parentState, slot, 5)
+		uncheckedParent := f.childOf(f.parent, slot, true)
+		uncheckedParent.Block.ProposerIndex = 5
+		uncheckedParent.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xdd}
+		checkedChild := f.childOf(uncheckedParent, slot+1, true)
+		f.sign(t, checkedChild)
+		checkedRoot := rootOf(t, uncheckedParent)
 
-	var uncheckedRequested bool
-	f.sentinel.onRequest = func(ctx context.Context) error {
-		if bytes.Contains(f.sentinel.lastData, checkedRoot[:]) {
-			<-ctx.Done()
-			return ctx.Err()
+		var uncheckedRequested bool
+		f.sentinel.onRequest = func(ctx context.Context) error {
+			if bytes.Contains(f.sentinel.lastData, checkedRoot[:]) {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if bytes.Contains(f.sentinel.lastData, f.parentRoot[:]) {
+				uncheckedRequested = true
+			}
+			return nil
 		}
-		if bytes.Contains(f.sentinel.lastData, f.parentRoot[:]) {
-			uncheckedRequested = true
-		}
-		return nil
-	}
 
-	fetchCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2},
-		[]*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+		fetchCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2},
+			[]*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
 
-	require.True(t, uncheckedRequested, "unchecked root was never requested")
+		require.True(t, uncheckedRequested, "unchecked root was never requested")
+	})
 }
 
 func TestForgedCopyDoesNotBlockAncestorLookup(t *testing.T) {

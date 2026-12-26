@@ -747,6 +747,7 @@ func (b *BackwardBeaconDownloader) processResponses(ctx context.Context, respons
 	if !matched && !b.finished.Load() && b.httpFallbackURL != "" {
 		block, err := fetchBlockFromBeaconAPIByRoot(ctx, b.httpFallbackURL, b.expectedRoot, b.beaconCfg)
 		if err != nil || block == nil {
+			b.httpPreferred.Store(false)
 			log.Warn("[BackwardBeaconDownloader] expected block is missing from the peer batch and the beacon API", "root", b.expectedRoot, "err", err)
 		} else {
 			blockRoot, err := block.Block.HashSSZ()

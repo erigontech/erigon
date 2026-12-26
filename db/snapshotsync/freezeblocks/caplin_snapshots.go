@@ -150,6 +150,10 @@ func (s *CaplinSnapshots) OpenBeaconBlocks() error {
 	})
 }
 
+func (s *CaplinSnapshots) OpenFolderOptimistically() error {
+	return s.openFolder(true, nil)
+}
+
 func (s *CaplinSnapshots) openFolder(optimistic bool, fileFilter func(snaptype.FileInfo) bool) error {
 	files, err := snapshotsync.AllTypedSegments(s.Dir(), s.Types())
 	if err != nil {
@@ -444,6 +448,9 @@ func PayloadSkipped(ctx context.Context, tx kv.Tx, sn *CaplinSnapshots, r Beacon
 		}
 		return child.Block.ParentRoot == root && child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, nil
 	}
+	if finalized == 0 {
+		return false, errors.New("the finalized slot is not known yet; run the node until fork choice stores one")
+	}
 	return false, nil
 }
 
@@ -504,7 +511,7 @@ func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Lo
 	if s == nil {
 		return nil
 	}
-	if err := s.openFolder(true, nil); err != nil {
+	if err := s.OpenFolderOptimistically(); err != nil {
 		return err
 	}
 	return s.IndexMissed(ctx, "caplin", s.tmpdir, nil, logger)

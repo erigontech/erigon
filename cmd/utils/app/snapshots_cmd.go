@@ -44,6 +44,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/utils"
@@ -1726,6 +1727,11 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return err
 			}
 			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
+		case integrity.CaplinStateReplay:
+			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, db)
+			eth1Getter.SetBeaconChainConfig(res.BeaconConfig)
+			beaconBlocks := freezeblocks.NewBeaconSnapshotReader(res.CaplinSnaps, eth1Getter, res.BeaconConfig)
+			return integrity.CheckCaplinStateReplay(ctx, integrity.SamplerCfg{Seed: sc.Seed, SampleRatio: sc.SampleRatio / integrity.CaplinStateReplaySampleDivisor}, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
@@ -4091,7 +4097,7 @@ func duComputeEstimates(ctx context.Context, tx kv.Tx, br snapshotsync.BlockRead
 	}
 	estimates := make([]duEstimate, 0, len(modes))
 	for _, m := range modes {
-		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, false, false, snapshotsync.BlobRetention{}, m.mode, snapshotsync.NoCaplin,
+		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, clparams.CaplinRetention{}, snapshotsync.BlobRetention{}, m.mode,
 			tx, br, cc, ethconfig.Defaults.Sync, stepSize, snapcfg.Preverified{Items: items}, 0, kv.Step(math.MaxUint64))
 		if err != nil {
 			return nil, fmt.Errorf("%s estimate: %w", m.name, err)

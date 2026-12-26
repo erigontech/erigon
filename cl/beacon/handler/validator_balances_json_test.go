@@ -159,8 +159,8 @@ func TestValidatorBalancesHTTPGetAndPostExactBytes(t *testing.T) {
 		reqSSZ.Header.Set("Accept", "application/octet-stream")
 		recSSZ := httptest.NewRecorder()
 		h.mux.ServeHTTP(recSSZ, reqSSZ)
-		require.Equal(t, http.StatusBadRequest, recSSZ.Code)
-		require.Contains(t, recSSZ.Body.String(), beaconhttp.ErrorSszNotSupported.Error())
+		require.Equal(t, http.StatusNotAcceptable, recSSZ.Code)
+		require.Contains(t, recSSZ.Body.String(), "content type must include application/json, got application/octet-stream")
 
 		reqWeighted := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/head/validator_balances?id=0", http.NoBody)
 		reqWeighted.Header.Set("Accept", "application/octet-stream;q=1, application/json;q=0.9")
