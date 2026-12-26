@@ -20,6 +20,7 @@
 package state
 
 import (
+	"math"
 	"math/bits"
 	"unsafe"
 
@@ -47,9 +48,10 @@ type transientSlots struct {
 	journaled []uint64       // journal.slotEpoch of each slot's latest entry
 	addEpoch  uint64         // journal.slotEpoch of the latest entry for slots added
 	keys      []TransientKey // the key of each slot
-	// index is an open-addressing table of slot+1 (0 is empty), at most half full.
+	// index is an open-addressing table, at most half full, of cells holding the key hash's high
+	// 32 bits above slot+1 (0 is empty), so a probe reads a key only when those bits match.
 	// nil until len(keys) > transientScanLimit.
-	index []uint32
+	index []uint64
 }
 
 // newTransientStorage creates a new instance of a transientStorage.
@@ -137,13 +139,15 @@ func (s *transientSlots) find(key *TransientKey) int {
 		return -1
 	}
 	mask := uint64(len(s.index) - 1)
-	for h := transientHash(key); ; h++ {
-		v := s.index[h&mask]
-		if v == 0 {
+	h := transientHash(key)
+	tag := h &^ math.MaxUint32
+	for ; ; h++ {
+		c := s.index[h&mask]
+		if c == 0 {
 			return -1
 		}
-		if s.keys[v-1] == *key {
-			return int(v - 1)
+		if slot := int(uint32(c)) - 1; c&^math.MaxUint32 == tag && s.keys[slot] == *key {
+			return slot
 		}
 	}
 }
@@ -157,7 +161,7 @@ func (s *transientSlots) add(key *TransientKey) int {
 	case s.index != nil && 2*len(s.keys) <= len(s.index):
 		s.insert(i)
 	case len(s.keys) > transientScanLimit:
-		s.index = make([]uint32, 1<<bits.Len(uint(2*len(s.keys))))
+		s.index = make([]uint64, 1<<bits.Len(uint(2*len(s.keys))))
 		for j := range s.keys {
 			s.insert(j)
 		}
@@ -168,10 +172,11 @@ func (s *transientSlots) add(key *TransientKey) int {
 func (s *transientSlots) insert(slot int) {
 	mask := uint64(len(s.index) - 1)
 	h := transientHash(&s.keys[slot])
+	cell := h&^math.MaxUint32 | uint64(slot+1)
 	for s.index[h&mask] != 0 {
 		h++
 	}
-	s.index[h&mask] = uint32(slot + 1)
+	s.index[h&mask] = cell
 }
 
 func transientHash(key *TransientKey) uint64 {
