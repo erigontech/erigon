@@ -109,7 +109,7 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 			_, err := streamedResult(func(stream *jsonstream.Stream) error {
 				return api.TraceTransaction(t.Context(), txHash, config, stream)
 			})
-			require.ErrorContains(t, err, "not found")
+			require.EqualError(t, err, "tracing failed: header 1 not found")
 		})
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			var got []struct{ Result ethapi.ExecutionResult }

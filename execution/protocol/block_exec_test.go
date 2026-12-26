@@ -272,39 +272,12 @@ func (e *logOnInitializeEngine) Initialize(config *chain.Config, chain rules.Cha
 
 func TestExecuteBlockEphemerallyStatelessFailsOnReadError(t *testing.T) {
 	t.Parallel()
-	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	require.NoError(t, err)
-	cfg := chain.TestChainBerlinConfig
-	contract := common.HexToAddress("0xc0de")
-	txn, err := types.SignTx(types.NewTransaction(0, contract, uint256.NewInt(0), 100_000, uint256.NewInt(1), nil), *types.LatestSignerForChainID(cfg.ChainID), key)
-	require.NoError(t, err)
+	txn := types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), []byte{byte(vm.PUSH1), 0, byte(vm.BLOCKHASH), byte(vm.STOP)})
+	txn.SetSender(accounts.InternAddress(common.HexToAddress("0xaa")))
 	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, []types.Transaction{txn}, nil, nil, nil, nil)
-	reader := contractReader{state.NewNoopReader(), accounts.InternAddress(contract), []byte{byte(vm.PUSH1), 0, byte(vm.BLOCKHASH), byte(vm.STOP)}}
 	readErr := errors.New("header read failed")
-	res, err := ExecuteBlockEphemerally(cfg, &vm.Config{StatelessExec: true}, func(uint64) (common.Hash, error) { return common.Hash{}, readErr },
-		ethash.NewFaker(), block, reader, state.NewNoopWriter(), nil, nil, log.New())
+	res, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{StatelessExec: true}, func(uint64) (common.Hash, error) { return common.Hash{}, readErr },
+		ethash.NewFaker(), block, state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
 	require.ErrorIs(t, err, readErr)
 	require.Nil(t, res)
-}
-
-type contractReader struct {
-	*state.NoopReader
-	contract accounts.Address
-	code     []byte
-}
-
-func (r contractReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(1_000_000)
-	if addr == r.contract {
-		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(r.code))
-	}
-	return &acc, nil
-}
-
-func (r contractReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
-	if addr == r.contract {
-		return r.code, nil
-	}
-	return nil, nil
 }

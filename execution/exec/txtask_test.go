@@ -761,32 +761,13 @@ func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
 func TestHistoricalTraceFailsOnReadError(t *testing.T) {
 	logger := log.New()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-	contract := common.HexToAddress("0x000000000000000000000000000000000000c0de")
-	code := []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)}
-	require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
-		domains, err := execctx.NewSharedDomains(t.Context(), tx, logger)
-		if err != nil {
-			return err
-		}
-		defer domains.Close()
-		acc := accounts.NewAccount()
-		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-		putter := domains.AsPutDel(tx)
-		if err := putter.DomainPut(kv.CodeDomain, contract[:], code, 0, nil); err != nil {
-			return err
-		}
-		if err := putter.DomainPut(kv.AccountsDomain, contract[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
-			return err
-		}
-		return domains.Flush(t.Context(), tx)
-	}))
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
 	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: ethash.NewFaker()}
 	header := &types.Header{Number: *uint256.NewInt(3), GasLimit: 10_000_000}
 	for _, want := range []error{nil, errors.New("header read failed")} {
-		txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &contract, GasLimit: 100_000}}
+		txn := types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)})
 		txn.SetSender(accounts.InternAddress(common.HexToAddress("0xaa")))
 		getHash := func(uint64) (common.Hash, error) { return common.Hash{}, want }
 		task := &TxTask{BlockContext: &BlockContext{
