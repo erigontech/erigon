@@ -23,13 +23,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -298,18 +299,13 @@ func (b valueFastJSON) MarshalFastJSONTo(w *jsonstream.Stream) error {
 	return nil
 }
 
-func TestNotifyUsesFastJSON(t *testing.T) {
-	t.Parallel()
-
-	for payload, want := range map[any]string{streamedPayload{}: `"0xab"`, (*valueFastJSON)(nil): "null", &valueFastJSON{data: []byte{0xab}}: `"0xab"`} {
-		n := &RemoteNotifier{sub: &Subscription{ID: "0x1"}}
-		if err := n.Notify("0x1", payload); err != nil {
-			t.Fatal(err)
-		}
-		if len(n.buffer) != 1 || string(n.buffer[0]) != want {
-			t.Fatalf("%T: want %s, got %#v", payload, want, n.buffer)
-		}
-	}
+// newActiveNotifier returns a notifier of subscription 0x9a whose ID the client already has.
+func newActiveNotifier(conn jsonWriter, namespace string) *RemoteNotifier {
+	n := newRemoteNotifier(&handler{conn: conn}, namespace)
+	n.prefix = notificationPrefix(namespace, "0x9a")
+	n.sub = &Subscription{ID: "0x9a"}
+	n.activate()
+	return n
 }
 
 type wireOnly struct{ v int }
@@ -343,8 +339,8 @@ func TestNotificationMatchesMarshalledMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := &captureWriter{}
-		n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix(namespace, "0x9a"), activated: true}
-		if err := n.send(result); err != nil {
+		n := newActiveNotifier(w, namespace)
+		if err := n.Notify("0x9a", result); err != nil {
 			t.Fatal(err)
 		}
 		if got := w.got; !bytes.Equal(got, want) {
@@ -360,9 +356,9 @@ type emptyStreamed struct{}
 func (emptyStreamed) MarshalFastJSONTo(*jsonstream.Stream) error { return nil }
 
 func TestNotifyStreamsTheNotification(t *testing.T) {
-	for payload, result := range map[any]string{streamedPayload{}: `"0xab"`, 7: `7`, (*valueFastJSON)(nil): `null`, emptyStreamed{}: `null`, common.Hash{0xab}: `"0xab00000000000000000000000000000000000000000000000000000000000000"`} {
+	for payload, result := range map[any]string{streamedPayload{}: `"0xab"`, 7: `7`, (*valueFastJSON)(nil): `null`, &valueFastJSON{data: []byte{0xab}}: `"0xab"`, emptyStreamed{}: `null`, common.Hash{0xab}: `"0xab00000000000000000000000000000000000000000000000000000000000000"`} {
 		w := &captureWriter{}
-		n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}, activated: true}
+		n := newActiveNotifier(w, "eth")
 		if err := n.Notify("0x9a", payload); err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +371,7 @@ func TestNotifyStreamsTheNotification(t *testing.T) {
 // A pending-tx hash is sent to every subscriber, so it must not go through reflection:
 // only the any box and the envelope's rawResponse box may allocate.
 func TestNotifyHashSkipsReflection(t *testing.T) {
-	n := &RemoteNotifier{h: &handler{conn: discardWriter{}}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}, activated: true}
+	n := newActiveNotifier(discardWriter{}, "eth")
 	h := common.Hash{0xab}
 	allocs := testing.AllocsPerRun(100, func() {
 		if err := n.Notify("0x9a", h); err != nil {
@@ -384,21 +380,6 @@ func TestNotifyHashSkipsReflection(t *testing.T) {
 	})
 	if !race.Enabled && allocs > 2 { // the race detector allocates inside sync.Pool
 		t.Fatalf("Notify(hash) allocates %.0f times, want at most 2", allocs)
-	}
-}
-
-// A notification buffered before activation carries a result too.
-func TestBufferedNotificationOfEmptyMarshallerCarriesNull(t *testing.T) {
-	w := &captureWriter{}
-	n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}}
-	if err := n.Notify("0x9a", emptyStreamed{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.activate(); err != nil {
-		t.Fatal(err)
-	}
-	if want := `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x9a","result":null}}`; string(w.got) != want {
-		t.Fatalf("notification = %s, want %s", w.got, want)
 	}
 }
 
@@ -419,13 +400,20 @@ func (discardWriter) WriteJSON(context.Context, any) error { return nil }
 func (discardWriter) closed() <-chan any                   { return nil }
 func (discardWriter) remoteAddr() string                   { return "" }
 
+type encodedPayload []byte
+
+func (p encodedPayload) MarshalFastJSONTo(w *jsonstream.Stream) error {
+	w.WriteRawBytes(p)
+	return nil
+}
+
 // Every subscriber gets the same encoded result, so wrapping it for one subscriber must not
 // allocate its size: at 2000 subscribers a block's receipts would be allocated 2000 times.
 func TestNotifySendDoesNotAllocateResult(t *testing.T) {
-	result := json.RawMessage(`"` + strings.Repeat("x", 160*1024) + `"`)
-	n := &RemoteNotifier{h: &handler{conn: discardWriter{}}, prefix: notificationPrefix("eth", "0x9a"), activated: true}
+	result := encodedPayload(`"` + strings.Repeat("x", 160*1024) + `"`)
+	n := newActiveNotifier(discardWriter{}, "eth")
 	send := func() {
-		if err := n.send(result); err != nil {
+		if err := n.Notify("0x9a", result); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -637,20 +625,104 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 	}
 }
 
-type failingWriter struct {
-	discardWriter
-	err error
+// eventsService sends count notifications to each subscriber and counts those Notify took.
+type eventsService struct {
+	count    int
+	notified atomic.Int64
 }
 
-func (w failingWriter) WriteJSON(context.Context, any) error { return w.err }
+func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return nil, ErrNotificationsUnsupported
+	}
+	sub := notifier.CreateSubscription()
+	go func() {
+		_ = CoalesceNotifications(notifier, func() {
+			for i := range s.count {
+				if notifier.Notify(sub.ID, i) != nil {
+					return
+				}
+				s.notified.Add(1)
+			}
+		})
+	}()
+	return sub, nil
+}
 
-func TestFailedActivateStopsBuffering(t *testing.T) {
+func serveEvents(t *testing.T, count int, wrap func(net.Conn) Conn) (*eventsService, net.Conn) {
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	server := newTestServer(logger)
+	service := &eventsService{count: count}
+	require.NoError(t, server.RegisterName("events", service))
+	clientConn, serverConn := net.Pipe()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		server.ServeCodec(NewCodec(wrap(serverConn)))
+	}()
+	t.Cleanup(func() {
+		clientConn.Close()
+		<-served
+	})
+	return service, clientConn
+}
+
+const (
+	subscribeEvents = `{"jsonrpc":"2.0","id":1,"method":"events_subscribe","params":["events"]}`
+	sleepOneMinute  = `{"jsonrpc":"2.0","id":2,"method":"test_sleep","params":[60000000000]}`
+)
+
+// Until the client has its subscription ID, events must wait at their source, whose queue is
+// bounded, and not pile up in the notifier.
+func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 	t.Parallel()
-	want := errors.New("write timeout")
-	n := &RemoteNotifier{h: &handler{conn: failingWriter{err: want}}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}}
+	for name, request := range map[string]string{
+		"client does not read the answer": subscribeEvents,
+		"slow call in the same batch":     "[" + subscribeEvents + "," + sleepOneMinute + "]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const count = 100
+				service, conn := serveEvents(t, count, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte(request))
+				require.NoError(t, err)
 
-	require.NoError(t, n.Notify("0x9a", "before activation"))
-	require.ErrorIs(t, n.activate(), want)
-	require.ErrorIs(t, n.Notify("0x9a", "after the failed flush"), want)
-	require.Empty(t, n.buffer)
+				synctest.Wait()
+				require.Zero(t, service.notified.Load(), "notifications accepted before the subscription was answered")
+
+				in := json.NewDecoder(conn)
+				var answer json.RawMessage
+				require.NoError(t, in.Decode(&answer))
+				require.NotContains(t, string(answer), notificationMethodSuffix)
+				for i := range count {
+					var msg jsonrpcMessage
+					require.NoError(t, in.Decode(&msg))
+					var event subscriptionResult
+					require.NoError(t, json.Unmarshal(msg.Params, &event))
+					require.Equal(t, fmt.Sprint(i), string(event.Result))
+				}
+			})
+		})
+	}
+}
+
+// Events that wait for their subscription's answer must not hold back other answers on the connection.
+func TestWaitingNotificationsDoNotHoldOtherAnswers(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		_, conn := serveEvents(t, 1, func(c net.Conn) Conn { return &heldConn{Conn: c} })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+		require.NoError(t, err)
+		synctest.Wait()
+
+		_, err = conn.Write([]byte(`{"jsonrpc":"2.0","id":3,"method":"rpc_modules"}`))
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		var msg jsonrpcMessage
+		require.NoError(t, json.NewDecoder(conn).Decode(&msg))
+		require.Equal(t, "3", string(msg.ID))
+	})
 }

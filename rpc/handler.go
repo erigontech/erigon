@@ -280,9 +280,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 		h.addSubscriptions(cp.notifiers)
 		h.sendBatchAnswers(cp.ctx, answersWithNils)
 		for _, n := range cp.notifiers {
-			if err := n.activate(); err != nil {
-				h.log().Debug("Failed to activate RPC notifier", "err", err)
-			}
+			n.activate()
 		}
 	}, done)
 }
@@ -362,9 +360,7 @@ func (h *handler) handleMsg(msg *jsonrpcMessage, stream *jsonstream.Stream, done
 			}
 		}
 		for _, n := range cp.notifiers {
-			if err := n.activate(); err != nil {
-				h.log().Debug("Failed to activate RPC notifier", "err", err)
-			}
+			n.activate()
 		}
 	}, done)
 }
@@ -749,7 +745,7 @@ func (h *handler) handleSubscribe(cp *callProc, msg *jsonrpcMessage, stream *jso
 		return msg.errorResponse(&CustomError{Code: ErrCodeServerOverloaded, Message: reason}), nil
 	}
 	// Install notifier in context so the subscription handler can find it.
-	n := &RemoteNotifier{h: h, namespace: namespace}
+	n := newRemoteNotifier(h, namespace)
 	ctx := ContextWithNotifier(cp.ctx, n)
 	answer, answered := h.runMethod(ctx, msg, callb, args, stream)
 	if n.takeSubscription() == nil {
