@@ -3,7 +3,7 @@
 # changes CI, agent instructions or security files, and remove its workflow runs
 # that wait for approval. Reads the pull request only through the API.
 #
-# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP, GITHUB_OUTPUT
+# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY
 # Test: bash .github/workflows/scripts/protected-paths.test.sh
 set -euo pipefail
 
@@ -59,20 +59,35 @@ fi
 # A failed state lookup or close must not leave workflow runs waiting for approval.
 failed=0
 state=unknown
+locked=unknown
 if pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.locked)"'); then
   read -r state locked <<<"$pr_state"
-  if [ "$locked" != true ]; then
-    gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved \
-      || { echo "::error::could not lock pull request $PR"; failed=1; }
-  fi
-  if [ "$state" = open ]; then
-    gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null \
-      || { echo "::error::could not close pull request $PR"; failed=1; }
-  fi
 else
   echo "::error::could not read pull request $PR"
   failed=1
 fi
+# Both operations are safe to attempt even when the state is unknown.
+if [ "$locked" != true ]; then
+  gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved \
+    || { echo "::error::could not lock pull request $PR"; failed=1; }
+fi
+if [ "$state" != closed ]; then
+  gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null \
+    || { echo "::error::could not close pull request $PR"; failed=1; }
+fi
+if [ "$state" = open ]; then
+  gh pr comment "$PR" --repo "$REPO" --body \
+    "This pull request triggered the protected paths policy. Please submit a new pull request without changes to protected files, or ask a maintainer to review the change first." >/dev/null \
+    || echo "::warning::Could not explain the protected paths policy on pull request $PR"
+fi
+
+# Filenames are untrusted. Keep them out of workflow commands and notifications.
+{
+  echo '### Protected paths'
+  echo '<pre>'
+  jq -Rr '.[0:256] | @html | gsub("@"; "&#64;")' "$tmp/hits.txt"
+  echo '</pre>'
+} >>"$GITHUB_STEP_SUMMARY" || echo "::warning::Could not write protected paths summary"
 
 # GitHub creates runs asynchronously, so runs of earlier events, such as this one
 # or a comment just before the lock, can appear a little later.

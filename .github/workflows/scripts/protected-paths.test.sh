@@ -62,6 +62,7 @@ case "$*" in
       jq -c --arg sha "$sha" --arg event "$event" '.workflow_runs |= map(select(
         ($sha == "" or .head_sha == $sha) and ($event == "" or .event == $event)))' "$page"
     done ;;
+  *"pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; true ;;
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
   *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
   *"/force-cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
@@ -90,9 +91,10 @@ run_case() {
   : >"$log"
   out=$(env PATH="$work/bin:$PATH" WORK="$work" GH_LOG="$log" RUNNER_TEMP="$(mktemp -d "$work/tmp.XXXX")" \
     REPO=erigontech/erigon PR=7 AUTHOR=someone BASE_SHA=base HEAD_SHA=head HEAD_REPO_ID=42 \
-    GITHUB_OUTPUT="$log" FAKE_PERM=read FAKE_STATE=open FAKE_FILES="$files" \
+    GITHUB_STEP_SUMMARY="$log.summary" GITHUB_OUTPUT="$log" FAKE_PERM=read FAKE_STATE=open FAKE_FILES="$files" \
     "$@" bash "$script" 2>&1)
   rc=$?
+  printf '%s\n' "$out" >"$log.stdout"
   closed=$(grep -c -- '-X PATCH repos/erigontech/erigon/pulls/7 -f state=closed' "$log")
   runs=$(grep -oE -- '-X (DELETE|POST) repos/[^ ]*runs/[0-9]+(/[a-z-]+)?' "$log" \
     | sed -E 's#^-X DELETE .*runs/([0-9]+)$#\1:delete#; s#^-X POST .*runs/([0-9]+)/#\1:#' | tr '\n' ' ' | sed 's/ $//')
@@ -124,7 +126,7 @@ expect_not "no protected path" '/lock'
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
 expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^notify=true$'
-expect_not "workflow change" 'pr comment'
+expect "workflow change" 'pr comment'
 expect_not "author with write access" '^notify='
 expect_not "no protected path" '^notify='
 expect "workflow change" '^gh api -X PUT repos/erigontech/erigon/issues/7/lock -f lock_reason=resolved$'
@@ -148,13 +150,15 @@ done
 run_case "rename out of a protected path" 0 1 "$closes" 'tools/x.yml\t.github/workflows/x.yml\n'
 run_case "symlink named like a protected directory" 0 1 "$closes" '.vscode\neditor/settings.json\n'
 run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak\nfoo/CODEOWNERS.txt\ndocs/SECURITY.md\nsub/.gitmodules\n.githubx/y\n.vscode-old/a\n'
-run_case "path that sanitizing would empty" 0 1 "$closes" "$(printf '%0200d' 0 | tr 0 '`')/AGENTS.md\n"
 run_case "300 files, the compare limit" 0 1 "$closes" "$(for i in $(seq 1 300); do printf 'cl/f%d.go\\n' "$i"; done)"
 
 run_case "compare API failure" 1 0 "" '' FAKE_COMPARE_FAIL=1
-run_case "state API failure" 1 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
+run_case "state API failure" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
 run_case "close failure" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CLOSE_FAIL=1
-expect_not "close failure" 'pr comment'
+expect "state API failure" '/issues/7/lock'
+run_case "comment failure" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
+expect "comment failure" 'pr comment'
+expect "comment failure" '^notify=true$'
 run_case "runs listing failure" 1 1 "" '.github/workflows/probe.yml\n' FAKE_RUNS_FAIL=1
 run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
 run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
@@ -167,8 +171,55 @@ run_case "already closed and locked" 0 0 "$closes" '.github/workflows/probe.yml\
 expect_not "already closed and locked" '/lock'
 expect_not "already closed: only cleanup" '^notify='
 expect_not "already closed and locked" '^notify='
-run_case "untrusted path" 0 1 "$closes" '.github/@everyone.yml\n'
-expect_not "untrusted path" '@everyone'
+run_case "untrusted path" 0 1 "$closes" '.github/<tag>@everyone.yml\n'
+log=$(logfile "untrusted path")
+if grep -qF '.github/&lt;tag&gt;' "$log.summary" && ! grep -Eq '<tag>|@everyone' "$log" "$log.stdout" "$log.summary"; then
+  ok "only escaped paths reach the summary"
+else
+  not_ok "untrusted path handling"
+fi
+
+# Run the actual workflow step against a fake sender, with no network access.
+awk '/- name: Send protected paths notification/{step=1; next}
+     /^      - /{step=0}
+     step && /run: \|/{body=1; next}
+     step && body{sub(/^          /,""); print}' "$workflow" >"$work/notify.sh"
+cat >"$work/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -d) printf '%s' "$2" >"$WORK/payload"; shift ;;
+    https://*) echo "$1" >"$WORK/url" ;;
+  esac
+  shift
+done
+exit "$CURL_EXIT"
+EOF
+chmod +x "$work/bin/curl"
+notify() {
+  : >"$work/url"
+  : >"$work/payload"
+  PATH="$work/bin:$PATH" WORK="$work" PR_URL=https://example.invalid/pr RUN_URL=https://example.invalid/run \
+    STATUS="$1" DISCORD_WEBHOOK="$2" CURL_EXIT="$3" bash -e "$work/notify.sh"
+}
+for status in success failure; do
+  url=https://example.invalid/send
+  expected="$url?wait=true"
+  title="closed and locked"
+  if [ "$status" = failure ]; then
+    url="$url?thread_id=1&wait=false"
+    expected="https://example.invalid/send?thread_id=1&wait=true"
+    title="check failed"
+  fi
+  if notify "$status" "$url" 0 && [ "$(cat "$work/url")" = "$expected" ] &&
+      jq -e --arg title "$title" '.content | contains($title) and endswith("\nPull request: https://example.invalid/pr\nRun: https://example.invalid/run")' "$work/payload" >/dev/null; then
+    ok "notification: $status"
+  else
+    not_ok "notification: $status"
+  fi
+done
+if notify success "" 1 >/dev/null && [ ! -s "$work/url" ]; then ok "missing webhook"; else not_ok "missing webhook"; fi
+if notify success https://example.invalid/send 1 >/dev/null; then not_ok "send failure"; else ok "send failure"; fi
 
 # The workflow must run with a base-branch token on each pull request event type
 # that can start runs of a closed pull request, and only for pull requests from forks.
@@ -192,7 +243,7 @@ fi
 
 # Every input of the script, except runner-provided variables, comes from the step env.
 inputs=$(sed -n '/^# Inputs (env):/,/^# Test:/p' "$script" | sed -e '$d' -e 's/^# Inputs (env)://' -e 's/^#//' \
-  | tr ', ' '\n\n' | grep -E '^[A-Z][A-Z_]*$' | grep -Ev '^(RUNNER_TEMP|GITHUB_OUTPUT)$')
+  | tr ', ' '\n' | grep -E '^[A-Z][A-Z_]*$' | grep -Ev '^(RUNNER_TEMP|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY)$')
 for var in $inputs; do
   if grep -qE "^ +$var: " "$workflow"; then ok "workflow: sets $var"; else not_ok "workflow: does not set $var"; fi
 done

@@ -46,12 +46,12 @@ jobs:
       - name: Send protected paths notification
         if: failure() || steps.protect.outputs.notify == 'true'
         env:
-          NOTIFICATION_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           STATUS: ${{ job.status }}
         run: |
-          if [ -z "${NOTIFICATION_WEBHOOK:-}" ]; then
+          if [ -z "${DISCORD_WEBHOOK:-}" ]; then
             echo "::warning::Notification service not configured. Skipping alert."
             exit 0
           fi
@@ -62,5 +62,9 @@ jobs:
           fi
           printf -v msg '%s\nPull request: %s\nRun: %s' "$title" "$PR_URL" "$RUN_URL"
           payload=$(jq -n --arg content "$msg" '{content: $content}')
-          curl -sf --max-time 10 -o /dev/null -H "Content-Type: application/json" -d "$payload" "$NOTIFICATION_WEBHOOK" \
+          # Request confirmation that the service saved the message.
+          webhook=$(jq -rn '
+            env.DISCORD_WEBHOOK | split("?") | .[0] + "?" + (((.[1] // "") | split("&")
+              | map(select(length > 0 and (startswith("wait=") | not)))) + ["wait=true"] | join("&"))')
+          curl -sf --max-time 10 -o /dev/null -H "Content-Type: application/json" -d "$payload" "$webhook" \
             || { echo "::error::Could not send protected paths notification."; exit 1; }
