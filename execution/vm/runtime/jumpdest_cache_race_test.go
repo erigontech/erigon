@@ -142,6 +142,9 @@ func TestJumpDestCacheMismatchedCodeHash(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			owner, running := jumpdestCodes()
+			// A first run of the owner code leaves a cache marker, so the mismatched run is a second miss,
+			// the one that checks the code against its hash.
+			require.NoError(t, callCode(t, chain.TestChainOsakaConfig, callee, owner.Bytes))
 			vmap := state.NewVersionMap(nil)
 			deployVersioned(vmap, callee, accounts.Code{Hash: owner.Hash, Bytes: running.Bytes}, state.Version{TxIndex: 0})
 			ts := state.NewWithVersionMap(state.NewNoopReader(), vmap).WithTxContext(1, 1)

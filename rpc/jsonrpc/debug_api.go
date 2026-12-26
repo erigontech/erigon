@@ -84,6 +84,7 @@ type PrivateDebugAPI interface {
 	GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
 	GetBadBlocks(ctx context.Context) ([]map[string]any, error)
 	GetRawTransaction(ctx context.Context, hash common.Hash) (hexutil.Bytes, error)
+	GetRawTransactions(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
 	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
 	SetHead(ctx context.Context, number hexutil.Uint64) error
@@ -890,6 +891,52 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	var buf bytes.Buffer
 	err = txn.MarshalBinary(&buf)
 	return buf.Bytes(), err
+}
+
+// GetRawTransactions implements debug_getRawTransactions - returns the EIP-2718 binary-encoded transactions of a block
+func (api *DebugAPIImpl) GetRawTransactions(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ []hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if blockNrOrHash.IsPending() {
+		if api.pendingBlock() != nil {
+			return nil, nil
+		}
+	}
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	n, h, _, err := rpchelper.GetBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	if err != nil {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	err = api.BaseAPI.checkPruneBlocks(ctx, tx, n)
+	if err != nil {
+		return nil, err
+	}
+
+	block, err := api.blockWithSenders(ctx, tx, h, n)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return nil, nil
+	}
+	txs := block.Transactions()
+	result := make([]hexutil.Bytes, len(txs))
+	var buf bytes.Buffer
+	for i, txn := range txs {
+		buf.Reset()
+		if err := txn.MarshalBinary(&buf); err != nil {
+			return nil, err
+		}
+		result[i] = bytes.Clone(buf.Bytes())
+	}
+	return result, nil
 }
 
 // poolRawTransaction returns the encoded pool transaction with this hash, or nil

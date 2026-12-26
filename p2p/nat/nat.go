@@ -26,6 +26,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -101,7 +102,11 @@ func Parse(spec string) (Interface, error) {
 }
 
 const (
-	mapTimeout = 10 * time.Minute
+	mapTimeout       = 10 * time.Minute
+	mapRetryInterval = 30 * time.Second
+
+	minDiscoveryBackoff = time.Minute
+	maxDiscoveryBackoff = time.Hour
 )
 
 // Map adds a port mapping on m and keeps it alive until c is closed.
@@ -120,11 +125,21 @@ func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, 
 			logger1.Debug("Couldn't delete port mapping", "err", err)
 		}
 	}()
-	if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-		logger1.Debug("Couldn't add port mapping", "err", err)
-	} else {
-		logger1.Info("Mapped network port")
+	mapped, retry := false, mapRetryInterval
+	addMapping := func() {
+		if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
+			logger1.Debug("Couldn't add port mapping", "err", err)
+			refresh.Reset(retry)
+			mapped, retry = false, min(2*retry, mapTimeout)
+			return
+		}
+		if !mapped {
+			logger1.Info("Mapped network port")
+		}
+		refresh.Reset(mapTimeout)
+		mapped, retry = true, mapRetryInterval
 	}
+	addMapping()
 	for {
 		select {
 		case _, ok := <-c:
@@ -133,10 +148,7 @@ func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, 
 			}
 		case <-refresh.C:
 			logger1.Trace("Refreshing port mapping")
-			if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-				logger1.Debug("Couldn't add port mapping", "err", err)
-			}
-			refresh.Reset(mapTimeout)
+			addMapping()
 		}
 	}
 }
@@ -184,25 +196,30 @@ func UPnP() Interface {
 // address is nil, PMP will attempt to auto-discover the router.
 func PMP(gateway net.IP) Interface {
 	if gateway != nil {
-		return &pmp{gw: gateway, c: natpmp.NewClient(gateway)}
+		return &pmp{gw: gateway, c: natpmp.NewClientWithTimeout(gateway, pmpRequestTimeout)}
 	}
 	return startautodisc("NAT-PMP", discoverPMP)
 }
 
 // autodisc represents a port mapping mechanism that is still being
-// auto-discovered. Calls to the Interface methods on this type will
-// wait until the discovery is done and then call the method on the
-// discovered mechanism.
+// auto-discovered.
 //
 // This type is useful because discovery can take a while but we
 // want return an Interface value from UPnP, PMP and Auto immediately.
 type autodisc struct {
 	what string // type of interface being autodiscovered
-	once sync.Once
 	doit func() Interface
 
-	mu    sync.Mutex
-	found Interface
+	found atomic.Pointer[discoveredDevice]
+
+	discoveryMu sync.Mutex
+	retryAt     time.Time
+	backoff     time.Duration
+}
+
+type discoveredDevice struct {
+	Interface
+	failed atomic.Bool
 }
 
 func startautodisc(what string, doit func() Interface) Interface {
@@ -211,17 +228,21 @@ func startautodisc(what string, doit func() Interface) Interface {
 }
 
 func (n *autodisc) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) error {
-	if err := n.wait(); err != nil {
+	found, err := n.discover()
+	if err != nil {
 		return err
 	}
-	return n.found.AddMapping(protocol, extport, intport, name, lifetime)
+	err = found.AddMapping(protocol, extport, intport, name, lifetime)
+	found.failed.Store(err != nil)
+	return err
 }
 
 func (n *autodisc) DeleteMapping(protocol string, extport, intport int) error {
-	if err := n.wait(); err != nil {
-		return err
+	found := n.found.Load()
+	if found == nil {
+		return n.notFound()
 	}
-	return n.found.DeleteMapping(protocol, extport, intport)
+	return found.DeleteMapping(protocol, extport, intport)
 }
 
 func (n *autodisc) SupportsMapping() bool {
@@ -229,30 +250,44 @@ func (n *autodisc) SupportsMapping() bool {
 }
 
 func (n *autodisc) ExternalIP() (net.IP, error) {
-	if err := n.wait(); err != nil {
+	found, err := n.discover()
+	if err != nil {
 		return nil, err
 	}
-	return n.found.ExternalIP()
+	return found.ExternalIP()
 }
 
 func (n *autodisc) String() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.found == nil {
-		return n.what
+	if found := n.found.Load(); found != nil {
+		return found.String()
 	}
-	return n.found.String()
+	return n.what
 }
 
-// wait blocks until auto-discovery has been performed.
-func (n *autodisc) wait() error {
-	n.once.Do(func() {
-		n.mu.Lock()
-		n.found = n.doit()
-		n.mu.Unlock()
-	})
-	if n.found == nil {
-		return fmt.Errorf("no %s router discovered", n.what)
+func (n *autodisc) discover() (*discoveredDevice, error) {
+	if found := n.found.Load(); found != nil && !found.failed.Load() {
+		return found, nil
 	}
-	return nil
+	n.discoveryMu.Lock()
+	defer n.discoveryMu.Unlock()
+	found := n.found.Load()
+	if (found == nil || found.failed.Load()) && !time.Now().Before(n.retryAt) {
+		if time.Since(n.retryAt) > maxDiscoveryBackoff {
+			n.backoff = 0
+		}
+		if device := n.doit(); device != nil {
+			found = &discoveredDevice{Interface: device}
+			n.found.Store(found)
+		}
+		n.backoff = min(max(2*n.backoff, minDiscoveryBackoff), maxDiscoveryBackoff)
+		n.retryAt = time.Now().Add(n.backoff)
+	}
+	if found == nil {
+		return nil, n.notFound()
+	}
+	return found, nil
+}
+
+func (n *autodisc) notFound() error {
+	return fmt.Errorf("no %s router discovered", n.what)
 }

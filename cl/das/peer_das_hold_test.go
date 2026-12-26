@@ -140,18 +140,20 @@ func TestBlobRecoveryFindsCompleteMatrixWhenColumnsArriveDuringTheHold(t *testin
 
 // The deadline of the recovery caps the hold.
 func TestBlobRecoveryHoldEndsAtTheRecoveryDeadline(t *testing.T) {
-	g := startGossipRecoveryWithBlobs(t, false, holdBlobs)
-	g.queueForColumnSync(time.Now().Add(firstAttemptAhead))
-	fuluDeadline := time.Duration(clparams.MainnetBeaconConfig.SecondsPerSlot) * time.Second / 4
-	deadline := time.Now().Add(600 * time.Millisecond)
-	g.slotStart.Store(deadline.Add(-fuluDeadline).UnixNano())
+	synctest.Test(t, func(t *testing.T) {
+		g := startGossipRecoveryWithBlobs(t, false, holdBlobs)
+		g.queueForColumnSync(time.Now().Add(firstAttemptAhead))
+		fuluDeadline := time.Duration(clparams.MainnetBeaconConfig.SecondsPerSlot) * time.Second / 4
+		deadline := time.Now().Add(600 * time.Millisecond)
+		g.slotStart.Store(deadline.Add(-fuluDeadline).UnixNano())
 
-	g.schedule(t)
-	started := g.awaitFirstRead(t)
+		g.schedule(t)
+		started := g.awaitFirstRead(t)
 
-	require.False(t, started.Before(deadline), "the worker read columns before the deadline")
-	require.Less(t, started.Sub(deadline), startSlack)
-	g.awaitHoldStart(t)
+		require.False(t, started.Before(deadline), "the worker read columns before the deadline")
+		require.Less(t, started.Sub(deadline), startSlack)
+		g.awaitHoldStart(t)
+	})
 }
 
 // A column stored during the hold does not start a second hold.
@@ -218,7 +220,7 @@ func (b *slowCommitmentsBlock) GetBlobKzgCommitments() *solid.ListSSZ[*cltypes.K
 
 // Unless every condition holds, the recovery starts after the quiet period and leaves the deferred column sync alone.
 func TestBlobRecoveryDoesNotHoldWithoutTheConditions(t *testing.T) {
-	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{ArchiveBlobs: true} }
+	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{Retention: archiveBlobsRetention} }
 	for _, tc := range []struct {
 		name      string
 		blobs     int
@@ -283,7 +285,7 @@ func TestBlobRecoveryWaitIsRestartedByStoredColumnsForARootThatCanHold(t *testin
 // A queued root that cannot hold keeps the quiet period of the first column: an archive node never holds, and neither
 // does a block with fewer than 9 blobs.
 func TestBlobRecoveryWaitIsNotRestartedByStoredColumnsOfAQueuedRootThatCannotHold(t *testing.T) {
-	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{ArchiveBlobs: true} }
+	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{Retention: archiveBlobsRetention} }
 	for _, tc := range []struct {
 		name      string
 		blobs     int
