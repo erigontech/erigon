@@ -130,6 +130,7 @@ type forkGraphDisk struct {
 	// recorded here, so the block-keyed pruning below never reaches it. Roots
 	// marked with no header to take a slot from are stored as slotUnknown.
 	badBlocks           sync.Map // common.Hash -> badBlock
+	badBlocksMu         sync.Mutex
 	unavailablePayloads sync.Map
 	acceptedPayloads    sync.Map
 	childrenMu          sync.RWMutex
@@ -649,12 +650,44 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	if header, ok := f.GetHeader(blockRoot); ok {
 		slot = header.Slot
 	}
-	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot)})
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot), payloadInvalidated: true})
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	_, invalid := f.badBlocks.Load(blockRoot)
 	return invalid
+}
+
+func (f *forkGraphDisk) markFailedTransition(blockRoot common.Hash, slot uint64) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true, payloadInvalidated: f.payloadInvalidated(blockRoot)})
+}
+
+func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	value, ok := f.badBlocks.Load(blockRoot)
+	if !ok {
+		return
+	}
+	bad := value.(badBlock)
+	if !bad.failedTransition {
+		return
+	}
+	if !bad.payloadInvalidated {
+		f.badBlocks.Delete(blockRoot)
+		return
+	}
+	bad.failedTransition = false
+	f.badBlocks.Store(blockRoot, bad)
+}
+
+func (f *forkGraphDisk) payloadInvalidated(blockRoot common.Hash) bool {
+	bad, ok := f.badBlocks.Load(blockRoot)
+	return ok && bad.(badBlock).payloadInvalidated
 }
 
 func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
@@ -663,13 +696,9 @@ func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
 }
 
 // IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
-// (a bad block with an unknown slot is only ever stored for an invalidated payload).
 func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {
-	if bad, ok := f.badBlocks.Load(blockRoot); ok && bad.(badBlock).slot == slotUnknown {
-		return true
-	}
 	verified, _ := f.PayloadAccepted(blockRoot)
-	return verified
+	return verified || f.payloadInvalidated(blockRoot)
 }
 
 func (f *forkGraphDisk) MarkPayloadUnavailable(blockRoot common.Hash) {
@@ -737,7 +766,8 @@ type badBlock struct {
 	slot uint64
 	// failedTransition is false for a block that is bad only because the EL rejected its payload, or because it is below
 	// the anchor or the pruned boundary.
-	failedTransition bool
+	failedTransition   bool
+	payloadInvalidated bool
 }
 
 // slotUnknown marks a bad block with no header to take a slot from, so no prune

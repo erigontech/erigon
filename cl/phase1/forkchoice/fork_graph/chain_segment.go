@@ -322,7 +322,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 	if s.transitionErr != nil {
 		f.blocks.Delete(s.blockRoot)
 		if !errors.Is(s.transitionErr, eth2.ErrInvalidBlockSignature) {
-			f.badBlocks.Store(s.blockRoot, badBlock{slot: block.Slot, failedTransition: true})
+			f.markFailedTransition(s.blockRoot, block.Slot)
 		}
 		return nil, InvalidBlock, s.transitionErr
 	}
@@ -364,6 +364,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 
 	f.lifecycleMu.Lock()
 	f.headers.Store(s.blockRoot, header)
+	f.clearFailedTransition(s.blockRoot)
 	f.addValidatedChild(block.ParentRoot, s.blockRoot, block.Slot)
 	f.currentJustifiedCheckpoints.Store(s.blockRoot, currentJustified)
 	f.finalizedCheckpoints.Store(s.blockRoot, finalized)
