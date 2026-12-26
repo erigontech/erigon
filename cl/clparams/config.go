@@ -1181,7 +1181,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkVersion:     0x07000000,
 	GloasForkEpoch:       math.MaxUint64,
 
-	AttesterSlashingsDisabledEpoch: 501248,
+	AttesterSlashingsDisabledEpoch: math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1300,6 +1300,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 501248
 	cfg.GloasForkEpoch = 505600
 	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
 		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
@@ -1387,7 +1388,6 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 // https://github.com/ethereum/consensus-specs/tree/dev/presets/minimal
 func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	cfg.PresetBase = "minimal"
-	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 
 	// Phase0 preset differences
 	cfg.SecondsPerSlot = 6
@@ -1531,7 +1531,6 @@ func hoodiConfig() BeaconChainConfig {
 
 func bloatnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
-	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.ConfigName = "testnet"
 	cfg.MinGenesisActiveValidatorCount = 500
 	cfg.MinGenesisTime = 1771423200 // 2026-Feb-19 02:00:00 AM UTC
@@ -1589,7 +1588,6 @@ func bloatnetConfig() BeaconChainConfig {
 
 func gnosisConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
-	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.PresetBase = "gnosis"
 	cfg.MinGenesisTime = 1638968400
 	cfg.MinGenesisActiveValidatorCount = 4096
@@ -1640,7 +1638,6 @@ func gnosisConfig() BeaconChainConfig {
 
 func chiadoConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
-	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.PresetBase = "gnosis"
 	cfg.MaxPendingPartialsPerWithdrawalsSweep = 6
 	cfg.MinGenesisTime = 1665396000

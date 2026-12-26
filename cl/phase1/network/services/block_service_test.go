@@ -2975,17 +2975,18 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 }
 
 func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
+	setFutureSlot := func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+		ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+		ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+		service.ethClock = ethClock
+	}
 	for _, test := range []struct {
 		name       string
 		setup      func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock)
 		wantIgnore string
 	}{
-		{name: "future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
-			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
-			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
-			service.ethClock = ethClock
-		}},
+		{name: "future slot", setup: setFutureSlot},
 		{name: "finalized slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
 			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: child.Block.Slot/service.beaconCfg.SlotsPerEpoch + 1}
 		}},
@@ -3002,10 +3003,7 @@ func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
 			fulu.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 			*child = *fulu
 			fcu.RejectsAttesterSlashingsFn = service.beaconCfg.AttesterSlashingsDisabled
-			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
-			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
-			service.ethClock = ethClock
+			setFutureSlot(service, child, fcu)
 		}},
 		{name: "already seen", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
 			service.seenBlocksCache.Add(blockGossipKey(child), seenBlock{})

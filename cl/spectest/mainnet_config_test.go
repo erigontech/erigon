@@ -53,6 +53,7 @@ func testMainnetConfig(t *testing.T) {
 	builtInBeacon := clparams.MainnetBeaconConfig
 	_, mainnetBeacon := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	builtInBeacon.GasLimitSchedule = mainnetBeacon.GasLimitSchedule
+	builtInBeacon.AttesterSlashingsDisabledEpoch = mainnetBeacon.AttesterSlashingsDisabledEpoch
 	builtInNetwork := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	specBeacon := builtInBeacon
 	specNetwork := builtInNetwork
