@@ -2362,9 +2362,11 @@ func TestPostEthV2BeaconBlocksConsensusBroadcastsBeforeExecutionInvalidation(t *
 	recorder := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks?broadcast_validation=consensus", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/plain")
 	req.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
 	handler.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusAccepted, recorder.Code)
+	require.Empty(t, recorder.Header().Get("Content-Type"))
 	require.Empty(t, recorder.Body.String())
 	require.Equal(t, 1, preflightCalls)
 }
@@ -2420,8 +2422,24 @@ func TestPostEthV1BeaconBlocksDoesNotWaitForFullIntegration(t *testing.T) {
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/blocks", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 
-	_, err = handler.PostEthV1BeaconBlocks(httptest.NewRecorder(), req)
+	requireEmptyOK(t, handler.PostEthV1BeaconBlocks, req)
+}
+
+func requireEmptyOK(t *testing.T, handle beaconhttp.EndpointHandlerFunc[*beaconhttp.BeaconResponse], req *http.Request) {
+	t.Helper()
+	response, err := handle(httptest.NewRecorder(), req)
 	require.NoError(t, err)
+	send := beaconhttp.HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*beaconhttp.BeaconResponse, error) {
+		return response, nil
+	})
+	for _, accept := range []string{"", "application/json", "application/octet-stream", "text/plain", "*/*"} {
+		req.Header.Set("Accept", accept)
+		recorder := httptest.NewRecorder()
+		send(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code, "%q: %s", accept, recorder.Body)
+		require.Empty(t, recorder.Header().Get("Content-Type"), "%q", accept)
+		require.Empty(t, recorder.Body.String(), "%q", accept)
+	}
 }
 
 func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
@@ -3863,9 +3881,39 @@ func TestPublishBlindedBlocksAcceptsEmptyFuluBuilderResponse(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("Eth-Consensus-Version", clparams.FuluVersion.String())
 
-	resp, err := h.publishBlindedBlocks(req, 2)
+	requireEmptyOK(t, h.PostEthV2BlindedBlocks, req)
+}
+
+func TestPublishBlindedBlocksBroadcastsUnblindedBlock(t *testing.T) {
+	_, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	fcu.OnTickFn = func(uint64) {}
+	ctrl := gomock.NewController(t)
+	payload := cltypes.NewEth1Block(clparams.ElectraVersion, h.beaconChainCfg)
+	payload.Extra = solid.NewExtraData()
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
+	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
+	requests := cltypes.NewExecutionRequests(h.beaconChainCfg)
+	builderClient := builder_mock.NewMockBuilderClient(ctrl)
+	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, requests, nil)
+	h.builderClient = builderClient
+	blockService := network_services_mock.NewMockBlockService(ctrl)
+	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, block *cltypes.SignedBeaconBlock) error {
+		require.Same(t, payload.Transactions, block.Block.Body.ExecutionPayload.Transactions)
+		require.Same(t, requests, block.Block.Body.ExecutionRequests)
+		return nil
+	})
+	blockService.EXPECT().CommitGossipReservation(gomock.Any())
+	blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
+	h.blockService = blockService
+	block := cltypes.NewSignedBlindedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion)
+	block.Block.Slot = 1
+	body, err := json.Marshal(block)
 	require.NoError(t, err)
-	require.NotNil(t, resp)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Eth-Consensus-Version", clparams.ElectraVersion.String())
+
+	requireEmptyOK(t, h.PostEthV2BlindedBlocks, req)
 }
 
 func TestPublishBlindedBlocksRejectsMissingPreFuluPayload(t *testing.T) {
