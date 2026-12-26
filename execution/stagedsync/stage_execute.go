@@ -89,8 +89,7 @@ type ExecuteBlockCfg struct {
 	// read only at package init.
 	discardCommitment bool
 
-	workers    *atomic.Pointer[[]*exec.WorkerContext]
-	spareQueue chan chan prefetchItem
+	cache *ExecWorkerCache
 }
 
 // ExecWorkerCache keeps one idle worker set and one 4 MB prefetch queue per node.
@@ -108,8 +107,7 @@ func NewExecWorkerCache() *ExecWorkerCache {
 // built with, so configs that share c must have the same ones.
 func (cfg ExecuteBlockCfg) ShareWorkers(c *ExecWorkerCache) ExecuteBlockCfg {
 	if c != nil {
-		cfg.workers = &c.workers
-		cfg.spareQueue = c.spareQueue
+		cfg.cache = c
 	}
 	return cfg
 }
@@ -152,7 +150,8 @@ func StageExecuteBlocksCfg(
 		syncCfg:           syncCfg,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
-	}.ShareWorkers(NewExecWorkerCache())
+		cache:             NewExecWorkerCache(),
+	}
 }
 
 // ChainConfig returns the chain configuration.

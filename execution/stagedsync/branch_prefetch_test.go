@@ -370,6 +370,14 @@ func TestBranchPrefetcherQueueIsLocalToSynctestBubble(t *testing.T) {
 	}
 }
 
+func TestBranchPrefetcherDoesNotCacheSmallQueue(t *testing.T) {
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 1)
+	p.spareQueue = NewExecWorkerCache().spareQueue
+	p.close()
+	require.Empty(t, p.spareQueue)
+}
+
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
 	spareQueue := make(chan chan prefetchItem, 1)
 	first := newBranchPrefetcher(context.Background(), nil, spareQueue)

@@ -108,6 +108,9 @@ func (p *branchPrefetcher) close() {
 		default:
 			close(p.stop)
 			p.wg.Wait()
+			if cap(p.work) != branchPrefetchQueue {
+				return
+			}
 			select {
 			case p.spareQueue <- p.work:
 			default:
