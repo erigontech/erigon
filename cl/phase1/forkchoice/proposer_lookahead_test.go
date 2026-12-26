@@ -30,15 +30,14 @@ import (
 func TestProposerLookaheadIsServedPerBlock(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
-	cfg := anchor.BeaconConfig()
-	require.Equal(t, blocks[0].Block.Slot/cfg.SlotsPerEpoch, blocks[1].Block.Slot/cfg.SlotsPerEpoch)
+	slotsPerEpoch := anchor.BeaconConfig().SlotsPerEpoch
+	require.Equal(t, blocks[0].Block.Slot/slotsPerEpoch, blocks[1].Block.Slot/slotsPerEpoch)
 
 	want := make(map[common.Hash]solid.Uint64VectorSSZ)
 	for i, block := range blocks[:2] {
-		storeTimeMs := (anchor.GenesisTime() + block.Block.Slot*cfg.SecondsPerSlot) * 1000
+		storeTimeMs := slotStartTimeMs(store, block.Block.Slot)
 		store.OnTick(storeTimeMs)
-		blockRoot, err := block.Block.HashSSZ()
-		require.NoError(t, err)
+		blockRoot := mustRoot(t, block)
 
 		func() {
 			store.mu.Lock()
