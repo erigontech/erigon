@@ -70,14 +70,13 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil {
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
-	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil {
+		logger.Warn("failed to prune data column sidecars", "err", err)
+	}
+	if cfg.caplinConfig.RetentionStored || cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
 			logger.Warn("failed to retire blob snapshots", "err", err)
 		}
-	}
-	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil {
-		logger.Warn("failed to prune data column sidecars", "err", err)
 	}
 	return nil
 }

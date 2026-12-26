@@ -2274,6 +2274,8 @@ Caplin saves changes that keep less history. If the data directory kept the defa
 - You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags.
 - If the data directory has a stored setting, Erigon refuses to start when a nonzero `--caplin.columns-keep-slots` is below what that setting keeps: the stored `--caplin.prune.sidecars` distance, or the column serving window if no distance is stored.
 
+Caplin prunes blob snapshots only if it has a stored retention setting or `--caplin.blobs-archive-from-slot` is above 0. It removes files entirely below the blob retention floor but always keeps the newest file. With `--caplin.prune.sidecars=keep-all` or `--caplin.blobs-no-pruning`, Caplin keeps every blob snapshot file.
+
 The older retention flags still work and print a warning. Erigon will remove them in the next release.
 
 If you have a stored setting, remove `--caplin.columns-keep-slots`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning`. They affect only the current run. To keep more than the stored setting, reset first.
