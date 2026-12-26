@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 const caplinPruneKeepAll = "keep-all"
@@ -40,12 +41,12 @@ func caplinPruneFlagsSet(ctx *cli.Command) bool {
 		ctx.IsSet(CaplinPruneSidecarsFlag.Name) || ctx.IsSet(CaplinPruneStatesFlag.Name)
 }
 
-func caplinRetentionBeaconConfig(ctx *cli.Command, networkID uint64) (*clparams.BeaconChainConfig, error) {
-	if path := ctx.String(CaplinCustomConfigFlag.Name); path != "" {
+func caplinRetentionBeaconConfig(cfg *ethconfig.Config) (*clparams.BeaconChainConfig, error) {
+	if path := cfg.CaplinConfig.CustomConfigPath; path != "" {
 		beaconCfg, _, err := clparams.CustomConfig(path)
 		return &beaconCfg, err
 	}
-	_, beaconCfg := clparams.GetConfigsByNetwork(clparams.NetworkType(networkID))
+	_, beaconCfg := clparams.GetConfigsByNetwork(clparams.NetworkType(cfg.NetworkID))
 	if beaconCfg.SlotsPerEpoch == 0 {
 		return &clparams.MainnetBeaconConfig, nil
 	}
@@ -56,7 +57,7 @@ func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
 	return beaconCfg.SlotsPerEpoch * max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 }
 
-func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRetention, error) {
+func caplinPruneRetention(ctx *cli.Command, cfg *ethconfig.Config) (clparams.CaplinRetention, error) {
 	var retention clparams.CaplinRetention
 	for _, old := range caplinLegacyRetentionFlags {
 		if ctx.IsSet(old) {
@@ -107,7 +108,7 @@ func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRe
 		}
 	}
 	if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
-		sidecars, err := caplinPruneSidecars(ctx, networkID, retention.Blocks)
+		sidecars, err := caplinPruneSidecars(ctx, cfg, retention.Blocks)
 		if err != nil {
 			return retention, err
 		}
@@ -116,7 +117,7 @@ func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRe
 	return retention, nil
 }
 
-func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (clparams.CaplinFloor, error) {
+func caplinPruneSidecars(ctx *cli.Command, cfg *ethconfig.Config, allBlocks bool) (clparams.CaplinFloor, error) {
 	value := ctx.String(CaplinPruneSidecarsFlag.Name)
 	number, fromSlot := strings.CutPrefix(value, "from:")
 	if value == caplinPruneKeepAll || fromSlot {
@@ -134,7 +135,7 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	if fromSlot {
 		return clparams.CaplinFloor{Archive: true, Slot: slot}, nil
 	}
-	beaconCfg, err := caplinRetentionBeaconConfig(ctx, networkID)
+	beaconCfg, err := caplinRetentionBeaconConfig(cfg)
 	if err != nil {
 		return clparams.CaplinFloor{}, err
 	}
@@ -147,7 +148,7 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, retention clparams.CaplinRetention) (string, clparams.CaplinRetention) {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
 	var advised clparams.CaplinRetention
 	var set []string
 	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
@@ -170,10 +171,11 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, rete
 			}
 			return "", advised
 		}
-		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!retention.Sidecars.Archive || retention.Sidecars.Slot > 0)
+		sidecars := cfg.CaplinConfig.Retention.Sidecars
+		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
 		var advice string
 		if !caplinPruneFlagsSet(ctx) {
-			advice, advised = caplinNewRetentionForm(ctx, networkID, retention)
+			advice, advised = caplinNewRetentionForm(ctx, cfg)
 			if wouldDelete {
 				advice += "; --caplin.blobs-no-pruning has no new form"
 			}
@@ -205,8 +207,9 @@ func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
 	}
 }
 
-func caplinNewRetentionForm(ctx *cli.Command, networkID uint64, retention clparams.CaplinRetention) (string, clparams.CaplinRetention) {
-	beaconCfg, err := caplinRetentionBeaconConfig(ctx, networkID)
+func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
+	retention := cfg.CaplinConfig.Retention
+	beaconCfg, err := caplinRetentionBeaconConfig(cfg)
 	if err != nil {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
