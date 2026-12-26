@@ -376,6 +376,15 @@ func TestDump(t *testing.T) {
 	if got != want {
 		t.Fatalf("dump mismatch:\ngot: %s\nwant: %s\n", got, want)
 	}
+
+	views := &codeViewTx{TemporalTx: tx}
+	dump, err := NewDumper(views, rawdbv3.TxNums, 1).IteratorDump(false, false, common.Address{}, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, views.codeViews)
+	for _, v := range views.codeViews {
+		clear(v)
+	}
+	require.Equal(t, []byte{3, 3, 3, 3, 3, 3, 3}, []byte(dump.Accounts[addr2.Value()].Code))
 }
 
 type codeViewTx struct {
@@ -400,36 +409,4 @@ func (tx *codeViewTx) view(name kv.Domain, v []byte) []byte {
 	v = bytes.Clone(v)
 	tx.codeViews = append(tx.codeViews, v)
 	return v
-}
-
-func TestDumpCodeOutlivesTx(t *testing.T) {
-	t.Parallel()
-	_, tx, domains := NewTestRwTx(t)
-	txNum, _, err := domains.SeekCommitment(t.Context(), tx)
-	require.NoError(t, err)
-
-	err = rawdbv3.TxNums.Append(tx, 1, 1)
-	require.NoError(t, err)
-
-	addr := toAddr([]byte{0x01})
-	code := []byte{3, 3, 3, 3, 3, 3, 3}
-
-	seed := New(NewReaderV3(domains.AsGetter(tx)))
-	require.NoError(t, seed.CreateAccount(addr, true))
-	require.NoError(t, seed.SetCode(addr, code, tracing.CodeChangeUnspecified))
-
-	writes, err := seed.FinalizedWrites(&chain.Rules{})
-	require.NoError(t, err)
-	require.NoError(t, ApplyWrites(writes, domains, tx, 0, txNum, false))
-	seed.Close()
-	require.NoError(t, domains.Flush(context.Background(), tx))
-
-	views := &codeViewTx{TemporalTx: tx}
-	dump, err := NewDumper(views, rawdbv3.TxNums, 1).IteratorDump(false, false, common.Address{}, 0)
-	require.NoError(t, err)
-	require.NotEmpty(t, views.codeViews)
-	for _, v := range views.codeViews {
-		clear(v)
-	}
-	require.Equal(t, code, []byte(dump.Accounts[addr.Value()].Code))
 }
