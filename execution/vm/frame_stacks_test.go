@@ -47,5 +47,9 @@ func TestFrameStacksKeepCallerItems(t *testing.T) {
 		for _, s := range f.spans[:cap(f.spans)] {
 			require.Nil(t, s.stack, "a finished frame is not kept alive")
 		}
+		require.LessOrEqual(t, len(f.chunks), maxKeptStackChunks, "tops %v", tc.tops)
+		for _, c := range f.chunks[len(f.chunks):cap(f.chunks)] {
+			require.Nil(t, c, "a dropped chunk is not kept alive")
+		}
 	}
 }

@@ -65,10 +65,6 @@ func (st *Stack) pop3() (x, y, z *uint256.Int) { return st.view().pop3() }
 
 func (st *Stack) pop2Uint64() (x, y uint64) { return st.view().pop2Uint64() }
 
-func (st *Stack) Cap() int {
-	return stackLimit
-}
-
 func (st *Stack) exchange(n, m int) { st.view().exchange(n, m) }
 
 func (st *Stack) swap(n int) { st.view().swap(n) }
@@ -242,6 +238,10 @@ type frameStacks struct {
 
 const stackChunkLen = 2 * stackLimit
 
+// maxKeptStackChunks bounds the chunks a pooled frameStacks keeps after its last frame
+// ends, so one deep call chain does not keep its memory alive in the pool.
+const maxKeptStackChunks = 2
+
 type stackChunk [stackChunkLen]uint256.Int
 
 type stackSpan struct {
@@ -273,5 +273,9 @@ func (f *frameStacks) pop() bool {
 	f.spans[n].stack.data = nil
 	f.spans[n] = stackSpan{}
 	f.spans = f.spans[:n]
+	if n == 0 && len(f.chunks) > maxKeptStackChunks {
+		clear(f.chunks[maxKeptStackChunks:])
+		f.chunks = f.chunks[:maxKeptStackChunks]
+	}
 	return n == 0
 }
