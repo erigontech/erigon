@@ -1102,3 +1102,82 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		require.Equal(t, accesses, memoAccesses)
 	})
 }
+
+// A precompile runs even when its address holds code, also on a repeated call that could reuse the callee memo.
+func TestRepeatedCallToPrecompileWithCodeRunsPrecompile(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	identity := accounts.InternAddress(common.HexToAddress("0x04"))
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
+		t.Run(op.String(), func(t *testing.T) {
+			t.Parallel()
+			call := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH1), 32, byte(vm.PUSH0)}
+			if op == vm.CALL || op == vm.CALLCODE {
+				call = append(call, byte(vm.PUSH0))
+			}
+			call = append(call, byte(vm.PUSH1), 0x04, byte(vm.GAS), byte(op), byte(vm.POP))
+			// Identity returns its 32 input bytes; the code at its address would return nothing.
+			storeReturnSize := []byte{byte(vm.RETURNDATASIZE), byte(vm.PUSH0), byte(vm.SSTORE)}
+			s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(caller, true))
+				require.NoError(t, seed.SetCode(caller, slices.Concat(call, call, storeReturnSize), tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.CreateAccount(identity, true))
+				require.NoError(t, seed.SetCode(identity, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			})
+			defer s.Close()
+			evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
+			_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+			require.NoError(t, err)
+			slot, err := s.GetState(caller, accounts.InternKey(common.Hash{}))
+			require.NoError(t, err)
+			require.Equal(t, uint64(32), slot.Uint64())
+		})
+	}
+}
+
+// A frame calls an address, CREATE2 deploys code there, and the frame calls it again. The second call must run
+// the deployed code, not the code the callee memo kept from the first call.
+func TestRepeatedCallAfterCreate2AtCalleeRunsDeployedCode(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	runtime := []byte{byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN)}
+	initcode := []byte{byte(vm.PUSH4), runtime[0], runtime[1], runtime[2], runtime[3], byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 4, byte(vm.PUSH1), 28, byte(vm.RETURN)}
+	callee := types.CreateAddress2(caller.Value(), [32]byte{}, accounts.NewCode(initcode).Hash)
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
+		t.Run(op.String(), func(t *testing.T) {
+			t.Parallel()
+			call := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0)}
+			if op == vm.CALL || op == vm.CALLCODE {
+				call = append(call, byte(vm.PUSH0))
+			}
+			call = append(append(append(call, byte(vm.PUSH20)), callee[:]...), byte(vm.GAS), byte(op), byte(vm.POP))
+			// CREATE2(value 0, offset 20, size 12, salt 0) with the initcode stored in the first memory word.
+			createFromMemory := []byte{byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH0), byte(vm.PUSH1), 12, byte(vm.PUSH1), 20, byte(vm.PUSH0), byte(vm.CREATE2), byte(vm.POP)}
+			create2 := slices.Concat([]byte{byte(vm.PUSH12)}, initcode, createFromMemory)
+			storeReturnSize := []byte{byte(vm.RETURNDATASIZE), byte(vm.PUSH0), byte(vm.SSTORE)}
+			s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(caller, true))
+				require.NoError(t, seed.SetCode(caller, slices.Concat(call, create2, call, storeReturnSize), tracing.CodeChangeUnspecified))
+			})
+			defer s.Close()
+			evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
+			_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+			require.NoError(t, err)
+			slot, err := s.GetState(caller, accounts.InternKey(common.Hash{}))
+			require.NoError(t, err)
+			require.Equal(t, uint64(32), slot.Uint64(), "the second call must run the deployed code")
+		})
+	}
+}
