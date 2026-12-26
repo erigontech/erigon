@@ -682,9 +682,16 @@ func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
 		downloader.SetHTTPFallbackURL("http://beacon.invalid")
 		downloader.httpPreferred.Store(true)
 
-		start := time.Now()
-		downloader.RequestMore(ctx)
-		require.LessOrEqual(t, time.Since(start), 200*time.Millisecond, "preferred HTTP fallback exceeded the request window")
+		done := make(chan struct{})
+		go func() {
+			downloader.RequestMore(ctx)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("preferred HTTP fallback exceeded the request window")
+		}
 	})
 }
 
