@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1165,13 +1166,19 @@ func TestQueryResolver_BlockTransactionsBySelection(t *testing.T) {
 
 type countingBlocksAPI struct {
 	mockGraphQLAPI
-	head  uint64
-	calls int
+	readLimit   int
+	calls       int
+	latestCalls int
+}
+
+func (m *countingBlocksAPI) GetLatestBlockNumber(context.Context) (uint64, error) {
+	m.latestCalls++
+	return math.MaxInt64, nil
 }
 
 func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockNumber, _ *bool) (map[string]any, error) {
 	m.calls++
-	if number < 0 || uint64(number) > m.head {
+	if number < 0 || m.calls > m.readLimit {
 		return nil, nil
 	}
 	header := &types.Header{Number: *uint256.NewInt(uint64(number))}
@@ -1179,20 +1186,43 @@ func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockN
 	return map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false)}, nil
 }
 
-func TestQueryResolver_Blocks_RangeCapCannotWrap(t *testing.T) {
+func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	t.Parallel()
 
-	mock := &countingBlocksAPI{head: 100}
-	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
-	srv.AddTransport(transport.POST{})
-	body, err := json.Marshal(map[string]string{"query": `{blocks(from:0,to:"0xffffffffffffffff"){number}}`})
-	require.NoError(t, err)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	require.Contains(t, rec.Body.String(), "Invalid params")
-	require.Zero(t, mock.calls, "a range wider than the cap must be rejected before any block is read")
+	for _, tc := range []struct {
+		name       string
+		args       string
+		wantReads  int
+		wantLatest int
+	}{
+		{"full range", "from:1,to:25", 25, 0},
+		{"too many blocks", "from:1,to:26", 0, 0},
+		{"reversed", "from:2,to:1", 0, 0},
+		{"wide range", `from:0,to:"0xffffffffffffffff"`, 0, 0},
+		{"latest", `from:"0x7fffffffffffffff"`, 1, 1},
+		{"end outside RPC range", `from:"0x7fffffffffffffff",to:"0x8000000000000000"`, 0, 0},
+		{"start outside RPC range", `from:"0x8000000000000000"`, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &countingBlocksAPI{readLimit: tc.wantReads}
+			srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+			srv.AddTransport(transport.POST{})
+			body, err := json.Marshal(map[string]string{"query": "{blocks(" + tc.args + "){number}}"})
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			require.Equal(t, tc.wantLatest, mock.latestCalls)
+			require.Equal(t, tc.wantReads, mock.calls)
+			if tc.wantReads == 0 {
+				require.Contains(t, rec.Body.String(), "Invalid params")
+			} else {
+				require.NotContains(t, rec.Body.String(), "errors")
+				require.Equal(t, tc.wantReads, strings.Count(rec.Body.String(), `"number"`))
+			}
+		})
+	}
 }
 
 type chainBlocksAPI struct {
