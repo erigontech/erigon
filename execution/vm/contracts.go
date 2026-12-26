@@ -330,8 +330,7 @@ func (c *ecrecover) Run(input []byte) ([]byte, error) {
 	return c.RunAppend(nil, input)
 }
 
-func (c *ecrecover) RunAppend(dst, input []byte) ([]byte, error) {
-	input = common.RightPadBytes(input, ecRecoverInputLength)
+func validEcrecoverInput(input []byte) bool {
 	// "input" is (hash, v, r, s), each 32 bytes
 	// but for ecrecover we want (r, s, v)
 
@@ -340,14 +339,19 @@ func (c *ecrecover) RunAppend(dst, input []byte) ([]byte, error) {
 	v := input[63] - 27
 
 	// tighter sig s values input homestead only apply to txn sigs
-	if bitutil.TestBytes(input[32:63]) || !crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */) {
+	return !bitutil.TestBytes(input[32:63]) && crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */)
+}
+
+func (c *ecrecover) RunAppend(dst, input []byte) ([]byte, error) {
+	input = common.RightPadBytes(input, ecRecoverInputLength)
+	if !validEcrecoverInput(input) {
 		return dst, nil
 	}
 	// We must make sure not to modify the 'input', so placing the 'v' along with
 	// the signature needs to be done on a new allocation
 	var sig [65]byte
 	copy(sig[:], input[64:128])
-	sig[64] = v
+	sig[64] = input[63] - 27
 	// v needs to be at the end for libsecp256k1
 	pubKey, err := crypto.Ecrecover(input[:32], sig[:])
 	// make sure the public key is a valid one

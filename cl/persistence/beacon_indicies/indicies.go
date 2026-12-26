@@ -446,7 +446,7 @@ func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, c
 // and envelope signature tables, so one call never holds a long write transaction; periodic
 // callers delete the rest later.
 func PruneBlocks(tx kv.RwTx, to uint64) error {
-	if _, _, err := PruneBlocksLimit(tx, to, snaptype.CaplinMergeLimit); err != nil {
+	if _, _, err := PruneBlocksLimit(tx, 0, to, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
 	return PruneExecutionPayloadEnvelopeSignatures(tx, to)
@@ -486,13 +486,13 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 	}
 }
 
-func PruneBlocksLimit(tx kv.RwTx, to uint64, limit int) (deleted int, hasMore bool, err error) {
+func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.First(); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

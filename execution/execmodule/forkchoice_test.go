@@ -26,12 +26,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
 )
 
 func TestPruneRunsForkchoicePipeline(t *testing.T) {
@@ -351,4 +354,86 @@ func TestForkchoiceMissingSegmentReportsMissingHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.Status)
 	require.Equal(t, missing.Hash(), result.MissingHash)
+}
+
+func TestForkchoiceAcceptsFrozenFinalityWithoutTotalDifficulty(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	m := execmoduletester.New(t, execmoduletester.WithE2RetireStep(10), execmoduletester.WithMaxReorgDepth(1))
+	require.NoError(t, m.WaitForBlockRetirement(ctx))
+	chain, err := m.GenerateChain(12, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(ctx, chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	for _, b := range chain.Blocks[10:] {
+		result, err := m.UpdateForkChoice(ctx, b.Header())
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+		require.NoError(t, m.WaitForBlockRetirement(ctx))
+	}
+	m.ExecModule.Drain()
+	require.NoError(t, m.BlockSnapshots.OpenFolder())
+	require.Equal(t, uint64(9), m.BlockReader.FrozenBlocks())
+
+	fork, err := m.GenerateChainFrom(chain.Blocks[3], 1, func(_ int, gen *blockgen.BlockGen) {
+		gen.SetCoinbase(common.Address{1})
+	})
+	require.NoError(t, err)
+	forkHeader := fork.TopBlock.Header()
+
+	// Blocks 1-8 lose the rows that pruneCanonicalMarkers deletes; blocks 9 and 10 lose only their TD.
+	// InsertBlocks skips frozen heights, so the side header is written directly and has no TD.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeader(tx, forkHeader); err != nil {
+			return err
+		}
+		for i, b := range chain.Blocks[:10] {
+			hash := b.Hash()
+			if err := tx.Delete(kv.HeaderTD, dbutils.HeaderKey(b.NumberU64(), hash)); err != nil {
+				return err
+			}
+			if i >= 8 {
+				continue
+			}
+			if err := tx.Delete(kv.HeaderNumber, hash[:]); err != nil {
+				return err
+			}
+			if err := tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(b.NumberU64())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	head := chain.TopBlock.Hash()
+	frozenCanonical := chain.Blocks[4].Hash()
+	for _, tc := range []struct {
+		name            string
+		safe, finalized common.Hash
+		want            execmodule.ExecutionStatus
+	}{
+		{name: "frozen_canonical", safe: frozenCanonical, finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "frozen_non_canonical", safe: fork.TopBlock.Hash(), finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "unknown", safe: common.Hash{0xff}, finalized: common.Hash{0xff}, want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "last_frozen_without_td", safe: chain.Blocks[8].Hash(), finalized: chain.Blocks[8].Hash(), want: execmodule.ExecutionStatusSuccess},
+		{name: "unfrozen_without_td", safe: chain.Blocks[9].Hash(), finalized: chain.Blocks[9].Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_frozen_finalized_zero", safe: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "safe_frozen_finalized_side", safe: frozenCanonical, finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_unfrozen_finalized_frozen", safe: chain.Blocks[10].Hash(), finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "finalized_genesis", safe: frozenCanonical, finalized: m.Genesis.Hash(), want: execmodule.ExecutionStatusSuccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer m.ExecModule.Drain()
+			result, err := m.ExecModule.UpdateForkChoice(ctx, head, tc.safe, tc.finalized)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Status)
+			if tc.finalized == (common.Hash{}) {
+				return
+			}
+			canonical, err := m.ExecModule.IsCanonicalHash(ctx, tc.finalized)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == execmodule.ExecutionStatusSuccess, canonical)
+		})
+	}
 }
