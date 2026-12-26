@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -39,24 +40,34 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
-type headerByNumberCounter struct {
+type blockHashReader struct {
 	dbservices.FullBlockReader
-	reads int
+	missing uint64
+	headers []uint64
+	hashes  []uint64
 }
 
-func (r *headerByNumberCounter) HeaderByNumber(ctx context.Context, tx kv.Getter, number uint64) (*types.Header, error) {
-	r.reads++
+func (r *blockHashReader) HeaderByNumber(ctx context.Context, tx kv.Getter, number uint64) (*types.Header, error) {
+	r.headers = append(r.headers, number)
 	return r.FullBlockReader.HeaderByNumber(ctx, tx, number)
 }
 
-func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
+func (r *blockHashReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
+	r.hashes = append(r.hashes, number)
+	if number != 0 && number == r.missing {
+		return common.Hash{}, false, nil
+	}
+	return r.FullBlockReader.CanonicalHash(ctx, tx, number)
+}
+
+func TestDebugTraceBlockHashReadsCanonicalHashOnce(t *testing.T) {
 	const head = 40
 	contract := common.HexToAddress("0xc0de")
 	var code hexutil.Bytes
-	for i, number := range []byte{0, 0, head - 1, head} {
+	for i, number := range []byte{1, 2, 1, head - 1, head} {
 		code = append(code, byte(vm.PUSH1), number, byte(vm.BLOCKHASH), byte(vm.PUSH1), byte(32*i), byte(vm.MSTORE))
 	}
-	code = append(code, byte(vm.PUSH1), 128, byte(vm.PUSH1), 0, byte(vm.RETURN))
+	code = append(code, byte(vm.PUSH1), 160, byte(vm.PUSH1), 0, byte(vm.RETURN))
 
 	m := execmoduletester.New(t)
 	var txHash common.Hash
@@ -74,27 +85,30 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(generated))
-	genesisHash, parentHash := generated.Blocks[0].ParentHash(), generated.Blocks[head-1].ParentHash()
+	firstHash, secondHash, parentHash := generated.Blocks[0].Hash(), generated.Blocks[1].Hash(), generated.Blocks[head-1].ParentHash()
 
 	for _, tc := range []struct {
 		name   string
 		number uint64
-		want   [4]common.Hash
+		want   [5]common.Hash
+		hashes []uint64
 	}{
-		{name: "lowered number", number: 1, want: [4]common.Hash{genesisHash, genesisHash}},
-		{name: "raised number", number: head + 10, want: [4]common.Hash{genesisHash, genesisHash, parentHash}},
+		{name: "lowered number", number: 2, want: [5]common.Hash{0: firstHash, 2: firstHash}, hashes: []uint64{1}},
+		{name: "raised number", number: head + 10, want: [5]common.Hash{firstHash, secondHash, firstHash, parentHash}, hashes: []uint64{1, 2}},
 	} {
-		want := common.Bytes2Hex(bytes.Join([][]byte{tc.want[0][:], tc.want[1][:], tc.want[2][:], tc.want[3][:]}, nil))
+		want := common.Bytes2Hex(bytes.Join([][]byte{tc.want[0][:], tc.want[1][:], tc.want[2][:], tc.want[3][:], tc.want[4][:]}, nil))
 		config := &tracersConfig.TraceConfig{
 			BlockOverrides: &ethapi.BlockOverrides{Number: newBig(tc.number)},
 			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}},
 		}
 		trace := func(t *testing.T, run func(api *DebugAPIImpl, stream *jsonstream.Stream) error, result any) {
 			api := newDebugApiForTest(m)
-			reader := &headerByNumberCounter{FullBlockReader: api._blockReader}
+			reader := &blockHashReader{FullBlockReader: api._blockReader}
 			api._blockReader = reader
 			readGasTrace(t, result, func(stream *jsonstream.Stream) error { return run(api, stream) })
-			require.Equal(t, 1, reader.reads, "headers read for two BLOCKHASH calls on one distant block")
+			require.Empty(t, reader.headers)
+			hashes := slices.DeleteFunc(reader.hashes, func(number uint64) bool { return number == 0 || number == head })
+			require.Equal(t, tc.hashes, hashes)
 		}
 		t.Run("transaction/"+tc.name, func(t *testing.T) {
 			var got ethapi.ExecutionResult
@@ -103,9 +117,9 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 			}, &got)
 			require.Equal(t, want, common.Bytes2Hex(common.FromHex(got.ReturnValue)))
 		})
-		t.Run("missing header/"+tc.name, func(t *testing.T) {
+		t.Run("missing hash/"+tc.name, func(t *testing.T) {
 			api := newDebugApiForTest(m)
-			api._blockReader = missingHeaderBlockReader{FullBlockReader: api._blockReader}
+			api._blockReader = &blockHashReader{FullBlockReader: api._blockReader, missing: 1}
 			var got struct {
 				Failed     bool
 				StructLogs []struct{ Op, Error string }
@@ -116,7 +130,7 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 			require.True(t, got.Failed)
 			last := got.StructLogs[len(got.StructLogs)-1]
 			require.Equal(t, "BLOCKHASH", last.Op)
-			require.Contains(t, last.Error, "not found")
+			require.Equal(t, "canonical hash of block 1 not found", last.Error)
 		})
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			var got []struct{ Result ethapi.ExecutionResult }
