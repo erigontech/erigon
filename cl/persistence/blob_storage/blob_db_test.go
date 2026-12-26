@@ -18,6 +18,7 @@ package blob_storage
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -146,6 +147,20 @@ func TestVerifyAgainstIdentifiersRejectsAnIncompleteHeader(t *testing.T) {
 func setupTestDB(t *testing.T) kv.RwDB {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	return db
+}
+
+func TestKeepHistoryRejectsAStoredEndOfTheWrongLength(t *testing.T) {
+	for _, length := range []int{1, 7, 9} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, make([]byte, length))
+			}))
+
+			_, err := NewBlobStore(db, afero.NewMemMapFs()).KeepHistory(t.Context(), 100_000, 20_000)
+			require.ErrorContains(t, err, fmt.Sprintf("incorrect length of caplin blobs history end: %d", length))
+		})
+	}
 }
 
 func TestBlobDB(t *testing.T) {
