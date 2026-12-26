@@ -665,7 +665,9 @@ func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
 		previousTimeout := forwardBeaconRequestTimeout
 		previousClient := beaconAPIClient
 		forwardBeaconRequestTimeout = 50 * time.Millisecond
+		var httpCalls atomic.Int32
 		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
 			<-r.Context().Done()
 			return nil, r.Context().Err()
 		})}
@@ -674,14 +676,13 @@ func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
 			beaconAPIClient = previousClient
 		}()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		sentinel := newContextBlockingSentinel()
-		rpcClient, cfg := newContextBlockingBeaconRPC(ctx, sentinel)
+		ctx := t.Context()
+		rpcClient, cfg := newContextBlockingBeaconRPC(ctx, newContextBlockingSentinel())
 		downloader := NewForwardBeaconDownloader(ctx, rpcClient, cfg)
 		downloader.SetHTTPFallbackURL("http://beacon.invalid")
 		downloader.httpPreferred.Store(true)
 
+		start := time.Now()
 		done := make(chan struct{})
 		go func() {
 			downloader.RequestMore(ctx)
@@ -692,6 +693,8 @@ func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
 		case <-time.After(200 * time.Millisecond):
 			t.Fatal("preferred HTTP fallback exceeded the request window")
 		}
+		require.LessOrEqual(t, time.Since(start), forwardBeaconRequestTimeout)
+		require.NotZero(t, httpCalls.Load(), "preferred HTTP fallback was not used")
 	})
 }
 
