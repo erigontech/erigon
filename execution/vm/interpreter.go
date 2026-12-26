@@ -678,9 +678,6 @@ func (evm *EVM) runFrames(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		}
 		ctx, pc, ret, err = evm.switchFrame(ctx, ret, err)
 	}
-	if errors.Is(err, errStopToken) {
-		err = nil // clear stop token error
-	}
 	return ret, frame0.Gas(), mdgas.MdGasUsage{}, err
 }
 
@@ -871,6 +868,9 @@ run:
 		pc++
 	}
 	callContext.gas = gasLeft
+	if errors.Is(err, errStopToken) {
+		err = nil // clear stop token error
+	}
 	return res, err
 }
 
@@ -899,9 +899,6 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		}
 		evm.depth++
 		return child, 0, nil, nil
-	}
-	if err == errStopToken { //nolint:errorlint // never wrapped
-		err = nil
 	}
 	if err != nil && evm.config.OnInitCodeOverrideError != nil {
 		evm.reportCreateError(ctx, err)

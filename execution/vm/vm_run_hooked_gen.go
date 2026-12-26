@@ -1072,6 +1072,9 @@ run:
 		pc++
 	}
 	callContext.gas = gasLeft
+	if errors.Is(err, errStopToken) {
+		err = nil // clear stop token error
+	}
 	return res, err
 }
 
