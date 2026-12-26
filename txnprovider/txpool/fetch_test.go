@@ -3418,9 +3418,9 @@ func TestPeerReplayRefreshAtCapacity(t *testing.T) {
 			if limit == "peer" {
 				for i := 1; i < maxAlternatesPerPeer; i++ {
 					key := [32]byte{0xff, byte(i), byte(i >> 8)}
-					a.fetch.disconnected[peer].replay[key] = *a.now
+					a.fetch.rememberAnnouncer(&fetchRequest{at: *a.now}, peer, key[:])
 				}
-				a.fetch.replayAnnouncements = maxAlternatesPerPeer
+				require.Equal(t, maxAlternatesPerPeer, a.fetch.replayAnnouncements)
 			} else {
 				// Other peers have consumed the remaining capacity.
 				a.fetch.replayAnnouncements = maxFetchRequests
@@ -3477,4 +3477,65 @@ func TestMissingConnectDoesNotRetainRequest(t *testing.T) {
 	_, ok := a.fetch.requested.Peek(hash[:])
 	require.False(t, ok)
 	require.Equal(t, [][64]byte{from}, a.requestedFrom)
+}
+
+func TestPeerReplayTracksRequestAcrossRestamps(t *testing.T) {
+	for _, change := range []string{"queued", "retried", "replaced at same time"} {
+		t.Run(change, func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			hash := [32]byte{1}
+			from, replay, other := [64]byte{1}, [64]byte{2}, [64]byte{3}
+			a.announce(t, from, hash)
+			a.announce(t, replay, hash)
+			a.fetch.dropSentryAlternates(a.sentryClient)
+			a.announce(t, replay, hash)
+			switch change {
+			case "queued":
+				// The body is waiting for validation and can still be rejected.
+				// An eligible alternate lets the sweep check the pool immediately.
+				a.announce(t, other, hash)
+				a.queued = map[[32]byte]bool{hash: true}
+				a.timeoutSweep()
+				a.queued = nil
+				a.fetch.dropAlternate(fetchPeer{a.sentryClient, other})
+			case "retried":
+				a.announce(t, other, hash)
+				a.timeoutSweep()
+				require.Equal(t, [][64]byte{from, other}, a.requestedFrom)
+			case "replaced at same time":
+				a.fetch.requested.Delete(hash[:])
+				a.announce(t, other, hash)
+			}
+			require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(replay), EventId: sentryproto.PeerEvent_Connect}))
+			require.Zero(t, a.fetch.replayAnnouncements)
+			a.timeoutSweep()
+			if change == "replaced at same time" {
+				require.Equal(t, [][64]byte{from, other}, a.requestedFrom)
+			} else {
+				require.Equal(t, replay, a.requestedFrom[len(a.requestedFrom)-1])
+			}
+		})
+	}
+}
+
+func TestPeerReplayReleasesEachReservationOnce(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	hash := [32]byte{1}
+	first, second := [64]byte{2}, [64]byte{3}
+	a.announce(t, [64]byte{1}, hash)
+	a.announce(t, first, hash)
+	a.announce(t, second, hash)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	for _, peer := range [][64]byte{first, first, second} {
+		a.announce(t, peer, hash)
+	}
+	r, ok := a.fetch.requested.Peek(hash[:])
+	require.True(t, ok)
+	require.Equal(t, 2, r.replay.peers)
+	a.fetch.dropAlternate(fetchPeer{a.sentryClient, first})
+	require.Equal(t, 1, r.replay.peers)
+	*a.now = a.now.Add(disconnectedPeerMemory)
+	a.fetch.pruneDisconnected()
+	require.Zero(t, r.replay.peers)
+	require.Zero(t, a.fetch.replayAnnouncements)
 }
