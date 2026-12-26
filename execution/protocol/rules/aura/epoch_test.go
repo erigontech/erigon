@@ -562,7 +562,7 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		})
 	}
 
-	// With the rebuild held by another copy, these do not wait: a base at and below the shared epochs' block, and a
+	// With the slot held by another copy, these do not wait: a base at and below the shared epochs' block, and a
 	// chain that ends below it.
 	t.Run("no wait", func(t *testing.T) {
 		node := f.node()
