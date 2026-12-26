@@ -3436,3 +3436,45 @@ func TestPeerReplayRefreshAtCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerReplayAcrossRequestTimeout(t *testing.T) {
+	for _, loss := range []string{"disconnect", "stream"} {
+		t.Run(loss, func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			hash := [32]byte{1}
+			from, to := [64]byte{1}, [64]byte{2}
+			a.announce(t, from, hash)
+			a.announce(t, to, hash)
+			if loss == "disconnect" {
+				a.fetch.dropAlternate(fetchPeer{a.sentryClient, to})
+			} else {
+				a.fetch.dropSentryAlternates(a.sentryClient)
+			}
+			// The message stream is already live, but Connect is still in transit.
+			*a.now = a.now.Add(txFetchTimeout - time.Second)
+			a.announce(t, to, hash)
+			*a.now = a.now.Add(time.Second)
+			a.fetch.requestFromAlternates(a.ctx, nil)
+			require.Equal(t, [][64]byte{from}, a.requestedFrom)
+			require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+			a.fetch.requestFromAlternates(a.ctx, nil)
+			require.Equal(t, [][64]byte{from, to}, a.requestedFrom)
+		})
+	}
+}
+
+func TestMissingConnectDoesNotRetainRequest(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	hash := [32]byte{1}
+	from, to := [64]byte{1}, [64]byte{2}
+	a.announce(t, from, hash)
+	a.announce(t, to, hash)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	a.announce(t, to, hash)
+	a.timeoutSweep()
+	a.announce(t, to, hash) // buffered duplicates cannot prolong the grace period
+	a.timeoutSweep()
+	_, ok := a.fetch.requested.Peek(hash[:])
+	require.False(t, ok)
+	require.Equal(t, [][64]byte{from}, a.requestedFrom)
+}
