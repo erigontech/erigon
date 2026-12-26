@@ -1095,7 +1095,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal (default) keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. Pending and stored settings both prevent increases. A plain start while pending stores minimal. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1126,7 +1126,7 @@ var (
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not fetch dropped history: backfill stops at FrozenBlobs and SyncSnapshots is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable",
+		Usage: "Keep blob sidecars from this beacon slot and all beacon blocks. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1947,26 +1947,25 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 	}
 
+	pruneSet := caplinPruneFlagsSet(ctx)
+
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		if caplinPruneFlagsSet(ctx) {
+		cfg.CaplinConfig.LegacyArchiveSet = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) ||
+			ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+		cfg.CaplinConfig.RetentionSet = pruneSet || cfg.CaplinConfig.LegacyArchiveSet
+		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg)
 			if err != nil {
 				Fatalf("%v", err)
 			}
 			cfg.CaplinConfig.Retention = retention
 		} else {
-			archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-			archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
-			cfg.CaplinConfig.Retention = clparams.CaplinRetention{
-				Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
-				States:   archiveStates,
-				Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
-			}
+			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
-		if caplinPruneFlagsSet(ctx) {
+		if pruneSet {
 			log.Warn("Caplin's prune flags are ignored when engine API is enabled")
 		}
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
@@ -1982,7 +1981,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg)
+	cfg.CaplinConfig.RetentionAdvice, cfg.CaplinConfig.AdvisedRetention = warnDeprecatedCaplinRetentionFlags(ctx, cfg)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
@@ -2143,11 +2142,7 @@ func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Log
 		if snapshotListOverride {
 			logger.Warn("[commitment] the snapshot list override must be removed before moving this node to the v3 trie")
 		} else {
-			datadirArg := `"` + dirs.DataDir + `"`
-			if runtime.GOOS != "windows" {
-				datadirArg = dir.ShellQuote(dirs.DataDir)
-			}
-			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
+			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain)
 			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
 		}
 	}

@@ -18,6 +18,8 @@ package beacon_indicies
 
 import (
 	"bytes"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -82,6 +84,56 @@ func ReadHighestCustodyGroupCount(tx kv.Tx) (uint64, error) {
 		return 0, nil
 	}
 	return base_encoding.Decode64FromBytes4(val), nil
+}
+
+var (
+	caplinRetentionKey        = []byte("CaplinRetention")
+	caplinRetentionPendingKey = []byte("CaplinRetentionPending")
+)
+
+func WriteCaplinRetentionPending(tx kv.RwTx, retention clparams.CaplinRetention) error {
+	return writeCaplinRetention(tx, caplinRetentionPendingKey, retention)
+}
+
+func ReadCaplinRetentionPending(tx kv.Tx) (*clparams.CaplinRetention, error) {
+	return readCaplinRetention(tx, caplinRetentionPendingKey)
+}
+
+func WriteCaplinRetention(tx kv.RwTx, retention clparams.CaplinRetention) error {
+	if err := writeCaplinRetention(tx, caplinRetentionKey, retention); err != nil {
+		return err
+	}
+	return tx.Delete(kv.DatabaseInfo, caplinRetentionPendingKey)
+}
+
+func writeCaplinRetention(tx kv.RwTx, key []byte, retention clparams.CaplinRetention) error {
+	value, err := json.Marshal(retention)
+	if err != nil {
+		return err
+	}
+	return tx.Put(kv.DatabaseInfo, key, value)
+}
+
+func ReadCaplinRetention(tx kv.Tx) (*clparams.CaplinRetention, error) {
+	return readCaplinRetention(tx, caplinRetentionKey)
+}
+
+func readCaplinRetention(tx kv.Tx, key []byte) (*clparams.CaplinRetention, error) {
+	value, err := tx.GetOne(kv.DatabaseInfo, key)
+	if err != nil || value == nil {
+		return nil, err
+	}
+	if bytes.Equal(key, caplinRetentionPendingKey) && bytes.Equal(value, []byte{1}) {
+		return &clparams.CaplinRetention{}, nil
+	}
+	var retention *clparams.CaplinRetention
+	if err := json.Unmarshal(value, &retention, json.RejectUnknownMembers(true)); err != nil {
+		return nil, err
+	}
+	if retention == nil {
+		return nil, errors.New("stored Caplin retention is null")
+	}
+	return retention, nil
 }
 
 var custodyRaiseSlotKey = []byte("CustodyRaiseSlot")

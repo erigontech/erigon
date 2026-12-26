@@ -498,6 +498,7 @@ func TestSetEthConfigUsesTheChainSidecarWindow(t *testing.T) {
 				node := nodecfg.Config{Dirs: datadir.New(cmd.String(DataDirFlag.Name))}
 				SetEthConfig(ctx, cmd, &node, &cfg, log.Root())
 				fmt.Println("distance", cfg.CaplinConfig.Retention.Sidecars.Distance)
+				fmt.Println(cfg.CaplinConfig.RetentionAdvice)
 				return nil
 			},
 		}

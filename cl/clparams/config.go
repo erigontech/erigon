@@ -49,6 +49,12 @@ type CaplinConfig struct {
 	AcceptAttesterSlashings bool
 	// Archive related config
 	Retention                 CaplinRetention
+	RetentionSet              bool            `json:"-" toml:"-" yaml:"-"`
+	LegacyArchiveSet          bool            `json:"-" toml:"-" yaml:"-"`
+	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
+	RetentionPending          bool            `json:"-" toml:"-" yaml:"-"`
+	RetentionAdvice           string          `json:"-" toml:"-" yaml:"-"`
+	AdvisedRetention          CaplinRetention `json:"-" toml:"-" yaml:"-"`
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
 	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;
@@ -515,9 +521,20 @@ func (b *BeaconChainConfig) MinEpochsForBlockRequests() uint64 {
 	return b.MinValidatorWithdrawabilityDelay + b.ChurnLimitQuotient/2
 }
 
+func (b *BeaconChainConfig) MinSlotsForBlockRequests() uint64 {
+	return b.SlotsPerEpoch * b.MinEpochsForBlockRequests()
+}
+
 // MinSlotsForBlobsSidecarsRequest returns the configured blob-serving window in slots.
 func (b *BeaconChainConfig) MinSlotsForBlobsSidecarsRequest() uint64 {
 	return b.MinEpochsForBlobSidecarsRequests * b.SlotsPerEpoch
+}
+
+func (b *BeaconChainConfig) DefaultSidecarWindowSlots() uint64 {
+	if b == nil {
+		return 0
+	}
+	return min(b.MinSlotsForBlobsSidecarsRequest(), b.MinEpochsForDataColumnSidecarsRequests*b.SlotsPerEpoch)
 }
 
 // BlockServeRangeStartSlot returns the first slot in the mandatory block-serving range.

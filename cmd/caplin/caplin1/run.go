@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -147,6 +148,108 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		WithTableCfg(func(defaultBuckets kv.TableCfg) kv.TableCfg { // TODO: move Caplin tables to own tables cofig
 			return kv.ChaindataTablesCfg
 		}).Open(ctx)
+}
+
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
+	indexPath := dirs.CaplinIndexing
+	existed, err := dir.FileExist(filepath.Join(indexPath, "mdbx.dat"))
+	if err != nil {
+		return err
+	}
+	if !existed && config.RetentionAdvice == "" {
+		if err := checkCaplinColumnKeepSlots(config, beaconCfg, "requested"); err != nil {
+			return err
+		}
+	}
+	db, err := OpenCaplinIndexDb(ctx, indexPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginRw(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stored, err := beacon_indicies.ReadCaplinRetention(tx)
+	if err != nil {
+		return err
+	}
+	config.RetentionStored = stored != nil
+	config.RetentionPending = false
+	previous := stored
+	if stored == nil {
+		previous, err = beacon_indicies.ReadCaplinRetentionPending(tx)
+		if err != nil {
+			return err
+		}
+		if previous == nil && (!config.RetentionSet || config.LegacyArchiveSet || config.RetentionAdvice != "") {
+			ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+			if err != nil || ran {
+				return err
+			}
+		}
+		config.RetentionPending = config.RetentionAdvice != ""
+		if previous != nil && !config.RetentionSet {
+			config.Retention = clparams.CaplinRetention{}
+		}
+	}
+	source := "requested"
+	if stored != nil && !config.RetentionSet {
+		config.Retention = *stored
+		source = "stored"
+		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
+	}
+	if existed && !config.RetentionPending {
+		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
+			return err
+		}
+	}
+	sidecarWindow := beaconCfg.DefaultSidecarWindowSlots()
+	if previous != nil && !previous.MayChangeTo(config.Retention, sidecarWindow) {
+		origin := "stored"
+		if stored == nil {
+			origin = "earlier starts of this datadir used deprecated flags, retention limit"
+		}
+		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
+		if chain != "" {
+			reset += " --chain=" + chain
+		}
+		return fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
+			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
+	}
+	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
+		return nil
+	}
+	if config.RetentionPending {
+		err = beacon_indicies.WriteCaplinRetentionPending(tx, config.Retention)
+	} else {
+		err = beacon_indicies.WriteCaplinRetention(tx, config.Retention)
+	}
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	config.RetentionStored = !config.RetentionPending
+	if previous != nil && !config.Retention.MayChangeTo(*previous, sidecarWindow) {
+		logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", config.Retention.Flags())
+	}
+	return nil
+}
+
+func checkCaplinColumnKeepSlots(config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, source string) error {
+	columnsKept := config.Retention.Sidecars.Distance
+	if beaconCfg != nil {
+		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
+	}
+	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < columnsKept {
+		return fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the %s Caplin retention %s: remove --caplin.columns-keep-slots",
+			config.ColumnKeepSlots, source, config.Retention.Flags())
+	}
+	return nil
 }
 
 // upgradeGenesisState applies sequential fork upgrades to bring a genesis state from

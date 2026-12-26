@@ -289,6 +289,37 @@ func New(
 		}
 	}
 
+	dirs := stack.Config().Dirs
+	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
+	if embeddedCaplin {
+		beaconCfg := devnetBeacon
+		if beaconCfg == nil {
+			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
+		}
+		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, logger); err != nil {
+			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
+		}
+		if caplinConfig.EnableEngineAPI && caplinConfig.Retention != (clparams.CaplinRetention{}) {
+			return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
+				caplinConfig.Retention.Flags())
+		}
+		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.Slot > 0 {
+			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
+		}
+		config.CaplinConfig.Retention = caplinConfig.Retention
+		if caplinConfig.RetentionAdvice != "" {
+			switch {
+			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
+				!caplinConfig.Retention.MayChangeTo(caplinConfig.AdvisedRetention, beaconCfg.DefaultSidecarWindowSlots()):
+				logger.Warn("Deprecated Caplin flags: the replacement flags " + caplinConfig.AdvisedRetention.Flags() + " need a new Caplin database")
+			case caplinConfig.RetentionStored:
+				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
+			case !caplinConfig.EnableEngineAPI:
+				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
+			}
+		}
+	}
+
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -304,8 +335,6 @@ func New(
 			logger.Info("KZG crypto context ready", "took", time.Since(t))
 		}()
 	}
-
-	dirs := stack.Config().Dirs
 
 	tmpdir := dirs.Tmp
 	if err := RemoveContents(tmpdir); err != nil { // clean it on startup
@@ -942,7 +971,7 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+	if embeddedCaplin {
 		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if caplinConfig.EnableEngineAPI {

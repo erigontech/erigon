@@ -57,10 +57,6 @@ func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
 	return beaconCfg.SlotsPerEpoch * max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 }
 
-func caplinBlockWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
-	return beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForBlockRequests()
-}
-
 func caplinPruneRetention(ctx *cli.Command, cfg *ethconfig.Config) (clparams.CaplinRetention, error) {
 	var retention clparams.CaplinRetention
 	for _, old := range caplinLegacyRetentionFlags {
@@ -146,13 +142,14 @@ func caplinPruneSidecars(ctx *cli.Command, cfg *ethconfig.Config, allBlocks bool
 	if window := caplinSidecarWindow(beaconCfg); slot < window {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is below the sidecar window of this chain: the minimum is %d", slot, window)
 	}
-	if blockWindow := caplinBlockWindow(beaconCfg); slot > blockWindow && !allBlocks {
+	if blockWindow := beaconCfg.MinSlotsForBlockRequests(); slot > blockWindow && !allBlocks {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is above the block window %d and needs --caplin.prune.distance=keep-all", slot, blockWindow)
 	}
 	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
+	var advised clparams.CaplinRetention
 	var set []string
 	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
 		if ctx.IsSet(name) {
@@ -164,70 +161,75 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config)
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
+		deferAdvice := (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || ctx.Uint64(CaplinColumnKeepSlotsFlag.Name) > 0 ||
+			ctx.Bool(CaplinDisableBlobPruningFlag.Name)) && !caplinPruneFlagsSet(ctx)
 		if ctx.Bool(CaplinUseEngineApiFlag.Name) {
-			log.Warn(strings.Join(set, ", ") + warning + "; the --caplin.prune.* flags are ignored when engine API is enabled")
-			return
+			const ignored = "the --caplin.prune.* flags are ignored when engine API is enabled"
+			log.Warn(strings.Join(set, ", ") + warning + "; " + ignored)
+			if deferAdvice {
+				return ignored, advised
+			}
+			return "", advised
 		}
 		sidecars := cfg.CaplinConfig.Retention.Sidecars
 		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
+		var advice string
 		if !caplinPruneFlagsSet(ctx) {
-			warning += "; " + caplinNewRetentionForm(ctx, cfg)
+			advice, advised = caplinNewRetentionForm(ctx, cfg)
 			if wouldDelete {
-				warning += "; --caplin.blobs-no-pruning has no new form"
+				advice += "; --caplin.blobs-no-pruning has no new form"
 			}
 		} else if ctx.IsSet(CaplinDisableBlobPruningFlag.Name) {
-			warning += "; it has no new form"
+			advice = "it has no new form"
 		}
 		if wouldDelete {
-			warning += ": without it, Caplin deletes expired blob folders except those kept as history"
+			advice += ": without it, Caplin deletes expired blob folders except those kept as history"
+		}
+		var deferred string
+		if deferAdvice {
+			deferred = advice
+		} else if advice != "" {
+			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
+		return deferred, advised
+	}
+	return "", advised
+}
+
+func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
+	blobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
+	return clparams.CaplinRetention{
+		Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || states || blobs,
+		States:   states,
+		Sidecars: clparams.CaplinFloor{Archive: blobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
 	}
 }
 
-func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
+func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
+	retention := cfg.CaplinConfig.Retention
 	beaconCfg, err := caplinRetentionBeaconConfig(cfg)
 	if err != nil {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
 	columnWindow := beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForDataColumnSidecarsRequests
-	blobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-	fromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
-	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
-	var slots uint64
-	if !blobs && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > 0 && columns >= columnWindow) {
-		slots = max(columns, caplinSidecarWindow(beaconCfg))
-	}
-
-	var forms []string
-	if states && blobs && fromSlot == 0 {
-		forms = []string{"--caplin.prune.mode=archive"}
-	} else {
-		if ctx.Bool(CaplinArchiveBlocksFlag.Name) || states || blobs || slots > caplinBlockWindow(beaconCfg) {
-			forms = append(forms, "--caplin.prune.distance=keep-all")
-		}
-		if states {
-			forms = append(forms, "--caplin.prune.states=keep-all")
-		}
-		switch {
-		case blobs && fromSlot > 0:
-			forms = append(forms, fmt.Sprintf("--caplin.prune.sidecars=from:%d", fromSlot))
-		case blobs:
-			forms = append(forms, "--caplin.prune.sidecars=keep-all")
-		case slots > 0:
-			forms = append(forms, fmt.Sprintf("--caplin.prune.sidecars=%d", slots))
+	if !retention.Sidecars.Archive && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > 0 && columns >= columnWindow) {
+		retention.Sidecars.Distance = max(columns, caplinSidecarWindow(beaconCfg))
+		if retention.Sidecars.Distance > beaconCfg.MinSlotsForBlockRequests() {
+			retention.Blocks = true
 		}
 	}
 	message := "use no new flag"
-	if len(forms) > 0 {
-		message = "use " + strings.Join(forms, " ")
+	if retention != (clparams.CaplinRetention{}) {
+		message = "use " + retention.Flags()
 	}
 	switch {
-	case blobs && columns > columnWindow:
+	case retention.Sidecars.Archive && columns > columnWindow:
 		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
-	case columns > 0 && slots > 0:
+	case columns > 0 && retention.Sidecars.Distance > 0:
 		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
 	}
-	return message
+	return message, retention
 }

@@ -16,6 +16,11 @@
 
 package clparams
 
+import (
+	"fmt"
+	"strings"
+)
+
 type CaplinFloor struct {
 	Archive  bool
 	Slot     uint64
@@ -29,4 +34,46 @@ func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
 type CaplinRetention struct {
 	Blocks, States bool
 	Sidecars       CaplinFloor
+}
+
+func (r CaplinRetention) MayChangeTo(next CaplinRetention, sidecarWindow uint64) bool {
+	if next.Blocks && !r.Blocks || next.States && !r.States {
+		return false
+	}
+	old, asked := r.Sidecars, next.Sidecars
+	switch {
+	case asked == (CaplinFloor{}), old == (CaplinFloor{Archive: true}):
+		return true
+	case old.Archive != asked.Archive:
+		return false
+	case old.Archive:
+		return asked.Slot >= old.Slot
+	default:
+		return asked.Distance <= max(old.Distance, sidecarWindow)
+	}
+}
+
+func (r CaplinRetention) Flags() string {
+	if r == (CaplinRetention{}) {
+		return "--caplin.prune.mode=minimal"
+	}
+	if r.Blocks && r.States && r.Sidecars == (CaplinFloor{Archive: true}) {
+		return "--caplin.prune.mode=archive"
+	}
+	var flags []string
+	if r.Blocks {
+		flags = append(flags, "--caplin.prune.distance=keep-all")
+	}
+	if r.States {
+		flags = append(flags, "--caplin.prune.states=keep-all")
+	}
+	switch {
+	case r.Sidecars.Slot > 0:
+		flags = append(flags, fmt.Sprintf("--caplin.prune.sidecars=from:%d", r.Sidecars.Slot))
+	case r.Sidecars.Archive:
+		flags = append(flags, "--caplin.prune.sidecars=keep-all")
+	case r.Sidecars.Distance > 0:
+		flags = append(flags, fmt.Sprintf("--caplin.prune.sidecars=%d", r.Sidecars.Distance))
+	}
+	return strings.Join(flags, " ")
 }

@@ -116,6 +116,40 @@ func TestRangeBlockRootsReturnsCursorError(t *testing.T) {
 	}
 }
 
+func TestCaplinRetention(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	got, err := ReadCaplinRetention(tx)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	for _, want := range []clparams.CaplinRetention{
+		{},
+		{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}},
+		{Sidecars: clparams.CaplinFloor{Distance: 131_072}},
+	} {
+		require.NoError(t, WriteCaplinRetentionPending(tx, want))
+		pending, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionPendingKey)
+		require.NoError(t, err)
+		pending = bytes.Clone(pending)
+		require.NoError(t, WriteCaplinRetention(tx, want))
+		stored, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
+		require.NoError(t, err)
+		require.Equal(t, pending, stored)
+		got, err := ReadCaplinRetention(tx)
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	value, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":131072}}`, string(value))
+
+	for _, invalid := range []string{`{"Future":true}`, `{"Sidecars":{"Future":true}}`, `null`, `{}{}`} {
+		require.NoError(t, tx.Put(kv.DatabaseInfo, caplinRetentionKey, []byte(invalid)))
+		_, err := ReadCaplinRetention(tx)
+		require.Error(t, err, invalid)
+	}
+}
+
 func TestCustodyRaiseSlotNeverDecreases(t *testing.T) {
 	db := setupTestDB(t)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
