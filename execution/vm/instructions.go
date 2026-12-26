@@ -1250,8 +1250,29 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
-	res := stack.pushRef()
+	var local callFrame
+	f := &local
+	if scope.flat {
+		f = evm.pushFrame()
+	}
+	ret, returnGas, childGasUsage, err := evm.beginCall(f, scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
+	if f.enter {
+		if scope.flat {
+			f.retOffset, f.retSize = retOffset, retSize
+			return pc, nil, errEnterFrame
+		}
+		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
+	}
+	if scope.flat {
+		evm.frames = evm.frames[:len(evm.frames)-1]
+	}
+	scope.callReturned(evm, CALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
+	return pc, ret, nil
+}
+
+// callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode after the callee returned.
+func (scope *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, childGasUsage mdgas.MdGasUsage, err error) {
+	res := scope.Stack.pushRef()
 	if err != nil {
 		res.Clear()
 	} else {
@@ -1265,13 +1286,15 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	if evm.chainRules.IsAmsterdam {
 		if err == nil {
 			scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-		} else if scope.newAccountCharged {
+		} else if typ == CALL && scope.newAccountCharged {
 			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		}
 	}
-	scope.Contract.selfBalanceCached = false
+	// APPROVE can debit the payer even inside a static call.
+	if typ != STATICCALL || evm.FrameContext != nil {
+		scope.Contract.selfBalanceCached = false
+	}
 	evm.returnData = ret
-	return pc, ret, nil
 }
 
 func stCall(_ uint64, scope *CallContext) string {
@@ -1303,23 +1326,23 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	var local callFrame
+	f := &local
+	if scope.flat {
+		f = evm.pushFrame()
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+	ret, returnGas, childGasUsage, err := evm.beginCallCode(f, scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee)
+	if f.enter {
+		if scope.flat {
+			f.retOffset, f.retSize = retOffset, retSize
+			return pc, nil, errEnterFrame
+		}
+		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+	if scope.flat {
+		evm.frames = evm.frames[:len(evm.frames)-1]
 	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, CALLCODE, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
 
@@ -1338,23 +1361,23 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	var local callFrame
+	f := &local
+	if scope.flat {
+		f = evm.pushFrame()
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+	ret, returnGas, childGasUsage, err := evm.beginDelegateCall(f, scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee)
+	if f.enter {
+		if scope.flat {
+			f.retOffset, f.retSize = retOffset, retSize
+			return pc, nil, errEnterFrame
+		}
+		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+	if scope.flat {
+		evm.frames = evm.frames[:len(evm.frames)-1]
 	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, DELEGATECALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
 
@@ -1383,26 +1406,23 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	var local callFrame
+	f := &local
+	if scope.flat {
+		f = evm.pushFrame()
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+	ret, returnGas, childGasUsage, err := evm.beginStaticCall(f, scope.Contract.Address(), toAddr, args, gas, &scope.callee)
+	if f.enter {
+		if scope.flat {
+			f.retOffset, f.retSize = retOffset, retSize
+			return pc, nil, errEnterFrame
+		}
+		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+	if scope.flat {
+		evm.frames = evm.frames[:len(evm.frames)-1]
 	}
-	if evm.FrameContext != nil {
-		// APPROVE can debit the payer even inside a static call.
-		scope.Contract.selfBalanceCached = false
-	}
-	evm.returnData = ret
+	scope.callReturned(evm, STATICCALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
 
