@@ -452,7 +452,12 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 			}
 			gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
 		}
-		cond = append(cond, "gasLeft >= "+gas)
+		switch {
+		case o.jump || o.name == "JUMPDEST":
+			cond = append(cond, "int64(gasLeft) >= int64("+gas+")")
+		case o.copyLen != "":
+			cond = append(cond, "gasLeft >= "+gas)
+		}
 		body := inlineBody(srcs, *o)
 		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
 		if o.grow != "" {

@@ -707,7 +707,7 @@ run:
 		// which reports the error.
 		if fastPath {
 			// execution/vm/vmgen inserts the fastOps switch here.
-			callContext.gas = gasLeft
+			callContext.gas = uint64(max(int64(gasLeft), 0))
 		}
 		callContext.cacheGen++
 		callContext.savedPC = pc
