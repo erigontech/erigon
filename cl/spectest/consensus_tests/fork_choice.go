@@ -385,7 +385,10 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttesterSlashing(data, false, false)
+			err = forkStore.OnAttesterSlashing(data, false, true)
+			if errors.Is(err, forkchoice.ErrIgnore) || errors.Is(err, forkchoice.ErrNoSlashableValidators) {
+				err = nil
+			}
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -449,6 +452,12 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			err = forkStore.OnBlock(ctx, blk, true, true, true)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
+				blk.Block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
+					if err := forkStore.OnBlockAttesterSlashing(slashing); !errors.Is(err, forkchoice.ErrIgnore) {
+						require.NoError(t, err, stepstr)
+					}
+					return true
+				})
 			} else {
 				require.Error(t, err, stepstr)
 			}
