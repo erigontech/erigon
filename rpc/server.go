@@ -27,6 +27,7 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -36,6 +37,15 @@ import (
 const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
+
+const (
+	// maxCallsInFlight bounds the calls of one connection that run or wait to write their answer.
+	// Past it the server stops reading, so a longer burst is served later instead of refused.
+	maxCallsInFlight = 1024
+	// callSlotWait is how long a call may wait for the ones before it. The server reads nothing
+	// meanwhile, so it could not see that the client left and cancel its calls.
+	callSlotWait = 30 * time.Second
+)
 
 // Server is an RPC server.
 type Server struct {
@@ -47,10 +57,11 @@ type Server struct {
 
 	batchConcurrency    uint
 	disableStreaming    bool
-	traceRequests       bool // Whether to print requests at INFO level
-	debugSingleRequest  bool // Whether to print requests at INFO level
-	batchLimit          int  // Maximum number of requests in a batch
-	subscriptionLimit   int  // Maximum number of concurrent subscriptions per connection; 0 = unlimited
+	traceRequests       bool  // Whether to print requests at INFO level
+	debugSingleRequest  bool  // Whether to print requests at INFO level
+	batchLimit          int   // Maximum number of requests in a batch
+	subscriptionLimit   int   // Maximum number of concurrent subscriptions per connection; 0 = unlimited
+	callLimit           int64 // Maximum number of calls one connection may have in flight
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
@@ -68,6 +79,7 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		services: serviceRegistry{logger: logger}, idgen: randomIDGenerator(), codecs: mapset.NewSet[ServerCodec](), batchConcurrency: batchConcurrency,
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
+		callLimit:         maxCallsInFlight,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
 		bodyLimit:         MaxRequestContentLength,
 	}
@@ -180,26 +192,60 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 	}
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
+	inFlight := semaphore.NewWeighted(s.callLimit)
 	for {
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
-		if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
-			h.handleBatchTooLarge(tooLarge, codec.takeRelease())
-			continue
+		tooLarge, isTooLarge := errors.AsType[*batchTooLargeError](err)
+		if isTooLarge {
+			err = nil
+		}
+		release := codec.takeRelease()
+		// Refused and empty batches get an answer too, so they take a slot.
+		slots := min(max(int64(len(msgs)), 1), s.callLimit)
+		if err == nil {
+			err = waitForCallSlots(inFlight, slots, codec.closed())
 		}
 		if err != nil {
+			if release != nil {
+				release()
+			}
 			// The connection is gone, so there is no point in finishing calls that
 			// are still being served on it. Cancel them before waiting for them.
 			h.cancelRoot()
 			h.close(err, nil)
 			return
 		}
-		release := codec.takeRelease()
-		if batch {
-			h.handleBatch(msgs, release)
-		} else {
-			h.handleMsg(msgs[0], nil, release)
+		done := func() {
+			if release != nil {
+				release()
+			}
+			inFlight.Release(slots)
+		}
+		switch {
+		case isTooLarge:
+			h.handleBatchTooLarge(tooLarge, done)
+		case batch:
+			h.handleBatch(msgs, done)
+		default:
+			h.handleMsg(msgs[0], nil, done)
 		}
 	}
+}
+
+func waitForCallSlots(inFlight *semaphore.Weighted, slots int64, closed <-chan any) error {
+	if inFlight.TryAcquire(slots) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callSlotWait)
+	defer cancel()
+	go func() {
+		select {
+		case <-closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return inFlight.Acquire(ctx, slots)
 }
 
 // newConnHandler builds the handler of one connection, so every transport applies the
