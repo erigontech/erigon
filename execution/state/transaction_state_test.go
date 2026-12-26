@@ -438,7 +438,23 @@ func TestTransientStorage(t *testing.T) {
 	}
 }
 
-// Crosses transientScanLimit, so lookups switch from the slot scan to the index.
+func TestTransientHashSpreadsOneWordKeys(t *testing.T) {
+	t.Parallel()
+	const n, buckets = 512, 1024
+	for word := range 4 {
+		seen := map[uint64]struct{}{}
+		for i := range n {
+			var k TransientKey
+			k[word] = uint64(i)
+			seen[transientHash(&k)%buckets] = struct{}{}
+		}
+		if len(seen) < n/2 {
+			t.Fatalf("keys differing in word %d fill %d of %d buckets", word, len(seen), buckets)
+		}
+	}
+}
+
+// Crosses transientScanLimit and grows the index several times.
 func TestTransientStorageManySlots(t *testing.T) {
 	t.Parallel()
 	state := New(nil)
@@ -446,7 +462,7 @@ func TestTransientStorageManySlots(t *testing.T) {
 
 	addr := accounts.Address{}
 	key := func(i int) TransientKey { return TransientKey(*uint256.NewInt(uint64(i))) }
-	const n = 2 * transientScanLimit
+	const n = 100 * transientScanLimit
 	var snap int
 	for i := range n {
 		if i == transientScanLimit/2 {
