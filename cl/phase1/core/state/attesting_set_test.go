@@ -18,6 +18,7 @@ package state
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,53 @@ func newIzarTestState(t *testing.T, cfg *clparams.BeaconChainConfig, epoch uint6
 		require.NoError(t, s.AddValidator(v, eb))
 	}
 	return s
+}
+
+func TestIzarBaseRewardFromParallelReaders(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := newIzarTestState(t, &cfg, 5, []uint64{32e9, 64e9, 128e9})
+	rewards := func() []uint64 {
+		got := make([]uint64, 8)
+		var readers sync.WaitGroup
+		for i := range got {
+			readers.Go(func() { got[i] = s.BaseRewardPerIncrement() })
+		}
+		readers.Wait()
+		return got
+	}
+	want := func(stake uint64) uint64 {
+		return cfg.EffectiveBalanceIncrement * cfg.BaseRewardFactor / utils.IntegerSquareRoot(stake)
+	}
+
+	for _, got := range rewards() {
+		require.Equal(t, want(224e9), got)
+	}
+	require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(0, 2048e9))
+	for _, got := range rewards() {
+		require.Equal(t, want(2240e9), got)
+	}
+	require.NoError(t, s.SetExitEpochForValidatorAtIndex(2, 6))
+	require.NoError(t, s.SetSlot(6*cfg.SlotsPerEpoch))
+	require.Equal(t, want(2112e9), s.BaseRewardPerIncrement())
+}
+
+func TestIzarBaseRewardAfterNewValidatorAndCopy(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	src := newIzarTestState(t, &cfg, 5, []uint64{32e9, 2048e9})
+	want := src.BaseRewardPerIncrement()
+
+	s := newIzarTestState(t, &cfg, 5, []uint64{32e9})
+	require.Less(t, want, s.BaseRewardPerIncrement())
+	added := solid.NewValidatorPQ()
+	added.SetEffectiveBalance(2048e9)
+	added.SetExitEpoch(cfg.FarFutureEpoch)
+	require.NoError(t, s.AddValidator(added, 2048e9))
+	require.Equal(t, want, s.BaseRewardPerIncrement())
+
+	reused := newIzarTestState(t, &cfg, 5, []uint64{32e9})
+	require.Less(t, want, reused.BaseRewardPerIncrement())
+	require.NoError(t, src.CopyInto(reused))
+	require.Equal(t, want, reused.BaseRewardPerIncrement())
 }
 
 func TestGetAttestingSet(t *testing.T) {

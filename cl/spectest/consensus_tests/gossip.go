@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -614,8 +615,30 @@ func validateProposerSlashing(
 	}
 
 	// 6. Verify both signatures.
-	if verifyProposerSlashingSignatures(s, slashing) != nil {
-		return "reject"
+	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
+		domain, err := s.GetDomain(
+			s.BeaconConfig().DomainBeaconProposer,
+			state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
+		)
+		if err != nil {
+			return "reject"
+		}
+		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+		if err != nil {
+			return "reject"
+		}
+		var valid bool
+		if s.Version() >= clparams.IzarVersion {
+			err = pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature)
+			valid = err == nil
+		} else {
+			pk := proposer.PublicKey()
+			valid, err = bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
+		}
+		if err != nil || !valid {
+			return "reject"
+		}
 	}
+
 	return "valid"
 }

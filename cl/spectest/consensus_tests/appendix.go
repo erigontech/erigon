@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 )
 
 var TestFormats = spectest.Appendix{}
@@ -56,7 +57,8 @@ func init() {
 		With("historical_summaries_update", historicalSummariesUpdateTest).
 		With("builder_pending_payments", builderPendingPaymentsTest).
 		With("pending_deposits_churn", pendingDepositTest).
-		With("ptc_window", ptcWindowTest)
+		With("ptc_window", ptcWindowTest).
+		With("attesting_set_update", NewEpochProcessing(statechange.ProcessAttestingSetUpdate))
 	TestFormats.Add("finality").
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").
@@ -70,7 +72,8 @@ func init() {
 		With("on_merge_block", &ForkChoice{}).
 		With("ex_ante", &ForkChoice{}).
 		With("on_execution_payload_envelope", &ForkChoice{}).
-		With("get_parent_payload_status", &ForkChoice{})
+		With("get_parent_payload_status", &ForkChoice{}).
+		With("payload_boost", &ForkChoice{})
 	TestFormats.Add("fork").
 		With("fork", ForksFork)
 	TestFormats.Add("genesis").
@@ -103,7 +106,8 @@ func init() {
 		WithFn("builder_deposit_request", operationBuilderDepositRequestHandler).
 		WithFn("builder_exit_request", operationBuilderExitRequestHandler).
 		WithFn("validator_pq_registration_request", operationValidatorPQRegistrationRequestHandler).
-		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler)
+		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler).
+		WithFn("randao", operationRandaoHandler)
 	TestFormats.Add("random").
 		With("random", SanityBlocks)
 	TestFormats.Add("rewards").
@@ -319,12 +323,18 @@ func addSszTests() {
 		With("AggregationBits", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveBitList {
 			return progressiveBitList{solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee))}
 		})).
-		With("Attestations", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.Attestation] {
-			return gloasBody(cfg).Attestations
-		})).
-		With("AttesterSlashings", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.AttesterSlashing] {
-			return gloasBody(cfg).AttesterSlashings
-		})).
+		With("Attestations", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*solid.Attestation] {
+			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).Attestations
+		}, runAfterVersion(clparams.GloasVersion))).
+		With("AttestingSet", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *solid.AttestingSet {
+			return solid.NewAttestingSet(0, solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit), solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit), 0)
+		}, runAfterVersion(clparams.IzarVersion))).
+		With("AttestingSetIndices", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *solid.AttestingSetIndices {
+			return solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit)
+		}, runAfterVersion(clparams.IzarVersion))).
+		With("AttesterSlashings", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*cltypes.AttesterSlashing] {
+			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).AttesterSlashings
+		}, runAfterVersion(clparams.GloasVersion))).
 		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
 			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
 		})).

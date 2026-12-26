@@ -96,6 +96,29 @@ func (imp *impl) ProcessProposerSlashing(
 	return err
 }
 
+func validateIndexedAttestationForMode(s abstract.BeaconState, att *cltypes.IndexedAttestation, fullValidation bool) (bool, error) {
+	if fullValidation {
+		return state.IsValidIndexedAttestation(s, att)
+	}
+	inds := att.AttestingIndices
+	if err := state.ValidateIndexedAttestationIndices(s.BeaconConfig(), s.Version(), inds); err != nil {
+		return false, err
+	}
+	if last := inds.Get(inds.Length() - 1); last >= uint64(s.ValidatorLength()) {
+		return false, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+	}
+	if s.Version() >= clparams.IzarVersion {
+		if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
+			got := 0
+			if att.XMSSSignatures != nil {
+				got = att.XMSSSignatures.Len()
+			}
+			return false, fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
+		}
+	}
+	return true, nil
+}
+
 func (imp *impl) ProcessAttesterSlashing(
 	s abstract.BeaconState,
 	attSlashing *cltypes.AttesterSlashing,
@@ -107,7 +130,7 @@ func (imp *impl) ProcessAttesterSlashing(
 		return fmt.Errorf("attestation data not slashable: %+v; %+v", att1.Data, att2.Data)
 	}
 
-	valid, err := state.IsValidIndexedAttestation(s, att1)
+	valid, err := validateIndexedAttestationForMode(s, att1, imp.FullValidation)
 	if err != nil {
 		return fmt.Errorf("error calculating indexed attestation 1 validity: %w", err)
 	}
@@ -115,7 +138,7 @@ func (imp *impl) ProcessAttesterSlashing(
 		return errors.New("invalid indexed attestation 1")
 	}
 
-	valid, err = state.IsValidIndexedAttestation(s, att2)
+	valid, err = validateIndexedAttestationForMode(s, att2, imp.FullValidation)
 	if err != nil {
 		return fmt.Errorf("error calculating indexed attestation 2 validity: %w", err)
 	}

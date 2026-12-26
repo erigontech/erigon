@@ -298,26 +298,33 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 		prevEpoch = epoch - 1
 	}
 	totalActiveStake := a.totalActiveStake(validatorSet, epoch)
-	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSet(cfg, prevEpoch, validatorSet, previousParticipation)
 	version := cfg.GetCurrentStateVersion(epoch)
 	weights := cfg.ParticipationWeightsForVersion(version)
 
 	inAttesting := make(map[uint64]struct{}, len(prevSet.core)+len(prevSet.orbit))
+	activeIndices := make([]uint32, 0, len(prevSet.core)+len(prevSet.orbit))
 	for _, idx := range prevSet.core {
 		inAttesting[idx] = struct{}{}
+		if idx < uint64(validatorSet.Length()) {
+			activeIndices = append(activeIndices, uint32(idx))
+		}
 	}
 	inOrbit := make(map[uint64]struct{}, len(prevSet.orbit))
 	for _, idx := range prevSet.orbit {
 		inAttesting[idx] = struct{}{}
 		inOrbit[idx] = struct{}{}
+		if idx < uint64(validatorSet.Length()) {
+			activeIndices = append(activeIndices, uint32(idx))
+		}
 	}
+	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSetForIndices(cfg, activeIndices, validatorSet, previousParticipation)
 	orbitLen := uint64(len(prevSet.orbit))
 	orbitCandidateCount := prevSet.orbitCandidateCount
 
 	previousAttestingBalance := uint64(0)
 	flagsTotalBalances := make([]uint64, len(weights))
 	for idx := range inAttesting {
-		if int(idx) >= validatorSet.Length() {
+		if idx >= uint64(validatorSet.Length()) {
 			continue
 		}
 		eb := validatorSet.Get(int(idx)).EffectiveBalance()

@@ -29,13 +29,14 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
-	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/common"
 )
 
 const (
@@ -70,11 +71,7 @@ func operationAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) 
 	if preState.Version() >= clparams.GloasVersion {
 		parentSlot = preState.LatestBlockHeader().Slot
 	}
-	impl, err := machineForCase(root, c)
-	if err != nil {
-		return err
-	}
-	if err := impl.ProcessAttestations(preState, solid.NewDynamicListSSZFromList([]*solid.Attestation{att}, 128), parentSlot); err != nil {
+	if err := c.Machine.ProcessAttestations(preState, solid.NewDynamicListSSZFromList([]*solid.Attestation{att}, 128), parentSlot); err != nil {
 		if expectedError {
 			return nil
 		}
@@ -121,38 +118,6 @@ func operationAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 	return nil
 }
 
-func verifyProposerSlashingSignatures(s *state.CachingBeaconState, slashing *cltypes.ProposerSlashing) error {
-	if s.Version() >= clparams.IzarVersion {
-		return machine.VerifyPQProposerSlashingSignatures(s, slashing)
-	}
-	proposer, err := s.ValidatorForValidatorIndex(int(slashing.Header1.Header.ProposerIndex))
-	if err != nil {
-		return err
-	}
-	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
-		domain, err := s.GetDomain(
-			s.BeaconConfig().DomainBeaconProposer,
-			state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
-		)
-		if err != nil {
-			return fmt.Errorf("unable to get domain: %w", err)
-		}
-		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
-		if err != nil {
-			return fmt.Errorf("unable to compute signing root: %w", err)
-		}
-		pk := proposer.PublicKey()
-		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return errors.New("invalid proposer slashing signature")
-		}
-	}
-	return nil
-}
-
 func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
@@ -170,11 +135,36 @@ func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 		}
 		return err
 	}
-	if err := verifyProposerSlashingSignatures(preState, att); err != nil {
-		if expectedError {
-			return nil
-		}
+	proposer, err := preState.ValidatorForValidatorIndex(int(att.Header1.Header.ProposerIndex))
+	if err != nil {
 		return err
+	}
+	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{att.Header1, att.Header2} {
+		domain, err := preState.GetDomain(
+			preState.BeaconConfig().DomainBeaconProposer,
+			state.GetEpochAtSlot(preState.BeaconConfig(), signedHeader.Header.Slot),
+		)
+		if err != nil {
+			return fmt.Errorf("unable to get domain: %w", err)
+		}
+		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+		if err != nil {
+			return fmt.Errorf("unable to compute signing root: %w", err)
+		}
+		var valid bool
+		if preState.Version() >= clparams.IzarVersion {
+			err = pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature)
+			valid = err == nil
+		} else {
+			pk := proposer.PublicKey()
+			valid, err = bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
+		}
+		if err != nil || !valid {
+			if expectedError {
+				return nil
+			}
+			return errors.New("verification error")
+		}
 	}
 
 	if expectedError {
@@ -186,6 +176,45 @@ func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 	expectedRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
 
+	assert.EqualValues(t, expectedRoot, haveRoot)
+	return nil
+}
+
+func operationRandaoHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
+	preState := readFrozenPreState(t, root, c.Version())
+	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
+	expectedError := os.IsNotExist(err)
+	if err != nil && !expectedError {
+		return err
+	}
+	body := cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, c.Version())
+	if err := spectest.ReadSszOld(root, body, c.Version(), "body.ssz_snappy"); err != nil {
+		return err
+	}
+	proposerIndex, err := preState.GetBeaconProposerIndex()
+	if err != nil {
+		return err
+	}
+	var reveal []byte
+	if c.Version() >= clparams.IzarVersion {
+		reveal = body.GetVRFProof()
+	} else {
+		randao := body.GetRandaoReveal()
+		reveal = randao[:]
+	}
+	if err := c.Machine.ProcessRandao(preState, reveal, proposerIndex); err != nil {
+		if expectedError {
+			return nil
+		}
+		return err
+	}
+	if expectedError {
+		return errors.New("expected error")
+	}
+	haveRoot, err := preState.HashSSZ()
+	require.NoError(t, err)
+	expectedRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
 	assert.EqualValues(t, expectedRoot, haveRoot)
 	return nil
 }
@@ -716,7 +745,11 @@ func operationExecutionPayloadBidHandler(t *testing.T, root fs.FS, c spectest.Te
 	if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
 		var err error
 		if preState.Version() >= clparams.IzarVersion {
-			err = machine.VerifyPQBidSignature(preState, signedBid)
+			var signingRoot, pubkey []byte
+			_, signingRoot, pubkey, err = state.ExecutionPayloadBidSignatureSet(preState, signedBid)
+			if err == nil {
+				err = pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedBid.XMSSSignature)
+			}
 		} else {
 			err = verifySignatureSet(state.ExecutionPayloadBidSignatureSet(preState, signedBid))
 		}

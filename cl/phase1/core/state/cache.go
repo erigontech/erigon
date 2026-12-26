@@ -19,6 +19,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -56,8 +57,7 @@ type CachingBeaconState struct {
 
 	totalActiveBalanceCache     *uint64
 	totalActiveBalanceRootCache uint64
-	totalActiveStakeCache       *uint64
-	totalActiveStakeRootCache   uint64
+	activeStakeRootCache        atomic.Uint64
 	proposerIndex               *uint64
 	previousStateRoot           common.Hash
 }
@@ -264,26 +264,17 @@ func (b *CachingBeaconState) _refreshActiveBalancesIfNeeded() {
 	b.setTotalActiveBalance(total)
 }
 
-func (b *CachingBeaconState) _refreshActiveStakeIfNeeded() {
+func (b *CachingBeaconState) activeStakeRoot() uint64 {
 	if b.Version() < clparams.IzarVersion {
 		b._refreshActiveBalancesIfNeeded()
-		return
+		return b.totalActiveBalanceRootCache
 	}
-	if b.totalActiveStakeCache != nil && *b.totalActiveStakeCache != 0 {
-		return
+	root := b.activeStakeRootCache.Load()
+	if root == 0 {
+		root = utils.IntegerSquareRoot(GetTotalActiveStake(b))
+		b.activeStakeRootCache.Store(root)
 	}
-	total := GetTotalActiveStake(b)
-	b.totalActiveStakeCache = &total
-	b.totalActiveStakeRootCache = utils.IntegerSquareRoot(total)
-}
-
-func (b *CachingBeaconState) activeStakeRoot() uint64 {
-	if b.Version() >= clparams.IzarVersion {
-		b._refreshActiveStakeIfNeeded()
-		return b.totalActiveStakeRootCache
-	}
-	b._refreshActiveBalancesIfNeeded()
-	return b.totalActiveBalanceRootCache
+	return root
 }
 
 func (b *CachingBeaconState) setTotalActiveBalance(total uint64) {
@@ -343,8 +334,7 @@ func (b *CachingBeaconState) rebuildPubkeyIndex() {
 }
 
 func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
-	b.totalActiveStakeCache = nil
-	b.totalActiveStakeRootCache = 0
+	b.activeStakeRootCache.Store(0)
 	if totalActiveBalance == nil {
 		b.totalActiveBalanceCache = nil
 		b._refreshActiveBalancesIfNeeded()
