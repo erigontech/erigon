@@ -458,6 +458,9 @@ func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, block 
 		return err
 	}
 	if !ok || hash != block.Hash() {
+		if err := rpchelper.CheckBlockExecuted(tx, block.NumberU64()); err != nil {
+			return err
+		}
 		return fmt.Errorf("block %d (%#x) is not canonical in the state view", block.NumberU64(), block.Hash())
 	}
 	return nil

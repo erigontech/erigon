@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
 type blockHashReader struct {
@@ -172,7 +173,11 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		}, nil, tx)
 	})
 	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(generated))
+	require.NoError(t, m.InsertChain(generated.Slice(0, 2)))
+	viewBeforeBlock, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer viewBeforeBlock.Rollback()
+	require.NoError(t, m.InsertChain(generated.Slice(2, 3)))
 	block := generated.Blocks[2]
 	txHash, grandparentHash, parentHash := block.Transactions()[0].Hash(), generated.Blocks[0].Hash(), generated.Blocks[1].Hash()
 	ancestorHashes := hexutil.Encode(slices.Concat(grandparentHash[:], parentHash[:]))
@@ -217,15 +222,11 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		return NewPrivateDebugAPI(base, db, nil, &rpccfg.DebugApiConfig{})
 	}
 	trace := func(result any, run func(stream *jsonstream.Stream) error) error {
-		var buf bytes.Buffer
-		stream := jsonstream.New(&buf)
-		if err := run(stream); err != nil {
+		out, err := streamedResult(run)
+		if err != nil {
 			return err
 		}
-		if err := stream.Flush(); err != nil {
-			return err
-		}
-		return json.Unmarshal(buf.Bytes(), result)
+		return json.Unmarshal(out.([]byte), result)
 	}
 	traceBlock := func(run func(stream *jsonstream.Stream) error) (any, error) {
 		var got []struct{ Result ethapi.ExecutionResult }
@@ -297,6 +298,13 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			})
 		}
 	}
+	t.Run("debug_traceTransaction/block newer than the view", func(t *testing.T) {
+		err := trace(new(ethapi.ExecutionResult), func(stream *jsonstream.Stream) error {
+			return debugAPI(historyViewDB{TemporalRoDB: m.DB, tx: viewBeforeBlock}).TraceTransaction(t.Context(), txHash, nil, stream)
+		})
+		var notExecuted *rpchelper.BlockNotExecutedError
+		require.ErrorAs(t, err, &notExecuted)
+	})
 	t.Run("debug_traceTransaction/another transaction at the index", func(t *testing.T) {
 		tx, err := m.DB.BeginTemporalRo(t.Context())
 		require.NoError(t, err)
