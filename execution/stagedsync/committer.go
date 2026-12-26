@@ -117,6 +117,11 @@ type commitmentCalculator struct {
 	// blockTxs counts the block's txResults with writes; drives commitmentIntraBlockTxs.
 	blockTxs int
 
+	probeMidN, probeMidKeys, probeEndKeys int
+	probeMidWall                          time.Duration
+	probeMidEnd                           time.Time
+	probeCPU                              time.Duration
+
 	// balUpdates is the per-block BAL fold buffer, Reset and reused across blocks
 	// to avoid reallocating a fresh prefix-trie arena each block.
 	balUpdates *commitment.Updates
@@ -538,9 +543,18 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 				gap = -d
 			}
 			residual := stageWall - execActive - commitActive + overlap - gap
+			var midTail time.Duration
+			if cc.probeMidN > 0 {
+				midTail = cc.probeMidEnd.Sub(r.execEndedAt)
+			}
+			cpu := processCPU()
 			cc.logger.Info("[np-phase] stage", "blk", r.BlockNum,
 				"stage", stageWall, "exec", execActive, "commit", commitActive,
-				"overlap", overlap, "gap", gap, "residual", residual)
+				"overlap", overlap, "gap", gap, "residual", residual,
+				"midN", cc.probeMidN, "midWall", cc.probeMidWall, "midKeys", cc.probeMidKeys, "midTail", midTail,
+				"endKeys", cc.probeEndKeys, "cpu", cpu-cc.probeCPU)
+			cc.probeCPU = cpu
+			cc.probeMidN, cc.probeMidKeys, cc.probeEndKeys, cc.probeMidWall = 0, 0, 0, 0
 		}
 		cc.forgetBlock(r.BlockNum)
 		cc.maybeComputeAhead(ctx, r.BlockNum+1)
@@ -927,6 +941,22 @@ func (cc *commitmentCalculator) finishPrefetch() {
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
+	if logNpPhases {
+		start, keys := time.Now(), len(cc.touchedAccounts)
+		for _, s := range cc.touchedStorage {
+			keys += len(s)
+		}
+		defer func() {
+			if m.midBlock {
+				cc.probeMidN++
+				cc.probeMidKeys += keys
+				cc.probeMidWall += time.Since(start)
+				cc.probeMidEnd = time.Now()
+			} else {
+				cc.probeEndKeys = keys
+			}
+		}()
+	}
 	cc.finishPrefetch()
 	if cc.computeErr != nil {
 		if m.midBlock {
