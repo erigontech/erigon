@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -704,23 +705,28 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		}
 	})
 
-	// A copy whose request ends stops at its next block, and the next copy goes on from the epochs it shared.
+	// A copy whose request ends stops at its next block, also inside the walk of a change that is not finalized, here
+	// by signers outside the set, and the next copy goes on from the epochs it shared.
 	t.Run("the first copy's request ends", func(t *testing.T) {
 		node := f.node()
+		headers := slices.Clone(main.headers[:3])
+		for n := uint64(3); n <= 6; n++ {
+			headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: common.Address{0xee}})
+		}
 		ctx, cancel := context.WithCancel(t.Context())
-		view := main
-		view.ctx = ctx
+		view := headerChain{headers: headers, ctx: ctx}
 		view.read = func(number uint64) {
-			if number == 4 {
+			if number == 5 {
 				cancel()
 			}
 		}
-		_, _, _, err := f.replay(node, view, replayHead, nil)
+		_, _, _, err := f.replay(node, view, 6, nil)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, uint64(2), node.shared.last.Load().base)
-		sim, from, _, err := f.replay(node, main, replayHead, nil)
+		view = headerChain{headers: headers}
+		sim, from, _, err := f.replay(node, view, 6, nil)
 		require.NoError(t, err)
 		require.Equal(t, uint64(3), from[0])
-		f.requireRebuilt(main, replayHead, sim)
+		f.requireRebuilt(view, 6, sim)
 	})
 }
