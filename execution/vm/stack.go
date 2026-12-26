@@ -72,7 +72,8 @@ func (st *Stack) popCopy() uint256.Int {
 }
 
 // pop pops the top item and returns a pointer to its slot. The value stays
-// valid until the stack next push/dup/swap
+// valid until the next push/dup/swap or nested call: a callee's stack starts
+// at the caller's top, so it writes over the popped slots.
 func (st *Stack) pop() *uint256.Int {
 	st.top--
 	return &st.data[st.top]
