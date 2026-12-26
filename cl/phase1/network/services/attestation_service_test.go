@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"slices"
@@ -1013,21 +1014,39 @@ func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideThe
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
-type failsOnSecondLook struct {
+type forkChoiceWithFailedMark struct {
 	*mock_services.ForkChoiceStorageMock
-	looks int
+	failed func() bool
 }
 
-func (f *failsOnSecondLook) FailedStateTransition(common.Hash) bool {
-	f.looks++
-	return f.looks > 1
+func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed() }
+
+func failsOnSecondLook() func() bool {
+	looks := 0
+	return func() bool {
+		looks++
+		return looks > 1
+	}
+}
+
+func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMarkIsNotRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, func() bool { return true }}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().NotContains(fmt.Sprint(err), "failed validation")
 }
 
 func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheChecksIsRejected() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
 	service := t.attService.(*attestationService)
-	service.forkchoiceStore = &failsOnSecondLook{ForkChoiceStorageMock: t.mockForkChoice}
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, failsOnSecondLook()}
 
 	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{Data: data},

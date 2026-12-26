@@ -1148,11 +1148,22 @@ func TestAggregateAndProofForFailedBlockIsRejectedOutsideTheSlotWindow(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofForImportedBlockWithAnOldFailedMarkIsNotRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, func() bool { return true }}
+
+	require.NotContains(t, fmt.Sprint(service.ProcessMessage(t.Context(), nil, agg)), "failed validation")
+}
+
 func TestAggregateAndProofForBlockThatFailsDuringTheChecksIsRejected(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &failsOnSecondLook{ForkChoiceStorageMock: fcu}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, failsOnSecondLook()}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
 	require.ErrorContains(t, err, "failed validation")
