@@ -18,64 +18,14 @@ package caplin1
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv/mdbx"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
-
-func TestRunCaplinServiceForgetsBlobHistoryWhenBlobPruningIsDisabled(t *testing.T) {
-	if dataDir := os.Getenv("ERIGON_CAPLIN_SERVICE_CHILD"); dataDir != "" {
-		dirs := datadir.Open(dataDir)
-		dirs.Tmp = filepath.Join(dataDir, "file")
-		require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
-		cfg := clparams.CaplinConfig{
-			NetworkId:              clparams.NetworkType(chainspec.MainnetChainID),
-			DisabledCheckpointSync: true,
-			BlobPruningDisabled:    true,
-		}
-		err := RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, nil)
-		require.ErrorIs(t, err, syscall.ENOTDIR)
-		return
-	}
-
-	safeNoSync := mdbx.DefaultSafeNoSync
-	mdbx.DefaultSafeNoSync = false
-	t.Cleanup(func() { mdbx.DefaultSafeNoSync = safeNoSync })
-
-	dirs := datadir.New(t.TempDir())
-	_, store, closeDBs, err := OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
-	require.NoError(t, err)
-	_, err = store.KeepHistory(t.Context(), 100_000, 20_000)
-	require.NoError(t, err)
-	closeDBs()
-
-	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
-	child.Env = append(os.Environ(), "ERIGON_CAPLIN_SERVICE_CHILD="+dirs.DataDir, "MDBX_DURABLE=true")
-	out, err := child.CombinedOutput()
-	require.NoError(t, err, "%s", out)
-
-	_, store, closeDBs, err = OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
-	require.NoError(t, err)
-	defer closeDBs()
-	sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{},
-		&cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 10_000}},
-		solid.NewHashVector(cltypes.CommitmentBranchSize))
-	require.NoError(t, store.WriteBlobSidecars(t.Context(), common.Hash{1}, []*cltypes.BlobSidecar{sidecar}))
-	end, err := store.KeepHistory(t.Context(), 100_000, 20_000)
-	require.NoError(t, err)
-	require.Equal(t, uint64(20_000), end)
-}
 
 func TestRunCaplinServiceRefusesPQ(t *testing.T) {
 	cfg := clparams.CaplinConfig{

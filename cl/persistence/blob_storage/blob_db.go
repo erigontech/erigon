@@ -191,7 +191,7 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 	}
 	bs.keepBelow.Store(end)
 	bs.historyRead.Store(true)
-	if len(buckets) == 0 || buckets[0]*subdivisionSlot >= end {
+	if len(buckets) == 0 || buckets[0] >= end/subdivisionSlot {
 		return 0, nil
 	}
 	return end, nil
@@ -205,8 +205,11 @@ func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
 
 func historyEnd(buckets []uint64, floor, window uint64) (end uint64) {
 	for i, bucket := range buckets {
+		if bucket >= floor/subdivisionSlot {
+			break
+		}
 		old := (bucket+1)*subdivisionSlot+window < floor
-		joined := i > 0 && bucket == buckets[i-1]+1 && bucket < floor/subdivisionSlot
+		joined := i > 0 && bucket == buckets[i-1]+1
 		if !old && !joined {
 			break
 		}

@@ -465,6 +465,13 @@ func TestCleanupAndPruningKeepsBlobFoldersJoinedToHistory(t *testing.T) {
 			folders: []uint64{6, 7, 8, 9},
 			want:    []uint64{8, 9},
 		},
+		{
+			name:    "stray folder with a huge number",
+			head:    120_000,
+			folders: []uint64{1, 2, 3, 4, 5},
+			empty:   []string{"1844674407370955"},
+			want:    []uint64{1, 2, 3, 4, 5, 1844674407370955},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -585,6 +592,10 @@ func TestCleanupAndPruningReportsNoBlobHistoryAfterItsFoldersAreDeleted(t *testi
 	require.Len(t, handler.records, 1)
 
 	require.NoError(t, fs.Remove("1"))
+	start()
+	require.Len(t, handler.records, 1)
+
+	require.NoError(t, fs.Mkdir("1844674407370956", 0o755))
 	start()
 	require.Len(t, handler.records, 1)
 }
