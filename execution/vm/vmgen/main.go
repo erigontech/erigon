@@ -459,8 +459,9 @@ func checks(o *fastOp) (cond, stackCond []string, gas string) {
 // that op, reached by goto. Each op still passes its own checks; a failed check
 // dispatches the op as usual.
 func fusedSeqs() [][]string {
-	var seqs [][]string
-	for _, c := range []string{"LT", "GT", "SLT", "SGT", "EQ", "ISZERO"} {
+	compares := []string{"LT", "GT", "SLT", "SGT", "EQ", "ISZERO"}
+	seqs := make([][]string, 0, 2*len(compares))
+	for _, c := range compares {
 		seqs = append(seqs, []string{c, "PUSH2", "JUMPI"}, []string{c, "ISZERO", "PUSH2", "JUMPI"})
 	}
 	return seqs
