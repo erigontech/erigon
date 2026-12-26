@@ -211,22 +211,23 @@ func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
 func TestSstoreLoopAfterSelfdestructRecordsOneOrigin(t *testing.T) {
 	for _, preserve := range []bool{false, true} {
 		addr := accounts.InternAddress(common.Address{0xA0, 0xb8})
-		key := accounts.InternKey(common.Hash{3})
+		keys := []accounts.StorageKey{accounts.InternKey(common.Hash{3}), accounts.InternKey(common.Hash{5})}
 		acc := accounts.NewAccount()
 		acc.Nonce, acc.Incarnation = 1, 1
-		r := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(11)}}
+		r := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{keys[0]: *uint256.NewInt(11), keys[1]: *uint256.NewInt(12)}}
 		ts := NewWithVersionMap(r, NewVersionMap(nil))
 		ts.WithTxContext(100, 0)
 		_, err := ts.Selfdestruct(addr, preserve)
 		require.NoError(t, err)
 		for i := range 100 {
+			key := keys[min(i, 1)]
 			_, err = ts.GetState(addr, key)
 			require.NoError(t, err)
 			_, err = ts.GetCommittedState(addr, key)
 			require.NoError(t, err)
 			require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(uint64(100 + i%2))))
 		}
-		require.Len(t, ts.origins.slots, 1, "preserve=%v", preserve)
+		require.Len(t, ts.origins.slots, 2, "preserve=%v", preserve)
 	}
 }
 
@@ -271,4 +272,30 @@ func TestResetClearsOriginReferences(t *testing.T) {
 	ts.Reset()
 	require.Equal(t, originSlot{}, ts.origins.slots[:1][0])
 	require.Equal(t, originAccount{}, ts.origins.accounts[:1][0])
+}
+
+func TestRevertedCreateReadKeepsCommittedOrigin(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{0xA0, 0xb9})
+	key := accounts.InternKey(common.Hash{4})
+	acc := accounts.NewAccount()
+	acc.Nonce, acc.Incarnation = 1, 1
+	r := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(11)}}
+	vm := NewVersionMap(nil)
+	ts := NewWithVersionMap(r, vm)
+	ts.WithTxContext(100, 0)
+
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.GetState(addr, key)
+	require.NoError(t, err)
+	ts.RevertToSnapshot(snap, nil)
+	_, err = ts.Selfdestruct(addr, false)
+	require.NoError(t, err)
+	_, err = ts.GetCommittedState(addr, key)
+	require.NoError(t, err)
+	ts.PublishOrigins()
+
+	v, ok := vm.LoadOriginStorage(addr, key)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(11), v)
 }

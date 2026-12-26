@@ -820,17 +820,14 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	if cc, ok := s.ownCreateContract(addr); !(ok && cc) && !readAtOrigin(s, addr, key) {
-		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
+		// A read at originIndex survives a revert, also one of fresh storage that collected no origin.
+		if tr, ok := s.reads.GetStorage(addr, key); !ok || tr.Version.TxIndex != originIndex || !s.origins.hasSlot(addr, key) {
+			s.recordStorageOrigin(addr, key, val) // origin set, published at flush (not a mid-read versionMap write)
+		}
 	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
-}
-
-// readAtOrigin reports whether this tx already read the slot at its origin, so its origin is recorded.
-func readAtOrigin(s *TransactionState, addr accounts.Address, key accounts.StorageKey) bool {
-	tr, ok := s.reads.GetStorage(addr, key)
-	return ok && tr.Version.TxIndex == originIndex
 }
 
 // gateOriginAccount applies the in-block lifecycle gate to a committed-origin account:
@@ -862,7 +859,7 @@ func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Accou
 		return nil, UnknownSource, UnknownVersion, false, nil
 	}
 	origin := *committed
-	s.recordAddressOrigin(addr, &origin) // origin write-set, published to the origin map at flush
+	s.recordAddressOrigin(addr, &origin) // origin set, published to the origin map at flush
 	ver = Version{TxIndex: originIndex}
 	// A destructed origin reads absent and is NOT recorded as an AddressPath read (its
 	// SD dependency travels on the field reads). Only an alive origin is recorded, so its

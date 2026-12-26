@@ -3172,7 +3172,11 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	if ts.noOrigins {
 		return
 	}
-	ts.origins.slots = append(ts.origins.slots, originSlot{originStorageKey{addr, key}, val})
+	k := originStorageKey{addr, key}
+	ts.origins.slots = append(ts.origins.slots, originSlot{k, val})
+	if ts.origins.index != nil {
+		ts.origins.index[k] = struct{}{}
+	}
 }
 
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
@@ -3210,6 +3214,18 @@ type originSlot struct {
 type originSet struct {
 	accounts []originAccount
 	slots    []originSlot
+	index    map[originStorageKey]struct{} // slots' keys, built on the first hasSlot
+}
+
+func (o *originSet) hasSlot(addr accounts.Address, key accounts.StorageKey) bool {
+	if o.index == nil {
+		o.index = make(map[originStorageKey]struct{}, len(o.slots))
+		for _, s := range o.slots {
+			o.index[s.originStorageKey] = struct{}{}
+		}
+	}
+	_, ok := o.index[originStorageKey{addr, key}]
+	return ok
 }
 
 func (o *originSet) reset() {
@@ -3217,6 +3233,7 @@ func (o *originSet) reset() {
 	clear(o.slots)
 	o.accounts = o.accounts[:0]
 	o.slots = o.slots[:0]
+	o.index = nil
 	if cap(o.accounts) > maxPooledEntries {
 		o.accounts = nil
 	}
