@@ -77,7 +77,8 @@ func init() {
 		With("should_apply_proposer_boost", &ForkChoice{}).
 		With("reorg", &ForkChoice{}).
 		With("filter_node_tree_variants", &ForkChoice{}).
-		With("withholding", &ForkChoice{})
+		With("withholding", &ForkChoice{}).
+		With("deposit_with_reorg", &ForkChoice{})
 	TestFormats.Add("fork").
 		With("fork", ForksFork)
 	TestFormats.Add("genesis").
