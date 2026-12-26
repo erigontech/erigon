@@ -32,10 +32,10 @@ type RemoteCheckpointSync struct {
 	beaconConfig *clparams.BeaconChainConfig
 	net          clparams.NetworkType
 	timeout      time.Duration
-	expectedRoot *common.Hash
+	expectedRoot common.Hash
 }
 
-func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType, expectedRoot *common.Hash) CheckpointSyncer {
+func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType, expectedRoot common.Hash) CheckpointSyncer {
 	return &RemoteCheckpointSync{
 		beaconConfig: beaconConfig,
 		net:          net,
@@ -83,10 +83,8 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
-		if r.expectedRoot != nil {
-			if err := raw.ValidateGenesisValidatorsRootSSZ(*r.expectedRoot, marshaled, uri); err != nil {
-				return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
-			}
+		if err := raw.ValidateGenesisValidatorsRootSSZ(r.expectedRoot, marshaled, uri); err != nil {
+			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
 
 		slot, err := utils.ExtractSlotFromSerializedBeaconState(marshaled)

@@ -163,7 +163,7 @@ func (c *Chain) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType, &genesisValidatorsRoot).GetLatestBeaconState(ctx)
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}
@@ -723,7 +723,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	}
 
 	genesisValidatorsRoot := gSpot.GenesisValidatorsRoot()
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t, &genesisValidatorsRoot).GetLatestBeaconState(ctx)
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}

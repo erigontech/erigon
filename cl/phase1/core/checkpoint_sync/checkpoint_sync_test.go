@@ -87,7 +87,7 @@ func TestRemoteCheckpointSyncChecksStateVersion(t *testing.T) {
 				cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0
 				require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(fixture.PreState.Slot()/cfg.SlotsPerEpoch))
 			}
-			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID, nil)
+			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID, fixture.PreState.GenesisValidatorsRoot())
 			got, err := syncer.GetLatestBeaconState(t.Context())
 			switch {
 			case tc.pq:
@@ -177,7 +177,7 @@ func TestRemoteCheckpointSync(t *testing.T) {
 
 	// Only 1 OK HTTP server, so we must get the expected state
 	setCheckpointURLs(t, mockServer.URL)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, expectedState.GenesisValidatorsRoot())
 	actualState, err := syncer.GetLatestBeaconState(context.Background())
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -200,7 +200,7 @@ func TestRemoteCheckpointSyncTimeout(t *testing.T) {
 
 	// Only slow HTTP servers, so we must get a timeout
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond, nil}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond, common.Hash{}}
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 	require.Nil(t, currentState)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -211,7 +211,7 @@ func TestRemoteCheckpointSyncCancel(t *testing.T) {
 	cancel()
 
 	setCheckpointURLs(t, "http://127.0.0.1:1")
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, common.Hash{})
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 
 	require.Nil(t, currentState)
@@ -237,7 +237,7 @@ func TestRemoteCheckpointSyncPossiblyAfterTimeout(t *testing.T) {
 
 	// 3 slow + 1 OK HTTP servers, so we may get some timeout(s) with probability 0.75 but will eventually succeed
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL, mockServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second, nil}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second, expectedState.GenesisValidatorsRoot()}
 	actualState, err := syncer.GetLatestBeaconState(ctx)
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -354,7 +354,7 @@ func TestRemoteCheckpointSyncRejectsUnsupportedEnvelopeVersions(t *testing.T) {
 			})
 			server := httptest.NewServer(mux)
 			defer server.Close()
-			syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second, nil}
+			syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second, common.Hash{}}
 
 			got, err := syncer.fetchEnvelope(t.Context(), server.URL+beaconStatePath)
 			if version == clparams.FuluVersion {
@@ -375,7 +375,7 @@ func TestRemoteCheckpointSyncRejectsHTML(t *testing.T) {
 	defer mockHTMLServer.Close()
 
 	setCheckpointURLs(t, mockHTMLServer.URL+beaconStatePath)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, common.Hash{})
 	st, err := syncer.GetLatestBeaconState(context.Background())
 	require.Nil(t, st)
 	require.Error(t, err)

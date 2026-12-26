@@ -37,7 +37,7 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 			return localFinalized, err
 		}
 
-		syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, &expectedRoot)
+		syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, expectedRoot)
 		st, err := syncer.GetLatestBeaconState(ctx)
 		if err == nil {
 			return st, nil
@@ -178,7 +178,7 @@ func FetchFinalizedEnvelope(ctx context.Context, beaconCfg *clparams.BeaconChain
 		return nil
 	}
 
-	syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, nil).(*RemoteCheckpointSync)
+	syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, common.Hash{}).(*RemoteCheckpointSync)
 	envelope, err := syncer.FetchFinalizedEnvelope(ctx)
 	if err != nil {
 		log.Warn("[Checkpoint Sync] Could not fetch finalized envelope (non-fatal)", "err", err)

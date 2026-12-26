@@ -161,7 +161,6 @@ type Ethereum struct {
 	minedBlocks         chan *types.Block
 	minedBlockObservers *event.Observers[*types.Block]
 
-	nodeCtx      context.Context
 	sentryCtx    context.Context
 	sentryCancel context.CancelFunc
 	// sentryProvider owns the full P2P stack: sentry servers, multi-sentry
@@ -364,12 +363,10 @@ func New(
 		return nil, err
 	}
 
-	nodeCtx := ctx
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
 	// kv_remote architecture does blocks on stream.Send - means current architecture require unlimited amount of txs to provide good throughput
 	backend := &Ethereum{
-		nodeCtx:                   nodeCtx,
 		sentryCtx:                 ctx,
 		sentryCancel:              ctxCancel,
 		config:                    config,
@@ -1450,8 +1447,8 @@ func (s *Ethereum) Start() error {
 	hook := stageloop.NewHook(s.sentryCtx, s.notifications, s.stagedSync, s.chainConfig, s.logger, stageLoopDispatcher, s.sentryProvider.Client.SetStatus, s.sentryProvider.StatusDataProvider, s.sentryProvider.ExecutionP2PPublisher, s.blockReader)
 
 	currentTDProvider := func() *uint256.Int {
-		currentTD, err := readCurrentTotalDifficulty(s.nodeCtx, s.chainDB, s.blockReader)
-		if err != nil && !errors.Is(err, context.Canceled) {
+		currentTD, err := readCurrentTotalDifficulty(context.Background(), s.chainDB, s.blockReader)
+		if err != nil {
 			panic(err)
 		}
 		return currentTD
