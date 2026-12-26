@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -1155,7 +1154,6 @@ func newPayloadVoteTestStore(t testing.TB, root common.Hash, hasEnvelope, verifi
 		executionPayloadStatus:   executionPayloadStatus,
 		payloadStatusByRoot:      payloadStatusByRoot,
 		optimisticStore:          optimistic.NewOptimisticStore(),
-		syncedDataManager:        synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, false),
 	}
 	f.proposerBoostRoot.Store(common.Hash{})
 

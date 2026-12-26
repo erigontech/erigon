@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -336,7 +335,11 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
+				_, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt)
+				if errors.Is(queueErr, forkchoice.ErrInvalidExecutionPayloadEnvelope) {
+					return queueErr
+				}
+				if queueErr != nil {
 					return fmt.Errorf("%w: %w", err, queueErr)
 				}
 				return err
@@ -519,7 +522,6 @@ func newPendingEnvelopeKey(blockRoot common.Hash, envelope *cltypes.SignedExecut
 	return pendingEnvelopeKey{blockRoot: blockRoot, envelopeHash: envelopeHash}, nil
 }
 
-// A signature that does not match is only ignored: the head may be on another fork.
 func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
@@ -539,7 +541,11 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
-		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", ErrIgnore, err)
+		verdict := ErrIgnore
+		if block != nil {
+			verdict = forkchoice.ErrInvalidExecutionPayloadEnvelope
+		}
+		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", verdict, err)
 	}
 	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
@@ -555,7 +561,7 @@ func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBea
 		var proposer uint64
 		switch {
 		case block != nil:
-			proposer = block.Block.ProposerIndex
+			proposer, slot = block.Block.ProposerIndex, block.Block.Slot
 		case selfBuild:
 			var ok bool
 			if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
@@ -568,10 +574,7 @@ func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBea
 		if selfBuild {
 			signer = envelopeSigner{selfBuild: true, index: proposer}
 		}
-		if pk, err = forkchoice.EnvelopeSignerPubkey(head, envelope.BuilderIndex, proposer); err != nil {
-			return err
-		}
-		domain, err = fork.ComputeDomainAtEpoch(s.beaconCfg, s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot), head.GenesisValidatorsRoot())
+		pk, domain, err = forkchoice.EnvelopeSignerAtHead(s.beaconCfg, head, envelope.BuilderIndex, proposer, slot)
 		return err
 	})
 	return signer, pk, domain, err
