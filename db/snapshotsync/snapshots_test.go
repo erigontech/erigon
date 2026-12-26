@@ -96,14 +96,17 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 	}
 }
 
-func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
+func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger, word ...byte) {
+	if len(word) == 0 {
+		word = []byte{1}
+	}
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer c.Close()
 	c.DisableFsync()
-	require.NoError(t, c.AddWord([]byte{1}))
+	require.NoError(t, c.AddWord(word))
 	require.NoError(t, c.Compress())
 }
 
@@ -3059,6 +3062,61 @@ func buildOneKeyIdx(ctx context.Context, path, tmpDir string, logger log.Logger)
 	return idx.Build(ctx)
 }
 
+func setOneKeyIndexBuilders(s *BaseRoSnapshots) {
+	for _, typ := range snaptype2.BlockSnapshotTypes {
+		s.SetIndexBuilder(typ, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, _ uint32, _ *chain.Config, tmpDir string, _ *background.Progress, _ log.Lvl, logger log.Logger) error {
+			for _, name := range info.Type.IdxFileNames(info.From, info.To) {
+				if err := buildOneKeyIdx(ctx, filepath.Join(info.Dir(), name), tmpDir, logger); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	}
+}
+
+func TestMergeTriesSmallerRangesAfterAnEarlierRangeOfTheSameCall(t *testing.T) {
+	for _, doIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("doIndex=%t", doIndex), func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 100_000, 105_000, 110_000, 125_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 100_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 100_000}, logger)
+			var words []string
+			for from := uint64(130_000); from < 140_000; from += 1_000 {
+				words = append(words, fmt.Sprint(from))
+				for _, typ := range snaptype2.BlockSnapshotTypes {
+					createTestSegmentOnlyFile(t, from, from+1_000, typ.Enum(), d, version.V1_0, logger, []byte(fmt.Sprint(from))...)
+				}
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			setOneKeyIndexBuilders(s)
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+
+			ranges := []Range{NewRange(100_000, 110_000), NewRange(120_000, 140_000)}
+			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, doIndex, nil, nil))
+
+			for _, typ := range snaptype2.BlockSnapshotTypes {
+				require.FileExists(t, typ.FileInfo(d, 100_000, 110_000).Path, "the first range merges")
+				merged, err := seg.NewDecompressor(typ.FileInfo(d, 130_000, 140_000).Path)
+				require.NoError(t, err)
+				t.Cleanup(merged.Close)
+				var got []string
+				for g := merged.MakeGetter(); g.HasNext(); {
+					word, _ := g.Next(nil)
+					got = append(got, string(word))
+				}
+				require.Equal(t, words, got, typ.Name())
+			}
+		})
+	}
+}
+
 func TestMergeTriesSmallerRangesInsideAnUntiledRange(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -3077,16 +3135,7 @@ func TestMergeTriesSmallerRangesInsideAnUntiledRange(t *testing.T) {
 			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
 			defer s.Close()
 			require.NoError(t, s.OpenFolder())
-			for _, typ := range snaptype2.BlockSnapshotTypes {
-				s.SetIndexBuilder(typ, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, _ uint32, _ *chain.Config, tmpDir string, _ *background.Progress, _ log.Lvl, logger log.Logger) error {
-					for _, name := range info.Type.IdxFileNames(info.From, info.To) {
-						if err := buildOneKeyIdx(ctx, filepath.Join(info.Dir(), name), tmpDir, logger); err != nil {
-							return err
-						}
-					}
-					return nil
-				}))
-			}
+			setOneKeyIndexBuilders(s)
 			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 			m.DisableFsync()
 

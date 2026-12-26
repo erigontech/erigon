@@ -226,7 +226,10 @@ func (m *Merger) Merge(
 ) (err error) {
 	v := snapshots.View()
 	defer v.Close()
+	return m.mergeInView(ctx, v, snapshots, snapTypes, mergeRanges, snapDir, doIndex, onMerge, onDelete)
+}
 
+func (m *Merger) mergeInView(ctx context.Context, v *View, snapshots *BaseRoSnapshots, snapTypes []snaptype.Type, mergeRanges []Range, snapDir string, doIndex bool, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
 	if len(mergeRanges) == 0 {
 		return nil
 	}
@@ -293,7 +296,7 @@ func (m *Merger) Merge(
 			return len(files) > 0 && !tilesRange(files, r)
 		}); i >= 0 {
 			m.logger.Log(m.lvl, "[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
-			if err := m.Merge(ctx, snapshots, snapTypes, m.smallerRanges(v, snapTypes, r), snapDir, doIndex, onMerge, onDelete); err != nil {
+			if err := m.mergeInView(ctx, v, snapshots, snapTypes, m.smallerRanges(v, snapTypes, r), snapDir, doIndex, onMerge, onDelete); err != nil {
 				return err
 			}
 			continue
