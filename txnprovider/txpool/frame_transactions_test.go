@@ -3288,7 +3288,7 @@ func TestFramePoolReservationsAndReplacement(t *testing.T) {
 	chainConfig := chain.AllProtocolChanges.Copy()
 	chainConfig.BogotaTime = common.NewUint64(0)
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, chainConfig)
-	backend := &frameValidationBackend{payer: common.Address{9}, balance: 50_000, valid: true}
+	backend := &frameValidationBackend{payer: common.Address{9}, balance: 38_000, valid: true}
 	pool.ethBackend = backend
 	add := func(sender common.Address, tip, fee uint64) txpoolcfg.DiscardReason {
 		var txns TxnSlots
