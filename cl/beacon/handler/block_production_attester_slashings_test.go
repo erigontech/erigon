@@ -50,19 +50,23 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		blockVersion         clparams.StateVersion
 		epoch                uint64
 		maxCommitteesPerSlot uint64
+		disabledEpoch        uint64
 		want                 int
 	}{
-		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 1},
-		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 1},
-		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 1},
-		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
-		{"Electra into Heze", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 0},
-		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 0},
+		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 3, 1},
+		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 3, 1},
+		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 3, 1},
+		{"Electra into Fulu the epoch before disabling", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Electra into Fulu from the disabled epoch", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 2, 0},
+		{"Electra into Gloas before the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 4, 0},
+		{"Electra into Gloas from the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 3, 0},
+		{"Electra into Heze before the disabled epoch", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 5, 0},
+		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := orderedForkScheduleConfig()
+			cfg.AttesterSlashingsDisabledEpoch = tc.disabledEpoch
 			if tc.maxCommitteesPerSlot != 0 {
 				cfg.MaxCommitteesPerSlot = tc.maxCommitteesPerSlot
 			}
