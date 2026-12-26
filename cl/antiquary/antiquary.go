@@ -137,6 +137,7 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 	s.stateMerges = retirementStep{
 		run:     s.mergeStates,
 		onError: func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) },
+		backoff: retirementBackoff{maxSkip: maxStateMergeSkipPasses},
 	}
 	return s
 }

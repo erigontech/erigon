@@ -705,7 +705,6 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
 	s.stateMerges.attempt(s.shuttingDown)
-	s.stateMerges.backoff.remaining = min(s.stateMerges.backoff.remaining, maxStateMergeSkipPasses)
 
 	return nil
 }

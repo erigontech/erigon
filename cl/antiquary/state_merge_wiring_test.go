@@ -227,6 +227,16 @@ func TestFailingStateMergeRetriesWithinTenPasses(t *testing.T) {
 	require.LessOrEqual(t, longest, 9, "a pass runs once per finalized epoch, so this many skipped passes is about an hour")
 }
 
+func TestStateMergeBackoffStopsGrowingAtNinePasses(t *testing.T) {
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+
+	for range 5 {
+		a.stateMerges.backoff.failed()
+	}
+
+	require.Equal(t, 9, ticksUntilReady(t, &a.stateMerges.backoff))
+}
+
 func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 	d := &rawNameDownloader{}
 	a, _, to := stateMergeAntiquary(t, d, false)
