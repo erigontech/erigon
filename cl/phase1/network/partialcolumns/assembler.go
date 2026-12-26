@@ -72,7 +72,7 @@ type blockInfo struct {
 	slot        uint64
 	version     clparams.StateVersion
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
-	columns     []uint64                               // without duplicates; the assembler keeps the slice
+	needed      []uint64                               // without duplicates; the assembler keeps the slice
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -82,9 +82,9 @@ type assembler struct {
 	// complete takes complete columns of one block. It must skip columns that are already stored: after an error it is
 	// called again with the same columns.
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
-	// reject reports a source that sent an invalid cell of the block, once for each block. If the source sent cells of
-	// several columns, the invalid one can be in another column than the given one. addCells and addColumn can call it
-	// before they return.
+	// reject reports a source that sent an invalid cell of the block, once for each block. After the budget of the block
+	// is used up, it can report a source again. If the source sent cells of several columns, the invalid one can be in
+	// another column than the given one. addCells and addColumn can call it before they return.
 	reject func(source string, root common.Hash, column uint64)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
@@ -162,7 +162,7 @@ func maxVerifyCalls(cores int) int {
 // be the new block itself.
 func (a *assembler) addBlock(info blockInfo) {
 	blobs := info.commitments.Len()
-	if blobs == 0 || len(info.columns) == 0 {
+	if blobs == 0 || len(info.needed) == 0 {
 		return
 	}
 	a.mu.Lock()
@@ -189,11 +189,11 @@ func (a *assembler) addBlock(info blockInfo) {
 		blockInfo: info,
 		ctx:       ctx,
 		drop:      drop,
-		columns:   make(map[uint64]*column, len(info.columns)),
+		columns:   make(map[uint64]*column, len(info.needed)),
 		sources:   make(map[string]*source),
-		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.columns)*blobs,
+		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.needed)*blobs,
 	}
-	for _, index := range info.columns {
+	for _, index := range info.needed {
 		b.columns[index] = &column{
 			cells:   make([]*cltypes.Cell, blobs),
 			proofs:  make([]*cltypes.KZGProof, blobs),
@@ -240,16 +240,19 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	if s.rejected {
 		return errSourceRejected
 	}
-	if b.batchLimit() <= 0 {
-		return errBudgetUsed
-	}
 	if slices.ContainsFunc(cells, b.conflicts) {
-		b.reject(s, cells[0].Column)
-		if b.sources[from] != nil {
+		known := b.sources[from] != nil
+		if known || b.batchLimit() > 0 { // the budget limits how many rejected sources are stored
+			b.sources[from] = s
+			b.reject(s, cells[0].Column)
+		}
+		if known {
 			b.dropRejected()
 		}
-		b.sources[from] = s
 		return errInvalidCell
+	}
+	if b.batchLimit() <= 0 {
+		return errBudgetUsed
 	}
 
 	copies := 0
@@ -259,8 +262,8 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		}
 	}
 	// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, the block takes no more copies than its budget has cells
-	// left, besides the oldest keptCopies of each cell. After that, a copy is only queued in place of another one.
+	// a peer does not send a cell again. To bound the memory, a copy after the oldest keptCopies of its cell is only
+	// added if the block has fewer such copies than its budget has cells left now, or in place of another one.
 	room := max(0, b.budget-b.queuedCopies)
 	if copies > room {
 		room += b.makeRoom(s, copies-room)
@@ -309,7 +312,7 @@ func (b *block) makeRoom(s *source, n int) (dropped int) {
 		}
 	}
 	n = min(n, (largest.copies-s.copies)/2)
-	for _, index := range slices.Backward(b.blockInfo.columns) {
+	for _, index := range slices.Backward(b.needed) {
 		c := b.columns[index]
 		for blob, queued := range c.queued {
 			if dropped == n {
@@ -423,7 +426,7 @@ func (b *block) setVerified(cell das.PartialCell) (rejected []rejection) {
 // verifyQueue verifies the block's queued cells until none are left. Cells that arrive while it waits join the next
 // batch.
 func (a *assembler) verifyQueue(b *block) {
-	for {
+	for !a.finished(b) {
 		if b.batches >= batchIntervalAfter && common.Sleep(b.ctx, batchInterval) != nil {
 			return
 		}
@@ -440,6 +443,22 @@ func (a *assembler) verifyQueue(b *block) {
 			a.reject(r.source.id, b.root, r.column)
 		}
 	}
+}
+
+// finished reports whether the block can have no more KZG calls. If so, it drops the queued cells.
+func (a *assembler) finished(b *block) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return b.finished()
+}
+
+func (b *block) finished() bool {
+	if b.ctx.Err() == nil && b.batchLimit() > 0 {
+		return false
+	}
+	b.clearQueue()
+	b.verifying = false
+	return true
 }
 
 // takeSlot waits until a KZG call can start. It returns false if the block is dropped.
@@ -461,17 +480,17 @@ func (a *assembler) takeSlot(b *block) bool {
 func (a *assembler) nextBatch(b *block) (batch []*message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	limit := b.batchLimit()
-	if limit <= 0 {
-		b.clearQueue()
+	if b.finished() {
+		return nil
 	}
 
-	size := 0
+	size, limit := 0, b.batchLimit()
 	bySource := make(map[*source]*message)
-	for _, index := range b.blockInfo.columns {
+fill:
+	for _, index := range b.needed {
 		c := b.columns[index]
 		for blob, queued := range c.queued {
-			if len(queued) == 0 || size == limit {
+			if len(queued) == 0 {
 				continue
 			}
 			oldest := queued[0]
@@ -483,7 +502,9 @@ func (a *assembler) nextBatch(b *block) (batch []*message) {
 				batch = append(batch, m)
 			}
 			m.cells = append(m.cells, oldest.PartialCell)
-			size++
+			if size++; size == limit {
+				break fill
+			}
 		}
 	}
 	if size == 0 {

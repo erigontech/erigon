@@ -171,7 +171,7 @@ func testBlock(root common.Hash, slot uint64, blobs int, columns ...uint64) bloc
 	for range blobs {
 		commitments.Append(&cltypes.KZGCommitment{})
 	}
-	return blockInfo{root: root, slot: slot, version: clparams.GloasVersion, commitments: commitments, columns: columns}
+	return blockInfo{root: root, slot: slot, version: clparams.GloasVersion, commitments: commitments, needed: columns}
 }
 
 func testCell(column uint64, blob int) das.PartialCell {
@@ -573,6 +573,9 @@ func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
 		}
 		for source := range badSources {
 			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(0, 0)}), errInvalidCell)
+			for _, sources := range h.queuedCells() {
+				require.NotContains(t, sources, fmt.Sprint(source))
+			}
 		}
 		require.Empty(t, h.queuedCells())
 		require.Zero(t, h.blocks[testRoot].queuedCopies)
@@ -640,7 +643,7 @@ func TestAssemblerMakesRoom(t *testing.T) {
 		{name: "for the first copy that is not kept", budget: 52, cells: testCells(4, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/4": 5}},
 		{name: "only for the copies of the message", budget: 52, cells: slices.Concat(testCells(1, 5), testCells(5, blobs), testCells(9, 5)), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "only what is missing", budget: 54, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 18, "small/1": 10, "new/1": 5}},
-		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}, err: errQueueFull},
+		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs), testCells(3, blobs), testCells(5, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}, err: errQueueFull},
 		{name: "more copies than the budget has cells left", budget: 30, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "not if there is enough", budget: 60, cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10, "new/1": 1}},
 		{name: "not for cells that are not needed", budget: 52, cells: testCells(9, blobs), want: start},
@@ -690,12 +693,16 @@ func TestAssemblerLimitsRejectedSources(t *testing.T) {
 		h.start(2, 1)
 		h.send("first", testCell(1, 0))
 		synctest.Wait()
-		var err error
-		for source := range verifyBudgetBase + 2*verifyBudgetPerCell {
-			err = h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0)})
+		const badSources = verifyBudgetBase + 2*verifyBudgetPerCell
+		for source := range badSources {
+			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
 		}
-		require.ErrorIs(t, err, errBudgetUsed)
-		require.Less(t, len(h.blocks[testRoot].sources), verifyBudgetBase+2*verifyBudgetPerCell)
+		require.Len(t, h.rejectedSources(), badSources, "sources are reported without budget as well")
+		require.Less(t, len(h.blocks[testRoot].sources), badSources, "but not stored")
+		require.ErrorIs(t, h.addCells("good", testRoot, testCells(1, 2)), errBudgetUsed)
+
+		require.ErrorIs(t, h.addCells("first", testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
+		require.ErrorIs(t, h.addCells("first", testRoot, []das.PartialCell{badCell(1, 0)}), errSourceRejected)
 		h.requireIdle()
 	})
 }
@@ -812,6 +819,9 @@ func TestAssemblerDoesNotWaitForSlotWithoutBudget(t *testing.T) {
 
 		require.Equal(t, []int{1, 2, 1, 1}, h.batchSizes(), "the other block uses the slot")
 		require.Equal(t, [][]uint64{{1}, {2}}, h.completedCalls())
+		require.Empty(t, h.rejectedSources(), "the source without budget was not checked")
+		require.Empty(t, h.queuedCells())
+		require.False(t, h.blocks[testRoot].verifying, "nothing waits for the slot")
 		close(h.hold)
 	})
 }
@@ -1062,6 +1072,17 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 			})
 		}
 	})
+	t.Run("before a batch is taken", func(t *testing.T) {
+		h := newHarness(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		h.ctx = ctx
+		h.start(1, 1)
+		h.blocks[testRoot].verifying = true // the test takes the batch itself
+		h.send("a", testCell(1, 0))
+		cancel()
+		require.Empty(t, h.nextBatch(h.blocks[testRoot]))
+		h.requireIdle()
+	})
 	t.Run("checking the sources of a failed batch", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
@@ -1155,7 +1176,7 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 		return nil
 	}, func(source string, _ common.Hash, _ uint64) { rejected <- source })
 	cells, commitments := realCells(t, blobs, columns)
-	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, commitments: commitments, columns: columnRange(columns)})
+	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, commitments: commitments, needed: columnRange(columns)})
 	a.addBlock(testBlock(common.Hash{2}, 10, blobs, columnRange(columns)...))
 	require.NoError(t, a.addCells("another block", common.Hash{2}, cells))
 	require.Equal(t, "another block", receive(t, rejected), "the cells do not match the commitments of this block")

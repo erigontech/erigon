@@ -1,6 +1,8 @@
 package das
 
 import (
+	"errors"
+
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -171,6 +173,9 @@ func VerifyPartialCells(partialCells []PartialCell, kzgCommitments *solid.ListSS
 		proofs      = make([]goethkzg.KZGProof, len(partialCells))
 	)
 	for i, c := range partialCells {
+		if c.Blob < 0 || c.Blob >= kzgCommitments.Len() || c.Cell == nil || c.Proof == nil {
+			return errors.New("partial cell without commitment, cell or proof")
+		}
 		cellIndices[i] = c.Column
 		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(c.Blob))
 		cells[i] = (*goethkzg.Cell)(c.Cell)

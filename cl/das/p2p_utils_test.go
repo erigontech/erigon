@@ -130,6 +130,10 @@ func TestVerifyPartialCells(t *testing.T) {
 		"the commitment of another blob": func(c *PartialCell) { c.Blob = 0 },
 		"the cell of another blob":       func(c *PartialCell) { c.Cell = cells[0].Cell },
 		"the proof of another blob":      func(c *PartialCell) { c.Proof = cells[0].Proof },
+		"no commitment":                  func(c *PartialCell) { c.Blob = commitments.Len() },
+		"a negative blob index":          func(c *PartialCell) { c.Blob = -1 },
+		"no cell":                        func(c *PartialCell) { c.Cell = nil },
+		"no proof":                       func(c *PartialCell) { c.Proof = nil },
 	} {
 		changed := slices.Clone(cells)
 		change(&changed[last])
