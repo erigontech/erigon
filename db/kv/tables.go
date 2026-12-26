@@ -307,6 +307,8 @@ var (
 	MinimumPrunableStepDomainKey = []byte("MinimumPrunableStepDomainKey")
 
 	CaplinBlobsArchiveFromSlotKey = []byte("caplinBlobsArchiveFromSlot")
+
+	CaplinBlobsHistoryEndKey = []byte("caplinBlobsHistoryEnd")
 )
 
 // Vals

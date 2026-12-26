@@ -191,7 +191,15 @@ func TestImportColumnsFromBlobsReturnsTheErrorOfAFailedSingleWrite(t *testing.T)
 	require.NoError(t, err)
 	require.NotContains(t, saved, uint64(unwritable))
 	require.Len(t, saved, int(cfg.NumberOfColumns)-1)
-	require.Empty(t, d.recoverBlobsQueue)
+	requireRecoveryScheduled(t, d, block.Block.Slot, root)
+}
+
+func requireRecoveryScheduled(t *testing.T, d *peerdas, slot uint64, root common.Hash) {
+	t.Helper()
+	require.Len(t, d.recoverBlobsQueue, 1)
+	request := <-d.recoverBlobsQueue
+	require.Equal(t, root, request.blockRoot)
+	require.Equal(t, slot, request.slot)
 }
 
 type statCountingFs struct {
@@ -244,12 +252,7 @@ func TestImportColumnsFromBlobsStoresAllColumnsInArchiveMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, saved, int(cfg.NumberOfColumns))
 	require.Len(t, toPublish, int(cfg.NumberOfColumns))
-	select {
-	case request := <-d.recoverBlobsQueue:
-		require.Equal(t, root, request.blockRoot)
-	default:
-		t.Fatal("blob recovery was not scheduled")
-	}
+	requireRecoveryScheduled(t, d, block.Block.Slot, root)
 }
 
 // Without a custody set the node subscribes to no column subnet: it keeps every column and publishes none.
@@ -371,12 +374,7 @@ func TestImportColumnsFromBlobsSupernodeSchedulesRecovery(t *testing.T) {
 	_, err := d.ImportColumnsFromBlobs(t.Context(), block, blobs, proofs, nil)
 	require.NoError(t, err)
 
-	select {
-	case request := <-d.recoverBlobsQueue:
-		require.Equal(t, root, request.blockRoot)
-	default:
-		t.Fatal("blob recovery was not scheduled")
-	}
+	requireRecoveryScheduled(t, d, block.Block.Slot, root)
 }
 
 func TestImportColumnsFromBlobsPublishesAllColumnsWhenSubscribedToAllTopics(t *testing.T) {
@@ -499,12 +497,7 @@ func TestImportColumnsFromBlobsStoresAndPublishesAllGloasColumnsInArchiveMode(t 
 	require.NoError(t, err)
 	require.Len(t, saved, int(cfg.NumberOfColumns))
 	require.Len(t, toPublish, int(cfg.NumberOfColumns))
-	select {
-	case request := <-d.recoverBlobsQueue:
-		require.Equal(t, root, request.blockRoot)
-	default:
-		t.Fatal("blob recovery was not scheduled")
-	}
+	requireRecoveryScheduled(t, d, block.Block.Slot, root)
 }
 
 func TestImportColumnsFromBlobsRejectsBlockWithoutCommitmentList(t *testing.T) {
@@ -630,15 +623,22 @@ func (f *renameFailingFs) Rename(oldname, newname string) error {
 	return f.Fs.Rename(oldname, newname)
 }
 
-// newPartialWriteImport returns an archive node whose column write fails after half of the columns are stored.
-func newPartialWriteImport(t *testing.T, version clparams.StateVersion) (*peerdas, importFixture) {
+// newPartialWriteImport returns a node whose column write fails after storedColumns columns are stored. The node is a
+// supernode without archive retention if supernode is set, and an archive node otherwise.
+func newPartialWriteImport(t *testing.T, version clparams.StateVersion, storedColumns int, supernode bool) (*peerdas, importFixture) {
 	t.Helper()
 	cfg := elBlobsTestConfig(0)
 	if version == clparams.FuluVersion {
 		cfg.GloasForkEpoch = cfg.FarFutureEpoch
 	}
 	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
-	fs := &renameFailingFs{Fs: afero.NewMemMapFs(), failAt: int32(cfg.NumberOfColumns)/2 + 1}
+	if supernode {
+		d.caplinConfig = &clparams.CaplinConfig{}
+		d.state.SetCustodyGroupCount(cfg.NumberOfCustodyGroups, func() uint64 { return 0 })
+		require.True(t, d.state.IsSupernode())
+		require.False(t, d.IsArchivedMode())
+	}
+	fs := &renameFailingFs{Fs: afero.NewMemMapFs(), failAt: int32(storedColumns) + 1}
 	d.columnStorage = blob_storage.NewDataColumnStore(fs, cfg, beaconevents.NewEventEmitter())
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
@@ -654,7 +654,7 @@ type importFixture struct {
 }
 
 func TestImportColumnsFromBlobsSchedulesRecoveryAfterAPartialWriteWhenClaiming(t *testing.T) {
-	d, f := newPartialWriteImport(t, clparams.GloasVersion)
+	d, f := newPartialWriteImport(t, clparams.GloasVersion, 64, false)
 
 	toPublish, err := d.ImportColumnsFromBlobs(t.Context(), f.block, f.blobs, f.proofs, func([]*cltypes.DataColumnSidecar) {})
 
@@ -663,23 +663,50 @@ func TestImportColumnsFromBlobsSchedulesRecoveryAfterAPartialWriteWhenClaiming(t
 	saved, err := d.columnStorage.GetSavedColumnIndex(t.Context(), f.block.Block.Slot, f.root)
 	require.NoError(t, err)
 	require.Len(t, saved, int(d.beaconConfig.NumberOfColumns)/2)
-	select {
-	case request := <-d.recoverBlobsQueue:
-		require.Equal(t, f.root, request.blockRoot)
-	default:
-		t.Fatal("blob recovery was not scheduled")
-	}
-	require.Empty(t, d.recoverBlobsQueue)
+	requireRecoveryScheduled(t, d, f.block.Block.Slot, f.root)
 }
 
 func TestImportColumnsFromBlobsWithoutClaimKeepsTheWriteErrorResult(t *testing.T) {
-	d, f := newPartialWriteImport(t, clparams.FuluVersion)
+	fromBlock := func(t *testing.T, d *peerdas, f importFixture) ([]*cltypes.DataColumnSidecar, error) {
+		return d.ImportColumnsFromBlobs(t.Context(), f.block, f.blobs, f.proofs, nil)
+	}
+	fromColumn := func(t *testing.T, d *peerdas, f importFixture) ([]*cltypes.DataColumnSidecar, error) {
+		cellsAndProofs, err := d.cellsOfBlobs(len(f.blobs), f.blobs, f.proofs)
+		require.NoError(t, err)
+		columns, err := fuluDataColumnSidecars(f.block, f.block.GetBlobKzgCommitments(), cellsAndProofs)
+		require.NoError(t, err)
+		return d.ImportFuluColumnsFromBlobs(t.Context(), columns[0], f.blobs, f.proofs)
+	}
+	for name, tc := range map[string]struct {
+		importColumns func(*testing.T, *peerdas, importFixture) ([]*cltypes.DataColumnSidecar, error)
+		storedColumns int
+		supernode     bool
+		scheduled     bool
+	}{
+		"block, half of the columns":       {importColumns: fromBlock, storedColumns: 64, scheduled: true},
+		"block, under half of columns":     {importColumns: fromBlock, storedColumns: 63},
+		"column, half of the columns":      {importColumns: fromColumn, storedColumns: 64, scheduled: true},
+		"column, under half of columns":    {importColumns: fromColumn, storedColumns: 63},
+		"supernode, half of the columns":   {importColumns: fromBlock, storedColumns: 64, supernode: true, scheduled: true},
+		"supernode, under half of columns": {importColumns: fromBlock, storedColumns: 63, supernode: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := newPartialWriteImport(t, clparams.FuluVersion, tc.storedColumns, tc.supernode)
 
-	toPublish, err := d.ImportColumnsFromBlobs(t.Context(), f.block, f.blobs, f.proofs, nil)
+			toPublish, err := tc.importColumns(t, d, f)
 
-	require.ErrorIs(t, err, errRenameFailed)
-	require.Nil(t, toPublish)
-	require.Empty(t, d.recoverBlobsQueue)
+			require.ErrorIs(t, err, errRenameFailed)
+			require.Nil(t, toPublish)
+			saved, err := d.columnStorage.GetSavedColumnIndex(t.Context(), f.block.Block.Slot, f.root)
+			require.NoError(t, err)
+			require.Len(t, saved, tc.storedColumns)
+			if !tc.scheduled {
+				require.Empty(t, d.recoverBlobsQueue)
+				return
+			}
+			requireRecoveryScheduled(t, d, f.block.Block.Slot, f.root)
+		})
+	}
 }
 
 func TestImportColumnsFromBlobsWithoutClaimChoosesThePublicationSetAfterTheWrite(t *testing.T) {
