@@ -516,6 +516,43 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	return false
 }
 
+// hasNoCellsBelow is hasNoCells limited to path cells of txs below txIdx; lifecycle and
+// address cells still count at any index.
+func (vm *VersionMap) hasNoCellsBelow(addr accounts.Address, path AccountPath, txIdx int) bool {
+	e := vm.load(addr)
+	if e == nil {
+		return true
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if hasLifecycleCells(e) || e.Address != nil && e.Address.Len() > 0 {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return noKeyBelow(e.Balance, txIdx)
+	case NoncePath:
+		return noKeyBelow(e.Nonce, txIdx)
+	case CodePath:
+		return noKeyBelow(e.Code, txIdx)
+	case CodeHashPath:
+		return noKeyBelow(e.CodeHash, txIdx)
+	case CodeSizePath:
+		return noKeyBelow(e.CodeSize, txIdx)
+	case AddressPath, SelfDestructPath, IncarnationPath, CreateContractPath:
+		return true
+	}
+	return false
+}
+
+func noKeyBelow[V any](m *btree.Map[int, V], txIdx int) bool {
+	if m == nil {
+		return true
+	}
+	k, _, ok := m.Min()
+	return !ok || k >= txIdx
+}
+
 // load returns the AddressEntry for addr, or nil when absent. Lock-free.
 func (vm *VersionMap) load(addr accounts.Address) *AddressEntry {
 	if !vm.nonEmpty.Load() {
@@ -2405,7 +2442,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	// authoritative basis for every path except storage, which needs the wipe-aware
 	// liveStorageValue reader.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
-		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
+		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCellsBelow(addr, path, txIdx) {
 			return VersionValid
 		}
 		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version, hdr.fromRecord,
