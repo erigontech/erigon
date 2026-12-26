@@ -183,7 +183,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		blocksForm          = "use --caplin.prune.distance=keep-all"
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
-		pruningEffect       = ": without it, blob sidecars older than the retention are deleted"
+		pruningEffect       = ": without it, Caplin deletes expired blob folders except those kept as history"
 		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form" + pruningEffect
 		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "it has no new form"
 		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"

@@ -177,7 +177,7 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 			warning += "; it has no new form"
 		}
 		if wouldDelete {
-			warning += ": without it, blob sidecars older than the retention are deleted"
+			warning += ": without it, Caplin deletes expired blob folders except those kept as history"
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
 	}
