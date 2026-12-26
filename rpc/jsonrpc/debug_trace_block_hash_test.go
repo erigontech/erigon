@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
@@ -173,23 +174,14 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		}, nil, tx)
 	})
 	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(generated.Slice(0, 2)))
-	viewBeforeBlock, err := m.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer viewBeforeBlock.Rollback()
-	require.NoError(t, m.InsertChain(generated.Slice(2, 3)))
+	require.NoError(t, m.InsertChain(generated))
 	block := generated.Blocks[2]
 	txHash, grandparentHash, parentHash := block.Transactions()[0].Hash(), generated.Blocks[0].Hash(), generated.Blocks[1].Hash()
 	ancestorHashes := hexutil.Encode(slices.Concat(grandparentHash[:], parentHash[:]))
-	var original, replacement []*types.Header
-	for _, generatedBlock := range generated.Blocks {
-		header := generatedBlock.Header()
-		if len(replacement) == 0 {
-			header.Extra = []byte("replacement")
-		} else {
-			header.ParentHash = replacement[len(replacement)-1].Hash()
-		}
-		original, replacement = append(original, generatedBlock.Header()), append(replacement, header)
+	replacement := generated.Copy().Headers
+	replacement[0].Extra = []byte("replacement")
+	for i, header := range replacement[1:] {
+		header.ParentHash = replacement[i].Hash()
 	}
 	setCanonical := func(headers []*types.Header) {
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -287,7 +279,7 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				require.NoError(t, err)
 				defer tx.Rollback()
 				setCanonical(reorg.headers)
-				defer setCanonical(original)
+				defer setCanonical(generated.Headers)
 				got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: tx})
 				if tc.byTxn && reorg.replacesBlock {
 					require.ErrorContains(t, err, "not canonical in the state view")
@@ -297,10 +289,54 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				require.Equal(t, tc.want, got)
 			})
 		}
+		t.Run(tc.name+"/view renewed during setup", func(t *testing.T) {
+			renewed := true
+			for cursor := 0; renewed; cursor++ {
+				renewed = false
+				tx, err := m.DB.BeginTemporalRo(t.Context())
+				require.NoError(t, err)
+				t.Cleanup(tx.Rollback)
+				view := &expiringHistoryCursorTx{TemporalTx: tx}
+				opened := 0
+				var expire func()
+				expire = func() {
+					if opened++; opened <= cursor {
+						view.expire = expire
+						return
+					}
+					renewed = true
+					setCanonical(replacement)
+					renewedTx, err := m.DB.BeginTemporalRo(t.Context())
+					require.NoError(t, err)
+					t.Cleanup(renewedTx.Rollback)
+					view.TemporalTx = renewedTx
+				}
+				view.expire = expire
+				got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: view})
+				setCanonical(generated.Headers)
+				if renewed {
+					require.ErrorContains(t, err, "not canonical in the state view", "cursor %d", cursor)
+					continue
+				}
+				require.Positive(t, cursor)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			}
+		})
 	}
-	t.Run("debug_traceTransaction/block newer than the view", func(t *testing.T) {
-		err := trace(new(ethapi.ExecutionResult), func(stream *jsonstream.Stream) error {
-			return debugAPI(historyViewDB{TemporalRoDB: m.DB, tx: viewBeforeBlock}).TraceTransaction(t.Context(), txHash, nil, stream)
+	t.Run("debug_traceTransaction/canonical block not executed in the view", func(t *testing.T) {
+		setExecuted := func(number uint64) {
+			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+				return stages.SaveStageProgress(tx, stages.Execution, number)
+			}))
+		}
+		setExecuted(block.NumberU64() - 1)
+		tx, err := m.DB.BeginTemporalRo(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		setExecuted(block.NumberU64())
+		err = trace(new(ethapi.ExecutionResult), func(stream *jsonstream.Stream) error {
+			return debugAPI(historyViewDB{TemporalRoDB: m.DB, tx: tx}).TraceTransaction(t.Context(), txHash, nil, stream)
 		})
 		var notExecuted *rpchelper.BlockNotExecutedError
 		require.ErrorAs(t, err, &notExecuted)

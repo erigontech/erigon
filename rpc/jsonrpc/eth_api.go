@@ -452,16 +452,16 @@ func (api *BaseAPI) logReader() dbservices.FullBlockReader {
 	return api._blockReader
 }
 
-func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, block *types.Block) error {
-	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, block.NumberU64())
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, number uint64, hash common.Hash) error {
+	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
+		return err
+	}
+	canonicalHash, ok, err := api.logReader().CanonicalHash(ctx, tx, number)
 	if err != nil {
 		return err
 	}
-	if !ok || hash != block.Hash() {
-		if err := rpchelper.CheckBlockExecuted(tx, block.NumberU64()); err != nil {
-			return err
-		}
-		return fmt.Errorf("block %d (%#x) is not canonical in the state view", block.NumberU64(), block.Hash())
+	if !ok || canonicalHash != hash {
+		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
 	}
 	return nil
 }

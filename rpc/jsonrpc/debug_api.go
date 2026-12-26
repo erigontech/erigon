@@ -1167,6 +1167,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		}
 		roots = append(roots, common.BytesToHash(root))
 	}
+	if err := api.requireCanonicalInView(ctx, tx, blockNum, hash); err != nil {
+		return nil, err
+	}
 	return roots, nil
 }
 

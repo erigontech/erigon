@@ -150,11 +150,13 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	// The header of the canonical block passed the chain's own checks, so once the block is executed, and while
 	// its history is kept, it is traced as debug_traceBlockByHash traces it. The hash covers the header only, so
 	// the transactions must be the header's as well.
-	canonicalHash, _, err := api.logReader().CanonicalHash(ctx, tx, parentNum+1)
-	if err != nil {
-		return err
+	var canonicalHash common.Hash
+	if !parentIsLatest {
+		if canonicalHash, _, err = api.logReader().CanonicalHash(ctx, tx, parentNum+1); err != nil {
+			return err
+		}
 	}
-	if canonicalHash == block.Hash() && !parentIsLatest && types.DeriveSha(block.Transactions()) == header.TxHash {
+	if canonicalHash == block.Hash() && types.DeriveSha(block.Transactions()) == header.TxHash {
 		err := api.checkBlockHistoryAvailable(ctx, tx, parentNum+1)
 		if err == nil {
 			return api.traceStoredBlock(ctx, tx, canonicalHash, parentNum+1, config, stream)
@@ -283,6 +285,14 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 			return err
 		}
+	}
+
+	replayedNum, replayedHash := block.NumberU64(), block.Hash()
+	if stateTxIndex < 0 {
+		replayedNum, replayedHash = replayedNum-1, block.ParentHash()
+	}
+	if err := api.requireCanonicalInView(ctx, tx, replayedNum, replayedHash); err != nil {
+		return err
 	}
 
 	stream.WriteArrayStart()
@@ -419,9 +429,6 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		stream.WriteNil()
 		return nil
 	}
-	if err := api.requireCanonicalInView(ctx, tx, block); err != nil {
-		return err
-	}
 
 	txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum)
 	if err != nil {
@@ -480,6 +487,9 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	txCtx.TxHash = hash
+	if err := api.requireCanonicalInView(ctx, tx, blockNum, block.Hash()); err != nil {
+		return err
+	}
 
 	// The message is never finalized.
 	cur.SetNoOrigins()
