@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -55,7 +56,13 @@ func hasPrivateMarker(snapDir string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("private Caplin marker: %w", err)
 	}
-	if string(content) != privateMarkerContent {
+	slot, ok := strings.CutPrefix(string(content), privateMarkerContent)
+	if ok && slot != "" {
+		slot, ok = strings.CutSuffix(slot, "\n")
+		_, err = strconv.ParseUint(slot, 10, 64)
+		ok = ok && err == nil
+	}
+	if !ok {
 		return false, fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
 	}
 	return true, nil
