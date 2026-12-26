@@ -16,7 +16,11 @@
 
 package snaptype
 
-import "github.com/erigontech/erigon/db/version"
+import (
+	"slices"
+
+	"github.com/erigontech/erigon/db/version"
+)
 
 var (
 	BeaconBlocks = SnapType{
@@ -49,6 +53,10 @@ func IsCaplinType(t Enum) bool {
 }
 
 func IsCaplinBlockOrBlobFile(name string) bool {
+	return isFileOfType(name, BeaconBlocks.Enum(), BlobSidecars.Enum())
+}
+
+func isFileOfType(name string, types ...Enum) bool {
 	info, _, ok := ParseFileName("", name)
-	return ok && info.Type != nil && (info.Type.Enum() == BeaconBlocks.Enum() || info.Type.Enum() == BlobSidecars.Enum())
+	return ok && info.Type != nil && slices.Contains(types, info.Type.Enum())
 }

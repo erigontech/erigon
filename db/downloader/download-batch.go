@@ -150,8 +150,14 @@ func (me *downloadBatch) wait(ctx context.Context) (err error) {
 	// caller must still surface as an error, or seeding it dropped reports success.
 	defer func() { err = me.end(ctx, err) }()
 	for _, t := range me.torrents {
+		me.d.lock.RLock()
+		rejected := me.d.rejections[t]
+		me.d.lock.RUnlock()
 		select {
 		case <-t.Complete().On():
+		case rejection := <-rejected:
+			me.d.dropTorrent(t.Name())
+			return fmt.Errorf("torrent %q: %w", t.Name(), rejection)
 		case <-t.Closed():
 			// Might have been asynchronously deleted. Don't want to get stuck.
 			return cmp.Or(context.Cause(ctx), fmt.Errorf("torrent unexpectedly closed: %q", t.Name()))

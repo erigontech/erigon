@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 )
@@ -199,6 +200,15 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 	}
 }
 
+func newTestResetCommand() *cli.Command {
+	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	return &cli.Command{
+		Name:   "reset",
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Action: resetCliAction,
+	}
+}
+
 func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
@@ -207,13 +217,45 @@ func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
 		require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'domain/v2.0-commitment.0-1.kv' = '0000000000000000000000000000000000000000'\n"), 0o644))
 
-		dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
-		cmd := &cli.Command{
-			Name:   "reset",
-			Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
-			Action: resetCliAction,
-		}
-		require.NoError(t, cmd.Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
+		require.NoError(t, newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
 		require.Equal(t, statecfg.DefaultCommitmentV3, statecfg.ExperimentalCommitmentV3, "reset is the way off the legacy trie, so the legacy files must not select the manifest")
 	})
+}
+
+func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	const name = "v1.1-000000-000100-beaconblocks.seg"
+	for _, tc := range []struct {
+		title    string
+		marked   bool
+		args     []string
+		segment  bool
+		markerAt bool
+	}{
+		{title: "no marker", segment: true},
+		{title: "default", marked: true},
+		{title: "keep local", marked: true, args: []string{"--keep-local-snapshots"}, segment: true, markerAt: true},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+name+"' = '1212121212121212121212121212121212121212'\n"), 0o600))
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+			segment := filepath.Join(dirs.Snap, name)
+			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
+			if tc.marked {
+				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
+			}
+
+			require.NoError(t, newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, tc.args...)))
+
+			_, segmentErr := os.Stat(segment)
+			_, markerErr := os.Stat(marker)
+			if tc.marked && segmentErr == nil {
+				require.NoError(t, markerErr, "reset kept private data under its published name without the marker")
+			}
+			require.Equal(t, tc.segment, segmentErr == nil, "segment kept")
+			require.Equal(t, tc.markerAt, markerErr == nil, "marker kept")
+		})
+	}
 }

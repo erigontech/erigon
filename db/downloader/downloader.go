@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -111,11 +112,12 @@ type Downloader struct {
 	// Synchronizes state-sensitive changes to things affected by Downloader.Close.
 	lock           sync.RWMutex
 	torrentClient  *torrent.Client
-	torrentStorage storage.ClientImplCloser
+	torrentStorage regularFilesStorage
 	// Tasks with lifetimes attached to Downloader.
 	wg                     sync.WaitGroup
 	initedBackgroundLogger bool
 	torrentsByName         map[snapshotName]*torrent.Torrent
+	rejections             map[*torrent.Torrent]chan error
 	// Torrents that were added for download. The first time a torrent is added here, the adder is
 	// responsible for fetching metainfo and executing after-add handlers.
 	downloads map[*torrent.Torrent]struct{}
@@ -387,6 +389,10 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 // previous sync attempts. These probably should be cleaned up somewhere, we'll assume the node
 // knows to delete or ignore stuff that's not complete.
 func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrents int, err error) {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return 0, err
+	}
 	d.log(log.LvlInfo, "Adding torrents from disk")
 	var newTorrents []*torrent.Torrent
 	var refused []error
@@ -444,6 +450,9 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		if !ok {
 			return nil
 		}
+		if isPrivate(name) {
+			return nil
+		}
 		t, complete, new, err := d.addTorrentIfComplete(name)
 		if err != nil {
 			if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
@@ -466,7 +475,25 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
+	if markerErr := d.dropPrivateTorrents(); markerErr != nil {
+		err = errors.Join(err, markerErr)
+	}
 	return
+}
+
+func (d *Downloader) dropPrivateTorrents() error {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil || !isPrivate(snaptype.PrivateMarkerName) {
+		return err
+	}
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	for name, t := range d.torrentsByName {
+		if mi := t.Metainfo(); isPrivate(name) || NamesPrivateData(isPrivate, &mi) {
+			d.dropTorrentLocked(name)
+		}
+	}
+	return nil
 }
 
 func (d *Downloader) InitBackgroundLogger() {
@@ -870,8 +897,16 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
 		return err
 	}
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return err
+	}
+	if isPrivate(name) {
+		d.dropTorrent(name)
+		return nil
+	}
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
+	_, err = BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
@@ -1130,9 +1165,6 @@ func (d *Downloader) testStartSingleDownloadNoWait(
 	return err
 }
 
-// Moves data aside so a download can't reuse it. Only legal while the initial download is
-// incomplete: after that the local files are what this node built or restored, and nothing may
-// remove them.
 func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
 	complete, err := d.initialDownloadComplete()
 	if err != nil {
@@ -1145,6 +1177,10 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// Torrent in use, bad idea to proceed. This shouldn't happen since we should have found
 	// the existing name earlier.
 	panicif.True(ok)
+	return d.moveDataAside(name, preverifiedInfoHash)
+}
+
+func (d *Downloader) moveDataAside(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
 	// Ensure the data isn't reused. We're presuming the storage in use, but we can't afford
 	// to wait until another torrent is fetched, and then we mistake a non-partial file with
 	// the correct size as being complete.
@@ -1184,6 +1220,17 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	// invalidation, and identify the first downloader.
 	d.lock.Lock()
 	defer d.lock.Unlock()
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return
+	}
+	if isPrivate(name) {
+		d.dropTorrentLocked(name)
+	} else if loaded, ok := d.torrentsByName[name]; ok {
+		if mi := loaded.Metainfo(); len(d.rejections[loaded]) > 0 || NamesPrivateData(isPrivate, &mi) {
+			d.dropTorrentLocked(name)
+		}
+	}
 	t, ok, err := d.getExistingSnapshotTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		// If a torrent for this name is already loaded with a different infohash, keep the
@@ -1211,7 +1258,7 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	if !ok {
 		var isNew bool
 		var addedTorrent g.Option[*torrent.Torrent]
-		addedTorrent, isNew, localMetainfo, keptLocal, err = d.addTorrentForPreverifiedSnapshot(preverifiedInfoHash, name)
+		addedTorrent, isNew, localMetainfo, keptLocal, err = d.addTorrentForPreverifiedSnapshot(preverifiedInfoHash, name, isPrivate)
 		if err != nil || !addedTorrent.Ok {
 			return
 		}
@@ -1236,6 +1283,7 @@ func (d *Downloader) checkUnopenedSnapshotPath(t *torrent.Torrent, name string) 
 func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	preverifiedInfoHash metainfo.Hash,
 	name string,
+	isPrivate func(string) bool,
 ) (
 	// None when local data wins.
 	addedTorrent g.Option[*torrent.Torrent],
@@ -1244,10 +1292,26 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	keptLocal bool,
 	err error,
 ) {
+	if isPrivate(name) {
+		data := beaconSegmentName(name)
+		keptLocal, err = existsInAnyVersion(d.filePathForName(data))
+		if err != nil || keptLocal {
+			return
+		}
+		if data != name {
+			if err = d.moveDataAside(name, preverifiedInfoHash); err != nil {
+				return
+			}
+		}
+	}
 	var download bool
 	localMetainfo, download, err = d.prepareLocalDataForDownload(preverifiedInfoHash, name)
 	if err != nil || !download {
 		keptLocal = err == nil
+		return
+	}
+	if !isPrivate(name) && localMetainfo.Ok && NamesPrivateData(isPrivate, localMetainfo.Value) {
+		err = fmt.Errorf("refusing %s: it names private Caplin data", d.metainfoFilePathForName(name))
 		return
 	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
@@ -1376,9 +1440,6 @@ func (d *Downloader) addedFirstDownloader(
 	name string,
 	infoHash metainfo.Hash,
 ) (afterAdd func()) {
-	// Try the webseeds for the metainfo that wasn't on disk. Nothing here relies on the data having
-	// been moved aside: after the initial download it never is, and the client completes the file
-	// by length.
 	if !localMetainfo.Ok {
 		// Yes I mean for this error to be scoped here.
 		err := d.fetchMetainfoFromWebseeds(ctx, name, infoHash)
@@ -1586,6 +1647,14 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 	name string,
 	mi *metainfo.MetaInfo,
 ) (t *torrent.Torrent, new bool, err error) {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return
+	}
+	if NamesPrivateData(isPrivate, mi) {
+		d.dropTorrentLocked(name)
+		return
+	}
 	t, new, err = d.addTorrentFromMetainfo(mi, name, mi.HashInfoBytes())
 	if err != nil {
 		return
@@ -1613,6 +1682,10 @@ func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 }
 
 func SeedableFiles(dirs datadir.Dirs, chainName string, all bool) ([]string, error) {
+	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
+	if err != nil {
+		return nil, err
+	}
 	files, err := seedableSegmentFiles(dirs.Snap, chainName, all)
 	if err != nil {
 		return nil, fmt.Errorf("seedableSegmentFiles: %w", err)
@@ -1644,7 +1717,7 @@ func SeedableFiles(dirs datadir.Dirs, chainName string, all bool) ([]string, err
 		}
 	}
 
-	return slices.Concat(files, l1, l2, l3, l4, l5), nil
+	return slices.DeleteFunc(slices.Concat(files, l1, l2, l3, l4, l5), isPrivate), nil
 }
 
 func (d *Downloader) Close() {
@@ -1697,7 +1770,9 @@ func openMdbx(
 
 type regularFilesStorage struct {
 	storage.ClientImplCloser
-	dir string
+	dir      string
+	name     string
+	rejected chan error
 }
 
 func snapshotFilePath(opts storage.FilePathMakerOpts) string {
@@ -1708,11 +1783,87 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 	return filepath.Join(append(parts, opts.File.BestPath()...)...)
 }
 
-func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+func NamesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return false
+	}
+	for f := range info.UpvertedFilesIter() {
+		if isPrivate(snapshotFilePath(storage.FilePathMakerOpts{Info: &info, File: &f})) {
+			return true
+		}
+	}
+	return false
+}
+
+func beaconSegmentName(name string) string {
+	if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
+		return base + ".seg"
+	}
+	return name
+}
+
+func existsInAnyVersion(path string) (bool, error) {
+	want, _, ok := snaptype.ParseFileName("", filepath.Base(path))
+	if !ok {
+		return dir.FileExist(path)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		file, _, ok := snaptype.ParseFileName("", entry.Name())
+		if !ok || file.Ext != ".seg" || file.Type == nil {
+			continue
+		}
+		if file.From == want.From && file.To == want.To && want.Type != nil && file.Type.Enum() == want.Type.Enum() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (_ storage.TorrentImpl, err error) {
+	defer func() {
+		if err != nil {
+			select {
+			case s.rejected <- err:
+			default:
+			}
+			return
+		}
+		select {
+		case <-s.rejected:
+		default:
+		}
+	}()
+	isPrivate, err := snaptype.PrivateNames(s.dir)
+	if err != nil {
+		return storage.TorrentImpl{}, err
+	}
 	for f := range info.UpvertedFilesIter() {
 		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
 		if err := checkSnapshotFilePath(s.dir, p); err != nil {
 			return storage.TorrentImpl{}, err
+		}
+		if !isPrivate(p) {
+			continue
+		}
+		exists, err := dir.FileExist(p)
+		if err != nil {
+			return storage.TorrentImpl{}, err
+		}
+		if !exists && p != filepath.Join(s.dir, s.name) {
+			if exists, err = existsInAnyVersion(beaconSegmentName(p)); err != nil {
+				return storage.TorrentImpl{}, err
+			}
+		}
+		if exists {
+			return storage.TorrentImpl{}, fmt.Errorf("refusing to open private Caplin file %s", p)
 		}
 	}
 	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
@@ -1771,7 +1922,7 @@ func newTorrentClient(
 	snapDir string,
 	cfg *torrent.ClientConfig,
 ) (
-	m storage.ClientImplCloser,
+	m regularFilesStorage,
 	torrentClient *torrent.Client,
 	err error,
 ) {
@@ -1980,18 +2131,28 @@ func (d *Downloader) Delete(name string) error {
 		}
 		// Return the error, but try to remove everything from the client anyway.
 	}
-	t, ok := d.torrentsByName[name]
-	if !ok {
-		// Return torrent file deletion error.
-		return err
-	}
 	// Stop seeding. Erigon will remove data-file and .torrent by self
 	// But we also can delete .torrent: earlier is better (`kill -9` may come at any time)
-	t.Drop()
-	g.MustDelete(d.torrentsByName, name)
-	delete(d.downloads, t)
+	d.dropTorrentLocked(name)
 	// Return torrent file deletion error.
 	return err
+}
+
+func (d *Downloader) dropTorrent(name string) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.dropTorrentLocked(name)
+}
+
+func (d *Downloader) dropTorrentLocked(name string) {
+	t, ok := d.torrentsByName[name]
+	if !ok {
+		return
+	}
+	t.Drop()
+	g.MustDelete(d.torrentsByName, name)
+	delete(d.rejections, t)
+	delete(d.downloads, t)
 }
 
 func (d *Downloader) filePathForName(name string) string {
@@ -2038,6 +2199,10 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)
+	store := d.torrentStorage
+	store.name = name
+	store.rejected = make(chan error, 1)
+	opts.Storage = store
 	t, new = d.torrentClient.AddTorrentOpt(opts)
 	if !new {
 		return
@@ -2045,6 +2210,8 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 	t.SetDisplayName(name)
 	g.MakeMapIfNil(&d.torrentsByName)
 	g.MapMustAssignNew(d.torrentsByName, name, t)
+	g.MakeMapIfNil(&d.rejections)
+	d.rejections[t] = store.rejected
 	return
 }
 

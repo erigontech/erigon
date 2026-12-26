@@ -2,6 +2,7 @@ package reset
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"iter"
@@ -23,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/preverified"
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 func haveDir(name string) fsChecker {
@@ -423,6 +425,35 @@ func makeEntries(t *testing.T, entries []fsEntry, root *os.Root) {
 			f.Close()
 		}
 	}
+}
+
+func TestResetKeepsPrivateMarkerWhenARemovalFails(t *testing.T) {
+	withOsRoot(t, func(root *os.Root) {
+		startEntries := []fsEntry{
+			{Name: "snapshots/" + snaptype.PrivateMarkerName, Data: "private\n"},
+			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
+		}
+		failure := errors.New("remove failed")
+		startEntries[1].Remove = func() error { return failure }
+		makeEntries(t, startEntries, root)
+		r := makeTestingReset(t, startEntries, root, "", ".")
+		qt.Assert(t, qt.ErrorIs(r.Run(), failure))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+	})
+}
+
+func TestResetRefusesBadPrivateMarker(t *testing.T) {
+	withOsRoot(t, func(root *os.Root) {
+		startEntries := []fsEntry{
+			{Name: "snapshots/" + snaptype.PrivateMarkerName, Data: "not the marker line"},
+			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
+			{Name: "chaindata/mdbx.dat"},
+		}
+		makeEntries(t, startEntries, root)
+		r := makeTestingReset(t, startEntries, root, "", ".")
+		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*"+snaptype.PrivateMarkerName+".*"))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+	})
 }
 
 func makeTestingReset(

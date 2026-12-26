@@ -17,6 +17,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,14 +28,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -272,4 +277,172 @@ func TestDownloaderCommitmentTrieSelection(t *testing.T) {
 		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
 		require.True(t, statecfg.ExperimentalCommitmentV3)
 	})
+}
+
+func runSnapshotCommand(t *testing.T, args ...string) error {
+	t.Helper()
+	cmd, _, err := rootCmd.Find(args)
+	require.NoError(t, err)
+	cmd.SetContext(t.Context())
+	rootCmd.SetArgs(append(args, "--chain", "mainnet", "--log.dir.disable"))
+	return rootCmd.ExecuteContext(t.Context())
+}
+
+func TestManifestOmitsRenamedPrivateTorrent(t *testing.T) {
+	clearCommitmentV3Env(t)
+	const segment = "v1.1-000020-000030-beaconblocks.seg"
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, segment), []byte("local build"), 0o600))
+			_, err := downloader.BuildTorrentIfNeed(t.Context(), segment, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+			require.NoError(t, err)
+			require.NoError(t, os.Rename(filepath.Join(dirs.Snap, segment+".torrent"), filepath.Join(dirs.Snap, "backup.torrent")))
+			if marked {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+			}
+
+			files := runManifest(t, dirs)
+
+			if marked {
+				require.NotContains(t, files, "backup.torrent")
+			} else {
+				require.Contains(t, files, "backup.torrent")
+			}
+		})
+	}
+}
+
+func TestManifestOmitsMarkedBeaconSegment(t *testing.T) {
+	clearCommitmentV3Env(t)
+	const marker, salt = snaptype.PrivateMarkerName, "salt-blocks.txt"
+	private := []string{"v1.1-000020-000030-beaconblocks.seg", "v1.1-000020-000030-beaconblocks.seg.torrent"}
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			for _, name := range append([]string{salt}, private...) {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+			}
+			if marked {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, marker), []byte("private\n"), 0o600))
+			}
+			manifest := runManifest(t, dirs)
+			require.Contains(t, manifest, salt)
+			require.NotContains(t, manifest, marker)
+			for _, name := range private {
+				if marked {
+					require.NotContains(t, manifest, name)
+				} else {
+					require.Contains(t, manifest, name)
+				}
+			}
+		})
+	}
+}
+
+func TestTorrentCreateOmitsPrivateBeaconSegment(t *testing.T) {
+	clearCommitmentV3Env(t)
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+			segment := filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg")
+			salt := filepath.Join(dirs.Snap, "salt-blocks.txt")
+			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
+			require.NoError(t, os.WriteFile(salt, []byte("salt"), 0o600))
+			if marked {
+				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
+			}
+			require.NoError(t, runSnapshotCommand(t, "torrent_create", "--datadir", dirs.DataDir))
+			require.FileExists(t, salt+".torrent")
+			if marked {
+				require.NoFileExists(t, segment+".torrent", "torrent_create made metainfo for a marked beacon segment")
+			} else {
+				require.FileExists(t, segment+".torrent")
+			}
+			require.NoFileExists(t, marker+".torrent", "torrent_create made metainfo for the marker")
+		})
+	}
+}
+
+const privateHashesSegment = "v1.1-000000-000100-beaconblocks.seg"
+
+func privateHashesDir(t *testing.T, marker string, withTorrents bool) string {
+	t.Helper()
+	clearCommitmentV3Env(t)
+	snapDir := torrentHashesDir(t)
+	t.Cleanup(func() { forceRebuild = false })
+	for _, name := range []string{privateHashesSegment, "salt-blocks.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, name), []byte("local build"), 0o600))
+		if withTorrents {
+			_, err := downloader.BuildTorrentIfNeed(t.Context(), name, snapDir, downloader.NewAtomicTorrentFS(snapDir))
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte(marker), 0o600))
+	return snapDir
+}
+
+func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
+	for _, rebuild := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebuild=%t", rebuild), func(t *testing.T) {
+			privateHashesDir(t, "private\n", !rebuild)
+			forceRebuild = rebuild
+			hashes, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Len(t, hashes, 1)
+			require.Contains(t, hashes, "salt-blocks.txt")
+		})
+	}
+}
+
+func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
+	const public = "idx/v1.0-accounts.0-64.ef"
+	for _, tc := range []struct {
+		name      string
+		target    []string
+		remaining string
+	}{
+		{"public entry kept", []string{privateHashesSegment, public}, public},
+		{"only a private entry", []string{privateHashesSegment}, "salt-blocks.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			privateHashesDir(t, "private\n", true)
+			old := map[string]string{}
+			for _, key := range tc.target {
+				old[key] = strings.Repeat("a", 40)
+			}
+			content, err := toml.Marshal(old)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(targetFile, content, 0o600))
+			hashes, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Len(t, hashes, 1)
+			require.Contains(t, hashes, tc.remaining)
+		})
+	}
+}
+
+func TestTorrentHashesRebuildKeepsTorrentsOnBadPrivateMarker(t *testing.T) {
+	snapDir := privateHashesDir(t, "not the marker line", true)
+	forceRebuild = true
+	_, err := runTorrentHashes(t)
+	require.ErrorContains(t, err, filepath.Join(snapDir, snaptype.PrivateMarkerName))
+	for _, name := range []string{privateHashesSegment, "salt-blocks.txt"} {
+		assert.FileExists(t, filepath.Join(snapDir, name+".torrent"))
+	}
+}
+
+func TestSnapshotCommandsRefuseBadPrivateMarker(t *testing.T) {
+	clearCommitmentV3Env(t)
+	includeAllTorrentPaths(t)
+	t.Cleanup(func() { forceRebuild = false })
+	for _, command := range [][]string{{"torrent_create"}, {"manifest"}, {"torrent_hashes", "--rebuild"}, {"torrent_hashes", "--rebuild=false"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+			require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))
+			require.ErrorContains(t, runSnapshotCommand(t, append(command, "--datadir", dirs.DataDir)...), marker)
+		})
+	}
 }
