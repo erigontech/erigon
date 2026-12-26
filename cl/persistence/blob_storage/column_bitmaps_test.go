@@ -246,7 +246,7 @@ func TestColumnBitmapsBelowTheFloorAreIgnoredBeforeTheyAreDropped(t *testing.T) 
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(100, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 100, root))
 
-	require.NoError(t, s.pruneBelow(subdivisionSlot))
+	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, 100, root, 0))
@@ -321,7 +321,7 @@ func TestColumnBitmapOfAPrunedBucketDoesNotAnswerAboveTheFloor(t *testing.T) {
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(1000, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 1000, root))
 
-	require.NoError(t, s.pruneBelow(subdivisionSlot))
+	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, subdivisionSlot, root, 0))

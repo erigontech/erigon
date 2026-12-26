@@ -161,12 +161,12 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 			account.CodeHash = hexutil.Bytes(codeHashValue[:])
 
 			if !excludeCode {
-				r, _, err := ttx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+				r, _, err := ttx.GetAsOf(kv.CodeDomain, k, txNum)
 				if err != nil {
 					return nil, err
 				}
 				if r != nil {
-					account.Code = r
+					account.Code = bytes.Clone(r)
 				}
 			}
 		}

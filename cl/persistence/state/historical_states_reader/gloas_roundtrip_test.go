@@ -673,7 +673,7 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	genesisKey := base_encoding.Encode64ToBytes4(0)
 	dumpKey := base_encoding.Encode64ToBytes4(slot - slot%clparams.SlotsPerDump)
 
-	block := cltypes.NewSignedBeaconBlock(cfg, version)
+	block := cltypes.NewSignedBeaconBlock(cfg, cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch))
 	block.Block.Slot = slot
 	block.Block.ProposerIndex = 0
 	block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()

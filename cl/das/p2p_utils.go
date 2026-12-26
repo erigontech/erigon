@@ -1,6 +1,8 @@
 package das
 
 import (
+	"errors"
+
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -154,33 +156,32 @@ func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments 
 	return true
 }
 
-// VerifyPartialDataColumnSidecarKZGProofs verifies the cells of one column that the sidecar's bitmap selects.
-// kzgCommitments holds the commitments of all blobs of the block.
-func VerifyPartialDataColumnSidecarKZGProofs(sidecar *cltypes.PartialDataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
-	blobIndices := sidecar.CellsPresentBitmap.GetOnIndices()
-	if len(blobIndices) == 0 || sidecar.PartialColumn.Len() != len(blobIndices) || sidecar.KzgProofs.Len() != len(blobIndices) {
-		return false
-	}
+type PartialCell struct {
+	Column uint64
+	Blob   int
+	Cell   *cltypes.Cell
+	Proof  *cltypes.KZGProof
+}
+
+// VerifyPartialCells checks the KZG proofs of all cells with one batch verification. The cells can belong to different
+// columns of the block with these commitments.
+func VerifyPartialCells(partialCells []PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
 	var (
-		cellIndices = make([]uint64, len(blobIndices))
-		commitments = make([]goethkzg.KZGCommitment, len(blobIndices))
-		cells       = make([]*goethkzg.Cell, len(blobIndices))
-		proofs      = make([]goethkzg.KZGProof, len(blobIndices))
+		cellIndices = make([]uint64, len(partialCells))
+		commitments = make([]goethkzg.KZGCommitment, len(partialCells))
+		cells       = make([]*goethkzg.Cell, len(partialCells))
+		proofs      = make([]goethkzg.KZGProof, len(partialCells))
 	)
-	for i, blobIndex := range blobIndices {
-		if blobIndex >= kzgCommitments.Len() {
-			return false
+	for i, c := range partialCells {
+		if c.Blob < 0 || c.Blob >= kzgCommitments.Len() || c.Cell == nil || c.Proof == nil {
+			return errors.New("partial cell without commitment, cell or proof")
 		}
-		cellIndices[i] = columnIndex
-		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(blobIndex))
-		cells[i] = (*goethkzg.Cell)(sidecar.PartialColumn.Get(i))
-		proofs[i] = goethkzg.KZGProof(*sidecar.KzgProofs.Get(i))
+		cellIndices[i] = c.Column
+		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(c.Blob))
+		cells[i] = (*goethkzg.Cell)(c.Cell)
+		proofs[i] = goethkzg.KZGProof(*c.Proof)
 	}
-	if err := kzg.Ctx().VerifyCellKZGProofBatch(commitments, cellIndices, cells, proofs); err != nil {
-		log.Debug("failed to verify partial data column cell kzg proofs", "error", err)
-		return false
-	}
-	return true
+	return kzg.Ctx().VerifyCellKZGProofBatch(commitments, cellIndices, cells, proofs)
 }
 
 // splitByKZGProofs splits the sidecars by whether their KZG proofs verify. A failed batch is re-checked column by column.
