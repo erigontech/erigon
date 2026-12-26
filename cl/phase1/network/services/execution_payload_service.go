@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -111,7 +110,6 @@ type executionPayloadService struct {
 	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
 	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
 
-	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
@@ -289,7 +287,7 @@ func (s *executionPayloadService) processMessage(
 			!s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(envelope.Payload.SlotNumber) {
 			return fmt.Errorf("%w: envelope is from a future slot: %d > %d", ErrIgnore, envelope.Payload.SlotNumber, currentSlot)
 		}
-		queued, err := s.queueUnknownBlockEnvelope(beaconBlockRoot, signedEnvelope, receivedAt)
+		queued, err := s.queueSignedEnvelope(beaconBlockRoot, nil, signedEnvelope, receivedAt)
 		if err != nil {
 			return err
 		}
@@ -337,6 +335,9 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
+					return fmt.Errorf("%w: %w", err, queueErr)
+				}
 				return err
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
@@ -517,10 +518,8 @@ func newPendingEnvelopeKey(blockRoot common.Hash, envelope *cltypes.SignedExecut
 	return pendingEnvelopeKey{blockRoot: blockRoot, envelopeHash: envelopeHash}, nil
 }
 
-// queueUnknownBlockEnvelope queues an envelope whose block has not arrived, once it is
-// signed by the builder, or the slot proposer for self-build, according to the head state.
 // A signature that does not match is only ignored: the head may be on another fork.
-func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
+func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
@@ -528,7 +527,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if _, loaded := s.pending.jobs.Load(key); loaded {
 		return false, nil
 	}
-	signer, pk, domain, err := s.resolveEnvelopeSigner(envelope.Message)
+	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
@@ -539,7 +538,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
-		return false, fmt.Errorf("%w: envelope for unknown block: %w", ErrIgnore, err)
+		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", ErrIgnore, err)
 	}
 	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
@@ -548,26 +547,27 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	return queued, nil
 }
 
-func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
+func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBeaconBlock, envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
 	slot := envelope.Payload.SlotNumber
+	selfBuild := envelope.BuilderIndex == clparams.BuilderIndexSelfBuild
 	err = s.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
-		if envelope.BuilderIndex == clparams.BuilderIndexSelfBuild {
-			proposer, ok := head.ProposerIndexFromLookahead(slot)
-			if !ok {
+		var proposer uint64
+		switch {
+		case block != nil:
+			proposer, slot = block.Block.ProposerIndex, block.Block.Slot
+		case selfBuild:
+			var ok bool
+			if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
 				return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
 			}
-			validator, err := head.ValidatorForValidatorIndex(int(proposer))
-			if err != nil {
-				return err
-			}
-			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, validator.PublicKey()
-		} else {
-			if !state.IsActiveBuilder(head, envelope.BuilderIndex) {
-				return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
-			}
-			signer, pk = envelopeSigner{index: envelope.BuilderIndex}, head.GetBuilders().Get(int(envelope.BuilderIndex)).Pubkey
+		case !state.IsActiveBuilder(head, envelope.BuilderIndex):
+			return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
 		}
-		domain, err = fork.ComputeDomainAtEpoch(s.beaconCfg, s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot), head.GenesisValidatorsRoot())
+		signer = envelopeSigner{index: envelope.BuilderIndex}
+		if selfBuild {
+			signer = envelopeSigner{selfBuild: true, index: proposer}
+		}
+		pk, domain, err = forkchoice.EnvelopeSignerAtHead(s.beaconCfg, head, envelope.BuilderIndex, proposer, slot)
 		return err
 	})
 	return signer, pk, domain, err
@@ -748,7 +748,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	return pendingJobRemoveThenProcess
 }
 
-// publishPendingEnvelope relays an envelope that gossip ignored, and so did not forward, while its block was unknown.
 func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	if s.gossipManager == nil {
 		return
