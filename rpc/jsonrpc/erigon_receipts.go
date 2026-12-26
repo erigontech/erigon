@@ -193,8 +193,10 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	if logOptions.LogCount != 0 && logOptions.BlockCount != 0 {
 		return nil, errors.New("logs count & block count are ambigious")
 	}
-	if err := crit.ValidateTopicPositions(); err != nil {
-		return nil, err
+	if !logOptions.IgnoreTopicsOrder {
+		if err := crit.ValidateTopicPositions(); err != nil {
+			return nil, err
+		}
 	}
 	topicsMap := make(map[common.Hash]struct{})
 	for i := range crit.Topics {

@@ -890,6 +890,25 @@ func TestErigonGetLatestLogsLogQueryLimitBoundsTheIndexQuery(t *testing.T) {
 		require.ErrorAs(t, err, &rpcErr)
 		assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
 	})
+	t.Run("ignore topics order with many positions", func(t *testing.T) {
+		positions := [][]common.Hash{{a}, {b}, {a}, {b}, {a}}
+		_, err := api.GetLatestLogs(context.Background(), filters.FilterCriteria{Topics: positions}, filters.LogFilterOptions{IgnoreTopicsOrder: true})
+		require.NoError(t, err)
+	})
+}
+
+func TestOverlayGetLogsTooManyTopicPositions(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	base := newBaseApiWithLimits(m, 0, 0, 2)
+	overlay := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, m.DB, 25))
+	positions := make([][]common.Hash, filters.MaxTopicPositions+1)
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(10), Topics: positions}
+
+	_, err := overlay.GetLogs(context.Background(), crit, nil, nil)
+
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
 }
 
 // TestGetLatestLogs_LogCountExceedsMaxResults verifies that erigon_getLatestLogs

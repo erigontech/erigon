@@ -269,6 +269,9 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 }
 
 func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria, stateOverride *ethapi.StateOverrides, _ *chain.Rules) ([]*types.Log, error) {
+	if err := crit.ValidateTopicPositions(); err != nil {
+		return nil, err
+	}
 	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
 		return nil, err
 	}
