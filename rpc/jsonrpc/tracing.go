@@ -91,8 +91,9 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		return err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 
-	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
+	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.viewReader())
 	if err != nil {
 		return err
 	}
@@ -111,12 +112,12 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	if err != nil {
 		return err
 	}
-	return api.traceStoredBlock(ctx, tx, hash, blockNumber, config, stream)
+	return api.traceStoredBlock(ctx, tx, view, hash, blockNumber, config, stream)
 }
 
 // traceStoredBlock traces the executed canonical block hash, read with its senders, on the history of its own
 // transactions, which must be kept.
-func (api *DebugAPIImpl) traceStoredBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNumber uint64, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+func (api *DebugAPIImpl) traceStoredBlock(ctx context.Context, tx kv.TemporalTx, view txView, hash common.Hash, blockNumber uint64, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNumber)
 	if err != nil {
 		return err
@@ -124,7 +125,7 @@ func (api *DebugAPIImpl) traceStoredBlock(ctx context.Context, tx kv.TemporalTx,
 	if block == nil {
 		return fmt.Errorf("invalid arguments; block with hash %x not found", hash)
 	}
-	return api.traceBlockTxns(ctx, tx, block, 0, config, stream)
+	return api.traceBlockTxns(ctx, tx, view, block, 0, config, stream)
 }
 
 // TraceBlock implements debug_traceBlock. It traces an RLP-encoded block on the state at the end of its parent,
@@ -142,22 +143,25 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 		return err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 
-	parentNum, parentHash, parentIsLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api._blockReader)
+	parentNum, parentHash, parentIsLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api.viewReader())
 	if err != nil {
 		return err
 	}
 	// The header of the canonical block passed the chain's own checks, so once the block is executed, and while
 	// its history is kept, it is traced as debug_traceBlockByHash traces it. The hash covers the header only, so
 	// the transactions must be the header's as well.
-	canonicalHash, _, err := api._blockReader.CanonicalHash(ctx, tx, parentNum+1)
-	if err != nil {
-		return err
+	var canonicalHash common.Hash
+	if !parentIsLatest {
+		if canonicalHash, _, err = api.viewReader().CanonicalHash(ctx, tx, parentNum+1); err != nil {
+			return err
+		}
 	}
-	if canonicalHash == block.Hash() && !parentIsLatest && types.DeriveSha(block.Transactions()) == header.TxHash {
+	if canonicalHash == block.Hash() && types.DeriveSha(block.Transactions()) == header.TxHash {
 		err := api.checkBlockHistoryAvailable(ctx, tx, parentNum+1)
 		if err == nil {
-			return api.traceStoredBlock(ctx, tx, canonicalHash, parentNum+1, config, stream)
+			return api.traceStoredBlock(ctx, tx, view, canonicalHash, parentNum+1, config, stream)
 		}
 		if !errors.Is(err, state.ErrPruned) {
 			return err
@@ -203,7 +207,7 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	// the timeout bounds the request and the size of the answer.
 	ctx, cancel := context.WithTimeout(ctx, api.evmCallTimeout)
 	defer cancel()
-	err = api.traceBlockTxns(ctx, tx, block, -1, config, stream)
+	err = api.traceBlockTxns(ctx, tx, view, block, -1, config, stream)
 	// Also when only the last transaction's entry failed on the deadline.
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
@@ -214,7 +218,7 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 // traceBlockTxns streams the traces of the block's transactions. stateTxIndex 0 reads the state after the
 // stored block's initial system transaction from history; -1 starts at the end of the parent and runs the
 // block's system calls here, for a block traced on its parent.
-func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, block *types.Block, stateTxIndex int, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, view txView, block *types.Block, stateTxIndex int, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
 	if config == nil {
 		config = &tracersConfig.TraceConfig{}
 	}
@@ -225,7 +229,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 	}
 	engine := api.engine()
 
-	ts, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, stateTxIndex)
+	ts, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, stateTxIndex)
 	if err != nil {
 		return err
 	}
@@ -283,6 +287,14 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 			return err
 		}
+	}
+
+	replayedNum, replayedHash := block.NumberU64(), block.Hash()
+	if stateTxIndex < 0 {
+		replayedNum, replayedHash = replayedNum-1, block.ParentHash()
+	}
+	if err := api.requireCanonicalInView(ctx, tx, view, replayedNum, replayedHash); err != nil {
+		return err
 	}
 
 	stream.WriteArrayStart()
@@ -389,6 +401,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return err
@@ -416,6 +429,9 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	if block == nil {
+		if currentTxView(tx) != view {
+			return errTxViewChanged
+		}
 		stream.WriteNil()
 		return nil
 	}
@@ -424,7 +440,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	if err != nil {
 		return err
 	}
-	if txnIndex >= block.Transactions().Len() {
+	if txnIndex >= block.Transactions().Len() || block.Transactions()[txnIndex].Hash() != hash {
 		return fmt.Errorf("transaction %#x not found", hash)
 	}
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txnIndex)); err != nil {
@@ -432,7 +448,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	engine := api.engine()
 
-	ts, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
+	ts, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, txnIndex)
 	if err != nil {
 		return err
 	}
@@ -477,6 +493,9 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	txCtx.TxHash = hash
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNum, block.Hash()); err != nil {
+		return err
+	}
 
 	// The message is never finalized.
 	cur.SetNoOrigins()
@@ -495,7 +514,7 @@ type traceCallState struct {
 func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *DebugAPIImpl, tx kv.TemporalTx, block rpc.BlockNumberOrHash, txIndex *I) (traceCallState, error) {
 	return readWithStableTxView(ctx, tx, func() (traceCallState, error) {
 		var result traceCallState
-		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, canonicalViewReader{api._blockReader})
+		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, api.viewReader())
 		if err != nil {
 			if _, ok := errors.AsType[*rpchelper.BlockNotExecutedError](err); ok {
 				return result, err
@@ -613,7 +632,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 
 	var precompiles vm.PrecompiledContracts
 
-	getHash := transactions.MakeBlockHashProvider(ctx, dbtx, canonicalViewReader{api._blockReader}, nil)
+	getHash := transactions.MakeBlockHashProvider(ctx, dbtx, api.viewReader(), nil)
 	blockCtx := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, chainConfig)
 	if config != nil {
 		if config.BlockOverrides != nil {
@@ -701,7 +720,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	}
 	bs := state.NewBlockState(nil)
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, canonicalViewReader{api._blockReader}, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress /* author */, chainConfig)
 	// Apply global block overrides as the baseline for all bundles.

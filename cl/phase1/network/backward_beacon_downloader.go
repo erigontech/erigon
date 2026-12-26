@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -45,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -747,6 +747,7 @@ func (b *BackwardBeaconDownloader) processResponses(ctx context.Context, respons
 	if !matched && !b.finished.Load() && b.httpFallbackURL != "" {
 		block, err := fetchBlockFromBeaconAPIByRoot(ctx, b.httpFallbackURL, b.expectedRoot, b.beaconCfg)
 		if err != nil || block == nil {
+			b.httpPreferred.Store(false)
 			log.Warn("[BackwardBeaconDownloader] expected block is missing from the peer batch and the beacon API", "root", b.expectedRoot, "err", err)
 		} else {
 			blockRoot, err := block.Block.HashSSZ()
@@ -1256,17 +1257,8 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		}
 
 		// Clean up non-canonical slots
-		newSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, expectedRoot)
-		if err != nil {
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, expectedRoot, *slot); err != nil {
 			return err
-		}
-		if newSlot == nil || *newSlot == 0 {
-			continue
-		}
-		for i := *newSlot + 1; i < *slot; i++ {
-			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(i)); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -1298,6 +1290,15 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 			return false
 		}
 		if blockHash == (common.Hash{}) {
+			return false
+		}
+	} else {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
+		if err != nil {
+			log.Warn("Failed to read beacon block body", "err", err)
+			return false
+		}
+		if len(body) == 0 {
 			return false
 		}
 	}

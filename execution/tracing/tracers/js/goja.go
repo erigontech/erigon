@@ -134,12 +134,15 @@ type jsTracer struct {
 	obj               *goja.Object          // Trace object
 
 	// Methods exposed by tracer
-	result      goja.Callable
-	fault       goja.Callable
-	step        goja.Callable
-	enter       goja.Callable
-	exit        goja.Callable
-	accountRead goja.Callable
+	result        goja.Callable
+	fault         goja.Callable
+	step          goja.Callable
+	enter         goja.Callable
+	exit          goja.Callable
+	accountRead   goja.Callable
+	storageAccess goja.Callable
+	codeChange    goja.Callable
+	nonceChange   goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -157,11 +160,19 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, `exit`, and `accountRead` are optional, but note that
-// `enter` and `exit` always go together.
+// The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess`, `codeChange` and `nonceChange` are optional,
+// but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
 // reads that account, after the account access gas is paid. ctx contains the
 // transaction context available so far; completion fields such as gasUsed are not set yet.
+// storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
+// storage slots when protocol code reads or writes the slot without executing SLOAD or
+// SSTORE, after the access is paid and before a write changes the slot.
+// codeChange(addr, prevCode, db, ctx) receives byte buffers for an account and the code it
+// had before a change, before the change is made. An EIP-7702 authorization calls it
+// before ctx.from, ctx.to and ctx.value are set.
+// nonceChange(addr, prevNonce, db, ctx) receives a byte-buffer address and the nonce it had
+// before a change. The sender's first change comes before ctx.from is set.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -249,6 +260,15 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	if t.accountRead, _, err = method("accountRead"); err != nil {
 		return nil, err
 	}
+	if t.storageAccess, _, err = method("storageAccess"); err != nil {
+		return nil, err
+	}
+	if t.codeChange, _, err = method("codeChange"); err != nil {
+		return nil, err
+	}
+	if t.nonceChange, _, err = method("nonceChange"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
 	setup, hasSetup, err := method("setup")
@@ -288,6 +308,15 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	if t.accountRead != nil {
 		hooks.OnAccountRead = t.OnAccountRead
+	}
+	if t.storageAccess != nil {
+		hooks.OnStorageAccess = t.OnStorageAccess
+	}
+	if t.codeChange != nil {
+		hooks.OnCodeChangeV2 = t.OnCodeChangeV2
+	}
+	if t.nonceChange != nil {
+		hooks.OnNonceChangeV2 = t.OnNonceChangeV2
 	}
 	return &tracers.Tracer{
 		Hooks:     hooks,
@@ -413,6 +442,61 @@ func (t *jsTracer) OnAccountRead(addr accounts.Address) {
 	}
 	if _, err := t.accountRead(t.obj, value, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
 		t.onError("accountRead", err)
+	}
+}
+
+func (t *jsTracer) OnStorageAccess(addr accounts.Address, slot accounts.StorageKey) {
+	if t.err != nil {
+		return
+	}
+	address, key := addr.Value(), slot.Value()
+	addrValue, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("storageAccess", err)
+		return
+	}
+	slotValue, err := t.toBuf(t.vm, key[:])
+	if err != nil {
+		t.onError("storageAccess", err)
+		return
+	}
+	if _, err := t.storageAccess(t.obj, addrValue, slotValue, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
+		t.onError("storageAccess", err)
+	}
+}
+
+func (t *jsTracer) OnCodeChangeV2(addr accounts.Address, _ accounts.CodeHash, prevCode []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
+	if t.err != nil {
+		return
+	}
+	address := addr.Value()
+	addrValue, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("codeChange", err)
+		return
+	}
+	codeValue, err := t.toBuf(t.vm, bytes.Clone(prevCode))
+	if err != nil {
+		t.onError("codeChange", err)
+		return
+	}
+	if _, err := t.codeChange(t.obj, addrValue, codeValue, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
+		t.onError("codeChange", err)
+	}
+}
+
+func (t *jsTracer) OnNonceChangeV2(addr accounts.Address, prev, _ uint64, _ tracing.NonceChangeReason) {
+	if t.err != nil {
+		return
+	}
+	address := addr.Value()
+	addrValue, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("nonceChange", err)
+		return
+	}
+	if _, err := t.nonceChange(t.obj, addrValue, t.vm.ToValue(prev), t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
+		t.onError("nonceChange", err)
 	}
 }
 

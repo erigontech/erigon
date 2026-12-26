@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/nat"
 )
 
 func TestNoopNotifierNeverFires(t *testing.T) {
@@ -72,6 +73,7 @@ func (f *fakeNotifier) Close() error            { return nil }
 
 // countingNAT is concurrency-safe and counts ExternalIP calls.
 type countingNAT struct {
+	nat.ExtIP
 	mu    sync.Mutex
 	ips   []net.IP
 	calls int
@@ -93,11 +95,6 @@ func (c *countingNAT) callCount() int {
 	defer c.mu.Unlock()
 	return c.calls
 }
-
-func (c *countingNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (c *countingNAT) DeleteMapping(string, int, int) error                     { return nil }
-func (c *countingNAT) SupportsMapping() bool                                    { return false }
-func (c *countingNAT) String() string                                           { return "countingNAT" }
 
 func TestNetworkChangeEventTriggersRefresh(t *testing.T) {
 	t.Parallel()

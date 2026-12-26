@@ -39,7 +39,9 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -57,6 +59,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -337,7 +340,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 	type commandCase struct {
 		name          string
 		wantErr       bool
-		needSalt      bool
 		needBeaconSeg bool
 		needBlobSeg   bool
 		needStateSeg  bool
@@ -349,10 +351,17 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 	var checkpointHit atomic.Bool
 
+	retrieveHistoricalState := func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
+		cmd := &RetrieveHistoricalState{
+			chainCfg:     chainCfg{Chain: networkname.Mainnet},
+			outputFolder: outputFolder{Datadir: dirs.DataDir},
+		}
+		return cmd.Run(ctx)
+	}
+
 	cases := []commandCase{
 		{
-			name:     "DumpSnapshots",
-			needSalt: true,
+			name: "DumpSnapshots",
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpSnapshots{
 					chainCfg:     chainCfg{Chain: networkname.Mainnet},
@@ -406,13 +415,22 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 			afterRun: func(t *testing.T, err error) {
 				require.True(t, checkpointHit.Load(), "expected RetrieveHistoricalState to reach checkpoint sync after opening all DBs and snapshot folders (got err=%v)", err)
 			},
-			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
-				cmd := &RetrieveHistoricalState{
-					chainCfg:     chainCfg{Chain: networkname.Mainnet},
-					outputFolder: outputFolder{Datadir: dirs.DataDir},
-				}
-				return cmd.Run(ctx)
+			run: retrieveHistoricalState,
+		},
+		{
+			name:          "RetrieveHistoricalStateForeignCheckpoint",
+			wantErr:       true,
+			needBeaconSeg: true,
+			needStateSeg:  true,
+			needEL:        true,
+			prepare: func(t *testing.T, _ context.Context, _ datadir.Dirs) {
+				serveForeignCheckpoint(t)
 			},
+			afterRun: func(t *testing.T, err error) {
+				var mismatch *raw.GenesisValidatorsRootMismatchError
+				require.ErrorAs(t, err, &mismatch)
+			},
+			run: retrieveHistoricalState,
 		},
 		{
 			name:          "BlobArchiveStoreCheck",
@@ -428,7 +446,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:          "DumpBlobsSnapshots",
-			needSalt:      true,
 			needBeaconSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpBlobsSnapshots{
@@ -476,7 +493,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:         "DumpStateSnapshots",
-			needSalt:     true,
 			needStateSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpStateSnapshots{
@@ -495,10 +511,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 			defer cancel()
 
 			dirs := datadir.New(t.TempDir())
-			if tc.needSalt {
-				_, err := snaptype.LoadSalt(dirs.Snap, true, log.New())
-				require.NoError(t, err)
-			}
 			if tc.needBeaconSeg {
 				writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, dummyWord)
 			}
@@ -1055,4 +1067,32 @@ func TestRetrieveHistoricalStateRefusesChaindataOfTheOtherTrie(t *testing.T) {
 	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
 	require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
 	require.False(t, checkpointHit.Load())
+}
+
+func serveForeignCheckpoint(t *testing.T) {
+	t.Helper()
+	st, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+	require.NoError(t, err)
+	encoded, err := st.EncodeSSZ(nil)
+	require.NoError(t, err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(encoded)
+	}))
+	t.Cleanup(srv.Close)
+	prevURLs := clparams.ConfigurableCheckpointsURLs
+	clparams.ConfigurableCheckpointsURLs = []string{srv.URL}
+	t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = prevURLs })
+}
+
+func TestChainRefusesACheckpointOfAnotherNetwork(t *testing.T) {
+	serveForeignCheckpoint(t)
+	handler := log.Root().GetHandler()
+	t.Cleanup(func() { log.Root().SetHandler(handler) })
+	chain := &Chain{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		withSentinel: withSentinel{Sentinel: "127.0.0.1:1"},
+		outputFolder: outputFolder{Datadir: t.TempDir()},
+	}
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, chain.Run(t.Context()), &mismatch)
 }
