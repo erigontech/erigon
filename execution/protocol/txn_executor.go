@@ -690,6 +690,9 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		st.evm.Context.PostApplyMessage(st.state, msg.From(), coinbase, result, rules)
 	}
 
+	if err := st.state.StateReadError(); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 

@@ -106,17 +106,10 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 		t.Run("missing header/"+tc.name, func(t *testing.T) {
 			api := newDebugApiForTest(m)
 			api._blockReader = missingHeaderBlockReader{FullBlockReader: api._blockReader}
-			var got struct {
-				Failed     bool
-				StructLogs []struct{ Op, Error string }
-			}
-			readGasTrace(t, &got, func(stream *jsonstream.Stream) error {
+			_, err := streamedResult(func(stream *jsonstream.Stream) error {
 				return api.TraceTransaction(t.Context(), txHash, config, stream)
 			})
-			require.True(t, got.Failed)
-			last := got.StructLogs[len(got.StructLogs)-1]
-			require.Equal(t, "BLOCKHASH", last.Op)
-			require.Contains(t, last.Error, "not found")
+			require.ErrorContains(t, err, "not found")
 		})
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			var got []struct{ Result ethapi.ExecutionResult }

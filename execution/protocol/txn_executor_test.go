@@ -2016,3 +2016,26 @@ func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedReadErrorFailsMessage(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("header read failed")
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	outer, inner := common.HexToAddress("0xc0de"), common.HexToAddress("0xc0df")
+	outerCode := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH20)}
+	outerCode = append(outerCode, inner[:]...)
+	outerCode = append(outerCode, byte(vm.PUSH2), 0x20, 0, byte(vm.CALL), byte(vm.STOP))
+	for _, hashErr := range []error{nil, readErr} {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetCode(accounts.InternAddress(outer), outerCode, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(inner), []byte{byte(vm.PUSH1), 9, byte(vm.BLOCKHASH), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		evm := vm.NewEVM(evmtypes.BlockContext{
+			CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000, BlockNumber: 10,
+			GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, hashErr },
+		}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true})
+		result, err := ApplyMessage(evm, newSimpleTransferMsg(sender, accounts.InternAddress(outer), 200_000, true), new(GasPool).AddGas(1_000_000), true, false, nil)
+		require.ErrorIs(t, err, hashErr)
+		require.Equal(t, hashErr == nil, result != nil)
+	}
+}

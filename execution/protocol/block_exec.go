@@ -164,7 +164,7 @@ func ExecuteBlockEphemerally(
 		}
 
 		if err != nil {
-			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) {
+			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) || cur.StateReadError() != nil {
 				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
