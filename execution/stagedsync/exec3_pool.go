@@ -123,7 +123,7 @@ func (p *taskPool) pop() *poolTask {
 	return heap.Pop(&p.queue).(*poolTask)
 }
 
-var stubPregrowKB = dbg.EnvInt("STUB_PREGROW_KB", 0)
+var stubPregrowKB = dbg.EnvInt("STUB_PREGROW_KB", 512)
 
 //go:noinline
 func pregrowStack(n int) byte {
