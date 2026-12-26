@@ -56,7 +56,7 @@ func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
 		}
 		eb := validator.EffectiveBalance()
 		if balance+downwardThreshold < eb || eb+upwardThreshold < balance {
-			maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator, s.BeaconConfig(), s.Version())
+			maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator, beaconConfig, s.Version())
 			effectiveBalance := min(balance-(balance%beaconConfig.EffectiveBalanceIncrement), maxEffectiveBalance)
 			if effectiveBalance == eb {
 				return true

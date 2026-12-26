@@ -32,10 +32,11 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	b.previousStateRoot = common.Hash{}
 	epoch := Epoch(b.BeaconState)
 	cfg := b.BeaconConfig()
+	finalizedSlot := b.FinalizedCheckpoint().Epoch * cfg.SlotsPerEpoch
 
 	legacyPubkeys := b.legacyValidatorPubkeys()
-	validators := b.computeIzarValidators(b.selfPQRegistrations(), legacyPubkeys)
-	if err := b.processIzarConsolidations(validators, legacyPubkeys); err != nil {
+	validators := b.computeIzarValidators(b.selfPQRegistrations(finalizedSlot), legacyPubkeys)
+	if err := b.processIzarConsolidations(validators, legacyPubkeys, finalizedSlot); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
 	pendingDeposits := b.computeIzarPendingDeposits(validators)
@@ -92,8 +93,7 @@ func (b *CachingBeaconState) legacyValidatorPubkeys() []common.Bytes40 {
 	return keys
 }
 
-func (b *CachingBeaconState) selfPQRegistrations() map[uint64]*solid.ValidatorPQRegistration {
-	finalizedSlot := b.FinalizedCheckpoint().Epoch * b.BeaconConfig().SlotsPerEpoch
+func (b *CachingBeaconState) selfPQRegistrations(finalizedSlot uint64) map[uint64]*solid.ValidatorPQRegistration {
 	registrations := map[uint64]*solid.ValidatorPQRegistration{}
 	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
 		if registration.Slot <= finalizedSlot && registration.TargetIndex == registration.ValidatorIndex {
@@ -114,33 +114,9 @@ func (b *CachingBeaconState) upgradeSweepThreshold(registration *solid.Validator
 	return max(sweepThreshold, validator.EffectiveBalance())
 }
 
-func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Validator, legacyPubkeys []common.Bytes40) error {
+func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Validator, legacyPubkeys []common.Bytes40, finalizedSlot uint64) error {
 	cfg := b.BeaconConfig()
 	epoch := Epoch(b.BeaconState)
-	finalizedSlot := b.FinalizedCheckpoint().Epoch * cfg.SlotsPerEpoch
-
-	var consolidations [][2]uint64
-	b.GetPendingConsolidations().Range(func(_ int, pending *solid.PendingConsolidation, _ int) bool {
-		consolidations = append(consolidations, [2]uint64{pending.SourceIndex, pending.TargetIndex})
-		return true
-	})
-	var err error
-	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
-		if registration.Slot > finalizedSlot || registration.TargetIndex == registration.ValidatorIndex {
-			return true
-		}
-		var source solid.ValidatorView
-		if source, err = b.ValidatorForValidatorIndex(int(registration.ValidatorIndex)); err != nil {
-			return false
-		}
-		if source.ExitEpoch() == cfg.FarFutureEpoch {
-			consolidations = append(consolidations, [2]uint64{registration.ValidatorIndex, registration.TargetIndex})
-		}
-		return true
-	})
-	if err != nil {
-		return err
-	}
 
 	lockedBalances := map[uint64]uint64{}
 	b.GetPendingPartialWithdrawals().Range(func(_ int, withdrawal *solid.PendingPartialWithdrawal, _ int) bool {
@@ -148,12 +124,11 @@ func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Valida
 		return true
 	})
 
-	for _, consolidation := range consolidations {
-		sourceIndex, targetIndex := consolidation[0], consolidation[1]
+	consolidate := func(sourceIndex, targetIndex uint64) error {
 		source, target := validators[sourceIndex], validators[targetIndex]
 		if source.ActivationEpoch() > epoch || source.Slashed() || target.ExitEpoch() != cfg.FarFutureEpoch ||
 			target.XMSSPublicKey() == legacyPubkeys[targetIndex] {
-			continue
+			return nil
 		}
 		targetBalance, err := b.ValidatorBalance(int(targetIndex))
 		if err != nil {
@@ -168,11 +143,31 @@ func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Valida
 		if err := DecreaseBalance(b, sourceIndex, amount); err != nil {
 			return err
 		}
-		if err := IncreaseBalance(b, targetIndex, amount); err != nil {
-			return err
-		}
+		return IncreaseBalance(b, targetIndex, amount)
 	}
-	return nil
+
+	var err error
+	b.GetPendingConsolidations().Range(func(_ int, pending *solid.PendingConsolidation, _ int) bool {
+		err = consolidate(pending.SourceIndex, pending.TargetIndex)
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
+		if registration.Slot > finalizedSlot || registration.TargetIndex == registration.ValidatorIndex {
+			return true
+		}
+		var source solid.ValidatorView
+		if source, err = b.ValidatorForValidatorIndex(int(registration.ValidatorIndex)); err != nil {
+			return false
+		}
+		if source.ExitEpoch() == cfg.FarFutureEpoch {
+			err = consolidate(registration.ValidatorIndex, registration.TargetIndex)
+		}
+		return err == nil
+	})
+	return err
 }
 
 func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.ValidatorPQRegistration, legacyPubkeys []common.Bytes40) []solid.Validator {
