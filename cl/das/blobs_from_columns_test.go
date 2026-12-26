@@ -18,10 +18,13 @@ package das
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -465,6 +468,84 @@ func TestBlobsFromColumnsKeepsAColumnThatAppearsAfterTheFirstFailedRead(t *testi
 	g.d.recoveringMutex.Lock()
 	defer g.d.recoveringMutex.Unlock()
 	require.NotContains(t, g.d.isRecovering, g.root)
+}
+
+type unreadableColumnFs struct {
+	afero.Fs
+	path     string
+	failures atomic.Int32
+}
+
+func (f *unreadableColumnFs) Open(name string) (afero.File, error) {
+	fh, err := f.Fs.Open(name)
+	if err != nil || name != f.path {
+		return fh, err
+	}
+	return unreadableColumnFile{fh, f}, nil
+}
+
+func (f *unreadableColumnFs) Remove(name string) error {
+	if name == f.path {
+		f.failures.Store(0)
+	}
+	return f.Fs.Remove(name)
+}
+
+type unreadableColumnFile struct {
+	afero.File
+	fs *unreadableColumnFs
+}
+
+func (f unreadableColumnFile) Read(p []byte) (int, error) {
+	if f.fs.failures.Add(-1) >= 0 {
+		return 0, syscall.EIO
+	}
+	return f.File.Read(p)
+}
+
+func startRecoveryWithUnreadableColumn(t *testing.T, failures int32, configure ...func(*recoveryRun)) *gossipRecovery {
+	t.Helper()
+	const unreadable, storedColumns = 3, 100
+	g := startGossipRecovery(t, false, append(configure, atFuluFromGenesis, func(r *recoveryRun) {
+		fs := &unreadableColumnFs{Fs: afero.NewMemMapFs(), path: fmt.Sprintf("%d/%s_%d", recoveryTestSlot/10_000, r.root, unreadable)}
+		r.d.columnStorage = blob_storage.NewDataColumnStore(fs, r.d.beaconConfig, beaconevents.NewEventEmitter())
+		for column := range uint64(storedColumns) {
+			r.storeColumn(t, column)
+		}
+		fs.failures.Store(failures)
+	})...)
+	_, err := g.d.columnStorage.ReadColumnSidecarByColumnIndex(t.Context(), recoveryTestSlot, g.root, unreadable+1)
+	require.NoError(t, err)
+	return g
+}
+
+func TestBlobsFromColumnsReadsAColumnAgainAfterAFileReadError(t *testing.T) {
+	g := startRecoveryWithUnreadableColumn(t, 1)
+
+	g.requireBlobsRebuilt(t)
+
+	saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+	require.NoError(t, err)
+	require.Contains(t, saved, uint64(3))
+}
+
+func TestBlobsFromColumnsRebuildsAColumnWhoseFileCannotBeRead(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g := startRecoveryWithUnreadableColumn(t, math.MaxInt32, configure)
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		return g
+	})
+}
+
+func TestBlobRecoveryRebuildsAColumnWhoseFileCannotBeRead(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g := startRecoveryWithUnreadableColumn(t, math.MaxInt32, configure)
+		g.schedule(t)
+		return g
+	})
 }
 
 // TestBlobsFromColumnsDoesNotScheduleRecoveryWhenTheRemovalFails checks that recovery is not scheduled when the

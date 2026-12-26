@@ -55,6 +55,7 @@ var (
 	errIncompleteList = errors.New("record contains less than two list elements")
 	errTooBig         = fmt.Errorf("record bigger than %d bytes", SizeLimit)
 	errEncodeUnsigned = errors.New("can't encode unsigned record")
+	errNotOneValue    = errors.New("value is not exactly one RLP item")
 	errNotFound       = errors.New("no such key in record")
 )
 
@@ -261,6 +262,10 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 			}
 			return dec, raw, err
 		}
+		// Raw checks only the header of the value, so check that its content is canonical RLP.
+		if err := checkCanonical(kv.v); err != nil {
+			return dec, raw, fmt.Errorf("record value of key %q: %w", kv.k, err)
+		}
 		if i > 0 {
 			if kv.k == prevkey {
 				return dec, raw, errDuplicateKey
@@ -273,6 +278,33 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 		prevkey = kv.k
 	}
 	return dec, raw, rs.ListEnd()
+}
+
+// checkValue returns an error unless b is exactly one well-formed, canonical RLP value.
+func checkValue(b []byte) error {
+	if _, _, rest, err := rlp.Split(b); err != nil {
+		return err
+	} else if len(rest) != 0 {
+		return errNotOneValue
+	}
+	return checkCanonical(b)
+}
+
+// checkCanonical returns an error unless b is a sequence of well-formed, canonical RLP values.
+func checkCanonical(b []byte) error {
+	for len(b) > 0 {
+		kind, content, rest, err := rlp.Split(b)
+		if err != nil {
+			return err
+		}
+		if kind == rlp.List {
+			if err := checkCanonical(content); err != nil {
+				return err
+			}
+		}
+		b = rest
+	}
+	return nil
 }
 
 // IdentityScheme returns the name of the identity scheme in the record.
@@ -328,6 +360,12 @@ func (r *Record) AppendElements(list []any) []any {
 }
 
 func (r *Record) encode(sig []byte) (raw []byte, err error) {
+	// Reject what decodeRecord rejects, so that no record is signed that the decoder refuses.
+	for _, p := range r.pairs {
+		if err := checkValue(p.v); err != nil {
+			return nil, fmt.Errorf("record value of key %q: %w", p.k, err)
+		}
+	}
 	list := make([]any, 1, 2*len(r.pairs)+2)
 	list[0] = sig
 	list = r.AppendElements(list)
