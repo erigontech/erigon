@@ -73,7 +73,11 @@ func init() {
 		With("ex_ante", &ForkChoice{}).
 		With("on_execution_payload_envelope", &ForkChoice{}).
 		With("get_parent_payload_status", &ForkChoice{}).
-		With("payload_boost", &ForkChoice{})
+		With("payload_boost", &ForkChoice{}).
+		With("should_apply_proposer_boost", &ForkChoice{}).
+		With("reorg", &ForkChoice{}).
+		With("filter_node_tree_variants", &ForkChoice{}).
+		With("withholding", &ForkChoice{})
 	TestFormats.Add("fork").
 		With("fork", ForksFork)
 	TestFormats.Add("genesis").
