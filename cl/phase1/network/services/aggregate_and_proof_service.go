@@ -339,6 +339,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
+	// [REJECT] The block being voted for passes validation.
+	if !blockHeaderOK && a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
+		return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
+	}
 	// [REJECT] The committee index is within the expected range. The spec checks it after the seen block and before the
 	// slot window. The sender chooses the target epoch, so only the limit for every state is checked here; the exact
 	// count is checked once the epoch is known to be in range.
