@@ -63,7 +63,7 @@ SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
 # invisible to both the liveness and soft-wedge gates. A deep mode_d spent
 # 31 minutes in that loop on 2026-12-07 and would have reached the hard
 # ceiling, hours later, as its first report.
-FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start execution service|invalid block|halting process|snapshot step misalignment|append with gap|negative txs count|sparse in requested range|unexpected amount after segments merge|exec blocks error: nil block|txNums stuck at|Execution failed"
+FORBIDDEN_PATTERNS="Could not start execution service|invalid block|halting process|snapshot step misalignment|append with gap|negative txs count|sparse in requested range|unexpected amount after segments merge|exec blocks error: nil block|txNums stuck at|Execution failed"
 
 # SPEC_FATAL_PATTERNS — structural violations, derived from spec/lean rather
 # than from incident history. Each line here is the observable form of a rule
@@ -96,7 +96,16 @@ SPEC_FATAL_PATTERNS="visibleEnd=0|^panic:|fatal error:|salt retries all collided
 # head frozen, the same line is a node refusing every forkchoice update — a
 # state the stagnation gate cannot see, because the refusal spam is itself what
 # keeps the log growing.
-WEDGE_ONLY_PATTERNS="a gap in files|Cannot update chain head"
+#
+# A missing total difficulty belongs here for the same reason. Every recovery
+# leaves the consensus layer offering a block whose parent the execution layer
+# has not reached, and the execution layer answers that it holds no total
+# difficulty for it. A deep recovery spends the whole refetch in that state; a
+# shallow one emits it while the final block of the catch-up is still
+# executing. It resolves itself, so one line says nothing; what says a wedge is
+# the line persisting while neither the refetch nor the head advances, which
+# liveness_recovery_advancing already decides.
+WEDGE_ONLY_PATTERNS="a gap in files|Cannot update chain head|parent's total difficulty not found"
 SOFT_WEDGE_PATTERNS="${FORBIDDEN_PATTERNS}|${WEDGE_ONLY_PATTERNS}"
 
 # SPEC_WATCH_PATTERNS — counted and reported, never fatal. What a run showed:
