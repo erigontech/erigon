@@ -27,10 +27,11 @@
 	// until result reads the sender's account.
 	senderStorage: {},
 
-	// codeBefore holds the code the sender and EIP-7702 authorities had before
-	// their first code change, until result reads the sender's account. For a
-	// change by an authorization it also holds the nonce before it.
+	// codeBefore and nonceBefore hold the code and nonce an account had before
+	// its first change, until result reads the sender's account. Before ctx.from
+	// is set they keep every account: EIP-7702 authorities and the sender.
 	codeBefore: {},
+	nonceBefore: {},
 
 		// lookupAccount injects the specified account into the prestate object.
 		lookupAccount: function(addr, db) {
@@ -70,12 +71,8 @@
 		for (var idx in this.senderStorage) {
 			this.prestate[toHex(ctx.from)].storage[idx] = this.senderStorage[idx];
 		}
-		var before = this.codeBefore[toHex(ctx.from)];
-		if (before !== undefined) {
-			this.prestate[toHex(ctx.from)].code = before.code;
-			if (before.nonce !== undefined) {
-				this.prestate[toHex(ctx.from)].nonce = before.nonce;
-			}
+		if (this.codeBefore[toHex(ctx.from)] !== undefined) {
+			this.prestate[toHex(ctx.from)].code = this.codeBefore[toHex(ctx.from)];
 		}
 
 		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
@@ -84,8 +81,12 @@
 		this.prestate[toHex(ctx.to)].balance = '0x' + toBal.subtract(ctx.value).toString(16);
 		this.prestate[toHex(ctx.from)].balance = '0x' + fromBal.add(ctx.value).add(ctx.gasUsed * ctx.gasPrice).toString(16);
 
-		// Decrement the caller's nonce, and remove empty create targets
-		this.prestate[toHex(ctx.from)].nonce--;
+		// Restore the caller's nonce, and remove empty create targets
+		if (this.nonceBefore[toHex(ctx.from)] !== undefined) {
+			this.prestate[toHex(ctx.from)].nonce = this.nonceBefore[toHex(ctx.from)];
+		} else {
+			this.prestate[toHex(ctx.from)].nonce--;
+		}
 		if (ctx.type == 'CREATE') {
 			// We can blibdly delete the contract prestate, as any existing state would
 			// have caused the transaction to be rejected as invalid in the first place.
@@ -128,12 +129,15 @@
 		if (this.codeBefore[acc] !== undefined) {
 			return;
 		}
-		// An EIP-7702 authorization runs before ctx.from is set and increases the
-		// authority's nonce right after this hook.
-		if (ctx.from === undefined) {
-			this.codeBefore[acc] = {code: toHex(prevCode), nonce: db.getNonce(addr)};
-		} else if (acc === toHex(ctx.from)) {
-			this.codeBefore[acc] = {code: toHex(prevCode)};
+		if (ctx.from === undefined || acc === toHex(ctx.from)) {
+			this.codeBefore[acc] = toHex(prevCode);
+		}
+	},
+
+	nonceChange: function(addr, prevNonce, db, ctx) {
+		var acc = toHex(addr);
+		if (this.nonceBefore[acc] === undefined && (ctx.from === undefined || acc === toHex(ctx.from))) {
+			this.nonceBefore[acc] = prevNonce;
 		}
 	},
 

@@ -142,6 +142,7 @@ type jsTracer struct {
 	accountRead   goja.Callable
 	storageAccess goja.Callable
 	codeChange    goja.Callable
+	nonceChange   goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -159,7 +160,7 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess` and `codeChange` are optional,
+// The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess`, `codeChange` and `nonceChange` are optional,
 // but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
 // reads that account, after the account access gas is paid. ctx contains the
@@ -170,6 +171,8 @@ type jsTracer struct {
 // codeChange(addr, prevCode, db, ctx) receives byte buffers for an account and the code it
 // had before a change, before the change is made. An EIP-7702 authorization calls it
 // before ctx.from, ctx.to and ctx.value are set.
+// nonceChange(addr, prevNonce, db, ctx) receives a byte-buffer address and the nonce it had
+// before a change. The sender's first change comes before ctx.from is set.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -263,6 +266,9 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	if t.codeChange, _, err = method("codeChange"); err != nil {
 		return nil, err
 	}
+	if t.nonceChange, _, err = method("nonceChange"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
 	setup, hasSetup, err := method("setup")
@@ -308,6 +314,9 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	if t.codeChange != nil {
 		hooks.OnCodeChangeV2 = t.OnCodeChangeV2
+	}
+	if t.nonceChange != nil {
+		hooks.OnNonceChangeV2 = t.OnNonceChangeV2
 	}
 	return &tracers.Tracer{
 		Hooks:     hooks,
@@ -473,6 +482,21 @@ func (t *jsTracer) OnCodeChangeV2(addr accounts.Address, _ accounts.CodeHash, pr
 	}
 	if _, err := t.codeChange(t.obj, addrValue, codeValue, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
 		t.onError("codeChange", err)
+	}
+}
+
+func (t *jsTracer) OnNonceChangeV2(addr accounts.Address, prev, _ uint64, _ tracing.NonceChangeReason) {
+	if t.err != nil {
+		return
+	}
+	address := addr.Value()
+	addrValue, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("nonceChange", err)
+		return
+	}
+	if _, err := t.nonceChange(t.obj, addrValue, t.vm.ToValue(prev), t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
+		t.onError("nonceChange", err)
 	}
 }
 
