@@ -32,6 +32,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -437,47 +438,48 @@ func TestUDPv5_pingCall(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPV5Test(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPV5Test(t)
+		defer test.close()
 
-	remote := test.getNode(test.remotekey, test.remoteaddr).Node()
-	done := make(chan error, 1)
+		remote := test.getNode(test.remotekey, test.remoteaddr).Node()
+		done := make(chan error, 1)
 
-	// This ping times out.
-	go func() {
-		_, err := test.udp.ping(remote)
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {})
-	if err := <-done; !errors.Is(err, errTimeout) {
-		t.Fatalf("want errTimeout, got %q", err)
-	}
+		// This ping times out.
+		go func() {
+			_, err := test.udp.ping(remote)
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {})
+		if err := <-done; !errors.Is(err, errTimeout) {
+			t.Fatalf("want errTimeout, got %q", err)
+		}
 
-	// This ping works.
-	go func() {
-		_, err := test.udp.ping(remote)
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {
-		test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.Pong{ReqID: p.ReqID})
+		// This ping works.
+		go func() {
+			_, err := test.udp.ping(remote)
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {
+			test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.Pong{ReqID: p.ReqID})
+		})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+
+		// This ping gets a reply from the wrong endpoint.
+		go func() {
+			_, err := test.udp.ping(remote)
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {
+			wrongAddr := netip.MustParseAddrPort("33.44.55.22:10101")
+			test.packetInFrom(test.remotekey, wrongAddr, &v5wire.Pong{ReqID: p.ReqID})
+		})
+		if err := <-done; !errors.Is(err, errTimeout) {
+			t.Fatalf("want errTimeout for reply from wrong IP, got %q", err)
+		}
 	})
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-
-	// This ping gets a reply from the wrong endpoint.
-	go func() {
-		_, err := test.udp.ping(remote)
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, _ v5wire.Nonce) {
-		wrongAddr := netip.MustParseAddrPort("33.44.55.22:10101")
-		test.packetInFrom(test.remotekey, wrongAddr, &v5wire.Pong{ReqID: p.ReqID})
-	})
-	if err := <-done; !errors.Is(err, errTimeout) {
-		t.Fatalf("want errTimeout for reply from wrong IP, got %q", err)
-	}
 }
 
 // This test checks that outgoing FINDNODE calls work and multiple NODES
@@ -658,28 +660,29 @@ func TestUDPv5_multipleHandshakeRounds(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPV5Test(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPV5Test(t)
+		defer test.close()
 
-	remote := test.getNode(test.remotekey, test.remoteaddr).Node()
-	done := make(chan error, 1)
-	go func() {
-		_, err := test.udp.ping(remote)
-		done <- err
-	}()
+		remote := test.getNode(test.remotekey, test.remoteaddr).Node()
+		done := make(chan error, 1)
+		go func() {
+			_, err := test.udp.ping(remote)
+			done <- err
+		}()
 
-	// Ping answered by WHOAREYOU.
-	test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, nonce v5wire.Nonce) {
-		test.packetIn(&v5wire.Whoareyou{Nonce: nonce})
+		// Ping answered by WHOAREYOU.
+		test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, nonce v5wire.Nonce) {
+			test.packetIn(&v5wire.Whoareyou{Nonce: nonce})
+		})
+		// Ping answered by WHOAREYOU again.
+		test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, nonce v5wire.Nonce) {
+			test.packetIn(&v5wire.Whoareyou{Nonce: nonce})
+		})
+		if err := <-done; !errors.Is(err, errTimeout) {
+			t.Fatalf("unexpected ping error: %q", err)
+		}
 	})
-	// Ping answered by WHOAREYOU again.
-	test.waitPacketOut(func(p *v5wire.Ping, addr netip.AddrPort, nonce v5wire.Nonce) {
-		test.packetIn(&v5wire.Whoareyou{Nonce: nonce})
-	})
-	if err := <-done; !errors.Is(err, errTimeout) {
-		t.Fatalf("unexpected ping error: %q", err)
-	}
 }
 
 // This test checks that calls with n replies may take up to n * respTimeout.
@@ -687,41 +690,42 @@ func TestUDPv5_callTimeoutReset(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPV5Test(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPV5Test(t)
+		defer test.close()
 
-	// Launch the request:
-	var (
-		distance = uint(230)
-		remote   = test.getNode(test.remotekey, test.remoteaddr).Node()
-		nodes    = nodesAtDistance(remote.ID(), int(distance), 8)
-		done     = make(chan error, 1)
-	)
-	go func() {
-		_, err := test.udp.Findnode(remote, []uint{distance})
-		done <- err
-	}()
+		// Launch the request:
+		var (
+			distance = uint(230)
+			remote   = test.getNode(test.remotekey, test.remoteaddr).Node()
+			nodes    = nodesAtDistance(remote.ID(), int(distance), 8)
+			done     = make(chan error, 1)
+		)
+		go func() {
+			_, err := test.udp.Findnode(remote, []uint{distance})
+			done <- err
+		}()
 
-	// Serve two responses, slowly.
-	test.waitPacketOut(func(p *v5wire.Findnode, addr netip.AddrPort, _ v5wire.Nonce) {
-		time.Sleep(respTimeout - 50*time.Millisecond)
-		test.packetIn(&v5wire.Nodes{
-			ReqID:     p.ReqID,
-			RespCount: 2,
-			Nodes:     nodesToRecords(nodes[:4]),
+		// Serve two responses, slowly.
+		test.waitPacketOut(func(p *v5wire.Findnode, addr netip.AddrPort, _ v5wire.Nonce) {
+			time.Sleep(respTimeout - 50*time.Millisecond)
+			test.packetIn(&v5wire.Nodes{
+				ReqID:     p.ReqID,
+				RespCount: 2,
+				Nodes:     nodesToRecords(nodes[:4]),
+			})
+
+			time.Sleep(respTimeout - 50*time.Millisecond)
+			test.packetIn(&v5wire.Nodes{
+				ReqID:     p.ReqID,
+				RespCount: 2,
+				Nodes:     nodesToRecords(nodes[4:]),
+			})
 		})
-
-		time.Sleep(respTimeout - 50*time.Millisecond)
-		test.packetIn(&v5wire.Nodes{
-			ReqID:     p.ReqID,
-			RespCount: 2,
-			Nodes:     nodesToRecords(nodes[4:]),
-		})
+		if err := <-done; err != nil {
+			t.Fatalf("unexpected error: %q", err)
+		}
 	})
-	if err := <-done; err != nil {
-		t.Fatalf("unexpected error: %q", err)
-	}
 }
 
 // This test checks that TALKREQ calls the registered handler function.
@@ -779,64 +783,65 @@ func TestUDPv5_talkRequest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPV5Test(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPV5Test(t)
+		defer test.close()
 
-	remote := test.getNode(test.remotekey, test.remoteaddr).Node()
-	done := make(chan error, 1)
+		remote := test.getNode(test.remotekey, test.remoteaddr).Node()
+		done := make(chan error, 1)
 
-	// This request times out.
-	go func() {
-		_, err := test.udp.TalkRequest(remote, "test", []byte("test request"))
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {})
-	if err := <-done; !errors.Is(err, errTimeout) {
-		t.Fatalf("want errTimeout, got %q", err)
-	}
-
-	// This request works.
-	go func() {
-		_, err := test.udp.TalkRequest(remote, "test", []byte("test request"))
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {
-		if p.Protocol != "test" {
-			t.Errorf("wrong protocol ID in talk request: %q", p.Protocol)
+		// This request times out.
+		go func() {
+			_, err := test.udp.TalkRequest(remote, "test", []byte("test request"))
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {})
+		if err := <-done; !errors.Is(err, errTimeout) {
+			t.Fatalf("want errTimeout, got %q", err)
 		}
-		if string(p.Message) != "test request" {
-			t.Errorf("wrong message talk request: %q", p.Message)
-		}
-		test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.TalkResponse{
-			ReqID:   p.ReqID,
-			Message: []byte("test response"),
+
+		// This request works.
+		go func() {
+			_, err := test.udp.TalkRequest(remote, "test", []byte("test request"))
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {
+			if p.Protocol != "test" {
+				t.Errorf("wrong protocol ID in talk request: %q", p.Protocol)
+			}
+			if string(p.Message) != "test request" {
+				t.Errorf("wrong message talk request: %q", p.Message)
+			}
+			test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.TalkResponse{
+				ReqID:   p.ReqID,
+				Message: []byte("test response"),
+			})
 		})
-	})
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 
-	// Also check requesting without ENR.
-	go func() {
-		_, err := test.udp.TalkRequestToID(remote.ID(), test.remoteaddr, "test", []byte("test request 2"))
-		done <- err
-	}()
-	test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {
-		if p.Protocol != "test" {
-			t.Errorf("wrong protocol ID in talk request: %q", p.Protocol)
-		}
-		if string(p.Message) != "test request 2" {
-			t.Errorf("wrong message talk request: %q", p.Message)
-		}
-		test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.TalkResponse{
-			ReqID:   p.ReqID,
-			Message: []byte("test response 2"),
+		// Also check requesting without ENR.
+		go func() {
+			_, err := test.udp.TalkRequestToID(remote.ID(), test.remoteaddr, "test", []byte("test request 2"))
+			done <- err
+		}()
+		test.waitPacketOut(func(p *v5wire.TalkRequest, addr netip.AddrPort, _ v5wire.Nonce) {
+			if p.Protocol != "test" {
+				t.Errorf("wrong protocol ID in talk request: %q", p.Protocol)
+			}
+			if string(p.Message) != "test request 2" {
+				t.Errorf("wrong message talk request: %q", p.Message)
+			}
+			test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.TalkResponse{
+				ReqID:   p.ReqID,
+				Message: []byte("test response 2"),
+			})
 		})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
 }
 
 // This test checks that lookupDistances works.

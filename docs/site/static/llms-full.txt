@@ -879,6 +879,7 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
 - **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
 - **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
+- **Light client API**: in Caplin light client responses and events from Capella until Gloas, the execution payload header is now `execution`, not `execution_payload_header`. Clients that read the old key must read `execution`.
 - **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 - **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 - **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
@@ -3207,10 +3208,10 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.payload-preparation.disable`: Disables speculative payload preparation.
   - Default: `false`
 
-- `--caplin.accept-attester-slashings`: Accepts attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
+- `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
-- `--caplin.custom-config value`: Sets a custom config for Caplin.
+- `--caplin.custom-config value`: Sets a custom config for Caplin. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`.
 - `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
@@ -5659,6 +5660,10 @@ The sections below cover only the places where Erigon adds a method that is not 
 
 Erigon does not support the `pending` block tag for `eth_call`, `eth_callMany`, `eth_createAccessList`, `eth_getProof`, `eth_getAccount`, `eth_getWitness`, `eth_getTxWitness`, or `eth_simulateV1`. These methods need a block header and state from the same view, and Erigon cannot currently acquire a matching pending-state view. They return `pending state is not supported` instead of executing against a different block. Other `eth` methods keep their existing pending behavior.
 
+### Pruned history
+
+A request for blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getHeaderByNumber` and `eth_getHeaderByHash` have no such check, and `eth_feeHistory` returns a shorter range instead.
+
 ### Fork-gated call fields
 
 Methods that execute a call object — among them `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `eth_callMany`, `debug_traceCall` and the `trace_call` family — validate it against the fork active at the effective execution block, as a transaction would be. For `eth_simulateV1` that is each simulated block, which runs after the selected parent, and block overrides can move it to a different fork than the parent's:
@@ -5914,7 +5919,7 @@ So `{"blockNumber": "null"}` is the only way to reach `latest` by that spelling 
 
 The standard spec does not say how long a filter lives. In Erigon, a filter created by `eth_newFilter`, `eth_newBlockFilter`, or `eth_newPendingTransactionFilter` is evicted once it has gone **5 minutes** without being polled. Only `eth_getFilterChanges` counts as a poll: it calls `TouchSubscription`, which resets the clock, so a filter stays alive on a quiet chain as long as the client keeps calling it. `eth_getFilterLogs` does **not** — it reads the stored criteria and serves them through the same path as `eth_getLogs`, without touching the deadline — so a client that only ever calls `eth_getFilterLogs` loses its filter after five idle minutes. `eth_getFilterChanges` and `eth_getFilterLogs` called on an evicted filter return `filter not found`, and `eth_uninstallFilter` returns `false`.
 
-Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does.
+Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does. They are only the logs inside the filter's block range: a block number as `fromBlock` or `toBlock` drops the logs of the blocks outside it, while a tag such as `latest` leaves that side open. `blockHash` does not limit them.
 
 Change the window, or turn eviction off entirely, with:
 
@@ -6486,6 +6491,28 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransaction","params":["0
 | Type | Description |
 | --- | --- |
 | DATA | Binary-encoded transaction, or `0x` if the transaction is not found |
+
+### debug_getRawTransactions
+
+Returns an array of EIP-2718 binary-encoded transactions from a single block, in block order. Each item is the same encoding that `debug_getRawTransaction` returns for that transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, block hash or EIP-1898 object. `"pending"` returns `null` while the node has a pending block, and the latest executed block otherwise |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransactions","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array of DATA | Array of EIP-2718 binary-encoded transactions, `[]` for a block without transactions, or `null` if the block is not found |
 
 ### debug_getBadBlocks
 

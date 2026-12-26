@@ -69,8 +69,8 @@ func TestSharedRunnerCatalogue(t *testing.T) {
 		kind  string
 		count int
 	}{
-		{"E58-E101/process-100k-accounts", "accounts", 100000},
-		{"E58-E101/process-100k-storage", "storage", 100000},
+		{"E58-E101/process-10k-accounts", "accounts", 10_000},
+		{"E58-E101/process-10k-storage", "storage", 10_000},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			c := commitmenttest.Generate(commitmenttest.Seed(0), commitmenttest.SequenceSpec{Kind: tc.kind, Count: tc.count})

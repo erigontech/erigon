@@ -4,7 +4,7 @@ go 1.27.4
 
 replace github.com/holiman/bloomfilter/v2 => github.com/AskAlexSharov/bloomfilter/v2 v2.0.9
 
-replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261221090819-13b06fa24751
+replace github.com/libp2p/go-libp2p-pubsub => github.com/domiwei/go-libp2p-pubsub v0.0.0-20261222163909-6e203c86c75e
 
 require (
 	cel.dev/cel-go v0.33.5
@@ -39,7 +39,7 @@ require (
 	github.com/elastic/go-freelru v0.16.0
 	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.2.0
-	github.com/erigontech/mdbx-go v0.43.2
+	github.com/erigontech/mdbx-go v0.43.4
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
@@ -71,13 +71,12 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/libp2p/go-libp2p v0.54.0
 	github.com/libp2p/go-libp2p-mplex v0.11.0
-	github.com/libp2p/go-libp2p-pubsub v0.17.0
+	github.com/libp2p/go-libp2p-pubsub v0.20.0
 	github.com/libp2p/go-msgio v0.3.0
 	github.com/mark3labs/mcp-go v1.10.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
 	github.com/maypok86/otter/v2 v2.4.0
-	github.com/miekg/dns v1.1.74
 	github.com/multiformats/go-multiaddr v0.16.1
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/pion/stun/v3 v3.1.7
@@ -313,3 +312,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	mvdan.cc/gofumpt
 )
+
+replace github.com/holiman/uint256 => github.com/AskAlexSharov/uint256 v0.0.0-20261225091409-fad42c1fb9bc

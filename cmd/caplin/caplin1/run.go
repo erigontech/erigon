@@ -293,6 +293,29 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+	freezeCfg := ethconfig.Defaults.Snapshot
+	freezeCfg.ChainName = beaconConfig.ConfigName
+	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if err := csn.RemoveOwnTmpFiles(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
+	}
+	if hasDownloader {
+		complete, err := dir.FileExist(dirs.PreverifiedPath())
+		if err != nil {
+			logger.Warn("[CaplinSnapshots] could not check preverified.toml", "err", err)
+			return csn
+		}
+		if !complete {
+			return csn
+		}
+	}
+	if err := csn.OpenFolderOptimistically(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not open snapshot folder", "err", err)
+	}
+	return csn
+}
+
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
@@ -452,12 +475,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
-	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
-	if err := csn.RemoveOwnTmpFiles(); err != nil {
-		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
-	}
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()

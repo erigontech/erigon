@@ -494,7 +494,7 @@ func (d *peerdas) hasEnoughColumns(slot uint64, blockRoot common.Hash) (bool, er
 }
 
 func (d *peerdas) IsArchivedMode() bool {
-	return d.caplinConfig.Retention.Sidecars != (clparams.CaplinFloor{}) || d.caplinConfig.ImmediateBlobsBackfilling
+	return d.caplinConfig.IsArchivedMode()
 }
 
 // blobRecoveryEnabled reports whether this node recovers blobs from columns, which needs Fulu on the chain.

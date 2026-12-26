@@ -26,6 +26,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -42,7 +43,7 @@ type Interface interface {
 	// protocol is "UDP" or "TCP". Some implementations allow setting
 	// a display name for the mapping. The mapping may be removed by
 	// the gateway when its lifetime ends.
-	AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) error
+	AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error)
 	DeleteMapping(protocol string, extport, intport int) error
 	SupportsMapping() bool
 
@@ -101,30 +102,52 @@ func Parse(spec string) (Interface, error) {
 }
 
 const (
-	mapTimeout = 10 * time.Minute
+	mapRefreshInterval = 10 * time.Minute
+	mapLifetime        = 2 * mapRefreshInterval
+	mapRetryInterval   = 30 * time.Second
+
+	minDiscoveryBackoff = time.Minute
+	maxDiscoveryBackoff = time.Hour
 )
 
 // Map adds a port mapping on m and keeps it alive until c is closed.
 // This function is typically invoked in its own goroutine.
-func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, name string, logger log.Logger) {
+func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, name string, logger log.Logger, assigned func(port uint16)) {
 	if !m.SupportsMapping() {
 		panic("Port mapping is not supported")
 	}
 
 	logger1 := logger.New("proto", protocol, "extport", extport, "intport", intport, "interface", m)
-	refresh := time.NewTimer(mapTimeout)
+	port := extport
+	refresh := time.NewTimer(mapRefreshInterval)
 	defer func() {
 		refresh.Stop()
 		logger1.Trace("Deleting port mapping")
-		if err := m.DeleteMapping(protocol, extport, intport); err != nil {
+		if err := m.DeleteMapping(protocol, port, intport); err != nil {
 			logger1.Debug("Couldn't delete port mapping", "err", err)
 		}
 	}()
-	if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-		logger1.Debug("Couldn't add port mapping", "err", err)
-	} else {
-		logger1.Info("Mapped network port")
+	mapped, retry := false, mapRetryInterval
+	addMapping := func() {
+		got, err := m.AddMapping(protocol, port, intport, name, mapLifetime)
+		if err != nil {
+			logger1.Debug("Couldn't add port mapping", "err", err)
+			refresh.Reset(retry)
+			mapped, retry = false, min(2*retry, mapRefreshInterval)
+			return
+		}
+		changed := int(got) != port
+		port = int(got)
+		if changed && assigned != nil {
+			assigned(got)
+		}
+		if changed || !mapped {
+			logger1.Info("Mapped network port", "assigned", port)
+		}
+		refresh.Reset(mapRefreshInterval)
+		mapped, retry = true, mapRetryInterval
 	}
+	addMapping()
 	for {
 		select {
 		case _, ok := <-c:
@@ -133,10 +156,7 @@ func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, 
 			}
 		case <-refresh.C:
 			logger1.Trace("Refreshing port mapping")
-			if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-				logger1.Debug("Couldn't add port mapping", "err", err)
-			}
-			refresh.Reset(mapTimeout)
+			addMapping()
 		}
 	}
 }
@@ -151,9 +171,11 @@ func (n ExtIP) String() string              { return fmt.Sprintf("ExtIP(%v)", ne
 
 // These do nothing.
 
-func (ExtIP) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (ExtIP) DeleteMapping(string, int, int) error                     { return nil }
-func (ExtIP) SupportsMapping() bool                                    { return false }
+func (ExtIP) AddMapping(_ string, extport, _ int, _ string, _ time.Duration) (uint16, error) {
+	return uint16(extport), nil
+}
+func (ExtIP) DeleteMapping(string, int, int) error { return nil }
+func (ExtIP) SupportsMapping() bool                { return false }
 
 // Any returns a port mapper that tries to discover any supported
 // mechanism on the local network.
@@ -184,25 +206,30 @@ func UPnP() Interface {
 // address is nil, PMP will attempt to auto-discover the router.
 func PMP(gateway net.IP) Interface {
 	if gateway != nil {
-		return &pmp{gw: gateway, c: natpmp.NewClient(gateway)}
+		return &pmp{gw: gateway, c: natpmp.NewClientWithTimeout(gateway, pmpRequestTimeout)}
 	}
 	return startautodisc("NAT-PMP", discoverPMP)
 }
 
 // autodisc represents a port mapping mechanism that is still being
-// auto-discovered. Calls to the Interface methods on this type will
-// wait until the discovery is done and then call the method on the
-// discovered mechanism.
+// auto-discovered.
 //
 // This type is useful because discovery can take a while but we
 // want return an Interface value from UPnP, PMP and Auto immediately.
 type autodisc struct {
 	what string // type of interface being autodiscovered
-	once sync.Once
 	doit func() Interface
 
-	mu    sync.Mutex
-	found Interface
+	found atomic.Pointer[discoveredDevice]
+
+	discoveryMu sync.Mutex
+	retryAt     time.Time
+	backoff     time.Duration
+}
+
+type discoveredDevice struct {
+	Interface
+	failed atomic.Bool
 }
 
 func startautodisc(what string, doit func() Interface) Interface {
@@ -210,18 +237,22 @@ func startautodisc(what string, doit func() Interface) Interface {
 	return &autodisc{what: what, doit: doit}
 }
 
-func (n *autodisc) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) error {
-	if err := n.wait(); err != nil {
-		return err
+func (n *autodisc) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
+	found, err := n.discover()
+	if err != nil {
+		return 0, err
 	}
-	return n.found.AddMapping(protocol, extport, intport, name, lifetime)
+	port, err := found.AddMapping(protocol, extport, intport, name, lifetime)
+	found.failed.Store(err != nil)
+	return port, err
 }
 
 func (n *autodisc) DeleteMapping(protocol string, extport, intport int) error {
-	if err := n.wait(); err != nil {
-		return err
+	found := n.found.Load()
+	if found == nil {
+		return n.notFound()
 	}
-	return n.found.DeleteMapping(protocol, extport, intport)
+	return found.DeleteMapping(protocol, extport, intport)
 }
 
 func (n *autodisc) SupportsMapping() bool {
@@ -229,30 +260,44 @@ func (n *autodisc) SupportsMapping() bool {
 }
 
 func (n *autodisc) ExternalIP() (net.IP, error) {
-	if err := n.wait(); err != nil {
+	found, err := n.discover()
+	if err != nil {
 		return nil, err
 	}
-	return n.found.ExternalIP()
+	return found.ExternalIP()
 }
 
 func (n *autodisc) String() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.found == nil {
-		return n.what
+	if found := n.found.Load(); found != nil {
+		return found.String()
 	}
-	return n.found.String()
+	return n.what
 }
 
-// wait blocks until auto-discovery has been performed.
-func (n *autodisc) wait() error {
-	n.once.Do(func() {
-		n.mu.Lock()
-		n.found = n.doit()
-		n.mu.Unlock()
-	})
-	if n.found == nil {
-		return fmt.Errorf("no %s router discovered", n.what)
+func (n *autodisc) discover() (*discoveredDevice, error) {
+	if found := n.found.Load(); found != nil && !found.failed.Load() {
+		return found, nil
 	}
-	return nil
+	n.discoveryMu.Lock()
+	defer n.discoveryMu.Unlock()
+	found := n.found.Load()
+	if (found == nil || found.failed.Load()) && !time.Now().Before(n.retryAt) {
+		if time.Since(n.retryAt) > maxDiscoveryBackoff {
+			n.backoff = 0
+		}
+		if device := n.doit(); device != nil {
+			found = &discoveredDevice{Interface: device}
+			n.found.Store(found)
+		}
+		n.backoff = min(max(2*n.backoff, minDiscoveryBackoff), maxDiscoveryBackoff)
+		n.retryAt = time.Now().Add(n.backoff)
+	}
+	if found == nil {
+		return nil, n.notFound()
+	}
+	return found, nil
+}
+
+func (n *autodisc) notFound() error {
+	return fmt.Errorf("no %s router discovered", n.what)
 }
