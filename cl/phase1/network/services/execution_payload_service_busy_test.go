@@ -24,9 +24,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -118,4 +120,24 @@ func TestExecutionPayloadServiceQueuesBusySelfBuildEnvelopeOfPreviousEpoch(t *te
 	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer)), ErrIgnore)
 	require.Equal(t, int32(1), service.(*executionPayloadService).pending.count.Load())
+}
+
+func TestExecutionPayloadServiceQueuesBusyEnvelopeOfExitedBuilder(t *testing.T) {
+	const builder = 1
+	head := newTestEnvelopeHeadState()
+	head.GetBuilders().Get(builder).WithdrawableEpoch = 1
+	fcu := mock_services.NewForkChoiceStorageMock(t)
+	service := NewExecutionPayloadService(t.Context(), newSyncedDataWithHead(t, head), fcu, newTestEnvelopeClock(testEnvelopeSlot), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
+	fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+		return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+	}
+	knownRoot, unknownRoot := common.Hash{1}, common.Hash{2}
+	fcu.Blocks[knownRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, unknownRoot, builder)), ErrIgnore)
+	require.Zero(t, impl.pending.count.Load())
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, knownRoot, builder)), ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
 }
