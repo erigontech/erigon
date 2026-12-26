@@ -32,7 +32,7 @@ import (
 
 func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	cfg.GloasForkEpoch = 2
+	cfg.AttesterSlashingsDisabledEpoch = 2
 	subjectSlot := 2 * cfg.SlotsPerEpoch
 	for _, tc := range []struct {
 		name        string
@@ -42,8 +42,8 @@ func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
 		ignored     bool
 	}{
 		{name: "subject slot", storeSlot: subjectSlot, enforce: true, ignored: true},
-		{name: "before Gloas, undecodable message", storeSlot: subjectSlot - 1, enforce: true, undecodable: true},
-		{name: "before Gloas, valid message", storeSlot: subjectSlot - 1, enforce: true},
+		{name: "before the epoch, undecodable message", storeSlot: subjectSlot - 1, enforce: true, undecodable: true},
+		{name: "before the epoch, valid message", storeSlot: subjectSlot - 1, enforce: true},
 		{name: "enforcement off, valid message", storeSlot: subjectSlot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

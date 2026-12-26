@@ -82,6 +82,7 @@ func TestGetSpecHoodiGlamsterdam(t *testing.T) {
 	spec := specData(t, config, network)
 
 	require.JSONEq(t, `"143616"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"148672"`, string(spec["ATTESTER_SLASHINGS_DISABLED_EPOCH"]))
 	require.JSONEq(t, `"0x80000910"`, string(spec["GLOAS_FORK_VERSION"]))
 	require.JSONEq(t, `[{"EPOCH":"143616","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
@@ -91,6 +92,7 @@ func TestGetSpecMainnetGlamsterdam(t *testing.T) {
 	spec := specData(t, config, network)
 
 	require.JSONEq(t, `"505600"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"501248"`, string(spec["ATTESTER_SLASHINGS_DISABLED_EPOCH"]))
 	require.JSONEq(t, `"0x07000000"`, string(spec["GLOAS_FORK_VERSION"]))
 	require.JSONEq(t, `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }

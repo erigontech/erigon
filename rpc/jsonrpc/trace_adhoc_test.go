@@ -280,7 +280,7 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", invoked.Output.String())
 }
 
-// The bundle mixes trace types because a stateDiff call resets ibs, so the
+// The bundle mixes trace types because a stateDiff call reads its baseline from the cache, so the
 // overrides must survive outside it.
 func TestCallManyStateOverridesApplyToEveryCall(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
@@ -325,6 +325,45 @@ func TestCallManyStateDiffBaselineIncludesStateOverrides(t *testing.T) {
 	require.True(t, ok, "sender balance must be reported as changed, got %v", results[1].StateDiff)
 	want := new(uint256.Int).SubUint64((*uint256.Int)(overriddenBalance), 1)
 	require.Equal(t, hexutil.U256(*want), *balance["*"].From)
+}
+
+// Before Cancun a contract destroyed by one call and recreated at the same address
+// by a later one must start with empty storage, not the storage it had in the db.
+func TestCallManyRecreatedContractSeesEmptyStorage(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	// Runtime: with calldata return slot 0, without it SELFDESTRUCT.
+	runtime := []byte{0x36, 0x60, 0x06, 0x57, 0x33, 0xff, 0x5b, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
+	// Factory: CREATE2 the init code appended to it with salt 0.
+	factoryCode := append([]byte{0x60, byte(len(initCode)), 0x60, 0x11, 0x60, 0x00, 0x39, 0x60, 0x00, 0x60, byte(len(initCode)), 0x60, 0x00, 0x60, 0x00, 0xf5, 0x00}, initCode...)
+	factory := common.HexToAddress("0x00000000000000000000000000000000cafe0002")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+	gspec := &types.Genesis{
+		Config: cfg,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: big.NewInt(1_000_000_000_000_000_000)},
+			factory:  {Code: factoryCode},
+			target:   {Nonce: 1, Code: runtime, Storage: map[common.Hash]common.Hash{{}: common.HexToHash("0x07")}},
+		},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(bankKey))
+	api := newTraceApiForTest(m)
+
+	for _, traceType := range []string{TraceTypeTrace, TraceTypeStateDiff} {
+		bundle := fmt.Sprintf(`[
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000"},[%[4]q]],
+	[{"from":%[1]q,"to":%[3]q,"gas":"0x30000"},[%[4]q]],
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000","data":"0x01"},[%[4]q]]
+]`, bankAddr, target, factory, traceType)
+		results, err := api.CallMany(context.Background(), json.RawMessage(bundle), nil, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 3)
+		require.Equal(t, "0x0000000000000000000000000000000000000000000000000000000000000000", results[2].Output.String(), traceType)
+	}
 }
 
 func TestCallManyStorageOverrideAppliesToEveryCall(t *testing.T) {
@@ -668,6 +707,73 @@ func TestReplayTransactionKeepsCodeAfterLaterWrites(t *testing.T) {
 		require.True(t, ok, "the self-destruct removes the code")
 		require.Equal(t, hexutil.Bytes(victimCode), codes["-"])
 	})
+}
+
+func TestReplayBlockTransactionsStateDiffRecreatedContract(t *testing.T) {
+	// Runtime: with calldata SSTORE(0, CALLDATALOAD(0)), without it SELFDESTRUCT.
+	runtime := common.FromHex("0x3660065733ff5b60003560005500")
+	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
+	// Factory: CREATE2 its calldata with salt 0.
+	factoryCode := common.FromHex("0x36600060003760003660006000f500")
+	factory := common.HexToAddress("0xcafe0002")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: cfg,
+		Alloc: types.GenesisAlloc{
+			testAddr: {Balance: big.NewInt(common.Ether)},
+			factory:  {Nonce: 1, Code: factoryCode, Balance: new(big.Int)},
+			target:   {Nonce: 1, Code: runtime, Balance: new(big.Int), Storage: map[common.Hash]common.Hash{{}: {31: 7}}},
+		},
+	}))
+	word := func(v byte) []byte { return common.LeftPadBytes([]byte{v}, 32) }
+	calls := []struct {
+		to   common.Address
+		data []byte
+	}{
+		{target, word(8)},
+		{target, nil},
+		{factory, initCode},
+		{target, word(8)}, // the value the destroyed contract had
+		{target, nil},
+		{factory, initCode},
+		{target, word(9)},
+	}
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		signer := types.LatestSigner(cfg)
+		for _, call := range calls {
+			txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), call.to, new(uint256.Int), 200_000,
+				uint256.NewInt(common.GWei), call.data), *signer, testKey)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	api := newTraceApiForTest(m)
+	blockResults, err := api.ReplayBlockTransactions(t.Context(), rpc.BlockNumberOrHashWithNumber(1), []string{TraceTypeStateDiff}, nil)
+	require.NoError(t, err)
+	require.Len(t, blockResults, len(calls))
+	for i, result := range blockResults {
+		single, err := api.ReplayTransaction(t.Context(), generated.Blocks[0].Transactions()[i].Hash(), []string{TraceTypeStateDiff}, nil)
+		require.NoError(t, err)
+		want, err := json.Marshal(single.StateDiff)
+		require.NoError(t, err)
+		got, err := json.Marshal(result.StateDiff)
+		require.NoError(t, err)
+		require.JSONEq(t, string(want), string(got), "tx %d", i)
+
+		balance := result.StateDiff[accounts.InternAddress(testAddr)].Balance.(map[string]*StateDiffBalance)["*"]
+		paid := new(uint256.Int).Sub((*uint256.Int)(balance.From), (*uint256.Int)(balance.To))
+		require.Equal(t, generated.Receipts[0][i].GasUsed*common.GWei, paid.Uint64(), "tx %d", i)
+	}
+	for i, from := range map[int]byte{0: 7, 3: 0, 6: 0} {
+		slot := blockResults[i].StateDiff[accounts.InternAddress(target)].Storage[common.Hash{}]
+		require.Contains(t, slot, "*", "tx %d", i)
+		require.Equal(t, common.Hash{31: from}, slot["*"].(*StateDiffStorage).From, "tx %d", i)
+	}
 }
 
 func TestReplayBlockTransactions(t *testing.T) {
