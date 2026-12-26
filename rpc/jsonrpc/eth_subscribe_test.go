@@ -172,7 +172,7 @@ func TestSharedJSONUsesTheFastMarshaller(t *testing.T) {
 func TestEthSubscribeNewHeadsOverWebsocket(t *testing.T) {
 	m := execmoduletester.New(t)
 	ff := rpchelper.New(t.Context(), rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, nil)
-	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m), m.DB, nil, nil)
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.NewSnapshotBatchCache(), m), m.DB, nil, nil)
 
 	server := rpc.NewServer(50, false, false, true, m.Log, 100)
 	require.NoError(t, server.RegisterName("eth", api))

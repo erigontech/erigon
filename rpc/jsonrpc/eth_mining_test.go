@@ -43,7 +43,7 @@ func TestPendingBlock(t *testing.T) {
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	engine := ethash.NewFaker()
 	api := newEthApiForTest(NewBaseApi(ff, stateCache, m.BlockReader, engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs}), nil, nil, nil)
 	expect := uint64(12345)
