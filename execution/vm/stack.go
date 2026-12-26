@@ -29,11 +29,11 @@ const stackLimit = 1024
 
 // Multi-slot helpers guard with a single unsigned compare:
 //
-//	if uint(st.top) > stackLimit-2 // ⇔ st.top < 0 || st.top > stackLimit-2
+//	if uint(st.s.top) > stackLimit-2 // ⇔ st.s.top < 0 || st.s.top > stackLimit-2
 //
 // One branch covers both bounds (negative ints wrap to huge uints), and the
-// prove pass then drops the bounds checks on st.data[st.top+k]. Index off the
-// st.top field directly — a hoisted local (t := st.top - 2; st.data[t+1]) gets
+// prove pass then drops the bounds checks on st.data[st.s.top+k]. Index off the
+// st.s.top field directly — a hoisted local (t := st.s.top - 2; st.data[t+1]) gets
 // reassociated away from the guarded value and the checks come back.
 // Verify: go build -gcflags='-d=ssa/check_bce/debug=1' ./execution/vm/
 
@@ -45,120 +45,169 @@ type Stack struct {
 	top  int
 }
 
-func (st *Stack) push(d uint256.Int) {
+func (st *Stack) push(d uint256.Int) { st.view().push(d) }
+
+func (st *Stack) pushRef() *uint256.Int { return st.view().pushRef() }
+
+func (st *Stack) drop() { st.view().drop() }
+
+func (st *Stack) popCopy() uint256.Int { return st.view().popCopy() }
+
+func (st *Stack) pop() *uint256.Int { return st.view().pop() }
+
+func (st *Stack) pop2() (x, y *uint256.Int) { return st.view().pop2() }
+
+func (st *Stack) pop1Peek1() (x, y *uint256.Int) { return st.view().pop1Peek1() }
+
+func (st *Stack) pop2Peek1() (x, y, z *uint256.Int) { return st.view().pop2Peek1() }
+
+func (st *Stack) pop3() (x, y, z *uint256.Int) { return st.view().pop3() }
+
+func (st *Stack) pop2Uint64() (x, y uint64) { return st.view().pop2Uint64() }
+
+func (st *Stack) Cap() int {
+	return stackLimit
+}
+
+func (st *Stack) exchange(n, m int) { st.view().exchange(n, m) }
+
+func (st *Stack) swap(n int) { st.view().swap(n) }
+
+func (st *Stack) dup(n int) { st.view().dup(n) }
+
+func (st *Stack) peek() *uint256.Int { return st.view().peek() }
+
+func (st *Stack) back2(n, m int) (x, y *uint256.Int) { return st.view().back2(n, m) }
+
+func (st *Stack) back(n int) *uint256.Int { return st.view().back(n) }
+
+func (st *Stack) Reset() {
+	st.top = 0
+}
+
+func (st *Stack) len() int { return st.view().len() }
+
+// stackView is a Stack with its data pointer copied out, so a loop that holds it in a
+// local loads the pointer once instead of on every stack operation.
+type stackView struct {
+	data *[stackLimit]uint256.Int
+	s    *Stack
+}
+
+func (st *Stack) view() stackView { return stackView{data: st.data, s: st} }
+
+func (st stackView) push(d uint256.Int) {
 	// NOTE push limit (1024) is checked in baseCheck
-	st.data[st.top] = d
-	st.top++
+	st.data[st.s.top] = d
+	st.s.top++
 }
 
 // pushRef grows the stack by one and returns a pointer to the new top slot so
 // the caller can build the value in place instead of constructing a temporary
 // and copying it in. The slot holds stale data from a prior use, so the caller
 // must fully overwrite it
-func (st *Stack) pushRef() *uint256.Int {
-	ref := &st.data[st.top]
-	st.top++
+func (st stackView) pushRef() *uint256.Int {
+	ref := &st.data[st.s.top]
+	st.s.top++
 	return ref
 }
 
 // drop discards the top item without reading it.
-func (st *Stack) drop() {
-	st.top--
+func (st stackView) drop() {
+	st.s.top--
 }
 
-func (st *Stack) popCopy() uint256.Int {
-	st.top--
-	return st.data[st.top]
+func (st stackView) popCopy() uint256.Int {
+	st.s.top--
+	return st.data[st.s.top]
 }
 
 // pop pops the top item and returns a pointer to its slot. The value stays
 // valid until the next push/dup/swap or nested call: a callee's stack starts
 // at the caller's top, so it writes over the popped slots.
-func (st *Stack) pop() *uint256.Int {
-	st.top--
-	return &st.data[st.top]
+func (st stackView) pop() *uint256.Int {
+	st.s.top--
+	return &st.data[st.s.top]
 }
 
-func (st *Stack) pop2() (x, y *uint256.Int) {
-	st.top -= 2
-	if uint(st.top) > stackLimit-2 { // Bounds Check Elimination: 1 manual check, or compiler will add 2 checks
+func (st stackView) pop2() (x, y *uint256.Int) {
+	st.s.top -= 2
+	if uint(st.s.top) > stackLimit-2 { // Bounds Check Elimination: 1 manual check, or compiler will add 2 checks
 		panic("stack index out of range")
 	}
-	return &st.data[st.top+1], &st.data[st.top]
+	return &st.data[st.s.top+1], &st.data[st.s.top]
 }
 
 // pop1Peek1 pops one slot and peeks the next, shaped as popCopy-two-push-one so
 // both indices sit on the guarded st.top.
-func (st *Stack) pop1Peek1() (x, y *uint256.Int) {
-	st.top -= 2
-	if uint(st.top) > stackLimit-2 {
+func (st stackView) pop1Peek1() (x, y *uint256.Int) {
+	st.s.top -= 2
+	if uint(st.s.top) > stackLimit-2 {
 		panic("stack index out of range")
 	}
-	x, y = &st.data[st.top+1], &st.data[st.top]
-	st.top++
+	x, y = &st.data[st.s.top+1], &st.data[st.s.top]
+	st.s.top++
 	return
 }
 
 // pop2Peek1 pops two slots and peeks the third, shaped as popCopy-three-push-one
 // so all indices sit on the guarded st.top.
-func (st *Stack) pop2Peek1() (x, y, z *uint256.Int) {
-	st.top -= 3
-	if uint(st.top) > stackLimit-3 {
+func (st stackView) pop2Peek1() (x, y, z *uint256.Int) {
+	st.s.top -= 3
+	if uint(st.s.top) > stackLimit-3 {
 		panic("stack index out of range")
 	}
-	x, y, z = &st.data[st.top+2], &st.data[st.top+1], &st.data[st.top]
-	st.top++
+	x, y, z = &st.data[st.s.top+2], &st.data[st.s.top+1], &st.data[st.s.top]
+	st.s.top++
 	return
 }
 
-func (st *Stack) pop3() (x, y, z *uint256.Int) {
-	st.top -= 3
-	if uint(st.top) > stackLimit-3 {
+func (st stackView) pop3() (x, y, z *uint256.Int) {
+	st.s.top -= 3
+	if uint(st.s.top) > stackLimit-3 {
 		panic("stack index out of range")
 	}
-	return &st.data[st.top+2], &st.data[st.top+1], &st.data[st.top]
+	return &st.data[st.s.top+2], &st.data[st.s.top+1], &st.data[st.s.top]
 }
 
-func (st *Stack) pop2Uint64() (x, y uint64) {
-	st.top -= 2
-	if uint(st.top) > stackLimit-2 {
+func (st stackView) pop2Uint64() (x, y uint64) {
+	st.s.top -= 2
+	if uint(st.s.top) > stackLimit-2 {
 		panic("stack index out of range")
 	}
-	return st.data[st.top+1].Uint64(), st.data[st.top].Uint64()
-}
-
-func (st *Stack) Cap() int {
-	return stackLimit
+	return st.data[st.s.top+1].Uint64(), st.data[st.s.top].Uint64()
 }
 
 // exchange swaps the items at depths n and m.
-func (st *Stack) exchange(n, m int) {
-	i, j := st.top-n-1, st.top-m-1
+func (st stackView) exchange(n, m int) {
+	i, j := st.s.top-n-1, st.s.top-m-1
 	if uint(i) >= stackLimit || uint(j) >= stackLimit {
 		panic("stack index out of range")
 	}
 	st.data[i], st.data[j] = st.data[j], st.data[i]
 }
 
-func (st *Stack) swap(n int) { st.exchange(n, 0) }
+func (st stackView) swap(n int) {
+	st.exchange(n, 0)
+}
 
 // dup copies the item at depth n onto the top.
-func (st *Stack) dup(n int) {
-	i, j := st.top-n-1, st.top
+func (st stackView) dup(n int) {
+	i, j := st.s.top-n-1, st.s.top
 	if uint(i) >= stackLimit || uint(j) >= stackLimit {
 		panic("stack index out of range")
 	}
 	st.data[j] = st.data[i]
-	st.top++
+	st.s.top++
 }
 
-func (st *Stack) peek() *uint256.Int {
-	return &st.data[st.top-1]
+func (st stackView) peek() *uint256.Int {
+	return &st.data[st.s.top-1]
 }
 
 // back2 returns the items at depths n and m under one range check.
-func (st *Stack) back2(n, m int) (x, y *uint256.Int) {
-	i, j := st.top-n-1, st.top-m-1
+func (st stackView) back2(n, m int) (x, y *uint256.Int) {
+	i, j := st.s.top-n-1, st.s.top-m-1
 	if uint(i) >= stackLimit || uint(j) >= stackLimit {
 		panic("stack index out of range")
 	}
@@ -166,8 +215,8 @@ func (st *Stack) back2(n, m int) (x, y *uint256.Int) {
 }
 
 // back3 returns the items at depths n, m and k under one range check.
-func (st *Stack) back3(n, m, k int) (x, y, z *uint256.Int) {
-	i, j, l := st.top-n-1, st.top-m-1, st.top-k-1
+func (st stackView) back3(n, m, k int) (x, y, z *uint256.Int) {
+	i, j, l := st.s.top-n-1, st.s.top-m-1, st.s.top-k-1
 	if uint(i) >= stackLimit || uint(j) >= stackLimit || uint(l) >= stackLimit {
 		panic("stack index out of range")
 	}
@@ -175,16 +224,12 @@ func (st *Stack) back3(n, m, k int) (x, y, z *uint256.Int) {
 }
 
 // back returns the item at depth n.
-func (st *Stack) back(n int) *uint256.Int {
-	return &st.data[st.top-n-1]
+func (st stackView) back(n int) *uint256.Int {
+	return &st.data[st.s.top-n-1]
 }
 
-func (st *Stack) Reset() {
-	st.top = 0
-}
-
-func (st *Stack) len() int {
-	return st.top
+func (st stackView) len() int {
+	return st.s.top
 }
 
 // frameStacks holds the operand stacks of an EVM's active frames. A frame is suspended

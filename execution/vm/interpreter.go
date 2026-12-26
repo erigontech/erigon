@@ -683,7 +683,11 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// parent context.
 
 	// Hoist to locals so the compiler sees them as loop-invariant.
-	stack := &callContext.Stack
+	stack := callContext.Stack.view()
+	// Checked once here, so Go drops the nil checks on stack.data inside the loop.
+	if stack.data == nil {
+		panic("frame without an operand stack")
+	}
 	jt := evm.jt
 	// The fast path keeps gas in a register. It is stored back before the generic
 	// path and after the loop, and reloaded after each generic op.

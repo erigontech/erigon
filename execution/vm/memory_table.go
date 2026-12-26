@@ -52,7 +52,7 @@ func memoryMStore(callContext *CallContext) (uint64, bool) {
 }
 
 func memoryMcopy(callContext *CallContext) (uint64, bool) {
-	dst, src, length := callContext.Stack.back3(0, 1, 2)
+	dst, src, length := callContext.Stack.view().back3(0, 1, 2)
 	mStart := dst
 	if src.Gt(mStart) {
 		mStart = src
