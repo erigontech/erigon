@@ -2480,6 +2480,55 @@ func (ws *WriteSet) Merge(next *WriteSet) *WriteSet {
 	return out
 }
 
+// MergeShared is Merge without copying the entries: the result shares the
+// *VersionedWrite values of ws and next. Use it only when neither set comes from
+// a pool and neither is edited in place later, as with a finalized TxOut.
+func (ws *WriteSet) MergeShared(next *WriteSet) *WriteSet {
+	ws.assertNotArena("merge")
+	next.assertNotArena("merge")
+	if ws.IsEmpty() {
+		return next
+	}
+	if next.IsEmpty() {
+		return ws
+	}
+	out := &WriteSet{
+		address:        unionShared(ws.address, next.address),
+		balance:        unionShared(ws.balance, next.balance),
+		nonce:          unionShared(ws.nonce, next.nonce),
+		incarnation:    unionShared(ws.incarnation, next.incarnation),
+		selfDestruct:   unionShared(ws.selfDestruct, next.selfDestruct),
+		createContract: unionShared(ws.createContract, next.createContract),
+		code:           unionShared(ws.code, next.code),
+		codeHash:       unionShared(ws.codeHash, next.codeHash),
+		codeSize:       unionShared(ws.codeSize, next.codeSize),
+	}
+	if len(ws.storage)+len(next.storage) > 0 {
+		out.storage = make(map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int], len(ws.storage)+len(next.storage))
+		for a, inner := range ws.storage {
+			out.storage[a] = maps.Clone(inner)
+		}
+		for a, inner := range next.storage {
+			if dst := out.storage[a]; dst != nil {
+				maps.Copy(dst, inner)
+			} else {
+				out.storage[a] = maps.Clone(inner)
+			}
+		}
+	}
+	return out
+}
+
+func unionShared[K comparable, V any](a, b map[K]V) map[K]V {
+	if len(b) == 0 {
+		return maps.Clone(a)
+	}
+	out := make(map[K]V, len(a)+len(b))
+	maps.Copy(out, a)
+	maps.Copy(out, b)
+	return out
+}
+
 // hasNewWrite: returns true if the current set has a new write compared to the input
 func (ws *WriteSet) HasNewWrite(cmpSet *WriteSet) bool {
 	if ws.IsEmpty() {
