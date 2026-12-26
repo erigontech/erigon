@@ -23,9 +23,10 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
-		pc   = uint64(0) // program counter
-		cost mdgas.MdGasCost
-		res  []byte // result of the opcode execution function
+		pc     = uint64(0) // program counter
+		cost   mdgas.MdGasCost
+		res    []byte // result of the opcode execution function
+		opHist uint64
 	)
 	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
 	callContext.slots.misses = 0
@@ -80,6 +81,9 @@ run:
 			break run
 		}
 		op = contract.GetOp(pc)
+		if true && opPairOn {
+			probeOp(&opHist, op)
+		}
 		// The hottest constant-gas opcodes run inline, without the jump table and
 		// its indirect call. A failed check falls through to the generic path,
 		// which reports the error.

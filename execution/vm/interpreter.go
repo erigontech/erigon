@@ -628,6 +628,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		callGas mdgas.MdGasCost
 		logged  bool   // deferred Tracer should ignore already logged steps
 		res     []byte // result of the opcode execution function
+		opHist  uint64
 		tracer  = evm.config.Tracer
 	)
 	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
@@ -702,6 +703,9 @@ run:
 			break run
 		}
 		op = contract.GetOp(pc)
+		if fastPath && opPairOn {
+			probeOp(&opHist, op)
+		}
 		// The hottest constant-gas opcodes run inline, without the jump table and
 		// its indirect call. A failed check falls through to the generic path,
 		// which reports the error.
