@@ -150,15 +150,35 @@ func TestJumpdestCacheRequiresMatchingCodeHash(t *testing.T) {
 	if !contract.jumpdestAnalysis().isJumpdest(0) {
 		t.Fatal("local analysis missed the jump destination")
 	}
-	if _, ok := jumpDestCache.Get(key[:]); ok {
+	contract.jumpdestAnalysis()
+	if bits, _ := jumpDestCache.Get(key[:]); len(bits) > 0 {
 		t.Fatal("cached analysis under a mismatched code hash")
 	}
 
 	contract.Code = code.Bytes
 	contract.jumpdestAnalysis()
-	if _, ok := jumpDestCache.Get(key[:]); !ok {
+	if bits, _ := jumpDestCache.Get(key[:]); len(bits) == 0 {
 		t.Fatal("missing cached analysis for the matching code hash")
 	}
+}
+
+func TestJumpdestCacheVerifiesCodeHashOnSecondMiss(t *testing.T) {
+	code := accounts.NewCode([]byte{byte(PUSH1), 42, byte(JUMPDEST), byte(STOP)})
+	key := code.Hash.Value()
+	jumpDestCache.Delete(key[:])
+	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+
+	first := Contract{Code: code.Bytes, CodeHash: code.Hash}
+	require.True(t, first.jumpdestAnalysis().isJumpdest(2))
+	require.True(t, first.analysisFrameLocal, "the first miss keeps its bitmap in the frame without hashing the code")
+	cached, _ := jumpDestCache.Get(key[:])
+	require.Empty(t, cached)
+
+	second := Contract{Code: code.Bytes, CodeHash: code.Hash}
+	require.True(t, second.jumpdestAnalysis().isJumpdest(2))
+	require.False(t, second.analysisFrameLocal)
+	cached, _ = jumpDestCache.Get(key[:])
+	require.Equal(t, codeBitmap(code.Bytes), cached)
 }
 
 type codeChangeOnRead struct {
@@ -187,15 +207,20 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		seen bool // a marker from an earlier miss makes this miss check the code against its hash
 		warm bool
 	}{
 		{name: "cold"},
+		{name: "seen", seen: true},
 		{name: "warm", warm: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := original.Hash.Value()
 			jumpDestCache.Delete(key[:])
 			t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+			if tc.seen {
+				jumpDestCache.Put(key[:], bitvec{}, 0)
+			}
 			if tc.warm {
 				jumpDestCache.Put(key[:], codeBitmap(original.Bytes), 0)
 			}

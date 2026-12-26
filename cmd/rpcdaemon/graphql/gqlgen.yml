@@ -66,7 +66,7 @@ models:
       - github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar.Uint64
   BigInt:
     model:
-      - github.com/99designs/gqlgen/graphql.String
+      - github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar.BigInt
   Address:
     model:
       - github.com/99designs/gqlgen/graphql.String

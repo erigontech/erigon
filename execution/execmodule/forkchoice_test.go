@@ -372,6 +372,7 @@ func TestForkchoiceAcceptsFrozenFinalityWithoutTotalDifficulty(t *testing.T) {
 		require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 		require.NoError(t, m.WaitForBlockRetirement(ctx))
 	}
+	m.ExecModule.Drain()
 	require.NoError(t, m.BlockSnapshots.OpenFolder())
 	require.Equal(t, uint64(9), m.BlockReader.FrozenBlocks())
 
