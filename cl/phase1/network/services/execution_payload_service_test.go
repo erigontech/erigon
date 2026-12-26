@@ -774,7 +774,7 @@ func TestAdmissionBusyEnvelopeDoesNotHoldPayloadPreparation(t *testing.T) {
 	ctx, finish, ok := store.TryBeginPayloadPreparation(t.Context(), 100, 101)
 	require.True(t, ok)
 
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	require.NoError(t, context.Cause(ctx))
 	finish()
 	require.Zero(t, service.(*executionPayloadService).pending.count.Load())

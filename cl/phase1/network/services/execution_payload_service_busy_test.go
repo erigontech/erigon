@@ -58,7 +58,8 @@ func TestExecutionPayloadServiceBusyAdmissionFloodDoesNotFillPendingQueue(t *tes
 			forged := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1)
 			forged.Message.Payload.GasUsed = uint64(i + 1)
 			err := service.ProcessMessage(t.Context(), nil, forged)
-			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.NotErrorIs(t, err, ErrIgnore)
 		}
 		require.Zero(t, impl.pending.count.Load())
 		require.Zero(t, impl.pendingBytes.Load())
@@ -116,7 +117,7 @@ func TestExecutionPayloadServiceQueuesBusySelfBuildEnvelopeOfPreviousEpoch(t *te
 		return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
 	}
 
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer+1)), ErrIgnore)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer+1)), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer)), ErrIgnore)
 	require.Equal(t, int32(1), service.(*executionPayloadService).pending.count.Load())

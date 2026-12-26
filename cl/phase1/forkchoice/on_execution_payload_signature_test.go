@@ -737,6 +737,7 @@ func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testi
 			if tc.blockVanishes {
 				store.forkGraph = &vanishingBlockForkGraph{graph}
 			}
+			store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, false)
 			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
 			require.NoError(t, err)
 			store.pendingEnvelopes = pending
@@ -756,6 +757,8 @@ func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testi
 func newParkingTestStore(t *testing.T) (store *ForkChoiceStore, signed, forged *cltypes.SignedExecutionPayloadEnvelope) {
 	t.Helper()
 	cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
 	forged = &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
 	signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
 	store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
@@ -839,4 +842,52 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 			require.Same(t, signed, parked)
 		})
 	}
+}
+
+func TestParkedEnvelopeIsNotReplacedByCopyOfAnotherBuilder(t *testing.T) {
+	store, signed, _ := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	message := *signed.Message
+	message.BuilderIndex = 1
+	other := &cltypes.SignedExecutionPayloadEnvelope{Message: &message}
+	var head *state2.CachingBeaconState
+	require.NoError(t, store.syncedDataManager.ViewHeadState(func(current *state2.CachingBeaconState) (err error) {
+		head, err = current.Copy()
+		return err
+	}))
+	otherKey, err := bls.NewPrivateKeyFromIKM([]byte(otherSigningKey))
+	require.NoError(t, err)
+	builders := head.GetBuilders()
+	builders.Append(&cltypes.Builder{Pubkey: common.Bytes48(bls.CompressPublicKey(otherKey.PublicKey())), WithdrawableEpoch: store.beaconCfg.FarFutureEpoch})
+	head.SetBuilders(builders)
+	require.Equal(t, 2, head.GetBuilders().Len())
+	signAdmissionEnvelopeWithKey(t, store.beaconCfg, head, other, otherSigningKey)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{0xfe}))
+
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+	store.QueuePendingExecutionPayloadEnvelope(other, time.Now())
+
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, signed, parked, "a copy of another builder replaced the signed one")
+}
+
+func TestEnvelopeIsVerifiedOnlyToReplaceParkedCopy(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	original := blsVerify
+	t.Cleanup(func() { blsVerify = original })
+	verified := 0
+	blsVerify = func([]byte, []byte, []byte) (bool, error) {
+		verified++
+		return true, nil
+	}
+
+	store.QueuePendingExecutionPayloadEnvelope(forged, time.Now())
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, forged, parked)
+	require.Zero(t, verified, "no copy was parked")
+
+	require.NoError(t, store.forkGraph.DumpEnvelopeOnDisk(root, signed))
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+	require.Zero(t, verified, "the envelope is already persisted")
 }
