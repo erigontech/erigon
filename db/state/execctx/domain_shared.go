@@ -270,6 +270,10 @@ type SharedDomains struct {
 	bufferedOut, commitmentOut handOff
 	bufferedEvery              time.Duration
 
+	readTxGen     atomic.Uint64
+	overlayTxGen  uint64
+	reopenOverlay func()
+
 	commitmentNanos atomic.Int64
 
 	// blockOverlay is an in-memory overlay for block-level metadata writes (headers, bodies,
@@ -1217,6 +1221,27 @@ func (sd *SharedDomains) HandOffCommitment() {
 		defer sd.changesetMu.Unlock()
 		return mem.DetachCommitment()
 	})
+}
+
+// ReadTxGen counts the ReopenReadTxs calls. A goroutine that keeps a read tx open across blocks reopens it at its
+// next safe point once the count changes: MDBX can not reuse the pages that a commit freed while a read tx older than
+// that commit is open.
+func (sd *SharedDomains) ReadTxGen() uint64 { return sd.readTxGen.Load() }
+
+// ReopenReadTxs asks the goroutines that keep a read tx open across blocks to reopen it.
+func (sd *SharedDomains) ReopenReadTxs() { sd.readTxGen.Add(1) }
+
+// SetReopenOverlayTx sets the function that ReopenOverlayTx runs: it moves the block overlay to a new read tx and
+// closes the old one, or keeps the old one if it can not open a new one.
+func (sd *SharedDomains) SetReopenOverlayTx(reopen func()) { sd.reopenOverlay = reopen }
+
+// ReopenOverlayTx runs the SetReopenOverlayTx function once per ReopenReadTxs. Call it at a block end on the
+// goroutine that reads through the block overlay.
+func (sd *SharedDomains) ReopenOverlayTx() {
+	if gen := sd.ReadTxGen(); sd.reopenOverlay != nil && gen != sd.overlayTxGen {
+		sd.overlayTxGen = gen
+		sd.reopenOverlay()
+	}
 }
 
 // Flush writes the in-memory batch into tx without committing. It deliberately

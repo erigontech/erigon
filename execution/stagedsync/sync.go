@@ -50,6 +50,8 @@ type Sync struct {
 	logger       log.Logger
 	mode         stages.Mode
 	metricsCache metricsCache
+	// background marks a PruneCopy: its prune holds up no stage, so it reports no prune time.
+	background bool
 }
 
 type Timing struct {
@@ -64,6 +66,7 @@ func (s *Sync) PruneCopy() *Sync {
 	c := *s
 	c.timings = nil
 	c.metricsCache = newMetricsCache()
+	c.background = true
 	return &c
 }
 
@@ -587,6 +590,9 @@ func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, retireToBlock 
 		s.logger.Debug(fmt.Sprintf("[%s] prune done", s.LogPrefix()), "in", took)
 	}
 	s.timings = append(s.timings, Timing{isPrune: true, stage: stage.ID, took: took})
+	if s.background {
+		took = 0
+	}
 	s.metricsCache.stagePruneDurationSummary(stage.ID).Observe(took.Seconds())
 	return nil
 }
