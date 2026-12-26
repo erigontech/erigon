@@ -225,6 +225,40 @@ func TestFrameSignatureFloor(t *testing.T) {
 	}
 }
 
+// Under the EIP-8141 tree hash the floor prices a flat 70 bytes per frame plus
+// its data, not the RLP encoding length.
+func TestFrameTreeHashFloor(t *testing.T) {
+	SetFrameSSZTreeHash(true)
+	defer SetFrameSSZTreeHash(false)
+	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameLeanSphincsVerifier} {
+		t.Run(verifier.Hex(), func(t *testing.T) {
+			claim := FrameClaim{Verifier: verifier, Key: common.Hash{1}, Message: common.Hash{2}}
+			witness := make([]byte, 100)
+			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 23_600)}}
+			_, floor, _, err := tx.GasLimits()
+			require.NoError(t, err)
+			data := len(tx.Frames[0].Data)
+			require.EqualValues(t, 12_000+64*(70+data-len(witness))+48*len(witness), floor)
+		})
+	}
+}
+
+// Under the EIP-8141 tree hash a frame target is required (SSZ fixes it at 20
+// bytes); an absent target no longer resolves to the sender.
+func TestFrameTreeHashRequiresTarget(t *testing.T) {
+	SetFrameSSZTreeHash(true)
+	defer SetFrameSSZTreeHash(false)
+	target := common.HexToAddress("0x2222")
+	base := func() FrameTransaction {
+		return FrameTransaction{ChainID: *uint256.NewInt(1), Frames: []Frame{{Mode: FrameSender, Limits: mdgas.MdGas{Execution: 100}}}}
+	}
+	noTarget := base()
+	require.Error(t, noTarget.Validate())
+	withTarget := base()
+	withTarget.Frames[0].Target = &target
+	require.NoError(t, withTarget.Validate())
+}
+
 func TestFrameTransactionConstraints(t *testing.T) {
 	t.Parallel()
 	expiry := common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")

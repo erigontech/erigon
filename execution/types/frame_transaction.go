@@ -63,6 +63,11 @@ func validModeAndFlags(mode, flags uint8) bool {
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
 const FrameTxPayloadFields = 7
 
+// frameFloorFixedBytes is the per-frame floor overhead under the EIP-8141 tree
+// hash: the summed byte sizes of a BasicFrame's non-data fields (mode 1, flags
+// 1, target 20, two limits 8 each, value 32).
+const frameFloorFixedBytes = 70
+
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
 // Frame is a call with its own caller mode, approval scope and gas budgets.
@@ -292,6 +297,9 @@ func (tx *FrameTransaction) validateStructure() error {
 		if !validModeAndFlags(frame.Mode, frame.Flags) {
 			return fmt.Errorf("invalid frame %d mode or flags", i)
 		}
+		if frameSSZTreeHashEnabled() && frame.Target == nil {
+			return fmt.Errorf("invalid frame %d mode or flags: target must be present", i)
+		}
 		if frame.Mode == FrameProof {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
@@ -385,7 +393,11 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
-		args.EncodedFramesLen += uint64(frame.encodingSize())
+		if frameSSZTreeHashEnabled() {
+			args.EncodedFramesLen += frameFloorFixedBytes + uint64(len(frame.Data))
+		} else {
+			args.EncodedFramesLen += uint64(frame.encodingSize())
+		}
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
