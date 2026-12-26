@@ -56,6 +56,7 @@ const (
 	kindAccessListAddAccount
 	kindAccessListAddSlot
 	kindTransientStorage
+	kindTransientSlotsAdded
 	kindFrameApproval
 	kindFrameStateGas
 	kindFrameStorageOwner
@@ -133,7 +134,7 @@ func (j *journal) Reset() {
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by
-// about 1.25x, so a long journal (a TSTORE loop) would copy its entries several times over.
+// about 1.25x, so a long journal (an SSTORE loop over distinct slots) would copy its entries several times over.
 // make + copy rather than slices.Grow: it doubles exactly and keeps push cheap enough that
 // the entry constructors still inline.
 func (j *journal) push(e journalEntry) {
@@ -290,13 +291,17 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 	j.push(journalEntry{kind: kindTransientStorage, account: account, value: prevalue, aux: uint64(slot)})
 }
 
+func (j *journal) transientSlotsAdded(account accounts.Address, firstSlot int) {
+	j.push(journalEntry{kind: kindTransientSlotsAdded, account: account, aux: uint64(firstSlot)})
+}
+
 // dirtied returns the address modified by this entry, or (NilAddress, false) for
 // entries that don't imply a dirty account. kindCreateObject and kindResetObject
 // must both stay dirty: they place a stateObject at the same address, and
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindPendingDelegation, kindTransientStorage, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindTransientSlotsAdded, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -424,6 +429,10 @@ func (je *journalEntry) revert(s *TransactionState) error {
 
 	case kindTransientStorage:
 		s.transientStorage.restore(je.account, int(je.aux), je.value)
+		return nil
+
+	case kindTransientSlotsAdded:
+		s.transientStorage.clearFrom(je.account, int(je.aux))
 		return nil
 
 	case kindRefund:
