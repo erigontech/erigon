@@ -222,15 +222,17 @@ func TestForwardBeaconDownloaderWaitsForProbeInFlightAfterEmptyAnswer(t *testing
 
 // No completed slot follows a tip in the current slot, so there is nothing to ask about.
 func TestForwardBeaconDownloaderReportsGloasTipInCurrentSlot(t *testing.T) {
-	tip := makeGloasBlock(11, hash(0xaa), common.Hash{})
-	downloader := newHeldTipDownloader(t, gloasFromGenesisConfig(), nil, tip, "tip-peer")
-	downloader.SetCurrentSlotSampler(func() uint64 { return 11 })
-	downloader.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-		t.Error("requested a range after a tip in the current slot")
-		return nil, "", errors.New("unexpected request")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		tip := makeGloasBlock(11, hash(0xaa), common.Hash{})
+		downloader := newHeldTipDownloader(t, gloasFromGenesisConfig(), nil, tip, "tip-peer")
+		downloader.SetCurrentSlotSampler(func() uint64 { return 11 })
+		downloader.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			t.Error("requested a range after a tip in the current slot")
+			return nil, "", errors.New("unexpected request")
+		}
 
-	require.True(t, requestMoreWithin(t, downloader))
+		require.True(t, requestMoreWithin(t, downloader))
+	})
 }
 
 // A tip that came from the beacon API gets its envelope from there, without waiting for P2P.
@@ -969,101 +971,107 @@ func TestForwardBeaconDownloaderRecordsParentOfEveryDownloadedBlock(t *testing.T
 
 // A child outside the requested range that decides the held block is FULL also counts as a downloaded child.
 func TestForwardBeaconDownloaderRecordsChildOutsideRequestedRange(t *testing.T) {
-	previousExpiration := requestEnvelopeBatchExpiration
-	requestEnvelopeBatchExpiration = 10 * time.Millisecond
-	t.Cleanup(func() { requestEnvelopeBatchExpiration = previousExpiration })
-	cfg := gloasFromGenesisConfig()
-	a := makeGloasBlock(9, hash(0xa0), common.Hash{})
-	b := makeGloasBlock(10, hash(0xb0), common.Hash{})
-	c := makeGloasBlock(30, hash(0xc0), hash(0xb0))
-	linkBeaconBlocks(t, a, b, c)
-	other := makeGloasBlock(9, hash(0xdd), common.Hash{})
-	other.Block.ParentRoot = hash(0xee)
+	synctest.Test(t, func(t *testing.T) {
+		previousExpiration := requestEnvelopeBatchExpiration
+		requestEnvelopeBatchExpiration = 10 * time.Millisecond
+		t.Cleanup(func() { requestEnvelopeBatchExpiration = previousExpiration })
+		cfg := gloasFromGenesisConfig()
+		a := makeGloasBlock(9, hash(0xa0), common.Hash{})
+		b := makeGloasBlock(10, hash(0xb0), common.Hash{})
+		c := makeGloasBlock(30, hash(0xc0), hash(0xb0))
+		linkBeaconBlocks(t, a, b, c)
+		other := makeGloasBlock(9, hash(0xdd), common.Hash{})
+		other.Block.ParentRoot = hash(0xee)
 
-	client, _ := newNoPeersRPC(t, cfg)
-	downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
-	downloader.SetHighestProcessedSlot(8)
-	downloader.SetCurrentSlotSampler(func() uint64 { return 14 })
-	var processedHeld bool
-	downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		for _, block := range blocks {
-			processedHeld = processedHeld || block.Block.Slot == 10
-			highest = block.Block.Slot
-		}
-		return highest, nil
+		client, _ := newNoPeersRPC(t, cfg)
+		downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
+		downloader.SetHighestProcessedSlot(8)
+		downloader.SetCurrentSlotSampler(func() uint64 { return 14 })
+		var processedHeld bool
+		downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			for _, block := range blocks {
+				processedHeld = processedHeld || block.Block.Slot == 10
+				highest = block.Block.Slot
+			}
+			return highest, nil
+		})
+
+		downloadFromPeer(t, downloader, a, b, c)
+		require.Equal(t, uint64(10), downloader.gloasLookahead.Block.Slot)
+		downloadFromPeer(t, downloader, other)
+		require.Nil(t, downloader.gloasLookahead)
+		downloadFromPeer(t, downloader, b)
+		require.Equal(t, uint64(10), downloader.gloasLookahead.Block.Slot)
+		answerEmpty(t, downloader)
+		require.False(t, downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, acceptAnyTip))
+		require.False(t, processedHeld)
 	})
-
-	downloadFromPeer(t, downloader, a, b, c)
-	require.Equal(t, uint64(10), downloader.gloasLookahead.Block.Slot)
-	downloadFromPeer(t, downloader, other)
-	require.Nil(t, downloader.gloasLookahead)
-	downloadFromPeer(t, downloader, b)
-	require.Equal(t, uint64(10), downloader.gloasLookahead.Block.Slot)
-	answerEmpty(t, downloader)
-	require.False(t, downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, acceptAnyTip))
-	require.False(t, processedHeld)
 }
 
 // Only the blocks that one response can use are recorded as children, so a peer cannot grow the record without bound.
 func TestForwardBeaconDownloaderRecordsChildrenOnlyOfUsableBlocks(t *testing.T) {
-	cfg := gloasFromGenesisConfig()
-	blocks := make([]*cltypes.SignedBeaconBlock, 0, 100)
-	for slot := uint64(9); slot < 109; slot++ {
-		blocks = append(blocks, makeGloasBlock(slot, hash(byte(slot)), common.Hash{}))
-	}
-	linkBeaconBlocks(t, blocks...)
-	client, _ := newNoPeersRPC(t, cfg)
-	downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
-	downloader.SetHighestProcessedSlot(8)
-	downloader.SetCurrentSlotSampler(func() uint64 { return 13 })
-	downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		for _, block := range blocks {
-			highest = block.Block.Slot
+	synctest.Test(t, func(t *testing.T) {
+		cfg := gloasFromGenesisConfig()
+		blocks := make([]*cltypes.SignedBeaconBlock, 0, 100)
+		for slot := uint64(9); slot < 109; slot++ {
+			blocks = append(blocks, makeGloasBlock(slot, hash(byte(slot)), common.Hash{}))
 		}
-		return highest, nil
-	})
-	downloader.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-		return blocks, "peer", nil
-	}
+		linkBeaconBlocks(t, blocks...)
+		client, _ := newNoPeersRPC(t, cfg)
+		downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
+		downloader.SetHighestProcessedSlot(8)
+		downloader.SetCurrentSlotSampler(func() uint64 { return 13 })
+		downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			for _, block := range blocks {
+				highest = block.Block.Slot
+			}
+			return highest, nil
+		})
+		downloader.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return blocks, "peer", nil
+		}
 
-	requestMoreWithin(t, downloader)
-	require.LessOrEqual(t, len(downloader.gloasDownloadedParents), 34)
+		requestMoreWithin(t, downloader)
+		require.LessOrEqual(t, len(downloader.gloasDownloadedParents), 34)
+	})
 }
 
 // In a response longer than a batch, the block after the held block is its downloaded child.
 func TestForwardBeaconDownloaderRecordsChildOfHeldBlockInLongResponse(t *testing.T) {
-	cfg := gloasFromGenesisConfig()
-	blocks := make([]*cltypes.SignedBeaconBlock, 0, 42)
-	for slot := uint64(9); slot < 51; slot++ {
-		blocks = append(blocks, makeGloasBlock(slot, hash(byte(slot)), common.Hash{}))
-	}
-	linkBeaconBlocks(t, blocks...)
-	held := blocks[32]
-	other := makeGloasBlock(9, hash(0xdd), common.Hash{})
-	other.Block.ParentRoot = hash(0xee)
-
-	client, _ := newNoPeersRPC(t, cfg)
-	downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
-	downloader.SetHighestProcessedSlot(8)
-	downloader.SetCurrentSlotSampler(func() uint64 { return 60 })
-	var processedHeld bool
-	downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		for _, block := range blocks {
-			processedHeld = processedHeld || block == held
-			highest = block.Block.Slot
+	synctest.Test(t, func(t *testing.T) {
+		cfg := gloasFromGenesisConfig()
+		blocks := make([]*cltypes.SignedBeaconBlock, 0, 42)
+		for slot := uint64(9); slot < 51; slot++ {
+			blocks = append(blocks, makeGloasBlock(slot, hash(byte(slot)), common.Hash{}))
 		}
-		return highest, nil
-	})
+		linkBeaconBlocks(t, blocks...)
+		held := blocks[32]
+		other := makeGloasBlock(9, hash(0xdd), common.Hash{})
+		other.Block.ParentRoot = hash(0xee)
 
-	downloadFromPeer(t, downloader, blocks...)
-	require.Same(t, held, downloader.gloasLookahead)
-	downloadFromPeer(t, downloader, other)
-	require.Nil(t, downloader.gloasLookahead)
-	downloadFromPeer(t, downloader, held)
-	require.Same(t, held, downloader.gloasLookahead)
-	answerEmpty(t, downloader)
-	require.False(t, downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, acceptAnyTip))
-	require.False(t, processedHeld)
+		client, _ := newNoPeersRPC(t, cfg)
+		downloader := NewForwardBeaconDownloader(t.Context(), client, cfg)
+		downloader.SetHighestProcessedSlot(8)
+		downloader.SetCurrentSlotSampler(func() uint64 { return 60 })
+		var processedHeld bool
+		downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			for _, block := range blocks {
+				processedHeld = processedHeld || block == held
+				highest = block.Block.Slot
+			}
+			return highest, nil
+		})
+
+		downloadFromPeer(t, downloader, blocks...)
+		require.Same(t, held, downloader.gloasLookahead)
+		downloadFromPeer(t, downloader, other)
+		require.Nil(t, downloader.gloasLookahead)
+		downloadFromPeer(t, downloader, held)
+		require.Same(t, held, downloader.gloasLookahead)
+		answerEmpty(t, downloader)
+		require.False(t, downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, acceptAnyTip))
+		require.False(t, processedHeld)
+	})
 }
 
 // Neither rejected responses nor far-future children of processed blocks accumulate in the downloaded-child record.

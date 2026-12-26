@@ -146,6 +146,8 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"DOMAIN_BUILDER_DEPOSIT":                `"0x0e000000"`,
 		"DOMAIN_PROPOSER_PREFERENCES":           `"0x0d000000"`,
 		"DOMAIN_PTC_ATTESTER":                   `"0x0c000000"`,
+		"JUSTIFICATION_BITS_LENGTH":             `"4"`,
+		"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY":   `"128"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
@@ -156,6 +158,7 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		require.Contains(t, spec, key, key)
 		require.JSONEq(t, expected[key], string(spec[key]), key)
 	}
+	require.NotContains(t, spec, "DOMAIN_BLOB_SIDECAR")
 }
 
 func TestGetSpecUsesSpecConfigKeyNames(t *testing.T) {
