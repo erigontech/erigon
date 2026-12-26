@@ -17,7 +17,6 @@
 package vm
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -37,8 +36,10 @@ import (
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
-// First four bytes of keccak256("setDelegate(address)"). The address follows unpadded.
-const setDelegateSelector = "\xca\x5e\xb5\xe1"
+const (
+	setDelegateSelector = 0x00
+	setKeySelector      = 0x01
+)
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
 
@@ -51,6 +52,10 @@ var ErrFrameSkipped = errors.New("frame skipped")
 func opApprove(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	if evm.FrameContext == nil {
 		return pc, nil, ErrFrameContext
+	}
+	ctx := evm.FrameContext
+	if evm.readOnly && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameVerify {
+		return pc, nil, ErrWriteProtection
 	}
 	offset, length := call.Stack.pop2Uint64()
 	scope := call.Stack.pop()
@@ -160,7 +165,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			input := frame.Data
 			if frame.Mode == types.FrameProof && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
-				input = proofCallData(input, ctx.SigHash40())
+				input = frame.ProofInput(ctx.WideSigningHash)
 			}
 			left := mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}
 			gas.State = left.State
@@ -170,10 +175,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		verifier, claim, err := frame.Claim(tx.SenderAddress, ctx.SigHash40())
-		if err != nil {
-			return nil, 0, err
-		}
+		claim := frame.Claim(tx.SenderAddress, ctx.WideSigningHash)
 		if evm.IsProtocolVerifier(target) {
 			// AsMessage has already checked the native proof and its minimum gas.
 			gas.Execution -= params.WarmStorageReadCostEIP2929
@@ -182,13 +184,13 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			if err != nil {
 				return nil, 0, err
 			}
-			input := proofCallData(frame.Data, ctx.SigHash40())
+			input := frame.ProofInput(ctx.WideSigningHash)
 			entered = true
 			if err := evm.runContractProof(target, code, gas, input); err != nil {
 				return nil, 0, err
 			}
 		}
-		ctx.RecordClaim(verifier, claim)
+		ctx.RecordClaim(claim)
 		return nil, 0, nil // A successful proof spends its full execution budget.
 	}
 	if !evm.chargeFrameAccess(target, &gas) {
@@ -222,10 +224,15 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
-		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
+		keyed := codeHash.Value() == types.FrameKeyedAccountCodeHash
+		defaultCode := codeHash.IsEmpty() || keyed
+		if frame.Mode == types.FrameVerify && defaultCode {
 			scope := frame.Flags & types.FrameApproveBoth
-			if scope == 0 || len(frame.Data) != 0 || !ctx.HasSecp256k1TransactionSignature(target.Value()) {
+			if scope == 0 || len(frame.Data) != 0 {
 				return nil, gas.Execution, ErrExecutionReverted
+			}
+			if err := evm.proveFrameAccountKey(target, keyed, &gas.Execution); err != nil {
+				return nil, gas.Execution, err
 			}
 			err = evm.approveFrame(target, uint64(scope))
 			if errors.Is(err, ErrOutOfGas) {
@@ -233,21 +240,27 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			return nil, gas.Execution, err
 		}
-		if frame.Mode == types.FrameSender && caller == target && codeHash.IsEmpty() && bytes.HasPrefix(frame.Data, []byte(setDelegateSelector)) {
+		if frame.Mode == types.FrameSender && caller == target && defaultCode && len(frame.Data) > 0 && frame.Data[0] <= setKeySelector {
 			entered = true
 			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
-			left, err := evm.setFrameDelegate(target, frame.Data, gas.Execution)
+			operation := evm.setFrameDelegate
+			if frame.Data[0] == setKeySelector {
+				operation = evm.setFrameKey
+			}
+			left, err := operation(target, keyed, frame.Data, gas.Execution)
 			remaining := mdgas.MdGas{Execution: left, State: ctx.StateGasLeft()}
 			evm.traceFrameGasBurn(gas, remaining, err, tracing.GasChangeCallCodeStorage)
 			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
 			return nil, left, err
 		}
-		delegated, ok, err := evm.CallDelegation(target)
-		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		if ok && !evm.chargeFrameAccess(delegated, &gas) {
-			return nil, 0, ErrOutOfGas
+		if !keyed {
+			delegated, ok, err := evm.CallDelegation(target)
+			if err != nil {
+				return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			}
+			if ok && !evm.chargeFrameAccess(delegated, &gas) {
+				return nil, 0, ErrOutOfGas
+			}
 		}
 	}
 	gas.State = ctx.StateGasLeft()
@@ -261,33 +274,174 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	return ret, left.Execution, err
 }
 
-func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint64) (uint64, error) {
-	if len(data) != len(setDelegateSelector)+length.Addr {
-		return gas, ErrExecutionReverted
-	}
-	delegate := common.Address(data[len(setDelegateSelector):])
+func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *uint64) error {
 	ctx := evm.FrameContext
-	// Installing the first wallet permanently disables the sender's original key.
-	// Even with prior execution approval, that key must have signed this transaction.
-	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
+	if !keyed {
+		key := account.Value().Hash()
+		if !ctx.ProvesKey(types.FrameSecp256k1Verifier, key[:]) {
+			return ErrExecutionReverted
+		}
+		return nil
+	}
+	var data [3 * length.Hash]byte
+	words, k := 2, 0
+	for i := 0; i < words; i++ {
+		word, err := evm.frameSload(account, types.FrameKeySlot(i), gas)
+		if err != nil {
+			return err
+		}
+		word.WriteToSlice(data[i*length.Hash : (i+1)*length.Hash])
+		if i == 1 {
+			k = int(data[length.Addr])
+			if k < types.FrameClaimMinLen || k > types.FrameClaimMaxLen {
+				return ErrExecutionReverted
+			}
+			words = types.FrameAccountKeyWords(k)
+		}
+	}
+	if !ctx.ProvesKey(common.Address(data[:length.Addr]), data[types.FrameAccountKeyPrefix:types.FrameAccountKeyPrefix+k]) {
+		return ErrExecutionReverted
+	}
+	return nil
+}
+
+// Protocol code that touches storage without executing SLOAD or SSTORE uses
+// nativeStorageRead and nativeStorageWrite, so that tracers see the access.
+// The caller charges for the access first.
+
+func (evm *EVM) nativeStorageRead(account accounts.Address, slot accounts.StorageKey) (uint256.Int, error) {
+	evm.traceStorageAccess(account, slot)
+	return evm.intraBlockState.GetState(account, slot)
+}
+
+func (evm *EVM) nativeStorageWrite(account accounts.Address, slot accounts.StorageKey, value uint256.Int) error {
+	evm.traceStorageAccess(account, slot)
+	return evm.intraBlockState.SetState(account, slot, value)
+}
+
+func (evm *EVM) traceStorageAccess(account accounts.Address, slot accounts.StorageKey) {
+	if tracer := evm.config.Tracer; tracer != nil && tracer.OnStorageAccess != nil {
+		tracer.OnStorageAccess(account, slot)
+	}
+}
+
+func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, gas *uint64) (uint256.Int, error) {
+	ts := evm.intraBlockState
+	cost := params.WarmStorageReadCostEIP2929
+	if !ts.SlotKnownWarm(account, slot) {
+		if _, added := ts.AddSlotToAccessList(account, slot); added {
+			cost = coldStorageAccessCost(evm.chainRules)
+		}
+	}
+	if *gas < cost {
+		*gas = 0
+		return uint256.Int{}, ErrOutOfGas
+	}
+	*gas -= cost
+	value, err := evm.nativeStorageRead(account, slot)
+	if err != nil {
+		return uint256.Int{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	return value, nil
+}
+
+func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
+	if len(data) != 1+length.Addr {
 		return gas, ErrExecutionReverted
 	}
+	delegate := common.Address(data[1:])
+	if delegate == (common.Address{}) || delegate == types.FrameDefaultAccount {
+		return gas, ErrExecutionReverted
+	}
+	// Moving to a wallet permanently disables the sender's current key. Even with
+	// prior execution approval, that key must have signed this transaction.
+	if err := evm.proveFrameAccountKey(sender, keyed, &gas); err != nil {
+		return gas, err
+	}
+	return evm.writeFrameIndicator(sender, keyed, types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate)), gas)
+}
+
+func (evm *EVM) writeFrameIndicator(sender accounts.Address, keyed bool, code []byte, gas uint64) (uint64, error) {
 	empty, err := evm.intraBlockState.Empty(sender)
 	if err != nil {
 		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	stateGas := uint64(params.StateGasAuthBase)
+	// A keyed account already holds an indicator, so replacing it adds no state.
+	var stateGas uint64
+	if !keyed {
+		stateGas = params.StateGasAuthBase
+	}
 	if empty {
 		stateGas += params.StateGasNewAccount
 	}
-	if gas < params.AccountWriteCostEIP8038 || !ctx.ChargeStateGas(stateGas) {
+	if gas < params.AccountWriteCostEIP8038 || !evm.FrameContext.ChargeStateGas(stateGas) {
 		return 0, ErrOutOfGas
 	}
-	code := types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate))
 	if err := evm.intraBlockState.SetCode(sender, code, tracing.CodeChangeSelfDelegation); err != nil {
 		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	return gas - params.AccountWriteCostEIP8038, nil
+}
+
+// The transaction must prove the new key too, so the account cannot move to a
+// key that nothing can sign for.
+func (evm *EVM) setFrameKey(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
+	const prefix = types.FrameAccountKeyPrefix
+	if len(data) < prefix+types.FrameClaimMinLen || len(data) > prefix+types.FrameClaimMaxLen {
+		return gas, ErrExecutionReverted
+	}
+	if err := evm.proveFrameAccountKey(sender, keyed, &gas); err != nil {
+		return gas, err
+	}
+	verifier, key := common.Address(data[1:prefix]), data[prefix:]
+	if !evm.FrameContext.ProvesKey(verifier, key) {
+		return gas, ErrExecutionReverted
+	}
+	if !keyed {
+		var err error
+		if gas, err = evm.writeFrameIndicator(sender, false, types.FrameKeyedAccountCode, gas); err != nil {
+			return gas, err
+		}
+	}
+	for i, word := range types.EncodeFrameAccountKey(verifier, key) {
+		if err := evm.frameSstore(sender, types.FrameKeySlot(i), word, &gas); err != nil {
+			return gas, err
+		}
+	}
+	return gas, nil
+}
+
+// frameSstore writes a slot for the default code as an SSTORE executed by
+// account, with that instruction's checks, charges and refunds.
+func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, value uint256.Int, gas *uint64) error {
+	contract := Contract{caller: account, addr: account}
+	scope := evm.getCallContext(&contract, nil, mdgas.MdGas{Execution: *gas, State: evm.FrameContext.StateGasLeft()})
+	defer evm.putCallContext(scope)
+	scope.cacheGen++
+	slotHash := slot.Value()
+	scope.Stack.push(value)
+	scope.Stack.push(*new(uint256.Int).SetBytes32(slotHash[:]))
+	cost, err := evm.jt[SSTORE].dynamicGas(evm, scope, scope.Gas(), 0)
+	if err == nil && scope.gas < cost.Execution {
+		err = ErrOutOfGas
+	}
+	if err != nil {
+		*gas = 0
+		if !errors.Is(err, ErrOutOfGas) {
+			err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
+		}
+		return err
+	}
+	scope.gas -= cost.Execution
+	if cost.State != 0 && !applyStateGas(scope, cost.State) {
+		*gas = 0
+		return ErrOutOfGas
+	}
+	*gas = scope.gas
+	if err := evm.nativeStorageWrite(account, slot, value); err != nil {
+		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	return nil
 }
 
 func (evm *EVM) chargeFrameAccess(addr accounts.Address, gas *mdgas.MdGas) bool {
@@ -329,19 +483,6 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) 
 	return code, nil
 }
 
-// proofCallData builds a verifier's calldata: the resolved claim followed by the
-// proof. A malformed claim is rejected at validation, so fall back to the raw data.
-func proofCallData(data []byte, sigHash40 [types.SigHash40Size]byte) []byte {
-	claim, err := types.ResolveClaim(data, sigHash40)
-	if err != nil {
-		return data
-	}
-	input := make([]byte, 0, len(data))
-	input = append(input, claim...)
-	input = append(input, data[len(claim):]...)
-	return input
-}
-
 // A proof spends its full frame budget, including the part its verifier leaves unused.
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
 	var output []byte
@@ -373,7 +514,7 @@ func (evm *EVM) traceFrameGasBurn(before, after mdgas.MdGas, err error, reason t
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
 	traced := tracer.HasEnterHook() || tracer.HasExitHook()
-	if !traced && evm.traceFroms == nil {
+	if !traced && !evm.recordsTraceAddresses() {
 		return
 	}
 	tx := evm.FrameContext.Transaction

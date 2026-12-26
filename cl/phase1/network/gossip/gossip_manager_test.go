@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -1135,6 +1136,43 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 			require.Equal(t, tt.want, gm.TopicReceiverForTest(t, "test_topic")(peer.ID("test-peer"), []byte("data")))
 		})
 	}
+}
+
+func TestTopicFilterLimitsJoinedNamesPerFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	electraDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	fuluDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(electraDigest).Return(clparams.ElectraVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(fuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
+	gm, _ := newGossipManagerWithPubsubHook(t, ctrl, clock)
+
+	const both, electraOnly, fuluOnly = "both_forks", "electra_only", "fulu_only"
+	service := &mockService{namesFunc: func() []string { return []string{both, electraOnly, fuluOnly} }}
+	RegisterGossipService[any](gm, service, WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		switch name {
+		case electraOnly:
+			return version < clparams.FuluVersion
+		case fuluOnly:
+			return version >= clparams.FuluVersion
+		}
+		return true
+	}))
+	joined := func(digest common.Bytes4, name string) bool {
+		return gm.subscriptions.Get(composeTopic(digest, name)) != nil
+	}
+	require.True(t, joined(electraDigest, both))
+	require.True(t, joined(electraDigest, electraOnly))
+	require.False(t, joined(electraDigest, fuluOnly))
+
+	require.NoError(t, gm.subscribeUpcomingTopics(fuluDigest))
+	require.True(t, joined(fuluDigest, both))
+	require.False(t, joined(fuluDigest, electraOnly))
+	require.True(t, joined(fuluDigest, fuluOnly))
 }
 
 func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
@@ -2279,52 +2317,144 @@ func requireSubscribedEventually(t *testing.T, gm *GossipManager, topic string) 
 }
 
 func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
-	currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
-	upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
-		return slot / cfg.SlotsPerEpoch
-	}).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
-		if epoch >= 1 {
-			return upcomingDigest, nil
-		}
-		return currentDigest, nil
-	}).AnyTimes()
-	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+		currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+		upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+		clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
+		clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
+		clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
+		clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+		clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+			return slot / cfg.SlotsPerEpoch
+		}).AnyTimes()
+		clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+			if epoch >= 1 {
+				return upcomingDigest, nil
+			}
+			return currentDigest, nil
+		}).AnyTimes()
+		gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	registerTestTopic(t, gm, "early_topic")
-	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
+		registerTestTopic(t, gm, "early_topic")
+		requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
 
-	registerTestTopic(t, gm, "late_topic")
-	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+		registerTestTopic(t, gm, "late_topic")
+		requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+	})
 }
 
 func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
-	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
-	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
-		return slot / cfg.SlotsPerEpoch
-	}).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
-	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+		oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+		newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+		clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
+		clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
+		clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
+		clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+			return slot / cfg.SlotsPerEpoch
+		}).AnyTimes()
+		clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
+		gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	const name = "registered_before_activation"
-	service := &mockService{namesFunc: func() []string { return []string{name} }}
-	subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
-	require.NoError(t, err)
-	require.Equal(t, 1, subscribed)
+		const name = "registered_before_activation"
+		service := &mockService{namesFunc: func() []string { return []string{name} }}
+		subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
+		require.NoError(t, err)
+		require.Equal(t, 1, subscribed)
 
-	requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
+		requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
+	})
+}
+
+type forkTransition struct {
+	t     *testing.T
+	gm    *GossipManager
+	clock eth_clock.EthereumClock
+}
+
+// newForkTransition runs a real clock with every fork up to Fulu at epoch 0; call it in a synctest bubble.
+func newForkTransition(t *testing.T, cfg *clparams.BeaconChainConfig, genesisDelay time.Duration) forkTransition {
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Add(genesisDelay).Unix()), common.Hash{1}, cfg)
+	return forkTransition{t, NewScoredGossipManagerForTest(t, gomock.NewController(t), clock, cfg), clock}
+}
+
+func (f forkTransition) digestAt(epoch uint64) common.Bytes4 {
+	digest, err := f.clock.ComputeForkDigest(epoch)
+	require.NoError(f.t, err)
+	return digest
+}
+
+func (f forkTransition) sleepUntilSlot(slot uint64) {
+	time.Sleep(time.Until(f.clock.GetSlotTime(slot)))
+	synctest.Wait()
+}
+
+func (f forkTransition) subscribed(digest common.Bytes4, name string) bool {
+	sub := f.gm.subscriptions.Get(composeTopic(digest, name))
+	return sub != nil && sub.sub != nil
+}
+
+func TestOldForkDigestTopicsLeaveTwoEpochsAfterTheBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const gloasEpoch, bpoEpoch = uint64(2), uint64(3)
+		cfg := clparams.MainnetBeaconConfig
+		cfg.GloasForkEpoch = gloasEpoch
+		cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: bpoEpoch, MaxBlobsPerBlock: 20}}
+		f := newForkTransition(t, &cfg, 0)
+		gm := f.gm
+		fulu, gloas, bpo := f.digestAt(0), f.digestAt(gloasEpoch), f.digestAt(bpoEpoch)
+
+		const name = "test_topic"
+		registerTestTopic(t, gm, name)
+		attestation := gossipnames.TopicNameBeaconAttestation(5)
+		registerTestTopic(t, gm, attestation)
+		require.NoError(t, gm.SubscribeWithExpiry(attestation, f.clock.GetSlotTime(gloasEpoch*cfg.SlotsPerEpoch+4)))
+
+		f.sleepUntilSlot(gloasEpoch*cfg.SlotsPerEpoch + 3)
+		require.True(t, f.subscribed(fulu, attestation))
+		f.sleepUntilSlot(gloasEpoch*cfg.SlotsPerEpoch + 6)
+		expired := gm.subscriptions.Get(composeTopic(fulu, attestation))
+		require.NotNil(t, expired)
+		require.Nil(t, expired.sub, "an earlier expiry of its own must be kept")
+		require.True(t, f.subscribed(fulu, name))
+
+		f.sleepUntilSlot((gloasEpoch+2)*cfg.SlotsPerEpoch - 1)
+		require.True(t, f.subscribed(fulu, name), "Fulu topic left before two epochs after the boundary")
+		require.NoError(t, gm.PublishToForkDigest(t.Context(), fulu, name, []byte("late")))
+		f.sleepUntilSlot((gloasEpoch+2)*cfg.SlotsPerEpoch + 2)
+		require.Nil(t, gm.subscriptions.Get(composeTopic(fulu, name)))
+
+		f.sleepUntilSlot((bpoEpoch+2)*cfg.SlotsPerEpoch - 1)
+		require.True(t, f.subscribed(gloas, name), "Gloas topic left before two epochs after the boundary")
+		f.sleepUntilSlot((bpoEpoch+2)*cfg.SlotsPerEpoch + 2)
+		require.Nil(t, gm.subscriptions.Get(composeTopic(gloas, name)))
+		require.True(t, f.subscribed(bpo, name))
+	})
+}
+
+// The clock reports slot 0 before genesis, so the fork is detected long before it happens.
+func TestOldForkDigestTopicsStayWhenDetectedLongBeforeGenesis(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch, cfg.SecondsPerSlot, cfg.GloasForkEpoch = 8, 6, 1
+		cfg.BlobSchedule = nil
+		f := newForkTransition(t, &cfg, 180*time.Second)
+		fulu := f.digestAt(0)
+		const name = "test_topic"
+		registerTestTopic(t, f.gm, name)
+
+		f.sleepUntilSlot(3*cfg.SlotsPerEpoch - 1)
+		require.True(t, f.subscribed(fulu, name), "Fulu topic left before two epochs after the boundary")
+		f.sleepUntilSlot(3*cfg.SlotsPerEpoch + 2)
+		require.Nil(t, f.gm.subscriptions.Get(composeTopic(fulu, name)))
+	})
 }

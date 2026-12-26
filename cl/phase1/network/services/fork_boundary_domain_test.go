@@ -53,7 +53,8 @@ func newPreForkHeadState(t *testing.T, cfg *clparams.BeaconChainConfig, newFork 
 	key, err := bls.GenerateKey()
 	require.NoError(t, err)
 	pubKey := common.Bytes48(bls.CompressPublicKey(key.PublicKey()))
-	require.NoError(t, headState.AddValidator(solid.NewValidatorFromParameters(pubKey, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), 0))
+	balance := cfg.MaxEffectiveBalanceForVersion(oldFork)
+	require.NoError(t, headState.AddValidator(solid.NewValidatorFromParameters(pubKey, common.Hash{}, balance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), balance))
 	return headState, key
 }
 
@@ -164,7 +165,8 @@ func TestGossipSignatureDomainsUseMessageEpochForkVersion(t *testing.T) {
 				{
 					name: "aggregate attestation",
 					sign: func() ([]byte, []byte, []byte, error) {
-						return AggregateMessageSignature(headState, aggregate, []uint64{0})
+						signature, root, _, err := AggregateMessageSignature(headState, aggregate, []uint64{0})
+						return signature, root, nil, err
 					},
 					want: signingRoot(attestationData, cfg.DomainBeaconAttester),
 				},

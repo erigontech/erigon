@@ -355,7 +355,7 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return nil // channel closed
+				return ctx.Err() // channel closed
 			}
 			processItem(item)
 
@@ -468,7 +468,7 @@ func (c *PagedWriter) writePage() error {
 		return nil
 	case <-c.egCtx.Done():
 		putPageWorkItem(item)
-		return c.egCtx.Err()
+		return context.Cause(c.egCtx)
 	}
 }
 
@@ -604,7 +604,10 @@ func putPageResult(r *pageResult) {
 func drainResultCh(ch chan *pageResult) {
 	for {
 		select {
-		case r := <-ch:
+		case r, ok := <-ch:
+			if !ok {
+				return
+			}
 			putPageResult(r)
 		default:
 			return

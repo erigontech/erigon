@@ -31,18 +31,14 @@ import (
 const (
 	MessageSize   = 40
 	PublicKeySize = 2 * n // PK.seed || PK.root
-	SignatureSize = n + forsSigSize + layers*wotsSigSize + treeHeight*n
+	SignatureSize = n + forsSigSize + layers*wotsSigSize + (5+5+20)*n
 
-	layers     = 3
-	treeHeight = 5 + 5 + 20 // total hypertree height; equals the sum of layerHeights
-	context    = "leanSPHINCS:160-v1"
+	layers  = 3
+	context = "leanSPHINCS:160-v1"
 )
 
 // layerHeights are the heights of the hypertree layers, bottom first.
 var layerHeights = [layers]uint32{5, 5, 20}
-
-// md is the byte length holding the forsTrees indices of forsHeight bits each.
-const md = (forsTrees*forsHeight + 7) / 8
 
 // frame is FIPS 205's framing of a message under the context:
 // 0x00 || len(context) || context.
@@ -58,9 +54,9 @@ func position(index uint32, layer int) (tree uint64, leaf uint32) {
 }
 
 // digest is FIPS 205's H_msg, Keccak-256(R || P || root || frame || m): the
-// first forsTrees*forsHeight bits are the FORS indices, forsHeight bits each.
-// The hypertree leaf index follows: the low 25 bits of the next four bytes
-// select the tree, and the low 5 bits of the fifth byte its bottom-layer leaf.
+// first 176 bits hold the 17 FORS indices, 10 bits each, most significant
+// first. The low 25 bits of the next four bytes select the tree, and the low
+// 5 bits of byte 26 select its leaf.
 func (h *hasher) digest(r, pub, msg []byte) (index uint32, indices [forsTrees]uint32) {
 	h.kh.Reset()
 	_, _ = h.kh.Write(r)
@@ -74,8 +70,8 @@ func (h *hasher) digest(r, pub, msg []byte) (index uint32, indices [forsTrees]ui
 		w := binary.BigEndian.Uint32(d[bit/8:])
 		indices[c] = w >> (32 - forsHeight - bit%8) & (1<<forsHeight - 1)
 	}
-	tree := binary.BigEndian.Uint32(d[md:]) & (1<<(treeHeight-5) - 1)
-	leaf := uint32(d[md+4]) & (1<<5 - 1)
+	tree := binary.BigEndian.Uint32(d[22:26]) & (1<<25 - 1)
+	leaf := uint32(d[26]) & (1<<5 - 1)
 	return tree<<5 | leaf, indices
 }
 

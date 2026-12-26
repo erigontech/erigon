@@ -183,7 +183,7 @@ func TestStorageFoldWorkerContexts(t *testing.T) {
 			}
 			return newMockContext(), cleanup
 		}
-		plan := foldPlan{ctx: t.Context(), factory: factory, workers: 2, tryAcquire: true, fanOutMin: 1}
+		plan := foldPlan{ctx: t.Context(), factory: factory, workers: 2, fanOutMin: 1}
 		caller := newMockContext()
 		root, got, err := runStorageTaskWithPlan(t.Context(), caller, task, plan)
 		require.NoError(t, err)

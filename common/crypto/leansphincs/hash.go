@@ -28,7 +28,6 @@ import (
 // n is the byte length of a hash value, a Merkle node and the public seed P.
 const n = 20
 
-// node is a 20-byte hash value.
 type node = [n]byte
 
 // Address types. All but adrsEncoding are defined by FIPS 205.

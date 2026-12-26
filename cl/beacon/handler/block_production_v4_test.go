@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -135,17 +136,19 @@ func TestPostEthV4ValidatorBlockMinBidAppliesToP2PBid(t *testing.T) {
 		{"above the bid value", 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newGloasBidSelectionFixture(t, gloasBidSelectionOptions{slotOffset: 1})
-			handler, _ := newGloasProductionHandler(t, &fixture, 1, big.NewInt(1))
-			handler.epbsPool.StoreHighestBid(fixture.bidKey, fixture.externalBid)
+			synctest.Test(t, func(t *testing.T) {
+				fixture := newGloasBidSelectionFixture(t, gloasBidSelectionOptions{slotOffset: 1})
+				handler, _ := newGloasProductionHandler(t, &fixture, 1, big.NewInt(1))
+				handler.epbsPool.StoreHighestBid(fixture.bidKey, fixture.externalBid)
 
-			index := producedBuilderIndex(t, handler, fixture, v4RequestBody(uint64(int64(fixture.externalBid.Message.Value)+tc.minBidOffset), 100))
+				index := producedBuilderIndex(t, handler, fixture, v4RequestBody(uint64(int64(fixture.externalBid.Message.Value)+tc.minBidOffset), 100))
 
-			if tc.wantExternal {
-				require.Equal(t, fixture.externalBid.Message.BuilderIndex, index)
-			} else {
-				require.Equal(t, uint64(clparams.BuilderIndexSelfBuild), index)
-			}
+				if tc.wantExternal {
+					require.Equal(t, fixture.externalBid.Message.BuilderIndex, index)
+				} else {
+					require.Equal(t, uint64(clparams.BuilderIndexSelfBuild), index)
+				}
+			})
 		})
 	}
 }
@@ -194,6 +197,7 @@ func TestPostEthV4ValidatorBlockWithoutPayloadServesEnvelopeAfterPublish(t *test
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
 	clock.EXPECT().GetSlotTime(slot).Return(time.Now()).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(slot/handler.beaconChainCfg.SlotsPerEpoch).Return(common.Bytes4{}, nil).AnyTimes()
 	handler.ethClock = clock
 
 	recorder := httptest.NewRecorder()
@@ -217,7 +221,7 @@ func TestPostEthV4ValidatorBlockWithoutPayloadServesEnvelopeAfterPublish(t *test
 	root := common.Hash(blockRoot)
 
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), common.Bytes4{}, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	handler.gossipManager = gossipManager
 	blockService := network_services_mock.NewMockBlockService(ctrl)
 	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).Return(nil)

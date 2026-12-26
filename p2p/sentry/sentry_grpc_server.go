@@ -34,7 +34,7 @@ import (
 	"syscall"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
@@ -775,7 +775,7 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 			defer ss.sendGonePeerToClients(gointerfaces.ConvertHashToH512(peerID))
 			defer peerInfo.Close()
 			// note for consistency we want to delete the peer before send the disconnect event via sendGonePeerToClients
-			defer ss.deletePeer(peerID)
+			defer ss.deletePeerInfo(peerInfo)
 
 			cap := p2p.Cap{Name: eth.ProtocolName, Version: protocol}
 
@@ -985,6 +985,20 @@ func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
 	}
 }
 
+func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) {
+	ss.deletePeerInfo(peerInfo)
+	peerInfo.Remove(reason)
+}
+
+func (ss *GrpcServer) deletePeerInfo(peerInfo *PeerInfo) {
+	store := ss.peers.Load()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.peers[peerInfo.ID()] == peerInfo {
+		delete(store.peers, peerInfo.ID())
+	}
+}
+
 func (ss *GrpcServer) loadAndDeletePeer(peerID [64]byte) (*PeerInfo, bool) {
 	store := ss.peers.Load()
 	store.mu.Lock()
@@ -1013,7 +1027,7 @@ func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode ui
 
 		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})
 		if err != nil {
-			ss.removePeer(peerInfo.ID(), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
+			ss.removePeerInfo(peerInfo, p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
 		} else if ttl > 0 {
 			peerInfo.AddDeadline(time.Now().Add(ttl))
 		}

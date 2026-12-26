@@ -167,6 +167,27 @@ func TestEstimateGasBlockOverridesBlobBaseFeeSkipsZeroBlobFeeCap(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestEstimateGasBlobFeeOverflowIsInsufficientFunds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.AllProtocolChanges)
+	api := newTestEthAPIWithFilters(t, m)
+
+	callData := hexutil.Bytes(contractInvocationData(1))
+	// One blob takes 2^17 blob gas, so a fee cap of 2^239 makes the blob fee exactly 2^256.
+	blobFeeCap := new(uint256.Int).Lsh(uint256.NewInt(1), 239)
+	_, err := api.EstimateGas(context.Background(), &ethapi.CallArgs{
+		From:                &bankAddr,
+		To:                  &contractAddr,
+		Data:                &callData,
+		MaxFeePerGas:        (*hexutil.U256)(uint256.NewInt(1)),
+		MaxFeePerBlobGas:    (*hexutil.U256)(blobFeeCap),
+		BlobVersionedHashes: []common.Hash{{1}},
+	}, nil, nil, nil)
+	require.ErrorIs(t, err, protocol.ErrInsufficientFunds)
+}
+
 // TestEstimateGasEIP2780SubTxGasTransfers verifies that eth_estimateGas returns
 // the true EIP-2780 cost for transfers that are cheaper than the legacy 21000,
 // rather than clamping up to it: a self-transfer costs only TX_BASE (12000), and
@@ -616,6 +637,23 @@ func TestEthCallFullStateOverrideHidesStoredSlots(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, common.Hash{31: want}, common.BytesToHash(result), "slot %d", slot)
 	}
+}
+
+func TestEthCallStateAndStateDiffOverrideIsInvalidParams(t *testing.T) {
+	m := execmoduletester.New(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x2000")
+	empty := map[common.Hash]common.Hash{}
+	overrides := &ethapi.StateOverrides{accounts.InternAddress(to): {State: &empty, StateDiff: &empty}}
+
+	_, err := ethCall(api, context.Background(), ethapi.CallArgs{To: &to}, nil, overrides, nil)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+
+	_, err = api.EstimateGas(context.Background(), &ethapi.CallArgs{To: &to}, nil, overrides, nil)
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
 }
 
 func TestEthCallBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
@@ -3176,7 +3214,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 			res, err := ethAPI.SimulateV1(ctx, SimulationRequest{
 				BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{args}}},
 				Validation:      validation,
-			}, latest)
+			}, new(latest))
 			require.NoError(t, err)
 			call := res[0].Calls[0]
 			if validation {
@@ -3200,7 +3238,7 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	simulate := func(calls ...ethapi.CallArgs) (SimulationResult, error) {
 		return api.SimulateV1(context.Background(), SimulationRequest{
 			BlockStateCalls: []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGasLimit}, Calls: calls}},
-		}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	}
 	newArgs := func(gas *hexutil.Uint64) ethapi.CallArgs {
 		return ethapi.CallArgs{From: &bank, To: &bank, Gas: gas}

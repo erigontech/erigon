@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -70,6 +71,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester/txpoolwait"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
@@ -585,8 +587,6 @@ func AddPQRegistrationContracts(genesis *types.Genesis) {
 	if genesis.Alloc == nil {
 		genesis.Alloc = types.GenesisAlloc{}
 	}
-	// The constructor stores EXCESS_PRE_FORK, which selects the fixed fee until the first system call.
-	excessPreFork := common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
 	addIfMissing := func(addr common.Address, code []byte) {
 		if _, ok := genesis.Alloc[addr]; ok {
 			return
@@ -595,11 +595,11 @@ func AddPQRegistrationContracts(genesis *types.Genesis) {
 			Balance: new(big.Int),
 			Code:    code,
 			Nonce:   1,
-			Storage: map[common.Hash]common.Hash{{}: excessPreFork},
 		}
 	}
 	addIfMissing(genesis.Config.GetBuilderPQRegistrationContract().Value(), misc.BuilderPQRegistrationRequestCode)
 	addIfMissing(genesis.Config.GetValidatorPQRegistrationContract().Value(), misc.ValidatorPQRegistrationRequestCode)
+	addIfMissing(params.LeanXMSSVerifierAddress.Value(), misc.LeanXMSSVerifierCode)
 }
 
 // New creates an ExecModuleTester. When called with no options, it uses
@@ -889,7 +889,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		cfg.Sync,
 		stagedsync.DefaultStages(
 			mock.Ctx,
-			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, false, false, 0, false, pruneMode, nil, nil),
+			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, clparams.CaplinRetention{}, pruneMode, nil, nil),
 			stagedsync.StageHeadersCfg(mock.BlockReader),
 			stagedsync.StageBodiesCfg(mock.BlockReader, blockWriter),
 			stagedsync.StageSendersCfg(mock.ChainConfig, false /* badBlockHalt */, dirs.Tmp, mock.BlockReader, readAheader),

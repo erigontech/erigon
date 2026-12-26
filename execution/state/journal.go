@@ -32,7 +32,8 @@ import (
 var journalPool = sync.Pool{
 	New: func() any {
 		return &journal{
-			dirties: make(map[accounts.Address]int),
+			dirties:   make(map[accounts.Address]int),
+			slotEpoch: 1,
 		}
 	},
 }
@@ -45,6 +46,7 @@ const (
 	kindResetObject
 	kindSelfdestruct
 	kindBalance
+	kindDeferredCredit
 	kindNonce
 	kindStorage
 	kindCode
@@ -102,6 +104,11 @@ type journal struct {
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
 
+	// slotEpoch moves on every snapshot, revert and reset. A storage or transient slot already
+	// journalled in the current epoch has an entry newer than the latest snapshot, so it needs no
+	// other entry until then.
+	slotEpoch uint64
+
 	pendingDelegations map[accounts.Address]accounts.Address
 }
 
@@ -118,6 +125,7 @@ func (j *journal) release() {
 
 func (j *journal) Reset() {
 	j.epoch++
+	j.slotEpoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
 	clear(j.dirties)
@@ -158,6 +166,7 @@ func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	clear(j.entries[snapshot:])
 	j.entries = j.entries[:snapshot]
 	j.epoch++
+	j.slotEpoch++
 }
 
 // dirty explicitly sets an address to dirty, even if the change entries would
@@ -228,6 +237,10 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 	j.dirties[account]++
 }
 
+func (j *journal) deferredCredit(account accounts.Address, prev uint256.Int) {
+	j.push(journalEntry{kind: kindDeferredCredit, account: account, value: prev})
+}
+
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
@@ -283,7 +296,7 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindPendingDelegation, kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -298,6 +311,13 @@ var ripemd = accounts.InternAddress(common.HexToAddress("00000000000000000000000
 // revert undoes the change recorded by this entry.
 func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
+	case kindDeferredCredit:
+		if je.value.IsZero() {
+			delete(s.deferredCredits, je.account)
+		} else {
+			s.deferredCredits[je.account] = je.value
+		}
+		return nil
 	case kindPendingDelegation:
 		if je.extra == nil {
 			delete(s.journal.pendingDelegations, je.account)

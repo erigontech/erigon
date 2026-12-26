@@ -505,6 +505,10 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 		RpcTxSyncMaxTimeout:     ctx.Duration(utils.RpcTxSyncMaxTimeoutFlag.Name),
 	}
 
+	gpo := ethconfig.Defaults.GPO
+	utils.SetGPO(ctx, &gpo)
+	c.GasPriceOracle = &gpo
+
 	if ctx.IsSet(utils.WSSubscribeLogsChannelSize.Name) {
 		c.WebsocketSubscribeLogsChannelSize = ctx.Int(utils.WSSubscribeLogsChannelSize.Name)
 	} else {

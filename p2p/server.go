@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -82,9 +83,11 @@ type Server struct {
 
 	// Hooks for testing. These are useful because we can inhibit
 	// the whole protocol stack.
-	newTransport func(net.Conn, *ecdsa.PublicKey) transport
-	newPeerHook  func(*Peer)
-	listenFunc   func(network, addr string) (net.Listener, error)
+	newTransport     func(net.Conn, *ecdsa.PublicKey) transport
+	newPeerHook      func(*Peer)
+	listenFunc       func(network, addr string) (net.Listener, error)
+	statsLogInterval time.Duration
+	natRefresh       time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -255,7 +258,8 @@ func (srv *Server) PeerCount() int {
 
 // AddPeer adds the given node to the static node set. When there is room in the peer set,
 // the server will connect to the node. If the connection fails for any reason, the server
-// will attempt to reconnect the peer.
+// will attempt to reconnect the peer. Adding a node again with a new endpoint makes later
+// dials use that endpoint.
 func (srv *Server) AddPeer(node *enode.Node) {
 	srv.dialsched.addStatic(node)
 }
@@ -414,6 +418,12 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
 	}
+	if srv.natRefresh == 0 {
+		srv.natRefresh = externalIPRefreshInterval
+	}
+	if srv.statsLogInterval == 0 {
+		srv.statsLogInterval = serverStatsLogInterval
+	}
 	srv.quitCtx, srv.quitFunc = context.WithCancel(ctx)
 	srv.quit = srv.quitCtx.Done()
 	srv.delpeer = make(chan peerDrop)
@@ -451,6 +461,17 @@ func (srv *Server) updateLocalNodeStaticAddrCache() {
 	srv.localnodeAddrCache.Store(&localNodeAddr)
 }
 
+func (srv *Server) updateLocalNode(update func()) bool {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+	if srv.quitCtx.Err() != nil {
+		return false
+	}
+	update()
+	srv.updateLocalNodeStaticAddrCache()
+	return true
+}
+
 func (srv *Server) setupLocalNode() error {
 	// Create the devp2p handshake.
 	pubkey := crypto.MarshalPubkey(&srv.PrivateKey.PublicKey)
@@ -486,32 +507,17 @@ func (srv *Server) setupLocalNode() error {
 		ip, _ := srv.NAT.ExternalIP()
 		srv.localnode.SetStaticIP(ip)
 		srv.updateLocalNodeStaticAddrCache()
-	case nat.STUN:
-		// STUN-discovered IPs can change while running, so keep re-resolving.
+	default:
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
-			set: func(ip net.IP) {
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
+			set: func(ip net.IP) bool {
+				return srv.updateLocalNode(func() { srv.localnode.SetStaticIP(ip) })
 			},
 			logger: srv.logger,
 		}
 		srv.loopWG.Go(func() {
 			defer dbg.LogPanic()
-			tracker.run(srv.quit, externalIPRefreshInterval)
-		})
-	default:
-		// Ask the router about the IP. This takes a while and blocks startup,
-		// do it in the background.
-		srv.loopWG.Go(func() {
-			defer dbg.LogPanic()
-			if ip, err := srv.NAT.ExternalIP(); err == nil {
-				srv.logger.Info("NAT ExternalIP resolved", "ip", ip)
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
-			} else {
-				srv.logger.Warn("NAT ExternalIP resolution has failed, try to pass a different --nat option", "err", err)
-			}
+			tracker.run(srv.quit, srv.natRefresh)
 		})
 	}
 	return nil
@@ -522,6 +528,11 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 
 	// Don't listen on UDP endpoint if DHT is disabled.
 	if srv.NoDiscovery {
+		return nil
+	}
+	// DNS-only discovery has no DHT service to own a UDP socket.
+	if !srv.DiscoveryV4 && !srv.DiscoveryV5 {
+		srv.addProtocolDialCandidates()
 		return nil
 	}
 
@@ -556,7 +567,9 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		if !realaddr.IP.IsLoopback() && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() { srv.localnode.SetFallbackUDP(int(port)) })
+				})
 			})
 		}
 	}
@@ -601,7 +614,22 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Add protocol-specific discovery sources.
+	srv.addProtocolDialCandidates()
+
+	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
+	// discv4 records carry no protocol entries, so those nodes stay unfiltered.
+	if srv.discv4 != nil {
+		srv.discmix.AddSource(srv.discv4.RandomNodes())
+	}
+	// The discv5 DHT is shared with consensus clients and other networks.
+	if srv.discv5 != nil {
+		srv.discmix.AddSource(enode.Filter(srv.discv5.RandomNodes(), srv.hasProtocolEntry))
+	}
+	return nil
+}
+
+// addProtocolDialCandidates adds protocol-specific discovery sources, once per protocol name.
+func (srv *Server) addProtocolDialCandidates() {
 	added := make(map[string]bool)
 	for _, proto := range srv.Protocols {
 		if proto.DialCandidates != nil && !added[proto.Name] {
@@ -609,20 +637,16 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 			added[proto.Name] = true
 		}
 	}
+}
 
-	// Set up default non-protocol-specific discovery feeds if no protocol
-	// has configured discovery.
-	if len(added) == 0 {
-		if srv.discv4 != nil {
-			it := srv.discv4.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
-		if srv.discv5 != nil {
-			it := srv.discv5.RandomNodes()
-			srv.discmix.AddSource(it)
+// hasProtocolEntry reports whether the node record advertises one of the server's protocols.
+func (srv *Server) hasProtocolEntry(n *enode.Node) bool {
+	for _, p := range srv.Protocols {
+		if n.Load(enr.WithEntry(p.Name, new(rlp.RawValue))) == nil {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 func (srv *Server) setupDialScheduler() {
@@ -651,7 +675,10 @@ func (srv *Server) setupDialScheduler() {
 	}
 	srv.dialsched = newDialScheduler(config, srv.discmix, srv.SetupConn, subProtocolVersion)
 	for _, n := range srv.StaticNodes {
-		srv.dialsched.addStatic(n)
+		// The first entry for a node wins.
+		if srv.dialsched.lookupStatic(n.ID()) == nil {
+			srv.dialsched.addStatic(n)
+		}
 	}
 }
 
@@ -691,7 +718,12 @@ func (srv *Server) setupListening() error {
 		if !tcp.IP.IsLoopback() && (srv.NAT != nil) && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() {
+						srv.localnode.Set(enr.TCP(port))
+						srv.localnode.Set(enr.TCP6(tcp.Port))
+					})
+				})
 			})
 		}
 	}
@@ -720,8 +752,10 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 // run is the main loop of the server.
 func (srv *Server) run() {
 	defer dbg.LogPanic()
+	var protocolVersion uint
 	if len(srv.Config.Protocols) > 0 {
-		srv.logger.Info("Started P2P networking", "version", srv.Config.Protocols[0].Version, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
+		protocolVersion = srv.Config.Protocols[0].Version
+		srv.logger.Info("Started P2P networking", "version", protocolVersion, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
 	}
 	defer srv.nodedb.Close()
 	defer srv.discmix.Close()
@@ -755,7 +789,7 @@ func (srv *Server) run() {
 		trusted[n.ID()] = true
 	}
 
-	logTimer := time.NewTicker(serverStatsLogInterval)
+	logTimer := time.NewTicker(srv.statsLogInterval)
 	defer logTimer.Stop()
 
 running:
@@ -856,7 +890,7 @@ running:
 				}()
 			}
 		case <-logTimer.C:
-			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
+			vals := []any{"protocol", protocolVersion, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
 			vals = append(vals, srv.listAndResetErrors()...)
 			srv.logger.Debug("[p2p] Server", vals...)
 		}
@@ -1188,8 +1222,8 @@ type NodeInfo struct {
 	ENR   string `json:"enr"`   // Ethereum Node Record
 	IP    string `json:"ip"`    // IP address of the node
 	Ports struct {
-		Discovery int `json:"discovery"` // UDP listening port for discovery protocol
-		Listener  int `json:"listener"`  // TCP listening port for RLPx
+		Discovery int `json:"discovery"`
+		Listener  int `json:"listener"`
 	} `json:"ports"`
 	ListenAddr string         `json:"listenAddr"`
 	Protocols  map[string]any `json:"protocols"`

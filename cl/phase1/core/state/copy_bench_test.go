@@ -88,10 +88,10 @@ func BenchmarkBeaconStateCopyInto(b *testing.B) {
 
 func BenchmarkValidatorIndexLookup(b *testing.B) {
 	state := benchmarkBeaconState(b, clparams.FuluVersion)
-	keys := [][48]byte{
-		activeValidatorWithIndex(0).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKey(),
+	keys := [][]byte{
+		activeValidatorWithIndex(0).PublicKeyBytes(),
+		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKeyBytes(),
+		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKeyBytes(),
 	}
 
 	b.ReportAllocs()
@@ -132,7 +132,7 @@ func benchmarkBeaconStateWithSize(b testing.TB, version clparams.StateVersion, c
 	state.SetCurrentEpochParticipation(currentParticipation)
 	require.NoError(b, state.InitBeaconState())
 	for i := range benchmarkValidatorDelta {
-		require.NoError(b, state.AddValidator(activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
+		require.NoError(b, addValidator(state, activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
 	}
 	_, err := state.HashSSZ()
 	require.NoError(b, err)

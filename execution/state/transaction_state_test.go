@@ -426,14 +426,14 @@ func TestTransientStorage(t *testing.T) {
 		t.Fatalf("journal length mismatch: have %d, want %d", got, exp)
 	}
 	// the retrieved value should equal what was set
-	if got := state.GetTransientState(addr, key); got != *value {
+	if got := state.GetTransientState(addr, &key); got != *value {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, value)
 	}
 
 	// revert the transient state being set and then check that the
 	// value is now the empty hash
 	state.journal.revert(state, 0)
-	if got, exp := state.GetTransientState(addr, key), (uint256.Int{}); exp != got {
+	if got, exp := state.GetTransientState(addr, &key), (uint256.Int{}); exp != got {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, exp)
 	}
 }
@@ -458,7 +458,8 @@ func TestTransientStorageManySlots(t *testing.T) {
 			if i < set {
 				want = uint64(i + 1)
 			}
-			if got := state.GetTransientState(addr, key(i)); got.Uint64() != want {
+			k := key(i)
+			if got := state.GetTransientState(addr, &k); got.Uint64() != want {
 				t.Fatalf("slot %d: have %d, want %d", i, got.Uint64(), want)
 			}
 		}
@@ -466,6 +467,39 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(n)
 	state.journal.revert(state, transientScanLimit/2)
 	check(transientScanLimit / 2)
+}
+
+// A slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestTransientStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := New(nil)
+	defer state.Close()
+
+	addr := accounts.Address{}
+	key := TransientKey(*uint256.NewInt(1))
+	set := func(v uint64) { state.SetTransientState(addr, &key, uint256.NewInt(v)) }
+	get := func() uint64 { v := state.GetTransientState(addr, &key); return v.Uint64() }
+
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
 }
 
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
@@ -491,7 +525,7 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 			state.RevertToSnapshot(snapshot, nil)
 			for i := range 3 * slots {
 				key := TransientKey(*uint256.NewInt(uint64(i)))
-				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key), "slot %d", i)
+				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, &key), "slot %d", i)
 			}
 		})
 	}
@@ -508,6 +542,76 @@ func TestCloseResetsRevisions(t *testing.T) {
 	state.Close()
 	require.Empty(t, state.revisions.valid)
 	require.Zero(t, state.revisions.nextId)
+}
+
+// A storage slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	t.Cleanup(state.Close)
+	state.WithTxContext(1, 0)
+
+	addr := accounts.InternAddress([20]byte{0xe2})
+	key := accounts.InternKey([32]byte{31: 1})
+	set := func(v uint64) { require.NoError(t, state.SetState(addr, key, *uint256.NewInt(v))) }
+	get := func() uint64 {
+		v, err := state.GetState(addr, key)
+		require.NoError(t, err)
+		return v.Uint64()
+	}
+
+	first := state.PushSnapshot()
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	require.Equal(t, 3, state.journal.length())
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
+
+	state.RevertToSnapshot(first, nil)
+	require.Zero(t, get())
+	_, written := state.writes.GetStorage(addr, key)
+	require.False(t, written)
+}
+
+// A write after an inner revert is journalled again, so an outer revert restores a slot that has
+// no write between the outer and the inner snapshot.
+func TestStorageOuterRevertAfterInnerRevert(t *testing.T) {
+	t.Parallel()
+	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	t.Cleanup(state.Close)
+	state.WithTxContext(1, 0)
+
+	addr := accounts.InternAddress([20]byte{0xe3})
+	key := accounts.InternKey([32]byte{31: 1})
+	set := func(v uint64) { require.NoError(t, state.SetState(addr, key, *uint256.NewInt(v))) }
+
+	set(1)
+	outer := state.PushSnapshot()
+	inner := state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+
+	v, err := state.GetState(addr, key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64())
 }
 
 func TestCloseReleasesWrites(t *testing.T) {
@@ -1404,6 +1508,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	ts.readSelfDestructMemo(addr)
 	_, err := ts.committedAccount(addr)
 	require.NoError(t, err)
+	ts.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
 	ts.Reset()
 	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
 
@@ -1412,6 +1517,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	require.Zero(t, ts.accessList.entries())
 	require.Nil(t, ts.sdProbe)
 	require.Nil(t, ts.committedBase)
+	require.Nil(t, ts.deferredCredits)
 	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
 	require.True(t, ts.AddressInAccessList(addr))
 }
@@ -1725,15 +1831,12 @@ func TestAcquireExecHoldsTheBlocksBlockState(t *testing.T) {
 	require.Same(t, bs, ts.blockState)
 }
 
-// Close hands back everything a call collected, origin cells included, so the
-// next state takes them from the pools instead of the heap.
+// Close drops the origins a call collected.
 func TestCloseReleasesOriginCells(t *testing.T) {
 	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
 	ts.recordStorageOrigin(accounts.InternAddress([20]byte{0xc0, 0xde}), accounts.InternKey([32]byte{1}), uint256.Int{})
 	ts.Close()
-	if !ts.origins.IsEmpty() {
-		t.Fatal("Close kept the origin cells")
-	}
+	require.Empty(t, ts.origins.slots, "Close kept the origins")
 }
 
 // A versioned state hands a finished tx to a StateWriter: the touched empty account is removed.
@@ -1882,6 +1985,48 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(5), got.storage[c][slot], "the new storage survives the account write")
 }
 
+func TestFinalizedWritesKeepsStorageForDeferredCreditAfterSpeculativeDestruct(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	sender := accounts.InternAddress(common.HexToAddress("0x01"))
+	coinbase := accounts.InternAddress(common.HexToAddress("0xcb"))
+	slot := accounts.InternKey(common.HexToHash("0x01"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	vm := NewVersionMap(nil)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 3)
+	ts.EnableDeferredCredits(sender, coinbase)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	_, err := ts.ResolveCode(addr, true)
+	require.NoError(t, err)
+	require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(9)))
+
+	predecessor := &WriteSet{}
+	predecessor.SetSelfDestruct(addr, &VersionedWrite[bool]{
+		WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}},
+		Val:         true,
+	})
+	predecessor.SetBalance(addr, &VersionedWrite[uint256.Int]{
+		WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}, valStatus: ValueDeleted},
+	})
+	vm.FlushWrites(predecessor, false)
+
+	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsBerlin: true, IsLondon: true})
+	require.NoError(t, err)
+	_, hasSelfDestruct := writes.GetSelfDestruct(addr)
+	require.False(t, hasSelfDestruct)
+	_, hasStorage := writes.GetStorage(addr, slot)
+	require.True(t, hasStorage)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
+
+	vm.DropWrite(addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1})
+	vm.DropWrite(addr, BalancePath, accounts.NilKey, Version{TxIndex: 1})
+	require.Equal(t, VersionValid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
+}
+
 func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts := New(NewNoopReader())
 	defer ts.Close()
@@ -1892,6 +2037,33 @@ func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts.ResetReader(nil)
 	ts.SetTransientState(addr, &key, uint256.NewInt(3))
 	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
+}
+
+// The executor and the RPC calls share one pool, so a state that the executor released
+// must not defer the credits of the next call: nothing would apply them.
+func TestReleaseExecTurnsCreditDeferralOff(t *testing.T) {
+	withSlotPool(t)
+	hub := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+
+	run := AcquireExec(reader, nil, 1, 0)
+	run.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+	require.NoError(t, run.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), run.DeferredCredits()[hub])
+	ReleaseExec(run)
+
+	call := NewPooled(reader)
+	defer ReleasePooled(call)
+	require.Same(t, run, call, "the call reuses the executor's state")
+	require.NoError(t, call.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Nil(t, call.DeferredCredits())
+	balance, err := call.GetBalance(hub)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), balance)
+	require.True(t, call.hasWrite(hub, BalancePath, accounts.NilKey))
 }
 
 func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {

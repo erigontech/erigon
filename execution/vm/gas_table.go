@@ -24,8 +24,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/holiman/uint256"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/math"
@@ -321,37 +319,6 @@ func makeGasLog(n uint64) gasFunc {
 		}
 		return mdgas.MdGasCost{Execution: gas}, nil
 	}
-}
-
-// hasClaimLengthInRange reports whether a HASCLAIM length can be a claim length:
-// 2 + k + m with k and m each from 32 to 64 bytes, so 66 to 130 inclusive.
-func hasClaimLengthInRange(length *uint256.Int) bool {
-	l, overflow := length.Uint64WithOverflow()
-	if overflow {
-		return false
-	}
-	return l >= 2+2*types.MinClaimLen && l <= 2+2*types.MaxClaimLen
-}
-
-// gasHasClaim charges 3 gas per claim word plus memory expansion when length is a
-// valid claim length; an out-of-range length costs only the constant 3 gas.
-func gasHasClaim(_ *EVM, callContext *CallContext, _ mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
-	length := callContext.Stack.back(2)
-	if !hasClaimLengthInRange(length) {
-		return mdgas.MdGasCost{}, nil
-	}
-	gas, err := memoryGasCost(callContext, memorySize)
-	if err != nil {
-		return mdgas.MdGasCost{}, err
-	}
-	words, overflow := math.SafeMul(ToWordSize(length.Uint64()), params.CopyGas)
-	if overflow {
-		return mdgas.MdGasCost{}, ErrGasUintOverflow
-	}
-	if gas, overflow = math.SafeAdd(gas, words); overflow {
-		return mdgas.MdGasCost{}, ErrGasUintOverflow
-	}
-	return mdgas.MdGasCost{Execution: gas}, nil
 }
 
 func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
@@ -917,4 +884,13 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 		evm.TransactionState().AddRefund(params.SelfdestructRefundGas)
 	}
 	return gas, nil
+}
+
+// gasHasClaim charges 3 gas per word of a claim-sized slice plus memory
+// expansion. Other lengths cost only the constant 3 gas.
+func gasHasClaim(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	if _, ok := hasClaimLength(callContext.Stack.back(2)); !ok {
+		return mdgas.MdGasCost{}, nil
+	}
+	return gasCallDataCopy(evm, callContext, scopeGas, memorySize)
 }

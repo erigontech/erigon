@@ -76,28 +76,8 @@ func stMul(_ uint64, scope *CallContext) string {
 
 func opDiv(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	x, y := scope.Stack.pop1Peek1()
-	if y[0]&(y[0]-1) == 0 {
-		if n, ok := log2Exact(y); ok {
-			y.Rsh(x, n)
-			return pc, nil, nil
-		}
-	}
 	y.Div(x, y)
 	return pc, nil, nil
-}
-
-// log2Exact returns n and true when y == 2^n. Contracts compiled before SHR
-// divide by 2^n, and uint256.Div runs the full long division for them.
-func log2Exact(y *uint256.Int) (uint, bool) {
-	switch {
-	case y[3] != 0:
-		return 192 + uint(bits.TrailingZeros64(y[3])), y[0]|y[1]|y[2]|y[3]&(y[3]-1) == 0
-	case y[2] != 0:
-		return 128 + uint(bits.TrailingZeros64(y[2])), y[0]|y[1]|y[2]&(y[2]-1) == 0
-	case y[1] != 0:
-		return 64 + uint(bits.TrailingZeros64(y[1])), y[0]|y[1]&(y[1]-1) == 0
-	}
-	return uint(bits.TrailingZeros64(y[0])), y[0] != 0 && y[0]&(y[0]-1) == 0
 }
 
 func stDiv(_ uint64, scope *CallContext) string {
@@ -236,8 +216,23 @@ func expOdd(z, b, e *uint256.Int) {
 }
 
 func opSignExtend(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	back, num := scope.Stack.pop1Peek1()
-	num.ExtendSign(num, back)
+	back, x := scope.Stack.pop1Peek1()
+	// uint256.ExtendSign in place: run's case holds the whole body, with no call and no copy of x onto itself.
+	if back.LtUint64(31) {
+		word, shift := back[0]>>3, (back[0]&7)<<3
+		w := x[word&3]
+		sext := uint64(int64(int8(w>>shift))) << shift
+		x[word&3] = sext | w&^(math.MaxUint64<<shift)
+		fill := uint64(int64(sext) >> 63)
+		switch word {
+		case 0:
+			x[1], x[2], x[3] = fill, fill, fill
+		case 1:
+			x[2], x[3] = fill, fill
+		case 2:
+			x[3] = fill
+		}
+	}
 	return pc, nil, nil
 }
 
@@ -399,6 +394,12 @@ func opMulmod(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		return pc, nil, nil
 	}
 	if *z != scope.mulmodModulus {
+		// mulDiv takes the high half of a product modulo 2^256-1: MulMod reduces it with one fold,
+		// and the reciprocal cache keeps the modulus the contract divides by.
+		if z[0]&z[1]&z[2]&z[3] == math.MaxUint64 {
+			z.MulMod(x, y, z)
+			return pc, nil, nil
+		}
 		if x.IsZero() || y.IsZero() {
 			z.Clear()
 			return pc, nil, nil
@@ -420,9 +421,18 @@ func stMulmod(_ uint64, scope *CallContext) string {
 func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Lsh in place for a shift within a word, from the top word: run's case holds the body, with no
+		// call and no copy of value onto itself.
+		n := shift[0] & 63
+		value[3] = value[3]<<n | value[2]>>1>>(63-n)
+		value[2] = value[2]<<n | value[1]>>1>>(63-n)
+		value[1] = value[1]<<n | value[0]>>1>>(63-n)
+		value[0] <<= n
+	case shift.LtUint64(256):
 		value.Lsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil
@@ -434,9 +444,17 @@ func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 func opSHR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Rsh in place for a shift within a word, as in opSHL, from word 0.
+		n := shift[0] & 63
+		value[0] = value[0]>>n | value[1]<<1<<(63-n)
+		value[1] = value[1]>>n | value[2]<<1<<(63-n)
+		value[2] = value[2]>>n | value[3]<<1<<(63-n)
+		value[3] >>= n
+	case shift.LtUint64(256):
 		value.Rsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil
@@ -463,11 +481,14 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
-	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
-
-	hash := crypto.Keccak256Hash(data)
-	size.SetBytes(hash[:])
+	keccakWord(size, scope.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 	return pc, nil, nil
+}
+
+// keccakWord sets z to the Keccak-256 hash of data.
+func keccakWord(z *uint256.Int, data []byte) {
+	hash := crypto.Keccak256Hash(data)
+	z.SetBytes32(hash[:])
 }
 
 func (ctx *CallContext) addressWord(index addressWordIndex, address accounts.Address) *uint256.Int {
@@ -1428,26 +1449,44 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
 // outputBuffer returns where the output of a frame at depth goes, or nil for a fresh copy.
-// Tracers that see outputs may keep them, and a buffer that outgrows the cap is not kept.
+// Tracers that see outputs may keep them, and a nested output above the cap is not kept.
 // maxKeptCallOutput bounds each per-depth output buffer; an EVM keeps one per depth, up to 16.
 const maxKeptCallOutput = uint64(256 * datasize.KB)
 
 func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
+	if t := evm.config.Tracer; t.HasExitHook() || t.HasOpcodeHook() {
+		return nil
+	}
 	if depth == 1 {
 		return evm.txOutput
 	}
-	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+// reusesOutput reports whether the output of a nested frame at depth may live in memory the EVM
+// reuses after the caller's next call. Tracers that see outputs may keep them.
+func (evm *EVM) reusesOutput(depth int) bool {
+	t := evm.config.Tracer
+	return depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook()
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

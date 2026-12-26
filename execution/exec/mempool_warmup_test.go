@@ -24,9 +24,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -120,34 +121,38 @@ func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 }
 
 func TestMempoolWarmupRunsLateTransactions(t *testing.T) {
-	first := common.Address{18: 1}
-	late := common.Address{18: 2}
-	output, stateCache := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
-		switch round {
-		case 1:
-			return types.Transactions{txn(0, first)}
-		case 2:
-			return types.Transactions{txn(1, late)}
-		default:
-			return nil
-		}
+	synctest.Test(t, func(t *testing.T) {
+		first := common.Address{18: 1}
+		late := common.Address{18: 2}
+		output, stateCache := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
+			switch round {
+			case 1:
+				return types.Transactions{txn(0, first)}
+			case 2:
+				return types.Transactions{txn(1, late)}
+			default:
+				return nil
+			}
+		})
+		_, warmed := stateCache.View(nil).Get(kv.AccountsDomain, late[:])
+		require.True(t, warmed, "transaction added after round one should warm its recipient")
+		require.Contains(t, output, "txs=2")
 	})
-	_, warmed := stateCache.View(nil).Get(kv.AccountsDomain, late[:])
-	require.True(t, warmed, "transaction added after round one should warm its recipient")
-	require.Contains(t, output, "txs=2")
 }
 
 func TestMempoolWarmupRunsHashOncePerHead(t *testing.T) {
-	to := common.Address{18: 1}
-	output, _ := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
-		if round <= 2 {
-			return types.Transactions{txn(0, to)}
-		}
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		to := common.Address{18: 1}
+		output, _ := runMempoolWarmupTest(t, func(round int, txn func(uint64, common.Address) types.Transaction) types.Transactions {
+			if round <= 2 {
+				return types.Transactions{txn(0, to)}
+			}
+			return nil
+		})
+		require.Contains(t, output, "rounds=3", "the provider should run again on the same head")
+		require.Contains(t, output, "txs=1 ", "only one execution should count for a repeated hash")
+		require.Contains(t, output, "accounts=3 ", "a repeated hash should not repeat account reads")
 	})
-	require.Contains(t, output, "rounds=3", "the provider should run again on the same head")
-	require.Contains(t, output, "txs=1 ", "only one execution should count for a repeated hash")
-	require.Contains(t, output, "accounts=3 ", "a repeated hash should not repeat account reads")
 }
 
 func TestMempoolWarmupStopsAtHeadCap(t *testing.T) {
@@ -816,42 +821,44 @@ func TestMempoolWarmupRetriesAfterHeadReadError(t *testing.T) {
 }
 
 func TestMempoolWarmupRetriesCommitmentRead(t *testing.T) {
-	db, head, txn, _, storageNode := newMempoolV3Contract(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	readErr := errors.New("temporary commitment read error")
-	var storageRead bool
-	var failedReads int
-	tracked := &mempoolWarmupReadDB{
-		TemporalRoDB: db,
-		domain:       kv.CommitmentDomain,
-		readErr:      readErr,
-	}
-	tracked.onRead = func(key []byte, _ kv.GetLatestOptions) {
-		if tracked.readErr != nil {
-			failedReads++
-			return
+	synctest.Test(t, func(t *testing.T) {
+		db, head, txn, _, storageNode := newMempoolV3Contract(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		readErr := errors.New("temporary commitment read error")
+		var storageRead bool
+		var failedReads int
+		tracked := &mempoolWarmupReadDB{
+			TemporalRoDB: db,
+			domain:       kv.CommitmentDomain,
+			readErr:      readErr,
 		}
-		storageRead = storageRead || bytes.Equal(storageNode, key)
-	}
-	rounds := 0
-	NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(_ context.Context, _ common.Hash, _, _ uint64, _ int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
-		rounds++
-		if rounds == 2 {
-			tracked.readErr = nil
+		tracked.onRead = func(key []byte, _ kv.GetLatestOptions) {
+			if tracked.readErr != nil {
+				failedReads++
+				return
+			}
+			storageRead = storageRead || bytes.Equal(storageNode, key)
 		}
-		if rounds == 3 {
-			cancel()
-			return nil, nil
-		}
-		if seen.Contains(txn.Hash()) {
-			return nil, nil
-		}
-		return types.Transactions{txn}, nil
-	}, log.New())
-	require.Equal(t, 3, rounds)
-	require.Positive(t, failedReads)
-	require.True(t, storageRead, "the round after a temporary commitment read error must reach the storage branch")
+		rounds := 0
+		NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), func(_ context.Context, _ common.Hash, _, _ uint64, _ int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			if rounds == 2 {
+				tracked.readErr = nil
+			}
+			if rounds == 3 {
+				cancel()
+				return nil, nil
+			}
+			if seen.Contains(txn.Hash()) {
+				return nil, nil
+			}
+			return types.Transactions{txn}, nil
+		}, log.New())
+		require.Equal(t, 3, rounds)
+		require.Positive(t, failedReads)
+		require.True(t, storageRead, "the round after a temporary commitment read error must reach the storage branch")
+	})
 }
 
 func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {

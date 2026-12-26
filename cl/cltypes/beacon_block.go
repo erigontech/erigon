@@ -411,20 +411,6 @@ func (b *BeaconBody) resetGloasProgressiveLists() {
 	b.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
 }
 
-// resetPreGloasLists drops the fields whose type changes at Gloas so ensureNilFields recreates them for b.Version.
-func (b *BeaconBody) resetPreGloasLists() {
-	b.ProposerSlashings = nil
-	b.AttesterSlashings = nil
-	b.Attestations = nil
-	b.Deposits = nil
-	b.VoluntaryExits = nil
-	b.ExecutionChanges = nil
-	b.PayloadAttestations = nil
-	b.SignedExecutionPayloadBid = nil
-	b.ParentExecutionRequests = nil
-	b.ensureNilFields()
-}
-
 // ensureNilFields initializes any nil fields that must be present for SSZ encoding,
 // hashing, and size computation. It is idempotent and safe to call multiple times.
 func (b *BeaconBody) ensureNilFields() {
@@ -551,27 +537,26 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
-	previousVersion := b.Version
-	b.Version = clparams.StateVersion(version)
-	if len(buf) < b.sszSize(false) {
-		b.Version = previousVersion
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unsupported beacon body consensus version %d", version)
+	}
+	body := b
+	if v := clparams.StateVersion(version); v != b.Version {
+		body = &BeaconBody{Version: v, beaconCfg: b.beaconCfg, rootCache: new(atomic.Pointer[beaconBodyRootCacheEntry])}
+	}
+	if len(buf) < body.sszSize(false) {
 		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
 	}
-	if b.Version >= clparams.GloasVersion {
-		b.resetGloasProgressiveLists()
-	} else if previousVersion >= clparams.GloasVersion {
-		b.resetPreGloasLists()
-	}
-	if b.Version.IsHezeLineage() {
-		b.Eth1Data = &Eth1Data{}
-	}
-
-	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
-	if b.Version < clparams.GloasVersion {
+	switch {
+	case body != b:
+		*b = *body
+	case b.Version < clparams.GloasVersion:
 		b.ExecutionPayload = NewEth1Block(b.Version, b.beaconCfg)
-	}
-	// [New in Gloas:EIP7732] Initialize GLOAS fields for decoding
-	if b.Version >= clparams.GloasVersion {
+	default:
+		b.resetGloasProgressiveLists()
+		if b.Version.IsHezeLineage() {
+			b.Eth1Data = &Eth1Data{}
+		}
 		b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 			Message: &ExecutionPayloadBid{
 				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
@@ -867,6 +852,9 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
 	}
+	if body.Version < clparams.ElectraVersion {
+		body.ExecutionRequests = nil
+	}
 	b = &body
 	type plain BeaconBody
 	if !b.Version.IsHezeLineage() {
@@ -1009,12 +997,10 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}); err != nil {
 		return err
 	}
-	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
-		if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
-			return att.ValidateForConfig(b.beaconCfg, b.Version)
-		}); err != nil {
-			return err
-		}
+	if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
+		return att.ValidateForConfig(b.beaconCfg, b.Version)
+	}); err != nil {
+		return err
 	}
 
 	b.RandaoReveal = tmp.RandaoReveal

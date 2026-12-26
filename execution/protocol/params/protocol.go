@@ -42,10 +42,10 @@ const (
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
 	FrameIntrinsicGas uint64 = 12_000
-	FrameOverheadGas  uint64 = 475
-	// EIP-8141 signature floor: a protocol verifier's proof bytes are priced below
-	// FLOOR_GAS_PER_BYTE (provisional until EIP-8288 aggregates signatures).
-	SignatureFloorGasPerByte uint64 = 48
+	// A protocol verifier accepts only a valid proof of one fixed length, so its
+	// proof cannot carry arbitrary data and pays a lower floor than other bytes.
+	FrameProofFloorGasPerByte uint64 = 48
+	FrameOverheadGas          uint64 = 475
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.
@@ -310,15 +310,20 @@ var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
 )
 
-// EIP-8483 - The validator and builder PQ registration addresses. They are
-// provisional: the EIP-7997 factory deploys the current init code there, so
-// they change with it.
+// EIP-8483 - The validator and builder PQ registration addresses, deployed
+// through the EIP-7997 CREATE2 factory.
 var ValidatorPQRegistrationAddress = accounts.InternAddress(
-	common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
+	common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483"),
 )
 
 var BuilderPQRegistrationAddress = accounts.InternAddress(
-	common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
+	common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483"),
+)
+
+// EIP-8483 - The leanXMSS verifier the registration contracts call. Their
+// bytecode hardcodes this address.
+var LeanXMSSVerifierAddress = accounts.InternAddress(
+	common.HexToAddress("0x0435CdB9d078c10dD7bf49838f916C1A260c8483"),
 )
 
 // See EIP-7840: Add blob schedule to EL config files

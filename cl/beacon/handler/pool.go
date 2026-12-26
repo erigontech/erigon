@@ -25,7 +25,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -39,7 +38,6 @@ import (
 	networkgossip "github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
-	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -192,25 +190,40 @@ func (a *ApiHandler) GetEthV2BeaconPoolAttestations(w http.ResponseWriter, r *ht
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	atts := a.operationsPool.AttestationsPool.Raw()
-	if slot == nil && committeeIndex == nil {
-		return newBeaconResponse(atts), nil
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
 	}
-	ret := make([]any, 0, len(atts))
-	for i := range atts {
-		if slot != nil && atts[i].Data.Slot != *slot {
+	version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+	hasCommitteeBits := version >= clparams.ElectraVersion
+	atts := a.operationsPool.AttestationsPool.Raw()
+	ret := make([]*solid.Attestation, 0, len(atts))
+	for _, att := range atts {
+		if (att.CommitteeBits != nil) != hasCommitteeBits {
+			continue
+		}
+		if slot != nil && att.Data.Slot != *slot {
 			continue
 		}
 		if committeeIndex != nil {
-			indices := atts[i].CommitteeBits.GetOnIndices()
-			if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+			if hasCommitteeBits {
+				indices := att.CommitteeBits.GetOnIndices()
+				if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+					continue
+				}
+			} else if att.Data.CommitteeIndex != *committeeIndex {
 				continue
 			}
 		}
-		ret = append(ret, atts[i])
+		ret = append(ret, att)
 	}
 
-	return newBeaconResponse(ret), nil
+	return newBeaconResponse(ret).WithVersion(version), nil
+}
+
+func (a *ApiHandler) GetEthV2BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	version := a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch())
+	return newBeaconResponse(a.operationsPool.AttesterSlashingsPool.Raw()).WithVersion(version), nil
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *http.Request) {
@@ -485,14 +498,12 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
-		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
-		if !ok {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		req = pooled
-	} else if err != nil {
+	if a.forkchoiceStore.RejectsStandaloneAttesterSlashings() {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
+		return
+	}
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
@@ -519,18 +530,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
-	if errors.Is(err, services.ErrIgnore) {
-		pooled := a.operationsPool.ProposerSlashingsPool.Raw()
-		i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
-			return s.Header1.Header.ProposerIndex == req.Header1.Header.ProposerIndex
-		})
-		if i < 0 {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		req = pooled[i]
-	} else if err != nil {
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req); err != nil && !errors.Is(err, services.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}

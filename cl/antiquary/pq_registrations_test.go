@@ -17,6 +17,7 @@
 package antiquary
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"runtime"
@@ -72,7 +73,11 @@ func TestBeaconStatesCollectorPQRegistrationsRoundTrip(t *testing.T) {
 		},
 		dump + 3: func() { st.GetValidatorPQRegistrations().Set(0, validatorReg(5, 2)) },
 		dump + 5: func() { st.GetValidatorPQRegistrations().Append(validatorReg(7, 3)) },
-		dump + 6: func() { st.RemoveValidatorPQRegistration(5) },
+		dump + 6: func() {
+			registrations := st.GetValidatorPQRegistrations()
+			registrations.Set(0, registrations.Get(1))
+			registrations.Truncate(1)
+		},
 	}
 	hasBlock := map[uint64]bool{}
 	for _, slot := range []uint64{dump, dump + 1, dump + 2, dump + 3, dump + 5, dump + 6, 2 * dump, 2*dump + 1} {
@@ -276,47 +281,6 @@ func TestBeaconStatesCollectorPQRegistrationsWritesSmallDiffs(t *testing.T) {
 	require.Equal(t, base_encoding.PQRegistrationsRowFull, row(2 * dump)[0], "required slots always get a full row")
 }
 
-func TestBeaconStatesCollectorPQRegistrationsWritesDiffForSwapAndPopRemoval(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	collector := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
-	defer collector.close()
-
-	dump := uint64(clparams.SlotsPerDump)
-	st := state.New(cfg)
-	st.SetVersion(clparams.HezeVersion)
-	for i := range uint64(1000) {
-		require.NoError(t, st.AddValidator(solid.NewValidator(), 0))
-		r := &solid.ValidatorPQRegistration{ValidatorIndex: i}
-		copy(r.PQData[:], crypto.Keccak256(binary.BigEndian.AppendUint64(nil, i)))
-		st.GetValidatorPQRegistrations().Append(r)
-	}
-	require.NoError(t, collector.collectPQRegistrations(dump, st, true))
-	st.RemoveValidatorPQRegistration(500)
-	require.NoError(t, collector.collectPQRegistrations(dump+1, st, false))
-	wantValidators, err := st.GetValidatorPQRegistrations().HashSSZ()
-	require.NoError(t, err)
-
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	tx, err := db.BeginRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, collector.flush(context.Background(), tx))
-
-	full, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump))
-	require.NoError(t, err)
-	row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump+1))
-	require.NoError(t, err)
-	require.Equal(t, base_encoding.PQRegistrationsRowDiff, row[0])
-	require.Less(t, len(row)*100, len(full))
-
-	got := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	require.NoError(t, historical_states_reader.ReadPQRegistrations(state_accessors.GetValFnTxAndSnapshot(tx, nil), dump+1, got))
-	require.Equal(t, 999, got.Validators.Len())
-	gotValidators, err := got.Validators.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, wantValidators, gotValidators)
-}
-
 // unchangedPQRegistrationsFixture holds a Heze chain of two blocks, at slots 129 and 193, that leave one validator
 // PQ registration unchanged.
 func unchangedPQRegistrationsFixture(t *testing.T) tests.GloasFixture {
@@ -415,7 +379,7 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 
 	second := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
 	defer second.close()
-	require.NoError(t, second.seedPQRegistrationsFromState(st))
+	require.NoError(t, second.seedPQRegistrationsFromState(st, dump))
 	require.NoError(t, second.collectPQRegistrations(dump+1, st, false))
 	st.GetValidatorPQRegistrations().Set(50, &solid.ValidatorPQRegistration{ValidatorIndex: 50, PQData: common.Bytes80{0xff}})
 	require.NoError(t, second.collectPQRegistrations(dump+2, st, false))
@@ -429,6 +393,12 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 		}
 		require.Empty(t, row(dump+1), "unchanged lists after a rotation write no row")
 		require.Equal(t, base_encoding.PQRegistrationsRowDiff, row(dump + 2)[0])
+		_, firstPrevious, _, err := base_encoding.ParsePQRegistrationsRow(row(dump))
+		require.NoError(t, err)
+		require.Equal(t, base_encoding.PQRegistrationsNoPreviousRow, firstPrevious, "the first row has no previous row")
+		_, reseededPrevious, _, err := base_encoding.ParsePQRegistrationsRow(row(dump + 2))
+		require.NoError(t, err)
+		require.Equal(t, dump, reseededPrevious, "the reseeded collector links to the last row of the first collector")
 
 		getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
 		wantRoot, err := st.GetValidatorPQRegistrations().HashSSZ()
@@ -444,8 +414,9 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 	}))
 }
 
-func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
-	const restartSlot, changeSlot = 32, 33
+// builderChangeFixture returns a Heze fixture whose block at changeSlot changes a builder's PQ data, and the live
+// state after the last block.
+func builderChangeFixture(t *testing.T, changeSlot uint64) (tests.GloasFixture, *state.CachingBeaconState) {
 	fixture := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
 	fixture.Config.HezeForkEpoch = 0
 	cfg := fixture.Config
@@ -497,11 +468,50 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	require.Equal(t, 1, live.GetBuilderPQRegistrations().Len())
 
 	fixture.PreState, fixture.PostState = genesis, live
+	return fixture, live
+}
+
+func TestAntiquaryLinksPQRegistrationsRowsAcrossBatchCommit(t *testing.T) {
+	const changeSlot = 33
+	fixture, live := builderChangeFixture(t, changeSlot)
+	env := newGloasAntiquaryEnv(t, fixture)
+	a := env.newAntiquary(nil)
+	a.maxSlotsPerCommit = 8
+	require.NoError(t, a.IncrementBeaconState(context.Background(), changeSlot+1))
+
+	require.Equal(t, []uint64{fixture.PreState.Slot(), changeSlot}, tableSlots(t, env.db, kv.PQRegistrations))
+	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))
+		require.NoError(t, err)
+		_, previous, _, err := base_encoding.ParsePQRegistrationsRow(row)
+		require.NoError(t, err)
+		require.Equal(t, fixture.PreState.Slot(), previous)
+		return nil
+	}))
+	got, err := readGloasHistoricalState(t, env, nil, changeSlot)
+	require.NoError(t, err)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	liveRoot, err := live.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(liveRoot), common.Hash(gotRoot))
+}
+
+func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
+	const restartSlot, changeSlot = 32, 33
+	fixture, live := builderChangeFixture(t, changeSlot)
 	env := newGloasAntiquaryEnv(t, fixture)
 	require.NoError(t, env.newAntiquary(nil).IncrementBeaconState(context.Background(), changeSlot))
-	const marker = uint64(1)
+	// A replay from genesis rewrites the slot data at the marker slot; the restart read does not use this field.
+	const markerSlot, markerDepositIndex = uint64(1), uint64(1 << 40)
 	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
-		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(marker)))
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.NotNil(t, sd)
+		sd.Eth1DepositIndex = markerDepositIndex
+		var buf bytes.Buffer
+		require.NoError(t, sd.Serialize(&buf))
+		require.NoError(t, tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(markerSlot), buf.Bytes()))
 		return state_accessors.SetStateProcessingProgress(tx, restartSlot+10*clparams.SlotsPerDump)
 	}))
 
@@ -510,9 +520,11 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 		return state_accessors.ReadValidatorsTable(tx, restarted.validatorsTable)
 	}))
 	require.NoError(t, restarted.IncrementBeaconState(context.Background(), changeSlot+1))
-	require.NotContains(t, tableSlots(t, env.db, kv.SlotData), marker, "the antiquary replayed from genesis instead of resuming")
-
 	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.Equal(t, markerDepositIndex, sd.Eth1DepositIndex, "the antiquary replayed from genesis instead of resuming")
+
 		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))
 		require.NoError(t, err)
 		require.NotEmpty(t, row)
@@ -617,15 +629,16 @@ func TestAntiquarySeedsPQRegistrationsFromStateWithoutReadingTable(t *testing.T)
 	require.NoError(t, err)
 	enc, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
-	otherRow := append([]byte{base_encoding.PQRegistrationsRowFull}, enc.EncodeAll(payload, nil)...)
+	otherRow := append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow), enc.EncodeAll(payload, nil)...)
 	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
 		return tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slots[0]), otherRow)
 	}))
 
 	collector := newBeaconStatesCollector(a.cfg, t.TempDir(), log.New())
 	defer collector.close()
-	require.NoError(t, a.seedPQRegistrations(collector))
+	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error { return a.seedPQRegistrations(tx, collector) }))
 	want, err := pqRegistrationsRoots(a.currentState)
 	require.NoError(t, err)
 	require.Equal(t, want, collector.lastPQRoots, "a state of the Heze lineage is the baseline, the table is not read")
+	require.Equal(t, slots[len(slots)-1], collector.lastPQRowSlot, "the first new row links to the last row in the table")
 }

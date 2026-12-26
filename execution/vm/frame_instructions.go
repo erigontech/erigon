@@ -23,7 +23,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -52,9 +51,6 @@ func opTxParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 		param.Set(&tx.Fees.MaxFee)
 	case 7:
 		param.SetUint64(uint64(len(tx.BlobVersionedHashes)))
-	case 8:
-		hash := ctx.SigningHash()
-		param.SetBytes(hash[:])
 	case 9:
 		param.SetUint64(uint64(len(tx.Frames)))
 	case 10:
@@ -120,36 +116,31 @@ func opHasClaim(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) 
 	if ctx == nil {
 		return pc, nil, ErrFrameContext
 	}
-	verifier, offset, length := call.Stack.pop2Peek1()
-	found := hasClaim(ctx, &call.Memory, verifier, offset, length)
+	verifier, offset, size := call.Stack.pop2Peek1()
+	found := false
+	if n, ok := hasClaimLength(size); ok && verifier.BitLen() <= 160 {
+		slice := call.Memory.GetPtr(offset.Uint64(), n)
+		if end, ok := types.FrameClaimLength(slice); ok && uint64(end) == n {
+			claim := types.ResolveFrameClaim(slice, ctx.WideSigningHash)
+			found = ctx.HasClaim(types.FrameClaim{Verifier: common.Address(verifier.Bytes20()), Claim: string(claim)})
+		}
+	}
 	if found {
-		length.SetOne()
+		size.SetOne()
 	} else {
-		length.Clear()
+		size.Clear()
 	}
 	return pc, nil, nil
 }
 
-// hasClaim resolves the memory slice as a claim and reports whether a proof frame
-// proved it under verifier. The slice must be exactly one claim long.
-func hasClaim(ctx *state.FrameContext, mem *Memory, verifier, offset, length *uint256.Int) bool {
-	if verifier.BitLen() > 160 || !hasClaimLengthInRange(length) {
-		return false
+// hasClaimLength reports whether HASCLAIM reads memory: only lengths that
+// can hold a claim do.
+func hasClaimLength(size *uint256.Int) (uint64, bool) {
+	if !size.IsUint64() {
+		return 0, false
 	}
-	off, overflow := offset.Uint64WithOverflow()
-	if overflow {
-		return false
-	}
-	slice := mem.GetPtr(off, length.Uint64())
-	end, err := types.ClaimLength(slice)
-	if err != nil || end != int(length.Uint64()) {
-		return false
-	}
-	resolved, err := types.ResolveClaim(slice, ctx.SigHash40())
-	if err != nil {
-		return false
-	}
-	return ctx.HasClaim(common.Address(verifier.Bytes20()), resolved)
+	n := size.Uint64()
+	return n, n >= types.FrameClaimMinSize && n <= types.FrameClaimMaxSize
 }
 
 func frameDataAt(frames []types.Frame, index *uint256.Int) ([]byte, error) {

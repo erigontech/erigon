@@ -182,6 +182,7 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 				service.processScheduledBlock(t.Context(), root, job, now)
 				require.ErrorIs(t, job.lastAttempt.err, tc.interveningError)
 				processing.err = nil
+				now = now.Add(blockRetryMaxDelay)
 			}
 			select {
 			case <-indicesChanged:
@@ -208,12 +209,13 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 	}
 }
 
-func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
+func TestPendingGossipBlockLeavesHighestFinalizedToForkChoice(t *testing.T) {
 	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
+	fcu.FinalizedSlotVal = 64
 	service := api.(*blockService)
 	processing := &onBlockErrorStore{ForkChoiceStorage: fcu}
 	service.forkchoiceStore = processing
-	db := &blockDBError{RwDB: service.db, failUpdateAt: 2, updateErr: errors.New("index unavailable")}
+	db := &blockDBError{RwDB: service.db}
 	service.db = db
 	service.emitter = beaconevents.NewEventEmitter()
 	indicesChanged := service.emitter.BlockIndicesChanged()
@@ -222,10 +224,16 @@ func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
 	select {
 	case <-indicesChanged:
 	default:
-		t.Fatal("the committed block indices must notify readers even if the finalized index write fails")
+		t.Fatal("the committed block indices must notify readers")
 	}
 	require.Equal(t, int32(1), processing.calls.Load())
-	require.Equal(t, 2, db.updates)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
+	require.Equal(t, 1, db.updates)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	_, queued := service.blocksScheduledForLaterExecution.Load(root)
@@ -282,7 +290,7 @@ func TestPendingGossipWriteKeepsAcceptedBlockOnJobReuse(t *testing.T) {
 	service.db = db
 	deferred := *block
 	deferred.Signature[0] ^= 1
-	job, _ := service.scheduleBlockForLaterProcessing(&deferred, nil, false, false)
+	job := scheduleOrphan(t, service, &deferred)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
 	root, err := block.Block.HashSSZ()
@@ -362,9 +370,6 @@ func TestPublishedBlockRetainsAcceptedWriteAfterExpiry(t *testing.T) {
 			}
 		}
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
-			if err := beacon_indicies.WriteHighestFinalized(tx, processing.FinalizedSlot()); err != nil {
-				return err
-			}
 			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 		}); err != nil {
 			return &AcceptedBlockWriteError{Block: block, Err: err}
@@ -417,7 +422,7 @@ func TestBlockServiceSharesStorageBackoffAcrossPendingWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := &blockWriteOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
 		db.failing.Store(true)
-		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 		var roots [][32]byte
 		for slot := uint64(1); slot <= 8; slot++ {
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
@@ -476,7 +481,7 @@ func TestBlockServiceExpiresJobsDuringStorageFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := &blockWriteOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
 		db.failing.Store(true)
-		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 		handles := make(map[[32]byte]PublishedBlockJob)
 		for slot := uint64(1); slot <= 8; slot++ {
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
@@ -527,7 +532,7 @@ func TestPublishedBlockJobBacksOffExecutionFailures(t *testing.T) {
 		{name: "interleaved with missing segment", interveningError: forkchoice.ErrMissingSegment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
@@ -577,7 +582,7 @@ func TestPublishedBlockJobUpgradeResetsExecutionBackoff(t *testing.T) {
 			require.NoError(t, err)
 			fcu := mock_services.NewForkChoiceStorageMock(t)
 			fcu.OnBlockErr = forkchoice.ErrNewPayloadNoStatus
-			service := &blockService{db: mdbxtest.NewTestDB(t, dbcfg.ChainDB), forkchoiceStore: fcu}
+			service := &blockService{db: mdbxtest.NewTestDB(t, dbcfg.ChainDB), forkchoiceStore: fcu, gossipImportTimeout: time.Minute}
 			if previousStore == "block-only" {
 				service.ScheduleBlockForLaterProcessing(block)
 			} else {
@@ -612,7 +617,7 @@ func TestPublishedBlockJobUpgradeResetsExecutionBackoff(t *testing.T) {
 }
 
 func TestPublishedBlockJobBackoffDoesNotExtendExpiry(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -928,6 +933,49 @@ func TestPublishedBlockWakeOverflowFallsBackToTicker(t *testing.T) {
 		for _, handle := range handles {
 			require.NoError(t, handle.Wait(t.Context()))
 		}
+	})
+}
+
+type readOutageDB struct {
+	kv.RwDB
+	failing  atomic.Bool
+	attempts atomic.Int32
+}
+
+func (db *readOutageDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	db.attempts.Add(1)
+	if db.failing.Load() {
+		return errors.New("database unavailable")
+	}
+	return db.RwDB.View(ctx, f)
+}
+
+func TestStorageBackoffGrowsOncePerOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &readOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+		db.failing.Store(true)
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
+		for slot := uint64(1); slot <= maxConcurrentGossipBlockImports; slot++ {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+			block.Block.Slot = slot
+			service.scheduleBlockForLaterProcessing(block, nil, true, false)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go service.loop(ctx)
+		synctest.Wait()
+		time.Sleep(blockJobsIntervalTick)
+		synctest.Wait()
+		first := db.attempts.Load()
+		start := time.Now()
+		db.failing.Store(false)
+		for db.attempts.Load() == first && time.Since(start) < 10*time.Second {
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+		}
+		elapsed := time.Since(start)
+		require.GreaterOrEqual(t, elapsed, blockRetryInitialDelay)
+		require.LessOrEqual(t, elapsed, blockRetryInitialDelay+blockJobsIntervalTick)
 	})
 }
 
@@ -1249,7 +1297,7 @@ func TestGossipQueueLimitCountsOnlyGossipBlocks(t *testing.T) {
 func TestEvictingGossipBlockThatLeftTheQueueFreesItsPlace(t *testing.T) {
 	service := newWakeTestService(t)
 	block, root := wakeTestBlock(t, 1)
-	job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+	job := scheduleOrphan(t, service, block)
 	service.ScheduleBlockForLaterProcessing(block)
 
 	require.True(t, service.evictGossipBlock(root, job), "a block reused outside the gossip queue no longer takes a place")
@@ -1267,7 +1315,7 @@ func TestEvictingGossipBlockThatChangedAfterTheScanKeepsIt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			service := newWakeTestService(t)
 			block, root := wakeTestBlock(t, 1)
-			job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+			job := scheduleOrphan(t, service, block)
 			tc.change(job)
 
 			require.False(t, service.evictGossipBlock(root, job))
@@ -1285,7 +1333,7 @@ func TestEvictingOldestGossipBlockTriesTheNextCandidate(t *testing.T) {
 		block := signOrphan(template.Block.Slot, proposer, 0)
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
-		job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+		job := scheduleOrphan(t, service, block)
 		blocks = append(blocks, block)
 		candidates = append(candidates, gossipEvictionCandidate{key: root, job: job, sequence: job.scheduleSequence})
 	}
@@ -1320,6 +1368,37 @@ func TestAuthenticatedGossipBlockWaitingForColumnsKeepsItsPlace(t *testing.T) {
 	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, expected))
 	require.True(t, isScheduled(t, service, expected))
 	require.True(t, isScheduled(t, service, child), "a block whose proposer processing confirmed must not give its place")
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+}
+
+func TestAuthenticatedGossipBlockThatCannotBeImportedGivesItsPlace(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, child, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+	slot := child.Block.Slot
+	fcu := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	root, job := parkUnknownParentBlock(t, service, child, fcu, true)
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.True(t, job.prioritized)
+	fcu.PayloadStatusByRootMap[child.Block.ParentRoot] = execution_client.PayloadStatusInvalidated
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.False(t, job.prioritized, "a block that cannot be imported must lose its priority")
+	service.db = &blockDBError{RwDB: service.db, viewErr: errors.New("database unavailable")}
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
+	require.False(t, job.terminal)
+	require.False(t, job.prioritized, "processing must not give priority to a block that cannot be imported")
+
+	for i := range maxQueuedGossipBlocks - 1 {
+		block := signOrphan(slot, uint64(1+i/maxQueuedGossipBlocksPerProposer), byte(i%maxQueuedGossipBlocksPerProposer))
+		requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, block))
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	expect(slot+1, proposers+1)
+	expected := signOrphan(slot+1, proposers+1, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, expected))
+	require.True(t, isScheduled(t, service, expected))
+	require.False(t, isScheduled(t, service, child), "a block that cannot be imported must give its place")
 	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
 }
 
@@ -1376,17 +1455,19 @@ func TestEvictingGossipBlockThatProcessingRemovedFreesItsPlace(t *testing.T) {
 func TestRepeatedGossipBlockTakesTheNewProposerCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
-		check                     proposerCheck
+		first, check              proposerCheck
 		prioritized, cannotImport bool
 	}{
 		{name: "unchecked", check: proposerUnchecked},
 		{name: "confirmed", check: proposerConfirmed, prioritized: true},
 		{name: "cannot import", check: proposerCannotImport, cannotImport: true},
+		{name: "confirmed, then cannot import", first: proposerConfirmed, check: proposerCannotImport, cannotImport: true},
+		{name: "cannot import, then confirmed", first: proposerCannotImport, check: proposerConfirmed, cannotImport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := newWakeTestService(t)
 			block, _ := wakeTestBlock(t, 1)
-			service.queueGossipBlock(block, proposerUnchecked)
+			service.queueGossipBlock(block, tc.first)
 			service.queueGossipBlock(block, tc.check)
 
 			job := gossipJob(t, service, block)
@@ -1645,4 +1726,191 @@ func TestPreFuluHeadStateGivesNoLookaheadPriority(t *testing.T) {
 			require.Equal(t, !tc.evicts, isScheduled(t, service, queued[0]))
 		})
 	}
+}
+
+func TestFullGossipQueueKeepsRetryOfValidatedBlock(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+	slot := template.Block.Slot
+	// A validated block whose import failed locally is retried without the payload-import claim.
+	service.scheduleBlockForLaterProcessing(template, nil, false, true)
+	expect(slot+1, proposers+1)
+	fillGossipQueue(t, service, slot, signOrphan)
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot+1, proposers+1, 0)))
+
+	require.NotNil(t, gossipJob(t, service, template).pendingBlockWrite)
+}
+
+func scheduleOrphan(t *testing.T, service *blockService, block *cltypes.SignedBeaconBlock) *blockJob {
+	t.Helper()
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	job, _ := service.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true, false)
+	return job
+}
+
+func TestGossipRetryReleasesImportClaimItsErrorDoesNotKeep(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+
+	store.OnBlockErr = errors.New("unrelated retry error")
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.Nil(t, job.finishPayloadImport)
+	_, finish, ok := store.TryBeginPayloadPreparation(t.Context(), child.Block.Slot, child.Block.Slot+1)
+	require.True(t, ok, "a retry that failed with an error that keeps no claim must not hold the slot")
+	finish()
+
+	store.OnBlockErr = forkchoice.ErrEIP7594ColumnDataNotAvailable
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
+
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimWhenPublicationAttachesDuringFailingAttempt(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	service.forkchoiceStore = &afterOnBlockStore{
+		onBlockErrorStore: &onBlockErrorStore{ForkChoiceStorage: store, err: errors.New("unrelated retry error")},
+		after: func() {
+			service.SchedulePublishedBlockForLaterProcessing(child, func(context.Context) error { return nil })
+		},
+	}
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimAttachedDuringAttempt(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	require.Nil(t, job.finishPayloadImport)
+	service.forkchoiceStore = &afterOnBlockStore{
+		onBlockErrorStore: &onBlockErrorStore{ForkChoiceStorage: store, err: errors.New("unrelated retry error")},
+		after: func() {
+			service.scheduleBlockForLaterProcessing(child, nil, true, false)
+		},
+	}
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimOfPendingBlockWrite(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	service.scheduleBlockForLaterProcessing(child, nil, true, true)
+	service.db = &blockDBError{RwDB: service.db, viewErr: context.Canceled}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	service.processScheduledBlock(ctx, root, job, time.Now().Add(blockRetryMaxDelay))
+
+	require.ErrorIs(t, job.lastAttempt.err, context.Canceled)
+	require.NotNil(t, job.pendingBlockWrite)
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestFailingPublicationAttemptKeepsImportClaim(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	service.SchedulePublishedBlockForLaterProcessing(child, func(context.Context) error { return errors.New("publication failed") })
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "publication failed")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestStaleRetryKeepsImportClaimAndColumnWaitRefreshedDuringAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		panics bool
+	}{
+		{name: "local error"},
+		{name: "panic", panics: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, block, store, root := newAcceptFixture(t)
+			service.startGossipImport = func(f func()) { f() }
+			inner := store.onBlockErrorStore
+			inner.err = errors.New("local failure")
+			job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+			require.NotNil(t, job.finishPayloadImport)
+			service.forkchoiceStore = &afterOnBlockStore{onBlockErrorStore: inner, after: func() {
+				service.forkchoiceStore = inner
+				inner.err = forkchoice.ErrEIP7594ColumnDataNotAvailable
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+				if tc.panics {
+					panic("stale attempt panics")
+				}
+			}}
+			slot := block.Block.Slot
+
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
+
+			if tc.panics {
+				require.ErrorIs(t, job.lastAttempt.err, errGossipImportPanicked)
+			} else {
+				require.EqualError(t, job.lastAttempt.err, "local failure")
+			}
+			queued, ok := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			require.True(t, ok, "a stale attempt must not end the refreshed job")
+			require.Same(t, job, queued)
+			_, _, ok = inner.TryBeginPayloadPreparation(t.Context(), slot, slot+1)
+			require.False(t, ok, "a stale attempt must not release the claim a refresh brought")
+			require.True(t, job.waitsForColumns)
+
+			inner.err = errors.New("local failure")
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(4*blockRetryMaxDelay))
+
+			_, finish, ok := inner.TryBeginPayloadPreparation(t.Context(), slot, slot+1)
+			require.True(t, ok, "a failed retry with no refresh must release its claim")
+			finish()
+			require.False(t, job.waitsForColumns)
+		})
+	}
+}
+
+func TestLoopRunsReadyImportWhileOlderPendingWritesKeepFailing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, block, store, root := newAcceptFixture(t)
+		db := &blockWriteOutageDB{RwDB: service.db}
+		db.failing.Store(true)
+		service.db = db
+		service.forkchoiceStore = store.onBlockErrorStore
+		for i := range 18 {
+			pending := copyBlockWithStateRoot(t, service, block, common.Hash{byte(i + 1)})
+			service.scheduleBlockForLaterProcessing(pending, nil, false, true)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go service.loop(ctx)
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+
+		service.scheduleBlockForLaterProcessing(block, nil, true, false)
+		time.Sleep(blockJobExpiry)
+		synctest.Wait()
+		db.failing.Store(false)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		require.Positive(t, store.onBlockErrorStore.calls.Load(), "older pending writes must not keep a ready import from running")
+		require.True(t, blockPersisted(t, service, root))
+	})
 }

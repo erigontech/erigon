@@ -17,7 +17,6 @@
 package solid
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/clonable"
@@ -38,7 +37,7 @@ func NewUint64VectorSSZ(size int) Uint64VectorSSZ {
 }
 
 func (arr uint64VectorSSZ) MarshalJSON() ([]byte, error) {
-	return json.Marshal(arr.u)
+	return arr.u.MarshalJSON()
 }
 
 func (arr *uint64VectorSSZ) UnmarshalJSON(buf []byte) error {

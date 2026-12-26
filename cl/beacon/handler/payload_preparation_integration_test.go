@@ -754,12 +754,13 @@ func newPreparationCollectionFixture(t *testing.T, path preparationCollectionPat
 	cfg.InitializeForkSchedule()
 	handler.beaconChainCfg = &cfg
 	headState := state.New(&cfg)
-	require.NoError(t, initialState.CopyInto(headState))
-	if cfg.FuluForkEpoch == currentEpoch {
-		require.NoError(t, headState.UpgradeToFulu())
-	}
-	if cfg.GloasForkEpoch == currentEpoch {
-		require.NoError(t, headState.UpgradeToGloas())
+	switch currentEpoch {
+	case cfg.GloasForkEpoch:
+		copyUpgradedFixture(t, gloasPreparationState, headState)
+	case cfg.FuluForkEpoch:
+		copyUpgradedFixture(t, fuluPreparationState, headState)
+	default:
+		require.NoError(t, initialState.CopyInto(headState))
 	}
 	if path.advanceToEpochEnd {
 		require.NoError(t, transition.DefaultMachine.ProcessSlots(headState, (currentEpoch+1)*cfg.SlotsPerEpoch-1))

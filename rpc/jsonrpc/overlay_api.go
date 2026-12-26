@@ -554,7 +554,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 }
 
 func getBeginEnd(ctx context.Context, tx kv.Tx, api *OverlayAPIImpl, crit filters.FilterCriteria) (uint64, uint64, error) {
-	begin, end, err := api.resolveLogsRange(ctx, tx, crit, false)
+	begin, end, _, err := api.resolveLogsRange(ctx, tx, crit, false)
 	if err != nil {
 		return 0, 0, err
 	}

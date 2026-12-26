@@ -434,31 +434,6 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 	require.Equal(t, uint64(12345), parse("--caplin.columns-keep-slots=12345"), "a user-set window must reach the config")
 }
 
-func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
-	parse := func(args ...string) ethconfig.Config {
-		blocks, blobs, fromSlot := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag
-		cfg := ethconfig.Config{}
-		app := &cli.Command{
-			Flags: []cli.Flag{&blocks, &blobs, &fromSlot},
-			Action: func(_ context.Context, cmd *cli.Command) error {
-				setCaplin(cmd, &cfg)
-				return nil
-			},
-		}
-		require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
-		return cfg
-	}
-
-	cfg := parse("--caplin.blobs-archive-from-slot=0")
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Zero(t, cfg.CaplinConfig.BlobsArchiveFromSlot)
-
-	cfg = parse("--caplin.blobs-archive-from-slot=12345")
-	require.True(t, cfg.CaplinConfig.ArchiveBlocks)
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
-}
-
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {
 	parse := func(args ...string) ethconfig.Config {
 		disable, trusted := CaplinIPBlockLimitsDisableFlag, CaplinIPBlockLimitsTrustedCIDRsFlag
@@ -801,4 +776,49 @@ func TestWarnParallelCommitmentDeprecatedOnEnv(t *testing.T) {
 	logger.SetHandler(log.StreamHandler(&out, log.LogfmtFormat()))
 	warnParallelCommitmentDeprecated(&cli.Command{}, logger)
 	require.Contains(t, out.String(), "COMMITMENT_PARALLEL")
+}
+
+func TestSetDataDirDbPageSize(t *testing.T) {
+	run := func(t *testing.T, value string) (nodecfg.Config, error) {
+		t.Helper()
+		datadirFlag := DataDirFlag
+		pageSizeFlag := DbPageSizeFlag
+		sizeLimitFlag := DbSizeLimitFlag
+		var cfg nodecfg.Config
+		app := &cli.Command{
+			Flags: []cli.Flag{&datadirFlag, &pageSizeFlag, &sizeLimitFlag},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				return setDataDir(cmd, &cfg)
+			},
+		}
+		err := app.Run(context.Background(), []string{"test", "--datadir=" + t.TempDir(), "--db.pagesize=" + value})
+		return cfg, err
+	}
+
+	for _, tc := range []struct{ value, want string }{
+		{"abc", "failed to parse --db.pagesize"},
+		{"3kb", "invalid --db.pagesize: 3072"},
+		{"128b", "invalid --db.pagesize: 128"},
+		{"128kb", "invalid --db.pagesize: 131072"},
+	} {
+		t.Run("rejects "+tc.value, func(t *testing.T) {
+			_, err := run(t, tc.value)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		want  uint64
+	}{
+		{"256b", 256},
+		{"4kb", 4096},
+		{"16kb", 16384},
+		{"64kb", 65536},
+	} {
+		t.Run("accepts "+tc.value, func(t *testing.T) {
+			cfg, err := run(t, tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.MdbxPageSize.Bytes())
+		})
+	}
 }

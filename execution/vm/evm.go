@@ -20,6 +20,7 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -72,6 +73,10 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !delegated {
 		return code, nil
 	}
+	if evm.depth == 0 && evm.FrameContext != nil && bytes.Equal(code.Bytes, types.FrameKeyedAccountCode) {
+		// A frame at a keyed account runs the default code: nothing is loaded from the delegate.
+		return accounts.EmptyCode, nil
+	}
 	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
 		evm.intraBlockState.MarkAddressAccess(target, false)
@@ -80,15 +85,28 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	return evm.intraBlockState.ResolveCode(target, false)
 }
 
-// runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
+// runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
+// callee frame would use. At the top level only identity does: the input there can be the previous
+// transaction's output in that buffer, and only the copy of identity is safe when output and input overlap.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
+	_, identity := p.(*dataCopy)
+	var appender outputAppender
+	if !identity && evm.depth > 0 {
+		if _, stateful := p.(StatefulPrecompiledContract); !stateful {
+			appender, _ = p.(outputAppender)
+		}
+	}
+	if identity && len(input) == 0 || !identity && appender == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
-	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
+	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
+	if identity {
+		size = uint64(len(input))
+	}
+	buf := evm.outputBuffer(evm.depth+1, size)
 	if buf == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
@@ -101,8 +119,24 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	*buf = append((*buf)[:0], input...)
-	return slices.Clip(*buf), remaining, nil
+	if identity {
+		*buf = append((*buf)[:0], input...)
+		return slices.Clip(*buf), remaining, nil
+	}
+	out, err := appender.RunAppend((*buf)[:0], input)
+	if err == nil && uint64(len(out)) <= maxKeptCallOutput {
+		*buf = out
+	}
+	return slices.Clip(out), remaining, err
+}
+
+// callOutputs holds the outputs of nested calls. Only the caller reads an output, and
+// only until its next call.
+type callOutputs struct {
+	byDepth [16][]byte // the output of a nested call at depth, a frame or a precompile
+	// lent is the memory of a nested frame whose output was too large for byDepth and
+	// was returned without a copy; the next frame takes this memory over.
+	lent []byte
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
@@ -130,9 +164,7 @@ type EVM struct {
 	// A top-level Call or creation borrows this buffer from its transaction
 	// state for the duration of the call. Other top-level frames get a fresh copy.
 	txOutput *[]byte
-	// outputs[depth] receives the output of a nested call at depth, a frame or a
-	// precompile. Only the caller reads it, and only until its next call.
-	outputs *[16][]byte
+	outputs  *callOutputs
 
 	// chainConfig contains information about the current chain
 	chainConfig *chain.Config
@@ -148,9 +180,9 @@ type EVM struct {
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
 	callGasTemp uint64
-	// The from and to addresses of the transaction's frames, for the trace index.
-	// Nil while not recorded; a reset for a system call clears them.
-	traceFroms, traceTos map[accounts.Address]struct{}
+	// trace holds the from and to addresses of the transaction's frames, for the trace index. It is allocated
+	// once and reused: its sets are nil while the frames are not recorded, and a reset for a system call clears them.
+	trace *traceAddresses
 	// precompiles is the active set: resolved from the chain rules on reset,
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
@@ -159,7 +191,8 @@ type EVM struct {
 	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
+	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
@@ -209,21 +242,45 @@ func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 // RecordTraceAddresses records the from and to addresses of the transaction's frames
 // until TakeTraceAddresses, ResetForSystemCall or ResetBetweenBlocks.
 func (evm *EVM) RecordTraceAddresses() {
-	evm.traceFroms, evm.traceTos = map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
+	if evm.trace == nil {
+		evm.trace = &traceAddresses{}
+	}
+	*evm.trace = traceAddresses{froms: map[accounts.Address]struct{}{}, tos: map[accounts.Address]struct{}{}}
 }
 
 // TakeTraceAddresses hands over the recorded sets and stops recording.
 func (evm *EVM) TakeTraceAddresses() (froms, tos map[accounts.Address]struct{}) {
-	froms, tos = evm.traceFroms, evm.traceTos
-	evm.traceFroms, evm.traceTos = nil, nil
+	if !evm.recordsTraceAddresses() {
+		return nil, nil
+	}
+	froms, tos = evm.trace.froms, evm.trace.tos
+	evm.trace.froms, evm.trace.tos = nil, nil
 	return froms, tos
 }
 
+func (evm *EVM) recordsTraceAddresses() bool { return evm.trace != nil && evm.trace.froms != nil }
+
 // TraceFrame records a frame entry for the trace index.
 func (evm *EVM) TraceFrame(from, to accounts.Address) {
-	if evm.traceFroms != nil {
-		evm.traceFroms[from], evm.traceTos[to] = struct{}{}, struct{}{}
+	if evm.recordsTraceAddresses() {
+		addTraceAddress(evm.trace.froms, &evm.trace.recentFroms, from)
+		addTraceAddress(evm.trace.tos, &evm.trace.recentTos, to)
 	}
+}
+
+type traceAddresses struct {
+	froms, tos map[accounts.Address]struct{}
+	// recentFroms and recentTos hold the last two addresses put in each set, so calls that go back and forth
+	// between the same contracts skip the map writes. NilAddress marks an empty slot.
+	recentFroms, recentTos [2]accounts.Address
+}
+
+func addTraceAddress(set map[accounts.Address]struct{}, recent *[2]accounts.Address, a accounts.Address) {
+	if a == recent[0] || a == recent[1] {
+		return
+	}
+	set[a] = struct{}{}
+	recent[0], recent[1] = a, recent[0]
 }
 
 // ResetBetweenBlocks prepares the EVM for new work and clears cancellation.
@@ -240,7 +297,9 @@ func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtype
 	evm.intraBlockState = ts
 	evm.config = vmConfig
 	evm.chainRules = chainRules
-	evm.traceFroms, evm.traceTos = nil, nil
+	if evm.trace != nil {
+		evm.trace.froms, evm.trace.tos = nil, nil
+	}
 
 	evm.depth = 0
 	evm.returnData = nil

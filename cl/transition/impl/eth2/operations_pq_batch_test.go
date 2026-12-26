@@ -85,6 +85,7 @@ func pqBatchValidators(cfg *clparams.BeaconChainConfig) []solid.Validator {
 	return append(vals,
 		validator(6, compoundingCredentials(cfg, 0xaa), 100),
 		validator(7, blsCredentials(cfg, 0xaa), far),
+		validator(8, compoundingCredentials(cfg, 0xaa), 100_000), // active, exit initiated
 	)
 }
 
@@ -133,7 +134,7 @@ func TestBuilderPQRegistrationBatchFreesTheOverwrittenData(t *testing.T) {
 
 // referenceValidatorPQRegistration is the spec's per-request processing: a full scan of the list.
 func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState, req *solid.ValidatorPQRegistrationRequest) {
-	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey[:])
 	if !exist {
 		return
 	}
@@ -164,13 +165,13 @@ func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState,
 		}
 	} else {
 		var exist bool
-		targetIndex, exist = s.ValidatorIndexByPubkey(common.Bytes48(req.PQData[32:]))
+		targetIndex, exist = s.ValidatorIndexByPubkey(req.PQData[32:])
 		if !exist || targetIndex == validatorIndex || req.SweepThreshold != 0 {
 			return
 		}
 		target, err := s.ValidatorForValidatorIndex(int(targetIndex))
 		require.NoError(t, err)
-		if !target.Active(state.Epoch(s)) {
+		if !target.Active(state.Epoch(s)) || target.ExitEpoch() != cfg.FarFutureEpoch {
 			return
 		}
 		registered := false
@@ -272,6 +273,9 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 
 		reference := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
 		referenceBuilders := hezeStateWithBuilder(t, &cfg, pqBatchBuilders(&cfg)...)
+		// Validator 8 cannot register after its exit, so its registration is seeded.
+		reference.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 8, PQData: pqData80(9, 9), TargetIndex: 8})
+		reference.SetValidatorPQRegistrations(reference.GetValidatorPQRegistrations())
 		for range rng.Intn(10) {
 			referenceValidatorPQRegistration(t, reference, validatorRequest())
 			referenceBuilderPQRegistration(referenceBuilders, builderRequest())

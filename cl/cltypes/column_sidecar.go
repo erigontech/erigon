@@ -36,7 +36,7 @@ type DataColumnSidecar struct {
 	Index                        uint64                         `json:"index,string"` // index of the column
 	Column                       *solid.ListSSZ[*Cell]          `json:"column"`
 	KzgProofs                    *solid.ListSSZ[*KZGProof]      `json:"kzg_proofs"`
-	Slot                         uint64                         `json:"slot"`                                      // [New in Gloas:EIP7732]
+	Slot                         uint64                         `json:"slot,string"`                               // [New in Gloas:EIP7732]
 	BeaconBlockRoot              common.Hash                    `json:"beacon_block_root"`                         // [New in Gloas:EIP7732]
 	KzgCommitments               *solid.ListSSZ[*KZGCommitment] `json:"kzg_commitments,omitempty"`                 // [Removed in Gloas:EIP7732]
 	SignedBlockHeader            *SignedBeaconBlockHeader       `json:"signed_block_header,omitempty"`             // [Removed in Gloas:EIP7732]
@@ -65,6 +65,9 @@ func (d *DataColumnSidecar) Version() clparams.StateVersion {
 }
 
 func (d *DataColumnSidecar) Clone() clonable.Clonable {
+	if d == nil {
+		return &DataColumnSidecar{}
+	}
 	newSidecar := &DataColumnSidecar{
 		BlockRoot:       d.BlockRoot,
 		Slot:            d.Slot,
@@ -142,11 +145,10 @@ func (d *DataColumnSidecar) EncodingSizeSSZ() int {
 func (d *DataColumnSidecar) EncodingSizeSSZForVersion(version clparams.StateVersion) int {
 	d.tryInitWithVersion(version)
 	if version >= clparams.GloasVersion {
-		// Index (8) + Column (variable) + KzgProofs (variable) + Slot (8) + BeaconBlockRoot (32)
-		return 8 + d.Column.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() + 8 + 32
+		return 8 + 2*sszOffsetSize + d.Column.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() + 8 + 32
 	}
 	// Fulu and earlier
-	return 8 + d.Column.EncodingSizeSSZ() + d.KzgCommitments.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() +
+	return 8 + 3*sszOffsetSize + d.Column.EncodingSizeSSZ() + d.KzgCommitments.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() +
 		d.SignedBlockHeader.EncodingSizeSSZ() + d.KzgCommitmentsInclusionProof.EncodingSizeSSZ()
 }
 

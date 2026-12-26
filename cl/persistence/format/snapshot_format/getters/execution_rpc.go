@@ -106,25 +106,21 @@ func (r *ExecutionEngineReader) body(number uint64, hash common.Hash) (*cachedBo
 	return &cachedBody{transactions: bodies[0].Transactions, withdrawals: bodies[0].Withdrawals}, nil
 }
 
-func (r *ExecutionEngineReader) Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error) {
+func (r *ExecutionEngineReader) TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
 	body, err := r.body(number, hash)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return solid.NewTransactionsSSZFromTransactions(body.transactions), nil
+	return solid.NewTransactionsSSZFromTransactions(body.transactions), withdrawalsSSZ(body.withdrawals, r.beaconCfg), nil
 }
 
-func (r *ExecutionEngineReader) Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
+func withdrawalsSSZ(withdrawals []*types.Withdrawal, cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.Withdrawal] {
 	maxWithdrawals := 16
-	if r.beaconCfg != nil {
-		maxWithdrawals = int(r.beaconCfg.MaxWithdrawalsPerPayload)
-	}
-	body, err := r.body(number, hash)
-	if err != nil {
-		return nil, err
+	if cfg != nil {
+		maxWithdrawals = int(cfg.MaxWithdrawalsPerPayload)
 	}
 	ret := solid.NewStaticListSSZ[*cltypes.Withdrawal](maxWithdrawals, 44)
-	for _, w := range body.withdrawals {
+	for _, w := range withdrawals {
 		if w == nil {
 			continue
 		}
@@ -135,5 +131,5 @@ func (r *ExecutionEngineReader) Withdrawals(number uint64, hash common.Hash) (*s
 			Amount:    uint64(w.Amount),
 		})
 	}
-	return ret, nil
+	return ret
 }
