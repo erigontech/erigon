@@ -3234,9 +3234,14 @@ func TestDisconnectedPeerIsNotKeptByALateAnnouncementOrFailedSend(t *testing.T) 
 	hashLate, hashSent, peerA, gone := [32]byte{0xaa}, [32]byte{0xbb}, [64]byte{0xa}, [64]byte{0xb}
 	a.announce(t, peerA, hashSent)
 	a.announce(t, gone, hashSent)
-	a.timeoutSweep() // gone is asked for hashSent
-	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
-	a.fetch.finishRetry(fetchPeer{a.sentryClient, gone}, a.fetch.lastRetryID, hashSent[:], context.Canceled) // its retry send failed after the disconnect
+	a.sendErr = context.Canceled
+	a.onSend = func() {
+		require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
+	}
+	a.timeoutSweep()
+	a.sendErr = nil
+	require.Equal(t, [][64]byte{peerA, gone}, a.requestedFrom)
+	require.Empty(t, a.fetch.retriesOutstanding)
 
 	a.announce(t, peerA, hashLate)
 	a.announce(t, gone, hashLate) // buffered before the disconnect, handled after it
@@ -3353,4 +3358,48 @@ func TestGetPooledTransactionsReplyAcrossFlush(t *testing.T) {
 	}))
 	require.Nil(t, slot.Rlp)
 	require.Equal(t, want, recorder.reply.Data)
+}
+
+func TestAnnouncementBeforePeerReplay(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	hash := [32]byte{1}
+	from, to := [64]byte{1}, [64]byte{2}
+	a.announce(t, from, hash)
+	a.announce(t, to, hash)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	a.announce(t, to, hash)
+	a.announce(t, to, hash)
+	require.Empty(t, a.fetch.alternatesOf)
+	require.Equal(t, 1, a.fetch.replayAnnouncements)
+	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+	require.Equal(t, 1, a.fetch.alternatesOf[fetchPeer{a.sentryClient, to}])
+	a.timeoutSweep()
+	require.Equal(t, [][64]byte{from, to}, a.requestedFrom)
+}
+
+func TestPeerReplayDiscardsStaleAnnouncements(t *testing.T) {
+	for _, reason := range []string{"disconnect", "expired", "replaced"} {
+		t.Run(reason, func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			hash := [32]byte{1}
+			to := [64]byte{2}
+			peer := fetchPeer{a.sentryClient, to}
+			a.announce(t, [64]byte{1}, hash)
+			a.announce(t, to, hash)
+			a.fetch.dropSentryAlternates(a.sentryClient)
+			a.announce(t, to, hash)
+			require.Equal(t, 1, a.fetch.replayAnnouncements)
+			switch reason {
+			case "disconnect":
+				a.fetch.dropAlternate(peer)
+			case "expired":
+				*a.now = a.now.Add(disconnectedPeerMemory)
+			case "replaced":
+				a.fetch.requested.Set(hash[:], &fetchRequest{at: a.now.Add(time.Second)})
+			}
+			require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+			require.Zero(t, a.fetch.replayAnnouncements)
+			require.Empty(t, a.fetch.alternatesOf)
+		})
+	}
 }

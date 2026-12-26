@@ -58,7 +58,9 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(newPeerEventObserver(pt), withReplayConnected(ctx, pt.resetPeers))
+	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
+		newPeerEventObserver(pt), WithReplayConnected(ctx), withPeerStreamEnd(pt.resetPeers),
+	)
 	defer peerEventUnreg()
 
 	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
@@ -152,11 +154,19 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
-// Only replayed peers become eligible again. Retain one stream's sync
-// progress so a transient interruption doesn't reset every block request.
+// Only replayed peers become eligible again. A replay may itself be
+// interrupted, so keep progress up to the largest observed live set.
 func (pt *PeerTracker) resetPeers() {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
+	for id, progress := range pt.previousProgress {
+		if len(pt.peerSyncProgresses) >= len(pt.previousProgress) {
+			break
+		}
+		if _, live := pt.peerSyncProgresses[id]; !live {
+			pt.peerSyncProgresses[id] = progress
+		}
+	}
 	pt.previousProgress = pt.peerSyncProgresses
 	pt.peerSyncProgresses = make(map[PeerId]*peerSyncProgress)
 	clear(pt.peerKnownBlockAnnounces)
@@ -188,8 +198,6 @@ func (pt *PeerTracker) peerConnected(peerId *PeerId) {
 		progress := pt.previousProgress[peerIdVal]
 		if progress == nil {
 			progress = &peerSyncProgress{peerId: peerId}
-		} else {
-			delete(pt.previousProgress, peerIdVal)
 		}
 		pt.peerSyncProgresses[peerIdVal] = progress
 	}

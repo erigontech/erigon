@@ -206,11 +206,7 @@ func (pi *PeerInfo) SetEthProtocol(version uint) {
 	pi.lock.Unlock()
 }
 
-// EthProtocol returns the negotiated eth protocol version, or 0 if the eth
-// handshake hasn't completed for this peer yet. Synchronised — pi.protocol
-// is written under pi.lock by SetEthProtocol; bare reads from other
-// goroutines (handshake racing with admin_peers / SimplePeerCount / etc.)
-// would be a data race.
+// EthProtocol returns the version negotiated before the peer was published.
 func (pi *PeerInfo) EthProtocol() uint {
 	pi.lock.RLock()
 	defer pi.lock.RUnlock()

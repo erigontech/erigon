@@ -55,13 +55,14 @@ type UnregisterFunc = event.UnregisterFunc
 type RegisterOpt func(*registerOptions)
 
 func WithReplayConnected(ctx context.Context) RegisterOpt {
-	return withReplayConnected(ctx, nil)
-}
-
-func withReplayConnected(ctx context.Context, onStreamEnd func()) RegisterOpt {
 	return func(opts *registerOptions) {
 		opts.replayConnected = true
 		opts.replayConnectedCtx = ctx
+	}
+}
+
+func withPeerStreamEnd(onStreamEnd func()) RegisterOpt {
+	return func(opts *registerOptions) {
 		opts.onStreamEnd = onStreamEnd
 	}
 }

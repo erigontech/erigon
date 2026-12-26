@@ -1915,12 +1915,8 @@ func TestPeerEventsOverflowDuringReplay(t *testing.T) {
 		}
 		store.mu.Unlock()
 		synctest.Wait()
-		select {
-		case err := <-done:
-			require.Equal(t, codes.ResourceExhausted, status.Code(err))
-		default:
-			t.Fatal("overflow did not end the handler while Send was blocked")
-		}
+		require.Len(t, done, 1)
+		require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
 		require.Empty(t, store.subscribers)
 		require.Equal(t, before+1, peerEventOverflows.GetValue())
 	})
