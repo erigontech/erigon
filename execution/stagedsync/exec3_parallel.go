@@ -3676,6 +3676,17 @@ func putWorkers(p *atomic.Pointer[[]*exec.WorkerContext], workers []*exec.Worker
 	}
 }
 
+// CloseWorkers closes the idle workers kept in p. Each one holds a goroutine, so the
+// owner of p calls this on shutdown, after execution has stopped.
+func CloseWorkers(p *atomic.Pointer[[]*exec.WorkerContext]) {
+	if p == nil {
+		return
+	}
+	if ws := p.Swap(nil); ws != nil {
+		closeWorkers(*ws)
+	}
+}
+
 func closeWorkers(workers []*exec.WorkerContext) {
 	for _, w := range workers {
 		w.Close()
