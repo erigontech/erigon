@@ -712,8 +712,36 @@ func TestValidateChainCanonicalNotExecutedAfterPrune(t *testing.T) {
 	insertStatus, err := m.InsertBlocks(ctx, []*types.Block{canonical})
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
-	_, err = m.ValidateChain(ctx, canonical)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonical)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
+}
+
+func TestValidateChainUnwindFailureIsError(t *testing.T) {
+	ctx := t.Context()
+	privKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithKey(privKey))
+	chainPack, err := m.GenerateChain(2, transferGen(t, privKey, common.Address{0x42}, 1_000))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[:1]))
+	side, err := m.GenerateChainFrom(chainPack.Blocks[0], 1, func(_ int, b *blockgen.BlockGen) {
+		transferGen(t, privKey, common.Address{0x43}, 2_000)(1, b)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[1:]))
+	insertStatus, err := m.InsertBlocks(ctx, side.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
+
+	// The unwind to block 1 waits for read-ahead to stop, which this test holds.
+	resume, err := m.ReadAheader.SuspendWarmup(ctx)
+	require.NoError(t, err)
+	defer resume()
+	validateCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err = m.ValidateChain(validateCtx, side.Blocks[0])
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // A re-sent side block that already passed validation is answered from the
@@ -777,7 +805,7 @@ func TestValidateChainResentSideBlockSkipsUnwind(t *testing.T) {
 
 // newChainPrunedBelowFinalizedTip executes blocks 1-4, finalizes block 4 and
 // waits for the background prune, after which an unwind to block 2 fails with
-// "too far unwind".
+// stagedsync.ErrTooDeepUnwind.
 func newChainPrunedBelowFinalizedTip(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	ctx := t.Context()
@@ -864,8 +892,9 @@ func TestValidateChainDoesNotTrustCanonicalMarkerAboveFinalized(t *testing.T) {
 		return nil
 	}))
 
-	_, err = m.ValidateChain(ctx, canonicalButUnexecuted)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonicalButUnexecuted)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
 }
 
 // Regression for PR #21415: when state's commitBlock is ahead of TxNums.Last
