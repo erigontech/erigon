@@ -5599,7 +5599,7 @@ For API usage refer to the below official resources:
 - [https://ethereum.org/en/developers/docs/apis/json-rpc/](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 - [https://ethereum.github.io/execution-apis/](https://ethereum.github.io/execution-apis/)
 
-The sections below cover only the places where Erigon adds a method that is not in that standard set, or where its behaviour differs from it. They are not an exhaustive compliance statement: anything not listed here is expected to follow the spec, but a deviation that has not yet been documented may still exist.
+The sections below cover only the places where Erigon adds a method that is not in that standard set, or where its behaviour differs from it. They are not an exhaustive compliance statement: anything not listed here is expected to follow the spec, but a deviation that has not yet been documented may still exist. `eth_sendRawTransactionSync` ([EIP-7966](https://eips.ethereum.org/EIPS/eip-7966)) is not in the standard set either.
 
 :::info
 `execution-apis` is a living specification rather than a frozen standard — methods are still being added, and some long-standing `eth` behaviour was never specified at all — so parts of what follows are differences from a moving target rather than defects. Erigon runs the specification's own conformance vectors in continuous integration (CI), using Hive's `rpc-compat` suite against a pinned `execution-apis` revision, and works with the other client teams on closing these gaps, so this page will change as the two converge.
@@ -5637,16 +5637,32 @@ A call object whose `chainId` is not the node's is rejected with `-32602` (`chai
 
 ### Call overrides and eth_callMany
 
-Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. They use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`.
+Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. The overrides use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`. The standard defines only the call object and the block for these three methods; the overrides are an extension that geth also has.
 
-`eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. Its parameters are:
+`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which only Erigon has. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are already warm.
+
+`eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. The block number and timestamp grow by one after each bundle. Its parameters are:
 
 1. bundles: `[{"transactions": [call objects], "blockOverride": block overrides}]`;
 2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state at the end of the block;
 3. state overrides (optional), applied before the first bundle;
-4. timeout in milliseconds (optional).
+4. timeout in milliseconds (optional). It can only lower the server limit `--rpc.evmtimeout`.
 
-It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert, or a string for any other failure.
+It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert that returns data, or a string for any other failure, including a revert without data.
+
+### eth_callBundle
+
+`eth_callBundle` is not in the standard set. It runs transactions that are already in the chain again, one after the other, in a simulated block on top of the selected one. Its parameters are:
+
+1. an array of transaction hashes;
+2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object;
+3. timeout in milliseconds (optional, default `5000`). It cannot raise the server limit `--rpc.evmtimeout`.
+
+It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
+
+### eth_exist
+
+`eth_exist` is not in the standard set. It takes an address and a block number, tag, hash or EIP-1898 object, which is required, and returns whether the account exists in the state at the end of that block.
 
 ### eth_simulateV1 limits
 
@@ -5673,6 +5689,8 @@ Without commitment history, `eth_getProof` serves only the latest executed block
 :::warning
 **RAM requirement:** Historical `eth_getProof` requires at least **+32 GB RAM** to operate efficiently. Running without sufficient memory will severely degrade node performance.
 :::
+
+A request can ask for at most 1024 storage keys; a larger one returns `-32602`.
 
 Proofs are then available for the blocks whose commitment history the node keeps, which `--prune.commitment-history.distance` can limit. For any other block, `eth_getProof` returns an error with code `4444`.
 
@@ -5721,7 +5739,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 ### eth_getAccountInfo and eth_getAccount
 
-Both methods return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
+Neither method is in the standard set. Both return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
 
 `eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
@@ -5746,10 +5764,6 @@ Neither method exists in the standard set. They return a state witness for the *
 | `eth_getWitness` | blockNumberOrHash | STRING, NUMBER or OBJECT | Block to build the witness for |
 | `eth_getTxWitness` | blockNumberOrHash | STRING, NUMBER or OBJECT | Block containing the transaction |
 | `eth_getTxWitness` | txIndex | QUANTITY | Index of a transaction within that block |
-
-:::info
-`eth_getTxWitness` currently only bounds-checks `txIndex` — an index past the end of the block is an error, but the witness it returns is the same whole-block witness `eth_getWitness` produces. Two cases are not rejected: the check narrows the index with `int(txIndex)`, so on a 64-bit build a value from `0x8000000000000000` upward wraps negative and passes; and at the genesis block the check never runs at all, because both methods share one implementation that returns the empty witness as soon as the block number resolves to `0`.
-:::
 
 **Returns**
 
@@ -5791,7 +5805,7 @@ comes back as a type `0x2` transaction rather than the legacy type requested, be
 - `nonce` — from the pending nonce of `from`, or `0` when `from` is absent
 - `value` — `0` when absent
 - `gas` — from `eth_estimateGas` against `latest`
-- `chainId` — the node's chain ID; a mismatching supplied value is an error. It is used for validation and carried by every typed transaction, but it does not appear in the returned `tx` when the fill infers legacy type `0x0`: `CallArgs.ToTransaction` builds a `LegacyTx` with no chain-ID field, and the response encoder skips chain-ID derivation while `v` is zero. That is the `default` arm of the type switch — reached only when none of `authorizationList`, `blobVersionedHashes`, `maxFeePerGas` or `accessList` is present. An `accessList` fill before London and a blob fill after it are typed and carry `chainId`, even when `gasPrice` is supplied. An authorization-list fill is typed and carries `chainId` too, but never alongside `gasPrice` — that pair is rejected outright, as the fee-field rules below explain
+- `chainId` — the node's chain ID; a mismatching supplied value is an error. It is used for validation and carried by every typed transaction, but it does not appear in the returned `tx` when the fill infers legacy type `0x0`: `CallArgs.ToTransaction` builds a `LegacyTx` with no chain-ID field, and the response encoder skips chain-ID derivation while `v` is zero. That is the `default` arm of the type switch — reached only when none of `authorizationList`, `blobVersionedHashes`, `maxFeePerGas` or `accessList` is present. An access-list fill and a blob fill are typed and carry `chainId`. An authorization-list fill is typed and carries `chainId` too, but never alongside `gasPrice` — that pair is rejected outright, as the fee-field rules below explain
 - fee fields — an explicitly supplied `gasPrice` is preserved, before or after London, though after London it must be non-zero (`gasPrice must be non-zero after london fork`); before London a zero is accepted. It cannot be combined with `maxFeePerGas` or `maxPriorityFeePerGas`, and a supplied pair must satisfy `maxFeePerGas` non-zero and `>= maxPriorityFeePerGas`. It also cannot be combined with an `authorizationList` (`both gasPrice and authorizationList specified`) — a set-code transaction has no `gasPrice` field, so honouring both would silently reinterpret it as the dynamic pair. When `gasPrice` is absent: before London `gasPrice` comes from the gas oracle; after London the dynamic fields are filled independently, `maxPriorityFeePerGas` from the oracle and `maxFeePerGas` as twice the base fee plus the tip. The dynamic fields are rejected before London
 - `maxFeePerBlobGas` — for blob transactions, twice the current blob gas price
 
@@ -5799,8 +5813,15 @@ comes back as a type `0x2` transaction rather than the legacy type requested, be
 
 Besides the fee-field rules above, a fill fails outright when:
 
+- `data` and `input` are both present and differ. This error has the code `-32602`
+- `to` is absent and there is no contract-creation data, as described above, or the transaction carries `blobVersionedHashes` or `blobs` (`missing "to" in blob transaction`) or an `authorizationList` (`authorizationList provided for contract creation, but "to" field is missing`)
 - `authorizationList` is present but empty — `need at least one authorization for a set-code transaction`
-- a derived fee field would not fit 256 bits. `maxFeePerGas` is computed as twice the base fee, plus the tip when one was supplied, and `maxFeePerBlobGas` as twice the blob gas price; each overflow is reported separately (`maxFeePerGas overflow: 2*baseFee ...`, `maxFeePerGas overflow: maxPriorityFeePerGas ... + 2*baseFee ...`, `maxFeePerBlobGas overflow: 2*blobGasPrice ...`)
+- `blobVersionedHashes` or `blobs` is present but empty (`need at least 1 blob for a blob transaction`), or has more than 6 entries (`too many blobs in transaction`)
+- a blob transaction is filled before Cancun — `blob transactions not supported before Cancun`
+- `maxFeePerBlobGas` is zero — `maxFeePerBlobGas, if specified, must be non-zero`. Without blobs, a non-zero value is dropped
+- `maxFeePerGas` is supplied without `maxPriorityFeePerGas` and is lower than the tip from the gas oracle — `suggested maxPriorityFeePerGas ... exceeds provided maxFeePerGas ...`
+- `gas` is absent and the gas estimate fails, for example because the call reverts
+- a derived fee field would not fit 256 bits. `maxFeePerGas` is computed as twice the base fee, plus the tip, and `maxFeePerBlobGas` as twice the blob gas price; each overflow is reported separately (`maxFeePerGas overflow: 2*baseFee ...`, `maxFeePerGas overflow: maxPriorityFeePerGas ... + 2*baseFee ...`, `maxFeePerBlobGas overflow: 2*blobGasPrice ...`)
 
 **Returns**
 
@@ -5814,7 +5835,7 @@ The `hash` field is computed before signing and **changes once the transaction i
 
 A dynamic-fee result — types `0x2`, `0x3` and `0x4` — also carries `gasPrice: null`. `FillTransaction` passes no base fee to the response encoder, so `computeGasPrice` returns nothing and the missing key is filled with `null` — deliberate geth parity, pinned by `rpc/ethapi/api_test.go`. The standardized type-2 unsigned schema requires `gasPrice` to be a hex quantity, so a schema-validating client will reject the result; read `maxFeePerGas` and `maxPriorityFeePerGas` instead.
 
-Legacy (`0x0`) and access-list (`0x1`) results are not affected: `NewRPCTransaction` takes their `gasPrice` from the tip cap, so it is a real hex quantity. Those two carry `maxFeePerGas: null` and `maxPriorityFeePerGas: null` instead, filled in by the same rule. A type `0x1` fill is reached by supplying `gasPrice` together with an `accessList` — Erigon keeps the list where geth drops it to a legacy transaction.
+Legacy (`0x0`) and access-list (`0x1`) results are not affected: `NewRPCTransaction` takes their `gasPrice` from the tip cap, so it is a real hex quantity. Those two carry `maxFeePerGas: null` and `maxPriorityFeePerGas: null` instead, filled in by the same rule. A type `0x1` fill is reached by supplying `gasPrice` together with an `accessList`.
 
 :::info
 A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When `blobs` is present, the fill builds the sidecar:
@@ -5822,6 +5843,7 @@ A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When
 - `commitments` and `proofs` are either both supplied or both absent; one without the other is rejected. Absent ones are computed from the blobs; supplied ones are verified with KZG (`failed to verify blob proof`).
 - Once Osaka is active on the head, the proofs are EIP-7594 cell proofs — 128 per blob — and the sidecar has wrapper version 1. One blob proof per blob, as pre-Osaka tooling sends, is not rejected: the commitments and proofs are recomputed as cell proofs.
 - `blobVersionedHashes` are derived from the commitments, or checked against them when supplied (`blob hash verification failed`).
+- The numbers of blobs, commitments, proofs and supplied hashes must match, and each item must have its exact length: 131072 bytes for a blob, 48 for a commitment or a proof.
 - Blobs together with `authorizationList` are rejected (`both blobs and authorizationList specified`); geth instead builds a set-code transaction and drops the sidecar.
 
 `raw` is then the network form of the transaction with the sidecar attached, and `tx` also carries `blobs`, `commitments` and `proofs`. Without `blobs`, a blob transaction must already carry its `blobVersionedHashes` and is returned without a sidecar.
@@ -5885,7 +5907,7 @@ Eviction applies only to these polling filters. WebSocket subscriptions live as 
 
 ### Subscriptions
 
-Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above), `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as `"newPendingTransactions"` does with `true` as its second parameter, and `"transactionReceipts"`, which pushes the receipts of new blocks, optionally only those listed in `{"transactionHashes": [...]}`.
+Besides the standard kinds `"newHeads"`, `"logs"`, `"newPendingTransactions"` and `"transactionReceipts"`, `eth_subscribe` accepts `"syncing"` (see above) and `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as `"newPendingTransactions"` does with `true` as its second parameter.
 
 Each subscription buffers its notifications. Except for `syncing`, a client that does not read them fast enough loses the notifications that arrive while its buffer is full; for example, `newPendingTransactions` buffers 256.
 
@@ -6508,7 +6530,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountRange","params":["0xaaaa
 
 | Type | Description |
 | --- | --- |
-| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage}`, where `balance` is a decimal string, `nonce` a JSON number, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
+| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
 
 ### debug_accountAt
 
@@ -6654,14 +6676,27 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
 | `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
-| `4byteTracer`, `noopTracer` | none |
+| `4byteTracer`, `keccak256PreimageTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
-`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. Each log also has a `position`: the number of calls the frame had made before the log, which gives the order of logs and `calls` within the frame. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+From Amsterdam, `callTracer` frames also have these fields:
+
+| Field | Frames | Description |
+| --- | --- | --- |
+| `stateGasReservoir` | all | State gas reservoir when the frame starts |
+| `regularGasUsed` | all | Root frame: execution gas of the transaction, after the gas floor and before refunds. Other frames: execution gas of the frame and its descendants, without state gas |
+| `stateGasUsed` | all | Root frame: state gas the transaction adds to the block. Other frames: net state gas of the frame and its descendants, which can be negative (`-0x…`) and is `0x0` after a revert or halt |
+| `gasRefund` | root | Gas refund after its cap and before the gas floor |
+
+In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only the root and the transaction's own frames have `stateGasUsed`; calls nested in those frames have neither.
 
 `erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
+
+`keccak256PreimageTracer` returns an object that maps the hash of each `KECCAK256` operation of the transaction to its input. The same 64 MiB limit applies.
 
 #### Errors
 
@@ -7076,7 +7111,7 @@ The trace settings object accepts the following members. Member names are matche
 | --- | --- | --- | --- |
 | `stateOverrides` | Object | `trace_call`, `trace_callMany` | State overrides in the `eth_call` format (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`), applied before execution; in `trace_callMany` once, before the first call. The `stateDiff` output is relative to the overridden state. Setting both `state` and `stateDiff` for an account returns an error. |
 | `blockOverrides` | Object | all methods with trace settings | Replaces fields of the block environment the transactions run with (for example `number`, `time`, `baseFeePerGas`, `feeRecipient`, `prevRandao`, `gasLimit`). `beaconRoot`, `withdrawals` and `blockHash` are rejected. In `trace_call` and `trace_callMany` a call with a zero effective gas price sees `BASEFEE` 0 even when the base fee is overridden. |
-| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](https://docs.erigon.tech/interacting-with-erigon/trace#precompile-frames)). |
+| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](https://docs.erigon.tech/interacting-with-erigon/trace#precompile-frames)). An unknown member returns `-32602`. |
 | `IncludeWithdrawals` | Boolean | `trace_block`, `trace_replayBlockTransactions` | Reports beacon-chain withdrawals; see [Beacon-chain withdrawals](https://docs.erigon.tech/interacting-with-erigon/trace#beacon-chain-withdrawals). |
 | `tracer` | String | — | Not supported: a non-empty value returns an error. Use the `debug_trace*` methods for named or JavaScript tracers. |
 
@@ -7472,7 +7507,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -7494,7 +7529,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -7780,7 +7815,6 @@ params: [{
   "fromBlock": "0x2ed0c4", // 3068100
   "toBlock": "0x2ed128", // 3068200
   "toAddress": ["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],
-  "after": 1000,
   "count": 100
 }]
 ```
@@ -7794,7 +7828,7 @@ params: [{
 Request
 
 ```bash
-curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"after":1000,"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
 Response
@@ -7923,6 +7957,27 @@ Response
   "id": 1,
   "jsonrpc": "2.0",
   "result": [
+    {
+      "action": {
+        "callType": "call",
+        "from": "0x83806d539d4ea1c140489a06660319c9a303f874",
+        "gas": "0x1a1f8",
+        "input": "0x",
+        "to": "0x1c39ba39e4735cb65978d4db400ddd70a72dc750",
+        "value": "0x7a16c911b4d00000"
+      },
+      "blockHash": "0x7eb25504e4c202cf3d62fd585d3e238f592c780cca82dacb2ed3cb5b38883add",
+      "blockNumber": 3068185,
+      "result": {
+        "gasUsed": "0x2982",
+        "output": "0x"
+      },
+      "subtraces": 2,
+      "traceAddress": [],
+      "transactionHash": "0x17104ac9d3312d8c136b7f44d4b8b47852618065ebfa534bd2d3b5ef218ca1f3",
+      "transactionPosition": 2,
+      "type": "call"
+    },
     {
       "action": {
         "callType": "call",

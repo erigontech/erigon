@@ -87,7 +87,7 @@ The trace settings object accepts the following members. Member names are matche
 | --- | --- | --- | --- |
 | `stateOverrides` | Object | `trace_call`, `trace_callMany` | State overrides in the `eth_call` format (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`), applied before execution; in `trace_callMany` once, before the first call. The `stateDiff` output is relative to the overridden state. Setting both `state` and `stateDiff` for an account returns an error. |
 | `blockOverrides` | Object | all methods with trace settings | Replaces fields of the block environment the transactions run with (for example `number`, `time`, `baseFeePerGas`, `feeRecipient`, `prevRandao`, `gasLimit`). `beaconRoot`, `withdrawals` and `blockHash` are rejected. In `trace_call` and `trace_callMany` a call with a zero effective gas price sees `BASEFEE` 0 even when the base fee is overridden. |
-| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). |
+| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). An unknown member returns `-32602`. |
 | `IncludeWithdrawals` | Boolean | `trace_block`, `trace_replayBlockTransactions` | Reports beacon-chain withdrawals; see [Beacon-chain withdrawals](#beacon-chain-withdrawals). |
 | `tracer` | String | — | Not supported: a non-empty value returns an error. Use the `debug_trace*` methods for named or JavaScript tracers. |
 
@@ -511,7 +511,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -533,7 +533,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -832,7 +832,6 @@ params: [{
   "fromBlock": "0x2ed0c4", // 3068100
   "toBlock": "0x2ed128", // 3068200
   "toAddress": ["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],
-  "after": 1000,
   "count": 100
 }]
 ```
@@ -846,7 +845,7 @@ params: [{
 Request
 
 ```bash
-curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"after":1000,"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
 
@@ -983,6 +982,27 @@ Response
   "id": 1,
   "jsonrpc": "2.0",
   "result": [
+    {
+      "action": {
+        "callType": "call",
+        "from": "0x83806d539d4ea1c140489a06660319c9a303f874",
+        "gas": "0x1a1f8",
+        "input": "0x",
+        "to": "0x1c39ba39e4735cb65978d4db400ddd70a72dc750",
+        "value": "0x7a16c911b4d00000"
+      },
+      "blockHash": "0x7eb25504e4c202cf3d62fd585d3e238f592c780cca82dacb2ed3cb5b38883add",
+      "blockNumber": 3068185,
+      "result": {
+        "gasUsed": "0x2982",
+        "output": "0x"
+      },
+      "subtraces": 2,
+      "traceAddress": [],
+      "transactionHash": "0x17104ac9d3312d8c136b7f44d4b8b47852618065ebfa534bd2d3b5ef218ca1f3",
+      "transactionPosition": 2,
+      "type": "call"
+    },
     {
       "action": {
         "callType": "call",

@@ -231,7 +231,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountRange","params":["0xaaaa
 
 | Type   | Description                                        |
 | ------ | -------------------------------------------------- |
-| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage}`, where `balance` is a decimal string, `nonce` a JSON number, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
+| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
 
 ### debug\_accountAt
 
@@ -385,14 +385,27 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
 | `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
-| `4byteTracer`, `noopTracer` | none |
+| `4byteTracer`, `keccak256PreimageTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
-`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. Each log also has a `position`: the number of calls the frame had made before the log, which gives the order of logs and `calls` within the frame. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+From Amsterdam, `callTracer` frames also have these fields:
+
+| Field | Frames | Description |
+| --- | --- | --- |
+| `stateGasReservoir` | all | State gas reservoir when the frame starts |
+| `regularGasUsed` | all | Root frame: execution gas of the transaction, after the gas floor and before refunds. Other frames: execution gas of the frame and its descendants, without state gas |
+| `stateGasUsed` | all | Root frame: state gas the transaction adds to the block. Other frames: net state gas of the frame and its descendants, which can be negative (`-0x…`) and is `0x0` after a revert or halt |
+| `gasRefund` | root | Gas refund after its cap and before the gas floor |
+
+In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only the root and the transaction's own frames have `stateGasUsed`; calls nested in those frames have neither.
 
 `erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
+
+`keccak256PreimageTracer` returns an object that maps the hash of each `KECCAK256` operation of the transaction to its input. The same 64 MiB limit applies.
 
 #### Errors
 
