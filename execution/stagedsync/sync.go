@@ -504,6 +504,7 @@ func (s *Sync) runStage(stage *Stage, doms *execctx.SharedDomains, rwTx kv.Tempo
 	}
 
 	s.logRunStageDone(stageState, start)
+	s.logger.Info("[np-split] stage", "id", stage.ID, "took", time.Since(start))
 	return false, nil
 }
 

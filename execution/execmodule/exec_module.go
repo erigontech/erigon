@@ -679,6 +679,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		return ValidationResult{}, err
 	}
 	defer roTx.Rollback()
+	vcT0 := time.Now()
 	doms, err := execctx.NewSharedDomains(ctx, roTx, e.logger, execctx.WithLocalCacheUnwind())
 	if err != nil {
 		if doms != nil {
@@ -741,11 +742,15 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 	}()
 
+	vcSetup := time.Since(vcT0)
 	if err := e.unwindToCommonCanonical(doms, tx, header, ensureReadAheadSuspended); err != nil {
 		doms.Close()
 		return ValidationResult{}, err
 	}
+	vcUnwind := time.Since(vcT0) - vcSetup
+	vcVP := time.Now()
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
+	e.logger.Info("[np-split] validateChain", "setup", vcSetup, "unwind", vcUnwind, "validatePayload", time.Since(vcVP), "total", time.Since(vcT0))
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
 	}
