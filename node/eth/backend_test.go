@@ -7,10 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -31,7 +34,9 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/txnprovider/shutter"
@@ -51,6 +56,52 @@ func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	state, err := backend.shutterBlockState(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, shutter.BlockState{BlockNum: 40, StateVersionID: 1}, state)
+}
+
+func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
+	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
+	require.NoError(t, err)
+	defer stack.Close()
+
+	cfg := ethconfig.Config{InternalCL: true}
+	cfg.CaplinConfig.CustomConfigPath = "../../cl/clparams/testdata/pq.yaml"
+	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dirs.Chaindata)
+
+	cfg.InternalCL = false
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+
+	cfg.InternalCL = true
+	cfg.CaplinConfig.CustomGenesisStatePath = ""
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "devnet config and genesis state paths must be set together")
+
+	pq, err := os.ReadFile(cfg.CaplinConfig.CustomConfigPath)
+	require.NoError(t, err)
+	cfg.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "config.yaml")
+	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: minimal\n"), 0o600))
+	devnet, err := clparams.ReadDevnetConfig(cfg.CaplinConfig.CustomConfigPath, cfg.CaplinConfig.CustomGenesisStatePath)
+	require.NoError(t, err)
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dirs.Chaindata)
+
+	cfg.CaplinConfig.Devnet = devnet
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
+	require.ErrorContains(t, err, "could not read provided genesis state file")
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestRemoveContents(t *testing.T) {
@@ -169,7 +220,7 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 			t.Cleanup(chainDB.Close)
 			require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
-				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			cfg := ethconfig.Defaults
 			cfg.Snapshot.NoDownloader = true
@@ -180,6 +231,22 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 			require.ErrorContains(t, err, "`rm -rf '"+dirs.Chaindata+"'`")
+		})
+	}
+}
+
+func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stored), func(t *testing.T) {
+			_, tx := mdbxtest.NewTestTx(t)
+			require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
+			err := checkAndSetCommitmentHistoryFlag(tx, datadir.Dirs{}, &ethconfig.Config{KeepExecutionProofs: !stored})
+			require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
+			if stored {
+				require.NotContains(t, err.Error(), "--prune.commitment-history.distance")
+			} else {
+				require.ErrorContains(t, err, "without --prune.commitment-history.distance")
+			}
 		})
 	}
 }

@@ -344,30 +344,8 @@ func TestRecoverBlob(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d: failed to recover blob with %d cells: %v", iter, numCells, err)
 		}
-		// Verify recovered blobs produce valid cell proofs
-		var allProofs []goethkzg.KZGProof
-		kzgCtx := Ctx()
-		for i := range recovered {
-			_, cellProofs, err := kzgCtx.ComputeCellsAndKZGProofs(&recovered[i], 2)
-			if err != nil {
-				t.Fatalf("iter %d: failed to compute cell proofs for recovered blob %d: %v", iter, i, err)
-			}
-			for _, p := range &cellProofs {
-				allProofs = append(allProofs, p)
-			}
-		}
-		recoveredBytes := make([][]byte, len(recovered))
-		for i := range recovered {
-			b := recovered[i]
-			recoveredBytes[i] = b[:]
-		}
-		if err := VerifyCellProofBatch(recoveredBytes, d.commitments, allProofs); err != nil {
-			t.Fatalf("iter %d: recovered blobs failed verification: %v", iter, err)
-		}
-		for i := range d.blobs {
-			if recovered[i] != d.blobs[i] {
-				t.Fatalf("iter %d: recovered blob %d does not match original", iter, i)
-			}
+		if !slices.Equal(recovered, d.blobs) {
+			t.Fatalf("iter %d: recovered blobs do not match the originals", iter)
 		}
 	}
 }

@@ -20,8 +20,8 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func (b *CachingBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
-	return b.publicKeyIndices.get(key)
+func (b *CachingBeaconState) ValidatorIndexByPubkey(key []byte) (uint64, bool) {
+	return b.publicKeyIndices.get(key, b.ValidatorSet())
 }
 
 // PreviousStateRoot gets the previously saved state root and then deletes it.

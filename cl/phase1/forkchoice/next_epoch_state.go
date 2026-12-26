@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -50,6 +51,10 @@ func (f *ForkChoiceStore) RunNextEpochPrecompute(ctx context.Context) {
 			log.Warn("Could not precompute next epoch state", "epoch", lastEpoch, "err", err)
 		}
 	}
+}
+
+func (f *ForkChoiceStore) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	return f.forkGraph.ViewNextEpochState(parentRoot, slot, fn)
 }
 
 func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpochStart uint64) error {
@@ -81,6 +86,7 @@ func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpoc
 	if ctx.Err() != nil {
 		return nil
 	}
+	_, _, _ = statechange.WarmTargetBalances(nextState)
 	// Hash here, off f.mu, so the boundary block import does not rehash the post-epoch state.
 	if _, err := nextState.HashSSZ(); err != nil {
 		return fmt.Errorf("hash state at slot %d: %w", nextEpochStart, err)

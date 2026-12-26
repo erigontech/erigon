@@ -67,6 +67,19 @@ func TestCopyIntoSetsPhase0VersionOnReusedDestination(t *testing.T) {
 	require.Equal(t, expectedRoot, actualRoot)
 }
 
+func TestCopyIntoPhase0ResetsInactivityScoresLayout(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	destination := New(&cfg)
+	destination.SetVersion(clparams.GloasVersion)
+
+	require.NoError(t, New(&cfg).CopyInto(destination))
+	destination.SetInactivityScores(make([]uint64, 3))
+	destination.SetVersion(clparams.AltairVersion)
+
+	_, err := destination.HashSSZ()
+	require.NoError(t, err)
+}
+
 // TestNewBeaconStateMinimalPreset verifies that creating a BeaconState with
 // minimal-preset config (SLOTS_PER_EPOCH=8) does not panic and produces
 // correctly-sized data structures, especially the GLOAS ptc_window.

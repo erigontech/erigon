@@ -207,7 +207,6 @@ func phantomReadFixture(tb testing.TB, workload string, workers int) (*execmodul
 	m := execmoduletester.New(tb,
 		execmoduletester.WithGenesisSpec(genesis),
 		execmoduletester.WithKey(key),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithExecWorkerCount(workers),
 	)
 	pack, err := m.GenerateChain(1, func(_ int, gen *blockgen.BlockGen) {
@@ -242,7 +241,7 @@ func phantomReadFixture(tb testing.TB, workload string, workers int) (*execmodul
 			bal[idx].StorageReads = append(bal[idx].StorageReads, key)
 		}
 		require.NoError(tb, bal.Validate())
-		require.NoError(tb, bal.ValidateMaxItems(block.GasLimit()))
+		require.NoError(tb, bal.ValidateMaxItems(block.GasLimit(), m.ChainConfig.IsBogota(block.Time())))
 		header := block.Header()
 		header.BlockAccessListHash = new(bal.Hash())
 		block = types.NewBlockFromNetwork(header, block.Body(), types.NewBlockAccessListSidecar(bal))

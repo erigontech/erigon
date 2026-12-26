@@ -9,7 +9,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -31,7 +30,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		BatchSize                       datasize.ByteSize
 		BadBlockHash                    common.Hash
 		Snapshot                        BlocksFreezing
-		Downloader                      *downloadercfg.Cfg
 		CaplinConfig                    clparams.CaplinConfig
 		Dirs                            datadir.Dirs
 		ExternalSnapshotDownloaderAddr  string
@@ -45,7 +43,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		RPCGasCap                       uint64  `toml:",omitempty"`
 		RPCTxFeeCap                     float64 `toml:",omitempty"`
 		StateStream                     bool
-		ExperimentalBAL                 bool
 		Ethstats                        string
 		InternalCL                      bool
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
@@ -68,7 +65,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.BatchSize = c.BatchSize
 	enc.BadBlockHash = c.BadBlockHash
 	enc.Snapshot = c.Snapshot
-	enc.Downloader = c.Downloader
 	enc.CaplinConfig = c.CaplinConfig
 	enc.Dirs = c.Dirs
 	enc.ExternalSnapshotDownloaderAddr = c.ExternalSnapshotDownloaderAddr
@@ -82,7 +78,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.RPCGasCap = c.RPCGasCap
 	enc.RPCTxFeeCap = c.RPCTxFeeCap
 	enc.StateStream = c.StateStream
-	enc.ExperimentalBAL = c.ExperimentalBAL
 	enc.Ethstats = c.Ethstats
 	enc.InternalCL = c.InternalCL
 	enc.OverrideOsakaTime = c.OverrideOsakaTime
@@ -109,7 +104,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		BatchSize                       *datasize.ByteSize
 		BadBlockHash                    *common.Hash
 		Snapshot                        *BlocksFreezing
-		Downloader                      *downloadercfg.Cfg
 		CaplinConfig                    *clparams.CaplinConfig
 		Dirs                            *datadir.Dirs
 		ExternalSnapshotDownloaderAddr  *string
@@ -123,7 +117,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		RPCGasCap                       *uint64  `toml:",omitempty"`
 		RPCTxFeeCap                     *float64 `toml:",omitempty"`
 		StateStream                     *bool
-		ExperimentalBAL                 *bool
 		Ethstats                        *string
 		InternalCL                      *bool
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
@@ -165,9 +158,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.Snapshot != nil {
 		c.Snapshot = *dec.Snapshot
 	}
-	if dec.Downloader != nil {
-		c.Downloader = dec.Downloader
-	}
 	if dec.CaplinConfig != nil {
 		c.CaplinConfig = *dec.CaplinConfig
 	}
@@ -206,9 +196,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.StateStream != nil {
 		c.StateStream = *dec.StateStream
-	}
-	if dec.ExperimentalBAL != nil {
-		c.ExperimentalBAL = *dec.ExperimentalBAL
 	}
 	if dec.Ethstats != nil {
 		c.Ethstats = *dec.Ethstats

@@ -33,10 +33,10 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gofrs/flock"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -333,7 +333,7 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 
 	logger.Info("Opening Database", "label", name, "path", dbPath)
 	openFunc := func(exclusive bool) (kv.RwDB, error) {
-		roTxsLimiter := semaphore.NewWeighted(httpcfg.RoTxsLimit(
+		roTxsLimiter := concurrent.NewSemaphore(httpcfg.RoTxsLimit(
 			config.Http.DBReadConcurrency,
 			execWorkerCount(config),
 			v2.ParallelCommitmentReadTxs()+v3.BranchPrefetchWorkers(),
@@ -345,8 +345,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			GrowthStep(16 * datasize.MB).
 			DBVerbosity(config.DatabaseVerbosity).RoTxsLimiter(roTxsLimiter).
 			WriteMap(config.MdbxWriteMap).
-			Readonly(readonly).
-			Exclusive(exclusive)
+			Readonly(readonly)
+		if exclusive {
+			opts = migrations.ExclusiveOpts(opts)
+		}
 
 		switch label {
 		case dbcfg.ChainDB:
@@ -399,18 +401,22 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		if err != nil {
 			return nil, err
 		}
-		if has && !dbg.OnlyCreateDB {
+		needsUpgrade, err := migrations.NeedsUpgrade(db)
+		if err != nil {
+			return nil, err
+		}
+		if needsUpgrade || has && !dbg.OnlyCreateDB {
 			logger.Info("Re-Opening DB in exclusive mode to apply migrations")
 			db.Close()
 			db, err = openFunc(true)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
 			}
 			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
+			db.Close()
 			if err != nil {
 				return nil, err
 			}
-			db.Close()
 			db, err = openFunc(false)
 			if err != nil {
 				return nil, err

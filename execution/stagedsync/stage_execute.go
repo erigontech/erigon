@@ -82,29 +82,15 @@ type ExecuteBlockCfg struct {
 	syncCfg   ethconfig.Sync
 	genesis   *types.Genesis
 
-	experimentalBAL bool
-	readAheader     *exec.BlockReadAheader
+	readAheader *exec.BlockReadAheader
 	// discardCommitment runs execution without computing/persisting commitment
 	// (exec-only). Initialized from dbg.DiscardCommitment() at the stage boundary;
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
 
-	// balSink, when set, receives the BAL derived from each executed block's
-	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
-	// harness capture the derived BAL for a block whose header carries no BAL
-	// hash (pre-Amsterdam), so the harness can own the pre-seed==post-output
-	// reference instead of the header.
-	balSink func(blockNum uint64, bal types.BlockAccessList)
-
 	// workers keeps the idle exec workers between calls; see ShareWorkers.
 	workers *atomic.Pointer[[]*exec.WorkerContext]
-}
-
-// SetBALSink registers a callback receiving each executed block's derived BAL.
-// Test-only.
-func (cfg *ExecuteBlockCfg) SetBALSink(sink func(blockNum uint64, bal types.BlockAccessList)) {
-	cfg.balSink = sink
 }
 
 // ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
@@ -132,7 +118,6 @@ func StageExecuteBlocksCfg(
 	blockReader dbservices.FullBlockReader,
 	genesis *types.Genesis,
 	syncCfg ethconfig.Sync,
-	experimentalBAL bool,
 	readAheader *exec.BlockReadAheader,
 ) ExecuteBlockCfg {
 	if dirs.SnapDomain == "" {
@@ -154,7 +139,6 @@ func StageExecuteBlocksCfg(
 		genesis:           genesis,
 		historyV3:         true,
 		syncCfg:           syncCfg,
-		experimentalBAL:   experimentalBAL,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
 		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
@@ -163,9 +147,6 @@ func StageExecuteBlocksCfg(
 
 // ChainConfig returns the chain configuration.
 func (cfg ExecuteBlockCfg) ChainConfig() *chain.Config { return cfg.chainConfig }
-
-// IsExperimentalBAL returns whether experimental BAL is enabled.
-func (cfg ExecuteBlockCfg) IsExperimentalBAL() bool { return cfg.experimentalBAL }
 
 // BlockReader returns the block reader.
 func (cfg ExecuteBlockCfg) BlockReader() dbservices.FullBlockReader { return cfg.blockReader }

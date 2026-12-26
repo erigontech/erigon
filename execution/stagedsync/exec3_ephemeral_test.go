@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -122,7 +123,7 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, nil)
 	// The witness carries a flat post-state, no commitment trie: run exec-only.
 	cfg.discardCommitment = true
 
@@ -230,11 +231,12 @@ func BenchmarkEphemeralBALRoundTrip(b *testing.B) {
 	r, closeFn := setupEphemeralReplay(b, fx)
 	defer closeFn()
 
-	// experimentalBAL is the pre-Amsterdam BAL-production debug option: it makes
-	// ProcessBAL derive a BAL for this block even though the header has none.
-	r.cfg.experimentalBAL = true
+	// A BalTracer builds a BAL for this pre-Amsterdam block (whose header carries
+	// none) through the auxiliary build path, not the consensus validation one.
 	var captured types.BlockAccessList
-	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
+	r.cfg.vmConfig.Tracer = &tracing.Hooks{
+		OnBlockAccessList: func(_ uint64, bal types.BlockAccessList) { captured = bal },
+	}
 
 	derive := func(seed types.BlockAccessList) types.BlockAccessList {
 		captured = nil
@@ -248,7 +250,7 @@ func BenchmarkEphemeralBALRoundTrip(b *testing.B) {
 		doms.Close()
 		tx.Rollback()
 		require.NoError(b, err)
-		require.NotNil(b, captured, "no BAL derived (experimentalBAL not honored?)")
+		require.NotNil(b, captured, "no BAL derived (BAL sink not honored?)")
 		return captured
 	}
 
@@ -292,13 +294,14 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: startTxIndex}, index: 0}},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: startTxIndex, Index: 0}},
 	}
 	// The reader is task (readerTxIndex - startTxIndex) in dense task-list space;
-	// selfLoopEvaluate reads tv.index (the embedded execTask) for the forward-dep guard.
-	tv := &taskVersion{
-		execTask: &execTask{index: readerTxIndex - startTxIndex},
-		version:  state.Version{TxIndex: readerTxIndex},
+	// selfLoopEvaluate reads tv.Index for the forward-dep guard.
+	tv := &exec.TxTask{
+		BlockContext: &exec.BlockContext{},
+		Index:        readerTxIndex - startTxIndex,
+		TxIndex:      readerTxIndex,
 	}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
@@ -326,9 +329,9 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 	})
 	be := &blockExecutor{
 		blockState: &state.BlockState{VersionMap: vm},
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
-	tv := &taskVersion{execTask: &execTask{index: 2}, version: state.Version{TxIndex: 1}}
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 2, TxIndex: 1}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid)

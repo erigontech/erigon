@@ -107,11 +107,11 @@ func (r *CommitmentReplay) ComputeCustomCommitmentFromStateHistory(
 		return nil, err
 	}
 	genesisHeader, _ := genesiswrite.GenesisWithoutStateToBlock(genesis)
-	ibs, genesisWrites, err := genesiswrite.GenesisState(genesis, genesisHeader)
+	ts, genesisWrites, err := genesiswrite.GenesisState(genesis, genesisHeader)
 	if err != nil {
 		return nil, err
 	}
-	ibs.Close()
+	ts.Close()
 	if err := state.ApplyWrites(genesisWrites, tsd, ttx, 0, 1, false); err != nil {
 		return nil, err
 	}

@@ -593,8 +593,8 @@ var bufPool = sync.Pool{
 	},
 }
 
-// DumpTxs - [from, to)
-// Format: hash[0]_1byte + sender_address_2bytes + txnRlp
+// DumpTxs writes [from, to) as hash[0] + sender_address_20bytes + txnRlp.
+// A system transaction without an EthTx row produces an empty record.
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
@@ -675,6 +675,9 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		if body.TxCount == 0 {
 			return true, nil
 		}
+		if body.TxCount < 2 {
+			return false, fmt.Errorf("block %d: invalid transaction count %d", blockNum, body.TxCount)
+		}
 
 		if doWarmup && !warmupSenders.Load() && blockNum%1_000 == 0 {
 			clean := kv.ReadAheadDeprecated(warmupCtx, db, warmupSenders, kv.Senders, hexutil.EncodeTs(blockNum), 10_000)
@@ -726,7 +729,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		failed := false
 		var j int
 
-		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
 			tx := j
 			j++
 
@@ -750,18 +753,19 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				// first tx byte => sender address => tx rlp
 				if err := collect(valueBuf); err != nil {
 					failed = true
-					return err
+					return fmt.Errorf("%w, block: %d", err, blockNum)
 				}
 				return nil
 			})
 
 			return nil
-		}); err != nil {
-			return false, fmt.Errorf("ForAmount: %w", err)
-		}
+		})
 
 		if err := parsers.Wait(); err != nil {
 			return false, fmt.Errorf("ForAmount parser: %w", err)
+		}
+		if cursorErr != nil {
+			return false, fmt.Errorf("ForAmount: %w, block: %d", cursorErr, blockNum)
 		}
 
 		if err := addSystemTx(tx, types.BaseTxnID(body.BaseTxnID.LastSystemTx(body.TxCount))); err != nil {

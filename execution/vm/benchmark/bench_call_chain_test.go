@@ -245,7 +245,7 @@ func deployDeFiContracts(b testing.TB, statedb *state.TransactionState) {
 }
 
 // BenchmarkDeepStacks recurses into itself until gas runs out, measuring
-// CallContext acquisition at depth, where every context carries a 32 KB Stack.
+// CallContext acquisition at depth, where each frame's stack is a window in a shared chunk.
 // CALL consumes seven operands, so 3 or 507 of the pushed items stay live while
 // the child frame runs.
 func BenchmarkDeepStacks(b *testing.B) {

@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -150,7 +151,7 @@ func TestPersistedReceiptWithTxNumAsIndex(t *testing.T) {
 			require.NoError(t, err)
 			defer tx.Rollback()
 			for i := range 3 {
-				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i))
+				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i), common.Hash{}, base.receiptsGenerator.ReceiptCacheable(m.Ctx, tx, header))
 				require.NoError(t, err)
 				require.Equal(t, i != 1 || tc.served, ok, "transaction %d", i)
 				if ok {
@@ -320,7 +321,7 @@ func TestGetLatestLogsFrameFeeAccounting(t *testing.T) {
 		},
 	}))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 10_000}},
@@ -532,6 +533,78 @@ func TestErigonGetLatestLogsIgnoreTopics(t *testing.T) {
 	assert.EqualValues(expectedRPCLogs, actual)
 }
 
+func TestErigonGetLatestLogsIgnoreTopicsOrderMatchesAnyGroup(t *testing.T) {
+	m := newLatestLogsTestChain(t)
+	crit := blockFilter(1)
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+
+	crit.Topics = [][]common.Hash{{{0x11}}, {{0x22}}}
+	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3, IgnoreTopicsOrder: true})
+	require.NoError(t, err)
+	require.Equal(t, types.Logs{want[1], want[0]}, got)
+}
+
+func TestErigonGetLatestLogsCountsOnlyMatchingLogs(t *testing.T) {
+	signer := types.LatestSignerForChainID(nil)
+	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
+		var code []byte
+		for _, topic := range []common.Hash{{0x22}, {0x11}, {0x22}} {
+			code = append(append(append(code, 0x7f), topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1) // PUSH32 topic PUSH1 0 PUSH1 0 LOG1
+		}
+		for range 2 {
+			txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
+			require.NoError(t, err)
+			block.AddTx(txn)
+		}
+	})
+	crit := blockFilter(1)
+	all, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, all, 6)
+
+	api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+	got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1})
+	require.NoError(t, err)
+	require.Equal(t, all[5:], got)
+	got, err = api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 4})
+	require.NoError(t, err)
+	require.Equal(t, types.Logs{all[3], all[4], all[5], all[2]}, got)
+
+	crit.Topics = [][]common.Hash{{{0x11}}}
+	for _, ignoreOrder := range []bool{false, true} {
+		got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 1, IgnoreTopicsOrder: ignoreOrder})
+		require.NoError(t, err)
+		require.Equal(t, all[4:5], got, "IgnoreTopicsOrder=%v", ignoreOrder)
+	}
+}
+
+// The log index matches topics per transaction: separate A and B logs match an [[A],[B]] query, but no log passes the filter.
+func TestErigonGetLatestLogsBlockCountSkipsBlocksWithoutMatchingLogs(t *testing.T) {
+	a, b := common.Hash{0x11}, common.Hash{0x22}
+	signer := types.LatestSignerForChainID(nil)
+	m := mockWithGenerator(t, 2, func(i int, block *blockgen.BlockGen) {
+		code := slices.Concat([]byte{0x7f}, b[:], []byte{0x7f}, a[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa2}) // LOG2 A B
+		if i == 1 {
+			code = slices.Concat([]byte{0x7f}, a[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa1, 0x7f}, b[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa1}) // LOG1 A, LOG1 B
+		}
+		txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2), Topics: [][]common.Hash{{a}, {b}}}
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 1)
+	require.EqualValues(t, 1, want[0].BlockNumber)
+
+	got, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{BlockCount: 1})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 var (
 	// testKey is a private key to use for funding a tester account.
 	testKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -596,7 +669,10 @@ func TestGetBlockReceiptsByBlockHash(t *testing.T) {
 				return err
 			}
 
-			a, _ := json.Marshal(receiptsFromBlock)
+			a, err := json.Marshal(receiptsFromBlock)
+			if err != nil {
+				return err
+			}
 			assert.JSONEq(t, expect[block.Number.Uint64()], string(a))
 		}
 		return nil
@@ -1044,15 +1120,72 @@ func TestErigonGetLatestLogsBlockLogIndex(t *testing.T) {
 			require.Len(t, want, 3)
 			slices.Reverse(want)
 
-			api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+			var bodyCalls int
+			base := newBaseApiForTest(m)
+			base._blockReader = countingBodyReader{base._blockReader, &bodyCalls}
+			api := NewErigonAPI(base, m.DB, nil)
 			if rcache {
 				requirePersistedReceipt(t, m, api.BaseAPI)
 			}
 			got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3})
 			require.NoError(t, err)
 			require.Equal(t, want, got)
+			require.Zero(t, bodyCalls)
 		})
 	}
+}
+
+func TestGetLogsTakesTxnHashesFromBlockTxnHashesCache(t *testing.T) {
+	enableHistoricalRCache(t)
+	m := newLatestLogsTestChain(t)
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(1)}
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+	requirePersistedReceipt(t, m, newBaseApiForTest(m))
+
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			var hashCalls int
+			reader := countingTxnHashReader{m.BlockReader, &hashCalls}
+			base := NewBaseApi(nil, m.StateCache, reader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+			if cached {
+				tx, err := m.DB.BeginTemporalRo(m.Ctx)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = base.readBlockTxnHashes(m.Ctx, tx, want[0].BlockHash, 1)
+				require.NoError(t, err)
+			}
+			got, err := logsOf(newEthApiForTest(base, m.DB, nil, nil).GetLogs(m.Ctx, crit))
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			if cached {
+				require.Zero(t, hashCalls)
+			} else {
+				require.Equal(t, 3, hashCalls)
+			}
+		})
+	}
+}
+
+type countingTxnHashReader struct {
+	dbservices.FullBlockReader
+	calls *int
+}
+
+func (r countingTxnHashReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, txIndex int) (common.Hash, bool, error) {
+	*r.calls++
+	return r.FullBlockReader.TxnHashByIdxInBlock(ctx, tx, blockNum, txNum, txIndex)
+}
+
+type countingBodyReader struct {
+	dbservices.FullBlockReader
+	calls *int
+}
+
+func (r countingBodyReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
+	*r.calls++
+	return r.FullBlockReader.BodyWithTransactions(ctx, tx, hash, blockHeight)
 }
 
 func enableHistoricalRCache(t *testing.T) {
@@ -1072,7 +1205,7 @@ func requirePersistedReceipt(t *testing.T, m *execmoduletester.ExecModuleTester,
 	require.NoError(t, err)
 	txNum, err := base._txNumReader.Min(m.Ctx, tx, 1)
 	require.NoError(t, err)
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1)
+	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1, common.Hash{}, base.receiptsGenerator.ReceiptCacheable(m.Ctx, tx, header))
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -1104,6 +1237,11 @@ func TestErigonGetLatestLogsPinsOverlayView(t *testing.T) {
 	})
 	t.Run("eth_getLogs", func(t *testing.T) {
 		got, err := logsOf(newEthApiForTest(base, m.DB, nil, nil).GetLogs(m.Ctx, crit))
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+	})
+	t.Run("erigon_getLogs", func(t *testing.T) {
+		got, err := NewErigonAPI(base, m.DB, nil).GetLogs(m.Ctx, crit)
 		require.NoError(t, err)
 		require.Len(t, got, 3)
 	})
@@ -1166,8 +1304,7 @@ func (r liveCanonicalReader) CanonicalHash(context.Context, kv.Getter, uint64) (
 	return r.hash, true, nil
 }
 
-func TestPersistedReceiptDoesNotCacheReceiptReadFromAnotherFork(t *testing.T) {
-	enableHistoricalRCache(t)
+func TestReceiptCacheableOnlyForBlockCanonicalInView(t *testing.T) {
 	m := newLatestLogsTestChain(t)
 	base, doms, _, _ := newPublishedOverlayTestBase(t, m)
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
@@ -1175,16 +1312,12 @@ func TestPersistedReceiptDoesNotCacheReceiptReadFromAnotherFork(t *testing.T) {
 	defer tx.Rollback()
 	header, err := base._blockReader.HeaderByNumber(m.Ctx, tx, 1)
 	require.NoError(t, err)
-	txNum, err := base._txNumReader.Min(m.Ctx, tx, 1)
-	require.NoError(t, err)
-	txNum++
 	require.NoError(t, rawdb.WriteCanonicalHash(doms.BlockOverlay(), common.Hash{0xf0}, 1))
+	overlay, _ := base.filters.OverlaySnapshot()
+	require.NotNil(t, overlay)
 
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum)
-	require.NoError(t, err)
-	require.True(t, ok)
-	_, cached := base.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, 0)
-	require.False(t, cached)
+	require.True(t, base.receiptsGenerator.ReceiptCacheable(m.Ctx, rpchelper.PinToOverlay(tx, nil), header))
+	require.False(t, base.receiptsGenerator.ReceiptCacheable(m.Ctx, rpchelper.PinToOverlay(tx, overlay), header))
 }
 
 func TestGetReceiptChecksCanonicalInReadViewNotLiveBackend(t *testing.T) {
@@ -1240,3 +1373,5 @@ func TestGetBlockReceiptsByBlockHashRejectsUnknownAndNonCanonicalHash(t *testing
 	_, err = api.GetBlockReceiptsByBlockHash(m.Ctx, orphaned)
 	require.EqualError(t, err, fmt.Sprintf("the hash %s is not cannonical", orphaned))
 }
+
+// logCount is a budget for the whole call, so the older tx gets only what the newer one left.

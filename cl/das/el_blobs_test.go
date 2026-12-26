@@ -175,7 +175,7 @@ func TestImportColumnsFromBlobsWritesColumnsOneAtATimeAfterAFailedBatch(t *testi
 func TestImportColumnsFromBlobsReturnsTheErrorOfAFailedSingleWrite(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)
-	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	const unwritable = 5
 	d.columnStorage = &failingColumnBatch{DataColumnStorage: d.columnStorage, failSingle: map[uint64]bool{unwritable: true}}
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
@@ -232,7 +232,7 @@ func TestIsDataAvailableReadsOnlyCustodyColumns(t *testing.T) {
 func TestImportColumnsFromBlobsStoresAllColumnsInArchiveMode(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)
-	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
 	block, root, blobs, proofs := elBlobsFixture(t, &cfg, 2)
@@ -273,7 +273,7 @@ func TestImportColumnsFromBlobsStoresAllColumnsOnCustodyLookupError(t *testing.T
 func TestImportColumnsFromBlobsPublishesAllColumnsInArchiveModeOnCustodyLookupError(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)
-	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
 	d.state.SetCustodyGroupCount(cfg.NumberOfCustodyGroups+1, func() uint64 { return 0 })
@@ -344,7 +344,7 @@ func TestImportColumnsFromBlobsRejectsUnusableResponses(t *testing.T) {
 func TestImportColumnsFromBlobsTrustsELCellProofs(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)
-	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, &cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
 	block, root, blobs, proofs := elBlobsFixture(t, &cfg, 2)
@@ -487,7 +487,7 @@ func TestImportColumnsFromBlobsBuildsSidecarsOfTheBlockForkAtTheGloasBoundary(t 
 
 func TestImportColumnsFromBlobsStoresAndPublishesAllGloasColumnsInArchiveMode(t *testing.T) {
 	cfg := elBlobsTestConfig(0)
-	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
 	block, root, blobs, proofs := elBlobsFixtureOfVersion(t, cfg, clparams.GloasVersion, 2)
@@ -535,7 +535,7 @@ func TestImportColumnsFromBlobsRejectsBlockWithoutCommitmentList(t *testing.T) {
 // choice holds.
 func TestImportColumnsFromBlobsGloasRecoveryRunsForBlockInForkChoice(t *testing.T) {
 	cfg := elBlobsTestConfig(0)
-	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	d.recoverBlobsQueue = make(chan recoverBlobsRequest, 1)
 	gloasDataCache, err := lru.New[common.Hash, *gloasBlockData]("testGloasData", 1)
@@ -637,7 +637,7 @@ func newPartialWriteImport(t *testing.T, version clparams.StateVersion) (*peerda
 	if version == clparams.FuluVersion {
 		cfg.GloasForkEpoch = cfg.FarFutureEpoch
 	}
-	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{ArchiveBlobs: true})
+	d := newELBlobsTestPeerDas(t, cfg, &clparams.CaplinConfig{Retention: archiveBlobsRetention})
 	fs := &renameFailingFs{Fs: afero.NewMemMapFs(), failAt: int32(cfg.NumberOfColumns)/2 + 1}
 	d.columnStorage = blob_storage.NewDataColumnStore(fs, cfg, beaconevents.NewEventEmitter())
 	d.blobStorage = blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
@@ -717,7 +717,7 @@ func TestImportColumnsFromBlobsClaimsExactlyTheStoredColumnsToPublish(t *testing
 	}{
 		"custody node":         {expected: func(custody map[uint64]bool) map[uint64]bool { return custody }},
 		"subscribe all topics": {caplinConfig: clparams.CaplinConfig{SubscribeAllTopics: true}, expected: func(custody map[uint64]bool) map[uint64]bool { return custody }},
-		"archive":              {caplinConfig: clparams.CaplinConfig{ArchiveBlobs: true}, expected: allColumns},
+		"archive":              {caplinConfig: clparams.CaplinConfig{Retention: archiveBlobsRetention}, expected: allColumns},
 		"custody lookup error": {custodyError: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -750,4 +750,33 @@ func TestImportColumnsFromBlobsClaimsExactlyTheStoredColumnsToPublish(t *testing
 			require.Equal(t, tc.expected(custody), claimed)
 		})
 	}
+}
+
+// A Fulu column carries the header, commitments and inclusion proof of its block, so the columns built from it are the
+// ones built from the block.
+func TestImportFuluColumnsFromBlobsOfAColumnBuildsTheBlockColumns(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	initTestBeaconConfig(&cfg)
+	// Both instances return every column they build.
+	allColumns := &clparams.CaplinConfig{SubscribeAllTopics: true}
+	block, root, blobs, proofs := elBlobsFixture(t, &cfg, 2)
+	fromBlock, err := newELBlobsTestPeerDas(t, &cfg, allColumns).ImportColumnsFromBlobs(t.Context(), block, blobs, proofs, nil)
+	require.NoError(t, err)
+	require.Len(t, fromBlock, int(cfg.NumberOfColumns))
+
+	d := newELBlobsTestPeerDas(t, &cfg, allColumns)
+	fromColumn, err := d.ImportFuluColumnsFromBlobs(t.Context(), fromBlock[3], blobs, proofs)
+	require.NoError(t, err)
+
+	require.Len(t, fromColumn, len(fromBlock))
+	for i := range fromBlock {
+		expected, err := fromBlock[i].EncodeSSZ(nil)
+		require.NoError(t, err)
+		actual, err := fromColumn[i].EncodeSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, actual, "column %d", i)
+	}
+	available, err := d.IsDataAvailable(block.Block.Slot, root)
+	require.NoError(t, err)
+	require.True(t, available)
 }

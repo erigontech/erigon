@@ -137,7 +137,7 @@ func (f *ForkChoiceStore) countableVote(cs *checkpointState, validatorIndex int)
 		return LatestMessage{}, 0, false
 	}
 	message, has := f.latestMessages.get(validatorIndex)
-	if !has || message == (LatestMessage{}) {
+	if !has {
 		return LatestMessage{}, 0, false
 	}
 	balance := cs.balances[validatorIndex]

@@ -68,15 +68,6 @@ func NewInMemoryTrie(root Node) *Trie {
 	return trie
 }
 
-func NewInMemoryTrieRLPEncoded(root Node) *Trie {
-	trie := &Trie{
-		newHasherFunc:        func() *hasher { return newHasher( /*valueNodesRlpEncoded = */ true) },
-		RootNode:             root,
-		valueNodesRLPEncoded: true,
-	}
-	return trie
-}
-
 // NewTestRLPTrie treats all the data provided to `Update` function as rlp-encoded.
 // it is usually used for testing purposes.
 func NewTestRLPTrie(root common.Hash) *Trie {
@@ -686,14 +677,6 @@ func concat(s1 []byte, s2 ...byte) []byte {
 	return r
 }
 
-// Root returns the root hash of the trie.
-//
-// Deprecated: use Hash instead.
-func (t *Trie) Root() []byte {
-	h := t.Hash()
-	return h[:]
-}
-
 // Hash returns the root hash of the trie. It does not write to the
 // database and can be used even if the trie doesn't have one.
 // DESCRIBED: docs/programmers_guide/guide.md#root
@@ -903,7 +886,10 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	kb := CompactToKeybytes(kbuf)
+	kb, err := CompactToKeybytes(kbuf)
+	if err != nil {
+		return nil, err
+	}
 	if kb.Terminating {
 		// For leaf nodes, the value is double-RLP encoded
 		// First rlp.SplitString gets the outer RLP string

@@ -39,7 +39,7 @@ verified against the Go code in this repository.
 | `timing.go`: `recordBlockTimeliness`, `updateProposerBoostRoot`, `shouldApplyProposerBoostGloas` | Phase0 `record_block_timeliness`, `update_proposer_boost_root`; Gloas modified `record_block_timeliness`, `update_proposer_boost_root`, `should_apply_proposer_boost` |
 | `timing.go`: `isHeadWeak` | Phase0 proposer reorg helper; Gloas modified `is_head_weak` |
 | `on_tick.go`: `OnTick`, `onTickPerSlot` | Phase0 `on_tick`, `on_tick_per_slot`; Gloas inherits proposer-boost reset and unrealized checkpoint promotion |
-| `on_block.go`: `OnBlock` | Phase0 `on_block`; Bellatrix execution payload validation; Deneb blob availability; Electra execution requests; Gloas deferred payload/envelope processing; Fulu modified `on_block` data availability call |
+| `on_block.go`: `OnBlock` | Phase0 `on_block`; Bellatrix execution payload validation; Deneb blob availability; Electra execution requests; Gloas deferred payload/envelope processing; Fulu modified `on_block` data availability call and attester slashing rejection (EIP-8560) |
 | `on_block.go`: `verifyKzgCommitmentsAgainstTransactions` | Deneb execution payload blob versioned-hash checks; Electra/Fulu maximum blob count plumbing |
 | `on_block.go`: `isDataAvailable` | Deneb `is_data_available` for blob sidecars; pre-Gloas local blob storage path |
 | `on_block.go`: PeerDAS `IsDataAvailable` and `SyncColumnDataLater` branch inside `OnBlock` | Fulu modified `is_data_available`: data availability is checked by block root through data column sidecars, without passing `blob_kzg_commitments`; modified Fulu `on_block` calls it as `is_data_available(hash_tree_root(block))` |
@@ -49,7 +49,7 @@ verified against the Go code in this repository.
 | `on_payload_attestation_message.go`: `applyWirePayloadAttestation` | Gloas wire `on_payload_attestation_message` current-slot check |
 | `on_payload_attestation_message.go`: `OnGossipPayloadAttestationMessage`, `claimFirstValidPayloadAttestation` | Gloas p2p-interface first-valid rule per slot and validator |
 | `on_attestation.go`: `OnAttestation`, `ProcessAttestingIndicies`, `ValidateOnAttestation`, `validateTargetEpochAgainstCurrentTime` | Phase0 `on_attestation`, `validate_on_attestation`, `validate_target_epoch_against_current_time`; Gloas modified `validate_on_attestation` |
-| `on_attestation.go`: `updateLatestMessages`, `updateLatestMessagesPreGloas`, `updateLatestMessagesGloas`, latest-message accessors | Phase0 `update_latest_messages`; Gloas modified `update_latest_messages` with slot ordering and payload-present tracking |
+| `on_attestation.go`: `updateLatestMessages`, `applyPendingVotes`, `applyLatestMessage`, latest-message accessors | Phase0 `update_latest_messages`; Gloas modified `update_latest_messages` with slot ordering and payload-present tracking |
 | `on_attester_slashing.go`: `OnAttesterSlashing`, `onProcessAttesterSlashing`, `getIndexedAttestationPublicKeys` | Phase0 `on_attester_slashing`, `is_valid_indexed_attestation` |
 | `checkpoint_state.go`: `getAttestingIndicies`, `getActiveIndicies`, `committeeCount`, `getDomain`, `isValidIndexedAttestation`, `epochAtSlot` | Phase0 attestation helpers used by `on_attestation`; beacon-chain `get_attesting_indices`, `get_active_validator_indices`, `get_committee_count_per_slot`, `get_domain`, `is_valid_indexed_attestation`, `compute_epoch_at_slot`; Electra committee-index/aggregation changes |
 | `utils.go`: `updateCheckpoints`, `updateUnrealizedCheckpoints`, `Ancestor`, `getCheckpointState`, slot/epoch helpers | Phase0 `update_checkpoints`, `update_unrealized_checkpoints`, `get_ancestor`, `store_target_checkpoint_state`, slot/epoch helpers; Gloas modified `get_ancestor` returning payload status |
@@ -76,7 +76,9 @@ only from the persisted finalized state (`finalized.ssz_snappy`), never a head s
   commitments to PeerDAS data-column retrieval by beacon block root. In this
   codebase, review the `OnBlock` Fulu branch and any `peerDas.IsDataAvailable`
   calls as the implementation of Fulu `is_data_available(beacon_block_root)`.
-- Fulu `on_block` only changes the data-availability assertion shape: it checks
+- Fulu `on_block` rejects a block with attester slashings from
+  `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560, consensus-specs v1.7.3). It also
+  changes the data-availability assertion shape: it checks
   `is_data_available(hash_tree_root(block))` before `state_transition` and store
   mutation. Do not reintroduce a Fulu dependency on `block.body.blob_kzg_commitments`
   in fork choice.

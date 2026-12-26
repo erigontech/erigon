@@ -93,9 +93,9 @@ func (e *TraceWorker) ChangeBlock(header *types.Header) {
 
 func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction) error {
 	e.stateReader.SetTxNum(txNum)
-	ibs := state.NewPooled(e.stateReader).WithTxContext(e.blockNum, txIndex)
-	defer state.ReleasePooled(ibs)
-	ibs.SetNoConflictDetection()
+	ts := state.NewPooled(e.stateReader).WithTxContext(e.blockNum, txIndex)
+	defer state.ReleasePooled(ts)
+	ts.SetNoConflictDetection()
 
 	msg, err := txn.AsMessage(*e.signer, e.header.BaseFee, e.rules)
 	if err != nil {
@@ -105,7 +105,7 @@ func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction) 
 
 	txContext := protocol.NewEVMTxContext(msg)
 	blockCtx := vm.ZeroUnpricedBaseFee(*e.blockCtx, txContext, *e.vmConfig)
-	e.evm.ResetBetweenBlocks(blockCtx, txContext, ibs, *e.vmConfig, e.rules)
+	e.evm.ResetBetweenBlocks(blockCtx, txContext, ts, *e.vmConfig, e.rules)
 
 	gp := new(protocol.GasPool).AddGas(txn.GetGasLimit()).AddBlobGas(txn.GetBlobGas())
 
@@ -118,7 +118,7 @@ func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction) 
 		return fmt.Errorf("%w: blockNum=%d, txNum=%d, %w", err, e.blockNum, txNum, result.Err)
 	}
 
-	ibs.EndTransaction()
+	ts.EndTransaction()
 	if e.vmConfig.Tracer != nil {
 		if e.tracer.Found() {
 			e.tracer.SetTransaction(txn)

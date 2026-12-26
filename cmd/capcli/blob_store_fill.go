@@ -81,6 +81,15 @@ func (r *fillReport) add(slots *[]uint64, slot uint64) {
 	*slots = append(*slots, slot)
 }
 
+func validateBlobEndpoints(endpoints []string) error {
+	for i, endpoint := range endpoints {
+		if !blobfetch.ValidEndpoint(endpoint) {
+			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
+		}
+	}
+	return nil
+}
+
 func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(b.Chain)
 	if err != nil {
@@ -93,17 +102,15 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	if len(b.Endpoints) == 0 && !b.DryRun {
 		return errors.New("--endpoint is required unless --dry-run is set")
 	}
-	for i, endpoint := range b.Endpoints {
-		if !blobfetch.ValidEndpoint(endpoint) {
-			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
-		}
+	if err := validateBlobEndpoints(b.Endpoints); err != nil {
+		return err
 	}
 
 	// Open, not New: New creates the datadir's directories, and a dry run writes nothing.
 	dirs := datadir.Open(b.Datadir)
-	unlock, err := dirs.TryFlock()
+	unlock, err := tryLockDatadir(dirs)
 	if err != nil {
-		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
+		return err
 	}
 	defer unlock()
 
@@ -129,9 +136,13 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	return b.fill(ctx, db, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig), blobStore, csn.FrozenBlobs())
 }
 
+func caplinDB(path string) mdbx.MdbxOpts {
+	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg })
+}
+
 func openCaplinDB(ctx context.Context, path string, readonly bool) (kv.RwDB, error) {
-	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).Readonly(readonly).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Open(ctx)
+	return caplinDB(path).Readonly(readonly).Open(ctx)
 }
 
 // openBlobStore opens the blob store for writing, or read-only for a dry run, where a missing

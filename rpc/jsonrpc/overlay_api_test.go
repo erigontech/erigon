@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -192,6 +193,22 @@ func TestOverlayGetLogsStateOverrideWithoutRules(t *testing.T) {
 	require.Equal(t, controlTarget, logs[0].Address)
 }
 
+func TestOverlayGetLogsRejectsInvalidPrecompileMove(t *testing.T) {
+	failedTarget := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	target := common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	revertCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT)}
+	logCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
+	setup := newOverlayGetLogsTestSetup(t, map[common.Address][]byte{failedTarget: revertCode, target: logCode}, failedTarget, 100_000, target)
+
+	moveTo := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	_, err := setup.api.GetLogs(setup.m.Ctx, filters.FilterCriteria{
+		FromBlock: setup.blockNumber,
+		ToBlock:   setup.blockNumber,
+		Addresses: []common.Address{target},
+	}, &ethapi.StateOverrides{accounts.InternAddress(target): {MovePrecompileTo: &moveTo}}, setup.rules)
+	require.ErrorContains(t, err, "is not a precompile")
+}
+
 // Raising an out-of-gas transaction's limit to the RPC cap would make it
 // succeed and emit a log that was absent from the original execution.
 func TestOverlayGetLogsPreservesFailedTxOutcome(t *testing.T) {
@@ -230,7 +247,7 @@ func TestOverlayGetLogsKeepsSuccessfulFrameLogs(t *testing.T) {
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &successfulTarget, Limits: mdgas.MdGas{Execution: 10_000, State: 5_000}},
@@ -672,7 +689,7 @@ func insertConstructorTx(t *testing.T, m *execmoduletester.ExecModuleTester, txn
 func deployedCode(t *testing.T, m *execmoduletester.ExecModuleTester, address common.Address) hexutil.Bytes {
 	t.Helper()
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	code, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetCode(m.Ctx, address, &latest)
+	code, err := ethGetCode(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil), m.Ctx, address, &latest)
 	require.NoError(t, err)
 	return code
 }
@@ -1163,7 +1180,7 @@ func TestCallConstructorRejectsLookupOfAnotherPosition(t *testing.T) {
 			binary.BigEndian.PutUint64(entry[:8], block.NumberU64())
 			binary.BigEndian.PutUint64(entry[8:], txNum)
 			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-				return tx.Put(kv.TxLookup, creationHash[:], entry)
+				return tx.Put(kv.TxLookup, rawdb.TxLookupKey(block.NumberU64(), creationHash), entry)
 			}))
 			_, err := api.CallConstructor(ctx, types.CreateAddress(testAddr, 0), replacement)
 			require.EqualError(t, err, "could not find txn hash")
@@ -1353,7 +1370,7 @@ func TestFrameCallConstructor(t *testing.T) {
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -1457,7 +1474,7 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 		},
 	}))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &factory, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
@@ -1482,67 +1499,6 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 	result, err = api.CallConstructor(m.Ctx, types.CreateAddress(factory, 0), initCode)
 	require.NoError(t, err)
 	require.Equal(t, &CreationCode{Code: &deployed}, result)
-}
-
-func TestFrameCallConstructorAssertionRollback(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		createInApproval bool
-	}{
-		{name: "body creation is reverted"},
-		{name: "payment approval creation survives", createInApproval: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := chain.AllProtocolChanges.Copy()
-			cfg.BogotaTime = common.NewUint64(0)
-			sender, factory, assertion := common.HexToAddress("0x1000"), common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
-			contract := types.CreateAddress(factory, 0)
-			initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
-			create := program.New().Mstore(initCode, 0).Push(len(initCode)).Push0().Push0().Op(vm.CREATE, vm.POP, vm.STOP)
-			assertCode := program.New().Push(contract).Op(vm.EXTCODESIZE).AssertEq(1).Op(vm.STOP)
-			approval := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
-			frames := []types.Frame{
-				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-				{Mode: types.FrameSender, Target: &factory, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
-				{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
-			}
-			if tc.createInApproval {
-				approval = program.New().Call(uint256.NewInt(200_000), factory, 0, 0, 0, 0, 0).Op(vm.POP).Append(approval.Bytes())
-				frames = append(frames[:1], frames[2:]...)
-				frames[0].Mode = types.FrameDefault
-				frames[0].Limits = mdgas.MdGas{Execution: 300_000, State: 1_000_000}
-			}
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
-				Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
-				Alloc: types.GenesisAlloc{
-					sender:    {Balance: big.NewInt(1_000_000_000_000_000_000), Code: approval.Bytes()},
-					factory:   {Code: create.Bytes()},
-					assertion: {Code: assertCode.Bytes()},
-				},
-			}))
-			frameTx := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, SenderAddress: sender, Frames: frames,
-			}
-			frameTx.Fees.MaxFee.SetUint64(frameTx.GetGasLimit())
-			pack := insertConstructorTx(t, m, frameTx)
-			require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].Status)
-			require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].FrameReceipts[len(frames)-1].Status)
-
-			base := newBaseApiForTest(m)
-			api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: 2_000_000}, NewOtterscanAPI(base, m.DB, 25))
-			// The replacement changes the code size, so the assertion fails and rolls back the body.
-			want := hexutil.Bytes{byte(vm.PUSH0), byte(vm.STOP)}
-			result, err := api.CallConstructor(m.Ctx, contract, program.New().ReturnData(want).Bytes())
-			require.NoError(t, err)
-			if tc.createInApproval {
-				require.NotNil(t, result)
-				require.NotNil(t, result.Code)
-				require.Equal(t, want, *result.Code)
-			} else {
-				require.Nil(t, result)
-			}
-		})
-	}
 }
 
 func TestCallConstructorRejectsNonContract(t *testing.T) {

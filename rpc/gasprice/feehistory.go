@@ -23,7 +23,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -71,6 +70,10 @@ type cacheKey struct {
 	number uint64
 }
 
+type feeHistoryHeaderReader interface {
+	FeeHistoryHeaders(context.Context, uint64, []common.Hash) ([]*types.Header, error)
+}
+
 // processedFees holds the computed fee data for a single block.
 // This is what gets stored in the LRU cache.
 type processedFees struct {
@@ -78,7 +81,6 @@ type processedFees struct {
 	blobBaseFee, nextBlobBaseFee hexutil.U256
 	gasUsedRatio                 float64
 	blobGasUsedRatio             float64
-	gasUsed                      uint64
 	parentHash                   common.Hash
 	// tips serves the rewards of any percentile set, so one entry per block covers every request;
 	// nil when the block's transactions were not loaded.
@@ -157,8 +159,7 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 			bf.err = err
 			return
 		}
-		nextBlockTime := bf.header.Time + chainconfig.SecondsPerSlot()
-		nextBlobBaseFee256, err := misc.GetBlobGasPrice(chainconfig, misc.CalcExcessBlobGas(chainconfig, bf.header, nextBlockTime), nextBlockTime)
+		nextBlobBaseFee256, err := misc.NextBlobGasPrice(chainconfig, bf.header)
 		if err != nil {
 			bf.err = err
 			return
@@ -172,7 +173,6 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 		bf.results.blobGasUsedRatio = float64(*blobGasUsed) / float64(chainconfig.GetMaxBlobGasPerBlock(bf.header.Time))
 	}
 
-	bf.results.gasUsed = bf.header.GasUsed
 	bf.results.parentHash = bf.header.ParentHash
 	if bf.block == nil {
 		return // header-only: rewards were not requested
@@ -204,14 +204,17 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 	bf.results.tips = sorter
 }
 
-// rewards returns the tip at each percentile of the block's gas used.
+// rewards returns the tip at each percentile of the gas that the receipts record.
+// This total can differ from the header's gas used: since EIP-7778 the header counts gas before refunds,
+// and since EIP-8037 it is the larger of the execution and state gas sums.
 func (p *processedFees) rewards(percentiles []float64) []hexutil.U256 {
 	out := make([]hexutil.U256, len(percentiles))
 	if len(p.tips) == 0 {
 		return out
 	}
+	totalGasUsed := p.tips[len(p.tips)-1].gasUsed
 	for i, pct := range percentiles {
-		threshold := uint64(float64(p.gasUsed) * pct / 100)
+		threshold := uint64(float64(totalGasUsed) * pct / 100)
 		idx := sort.Search(len(p.tips)-1, func(j int) bool { return p.tips[j].gasUsed >= threshold })
 		out[i] = hexutil.U256(p.tips[idx].reward)
 	}
@@ -221,8 +224,9 @@ func (p *processedFees) rewards(percentiles []float64) []hexutil.U256 {
 // resolveBlockRange resolves the specified block range to absolute block numbers while also
 // enforcing backend specific limitations. The pending block and corresponding receipts are
 // also returned if requested and available.
-// Note: an error is only returned if retrieving the head header has failed. If there are no
-// retrievable blocks in the specified range then zero block count is returned with no error.
+// An error is returned for an invalid block number, a failed head or header read, or a
+// range beyond the head. If there are no retrievable blocks in the specified range then
+// zero block count is returned with no error.
 func (oracle *Oracle) resolveBlockRange(ctx context.Context, lastBlock rpc.BlockNumber, blocks, maxHistory int) (*types.Block, []*types.Receipt, uint64, int, error) {
 	var (
 		headBlock       rpc.BlockNumber
@@ -259,7 +263,7 @@ func (oracle *Oracle) resolveBlockRange(ctx context.Context, lastBlock rpc.Block
 		lastBlock = headBlock
 	} else if lastBlock < 0 {
 		// we have known reserved values for special block markers that can be negative
-		if lastBlock < rpc.LatestExecutedBlockNumber {
+		if lastBlock < rpc.EarliestBlockNumber {
 			return nil, nil, 0, 0, fmt.Errorf("invalid block number %d", lastBlock)
 		}
 		lastBlockHeader, err := oracle.backend.HeaderByNumber(ctx, lastBlock)
@@ -298,31 +302,33 @@ func (oracle *Oracle) resolveBlockRange(ctx context.Context, lastBlock rpc.Block
 // or blocks older than a certain age (specified in maxHistory). The first block of the
 // actually processed range is returned to avoid ambiguity when parts of the requested range
 // are not available or when the head has changed during processing this request.
-// Three arrays are returned based on the processed blocks:
+// Five arrays are returned based on the processed blocks:
 //   - reward: the requested percentiles of effective priority fees per gas of transactions in each
 //     block, sorted in ascending order and weighted by gas used.
 //   - baseFee: base fee per gas in the given block
 //   - gasUsedRatio: gasUsed/gasLimit in the given block
+//   - blobBaseFee: blob base fee per blob gas in the given block
+//   - blobGasUsedRatio: blobGasUsed/maxBlobGas in the given block
 //
 // Note: baseFee includes the next block after the newest of the returned range, because this
 // value can be derived from the newest block.
-func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLastBlock rpc.BlockNumber, rewardPercentiles []float64) (*big.Int, [][]hexutil.U256, []hexutil.U256, []float64, []hexutil.U256, []float64, error) {
+func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLastBlock rpc.BlockNumber, rewardPercentiles []float64) (uint64, [][]hexutil.U256, []hexutil.U256, []float64, []hexutil.U256, []float64, error) {
 	if blocks < 1 {
-		return common.Big0, nil, nil, nil, nil, nil, nil // returning with no data and no error means there are no retrievable blocks
+		return 0, nil, nil, nil, nil, nil, nil // returning with no data and no error means there are no retrievable blocks
 	}
 	if blocks > maxFeeHistory {
 		oracle.log.Warn("Sanitizing fee history length", "requested", blocks, "truncated", maxFeeHistory)
 		blocks = maxFeeHistory
 	}
 	if len(rewardPercentiles) > maxQueryLimit {
-		return common.Big0, nil, nil, nil, nil, nil, fmt.Errorf("%w: over the query limit %d", ErrInvalidPercentile, maxQueryLimit)
+		return 0, nil, nil, nil, nil, nil, fmt.Errorf("%w: over the query limit %d", ErrInvalidPercentile, maxQueryLimit)
 	}
 	for i, p := range rewardPercentiles {
 		if p < 0 || p > 100 {
-			return common.Big0, nil, nil, nil, nil, nil, fmt.Errorf("%w: %f", ErrInvalidPercentile, p)
+			return 0, nil, nil, nil, nil, nil, fmt.Errorf("%w: %f", ErrInvalidPercentile, p)
 		}
 		if i > 0 && p <= rewardPercentiles[i-1] {
-			return common.Big0, nil, nil, nil, nil, nil, fmt.Errorf("%w: #%d:%f >= #%d:%f", ErrInvalidPercentile, i-1, rewardPercentiles[i-1], i, p)
+			return 0, nil, nil, nil, nil, nil, fmt.Errorf("%w: #%d:%f >= #%d:%f", ErrInvalidPercentile, i-1, rewardPercentiles[i-1], i, p)
 		}
 	}
 	// Only process blocks if reward percentiles were requested
@@ -337,7 +343,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	)
 	pendingBlock, pendingReceipts, lastBlock, blocks, err := oracle.resolveBlockRange(ctx, unresolvedLastBlock, blocks, maxHistory)
 	if err != nil || blocks == 0 {
-		return common.Big0, nil, nil, nil, nil, nil, err
+		return 0, nil, nil, nil, nil, nil, err
 	}
 	oldestBlock := lastBlock + 1 - uint64(blocks)
 
@@ -350,7 +356,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 				// A pruned oldest block gives an empty range.
 				err = nil
 			}
-			return common.Big0, nil, nil, nil, nil, nil, err
+			return 0, nil, nil, nil, nil, nil, err
 		}
 	}
 
@@ -441,7 +447,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 			}
 			oracle.processBlock(fees, chainconfig)
 			if fees.err != nil {
-				return common.Big0, nil, nil, nil, nil, nil, fees.err
+				return 0, nil, nil, nil, nil, nil, fees.err
 			}
 			blockResults[blockNumber-oldestBlock] = blockResult{processed: fees.results, hasResult: true}
 			continue
@@ -464,7 +470,29 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 		misses++
 	}
 	if err := ctx.Err(); err != nil {
-		return common.Big0, nil, nil, nil, nil, nil, err
+		return 0, nil, nil, nil, nil, nil, err
+	}
+
+	if reader, ok := oracle.backend.(feeHistoryHeaderReader); ok && len(rewardPercentiles) == 0 && misses > 1 && misses == blocks && len(hotHashes) == blocks && !slices.Contains(hotHashes, common.Hash{}) {
+		headers, err := reader.FeeHistoryHeaders(ctx, hotFrom, hotHashes)
+		if err != nil {
+			oracle.log.Debug("fee history: falling back to individual header reads", "err", err)
+		} else if len(headers) == blocks {
+			for i, header := range headers {
+				key, _, _ := cacheKeyOf(hotFrom + uint64(i))
+				fees := &blockFees{blockNumber: key.number, header: header}
+				oracle.processBlock(fees, chainconfig)
+				if fees.err != nil {
+					return 0, nil, nil, nil, nil, nil, fees.err
+				}
+				blockResults[i] = blockResult{processed: fees.results, hasResult: true}
+				oracle.historyCache.add(key, fees.results)
+			}
+			misses = 0
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, nil, nil, nil, nil, nil, err
+		}
 	}
 
 	// Launch up to maxBlockFetchers goroutines. Each goroutine opens its own
@@ -568,7 +596,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return common.Big0, nil, nil, nil, nil, nil, err
+		return 0, nil, nil, nil, nil, nil, err
 	}
 
 	// Post-processing is serial: all goroutines have finished, no races.
@@ -599,7 +627,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	}
 
 	if firstMissing == 0 {
-		return common.Big0, nil, nil, nil, nil, nil, nil
+		return 0, nil, nil, nil, nil, nil, nil
 	}
 	if len(rewardPercentiles) != 0 {
 		reward = reward[:firstMissing]
@@ -608,5 +636,5 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	}
 	baseFee, gasUsedRatio = baseFee[:firstMissing+1], gasUsedRatio[:firstMissing]
 	blobBaseFee, blobGasUsedRatio = blobBaseFee[:firstMissing+1], blobGasUsedRatio[:firstMissing]
-	return new(big.Int).SetUint64(oldestBlock), reward, baseFee, gasUsedRatio, blobBaseFee, blobGasUsedRatio, nil
+	return oldestBlock, reward, baseFee, gasUsedRatio, blobBaseFee, blobGasUsedRatio, nil
 }

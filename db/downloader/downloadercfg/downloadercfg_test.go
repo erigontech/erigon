@@ -64,3 +64,25 @@ func TestDisableTCPOpt(t *testing.T) {
 		require.False(t, cfg.ClientConfig.DisableUTP)
 	})
 }
+
+func TestPieceSizeFromEnv(t *testing.T) {
+	for in, want := range map[string]int64{
+		"":         16 << 20,
+		"16384":    16 << 10,
+		"16k":      16 << 10,
+		"16K":      16 << 10,
+		"32m":      32 << 20,
+		"32M":      32 << 20,
+		"32MB":     32 << 20,
+		"33554432": 32 << 20,
+		"128MB":    128 << 20,
+		"256MB":    256 << 20,
+	} {
+		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
+		require.Equal(t, want, pieceSizeFromEnv(), in)
+	}
+	for _, in := range []string{"abc", "-16k", "16Mb", "0", "8k", "3000000", "3m", "512MB", "1GB", "1TB"} {
+		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
+		require.Panics(t, func() { pieceSizeFromEnv() }, in)
+	}
+}

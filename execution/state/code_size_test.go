@@ -55,11 +55,11 @@ func TestReproduceCrash(t *testing.T) {
 	blockNum := uint64(1)
 	tsr := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 
-	finalize := func(txNum uint64, ibs *state.TransactionState, msg string) {
-		writes, err := ibs.FinalizedWrites(rules)
+	finalize := func(txNum uint64, ts *state.TransactionState, msg string) {
+		writes, err := ts.FinalizedWrites(rules)
 		require.NoError(t, err, msg)
 		require.NoError(t, state.ApplyWrites(writes, sd, tx, blockNum, txNum, false), msg)
-		ibs.Reset()
+		ts.Reset()
 	}
 
 	intraBlockState := state.New(tsr)

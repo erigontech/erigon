@@ -69,7 +69,7 @@ func startFixture(t *testing.T, validators func(http.ResponseWriter, *ValidatorK
 		client:    NewBeaconClient(server.URL),
 		keys:      keys,
 		keysByPub: PubKeyToKey(keys),
-		cfg:       &clparams.BeaconChainConfig{SecondsPerSlot: 1, SlotsPerEpoch: 8},
+		cfg:       &clparams.BeaconChainConfig{SecondsPerSlot: 1, SlotsPerEpoch: 8, EpochsPerSyncCommitteePeriod: 256},
 		logger:    log.New(),
 	}, slotLoopStarted
 }
@@ -180,4 +180,32 @@ func TestStartDoesNotRetryValidatorsServerError(t *testing.T) {
 	}
 
 	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestSyncCommitteeDutyEpoch(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 1
+	period := cfg.SlotsPerEpoch * cfg.EpochsPerSyncCommitteePeriod
+	for _, tc := range []struct {
+		slot uint64
+		want string
+	}{
+		{0, ""},
+		{cfg.SlotsPerEpoch - 1, ""},
+		{2*cfg.SlotsPerEpoch - 1, "/eth/v1/validator/duties/sync/1"},
+		{period - 2, "/eth/v1/validator/duties/sync/255"},
+		{period - 1, "/eth/v1/validator/duties/sync/256"},
+	} {
+		t.Run(strconv.FormatUint(tc.slot, 10), func(t *testing.T) {
+			var path string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path = r.URL.Path
+				http.NotFound(w, r)
+			}))
+			s := Service{client: NewBeaconClient(server.URL), cfg: &cfg, keys: []*ValidatorKey{{}}}
+			s.maybeSyncCommittee(t.Context(), tc.slot)
+			server.Close()
+			require.Equal(t, tc.want, path)
+		})
+	}
 }

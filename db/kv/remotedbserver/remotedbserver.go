@@ -70,7 +70,8 @@ const MaxTxTTL = 60 * time.Second
 // 7.3.1 - Include pinned history-file generations in transaction replies
 // 7.3.2 - Add IndexJoin
 // 7.4.0 - Include block slots and completeness in state-change notifications
-var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 4, Patch: 0}
+// 7.5.0 - kv.TxLookup is keyed by ^(blockNum/1000) + txnHash
+var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 5, Patch: 0}
 
 type KvServer struct {
 	remoteproto.UnimplementedKVServer // must be embedded to have forward compatible implementations.
@@ -272,12 +273,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 	}
 
 	var CursorID uint32
-	type CursorInfo struct {
-		bucket string
-		c      kv.Cursor
-		k, v   []byte // fields to save current position of cursor - used when Tx reopen
-	}
-	cursors := map[uint32]*CursorInfo{}
+	cursors := map[uint32]*cursorInfo{}
 
 	txTicker := time.NewTicker(MaxTxTTL)
 	defer txTicker.Stop()
@@ -316,23 +312,18 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 					if err != nil {
 						return err
 					}
-					switch casted := c.c.(type) {
-					case kv.CursorDupSort:
-						v, err := casted.SeekBothRange(c.k, c.v)
-						if err != nil {
-							return fmt.Errorf("server-side error: %w", err)
-						}
-						if v == nil { // it may happen that key where we stopped disappeared after transaction reopen, then just move to next key
-							_, _, err = casted.Next()
-							if err != nil {
-								return fmt.Errorf("server-side error: %w", err)
-							}
-						}
-					case kv.Cursor:
-						if _, _, err := c.c.Seek(c.k); err != nil {
-							return fmt.Errorf("server-side error: %w", err)
+					var k []byte
+					if c.onRow {
+						if casted, ok := c.c.(kv.CursorDupSort); ok {
+							k, _, err = casted.SeekBothExact(c.k, c.v)
+						} else {
+							k, _, err = c.c.SeekExact(c.k)
 						}
 					}
+					if err != nil {
+						return fmt.Errorf("server-side error: %w", err)
+					}
+					c.onRow, c.lost = k != nil, k == nil
 				}
 				return nil
 			}); err != nil {
@@ -341,12 +332,9 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		}
 
 		var c kv.Cursor
-		if in.BucketName == "" {
-			cInfo, ok := cursors[in.Cursor]
-			if !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
-			c = cInfo.c
+		cInfo, ok := cursors[in.Cursor]
+		if !ok && in.Op != remoteproto.Op_OPEN && in.Op != remoteproto.Op_OPEN_DUP_SORT {
+			return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
 		}
 		switch in.Op {
 		case remoteproto.Op_OPEN:
@@ -361,7 +349,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &CursorInfo{
+			cursors[CursorID] = &cursorInfo{
 				bucket: in.BucketName,
 				c:      c,
 			}
@@ -381,7 +369,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &CursorInfo{
+			cursors[CursorID] = &cursorInfo{
 				bucket: in.BucketName,
 				c:      c,
 			}
@@ -390,10 +378,6 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}
 			continue
 		case remoteproto.Op_CLOSE:
-			cInfo, ok := cursors[in.Cursor]
-			if !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
 			cInfo.c.Close()
 			delete(cursors, in.Cursor)
 			if err := stream.Send(&remoteproto.Pair{}); err != nil {
@@ -403,13 +387,30 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		default:
 		}
 
-		if err := handleOp(c, stream, in); err != nil {
+		if err := handleOp(cInfo, stream, in); err != nil {
 			return fmt.Errorf("server-side error: %w", err)
 		}
 	}
 }
 
-func handleOp(c kv.Cursor, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
+type cursorInfo struct {
+	bucket string
+	c      kv.Cursor
+	k, v   []byte // fields to save current position of cursor - used when Tx reopen
+	onRow  bool
+	lost   bool
+}
+
+func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
+	switch in.Op {
+	case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
+		ci.onRow, ci.lost = false, false
+	default:
+		if ci.lost {
+			return fmt.Errorf("%s: cursor lost its position when the read transaction was renewed, open a new transaction", in.Op)
+		}
+	}
+	c := ci.c
 	var k, v []byte
 	var err error
 	switch in.Op {
@@ -448,6 +449,14 @@ func handleOp(c kv.Cursor, stream remoteproto.KV_TxServer, in *remoteproto.Curso
 	}
 	if err != nil {
 		return err
+	}
+	switch in.Op {
+	case remoteproto.Op_CURRENT, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP:
+	case remoteproto.Op_NEXT, remoteproto.Op_NEXT_NO_DUP:
+		_, dupSort := c.(kv.CursorDupSort)
+		ci.onRow = k != nil || (ci.onRow && !dupSort)
+	default:
+		ci.onRow = ci.onRow || k != nil || v != nil
 	}
 
 	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
@@ -523,6 +532,10 @@ func (s *KvServer) SetStateChangesSnapshot(snapshot func(context.Context) (*remo
 
 func (s *KvServer) SendStateChanges(_ context.Context, sc *remoteproto.StateChangeBatch) {
 	s.stateChangeStreams.Pub(sc)
+}
+
+func (s *KvServer) HasStateChangeSubscribers() bool {
+	return s.stateChangeStreams.Len() > 0
 }
 
 func (s *KvServer) Snapshots(_ context.Context, _ *remoteproto.SnapshotsRequest) (reply *remoteproto.SnapshotsReply, err error) {

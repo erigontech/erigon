@@ -22,6 +22,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -46,17 +47,17 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	v, err := ibs.GetState(addr, key)
+	v, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, v)
-	ibs.PublishOrigins()
+	ts.PublishOrigins()
 
 	// The seed is visible to any later reader as an originIndex cell.
-	got, res, ok := ibs.blockState.ReadStorage(addr, key, 5)
+	got, res, ok := ts.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold storage read must seed a versionMap origin cell")
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, originIndex, res.DepIdx(), "slot origin must be seeded at originIndex (-2)")
@@ -64,7 +65,7 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 
 	// The read itself is recorded at originIndex (not UnknownVersion), so it is
 	// value-validated against the shared origin rather than version-only.
-	tr, recorded := ibs.reads.GetStorage(addr, key)
+	tr, recorded := ts.reads.GetStorage(addr, key)
 	require.True(t, recorded)
 	require.Equal(t, originIndex, tr.Version.TxIndex, "cold read must record the origin version")
 }
@@ -84,16 +85,16 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	v, err := ibs.GetCommittedState(addr, key)
+	v, err := ts.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, v)
-	ibs.PublishOrigins()
+	ts.PublishOrigins()
 
-	got, res, ok := ibs.blockState.ReadStorage(addr, key, 5)
+	got, res, ok := ts.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold committed read must seed a versionMap origin cell")
 	require.Equal(t, originIndex, res.DepIdx())
 	require.Equal(t, committed, got)
@@ -114,16 +115,17 @@ func TestFinalizedWritesHandsOverOrigins(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
 
-	_, err := ibs.GetState(addr, key)
+	_, err := ts.GetState(addr, key)
 	require.NoError(t, err)
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.blockState.LoadOriginStorage(addr, key)
+	require.Empty(t, ts.origins.slots, "published origins must not be kept for the next tx")
+	require.Empty(t, ts.origins.accounts, "published origins must not be kept for the next tx")
+	got, ok := ts.blockState.LoadOriginStorage(addr, key)
 	require.True(t, ok)
 	require.Equal(t, committed, got)
 }
@@ -136,16 +138,17 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	acc.Nonce = 1
 	acc.Balance = *uint256.NewInt(11)
 
-	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
 
-	_, err := ibs.GetBalance(addr)
+	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.blockState.LoadOriginAccount(addr)
+	require.Empty(t, ts.origins.slots, "published origins must not be kept for the next tx")
+	require.Empty(t, ts.origins.accounts, "published origins must not be kept for the next tx")
+	got, ok := ts.blockState.LoadOriginAccount(addr)
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
@@ -166,22 +169,23 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
-	ibs.SetNoOrigins()
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
 
-	got, err := ibs.GetState(addr, key)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, got)
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc.Balance, balance)
-	require.True(t, ibs.origins.IsEmpty())
+	require.Empty(t, ts.origins.slots)
+	require.Empty(t, ts.origins.accounts)
 
-	ibs.Reset()
-	_, err = ibs.GetState(addr, key)
+	ts.Reset()
+	_, err = ts.GetState(addr, key)
 	require.NoError(t, err)
-	require.False(t, ibs.origins.IsEmpty(), "Reset must end the run without origins")
+	require.NotEmpty(t, ts.origins.slots, "Reset must end the run without origins")
 }
 
 // A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
@@ -189,15 +193,109 @@ func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
 	acc := accounts.NewAccount()
 	acc.Nonce = 1
-	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
-	ibs.SetNoOrigins()
-	_, err := ibs.GetBalance(addr)
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
+	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.ErrorContains(t, err, "SetNoOrigins")
-	ibs.Reset()
-	_, err = ibs.FinalizedWrites(nil)
+	ts.Reset()
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
+}
+
+// Each SSTORE reads the slot's committed value. A tx that destroyed the account skips the read set
+// for that read, and still records the slot's origin once.
+func TestSstoreLoopAfterSelfdestructRecordsOneOrigin(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		addr := accounts.InternAddress(common.Address{0xA0, 0xb8})
+		keys := []accounts.StorageKey{accounts.InternKey(common.Hash{3}), accounts.InternKey(common.Hash{5})}
+		acc := accounts.NewAccount()
+		acc.Nonce, acc.Incarnation = 1, 1
+		r := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{keys[0]: *uint256.NewInt(11), keys[1]: *uint256.NewInt(12)}}
+		ts := NewWithVersionMap(r, NewVersionMap(nil))
+		ts.WithTxContext(100, 0)
+		_, err := ts.Selfdestruct(addr, preserve)
+		require.NoError(t, err)
+		for i := range 100 {
+			key := keys[min(i, 1)]
+			_, err = ts.GetState(addr, key)
+			require.NoError(t, err)
+			_, err = ts.GetCommittedState(addr, key)
+			require.NoError(t, err)
+			require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(uint64(100 + i%2))))
+		}
+		require.Len(t, ts.origins.slots, 2, "preserve=%v", preserve)
+	}
+}
+
+// The versionMap origin layer is write-once, so a cell recorded twice publishes its last record.
+func TestPublishOriginsLastRecordWins(t *testing.T) {
+	vm := NewVersionMap(nil)
+	ts := NewWithVersionMap(NewNoopReader(), vm)
+	addr := accounts.InternAddress(common.Address{1})
+	key := accounts.InternKey(common.Hash{1})
+	first, last := &accounts.Account{Nonce: 1}, &accounts.Account{Nonce: 2}
+	ts.recordStorageOrigin(addr, key, *uint256.NewInt(1))
+	ts.recordAddressOrigin(addr, first)
+	ts.recordStorageOrigin(addr, key, *uint256.NewInt(2))
+	ts.recordAddressOrigin(addr, last)
+	ts.PublishOrigins()
+
+	v, ok := vm.LoadOriginStorage(addr, key)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(2), v)
+	a, ok := vm.LoadOriginAccount(addr)
+	require.True(t, ok)
+	require.Same(t, last, a)
+}
+
+func TestResetReleasesOversizedOrigins(t *testing.T) {
+	ts := New(NewNoopReader())
+	addr := accounts.InternAddress(common.Address{1})
+	for range maxPooledEntries + 1 {
+		ts.recordStorageOrigin(addr, accounts.InternKey(common.Hash{1}), uint256.Int{})
+		ts.recordAddressOrigin(addr, &accounts.Account{})
+	}
+	ts.Reset()
+	require.Nil(t, ts.origins.slots)
+	require.Nil(t, ts.origins.accounts)
+}
+
+// A reset state keeps no references to the addresses and keys of the last tx's origins.
+func TestResetClearsOriginReferences(t *testing.T) {
+	ts := New(NewNoopReader())
+	ts.recordStorageOrigin(accounts.InternAddress(common.Address{1}), accounts.InternKey(common.Hash{1}), uint256.Int{})
+	ts.recordAddressOrigin(accounts.InternAddress(common.Address{1}), &accounts.Account{})
+	ts.Reset()
+	require.Equal(t, originSlot{}, ts.origins.slots[:1][0])
+	require.Equal(t, originAccount{}, ts.origins.accounts[:1][0])
+}
+
+func TestRevertedCreateReadKeepsCommittedOrigin(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{0xA0, 0xb9})
+	key := accounts.InternKey(common.Hash{4})
+	acc := accounts.NewAccount()
+	acc.Nonce, acc.Incarnation = 1, 1
+	r := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(11)}}
+	vm := NewVersionMap(nil)
+	ts := NewWithVersionMap(r, vm)
+	ts.WithTxContext(100, 0)
+
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	_, err := ts.GetState(addr, key)
+	require.NoError(t, err)
+	ts.RevertToSnapshot(snap, nil)
+	_, err = ts.Selfdestruct(addr, false)
+	require.NoError(t, err)
+	_, err = ts.GetCommittedState(addr, key)
+	require.NoError(t, err)
+	ts.PublishOrigins()
+
+	v, ok := vm.LoadOriginStorage(addr, key)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(11), v)
 }

@@ -30,7 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
-var maximumClockDisparity = 500 * time.Millisecond
+const MaximumClockDisparity = 500 * time.Millisecond
 
 //go:generate mockgen -typed=true -source=./ethereum_clock.go -destination=./ethereum_clock_mock.go -package=eth_clock . EthereumClock
 type EthereumClock interface {
@@ -96,6 +96,9 @@ func NewEthereumClockWithNow(genesisTime uint64, genesisValidatorsRoot common.Ha
 	}
 
 	for _, fork := range forkList(beaconCfg.ForkVersionSchedule) {
+		if fork.epoch == math.MaxUint64 || fork.stateVersion > clparams.HighestStateVersion {
+			continue
+		}
 		digest, err := impl.computeForkDigestForVersion(fork.version)
 		if err != nil {
 			panic(err)
@@ -108,8 +111,11 @@ func NewEthereumClockWithNow(genesisTime uint64, genesisValidatorsRoot common.Ha
 	}
 	// Also register fork digests for blob schedule change points (Fulu+)
 	for _, blobEntry := range beaconCfg.BlobSchedule {
+		if blobEntry.Epoch == math.MaxUint64 {
+			continue
+		}
 		stateVersion := beaconCfg.GetCurrentStateVersion(blobEntry.Epoch)
-		if stateVersion < clparams.FuluVersion {
+		if stateVersion < clparams.FuluVersion || stateVersion > clparams.HighestStateVersion {
 			continue
 		}
 		forkVersion := utils.Uint32ToBytes4(beaconCfg.GetForkVersionByVersion(stateVersion))
@@ -149,7 +155,7 @@ func (t *ethereumClockImpl) GetEpochAtSlot(slot uint64) uint64 {
 }
 
 // IsSlotCurrentSlotWithMaximumClockDisparity implements the spec's is_current_slot: the current time
-// is within the slot, widened by maximumClockDisparity on both ends.
+// is within the slot, widened by MaximumClockDisparity on both ends.
 func (t *ethereumClockImpl) IsSlotCurrentSlotWithMaximumClockDisparity(slot uint64) bool {
 	// The disparity is shorter than a slot, so only neighbours of the current slot can qualify.
 	// Checking that first also keeps the time arithmetic below from overflowing.
@@ -158,8 +164,8 @@ func (t *ethereumClockImpl) IsSlotCurrentSlotWithMaximumClockDisparity(slot uint
 	if slot > currentSlot+1 || slot+1 < currentSlot {
 		return false
 	}
-	return !now.Add(maximumClockDisparity).Before(t.GetSlotTime(slot)) &&
-		!t.GetSlotTime(slot+1).Add(maximumClockDisparity).Before(now)
+	return !now.Add(MaximumClockDisparity).Before(t.GetSlotTime(slot)) &&
+		!t.GetSlotTime(slot+1).Add(MaximumClockDisparity).Before(now)
 }
 
 func (t *ethereumClockImpl) GetSlotByTime(time time.Time) uint64 {
@@ -315,4 +321,25 @@ func computeForkDataRoot(version [4]byte, genesisValidatorsRoot common.Hash) com
 	var currentVersion32 common.Hash
 	copy(currentVersion32[:], version[:])
 	return crypto.Sha256(currentVersion32[:], genesisValidatorsRoot[:])
+}
+
+// AttestationGossipWindowEnded reports whether the [IGNORE] slot window that beacon_attestation_{subnet_id} and
+// beacon_aggregate_and_proof apply to slot has ended, MAXIMUM_GOSSIP_CLOCK_DISPARITY included. Before Deneb the window
+// covers the slot and the ATTESTATION_PROPAGATION_SLOT_RANGE slots after it. From Deneb (EIP-7045) it lasts until the
+// end of the epoch after the slot's own. The rule follows the fork of the current epoch, because the spec defines it
+// relative to the current time, now.
+func AttestationGossipWindowEnded(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig, clock EthereumClock, now time.Time, slot uint64) bool {
+	currentSlot := uint64(0)
+	if now.After(clock.GetSlotTime(0)) {
+		currentSlot = clock.GetSlotByTime(now)
+	}
+	// A slot that has not started yet has not ended either. This also keeps the slot arithmetic below from overflowing.
+	if slot > currentSlot {
+		return false
+	}
+	endSlot := slot + netCfg.AttestationPropagationSlotRange + 1
+	if beaconCfg.GetCurrentStateVersion(currentSlot / beaconCfg.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
+		endSlot = (slot/beaconCfg.SlotsPerEpoch + 2) * beaconCfg.SlotsPerEpoch
+	}
+	return now.Add(-time.Duration(netCfg.MaximumGossipClockDisparity)).After(clock.GetSlotTime(endSlot))
 }

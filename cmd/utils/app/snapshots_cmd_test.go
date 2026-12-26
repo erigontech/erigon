@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -189,8 +190,10 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 }
 
 func TestSegLS_NoChaindata(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, lsDatadir(context.Background(), dirs, log.New()))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, lsDatadir(context.Background(), dirs, log.New()))
+	})
 }
 
 func TestDeleteStateSnapshotsPrompt(t *testing.T) {
@@ -1217,14 +1220,16 @@ func TestDUOpenBlockSnapshots_IgnoresBrokenTransactions(t *testing.T) {
 }
 
 func TestDUCollect_WorksWithoutChaindata(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Equal(t, "unknown", result.Chain)
-	require.Len(t, result.Estimates, 4)
-	require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Equal(t, "unknown", result.Chain)
+		require.Len(t, result.Estimates, 4)
+		require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+	})
 }
 
 func duTestDatadirWithBlocks(t *testing.T, ranges ...[2]uint64) datadir.Dirs {
@@ -1238,59 +1243,71 @@ func duTestDatadirWithBlocks(t *testing.T, ranges ...[2]uint64) datadir.Dirs {
 }
 
 func TestDUCollect_BrokenBlockSegmentOmitsEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
-	require.NoError(t, os.Truncate(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Headers)), 3))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
+		require.NoError(t, os.Truncate(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Headers)), 3))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
-	require.Equal(t, uint64(500_000), result.BlockRange[1])
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+		require.Equal(t, uint64(500_000), result.BlockRange[1])
+	})
 }
 
 func TestDUCollect_BodiesIndexGapOmitsEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000}, [2]uint64{1_000_000, 1_500_000})
-	require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 500_000, 1_000_000, snaptype2.Enums.Bodies.String()))))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000}, [2]uint64{1_000_000, 1_500_000})
+		require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 500_000, 1_000_000, snaptype2.Enums.Bodies.String()))))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_UnindexedLeadingBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
-	require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Bodies.String()))))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
+		require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Bodies.String()))))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_HeadersBeyondBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
-	duWriteSegment(t, dirs.Snap, 500_000, 1_000_000, snaptype2.Enums.Headers)
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
+		duWriteSegment(t, dirs.Snap, 500_000, 1_000_000, snaptype2.Enums.Headers)
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_UndecodableBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t)
-	duWriteSegment(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Headers)
-	duWriteSegmentWord(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Bodies, []byte{1})
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t)
+		duWriteSegment(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Headers)
+		duWriteSegmentWord(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Bodies, []byte{1})
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
-	require.Equal(t, uint64(500_000), result.BlockRange[1])
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+		require.Equal(t, uint64(500_000), result.BlockRange[1])
+	})
 }
 
 func TestDUCollect_IndexedBlocksKeepEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Len(t, result.Estimates, 4)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Len(t, result.Estimates, 4)
+	})
 }
 
 func TestDUStepSize_LegacyDatadirIsNotWritten(t *testing.T) {
@@ -1765,11 +1782,11 @@ func Test_DeleteBlockSnaps_NoBlockFilesSweepsTmp(t *testing.T) {
 	confirmDoesntExist(t, tmp)
 }
 
-func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+func accountsDatadirWithAccessors(t *testing.T) (datadir.Dirs, []struct{ key, value []byte }) {
+	t.Helper()
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
 	logger := log.New()
-
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
 		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
@@ -1795,29 +1812,36 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, compressor.Compress())
 	compressor.Close()
 
+	data, err := seg.NewDecompressor(statePath)
+	require.NoError(t, err)
+	defer data.Close()
+	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
+		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt"), filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei"),
+		seg.NewReader(data.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
+		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
+		statecfg.Schema.AccountsDomain.Accessors,
+	))
+	return dirs, entries
+}
+
+func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+	ctx := t.Context()
+	logger := log.New()
+	dirs, entries := accountsDatadirWithAccessors(t)
+
 	oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), oldSalt, 0o644))
 	}
-
-	oldData, err := seg.NewDecompressor(statePath)
-	require.NoError(t, err)
 	oldBtree := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt")
 	oldExistence := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei")
-	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
-		oldBtree, oldExistence,
-		seg.NewReader(oldData.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
-		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
-		statecfg.Schema.AccountsDomain.Accessors,
-	))
-	oldData.Close()
 	require.FileExists(t, oldBtree)
 	require.FileExists(t, oldExistence)
 
 	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
 	args := []string{"erigon", "seg", "accessor", "--log.dir.disable", "--datadir", dirs.DataDir, "--rebuild", "--new-salt"}
 
-	err = app.Run(ctx, args)
+	err := app.Run(ctx, args)
 	require.ErrorContains(t, err, "requires a completed initial snapshot download")
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		salt, readErr := os.ReadFile(filepath.Join(dirs.Snap, name))
@@ -1846,7 +1870,7 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, existenceFilters, 1, "the full command must recreate the state existence filter")
 
-	chainDB = mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
 	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
 	require.NoError(t, err)
@@ -2075,6 +2099,20 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
+	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
+
+	dirs, _ := accountsDatadirWithAccessors(t)
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	err := command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
+}
+
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
@@ -2184,4 +2222,15 @@ func TestStatePublishableRejectsDuplicateIndexVersions(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_0, 0, 1000)), data, 0o644))
 	require.ErrorContains(t, checkIfCaplinSnapshotsPublishable(dirs, true, &cfg), "more than one version")
 	require.NoError(t, reviewStateCheck(t, dirs, &cfg, kv.BlockRoot), "state integrity accepts a superseded index version; publication rejects it")
+}
+
+func TestSegMetaMissingFileReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"v1.0-accounts.0-64.kv", "v1.0-accounts.0-64.bt", "v1.0-accounts.0-64.kvi"} {
+		t.Run(name, func(t *testing.T) {
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+			err := app.Run(t.Context(), []string{"erigon", "seg", "meta", "--log.dir.disable", filepath.Join(dir, name)})
+			require.Error(t, err)
+		})
+	}
 }

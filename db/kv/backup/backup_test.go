@@ -432,3 +432,56 @@ func TestCopyAndCloseReportsAFailedFlush(t *testing.T) {
 	dst := open(dstDir).Readonly(true).MustOpen()
 	require.Error(t, copyAndClose(t.Context(), src, dst, log.New()))
 }
+
+func TestOpenPairKeepsTableFlags(t *testing.T) {
+	from := t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {Flags: kv.DupSort}}
+	}).MustOpen().Close()
+	src, dst, err := OpenPair(from, t.TempDir(), dbcfg.ChainDB, 0, log.New())
+	require.NoError(t, err)
+	defer src.Close()
+	defer dst.Close()
+	require.Equal(t, kv.DupSort, dst.AllTables()[kv.HeaderNumber].Flags)
+}
+
+func TestOpenPairRefusesDestinationWithOtherTableFlags(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).MustOpen().Close()
+	dstOpts := mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {Flags: kv.DupSort}}
+	})
+	dstOpts.MapSize(1 * datasize.GB).GrowthStep(2 * datasize.MB).MustOpen().Close()
+	geometry := func(db kv.RwDB) any {
+		info, err := db.(*mdbx.MdbxKV).Env().Info(nil)
+		require.NoError(t, err)
+		return info.Geo
+	}
+	openAccede := func() kv.RwDB { // keeps the geometry of the file
+		return mdbx.New(dbcfg.ChainDB, log.New()).Path(to).Accede(true).WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).MustOpen()
+	}
+	before := openAccede()
+	want := geometry(before)
+	before.Close()
+	_, _, err := OpenPair(from, to, dbcfg.ChainDB, 0, log.New())
+	require.ErrorContains(t, err, "other flags")
+
+	dst := openAccede()
+	defer dst.Close()
+	require.Equal(t, want, geometry(dst), "a refused copy must not change the geometry")
+	tables, err := tablesOnDisk(t.Context(), dst)
+	require.NoError(t, err)
+	require.Len(t, tables, 1, "a refused copy must not add tables")
+}
+
+func TestOpenPairRefusesDestinationWithExtraTable(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {}}
+	}).MustOpen().Close()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {}, kv.Headers: {}}
+	}).MustOpen().Close()
+	_, _, err := OpenPair(from, to, dbcfg.ChainDB, 0, log.New())
+	require.ErrorContains(t, err, "table "+kv.Headers+" in ")
+}

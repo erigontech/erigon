@@ -117,13 +117,13 @@ func TestPendingTagOnStateEndpoints(t *testing.T) {
 			require.NoError(t, err, "eth_getBalance must not fail on the pending tag")
 			require.Equal(t, wantBalance, gotBalance, "pending must resolve to the latest executed block")
 
-			_, err = api.GetCode(ctx, addr, &pending)
+			_, err = ethGetCode(api, ctx, addr, &pending)
 			require.NoError(t, err)
 
 			_, err = api.GetStorageAt(ctx, addr, "0x0", &pending)
 			require.NoError(t, err)
 
-			_, err = api.GetStorageValues(ctx, map[common.Address][]common.Hash{addr: {{}}}, &pending)
+			_, err = api.GetStorageValues(ctx, map[common.Address]StorageKeys{addr: {{}}}, &pending)
 			require.NoError(t, err)
 
 			wantGas, err := api.EstimateGas(ctx, &ethapi2.CallArgs{From: &addr, To: &addr}, &latestExecuted, nil, nil)
@@ -180,6 +180,7 @@ func TestPendingTagKeepsExplicitEndpointsIntact(t *testing.T) {
 		{"debug_getRawHeader", func() (any, error) { return dbg.GetRawHeader(ctx, pending) }},
 		{"debug_getRawBlock", func() (any, error) { return dbg.GetRawBlock(ctx, pending) }},
 		{"debug_getRawReceipts", func() (any, error) { return dbg.GetRawReceipts(ctx, pending) }},
+		{"debug_getRawTransactions", func() (any, error) { return dbg.GetRawTransactions(ctx, pending) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.call()
@@ -197,7 +198,7 @@ func TestPendingTagStillRejectedByReplayEndpoints(t *testing.T) {
 	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
 	args := ethapi2.CallArgs{From: &addr, To: &addr}
 
-	_, err := api.Call(m.Ctx, args, &pending, nil, nil)
+	_, err := ethCall(api, m.Ctx, args, &pending, nil, nil)
 	require.ErrorIs(t, err, errPendingStateNotSupported)
 
 	_, err = api.CreateAccessList(m.Ctx, args, &pending, nil, nil)
@@ -228,6 +229,10 @@ func TestStateEndpointsPinTheOverlayOnce(t *testing.T) {
 	}{
 		{"eth_getBalance", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
 			_, err := api.GetBalance(m.Ctx, addr, &latest)
+			return err
+		}},
+		{"eth_getAccountInfo", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
+			_, err := api.GetAccountInfo(m.Ctx, addr, &latest)
 			return err
 		}},
 		{"eth_estimateGas", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {

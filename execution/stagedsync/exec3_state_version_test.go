@@ -78,18 +78,23 @@ func TestHistoryTaskSeedsTheFirstTaskOrigin(t *testing.T) {
 			if wrapped {
 				sr = state.NewPrevBlockReader(reader, state.NewPrevBlockList())
 			}
-			ibs := state.New(sr)
-			defer ibs.Close()
-			task := &taskVersion{
-				execTask:   &execTask{Task: &exec.TxTask{Header: &types.Header{Number: *uint256.NewInt(1)}, TxIndex: -1, Logger: log.New()}, index: txIndex - c.firstTask},
-				version:    state.Version{BlockNum: 1, TxNum: blockStart + uint64(txIndex) + 1, TxIndex: txIndex},
-				blockState: &state.BlockState{VersionMap: versionMap},
+			ts := state.New(sr)
+			defer ts.Close()
+			task := &exec.TxTask{
+				BlockContext: &exec.BlockContext{
+					Header:     &types.Header{Number: *uint256.NewInt(1)},
+					Logger:     log.New(),
+					BlockState: &state.BlockState{VersionMap: versionMap},
+				},
+				TxNum:   blockStart + uint64(txIndex) + 1,
+				TxIndex: -1,
+				Index:   txIndex - c.firstTask,
 			}
-			reader.SetTxNum(task.version.TxNum)
-			require.NoError(t, task.Reset(&vm.EVM{}, ibs, nil))
-			nonce, err := ibs.GetNonce(addr)
+			reader.SetTxNum(task.TxNum)
+			require.NoError(t, task.Reset(&vm.EVM{}, ts))
+			nonce, err := ts.GetNonce(addr)
 			require.NoError(t, err)
-			_, err = ibs.FinalizedWrites(&chain.Rules{})
+			_, err = ts.FinalizedWrites(&chain.Rules{})
 			require.NoError(t, err)
 			return nonce
 		}

@@ -118,13 +118,12 @@ func (api *TxPoolAPIImpl) ContentFrom(ctx context.Context, addr common.Address) 
 	pending := make([]types.Transaction, 0, 4)
 	queued := make([]types.Transaction, 0, 4)
 	for i := range reply.Txs {
+		if gointerfaces.ConvertH160toAddress(reply.Txs[i].Sender) != addr {
+			continue
+		}
 		txn, err := types.DecodeWrappedTransaction(reply.Txs[i].RlpTx)
 		if err != nil {
 			return nil, fmt.Errorf("decoding transaction from: %x: %w", reply.Txs[i].RlpTx, err)
-		}
-		sender := gointerfaces.ConvertH160toAddress(reply.Txs[i].Sender)
-		if sender != addr {
-			continue
 		}
 
 		switch reply.Txs[i].TxnType {

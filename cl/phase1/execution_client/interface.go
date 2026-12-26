@@ -42,6 +42,8 @@ var ErrForkChoiceUpdateTimeout = errors.New("forkchoice update timed out")
 // ErrForkChoiceUpdateBusy reports that the execution module did not start the update.
 var ErrForkChoiceUpdateBusy = errors.New("forkchoice update was not started because the execution module is busy")
 
+var ErrForkChoiceUpdateSyncing = errors.New("forkchoice update is waiting for execution sync")
+
 // ErrForkChoiceUpdateNoPayloadID reports that an attribute-bearing update did not start a payload build.
 var ErrForkChoiceUpdateNoPayloadID = errors.New("forkchoice update returned no payload ID")
 
@@ -94,4 +96,9 @@ type ExecutionEngine interface {
 	GetBlobs(ctx context.Context, versionedHashes []common.Hash, version clparams.StateVersion) (blobs [][]byte, proofs [][][]byte, err error)
 	// Client identification
 	GetClientVersionV1(ctx context.Context, callerVersion *engine_types.ClientVersionV1) ([]engine_types.ClientVersionV1, error)
+}
+
+// OfflineReporter is implemented by execution engines that can lose the connection to their EL.
+type OfflineReporter interface {
+	IsOffline() bool
 }

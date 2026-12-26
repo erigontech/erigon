@@ -233,20 +233,26 @@ func IsPendingValidator(cfg *clparams.BeaconChainConfig, pendingDeposits *solid.
 	return false
 }
 
-// IsBuilderPubkey returns true if the given pubkey belongs to any builder in the state.
-// [New in Gloas:EIP7732]
-func IsBuilderPubkey(s abstract.BeaconState, pubkey common.Bytes48) bool {
+// BuilderIndexByPubkey returns the index of the builder with the given pubkey.
+func BuilderIndexByPubkey(s abstract.BeaconState, pubkey common.Bytes48) (int, bool) {
 	builders := s.GetBuilders()
 	if builders == nil {
-		return false
+		return 0, false
 	}
 	for i := 0; i < builders.Len(); i++ {
 		builder := builders.Get(i)
 		if builder != nil && builder.Pubkey == pubkey {
-			return true
+			return i, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// IsBuilderPubkey returns true if the given pubkey belongs to any builder in the state.
+// [New in Gloas:EIP7732]
+func IsBuilderPubkey(s abstract.BeaconState, pubkey common.Bytes48) bool {
+	_, ok := BuilderIndexByPubkey(s, pubkey)
+	return ok
 }
 
 // IsValidDepositSignature validates a validator deposit signature.

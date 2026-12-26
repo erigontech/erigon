@@ -55,7 +55,7 @@ func ecrecoverInput(t *testing.T) ([]byte, accounts.Address) {
 	return input, accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
 }
 
-func callEcrecover(ibs *state.TransactionState, hooks *tracing.Hooks, input []byte, gas uint64) ([]byte, error) {
+func callEcrecover(ts *state.TransactionState, hooks *tracing.Hooks, input []byte, gas uint64) ([]byte, error) {
 	from := accounts.InternAddress(common.HexToAddress("0x1000"))
 	to := accounts.InternAddress(common.HexToAddress("0x01"))
 	config := chain.AllProtocolChanges.Copy()
@@ -64,7 +64,7 @@ func callEcrecover(ibs *state.TransactionState, hooks *tracing.Hooks, input []by
 		Transfer: misc.Transfer,
 		Coinbase: accounts.InternAddress(common.HexToAddress("0x2000")),
 	}
-	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, config, vm.Config{Tracer: hooks})
+	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{Tracer: hooks})
 	if hooks != nil && hooks.OnTxStart != nil {
 		tx := types.NewTransaction(0, to.Value(), new(uint256.Int), 100_000, new(uint256.Int), input)
 		hooks.OnTxStart(evm.GetVMContext(), tx, from)
@@ -93,12 +93,12 @@ func TestEcrecoverPrestate(t *testing.T) {
 				{name: "invalid signature", gas: 3000},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ibs := state.New(state.NewNoopReader())
-					defer ibs.Close()
-					require.NoError(t, ibs.SetNonce(accounts.InternAddress(common.HexToAddress("0x1000")), 1, tracing.NonceChangeUnspecified))
-					require.NoError(t, ibs.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
+					require.NoError(t, ts.SetNonce(accounts.InternAddress(common.HexToAddress("0x1000")), 1, tracing.NonceChangeUnspecified))
+					require.NoError(t, ts.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 					if tc.warm {
-						ibs.AddAddressToAccessList(signer)
+						ts.AddAddressToAccessList(signer)
 					}
 					name := "prestateTracer"
 					var config json.RawMessage
@@ -112,7 +112,7 @@ func TestEcrecoverPrestate(t *testing.T) {
 					if wrapper == "debug" {
 						tracer = debugtracer.New(t.TempDir(), debugtracer.WithWrappedTracer(tracer))
 					}
-					output, err := callEcrecover(ibs, tracer.Hooks, tc.input, tc.gas)
+					output, err := callEcrecover(ts, tracer.Hooks, tc.input, tc.gas)
 					require.ErrorIs(t, err, tc.err)
 					require.Empty(t, output)
 					result, err := tracer.GetResult()
@@ -138,13 +138,13 @@ func TestEcrecoverPrestate(t *testing.T) {
 
 func TestEcrecoverLegacyPrestateReplay(t *testing.T) {
 	input, signer := ecrecoverInput(t)
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetNonce(accounts.InternAddress(common.HexToAddress("0x1000")), 1, tracing.NonceChangeUnspecified))
-	require.NoError(t, ibs.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetNonce(accounts.InternAddress(common.HexToAddress("0x1000")), 1, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tracer, err := tracers.New("prestateTracerLegacy", nil, nil)
 	require.NoError(t, err)
-	output, err := callEcrecover(ibs, tracer.Hooks, input, 6100)
+	output, err := callEcrecover(ts, tracer.Hooks, input, 6100)
 	require.NoError(t, err)
 	require.Empty(t, output)
 	result, err := tracer.GetResult()
@@ -199,21 +199,21 @@ func TestEcrecoverPrestateSenderBalance(t *testing.T) {
 	} {
 		for _, tracerName := range []string{"prestateTracer", "prestateTracerLegacy"} {
 			t.Run(tc.name+"/"+tracerName, func(t *testing.T) {
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				require.NoError(t, ibs.SetBalance(precompile, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
-				require.NoError(t, ibs.SetBalance(signer, *initialBalance, tracing.BalanceChangeUnspecified))
-				require.NoError(t, ibs.SetBalance(tc.from, *initialBalance, tracing.BalanceChangeUnspecified))
-				require.NoError(t, ibs.SetNonce(tc.from, 7, tracing.NonceChangeUnspecified))
-				require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				require.NoError(t, ts.SetBalance(precompile, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetBalance(signer, *initialBalance, tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetBalance(tc.from, *initialBalance, tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetNonce(tc.from, 7, tracing.NonceChangeUnspecified))
+				require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 				tx := types.NewTransaction(7, tc.to.Value(), uint256.NewInt(123), gasLimit, uint256.NewInt(2_000_000_000), input)
 				tx.SetSender(tc.from)
 				msg, err := tx.AsMessage(*types.MakeSigner(config, blockCtx.BlockNumber, blockCtx.Time), &blockCtx.BaseFee, blockCtx.Rules(config))
 				require.NoError(t, err)
 				tracer, err := tracers.New(tracerName, nil, nil)
 				require.NoError(t, err)
-				ibs.SetHooks(tracer.Hooks)
-				evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, config, vm.Config{Tracer: tracer.Hooks})
+				ts.SetHooks(tracer.Hooks)
+				evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ts, config, vm.Config{Tracer: tracer.Hooks})
 				tracer.OnTxStart(evm.GetVMContext(), tx, tc.from)
 				result, err := protocol.NewTxnExecutor(evm, msg, protocol.NewGasPool(gasLimit, 0)).Execute(true, false)
 				require.NoError(t, err)
@@ -251,14 +251,14 @@ func TestEcrecoverAccessList(t *testing.T) {
 		{name: "invalid signature", gas: 3000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 			if tc.warm {
-				ibs.AddAddressToAccessList(signer)
+				ts.AddAddressToAccessList(signer)
 			}
-			tracer := logger.NewAccessListTracer(nil, nil, ibs)
-			output, err := callEcrecover(ibs, tracer.Hooks(), tc.input, tc.gas)
+			tracer := logger.NewAccessListTracer(nil, nil, ts)
+			output, err := callEcrecover(ts, tracer.Hooks(), tc.input, tc.gas)
 			require.ErrorIs(t, err, tc.err)
 			require.Empty(t, output)
 			list := tracer.AccessList()
@@ -277,18 +277,18 @@ func TestEcrecoverPrestateDelegation(t *testing.T) {
 	input, signer := ecrecoverInput(t)
 	target := accounts.InternAddress(common.HexToAddress("0x3000"))
 	code := types.AddressToDelegation(target)
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetCode(target, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(signer, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(target, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(signer, code, tracing.CodeChangeUnspecified))
 	tracer, err := tracers.New("prestateTracer", nil, nil)
 	require.NoError(t, err)
-	snapshot := ibs.PushSnapshot()
-	output, err := callEcrecover(ibs, tracer.Hooks, input, 6100)
+	snapshot := ts.PushSnapshot()
+	output, err := callEcrecover(ts, tracer.Hooks, input, 6100)
 	require.NoError(t, err)
 	require.Equal(t, signer.Value(), common.BytesToAddress(output))
-	ibs.RevertToSnapshot(snapshot, nil)
-	ibs.PopSnapshot(snapshot)
+	ts.RevertToSnapshot(snapshot, nil)
+	ts.PopSnapshot(snapshot)
 	result, err := tracer.GetResult()
 	require.NoError(t, err)
 	var pre prestateTrace

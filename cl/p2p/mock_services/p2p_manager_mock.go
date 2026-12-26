@@ -13,6 +13,7 @@ import (
 	reflect "reflect"
 	time "time"
 
+	p2p "github.com/erigontech/erigon/cl/p2p"
 	discover "github.com/erigontech/erigon/p2p/discover"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	host "github.com/libp2p/go-libp2p/core/host"
@@ -97,6 +98,20 @@ func (m *MockP2PManager) MarkPeerUseful(pid peer.ID) {
 func (mr *MockP2PManagerMockRecorder) MarkPeerUseful(pid any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPeerUseful", reflect.TypeOf((*MockP2PManager)(nil).MarkPeerUseful), pid)
+}
+
+// PeerHeads mocks base method.
+func (m *MockP2PManager) PeerHeads() *p2p.PeerHeads {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PeerHeads")
+	ret0, _ := ret[0].(*p2p.PeerHeads)
+	return ret0
+}
+
+// PeerHeads indicates an expected call of PeerHeads.
+func (mr *MockP2PManagerMockRecorder) PeerHeads() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerHeads", reflect.TypeOf((*MockP2PManager)(nil).PeerHeads))
 }
 
 // PeerLastUseful mocks base method.

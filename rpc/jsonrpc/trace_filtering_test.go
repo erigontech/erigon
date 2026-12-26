@@ -120,21 +120,21 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	cachedReader := state.NewCachedReader(stateReader, sc)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, sc)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedBlockState(ibs)
-	ibs.SetTxContext(block.NumberU64(), -1)
+	ts := state.New(cachedReader)
+	defer ts.Close()
+	transactions.VersionedBlockState(ts)
+	ts.WithTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader,
-		block.HeaderNoCopy(), cfg, ibs, logger, nil)
+		block.HeaderNoCopy(), cfg, ts, logger, nil)
 	require.NoError(t, err)
-	err = ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter)
+	err = ethapi.FinalizeCallTxTo(ts, rules, cachedWriter)
 	require.NoError(t, err)
 
 	// Parallel path — creates its own MDBX read transactions per worker; does
-	// not modify stateReader/ibs, so it is safe to call first.
+	// not modify stateReader/ts, so it is safe to call first.
 	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
 	require.NoError(t, err)
 	require.Len(t, parallelResults, len(txs))
@@ -159,8 +159,8 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 		})
 	}
 
-	// Sequential path — uses the stateReader/ibs prepared above.
-	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, ibs, txs, msgs,
+	// Sequential path — uses the stateReader/cache prepared above.
+	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, cachedReader, state.NewBlockState(nil), txs, msgs,
 		callParams, header, parentNrOrHash.RequireCanonical, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, sequentialResults, len(txs))
@@ -597,14 +597,14 @@ func TestParityTracesMarshalFastJSONMatchesReflection(t *testing.T) {
 				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64(100))},
 				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64(50))}, Type: "create",
 			},
-			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64(-50))}, Type: "call"},
+			{Action: &CallTraceAction{StateGas: new(hexutil.Uint64(100))}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64(-50))}, Type: "call"},
 		},
 		"zero state gas": {
 			{
 				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64)},
 				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "create",
 			},
-			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "call"},
+			{Action: &CallTraceAction{StateGas: new(hexutil.Uint64)}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "call"},
 		},
 		"all kinds": {
 			{
@@ -783,12 +783,14 @@ func TestCallBlockRewardSystemCallParentHash(t *testing.T) {
 type blockHashRewardEngine struct {
 	protocolrules.Engine
 	contract accounts.Address
+	header   *types.Header
 	result   []byte
 	called   bool
 }
 
-func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, _ *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
+func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, header *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
 	e.called = true
+	e.header = header
 	e.result, _ = syscall(e.contract, nil)
 	return nil, nil
 }
@@ -820,6 +822,77 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 	}
 }
 
+func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	// Returns TIMESTAMP, NUMBER and COINBASE as three 32-byte words.
+	code := []byte{
+		byte(vm.TIMESTAMP), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.NUMBER), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.COINBASE), byte(vm.PUSH1), 64, byte(vm.MSTORE),
+		byte(vm.PUSH1), 96, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[2]
+	overrideTime := block.Time() + 12345
+	overrideNumber := block.NumberU64() + 100
+	overrideCoinbase := common.HexToAddress("0xfee")
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{
+			Time:         newUint64(overrideTime),
+			Number:       newBig(overrideNumber),
+			FeeRecipient: &overrideCoinbase,
+		},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, engine.result, 96)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result[:32]), "reward call TIMESTAMP")
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideNumber)), common.BytesToHash(engine.result[32:64]), "reward call NUMBER")
+	require.Equal(t, overrideCoinbase, common.BytesToAddress(engine.result[64:]), "reward call COINBASE")
+
+	require.NotNil(t, engine.header)
+	require.Equal(t, block.Hash(), engine.header.Hash(), "CalculateRewards gets the canonical header")
+}
+
+func TestTraceBlockRewardBlockHashUnderNumberOverride(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	const canonicalParent, overrideNumber = 2, 103
+	// Returns BLOCKHASH(canonicalParent) and BLOCKHASH(overrideNumber-1).
+	code := []byte{
+		byte(vm.PUSH1), canonicalParent, byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), overrideNumber - 1, byte(vm.BLOCKHASH), byte(vm.PUSH1), 32, byte(vm.MSTORE),
+		byte(vm.PUSH1), 64, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	block := generated.Blocks[2]
+	require.Equal(t, uint64(canonicalParent+1), block.NumberU64())
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Number: newBig(overrideNumber)},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, engine.result, 64)
+	require.Equal(t, block.ParentHash(), common.BytesToHash(engine.result[:32]), "real parent at its canonical height")
+	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result[32:]), "no block at the synthetic parent height")
+}
+
 // rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
 // history after the reward txNum differs from history at the block-end txNum.
 type rewardWriteFinalizeEngine struct {
@@ -828,17 +901,17 @@ type rewardWriteFinalizeEngine struct {
 	writeData []byte
 }
 
-func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
 	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
 	if _, err := syscall(e.contract, e.writeData); err != nil {
 		return nil, err
 	}
-	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+	return e.Engine.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 }
 
-func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
@@ -847,7 +920,7 @@ func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, he
 	if _, err := syscall(e.contract, e.writeData); err != nil {
 		return nil, nil, err
 	}
-	return e.Engine.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
+	return e.Engine.FinalizeAndAssemble(config, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
 }
 
 // TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
@@ -1081,4 +1154,20 @@ func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
 	require.Len(t, engine.result, 32)
 	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result),
 		"reward must see empty storage when the override skips the conditional writes")
+}
+
+func TestTraceFilterRejectsUnknownTracerConfigMemberWithoutTxs(t *testing.T) {
+	m := execmoduletester.New(t)
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	api := newTraceApiForTest(m)
+	from, to := rpc.BlockNumber(1), rpc.BlockNumber(3)
+	tracerConfig := json.RawMessage(`{"includePrecompile":true}`)
+	stream := jsonstream.New(nil)
+	err = api.Filter(m.Ctx, TraceFilterRequest{FromBlock: &from, ToBlock: &to}, &config.TraceConfig{TracerConfig: &tracerConfig}, stream)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	require.Empty(t, stream.Buffer())
 }

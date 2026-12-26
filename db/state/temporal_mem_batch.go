@@ -25,6 +25,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -101,8 +102,8 @@ type TemporalMemBatch struct {
 	// step entries for the same real key (e.g. a commitment branch that was
 	// written in both step N and N+1 during forward execution). Collapsing
 	// these — as unwindChangeset does — loses every step except the one that
-	// happened to be iterated last, leaving orphan domain entries at steps
-	// above the unwind target.
+	// happened to be iterated last, so the unwind can put back the wrong
+	// value at the target step.
 	unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
 
 	metrics *kvmetrics.DomainMetrics
@@ -580,6 +581,18 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		}
 		return it(k, v)
 	}
+	if roTx == nil {
+		if domain != kv.StorageDomain {
+			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
+		}
+		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
+			vals := ramIter.Value()
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+				return err
+			}
+		}
+		return nil
+	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }
 
@@ -789,7 +802,7 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 
 			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
-			// the full list to delete every orphan step entry from MDBX.
+			// the full list to put back the right value at the target step.
 			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
 
 			for _, change := range changes {
@@ -1053,6 +1066,68 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 	}
 
 	return nil
+}
+
+type bufferedWrites struct {
+	domains [kv.DomainLen][]*DomainBufferedWriter
+	iis     []*InvertedIndexBufferedWriter
+}
+
+func (b *bufferedWrites) Flush(ctx context.Context, tx kv.RwTx) error {
+	defer b.Close() // a failed flush leaves writers open
+	return flushWriterLists(ctx, tx, &b.domains, b.iis, 0)
+}
+
+func (b *bufferedWrites) Close() {
+	for _, ws := range b.domains {
+		for _, w := range ws {
+			w.Close()
+		}
+	}
+	for _, w := range b.iis {
+		w.close()
+	}
+}
+
+// DetachBuffered detaches the domain and index writes buffered so far, except commitment, and leaves empty buffers in
+// their place. Only the goroutine that writes them may call it. It returns nil for a batch with merged or unwound
+// writers: Flush writes those first, so they would overwrite newer values.
+func (sd *TemporalMemBatch) DetachBuffered() kv.BufferedWrites {
+	if sd.hasMergedWriters() {
+		return nil
+	}
+	b := &bufferedWrites{iis: make([]*InvertedIndexBufferedWriter, 0, len(sd.iiWriters))}
+	for d, w := range sd.domainWriters {
+		if w != nil && kv.Domain(d) != kv.CommitmentDomain {
+			b.domains[d] = []*DomainBufferedWriter{w.detach()}
+		}
+	}
+	for _, w := range sd.iiWriters {
+		if w != nil {
+			b.iis = append(b.iis, w.detach())
+		}
+	}
+	return b
+}
+
+// DetachCommitment is DetachBuffered for the commitment writes. Only the goroutine that writes them may call it, and
+// it must hold the lock that guards the commitment writer's diff.
+func (sd *TemporalMemBatch) DetachCommitment() kv.BufferedWrites {
+	w := sd.domainWriters[kv.CommitmentDomain]
+	if w == nil || sd.hasMergedWriters() {
+		return nil
+	}
+	b := &bufferedWrites{}
+	b.domains[kv.CommitmentDomain] = []*DomainBufferedWriter{w.detach()}
+	return b
+}
+
+func (sd *TemporalMemBatch) hasMergedWriters() bool {
+	sd.rlockAllDomains()
+	defer sd.runlockAllDomains()
+	return sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.preUnwindIIWriters) > 0 ||
+		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 }) ||
+		slices.ContainsFunc(sd.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
 }
 
 func (sd *TemporalMemBatch) flushDiffSet(_ context.Context, tx kv.RwTx) error {

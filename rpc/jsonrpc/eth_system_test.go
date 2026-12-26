@@ -34,6 +34,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -44,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -549,12 +552,39 @@ func TestGasPriceBaseFeeFromTipHead(t *testing.T) {
 	require.Equal(t, want, (*uint256.Int)(price))
 }
 
+func TestEthConfigPQRegistrationContracts(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(10)
+	validator, builder := common.Address{0xa1}, common.Address{0xb1}
+	cfg.ValidatorPQRegistrationContract = &validator
+	cfg.BuilderPQRegistrationContract = &builder
+
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	beforeBogota := hexutil.Uint64(9)
+	resp, err := api.Config(t.Context(), &beforeBogota)
+	require.NoError(t, err)
+	require.NotNil(t, resp.Next)
+	for key, want := range map[string]common.Address{
+		"VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS": validator,
+		"BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS":   builder,
+	} {
+		require.NotContains(t, resp.Current.SystemContracts, key)
+		require.Equal(t, want, resp.Next.SystemContracts[key], key)
+	}
+}
+
 func TestEthConfig(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
 	t.Parallel()
 	toTimeArg := func(t hexutil.Uint64) *hexutil.Uint64 { return &t }
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	// One chain per genesis file. A case with a head writes to its chain, so it gets its own.
+	sharedChains := map[string]*execmoduletester.ExecModuleTester{}
+	parent := t
 	for _, test := range []struct {
 		name                 string
 		genesisFilePath      string
@@ -638,17 +668,20 @@ func TestEthConfig(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-			require.NoError(t, err)
-			genesisBytes, err := os.ReadFile(test.genesisFilePath)
-			require.NoError(t, err)
-			var genesis types.Genesis
-			err = json.Unmarshal(genesisBytes, &genesis)
-			require.NoError(t, err)
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&genesis), execmoduletester.WithKey(key))
-			defer m.Close()
+			m := sharedChains[test.genesisFilePath]
+			if m == nil || test.head != nil {
+				var genesis types.Genesis
+				require.NoError(t, common.LoadJSON(test.genesisFilePath, &genesis))
+				owner := parent
+				if test.head != nil {
+					owner = t
+				}
+				m = execmoduletester.New(owner, execmoduletester.WithGenesisSpec(&genesis), execmoduletester.WithKey(key))
+				if test.head == nil {
+					sharedChains[test.genesisFilePath] = m
+				}
+			}
 			eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 			if test.head != nil {
 				tx, err := m.DB.BeginTemporalRw(ctx)
@@ -736,17 +769,18 @@ func TestBlobBaseFee(t *testing.T) {
 		require.NotNil(t, result)
 	})
 
-	// The head's own excess blob gas is priced with the blob schedule at the head's timestamp, also when BPO1 starts in
-	// the next slot. The head carries three blobs, so the next block's value differs from these expected values:
-	// fake_exponential(1, 80_000_000, fraction) with the Osaka and the BPO1 update fraction.
+	// The next block's blob base fee uses the blob schedule at the head's timestamp, also when BPO1 starts in the next
+	// slot; the head's own fee is 8_669_718 before BPO1 and 14_547 at it.
 	const headTime, excessBlobGas = 1_000_000, 80_000_000
 	for _, c := range []struct {
 		name     string
 		bpo1Time uint64
+		baseFee  *uint256.Int
 		want     uint64
 	}{
-		{"BPO1 starts in the next slot", headTime + 12, 8_669_718},
-		{"BPO1 starts at the head", headTime, 14_547},
+		{"BPO1 starts in the next slot", headTime + 12, nil, 8_899_635},
+		{"BPO1 starts in the next slot, below the reserve price", headTime + 12, uint256.NewInt(7), 8_014_995},
+		{"BPO1 starts at the head", headTime, nil, 14_778},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -755,7 +789,7 @@ func TestBlobBaseFee(t *testing.T) {
 			config.BlobSchedule = map[string]*params.BlobConfig{"bpo1": {Target: 10, Max: 15, BaseFeeUpdateFraction: 8346193}}
 			excess, blobGasUsed := uint64(excessBlobGas), uint64(3*params.GasPerBlob)
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
-				Config: &config, Timestamp: headTime, ExcessBlobGas: &excess, BlobGasUsed: &blobGasUsed,
+				Config: &config, Timestamp: headTime, BaseFee: c.baseFee, ExcessBlobGas: &excess, BlobGasUsed: &blobGasUsed,
 				Alloc: types.GenesisAlloc{addr: {Balance: big.NewInt(math.MaxInt64)}},
 			}), execmoduletester.WithKey(key))
 			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -763,6 +797,10 @@ func TestBlobBaseFee(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, c.want, result.ToInt().Uint64())
+
+			history, err := api.FeeHistory(context.Background(), 1, rpc.LatestBlockNumber, nil)
+			require.NoError(t, err)
+			require.Equal(t, c.want, history.BlobBaseFee[len(history.BlobBaseFee)-1].ToInt().Uint64())
 		})
 	}
 }
@@ -799,10 +837,10 @@ func createGasPriceTestKV(t testing.TB, config *chain.Config, chainSize int) *ex
 	return m
 }
 
-// feeHistoryResult must keep the hexutil.Big wire format: 0x-prefixed hex without leading zeros.
+// feeHistoryResult writes quantities as 0x-prefixed hex without leading zeros.
 func TestFeeHistoryResultJSON(t *testing.T) {
 	res := feeHistoryResult{
-		OldestBlock:  (*hexutil.Big)(big.NewInt(16)),
+		OldestBlock:  hexutil.Uint64(16),
 		Reward:       [][]hexutil.U256{{hexutil.U256(*uint256.NewInt(0)), hexutil.U256(*uint256.NewInt(1_000_000_000))}},
 		BaseFee:      []hexutil.U256{hexutil.U256(*uint256.NewInt(1)), hexutil.U256(*new(uint256.Int).Lsh(uint256.NewInt(1), 255))},
 		GasUsedRatio: []float64{0.5},
@@ -812,23 +850,113 @@ func TestFeeHistoryResultJSON(t *testing.T) {
 	require.JSONEq(t, `{"oldestBlock":"0x10","reward":[["0x0","0x3b9aca00"]],"baseFeePerGas":["0x1","0x8000000000000000000000000000000000000000000000000000000000000000"],"gasUsedRatio":[0.5]}`, string(got))
 }
 
+// A fee history with no blocks still holds the baseFeePerGas and gasUsedRatio
+// arrays that the spec requires.
+func TestFeeHistoryEmpty(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	result, err := api.FeeHistory(context.Background(), 0, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	got, err := jsonstream.Marshal(result)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
+}
+
+func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain, err := m.GenerateChain(3, logTopicAt(t, 1, common.Hash{1}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	db, _ := remoteHistoryDB(t, m.DB)
+	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, nil)
+	hash := chain.Blocks[1].Hash()
+	perBlock := fmt.Errorf("unexpected per-block header read")
+	reader := base._blockReader
+	for i, block := range chain.Blocks {
+		base._blockReader = failHeaderReadBlockReader{FullBlockReader: base._blockReader, blockNumber: uint64(i + 1), hash: block.Hash(), err: perBlock}
+	}
+	local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	want, err := local.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Len(t, want.GasUsedRatio, 3)
+	api := newEthApiForTest(base, db, nil, nil)
+	got, err := api.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	again, err := api.FeeHistory(t.Context(), 1, 2, nil)
+	require.NoError(t, err)
+	require.Equal(t, want.GasUsedRatio[1:2], again.GasUsedRatio)
+	writeSibling := func(extra byte) common.Hash {
+		t.Helper()
+		h := chain.Blocks[0].Header()
+		h.Extra = []byte{extra}
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			return rawdb.WriteHeader(tx, h)
+		}))
+		return h.Hash()
+	}
+	writeSibling(1)
+	got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	extra := []common.Hash{writeSibling(2), writeSibling(3), writeSibling(4)}
+	_, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.ErrorIs(t, err, perBlock)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, h := range extra {
+			rawdb.DeleteHeader(tx, h, 1)
+		}
+		return nil
+	}))
+
+	base._blockReader = reader
+	for _, body := range [][]byte{{0xff}, nil} {
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			if body == nil {
+				rawdb.DeleteBody(tx, hash, 2)
+				return nil
+			}
+			return tx.Put(kv.BlockBody, dbutils.BlockBodyKey(2, hash), body)
+		}))
+		got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+		require.NoError(t, err)
+		require.Equal(t, want.GasUsedRatio[:1], got.GasUsedRatio)
+	}
+}
+
+func TestFeeHistoryHugeBlockCount(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	for _, count := range []rpc.DecimalOrHex{1, 1 << 63, math.MaxUint64} {
+		result, err := api.FeeHistory(context.Background(), count, rpc.LatestBlockNumber, nil)
+		require.NoError(t, err)
+		require.Len(t, result.GasUsedRatio, 1, "blockCount %d", uint64(count))
+	}
+}
+
 func TestFeeHistoryResultFastJSONMatchesEncodingJSON(t *testing.T) {
 	u := func(v uint64) hexutil.U256 { return hexutil.U256(*uint256.NewInt(v)) }
 	maxU256 := hexutil.U256(*new(uint256.Int).SetAllOne())
 	cases := map[string]*feeHistoryResult{
 		"rewards and blobs": {
-			OldestBlock:      (*hexutil.Big)(big.NewInt(25_981_495)),
+			OldestBlock:      hexutil.Uint64(25_981_495),
 			Reward:           [][]hexutil.U256{{u(0), u(0xb), maxU256}, {}, nil},
 			BaseFee:          []hexutil.U256{u(1), u(83_553_224), maxU256, u(0)},
 			GasUsedRatio:     []float64{0, 0.5, 0.9996815666666666, 1e-7, 2.5e-10, 1e21, 123456789.125, math.Copysign(0, -1)},
 			BlobBaseFee:      []hexutil.U256{u(1), u(0x71301e)},
 			BlobGasUsedRatio: []float64{0.2857142857142857, 1},
 		},
-		"headers only":   {OldestBlock: (*hexutil.Big)(big.NewInt(16)), BaseFee: []hexutil.U256{u(7)}, GasUsedRatio: []float64{0.25}, BlobGasUsedRatio: []float64{}},
-		"no blocks":      {OldestBlock: (*hexutil.Big)(big.NewInt(0))},
-		"empty slices":   {OldestBlock: (*hexutil.Big)(big.NewInt(1)), Reward: [][]hexutil.U256{}, BaseFee: []hexutil.U256{}, GasUsedRatio: []float64{}},
-		"nil oldest":     {GasUsedRatio: []float64{1}},
-		"negative float": {OldestBlock: (*hexutil.Big)(big.NewInt(1)), GasUsedRatio: []float64{-0.75, -3e-9}},
+		"headers only":   {OldestBlock: hexutil.Uint64(16), BaseFee: []hexutil.U256{u(7)}, GasUsedRatio: []float64{0.25}, BlobGasUsedRatio: []float64{}},
+		"no blocks":      {OldestBlock: hexutil.Uint64(0)},
+		"empty slices":   {OldestBlock: hexutil.Uint64(1), Reward: [][]hexutil.U256{}, BaseFee: []hexutil.U256{}, GasUsedRatio: []float64{}},
+		"zero oldest":    {GasUsedRatio: []float64{1}},
+		"negative float": {OldestBlock: hexutil.Uint64(1), GasUsedRatio: []float64{-0.75, -3e-9}},
 		"nil result":     nil,
 	}
 	for name, res := range cases {

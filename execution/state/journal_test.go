@@ -56,9 +56,11 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			j.selfdestructChange(addr, false, val, false, false, 0, false, false)
 		}},
 		{"balanceChange", kindBalance, func(j *journal) { j.balanceChange(addr, val, false, false) }},
+		{"deferredCredit", kindDeferredCredit, func(j *journal) { j.deferredCredit(addr, val) }},
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
-		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, nil, accounts.CodeHash{}, false) }},
+		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, accounts.Code{}, false) }},
+		{"pendingDelegationChange", kindPendingDelegation, func(j *journal) { j.pendingDelegationChange(addr, accounts.NilAddress) }},
 		{"refundChange", kindRefund, func(j *journal) { j.refundChange(7) }},
 		{"touchAccount", kindTouch, func(j *journal) { j.touchAccount(addr, false, val) }},
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},
@@ -77,8 +79,8 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			ctx.RecordStorageCharge(addr, key)
 		}},
 		{"frameTransient", kindFrameTransient, func(j *journal) {
-			ibs := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
-			ibs.ResetFrameTransientStorage()
+			ts := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
+			ts.ResetFrameTransientStorage()
 		}},
 	}
 
@@ -98,6 +100,9 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			// revert decrements exactly once, for exactly the address dirtied()
 			// names, so the constructor must have incremented exactly that.
 			wantAddr, wantDirty := j.entries[0].dirtied()
+			if tc.kind == kindDeferredCredit && wantDirty {
+				t.Fatal("deferred credit must not mark an account dirty")
+			}
 			if !wantDirty {
 				if len(j.dirties) != 0 {
 					t.Errorf("dirtied %d accounts, but dirtied() reports the kind is clean", len(j.dirties))
@@ -146,15 +151,15 @@ func BenchmarkJournalStorageChange(b *testing.B) {
 }
 
 // TestJournalResetDropsEntriesItReslicesPast pins that Reset clears the journalExtra
-// pointers in the capacity tail it reslices past, so a large prevcode payload cannot be
+// pointers in the capacity tail it reslices past, so a large bytecode slice cannot be
 // pinned alive by a stale entry after the journal is reused.
 func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 	j := newJournal()
 	t.Cleanup(j.release)
 
 	addr := accounts.InternAddress(common.Address{1})
-	j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
-	j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
+	j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
+	j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	if len(j.entries) != 2 {
 		t.Fatalf("expected 2 entries, got %d", len(j.entries))
 	}
@@ -164,8 +169,8 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 	tail := j.entries[:cap(j.entries)]
 	for i, e := range tail {
 		if e.extra != nil {
-			t.Fatalf("entry %d still pins a journalExtra after Reset (prevcode %d bytes)",
-				i, len(e.extra.prevcode))
+			t.Fatalf("entry %d still pins a journalExtra after Reset (%d bytes of bytecode)",
+				i, e.extra.prevCode.Len())
 		}
 	}
 }
@@ -173,21 +178,21 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 // TestJournalRevertDropsTheEntriesItTruncates pins the same for revert: the entries a
 // revert truncates must not keep their journalExtra pinned after a following Reset.
 func TestJournalRevertDropsTheEntriesItTruncates(t *testing.T) {
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
+	ts := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
 	addr := accounts.InternAddress(common.Address{1})
 
-	j := ibs.journal
+	j := ts.journal
 	for range 4 {
-		j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
+		j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	}
 
-	j.revert(ibs, 2)
+	j.revert(ts, 2)
 	j.Reset()
 
 	for i, e := range j.entries[:cap(j.entries)] {
 		if e.extra != nil {
-			t.Fatalf("entry %d still pins a journalExtra after Reset (prevcode %d bytes)",
-				i, len(e.extra.prevcode))
+			t.Fatalf("entry %d still pins a journalExtra after Reset (%d bytes of bytecode)",
+				i, e.extra.prevCode.Len())
 		}
 	}
 }

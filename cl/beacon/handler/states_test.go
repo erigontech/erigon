@@ -18,6 +18,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -189,6 +189,21 @@ func TestGetStateRoot(t *testing.T) {
 			require.Equal(t, data["root"], "0x"+common.Bytes2Hex(postRoot[:]))
 		})
 	}
+}
+
+func TestGetStateFullMissingRandaoMixReturns404(t *testing.T) {
+	db, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((postState.Slot()/slotsPerEpoch-1)*slotsPerEpoch))
+	}))
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/debug/beacon/states/"+strconv.FormatUint(postState.Slot(), 10), nil)
+	req.Header.Set("Accept", "application/octet-stream")
+	rec := httptest.NewRecorder()
+	handler.mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "randao mix")
 }
 
 func TestGetStateFullHistorical(t *testing.T) {
@@ -609,6 +624,55 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	}
 }
 
+func TestMissingSyncCommitteesBeforeInvalidEpoch(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[0].Block.Slot
+	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CurrentSyncCommittee, key); err != nil {
+			return err
+		}
+		return tx.Delete(kv.NextSyncCommittee, key)
+	}))
+
+	epoch := slot/cfg.SlotsPerEpoch + 2*cfg.EpochsPerSyncCommitteePeriod
+	path := fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", slot, epoch)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "could not read sync committees")
+}
+
+func TestGetStateSyncCommitteesEpochOutsideStatePeriod(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	var err error
+	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	stateEpoch := postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
+	epochsPerPeriod := handler.beaconChainCfg.EpochsPerSyncCommitteePeriod
+
+	for _, c := range []struct {
+		name  string
+		epoch uint64
+		code  int
+	}{
+		{name: "state period", epoch: stateEpoch, code: http.StatusOK},
+		{name: "next period", epoch: stateEpoch + epochsPerPeriod, code: http.StatusOK},
+		{name: "two periods ahead", epoch: stateEpoch + 2*epochsPerPeriod, code: http.StatusBadRequest},
+		// Its first slot wraps to the first slot of the state's epoch.
+		{name: "epoch whose slot overflows", epoch: math.MaxUint64/handler.beaconChainCfg.SlotsPerEpoch + 1 + stateEpoch, code: http.StatusBadRequest},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", postState.Slot(), c.epoch), http.NoBody))
+			require.Equal(t, c.code, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 func TestGetStateFinalityCheckpoints(t *testing.T) {
 	// setupTestingHandler(t, clparams.Phase0Version)
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
@@ -808,6 +872,58 @@ func TestGetRandaoHistoricalEpochBoundary(t *testing.T) {
 	}
 }
 
+func TestGetRandaoFromForkchoice(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+	lastRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+
+	cfg := handler.beaconChainCfg
+	stateEpoch := postState.Slot() / cfg.SlotsPerEpoch
+	fcu.RandaoMixVal = map[common.Hash]map[uint64]common.Hash{
+		lastRoot: {
+			stateEpoch:     {0x11, 0x22},
+			stateEpoch - 1: {0x33, 0x44},
+		},
+	}
+
+	code, body := getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x1122000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+
+	code, body = getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao?epoch="+strconv.FormatUint(stateEpoch-1, 10))
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x3344000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+}
+
+func TestGetRandaoNonCanonicalForkchoice(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+
+	slot := blocks[0].Block.Slot
+	root := common.Hash{0xca, 0xfd}
+	stateRoot := common.Hash{0xca, 0xfe}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteStateRoot(tx, root, stateRoot)
+	}))
+
+	cfg := handler.beaconChainCfg
+	stateEpoch := slot / cfg.SlotsPerEpoch
+	fcu.RandaoMixVal = map[common.Hash]map[uint64]common.Hash{root: {stateEpoch: {0x55, 0x66}}}
+	path := "/eth/v1/beacon/states/0x" + common.Bytes2Hex(stateRoot[:]) + "/randao"
+
+	code, body := getProposerDutiesStatus(t, handler, path)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x5566000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+
+	delete(fcu.RandaoMixVal, root)
+	code, _ = getProposerDutiesStatus(t, handler, path)
+	require.Equal(t, http.StatusNotFound, code)
+}
+
 func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -921,6 +1037,34 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	}))
 	rec := requireCommitteeStatus(t, h, side.Header.Root.Hex(), epoch, http.StatusNotFound)
 	require.Contains(t, rec.Body.String(), "state not found")
+}
+
+func TestGetCommitteesMissingActiveIndicesReturns404(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
+	epoch := slot/slotsPerEpoch + 1
+
+	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusNotFound)
+	require.Contains(t, rec.Body.String(), "active validator indices not found")
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		indices, err := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4((epoch-1)*slotsPerEpoch))
+		if err != nil {
+			return err
+		}
+		require.NotEmpty(t, indices)
+		return tx.Put(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(epoch*slotsPerEpoch), bytes.Clone(indices))
+	}))
+	rec = requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusOK)
+	var body struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.NotEmpty(t, body.Data)
+	require.NotEmpty(t, body.Data[0].Validators)
 }
 
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
@@ -1092,23 +1236,93 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 	}
 }
 
-// The response can be hundreds of MB on mainnet, so it must not stay in the pool.
-func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
-	seed := new(strings.Builder)
-	saved := stringsBuilderPool
-	stringsBuilderPool = &sync.Pool{New: func() any { return seed }}
-	t.Cleanup(func() { stringsBuilderPool = saved })
+func doProposerLookahead(t *testing.T, server *httptest.Server, stateID, accept string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/"+stateID+"/proposer_lookahead", nil)
+	require.NoError(t, err)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Header, body
+}
 
-	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count, false)
-	balances := solid.NewUint64ListSSZ(count)
-	for i := range count {
-		balances.Append(uint64(i))
+func requireProposerLookaheadJSONAndSSZ(t *testing.T, server *httptest.Server, stateID string, wantOptimistic, wantFinalized bool, want solid.Uint64VectorSSZ) {
+	t.Helper()
+	wantStrings := make([]string, want.Length())
+	wantSSZ := make([]byte, 0, want.Length()*8)
+	want.Range(func(i int, v uint64, _ int) bool {
+		wantStrings[i] = strconv.FormatUint(v, 10)
+		wantSSZ = binary.LittleEndian.AppendUint64(wantSSZ, v)
+		return true
+	})
+	wantVersion := clparams.FuluVersion.String()
+	wantJSON, err := json.Marshal(map[string]any{
+		"version":              wantVersion,
+		"execution_optimistic": wantOptimistic,
+		"finalized":            wantFinalized,
+		"data":                 wantStrings,
+	})
+	require.NoError(t, err)
+	for _, accept := range []string{"", "application/json"} {
+		code, headers, body := doProposerLookahead(t, server, stateID, accept)
+		require.Equal(t, http.StatusOK, code, string(body))
+		require.Equal(t, "application/json", headers.Get("Content-Type"))
+		require.Equal(t, wantVersion, headers.Get("Eth-Consensus-Version"))
+		require.JSONEq(t, string(wantJSON), string(body))
 	}
 
-	responseValidators(httptest.NewRecorder(), nil, nil, 0, balances, validators, true, false)
+	code, headers, body := doProposerLookahead(t, server, stateID, "application/octet-stream")
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, "application/octet-stream", headers.Get("Content-Type"))
+	require.Equal(t, wantVersion, headers.Get("Eth-Consensus-Version"))
+	require.Equal(t, wantSSZ, body)
+}
 
-	require.Zero(t, seed.Len(), "pooled builder still holds the whole response")
+func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+
+	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
+	for i := range lookahead.Length() {
+		lookahead.Set(i, uint64(i)*17+1)
+	}
+	lookahead.Set(0, math.MaxUint64)
+	fcu.ProposerLookaheadVal = lookahead
+
+	code, _, body := doProposerLookahead(t, server, "head", "")
+	require.Equal(t, http.StatusBadRequest, code, string(body))
+	require.Contains(t, string(body), "not available before Fulu")
+
+	cfg.FuluForkEpoch = epoch
+
+	for _, tc := range []struct {
+		name          string
+		optimistic    bool
+		finalizedSlot uint64
+		wantFinalized bool
+	}{
+		{name: "optimistic unfinalized", optimistic: true, finalizedSlot: slot - 1, wantFinalized: false},
+		{name: "verified finalized", optimistic: false, finalizedSlot: slot, wantFinalized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcu.IsRootOptimisticVal = tc.optimistic
+			fcu.FinalizedSlotVal = tc.finalizedSlot
+			requireProposerLookaheadJSONAndSSZ(t, server, "head", tc.optimistic, tc.wantFinalized, lookahead)
+		})
+	}
 }
 
 // A state that left the fork-choice cache is served from the epoch data stored under the
@@ -1120,23 +1334,10 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	require.NotZero(t, epoch%cfg.SlotsPerEpoch, "the epoch must not also be an epoch-start slot")
 	postRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
+	stateID := "0x" + common.Bytes2Hex(postRoot[:])
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
-	get := func() (int, []string) {
-		req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/proposer_lookahead", nil)
-		require.NoError(t, err)
-		resp, err := server.Client().Do(req)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		var body struct {
-			Data []string `json:"data"`
-		}
-		if resp.StatusCode == http.StatusOK {
-			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-		}
-		return resp.StatusCode, body.Data
-	}
 
 	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
 	for i := range lookahead.Length() {
@@ -1144,7 +1345,7 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	}
 	// Every raw state carries a zero-filled lookahead, so a cached pre-Fulu state is still refused.
 	fcu.ProposerLookaheadVal = lookahead
-	code, _ := get()
+	code, _, _ := doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusBadRequest, code)
 	fcu.ProposerLookaheadVal = nil
 
@@ -1152,7 +1353,7 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	cfg.FuluForkEpoch = epoch - 1
 	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(postState.Slot()))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Delete(kv.EpochData, key) }))
-	code, _ = get()
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
 
 	epochData := &state_accessors.EpochData{JustificationBits: &cltypes.JustificationBits{}, ProposerLookahead: lookahead, BeaconConfig: cfg, Version: clparams.FuluVersion}
@@ -1162,13 +1363,122 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 		return tx.Put(kv.EpochData, key, buf.Bytes())
 	}))
 
-	code, data := get()
-	require.Equal(t, http.StatusOK, code)
-	require.Len(t, data, lookahead.Length())
-	require.Equal(t, strconv.Itoa(lookahead.Length()-1), data[len(data)-1])
+	fcu.FinalizedSlotVal = postState.Slot()
+	requireProposerLookaheadJSONAndSSZ(t, server, stateID, false, true, lookahead)
 
 	// The row belongs to the canonical chain; a side-branch state must not be served from it.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return beacon_indicies.MarkRootCanonical(tx, postState.Slot(), common.Hash{1}) }))
-	code, _ = get()
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
+}
+
+// The row of the first Fulu epoch has no lookahead, so the handler takes it from the reconstructed state.
+func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
+	db, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	require.NotZero(t, slot%cfg.SlotsPerEpoch, "the state must not be the first slot of its epoch")
+	cfg.FuluForkEpoch = epoch
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+	stateID := "0x" + common.Bytes2Hex(postRoot[:])
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+
+	// The fixture was archived as Electra, but the state of a Fulu epoch has the Fulu version.
+	code, _, _ := doProposerLookahead(t, server, stateID, "")
+	require.Equal(t, http.StatusInternalServerError, code)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		slotData, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), slot)
+		if err != nil {
+			return err
+		}
+		slotData.Version = clparams.FuluVersion
+		var buf bytes.Buffer
+		if err := slotData.Serialize(&buf); err != nil {
+			return err
+		}
+		return tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), buf.Bytes())
+	}))
+
+	want := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
+	for i := range cfg.MinSeedLookahead + 1 {
+		indices, err := postState.GetBeaconProposerIndices(epoch + i)
+		require.NoError(t, err)
+		require.Len(t, indices, int(cfg.SlotsPerEpoch))
+		for j, index := range indices {
+			want.Set(int(i*cfg.SlotsPerEpoch)+j, index)
+		}
+	}
+
+	requireProposerLookaheadJSONAndSSZ(t, server, stateID, false, false, want)
+
+	seedMixKey := base_encoding.Encode64ToBytes4((epoch - 1) * cfg.SlotsPerEpoch)
+	var seedMix []byte
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		v, err := tx.GetOne(kv.RandaoMixes, seedMixKey)
+		if err != nil {
+			return err
+		}
+		seedMix = bytes.Clone(v)
+		return tx.Delete(kv.RandaoMixes, seedMixKey)
+	}))
+	require.Len(t, seedMix, 32)
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
+	require.Equal(t, http.StatusNotFound, code)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.RandaoMixes, seedMixKey, seedMix); err != nil {
+			return err
+		}
+		return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
+	}))
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
+	require.Equal(t, http.StatusNotFound, code)
+}
+
+func TestGetStateProposerLookaheadHistoricalStateNotSyncedReturns503(t *testing.T) {
+	db, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	require.NotZero(t, slot%cfg.SlotsPerEpoch, "the state must not be the first slot of its epoch")
+	cfg.FuluForkEpoch = epoch
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
+		slotData, err := state_accessors.ReadSlotData(getter, slot)
+		if err != nil {
+			return err
+		}
+		slotData.Version = clparams.FuluVersion
+		var slotBuf bytes.Buffer
+		if err := slotData.Serialize(&slotBuf); err != nil {
+			return err
+		}
+		if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), slotBuf.Bytes()); err != nil {
+			return err
+		}
+		epochData, err := state_accessors.ReadEpochData(getter, cfg.RoundSlotToEpoch(slot), cfg)
+		if err != nil {
+			return err
+		}
+		epochData.HistoricalRootsLength = 1
+		var epochBuf bytes.Buffer
+		if err := epochData.Serialize(&epochBuf); err != nil {
+			return err
+		}
+		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(slot)), epochBuf.Bytes())
+	}))
+	syncedData.UnsetHeadState()
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+	code, _, _ := doProposerLookahead(t, server, "0x"+common.Bytes2Hex(postRoot[:]), "")
+	require.Equal(t, http.StatusServiceUnavailable, code)
 }

@@ -10,6 +10,9 @@ Report it privately through
 That route reaches the maintainers directly and gives us a private space to prepare a fix with you.
 It needs only a GitHub account, and nothing becomes public until we publish an advisory together.
 
+If you can't use GitHub, email
+[security-notifications@erigon.tech](mailto:security-notifications@erigon.tech) instead.
+
 Please include what an attacker can achieve with the issue, the Erigon version you're running, the
 chain and any flags relevant to it, steps to reproduce, and any disclosure deadline you're working
 to.

@@ -42,25 +42,6 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-func TestFloorFor(t *testing.T) {
-	tests := []struct {
-		name       string
-		head, keep uint64
-		want       uint64
-	}{
-		{name: "head below keep", head: 10, keep: 11, want: 0},
-		{name: "head equals keep", head: 11, keep: 11, want: 0},
-		{name: "keep forever", head: 11, keep: ^uint64(0), want: 0},
-		{name: "normal window", head: 100, keep: 30, want: 70},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.want, floorFor(test.head, test.keep))
-		})
-	}
-}
-
 type pruningLogHandler struct {
 	records []*log.Record
 }
@@ -116,7 +97,7 @@ func TestCleanupAndPruningKeepsEveryBlobUnderArchiveFlags(t *testing.T) {
 		name   string
 		caplin clparams.CaplinConfig
 	}{
-		{name: "blobs-archive", caplin: clparams.CaplinConfig{ArchiveBlobs: true, ColumnKeepSlots: 100}},
+		{name: "blobs-archive", caplin: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}, ColumnKeepSlots: 100}},
 		{name: "blobs-no-pruning", caplin: clparams.CaplinConfig{BlobPruningDisabled: true, ColumnKeepSlots: 100}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -178,7 +159,7 @@ func TestCleanupAndPruningBoundedBlobArchiveKeepsFromSlotAndServingWindow(t *tes
 				beaconCfg:    &beaconCfg,
 				blobStore:    blobStore,
 				peerDas:      peerDas,
-				caplinConfig: clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: test.fromSlot},
+				caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true, Slot: test.fromSlot}}},
 			}
 
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
@@ -379,7 +360,7 @@ func TestCleanupAndPruningFollowsBlockArchivePolicyForEnvelopeSignatures(t *test
 				blobStore:  blobStore,
 				peerDas:    peerDas,
 				caplinConfig: clparams.CaplinConfig{
-					ArchiveBlocks: test.archiveBlocks,
+					Retention: clparams.CaplinRetention{Blocks: test.archiveBlocks},
 				},
 			}
 

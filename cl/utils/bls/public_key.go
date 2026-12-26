@@ -3,6 +3,7 @@ package bls
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	blst "github.com/supranational/blst/bindings/go"
 )
@@ -27,9 +28,11 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 		return nil, fmt.Errorf("bls(public): invalid key length. should be %d", publicKeyLength)
 	}
 
-	cachedAffine := getAffineFromCache(b)
-	if cachedAffine != nil {
-		return cachedAffine, nil
+	cacheKey := [publicKeyLength]byte(b)
+	if enabledCache {
+		if cached, ok := pkCache.Load(cacheKey); ok {
+			return cached, nil
+		}
 	}
 
 	// Subgroup check NOT done when decompressing pubkey.
@@ -41,11 +44,24 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 	if !p.KeyValidate() {
 		return nil, ErrInfinitePublicKey
 	}
-	if loadInCache {
-		loadAffineIntoCache(b, p)
+	if loadInCache && enabledCache {
+		pkCache.Store(cacheKey, p)
 	}
 
 	return p, nil
+}
+
+// AggregateValidatedPublicKeys sums keys that already passed KeyValidate, for example from NewPublicKeyFromBytes. The
+// sum is not subgroup-checked again, but an infinite sum is rejected as KeyValidate would.
+func AggregateValidatedPublicKeys(keys []PublicKey) (PublicKey, error) {
+	if len(keys) == 0 || slices.Contains(keys, nil) {
+		return nil, errors.New("nil or empty public keys")
+	}
+	sum := aggregatePublicKeys(keys).ToAffine()
+	if sum.Equals(new(blst.P1Affine)) {
+		return nil, ErrInfinitePublicKey
+	}
+	return sum, nil
 }
 
 func AggregatePublickKeys(pubs [][]byte) ([]byte, error) {

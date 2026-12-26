@@ -17,11 +17,9 @@
 package solid
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/clonable"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -30,18 +28,16 @@ type uint64VectorSSZ struct {
 }
 
 func NewUint64VectorSSZ(size int) Uint64VectorSSZ {
-	o := &byteBasedUint64Slice{
-		c: size,
-		l: size,
-		u: make([]byte, ((size+3)/4)*length.Hash),
-	}
+	o := NewUint64Slice(size)
+	o.list.reset((size+3)/4, nil)
+	o.l = size
 	return &uint64VectorSSZ{
 		u: o,
 	}
 }
 
 func (arr uint64VectorSSZ) MarshalJSON() ([]byte, error) {
-	return json.Marshal(arr.u)
+	return arr.u.MarshalJSON()
 }
 
 func (arr *uint64VectorSSZ) UnmarshalJSON(buf []byte) error {
@@ -68,8 +64,10 @@ func (arr *uint64VectorSSZ) CopyTo(target IterableSSZ[uint64]) {
 	arr.u.CopyTo(c.u)
 }
 
+// Bytes returns a copy of the SSZ encoding.
 func (arr *uint64VectorSSZ) Bytes() []byte {
-	return arr.u.u[:arr.u.l*8]
+	out, _ := arr.u.EncodeSSZ(nil)
+	return out
 }
 
 func (arr *uint64VectorSSZ) Range(fn func(index int, value uint64, length int) bool) {
@@ -82,6 +80,10 @@ func (arr *uint64VectorSSZ) Get(index int) uint64 {
 
 func (arr *uint64VectorSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
+}
+
+func (arr *uint64VectorSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
 }
 
 func (arr *uint64VectorSSZ) Length() int {

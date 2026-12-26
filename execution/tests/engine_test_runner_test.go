@@ -49,6 +49,16 @@ func loadEngineTest(t *testing.T, edit func(payloads []any) []any) *engineapites
 	return &test
 }
 
+// clonePayload returns a deep copy of a fixture's engineNewPayloads entry.
+func clonePayload(t *testing.T, payload any) map[string]any {
+	t.Helper()
+	var clone map[string]any
+	src, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(src, &clone))
+	return clone
+}
+
 // A fixture without engineNewPayloads is not an engine test; an empty list
 // is one with no payloads.
 func TestEngineTestNeedsPayloads(t *testing.T) {
@@ -154,10 +164,7 @@ func TestEngineTest(t *testing.T) {
 	// error: the block was never validated.
 	t.Run("rpc error for an expected validation error", func(t *testing.T) {
 		test := loadEngineTest(t, func(payloads []any) []any {
-			var bad map[string]any
-			src, err := json.Marshal(payloads[0])
-			require.NoError(t, err)
-			require.NoError(t, json.Unmarshal(src, &bad))
+			bad := clonePayload(t, payloads[0])
 			bad["params"] = append(bad["params"].([]any), "0x")
 			bad["validationError"] = "BlockException.INVALID_BLOCK_HASH"
 			return append(payloads, bad)
@@ -197,10 +204,7 @@ func TestEngineTest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := loadEngineTest(t, func(payloads []any) []any {
-				var bad map[string]any
-				src, err := json.Marshal(payloads[0])
-				require.NoError(t, err)
-				require.NoError(t, json.Unmarshal(src, &bad))
+				bad := clonePayload(t, payloads[0])
 				bad["params"] = tc.edit(bad["params"].([]any))
 				bad["errorCode"] = "-32602"
 				return append(payloads, bad)
@@ -210,4 +214,30 @@ func TestEngineTest(t *testing.T) {
 			require.Contains(t, test.Rejections[0].Error, "-32602: ")
 		})
 	}
+
+	// A JSON-RPC error with another code than the fixture's errorCode fails
+	// the payload.
+	t.Run("rpc error with another code", func(t *testing.T) {
+		test := loadEngineTest(t, func(payloads []any) []any {
+			bad := clonePayload(t, payloads[0])
+			bad["params"] = append(bad["params"].([]any), "0x")
+			bad["errorCode"] = "-38005"
+			return append(payloads, bad)
+		})
+		require.ErrorContains(t, test.RunCLI(), "expected code -38005")
+	})
+
+	// newPayloadV4 at an Amsterdam timestamp is the wrong fork even when the
+	// payload carries Amsterdam fields.
+	t.Run("amsterdam payload sent as v4", func(t *testing.T) {
+		test := loadEngineTest(t, func(payloads []any) []any {
+			bad := clonePayload(t, payloads[len(payloads)-1])
+			bad["newPayloadVersion"] = "4"
+			bad["errorCode"] = "-38005"
+			return append(payloads, bad)
+		})
+		require.NoError(t, test.RunCLI())
+		require.Len(t, test.Rejections, 1)
+		require.Contains(t, test.Rejections[0].Error, "-38005: ")
+	})
 }

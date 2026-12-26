@@ -29,7 +29,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func encodeRemoteTxn(t *testing.T, txn *TxnSlot) *TxnSlot {
+func encodeRemoteTxn(t testing.TB, txn *TxnSlot) *TxnSlot {
 	t.Helper()
 	var encoded bytes.Buffer
 	require.NoError(t, txn.Txn.MarshalBinary(&encoded))

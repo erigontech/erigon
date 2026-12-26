@@ -38,29 +38,12 @@ import (
 
 // Encoder options must not change the output: these bytes are copied verbatim into
 // the caplin .seg files.
-var zstdWriterPool = &sync.Pool{
-	New: func() any {
-		encoder, err := zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
-			zstd.WithLowerEncoderMem(true))
-		if err != nil {
-			panic(err)
-		}
-		return encoder
-	},
-}
-
-// getZstdWriter returns a pooled encoder writing to w. Release with putZstdWriter.
-func getZstdWriter(w io.Writer) *zstd.Encoder {
-	encoder := zstdWriterPool.Get().(*zstd.Encoder)
-	encoder.Reset(w)
-	return encoder
-}
-
-func putZstdWriter(v *zstd.Encoder) {
-	v.Reset(nil)
-	zstdWriterPool.Put(v)
-}
+var (
+	zstdWriterMu  sync.Mutex
+	zstdWriter, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+		zstd.WithLowerEncoderMem(true))
+)
 
 func WriteHighestFinalized(tx kv.RwTx, slot uint64) error {
 	return tx.Put(kv.HighestFinalized, kv.HighestFinalizedKey, base_encoding.Encode64ToBytes4(slot))
@@ -384,22 +367,23 @@ func WriteBeaconBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock) error {
 	if err != nil {
 		return err
 	}
-	// take a buffer and encoder
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
-	encoder := getZstdWriter(buf)
-	defer putZstdWriter(encoder)
-	_, err = snapshot_format.WriteBlockForSnapshot(encoder, block, nil)
-	if err != nil {
+	if err := compressBlock(buf, block); err != nil {
 		return err
 	}
-	if err := encoder.Close(); err != nil {
+	return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), bytes.Clone(buf.Bytes()))
+}
+
+func compressBlock(w io.Writer, block *cltypes.SignedBeaconBlock) error {
+	zstdWriterMu.Lock()
+	defer zstdWriterMu.Unlock()
+	zstdWriter.Reset(w)
+	defer zstdWriter.Reset(nil)
+	if _, err := snapshot_format.WriteBlockForSnapshot(zstdWriter, block, nil); err != nil {
 		return err
 	}
-	if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), bytes.Clone(buf.Bytes())); err != nil {
-		return err
-	}
-	return nil
+	return zstdWriter.Close()
 }
 
 // ReadBlockRootsAtSlot returns the roots of the blocks stored at slot, canonical or not.
@@ -462,7 +446,7 @@ func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, c
 // and envelope signature tables, so one call never holds a long write transaction; periodic
 // callers delete the rest later.
 func PruneBlocks(tx kv.RwTx, to uint64) error {
-	if _, _, err := PruneBlocksLimit(tx, to, snaptype.CaplinMergeLimit); err != nil {
+	if _, _, err := PruneBlocksLimit(tx, 0, to, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
 	return PruneExecutionPayloadEnvelopeSignatures(tx, to)
@@ -502,13 +486,13 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 	}
 }
 
-func PruneBlocksLimit(tx kv.RwTx, to uint64, limit int) (deleted int, hasMore bool, err error) {
+func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.First(); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

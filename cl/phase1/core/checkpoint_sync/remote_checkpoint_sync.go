@@ -91,8 +91,12 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		// Prefer the Eth-Consensus-Version header from the checkpoint server when
 		// available. This is more reliable than deriving the version from the slot
 		// when running against devnets whose custom config may not be fully loaded.
-		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" {
-			if hdrVersion := cycleDetectVersion(hdr); hdrVersion != stateVersion {
+		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" && stateVersion <= clparams.HighestStateVersion {
+			hdrVersion, ok := cycleDetectVersion(hdr)
+			if !ok {
+				return nil, fmt.Errorf("checkpoint sync: unsupported fork version %s", hdr)
+			}
+			if hdrVersion != stateVersion {
 				log.Info("[Checkpoint Sync] Overriding config-derived version with Eth-Consensus-Version header",
 					"configVersion", stateVersion, "headerVersion", hdrVersion)
 				stateVersion = hdrVersion
@@ -129,7 +133,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
 func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	uris := clparams.GetAllCheckpointSyncEndpoints(r.net)
+	uris := clparams.GetCustomCheckpointSyncEndpoints()
 	for _, uri := range uris {
 		env, err := r.fetchEnvelope(ctx, uri)
 		if err != nil {
@@ -220,25 +224,11 @@ func normalizeCheckpointURL(uri string) string {
 }
 
 // cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
-func cycleDetectVersion(header string) clparams.StateVersion {
-	switch strings.ToLower(header) {
-	case "phase0":
-		return clparams.Phase0Version
-	case "altair":
-		return clparams.AltairVersion
-	case "bellatrix":
-		return clparams.BellatrixVersion
-	case "capella":
-		return clparams.CapellaVersion
-	case "deneb":
-		return clparams.DenebVersion
-	case "electra":
-		return clparams.ElectraVersion
-	case "fulu":
-		return clparams.FuluVersion
-	case "gloas", "glamsterdam":
-		return clparams.GloasVersion
-	default:
-		return clparams.GloasVersion // Assume latest
+func cycleDetectVersion(header string) (clparams.StateVersion, bool) {
+	name := strings.ToLower(header)
+	if name == "glamsterdam" {
+		return clparams.GloasVersion, true
 	}
+	version, err := clparams.StringToClVersion(name)
+	return version, err == nil
 }

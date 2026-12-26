@@ -40,12 +40,14 @@ def rep(p50_ms, p95_ms, max_ms, success=1.0, rpc_success=1.0, p90_ms=None):
     }, "rpcSuccessRatio": rpc_success}
 
 
-def write_result(root, client, label, results, pattern=None):
+def write_result(root, client, label, results, pattern=None, version=None):
     path = os.path.join(root, "mainnet", f"{client}-{label}-result.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     configuration = {"testingDaemon": client}
     if pattern:
         configuration["pattern"] = pattern
+    if version:
+        configuration["clientVersion"] = version
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"configuration": configuration, "results": results}, fh)
 
@@ -148,27 +150,32 @@ with tempfile.TemporaryDirectory() as tmp:
     check("overview is a code block, for the summary and for Discord",
           md.startswith("```\n") and md.rstrip().endswith("```"), md)
     check("overview header has the clients in fixed order",
-          any(line.split() == ["Test", "QPS", "erigon", "geth", "reth"] for line in md.splitlines()), md)
+          any(line.split() == ["Test", "QPS", "erigon", "geth", "reth", "diff"] for line in md.splitlines()), md)
     header = next(line for line in md.splitlines() if line.split()[:2] == ["Test", "QPS"])
-    rows = [line.rsplit(" ", 1)[0] for line in md.splitlines() if line[-1:] in ("🟢", "🟡", "🔴")]
+    rows = [line.rsplit(" ", 1)[0] for line in md.splitlines() if line[-1:] in ("🟢", "⚪", "🔴", "❌")]
     check("overview columns are ASCII and aligned, the status closes each row",
           len(rows) == 6 and all(r.isascii() and len(r) == len(header) for r in rows), md)
     row = overview_row(md, "eth_call", "1")
-    check("erigon fastest by 1.3x or more is double green, fastest marked with *",
-          row == ["eth_call", "1", "2.00*", "err", "4.00", "🟢🟢"], row)
+    check("erigon faster by 30% or more is double green, fastest marked with *",
+          row == ["eth_call", "1", "2.00*", "err", "4.00", "-50%", "🟢🟢"], row)
     check("a client below 100% HTTP is err and not the fastest", "1.00*" not in row, row)
     row = overview_row(md, "eth_call", "2")
-    check("erigon below 1.3x the fastest is yellow", row[-1:] == ["🟡"] and "10.00*" in row, row)
+    check("erigon slower by less than 30% is red", row[-2:] == ["+20%", "🔴"] and "10.00*" in row, row)
     row = overview_row(md, "eth_call", "3")
-    check("erigon at 1.3x the fastest is red", row[-1:] == ["🔴"], row)
+    check("erigon slower by 30% is double red", row[-2:] == ["+30%", "🔴🔴"], row)
     row = overview_row(md, "eth_call", "4")
-    check("erigon not the fastest is never green", row[-1:] == ["🟡"], row)
+    check("erigon slower by 5% is white", row[-2:] == ["+5%", "⚪"], row)
     row = overview_row(md, "eth_call", "5")
-    check("erigon below 100% HTTP is red", row == ["eth_call", "5", "err", "-", "1.00*", "🔴"], row)
+    check("erigon below 100% HTTP is a cross with no diff", row == ["eth_call", "5", "err", "-", "1.00*", "-", "❌"], row)
     row = overview_row(md, "mixed", "1")
-    check("no erigon result where another client has one is red", row == ["mixed", "1", "-", "-", "1.00*", "🔴"], row)
-    check("legend says a missing Erigon result is red", "🔴 >= 1.3x, errors or no Erigon result" in md, md)
-    check("legend has no white status", "⚪" not in md, md)
+    check("no erigon result where another client has one is a cross",
+          row == ["mixed", "1", "-", "-", "1.00*", "-", "❌"], row)
+    check("legend says a missing Erigon result is a cross", "❌ errors or no Erigon result" in md, md)
+    check("legend explains the diff", "diff the p95 latency of Erigon against the fastest other client" in md, md)
+    check("legend has the symmetric statuses",
+          "🟢🟢 faster by >= 30%, 🟢 faster by > 5%, ⚪ within +-5%," in md
+          and "🔴 slower by > 5%, 🔴🔴 slower by >= 30%," in md, md)
+    check("legend has no yellow status", "🟡" not in md, md)
 
 with tempfile.TemporaryDirectory() as tmp:
     write_result(tmp, "erigon", "mixed", [
@@ -181,9 +188,9 @@ with tempfile.TemporaryDirectory() as tmp:
     ])
     md = mod.render_overview(mod.load_results(tmp), "p95")
     row = overview_row(md, "mixed", "1")
-    check("a client below 100% RPC is err and not the fastest", row == ["mixed", "1", "20.00*", "err", "🟢"], row)
+    check("a client below 100% RPC is err and not the fastest", row == ["mixed", "1", "20.00*", "err", "-", "🟢"], row)
     row = overview_row(md, "mixed", "2")
-    check("erigon below 100% RPC is red", row == ["mixed", "2", "err", "2.00*", "🔴"], row)
+    check("erigon below 100% RPC is a cross", row == ["mixed", "2", "err", "2.00*", "-", "❌"], row)
 
 with tempfile.TemporaryDirectory() as tmp:
     write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2.0, 3, 1.0, 0.964)]}])
@@ -191,14 +198,14 @@ with tempfile.TemporaryDirectory() as tmp:
     write_result(tmp, "reth", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 0.5, 3, 1.0, 0.95)]}])
     row = overview_row(mod.render_overview(mod.load_results(tmp), "p95"), "eth_call", "1")
     check("RPC errors of every client do not count, more than 1 point below the best does",
-          row == ["eth_call", "1", "2.00", "1.00*", "err", "🔴"], row)
+          row == ["eth_call", "1", "2.00", "1.00*", "err", "+100%", "🔴🔴"], row)
 
 with tempfile.TemporaryDirectory() as tmp:
     write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 3.0, 9)]}])
     write_result(tmp, "reth", "eth_call", [{"qps": "1", "testRepetitions": [rep(2, 2.0, 9)]}])
     text = mod.render_overview(mod.load_results(tmp), "p50")
     row = overview_row(text, "eth_call", "1")
-    check("p50 overview uses p50 latency and status", row == ["eth_call", "1", "1.00*", "2.00", "🟢🟢"], row)
+    check("p50 overview uses p50 latency and status", row == ["eth_call", "1", "1.00*", "2.00", "-50%", "🟢🟢"], row)
     check("p50 overview legend names p50", "status on p50" in text and "p50 latency" in text, text)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -219,12 +226,26 @@ with tempfile.TemporaryDirectory() as tmp:
     ])
     text = mod.render_overview(mod.load_results(tmp), "p95")
     row = overview_row(text, "eth_call", "1")
-    check("erigon fastest by exactly 1.3x the next client is double green", row[-1:] == ["🟢🟢"], row)
+    check("erigon 1.3x faster than the next client is 23% faster, green", row[-2:] == ["-23%", "🟢"], row)
     row = overview_row(text, "eth_call", "2")
-    check("erigon fastest by less than 1.3x the next client is green", row[-1:] == ["🟢"], row)
+    check("erigon faster than the next client by more than 5% is green", row[-2:] == ["-17%", "🟢"], row)
     row = overview_row(text, "eth_call", "3")
-    check("erigon tied with another client is green", row[-1:] == ["🟢"], row)
-    check("legend explains double green", "🟢🟢 fastest by >= 1.3x" in text, text)
+    check("erigon tied with another client is white", row[-2:] == ["+0%", "⚪"], row)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # The diff and the status at each threshold, on both sides: erigon against geth at 1.00 ms.
+    cases = [("0.69", "-31%", "🟢🟢"), ("0.70", "-30%", "🟢🟢"), ("0.71", "-29%", "🟢"), ("0.94", "-6%", "🟢"),
+             ("0.95", "-5%", "⚪"), ("1.00", "+0%", "⚪"), ("1.05", "+5%", "⚪"), ("1.054", "+5%", "⚪"),
+             ("1.06", "+6%", "🔴"), ("1.29", "+29%", "🔴"), ("1.30", "+30%", "🔴🔴"), ("1.31", "+31%", "🔴🔴")]
+    write_result(tmp, "erigon", "eth_call", [{"qps": str(i), "testRepetitions": [rep(float(ms), 9, 9)]}
+                                             for i, (ms, _, _) in enumerate(cases)])
+    write_result(tmp, "geth", "eth_call", [{"qps": str(i), "testRepetitions": [rep(1.0, 9, 9)]}
+                                           for i in range(len(cases))])
+    text = mod.render_overview(mod.load_results(tmp), "p50")
+    for i, (ms, diff, status) in enumerate(cases):
+        row = overview_row(text, "eth_call", str(i))
+        check(f"erigon at {ms} ms against 1.00 ms is {diff} {status}", row[-2:] == [diff, status], row)
+    check("the diff is the status as shown: +5.4% is +5% and white, not red", "+5% 🔴" not in text, text)
 
 # --- dead: a level that rpc_perf recorded with an error -------------------------
 
@@ -259,9 +280,9 @@ with tempfile.TemporaryDirectory() as tmp:
     md = mod.render_overview(mod.load_results(tmp), "p95")
     row = overview_row(md, "trace_block_struct_log", "5")
     check("a dead client is dead in the overview and erigon is the fastest",
-          row == ["trace_block_struct_log", "5", "2.00*", "-", "dead", "🟢"], row)
+          row == ["trace_block_struct_log", "5", "2.00*", "-", "dead", "-", "🟢"], row)
     row = overview_row(md, "mixed", "1")
-    check("a dead erigon is red", row == ["mixed", "1", "dead", "1.00*", "-", "🔴"], row)
+    check("a dead erigon is a cross", row == ["mixed", "1", "dead", "1.00*", "-", "-", "❌"], row)
     check("legend explains dead", "dead the client died" in md, md)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -301,9 +322,9 @@ with tempfile.TemporaryDirectory() as tmp:
     md = mod.render_overview(res, "p95")
     row = overview_row(md, "eth_call_gen", "1000")
     check("an excluded client is excluded in the overview",
-          row == ["eth_call_gen", "1000", "2.00", "excluded", "1.00*", "🔴"], row)
+          row == ["eth_call_gen", "1000", "2.00", "excluded", "1.00*", "+100%", "🔴🔴"], row)
     row = overview_row(md, "mixed", "1")
-    check("an excluded erigon is red", row == ["mixed", "1", "excluded", "-", "1.00*", "🔴"], row)
+    check("an excluded erigon is a cross", row == ["mixed", "1", "excluded", "-", "1.00*", "-", "❌"], row)
     check("legend explains excluded", "excluded left out at a barrier" in md, md)
     md = mod.render(res)
     check("the detail table shows an excluded client", "| 100 | geth | excluded | | | | |" in md, md)
@@ -326,7 +347,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a client with an excluded report is not lost", res["mixed"]["geth"]["1"] == {"failed": "excluded"}, res)
     md = mod.render_overview(res, "p50")
     row = overview_row(md, "mixed", "1")
-    check("a lost erigon is lost and red in the overview", row == ["mixed", "1", "lost", "excluded", "1.00*", "🔴"], row)
+    check("a lost erigon is lost and a cross in the overview",
+          row == ["mixed", "1", "lost", "excluded", "1.00*", "-", "❌"], row)
     check("legend explains lost", "lost no results from the client's job" in md, md)
     md = mod.render(res)
     check("the detail table shows a lost client", "| 1 | erigon | lost | | | | |" in md, md)
@@ -346,6 +368,20 @@ with tempfile.TemporaryDirectory() as tmp:
     check("main prints the p50, p90, p95 and max overviews in this order",
           0 <= out.find("status on p50") < out.find("status on p90") < out.find("status on p95")
           < out.find("status on max"), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "reth", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="reth/v2.12.1-749867f")
+    write_result(tmp, "erigon", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="erigon/3.10.0-dev-799f2609")
+    write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}], version="erigon/3.10.0-dev-799f2609")
+    write_result(tmp, "geth", "mixed", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}])
+    versions = mod.load_versions(tmp)
+    check("load_versions gives the version of each client that reports one",
+          versions == {"erigon": "erigon/3.10.0-dev-799f2609", "reth": "reth/v2.12.1-749867f"}, versions)
+    code, out = run_main(["--results-dir", tmp])
+    check("main prints the client versions in client order before the overviews",
+          0 <= out.find("| erigon | erigon/3.10.0-dev-799f2609 |") < out.find("| reth | reth/v2.12.1-749867f |")
+          < out.find("status on p50"), out)
+    check("a client with no version is not in the version table", "| geth |" not in out.split("status on p50")[0], out)
 
 with tempfile.TemporaryDirectory() as tmp:
     without_p90 = rep(1, 2, 3)
@@ -442,9 +478,9 @@ with tempfile.TemporaryDirectory() as tmp:
     md = mod.render_overview(mod.overview_results(res), "p50")
     row = fanout_row(md, "eth_subscribe_classes newHeads fan-out wallet", "500")
     check("a fan-out measure has its own overview row with the erigon status",
-          row == ["500", "11.00", "5.00*", "dead", "🔴"], md)
+          row == ["500", "11.00", "5.00*", "dead", "+120%", "🔴🔴"], md)
     row = fanout_row(md, "eth_subscribe_classes transactionReceipts fan-out indexer", "500")
-    check("errors in a fan-out measure make the client err", row == ["500", "5.00*", "err", "dead", "🟢"], md)
+    check("errors in a fan-out measure make the client err", row == ["500", "5.00*", "err", "dead", "-", "🟢"], md)
     check("a measure with copies per class has no overview row of its own",
           "eth_subscribe_classes newHeads fan-out 500" not in " ".join(md.split()), md)
     check("the latency copies per class have no overview row", "newHeads latency" not in md, md)
@@ -469,7 +505,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "logs latency dapp": api(2982, 3432, 3450, 60, p90_ms=3400)})]}])
     md = mod.render_overview(mod.overview_results(mod.load_results(tmp)), "p50")
     check("newHeads latency has one overview row",
-          fanout_row(md, "eth_subscribe_classes newHeads latency", "500") == ["500", "2087.00", "1971.00*", "🟡"], md)
+          fanout_row(md, "eth_subscribe_classes newHeads latency", "500") == ["500", "2087.00", "1971.00*", "+6%", "🔴"], md)
     check("the newHeads latency copies per class have no overview row", "newHeads latency wallet" not in md, md)
     check("the logs and receipts latency measures have no overview row", "logs latency" not in md, md)
 
@@ -496,10 +532,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "transactionReceipts vs first newHeads indexer": api(25, 45, 70, 10, p90_ms=35)})]}])
     md = mod.render_overview(mod.overview_results(mod.load_results(tmp)), "p50")
     check("a vs first newHeads measure has its own overview row",
-          fanout_row(md, "eth_subscribe_classes logs vs first newHeads dapp", "500") == ["500", "3.00*", "3.30", "🟢"], md)
+          fanout_row(md, "eth_subscribe_classes logs vs first newHeads dapp", "500") == ["500", "3.00*", "3.30", "-9%", "🟢"], md)
     check("the vs first newHeads rows of every class are in the overview",
           fanout_row(md, "eth_subscribe_classes transactionReceipts vs first newHeads indexer", "500")
-          == ["500", "20.00*", "25.00", "🟢"], md)
+          == ["500", "20.00*", "25.00", "-20%", "🟢"], md)
     check("a vs first newHeads measure with copies per class has no overview row of its own",
           "eth_subscribe_classes logs vs first newHeads 500" not in " ".join(md.split()), md)
     check("the vs newHeads measures are not in the overview", "logs vs newHeads" not in md, md)
@@ -525,9 +561,9 @@ with tempfile.TemporaryDirectory() as tmp:
     md = mod.render_overview(mod.overview_results(mod.load_results(tmp)), "p50")
     check("the receipts rows show in ( )! the client that sends one notification per receipt, out of the status",
           fanout_row(md, "eth_subscribe_classes transactionReceipts fan-out indexer", "500")
-          == ["500", "0.63*", "(0.62)!", "🟢"], md)
+          == ["500", "0.63*", "(0.62)!", "-", "🟢"], md)
     check("the rows of the other types have no !",
-          fanout_row(md, "eth_subscribe_classes newHeads fan-out indexer", "500") == ["500", "1.00", "0.30*", "🔴"], md)
+          fanout_row(md, "eth_subscribe_classes newHeads fan-out indexer", "500") == ["500", "1.00", "0.30*", "+233%", "🔴🔴"], md)
     check("the overview legend explains the ( )!",
           "( )! not compared: the client sends the receipts of a block one notification each" in md, md)
     md = mod.render_classes(mod.load_results(tmp), {"eth_subscribe_classes": CLASSES})
@@ -593,6 +629,74 @@ with tempfile.TemporaryDirectory() as tmp:
     code, out = run_main(["--results-dir", tmp])
     check("main prints the class section after the overviews and before the details",
           out.find("p50 latency") < out.find("client classes") < out.find("<details>"), out)
+
+# --- CPU and RSS of the client process -----------------------------------------
+
+
+def rep_node(cpu_percent, rss_gib=1.0, **kwargs):
+    return {**rep(1, 2, 3, **kwargs),
+            "node": {"seconds": 20.0, "cpuSeconds": cpu_percent / 5, "rssMaxBytes": int(rss_gib * 2**30)}}
+
+
+def write_cpu(root, client, label, steps):
+    write_result(root, client, label, [{"qps": q, "testRepetitions": reps} for q, reps in steps.items()])
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_cpu(tmp, "erigon", "eth_call", {"100": [rep_node(900)],
+                                          "1000": [rep_node(130, 4), rep_node(500, 6), rep_node(100, 5)]})
+    write_cpu(tmp, "geth", "eth_call", {"100": [rep_node(10)], "1000": [rep_node(200)]})
+    write_cpu(tmp, "reth", "eth_call", {"100": [rep_node(10)], "1000": [rep_node(100, 2.5)]})
+    write_cpu(tmp, "erigon", "even", {"1": [rep_node(105)]})
+    write_cpu(tmp, "reth", "even", {"1": [rep_node(100)]})
+    write_cpu(tmp, "erigon", "failing_peer", {"1": [rep_node(70)]})
+    write_cpu(tmp, "geth", "failing_peer", {"1": [rep_node(100)]})
+    write_cpu(tmp, "reth", "failing_peer", {"1": [rep_node(10, success=0.5)]})
+    write_cpu(tmp, "erigon", "alone", {"1": [rep_node(50)]})
+    write_cpu(tmp, "geth", "alone", {"1": [rep_node(10, rpc_success=0.5)]})
+    write_cpu(tmp, "erigon", "erigon_err", {"1": [rep_node(50, success=0.9)]})
+    write_cpu(tmp, "geth", "erigon_err", {"1": [rep_node(60)]})
+    write_cpu(tmp, "erigon", "no_node", {"1": [rep(1, 2, 3)]})
+    write_cpu(tmp, "geth", "no_node", {"1": [rep_node(60)]})
+    write_cpu(tmp, "erigon", "eth_subscribe_newHeads", {"100": [rep_node(22, 7)]})
+    write_result(tmp, "geth", "died", [{"qps": "1", "error": "server died", "testRepetitions": [rep_node(5, 9)]}])
+    write_cpu(tmp, "erigon", "died", {"1": [rep_node(50)]})
+    res = mod.load_results(tmp)
+    check("cpu is the median over repetitions, in % of one thread", res["eth_call"]["erigon"]["1000"]["cpu"] == 130, res)
+    md = mod.render_cpu(res)
+    rows = [line for line in md.splitlines() if line.startswith("eth_call ")]
+    check("the CPU table has one row per test, at the highest QPS", len(rows) == 1, md)
+    row = overview_row(md, "eth_call", "1000")
+    check("the CPU diff is against the lowest other client, named in vs",
+          row == ["eth_call", "1000", "130%", "200%", "100%*", "+30%", "reth", "🔴🔴"], row)
+    row = overview_row(md, "even", "1")
+    check("a CPU within +-5% is even", row == ["even", "1", "105%", "-", "100%*", "+5%", "reth", "⚪"], row)
+    row = overview_row(md, "failing_peer", "1")
+    check("a client with errors is not compared on the CPU",
+          row == ["failing_peer", "1", "70%*", "100%", "err", "-30%", "geth", "🟢🟢"], row)
+    row = overview_row(md, "alone", "1")
+    check("erigon is green when no other client is without errors",
+          row == ["alone", "1", "50%*", "err", "-", "-", "-", "🟢"], row)
+    row = overview_row(md, "erigon_err", "1")
+    check("erigon with errors is a cross", row == ["erigon_err", "1", "err", "60%*", "-", "-", "-", "❌"], row)
+    row = overview_row(md, "no_node", "1")
+    check("erigon without its CPU is a cross", row == ["no_node", "1", "-", "60%*", "-", "-", "-", "❌"], row)
+    row = overview_row(md, "died", "1")
+    check("a dead client is dead in the CPU table", row == ["died", "1", "50%*", "dead", "-", "-", "-", "🟢"], row)
+    check("eth_subscribe is not in the CPU table", "eth_subscribe" not in md, md)
+    check("the max RSS is over all the tests, a dead step included", "\nerigon 7.0   geth 9.0   reth 2.5\n" in md, md)
+    details = mod.render(res)
+    check("the details have the CPU at every QPS",
+          "| 100 | erigon | 1.00 | 2.00 | 3.00 | 100.00% | 100.00% | 900% |" in details
+          and "| 1 | erigon | 1.00 | 2.00 | 3.00 | 100.00% | 100.00% | - |" in details, details)
+    code, out = run_main(["--results-dir", tmp])
+    check("main prints the CPU table after the overviews and before the details",
+          code == 0 and out.find("max latency") < out.find("CPU of the client") < out.find("<details>"), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}])
+    code, out = run_main(["--results-dir", tmp])
+    check("main without the resources prints no CPU table", code == 0 and "CPU of the client" not in out, out)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

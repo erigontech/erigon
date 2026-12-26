@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -427,10 +428,11 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber
 		return nil, err
 	}
 
-	result, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	if api.returnDataLimit > 0 && len(result.ReturnData) > api.returnDataLimit {
 		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.returnDataLimit)
@@ -493,6 +495,7 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		if decErr != nil {
 			return nil, fmt.Errorf("decoding pending transaction: %w", decErr)
 		}
+		txn.SetSender(accounts.InternAddress(gointerfaces.ConvertH160toAddress(txInfo.Sender)))
 		result = append(result, txn)
 	}
 	return result, nil

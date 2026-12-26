@@ -277,11 +277,18 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		return nil
 	}
 
+	// The module's cache is bound only after startup (see processFrozenBlocks), so the batches get their own. The
+	// module already guards the aggregator of this db for a fill-enabled cache.
+	stateCache := newDomainStateCache(0)
+	if stateCache != nil {
+		defer stateCache.Close()
+	}
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
+	doms.SetStateCache(stateCache)
 
 	var finishStageBeforeSync uint64
 	if hook != nil {
@@ -293,44 +300,91 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	}
 
 	const initialCycle = true
+	pruner := *pe
+	pruner.sync = pe.sync.PruneCopy()
+	prune := func(ctx context.Context, tx kv.RwTx) error {
+		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
+		return err
+	}
+	// From the second batch on, a batch executes over roTx while writer prunes, then flushes the batch's writes into
+	// the batch's write tx and commits it at the batch end.
+	var roTx kv.TemporalTx
+	var writer *startupWriter
+	releaseRoTx := func() {
+		if roTx != nil {
+			roTx.Rollback()
+			roTx = nil
+		}
+	}
+	stopWriter := func() {
+		if writer != nil {
+			writer.stop()
+			writer = nil
+		}
+		releaseRoTx()
+	}
+	defer stopWriter()
 	tx, doms, err = pe.RunLoop(ctx, doms, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
-			_, err := pe.pruneStages(ctx, rwtx, initialCycle, 0)
-			return err
+			if roTx != nil {
+				return nil
+			}
+			return prune(ctx, rwtx)
 		},
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 			// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
 			var collateToTxNum uint64
-			resolve := func(tx kv.RwTx) (err error) {
-				collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
-				return err
+			commit := func(tx kv.TemporalRwTx) error {
+				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
+					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
+					return err
+				}, func(kv.RwTx) error {
+					pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+					return nil
+				})
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			if err := sd.Commit(ctx, tx, resolve); err != nil {
+			var err error
+			if roTx == nil {
+				err = commit(tx)
+			} else {
+				err = writer.commitBatch(commit)
+				writer = nil
+			}
+			releaseRoTx()
+			if err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
 			restoreNotifications = nil
 			pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
-			// Prune runs via PruneFn (sync.RunPrune); kick file building so
-			// snapshot files advance as PFB processes frozen blocks.
+			// Kick file building so snapshot files advance as PFB processes frozen blocks.
 			pe.db.BuildFilesInBackground(collateToTxNum)
-			// Only another execution cycle needs a rollback checkpoint and a new writer.
+			// Only another execution cycle needs a rollback checkpoint and a prune.
 			if !hasMore {
 				return nil, nil, nil
 			}
 			restoreNotifications = hook.CheckpointNotifications()
-			newTx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
+			newRoTx, err := pe.db.BeginTemporalRo(ctx) //nolint:gocritic
 			if err != nil {
 				return nil, nil, err
 			}
-			tx = newTx
-			newSD, err := execctx.NewSharedDomains(ctx, newTx, pe.logger)
+			roTx = newRoTx
+			newSD, err := execctx.NewSharedDomains(ctx, roTx, pe.logger)
 			if err != nil {
 				return nil, nil, err
 			}
-			hook.NotifySyncState(newTx)
-			return newTx, newSD, nil
+			newSD.SetStateCache(stateCache)
+			if err := newSD.InitBlockOverlay(roTx); err != nil {
+				newSD.Close()
+				return nil, nil, err
+			}
+			buffered, commitment := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
+			newSD.SetBufferedOut(buffered, commitment, startupFlushEvery)
+			writer = startWriter(ctx, pe.db, prune, handOffs{buffered: buffered, commitment: commitment})
+			tx = newSD.BlockOverlay()
+			hook.NotifySyncState(roTx)
+			return tx, newSD, nil
 		},
 		ShouldBreak: func(curTx kv.TemporalRwTx) (bool, error) {
 			if pe.blockReader.FrozenBlocks() > 0 {
@@ -344,6 +398,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			return sawZeroBlocksTimes > 2, nil
 		},
 	})
+	stopWriter() // the rejected-tail cleanup needs the write tx
 	if err != nil {
 		bad, ok := errors.AsType[*stagedsync.RejectedBlockError](err)
 		if !ok {
@@ -353,7 +408,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad)
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad.Number, bad.Hash)
 		if cleanupErr != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
@@ -392,14 +447,14 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
 // only after the transaction that discards the rejected suffix commits.
-func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (*canonicalEntry, error) {
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, number uint64, rejected common.Hash) (*canonicalEntry, error) {
 	var checkpoint *canonicalEntry
 	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
-		hash, err := rawdb.ReadCanonicalHash(tx, bad.Number)
+		hash, err := rawdb.ReadCanonicalHash(tx, number)
 		if err != nil {
 			return err
 		}
-		if hash == (common.Hash{}) || hash != bad.Hash {
+		if hash == (common.Hash{}) || hash != rejected {
 			return nil
 		}
 
@@ -407,11 +462,11 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 		if err != nil {
 			return err
 		}
-		if !aligned || bad.Number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
+		if !aligned || number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
 			return nil
 		}
 
-		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number)
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, number)
 		if err != nil {
 			return err
 		}

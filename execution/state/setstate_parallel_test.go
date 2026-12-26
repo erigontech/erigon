@@ -25,19 +25,19 @@ func TestSetStateParallel_NoMaterialize(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(5)},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(42)))
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(42)))
 
-	writes := ibs.Writes()
+	writes := ts.Writes()
 	vw, ok := writes.GetStorage(addr, key)
 	require.True(t, ok, "StoragePath write expected")
 	assert.Equal(t, uint256.NewInt(42), &vw.Val)
 
 	// Reading the slot back within the tx returns the written value.
-	got, err := ibs.GetState(addr, key)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	assert.Equal(t, uint256.NewInt(42), &got)
 }
@@ -56,13 +56,13 @@ func TestSetStateParallel_NoOpToCommitted(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(9)},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(9)))
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(9)))
 
-	writes := ibs.Writes()
+	writes := ts.Writes()
 	_, ok := writes.GetStorage(addr, key)
 	assert.False(t, ok, "writing the committed value should record no storage write")
 }
@@ -91,7 +91,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 
 	// tx0: SSTORE the slot, flushed Validated (pre-seal early-break state).
 	ibs0 := NewWithVersionMap(reader, vm)
-	ibs0.SetTxContext(100, 0)
+	ibs0.WithTxContext(100, 0)
 	ibs0.SetVersion(0)
 	require.NoError(t, ibs0.SetState(addr, key, *predVal))
 	writes0 := ibs0.Writes()
@@ -104,7 +104,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 
 	// tx1: committed read must see tx0's Validated write (42), not domain (5).
 	ibs1 := NewWithVersionMap(reader, vm)
-	ibs1.SetTxContext(100, 5)
+	ibs1.WithTxContext(100, 5)
 	ibs1.SetVersion(0)
 
 	committed, err := ibs1.GetCommittedState(addr, key)
@@ -140,13 +140,13 @@ func TestBaseStateReadConsistency_NoReResolve(t *testing.T) {
 	// Predecessor tx0 inc0 writes v1 (Done/visible), the value the reader consumes.
 	vm.WriteStorage(addr, key, Version{TxIndex: 0, Incarnation: 0}, *v1, true)
 
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
 	// First base read (as GetState/current would do in SSTORE gas): consumes v1,
 	// records dep 0.0.
-	cur, err := ibs.GetState(addr, key)
+	cur, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, v1, &cur, "first base read should see predecessor tx0's write")
 
@@ -155,13 +155,13 @@ func TestBaseStateReadConsistency_NoReResolve(t *testing.T) {
 
 	// Second base read (as GetCommittedState/original would do): must return the
 	// SAME pinned value the tx already consumed, not re-resolve to the moved floor.
-	committed, err := ibs.GetCommittedState(addr, key)
+	committed, err := ts.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	assert.Equal(t, &cur, &committed, "base reads must be consistent within a tx (no re-resolve to moved floor)")
 
 	// The recorded read must stay pinned at the consumed version (0.0) so seal
 	// validation catches the floor change (now 0.1) and re-executes.
-	tr, ok := ibs.reads.GetStorage(addr, key)
+	tr, ok := ts.reads.GetStorage(addr, key)
 	require.True(t, ok)
 	assert.Equal(t, 0, tr.Version.TxIndex)
 	assert.Equal(t, 0, int(tr.Version.Incarnation), "recorded dep must remain the consumed incarnation, not re-resolve to 0.1")

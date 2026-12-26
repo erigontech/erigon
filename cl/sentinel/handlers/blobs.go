@@ -17,7 +17,6 @@
 package handlers
 
 import (
-	"errors"
 	"math"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -39,7 +38,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandlerDeneb(s network.Stream) e
 func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, version clparams.StateVersion) error {
 	req := &cltypes.BlobsByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, version); err != nil {
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 	if req.StartSlot+req.Count < req.StartSlot {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
@@ -119,10 +118,7 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 	identifierSize := new(cltypes.BlobIdentifier).EncodingSizeSSZ()
 	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](maxIDs, identifierSize)
 	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, uint64(maxIDs)*uint64(identifierSize)); err != nil {
-		if errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) {
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		}
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	if cost := requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest); !c.consumeRateLimit(s, cost) {

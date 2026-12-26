@@ -30,10 +30,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dbg"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
@@ -1151,6 +1153,183 @@ func TestRemoveOverlapsKeepsSecondIdxTheSurvivorResolvesTo(t *testing.T) {
 	require.Equal(t, oldToBlock, survivor.Index(snaptype2.Indexes.TxnHash2BlockNum).FilePath())
 }
 
+func openPinnedHeaders(t *testing.T) (*BaseRoSnapshots, *View, string, string) {
+	t.Helper()
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 500_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	pin := s.View()
+	t.Cleanup(pin.Close)
+	seg, ok := pin.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	idx := seg.Src().Index().FilePath()
+	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
+	return s, pin, seg.Src().FilePath(), idx
+}
+
+func openHeaderSurvivor(t *testing.T, s *BaseRoSnapshots, wantIdx string) (*View, *DirtySegment) {
+	t.Helper()
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	t.Cleanup(view.Close)
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, wantIdx, survivor.Src().Index().FilePath())
+	return view, survivor.Src()
+}
+
+func TestReclaimKeepsIndexAdoptedBySameRangeSegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	openHeaderSurvivor(t, s, idx)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
+func closePinnedHeaderSurvivor(t *testing.T) (*BaseRoSnapshots, *View, string, string) {
+	t.Helper()
+	logger := log.New()
+	dir := t.TempDir()
+	headers := snaptype2.Enums.Headers
+	createTestSegmentFile(t, 0, 500_000, headers, dir, version.V1_1, logger)
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, dir, version.V1_2, logger)
+	oldSeg := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 500_000, headers))
+	idx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 500_000, headers.String()))
+	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	pin := s.View()
+	t.Cleanup(pin.Close)
+	survivor, ok := pin.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, idx, survivor.Src().Index().FilePath())
+	require.NoError(t, s.RemoveOverlaps(nil))
+	s.Close()
+	return s, pin, oldSeg, idx
+}
+
+func TestReclaimKeepsAdoptedIndexAfterClose(t *testing.T) {
+	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, idx, survivor.Src().Index().FilePath())
+}
+
+func TestReclaimDropsSupersededIndexAfterReopen(t *testing.T) {
+	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
+	newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, snaptype2.Enums.Headers.String()))
+	data, err := os.ReadFile(idx)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(newIdx, data, 0o644))
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, newIdx, survivor.Src().Index().FilePath())
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+	require.FileExists(t, newIdx)
+}
+
+func TestReclaimDeletesIndexSupersededBySameRangeSegment(t *testing.T) {
+	s, pin, oldSeg, oldIdx := openPinnedHeaders(t)
+	headers := snaptype2.Enums.Headers
+	createTestSegmentFile(t, 0, 500_000, headers, s.Dir(), version.V1_2, s.logger)
+	newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, headers.String()))
+	openHeaderSurvivor(t, s, newIdx)
+	require.FileExists(t, oldIdx)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.NoFileExists(t, oldIdx)
+	require.NoFileExists(t, oldIdx+".torrent")
+	require.FileExists(t, newIdx)
+}
+
+func TestReclaimDeletesIndexSharedByCloseOnlyAndDeletableHandles(t *testing.T) {
+	s, pin, seg, idx := openPinnedHeaders(t)
+	require.NoError(t, s.OpenList(nil, false))
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	pin.Close()
+
+	require.NoFileExists(t, seg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimDeletesIndexSharedByPinnedCloseOnlyHandle(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	if runtime.GOOS == "windows" {
+		survivor.Decompressor.Close()
+		survivor.Index().Close()
+	}
+	require.NoError(t, dir2.RemoveFile(newSeg))
+	require.NoError(t, s.OpenFolder())
+	pin.Close()
+	require.NoFileExists(t, oldSeg)
+	later.Close()
+
+	require.NoFileExists(t, newSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
+	s, pin, _, idx := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+
+	trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
+	defer func() {
+		dbg.TraceDeletion = trace
+		log.Root().SetHandler(handler)
+	}()
+	dbg.TraceDeletion = true
+	var observed, unlocked bool
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
+			observed = true
+			unlocked = s.dirtyLock.TryLock()
+			if unlocked {
+				s.dirtyLock.Unlock()
+			}
+		}
+		return true
+	}, handler))
+	pin.Close()
+
+	require.True(t, observed)
+	require.False(t, unlocked, "OpenFolder could take dirtyLock before index removal")
+	require.NoFileExists(t, idx)
+}
+
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()
@@ -1971,6 +2150,50 @@ func TestOpenListOpensOnlyNamedFiles(t *testing.T) {
 	require.Equal(10_000-1, int(s.IndicesMax()))
 }
 
+// Releasing a superseded generation that another reader still pins has nothing to reclaim, so
+// it must not wait for dirtyLock.
+func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	first, second := s.View(), s.View()
+	require.NoError(t, s.OpenFolder()) // supersedes the generation both views pin
+
+	requireCloseSkipsDirtyLock(t, s, first, "the release of a still-pinned superseded generation")
+	second.Close()
+}
+
+// The last release of the current generation has nothing to reclaim yet, so it must not wait for
+// dirtyLock; the publish that supersedes the generation reclaims it.
+func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	requireCloseSkipsDirtyLock(t, s, s.View(), "the last release of the current generation")
+
+	require.NoError(t, s.OpenFolder())
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
+}
+
+func requireCloseSkipsDirtyLock(t *testing.T, s *BaseRoSnapshots, view *View, release string) {
+	t.Helper()
+	s.dirtyLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		view.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error(release + " waited for dirtyLock")
+	}
+	s.dirtyLock.Unlock()
+	<-released
+}
+
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an
 // unpinned G2 has superseded it. Close must hand those segments to the generation chain
 // rather than close them inline, and the last reader to drain must then release the fds —
@@ -2001,7 +2224,7 @@ func TestCloseKeepsSegmentPinnedByOlderGeneration(t *testing.T) {
 	g2 := s.visible.Load()
 	require.NotSame(g1, g2, "OpenFolder must have published a new generation")
 	require.Zero(g2.refcnt.Load(), "G2 must be unpinned")
-	require.Equal(int32(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
+	require.Equal(int64(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
 
 	s.Close()
 

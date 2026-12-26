@@ -45,7 +45,7 @@ func TestSqueezeCodeRefusesChaindataOfTheOtherTrie(t *testing.T) {
 	}
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
 	}))
 	chainDB.Close()
 

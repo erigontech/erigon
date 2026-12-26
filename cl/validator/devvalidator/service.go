@@ -257,7 +257,7 @@ func (s *Service) slotLoop(ctx context.Context) {
 		// Attest for all validators with duties at this slot.
 		s.maybeAttest(ctx, currentSlot)
 
-		// Submit sync committee messages for validators in the current committee.
+		// Submit sync committee messages for the signing committee.
 		s.maybeSyncCommittee(ctx, currentSlot)
 
 		// Wait for next slot.
@@ -510,7 +510,7 @@ func (s *Service) signExecutionPayloadEnvelope(block *cltypes.BeaconBlock, data 
 	if len(data) == 0 {
 		return nil, errors.New("self-build template execution payload envelope is missing")
 	}
-	envelope := cltypes.NewExecutionPayloadEnvelope(s.cfg)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(s.cfg, block.Version())
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parse execution payload envelope: %w", err)
 	}

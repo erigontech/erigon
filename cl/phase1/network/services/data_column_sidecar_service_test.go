@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	das_state_mock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/cl/gossip"
 	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
@@ -98,6 +100,7 @@ func (t *dataColumnSidecarTestSuite) SetupTest() {
 		ElectraForkEpoch:        0,
 		FuluForkEpoch:           0,
 		GloasForkEpoch:          100000,
+		HezeForkEpoch:           math.MaxUint64,
 		MaxBlobsPerBlockElectra: 9,
 		SecondsPerSlot:          12,
 	}
@@ -351,18 +354,47 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFutureSlot_ReturnsEr
 
 // The proposer signature does not cover the column, so one signed header with an unknown parent could otherwise be
 // sent with any number of different columns, each costing a signature check before it is ignored.
-func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_IgnoresBeforeSignatureCheck() {
+// An archive node checks its stored columns before it stores one outside custody. A sidecar that is ignored must not
+// cost those checks or a signature check.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_IgnoresBeforeSignatureAndStorageChecks() {
 	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
 	blsVerify = t.mockFuncs.BlsVerify
+	t.mockForkChoice.MockPeerDas = t.archivePeerDasWithCustodyColumn0()
 
 	t.mockSyncedData.EXPECT().Syncing().Return(false)
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
 	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true).AnyTimes()
 	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "BlsVerify", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(0)
 
-	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion))
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
 
 	t.Equal(ErrIgnore, err)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentFailedValidation_ReturnsError() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testParentRoot: {}}
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
+
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentPayloadIsInvalid_ReturnsErrIgnore() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testParentRoot: {}}
+	t.mockForkChoice.PayloadStatusByRootMap[testParentRoot] = execution_client.PayloadStatusInvalidated
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
+
+	t.Require().ErrorIs(err, ErrIgnore)
 }
 
 // TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
@@ -659,16 +691,36 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenBackgroundWriteLimit
 }
 
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_ReturnsErrIgnore() {
+	t.expectFuluSidecarOutsideCustody(true)
+	t.failCustodyLookup()
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
+
+	t.ErrorIs(err, ErrIgnore)
+	t.False(t.seenFuluSidecar(sidecar))
+}
+
+// The custody lookup runs after validation, so its failure cannot turn the REJECT of an invalid sidecar into an IGNORE.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_StillRejectsInvalidSidecar() {
+	t.expectFuluSidecarOutsideCustody(false)
+	t.failCustodyLookup()
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
+
+	t.ErrorContains(err, "invalid kzg proofs")
+	t.NotErrorIs(err, ErrIgnore)
+}
+
+// failCustodyLookup makes the custody lookup fail if processing reaches it.
+func (t *dataColumnSidecarTestSuite) failCustodyLookup() *das_mock.MockPeerDas {
 	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
 	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
 	t.mockForkChoice.MockPeerDas = peerDas
-	t.mockSyncedData.EXPECT().Syncing().Return(false)
-	peerDas.EXPECT().StateReader().Return(stateReader)
-	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable"))
-
-	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion))
-
-	t.ErrorIs(err, ErrIgnore)
+	peerDas.EXPECT().StateReader().Return(stateReader).AnyTimes()
+	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable")).AnyTimes()
+	return peerDas
 }
 
 func (t *dataColumnSidecarTestSuite) waitFor(done <-chan struct{}) {
@@ -1712,19 +1764,40 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenStoragePanics_R
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenCustodyLookupFails_ReturnsErrIgnore() {
-	t.activateGloas()
+	t.expectGloasSidecarOutsideCustody(true)
 	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
 	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
 	t.mockForkChoice.MockPeerDas = peerDas
-	t.mockSyncedData.EXPECT().Syncing().Return(false)
-	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot)
-	peerDas.EXPECT().StateReader().Return(stateReader)
-	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable"))
+	peerDas.EXPECT().StateReader().Return(stateReader).Times(1)
+	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable")).Times(1)
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
 
 	t.ErrorIs(err, ErrIgnore)
+	seen := t.dataColumnSidecarService.(*dataColumnSidecarService).seenGloas.contains(seenGloasSidecarKey{beaconBlockRoot: testBlockRoot, index: 0})
+	t.False(seen)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenCustodyLookupFails_StillRejectsInvalidSidecar() {
+	t.expectGloasSidecarOutsideCustody(false)
+	t.failCustodyLookup()
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
+
+	t.ErrorContains(err, "invalid kzg proofs")
+	t.NotErrorIs(err, ErrIgnore)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenCustodyLookupFailsAndBlockMissing_DoesNotQueue() {
+	t.expectGloasSidecarOutsideCustody(true)
+	t.failCustodyLookup().EXPECT().IsArchivedMode().Return(false).Times(1)
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
+
+	t.ErrorIs(err, ErrIgnore)
+	t.Zero(t.dataColumnSidecarService.(*dataColumnSidecarService).pendingGloasSidecars.count.Load())
 }
 
 // expectGloasSidecarOutsideCustody makes every Gloas gossip check before the KZG check pass for a node whose only
@@ -1816,37 +1889,90 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenSidecarOutsideC
 	t.Len(events, 1)
 }
 
-func (t *dataColumnSidecarTestSuite) assertGloasArchiveSidecar(blobsRecovered, kzgProofsValid bool) {
-	t.expectGloasSidecarOutsideCustody(kzgProofsValid)
+func (t *dataColumnSidecarTestSuite) assertGloasArchiveAcceptsValidSidecar(blobsRecovered bool) {
+	t.expectGloasSidecarOutsideCustody(true)
 	t.mockForkChoice.MockPeerDas = t.archivePeerDas(blobsRecovered)
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot))
 
+	t.NoError(err)
 	seen := t.dataColumnSidecarService.(*dataColumnSidecarService).seenGloas.contains(seenGloasSidecarKey{beaconBlockRoot: testBlockRoot, index: 1})
-	if kzgProofsValid {
-		t.NoError(err)
-		t.True(seen)
-		return
-	}
-	t.EqualError(err, "data column sidecar proven invalid against its block: invalid kzg proofs for data column sidecar")
-	t.False(seen)
+	t.True(seen)
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndColumnsOverHalf_AcceptsValidSidecar() {
-	t.assertGloasArchiveSidecar(false, true)
-}
-
-func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndColumnsOverHalf_RejectsInvalidSidecar() {
-	t.assertGloasArchiveSidecar(false, false)
+	t.assertGloasArchiveAcceptsValidSidecar(false)
 }
 
 func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlobsRecovered_AcceptsValidSidecar() {
-	t.assertGloasArchiveSidecar(true, true)
+	t.assertGloasArchiveAcceptsValidSidecar(true)
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlobsRecovered_RejectsInvalidSidecar() {
-	t.assertGloasArchiveSidecar(true, false)
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndSidecarInvalid_RejectsWithoutReadingStorage() {
+	t.expectGloasSidecarOutsideCustody(false)
+	t.mockForkChoice.MockPeerDas = t.archivePeerDasWithCustodyColumn0()
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot))
+
+	t.EqualError(err, "data column sidecar proven invalid against its block: invalid kzg proofs for data column sidecar")
+	seen := t.dataColumnSidecarService.(*dataColumnSidecarService).seenGloas.contains(seenGloasSidecarKey{beaconBlockRoot: testBlockRoot, index: 1})
+	t.False(seen)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenBlockInvalidOrNotImportable_MakesNoLookup() {
+	t.activateGloas()
+	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	// Without expectations, any custody or storage lookup fails the test.
+	t.mockForkChoice.MockPeerDas = das_mock.NewMockPeerDas(t.gomockCtrl)
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	sidecar := createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot)
+
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testBlockRoot: {}}
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), errInvalidGloasSidecar)
+
+	t.mockForkChoice.InvalidBlocks = nil
+	t.mockForkChoice.AnchorSlotVal = testSlot
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), ErrIgnore)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+// An archive node queues every column of an unknown block, so it needs no custody or storage lookup until the sidecar
+// is validated.
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlockMissing_QueuesWithoutAnyLookup() {
+	t.activateGloas()
+	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
+	peerDas.EXPECT().IsArchivedMode().Return(true).AnyTimes()
+	t.mockForkChoice.MockPeerDas = peerDas
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	verifyDataColumnSidecarWithCommitments = t.mockFuncs.VerifyDataColumnSidecarWithCommitments
+	verifyDataColumnSidecarKZGProofsWithCommitments = t.mockFuncs.VerifyDataColumnSidecarKZGProofsWithCommitments
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecarWithCommitments", gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecarKZGProofsWithCommitments", gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	sidecar := createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot)
+
+	err := service.ProcessMessage(t.T().Context(), nil, sidecar)
+
+	t.ErrorIs(err, ErrIgnore)
+	t.Require().True(t.isQueued(service, sidecar))
+
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
+	peerDas.EXPECT().StateReader().Return(stateReader).Times(1)
+	stateReader.EXPECT().GetMyCustodyColumns().Return(map[uint64]bool{0: true}, nil).Times(1)
+	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
+	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(false).Times(1)
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), testBlockRoot, int64(1), gomock.Any()).Return(nil).Times(1)
+	peerDas.EXPECT().TryScheduleRecover(testSlot, testBlockRoot).Return(nil).Times(1)
+	t.expectRelayOnNewGossipMock(service, sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Zero(service.pendingGloasSidecars.count.Load())
 }
 
 // A published Gloas column, such as a recovered one, is marked seen, so a later gossip copy is a duplicate that is
@@ -1927,4 +2053,28 @@ func (t *dataColumnSidecarTestSuite) assertGloasArchiveStoresSidecar(peerDas *da
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, index, testBlockRoot))
 
 	t.NoError(err)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenValidFuluSidecar_StartsTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecarsWithoutEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	recovered := t.expectRecoverScheduled()
+	var started []*cltypes.DataColumnSidecar
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(_ context.Context, column *cltypes.DataColumnSidecar) { started = append(started, column) }
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	t.Require().NoError(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar))
+
+	t.Equal([]*cltypes.DataColumnSidecar{sidecar}, started)
+	t.waitFor(recovered)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFuluSidecarIsInvalid_DoesNotStartTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	verifyDataColumnSidecarKZGProofs = func(*cltypes.DataColumnSidecar) bool { return false }
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(context.Context, *cltypes.DataColumnSidecar) { t.Fail("started the EL import") }
+
+	t.Error(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)))
 }

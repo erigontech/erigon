@@ -5,13 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -30,6 +30,52 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
+
+func TestWaitForExecutionEngineReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		cfg := &Cfg{executionClient: engine}
+		engine.EXPECT().Ready(t.Context()).Return(true, nil)
+		start := time.Now()
+		ready, err := waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.Zero(t, time.Since(start))
+
+		engine.EXPECT().Ready(t.Context()).Return(false, nil).Times(2)
+		engine.EXPECT().Ready(t.Context()).Return(true, nil)
+		ready, err = waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestWaitForExecutionEngineTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Cfg{executionClient: &testExecutionEngine{notReady: true}}
+		start := time.Now()
+		ready, err := waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.Equal(t, 10*time.Second, time.Since(start))
+	})
+}
+
+func TestWaitForExecutionEngineErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	ready, err := waitForExecutionEngineToBeFinished(ctx, &Cfg{executionClient: engine})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ready)
+
+	failure := errors.New("engine unavailable")
+	engine.EXPECT().Ready(t.Context()).Return(false, failure)
+	ready, err = waitForExecutionEngineToBeFinished(t.Context(), &Cfg{executionClient: engine})
+	require.ErrorIs(t, err, failure)
+	require.False(t, ready)
+}
 
 func TestRememberBlockAfterProcess(t *testing.T) {
 	require.True(t, rememberBlockAfterProcess(nil))
@@ -90,7 +136,7 @@ func TestStartFetchingBlocksMissedByGossipPacesSuccessfulPolls(t *testing.T) {
 			}
 		}()
 
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, make(chan error, 1))
 		close(respCh)
 
 		require.LessOrEqual(t, sentinel.calls, 3, "polls that return no new block must be paced")
@@ -131,7 +177,7 @@ func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
 			}
 		}()
 
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, make(chan error, 1))
 		close(respCh)
 
 		require.GreaterOrEqual(t, len(sentinel.starts), 2)
@@ -155,7 +201,7 @@ func TestStartFetchingBlocksMissedByGossipResumesAcrossAttempts(t *testing.T) {
 		attempt := func() {
 			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
 			defer cancel()
-			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, make(chan error, 1))
 		}
 
 		attempt()
@@ -182,44 +228,46 @@ func TestStartFetchingBlocksMissedByGossipKeepsAnUnfetchedWindow(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel()
 
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1), make(chan error, 1))
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1), make(chan error, 1))
 
 		require.Zero(t, cfg.chainTipResumeSlot.Load(), "a window that was never fetched must be asked for again")
 	})
 }
 
 func TestStartFetchingBlocksMissedByGossipReturnsAfterCancelWithoutErrorReader(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SecondsPerSlot = 1
-	sentinel := &failingRequestSentinel{}
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
-	cfg := &Cfg{
-		beaconCfg:  &beaconCfg,
-		ethClock:   clock,
-		forkChoice: &forkchoice.ForkChoiceStore{},
-		rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
-	errCh := make(chan error)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, errCh)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		sentinel := &failingRequestSentinel{}
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+		errCh := make(chan error)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, nil, time.Second/2, respCh, errCh)
+		}()
 
-	// Cancel only after a request has failed; cancelling during the initial wait returns before the error send.
-	require.Eventually(t, func() bool {
-		return sentinel.calls.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond)
-	cancel()
+		// Cancel only after a request has failed; cancelling during the initial wait returns before the error send.
+		require.Eventually(t, func() bool {
+			return sentinel.calls.Load() > 0
+		}, 5*time.Second, 10*time.Millisecond)
+		cancel()
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fetch goroutine did not return after cancellation")
-	}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fetch goroutine did not return after cancellation")
+		}
+	})
 }
 
 // ChainTipSync can wait a slot or longer for the next block, and validators attest to the head the beacon API serves
@@ -338,7 +386,7 @@ func newChainTipListenerFixture(t *testing.T) (*Cfg, *cltypes.SignedBeaconBlock)
 func listenInBackground(ctx context.Context, cfg *Cfg, targetSlot uint64) <-chan error {
 	done := make(chan error, 1)
 	go func() {
-		done <- listenToIncomingBlocksUntilANewBlockIsReceived(ctx, log.Root(), cfg, Args{targetSlot: targetSlot}, make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]), make(chan error))
+		done <- listenToIncomingBlocksUntilANewBlockIsReceived(ctx, ctx, log.Root(), cfg, Args{targetSlot: targetSlot}, make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]), make(chan error))
 	}()
 	return done
 }

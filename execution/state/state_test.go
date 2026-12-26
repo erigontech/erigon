@@ -29,6 +29,8 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -267,15 +269,24 @@ func TestCodeResolve(t *testing.T) {
 	defer state1.Close()
 	state1.Prepare(&chain.Rules{}, accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, nil, nil)
 
-	_, ok, err := state1.GetDelegatedDesignation(stateobjaddr0)
+	_, ok, err := state1.GetDelegatedDesignation(stateobjaddr0, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	code, err := state1.GetCode(stateobjaddr0)
 	require.NoError(t, err)
 	require.Equal(t, del, code)
+	raw, err := state1.ResolveCode(stateobjaddr0, false)
+	require.NoError(t, err)
+	require.Equal(t, del, raw.Bytes)
 	resolved, err := state1.ResolveCode(stateobjaddr0, true)
 	require.NoError(t, err)
 	require.Equal(t, target, resolved.Bytes)
+
+	disabled := types.AddressToECDSADisabledDelegation(stateobjaddr1)
+	require.NoError(t, state1.SetCode(stateobjaddr0, disabled, tracing.CodeChangeSelfDelegation))
+	resolved, err = state1.ResolveCode(stateobjaddr0, true)
+	require.NoError(t, err)
+	require.Equal(t, disabled, resolved.Bytes)
 }
 
 func NewTestRwTx(tb testing.TB) (kv.TemporalRwDB, kv.TemporalRwTx, *execctx.SharedDomains) {
@@ -366,4 +377,34 @@ func TestDump(t *testing.T) {
 	if got != want {
 		t.Fatalf("dump mismatch:\ngot: %s\nwant: %s\n", got, want)
 	}
+}
+
+func TestDumpReadsCodeAsOfTheBlock(t *testing.T) {
+	t.Parallel()
+	_, tx, domains := NewTestRwTx(t)
+	require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 0))
+	require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 1))
+	require.NoError(t, rawdbv3.TxNums.Append(tx, 2, 2))
+
+	addr := toAddr([]byte{0x01})
+	writeCode := func(txNum uint64, code []byte) {
+		s := New(NewReaderV3(domains.AsGetter(tx)))
+		defer s.Close()
+		if txNum == 1 {
+			require.NoError(t, s.CreateAccount(addr, true))
+		}
+		require.NoError(t, s.SetCode(addr, code, tracing.CodeChangeUnspecified))
+		writes, err := s.FinalizedWrites(&chain.Rules{})
+		require.NoError(t, err)
+		require.NoError(t, ApplyWrites(writes, domains, tx, txNum, txNum, false))
+		require.NoError(t, domains.Flush(t.Context(), tx))
+	}
+	writeCode(1, []byte{1, 1})
+	writeCode(2, []byte{2, 2})
+
+	dump, err := NewDumper(tx, rawdbv3.TxNums, 1).IteratorDump(false, false, common.Address{}, 0)
+	require.NoError(t, err)
+	acc := dump.Accounts[addr.Value()]
+	require.Equal(t, hexutil.Bytes{1, 1}, acc.Code)
+	require.Equal(t, hexutil.Bytes(crypto.Keccak256([]byte{1, 1})), acc.CodeHash)
 }

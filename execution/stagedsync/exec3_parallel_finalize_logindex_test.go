@@ -67,16 +67,17 @@ func newParallelLogIndexTestExec(db kv.TemporalRwDB, domains *execctx.SharedDoma
 	}
 }
 
-func newLogIndexTestBlock(tasks []exec.Task) (*blockExecutor, chan applyResult) {
+func newLogIndexTestBlock(tasks []*exec.TxTask) (*blockExecutor, chan applyResult) {
 	applyResults := make(chan applyResult, len(tasks)+1)
 	consumers := newResultStream()
 	consumers.register("applyResults", applyResults)
 	be := newBlockExec(tasks[0].Version().BlockNum, tasks[0].BlockHash(),
 		new(protocol.GasPool).AddGas(tasks[0].BlockGasLimit()), nil, consumers, false, nil)
-	be.tasks = make([]*execTask, len(tasks))
+	be.tasks = make([]*exec.TxTask, len(tasks))
 	be.results = make([]*execResult, len(tasks))
 	for i, task := range tasks {
-		be.tasks[i] = &execTask{Task: task, index: i}
+		task.Index = i
+		be.tasks[i] = task
 	}
 	return be, applyResults
 }
@@ -114,17 +115,18 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
 	txs := types.Transactions{signSelfSendTx(t, 0, 0, 1, 21_000, pe.cfg.chainConfig, 0)}
 	for i, task := range tasks {
-		txTask := task.(*exec.TxTask)
+		txTask := task
 		txTask.TxIndex = i
 		txTask.Txs = txs
 	}
 	be, applyResults := newLogIndexTestBlock(tasks)
 	regularTask, finalTask := be.tasks[0], be.tasks[1]
 	regularVersion := regularTask.Version()
-	regularVersion.Incarnation = 1
+	regularResultTask := *regularTask
+	regularResultTask.Incarnation = 1
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
-		Task: &taskVersion{execTask: regularTask, version: regularVersion},
+		TxTask: &regularResultTask,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
 			TxnGasUsage: mdgas.TxnGasUsage{
@@ -139,11 +141,11 @@ func TestParallelBlockEndLogsWithReceiptHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, cachedReceipt)
 
-	finalVersion := finalTask.Version()
-	finalVersion.Incarnation = 1
+	finalResultTask := *finalTask
+	finalResultTask.Incarnation = 1
 	be.execTasks.setInProgress(1)
 	res, err = be.nextResult(t.Context(), pe, &exec.TxResult{
-		Task: &taskVersion{execTask: finalTask, version: finalVersion},
+		TxTask: &finalResultTask,
 	}, rwTx)
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -203,12 +205,13 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	pe := newParallelLogIndexTestExec(db, domains, syscalls)
 	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
 	be, applyResults := newLogIndexTestBlock(tasks)
-	for i, task := range be.tasks {
+	for i, taskExe := range be.tasks {
 		be.execTasks.setInProgress(i)
-		version := task.Version()
-		version.Incarnation = 1
+		task := taskExe
+		resultTask := *task
+		resultTask.Incarnation = 1
 		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
-			Task: &taskVersion{execTask: task, version: version},
+			TxTask: &resultTask,
 		}, rwTx)
 		require.NoError(t, err)
 		if i < len(tasks)-1 {
@@ -255,7 +258,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	}, *types.MakeSigner(pe.cfg.chainConfig, 1, 0), senderIsCoinbaseKey.key)
 	require.NoError(t, err)
 	for i, task := range tasks {
-		txTask := task.(*exec.TxTask)
+		txTask := task
 		txTask.TxIndex = i
 		txTask.Txs = types.Transactions{signed}
 		txTask.Header.Coinbase = coinbase
@@ -273,7 +276,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{
-		Task:     &taskVersion{execTask: regular, version: regular.Version()},
+		TxTask:   regular,
 		TxOut:    workerWrites,
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
@@ -318,8 +321,7 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 	require.NoError(t, rawdb.WriteHeader(domains.BlockOverlay(), parent))
 	pe := newParallelLogIndexTestExec(db, domains, 1)
 	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
-	for _, task := range tasks {
-		txTask := task.(*exec.TxTask)
+	for _, txTask := range tasks {
 		txTask.Header.Number = *uint256.NewInt(3)
 		txTask.Header.ParentHash = parent.Hash()
 		txTask.EvmBlockContext.BlockNumber = 3
@@ -327,9 +329,8 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 	be, _ := newLogIndexTestBlock(tasks)
 	for i, task := range be.tasks {
 		be.execTasks.setInProgress(i)
-		version := task.Version()
-		version.Incarnation = 1
-		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{Task: &taskVersion{execTask: task, version: version}}, rwTx)
+		task.Incarnation = 1
+		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: task}, rwTx)
 		require.NoError(t, err)
 		if i == len(be.tasks)-1 {
 			require.NotNil(t, res)

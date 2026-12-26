@@ -74,7 +74,7 @@ type ExecutionResult struct {
 	mdgas.TxnGasUsage
 	Payer                *common.Address
 	FrameReceipts        []types.FrameReceipt
-	ReceiptGasUsed       uint64 // Gas paid after refunds and the calldata floor
+	ReceiptGasUsed       uint64 // Gas paid after refunds and the execution gas floor
 	MaxGasUsed           uint64 // Gas used by the transaction before refunds
 	Err                  error  // Any error encountered during the execution(listed in core/vm/errors.go)
 	Reverted             bool   // Whether the execution was aborted by `REVERT`
@@ -134,7 +134,7 @@ type (
 
 	// PostApplyMessageFunc is an extension point to execute custom logic at the end of core.ApplyMessage.
 	// Used to clear out the authority code at end of tx.
-	PostApplyMessageFunc func(ibs TransactionState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
+	PostApplyMessageFunc func(ts TransactionState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
 )
 
 // TransactionState is an EVM database for full state querying.

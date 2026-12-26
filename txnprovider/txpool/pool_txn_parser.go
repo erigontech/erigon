@@ -63,6 +63,7 @@ type TxnParseContext struct {
 	chainIDRequired bool
 	poolRules       bool
 	rejectPrefix    func(common.Hash)
+	senderCache     *types.SenderCache
 }
 
 func NewTxnParseContext(chainID uint256.Int) *TxnParseContext {
@@ -94,6 +95,21 @@ func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix
 // Set the with sender flag
 func (ctx *TxnParseContext) WithSender(v bool) { ctx.withSender = v }
 
+func (ctx *TxnParseContext) recoverSender(txn types.Transaction, hash common.Hash, sender []byte) error {
+	signer := ctx.signer
+	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
+		signer = ctx.malleableSigner
+	}
+	addr, err := ctx.senderCache.RecoverHashed(signer, txn, hash)
+	if err != nil {
+		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
+	}
+	txn.SetSender(addr)
+	addrBytes := addr.Value()
+	copy(sender, addrBytes[:])
+	return nil
+}
+
 // Set the AllowPreEIP2s flag
 func (ctx *TxnParseContext) WithAllowPreEip2s(v bool) { ctx.allowPreEip2s = v }
 
@@ -105,6 +121,11 @@ func (ctx *TxnParseContext) ChainIDRequired() *TxnParseContext {
 
 func (ctx *TxnParseContext) WithPoolRules() *TxnParseContext {
 	ctx.poolRules = true
+	return ctx
+}
+
+func (ctx *TxnParseContext) WithSenderCache(senders *types.SenderCache) *TxnParseContext {
+	ctx.senderCache = senders
 	return ctx
 }
 
@@ -154,10 +175,26 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	if s.Remaining() != 0 {
 		return nil, fmt.Errorf("trailing bytes after transaction")
 	}
-	if blob, ok := txn.(*types.BlobTx); ok && len(blob.BlobVersionedHashes) == 0 {
-		return nil, types.ErrBlobTxnEmptyBlobs
+	switch tx := txn.(type) {
+	case *types.BlobTx:
+		if len(tx.BlobVersionedHashes) == 0 {
+			return nil, types.ErrBlobTxnEmptyBlobs
+		}
+	case *types.FrameTransaction:
+		// Classify invalid nonce fields as malformed gossip before checking pool policy.
+		if err := tx.ValidateNonce(); err != nil {
+			return nil, err
+		}
 	}
 	return txn, nil
+}
+
+func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
+	if tx.Type() == FrameTxnType {
+		// FrameTransaction.Hash needs the proof fields we already decoded.
+		return tx.Hash()
+	}
+	return crypto.Keccak256Hash(encoded)
 }
 
 func PeekTransactionType(serialized []byte) (byte, error) {
@@ -180,12 +217,23 @@ func PeekTransactionType(serialized []byte) (byte, error) {
 // this offset on ErrRejected so it can continue with the next transaction.
 // The txpool RPC reports INVALID if the rejection also wraps ErrParseTxn.
 func (ctx *TxnParseContext) ParseTransaction(payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool, validateHash func([]byte) error) (p int, err error) {
-	return ctx.parseTransaction(payload, pos, slot, sender, hasEnvelope, wrappedWithBlobs, validateHash, nil)
+	return ctx.parseTransaction(payload, pos, slot, sender, txnParseOptions{
+		hasEnvelope:      hasEnvelope,
+		wrappedWithBlobs: wrappedWithBlobs,
+		validateHash:     validateHash,
+	})
+}
+
+type txnParseOptions struct {
+	hasEnvelope             bool
+	wrappedWithBlobs        bool
+	mined                   bool
+	validateHash            func([]byte) error
+	remainingAuthorizations *int
 }
 
 func (ctx *TxnParseContext) parseTransaction(
-	payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool,
-	validateHash func([]byte) error, remainingAuthorizations *int,
+	payload []byte, pos int, slot *TxnSlot, sender []byte, opts txnParseOptions,
 ) (p int, err error) {
 	if len(payload) == 0 {
 		return 0, fmt.Errorf("%w: empty rlp", ErrParseTxn)
@@ -204,7 +252,7 @@ func (ctx *TxnParseContext) parseTransaction(
 		return 0, fmt.Errorf("%w: transaction must be either 1 list or 1 string", ErrParseTxn)
 	}
 	if dataLen == 1 && !legacy {
-		if hasEnvelope {
+		if opts.hasEnvelope {
 			return 0, fmt.Errorf("%w: expected envelope in the payload, got %x", ErrParseTxn, payload[dataPos:dataPos+dataLen])
 		}
 	}
@@ -240,12 +288,12 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, err
 		}
 	}
-	if remainingAuthorizations != nil && txBytes[0] == SetCodeTxnType {
+	if opts.remainingAuthorizations != nil && txBytes[0] == SetCodeTxnType {
 		count := types.SetCodeAuthorizationCount(txBytes)
-		if count > *remainingAuthorizations {
+		if count > *opts.remainingAuthorizations {
 			return p, ErrRejected
 		}
-		*remainingAuthorizations -= count
+		*opts.remainingAuthorizations -= count
 	}
 
 	// Step 3: Decode the transaction using standard types.
@@ -253,8 +301,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	// goes through the standard decoder.
 	var txn types.Transaction
 	var innerTxBytes []byte // only set for wrapped blob txns
-	wrapped := !legacy && txBytes[0] == BlobTxnType && wrappedWithBlobs
-	if !legacy && txBytes[0] == FrameTxnType && wrappedWithBlobs {
+	wrapped := !legacy && txBytes[0] == BlobTxnType && opts.wrappedWithBlobs
+	if !legacy && txBytes[0] == FrameTxnType && opts.wrappedWithBlobs {
 		var bodyPos, bodyLen int
 		bodyPos, bodyLen, err = rlp.ParseList(txBytes, 1)
 		if err != nil || bodyLen == 0 {
@@ -295,9 +343,9 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, fmt.Errorf("%w: %s", ErrParseTxn, err) //nolint
 		}
 		// The hash covers only the inner tx, so a known txn is rejected before its blobs are copied.
-		slot.IDHash = crypto.Keccak256Hash(innerTxBytes)
-		if validateHash != nil {
-			err = validateHash(slot.IDHash[:])
+		slot.IDHash = parsedTransactionHash(txn, innerTxBytes)
+		if opts.validateHash != nil {
+			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
 				return p, err
 			}
@@ -428,16 +476,14 @@ func (ctx *TxnParseContext) parseTransaction(
 		return 0, fmt.Errorf("%w: %s, %s (expected %s)", ErrParseTxn, "invalid chainID", chainID, &ctx.chainID)
 	}
 
-	// Step 5: Store the decoded transaction and compute hash.
-	// Compute hash directly from raw RLP bytes (avoids re-encoding the transaction
-	// which txn.Hash() would do via rlpHash/prefixedRlpHash + reflection).
-	// Wrapped transactions were hashed in step 3, over the type byte and inner body.
+	// Step 5: Store the decoded transaction and compute its ID if it has no wrapper.
+	// Wrapped transactions already have the inner transaction's ID from step 3.
 	slot.Txn = txn
 	slot.AuthAndNonces = nil
 	if innerTxBytes == nil {
-		slot.IDHash = crypto.Keccak256Hash(txBytes)
-		if validateHash != nil {
-			err = validateHash(slot.IDHash[:])
+		slot.IDHash = parsedTransactionHash(txn, txBytes)
+		if opts.validateHash != nil {
+			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
 				return p, err
 			}
@@ -453,10 +499,14 @@ func (ctx *TxnParseContext) parseTransaction(
 				return p, fmt.Errorf("%w: %w: %w", ErrRejected, ErrParseTxn, err)
 			}
 		}
-		if err := frame.Validate(); err != nil {
-			return 0, fmt.Errorf("%w: %w", ErrParseTxn, err)
+		// Execution already verified mined frames. Verify unwound frames here
+		// so restoration can reuse the result while holding the pool lock.
+		if !opts.mined {
+			if err := frame.Validate(); err != nil {
+				return 0, fmt.Errorf("%w: %w", ErrParseTxn, err)
+			}
 		}
-		if wrappedWithBlobs && frame.GetBlobGas() > 0 && !wrapped {
+		if opts.wrappedWithBlobs && frame.GetBlobGas() > 0 && !wrapped {
 			return 0, fmt.Errorf("%w: missing frame blob sidecar", ErrParseTxn)
 		}
 	}
@@ -469,17 +519,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.Nonce = txn.GetNonce()
 
 	// Step 8: Recover sender if needed.
-	if ctx.withSender && len(sender) == length.Addr {
-		signer := ctx.signer
-		if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
-			signer = ctx.malleableSigner
-		}
-		addr, senderErr := txn.Sender(*signer)
-		if senderErr != nil {
-			return p, fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, senderErr)
-		}
-		addrBytes := addr.Value()
-		copy(sender, addrBytes[:])
+	if ctx.withSender {
+		return p, ctx.recoverSender(slot.Txn, slot.IDHash, sender)
 	}
 
 	return p, nil

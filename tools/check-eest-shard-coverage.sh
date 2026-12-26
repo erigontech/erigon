@@ -20,6 +20,35 @@ for tool in jq yq awk; do
 done
 [[ -f "$stable_index" ]] || { echo "check-eest-shard-coverage: stable index not found: $stable_index" >&2; exit 1; }
 ci_shards=$(yq -o=json '.' "$here/tools/eest-spec-shards.yml" | jq -c '.[] | select(."local-only" != true)')
+hive_step=$(yq -o=json '.jobs.load-matrix.steps[] | select(.id == "load")' "$hive")
+hive_run=$(jq -r '.run' <<<"$hive_step")
+hive_shards=$(jq -r '.env.SHARDS' <<<"$hive_step")
+
+hive_matrix() (
+	work=$(mktemp -d) || exit
+	trap 'rm -rf "$work"' EXIT
+	cd "$work" || exit
+	mkdir -p tools .github/workflows || exit
+	cp "$here/tools/eest-hive-matrix.jq" tools/ || exit
+	printf "env:\n  SKIP_DEVNET_SHARDS: '%s'\n" "$3" > .github/workflows/test-eest-spec.yml
+	SHARDS="$hive_shards" GITHUB_OUTPUT=out GITHUB_WORKFLOW_REF="erigontech/erigon/.github/workflows/$1@$2" \
+		bash -e -o pipefail -c "$hive_run" || exit
+	sed -n 's/^matrix=//p' out
+)
+
+check_hive_matrix() {
+	echo "==== Hive workflow matrix ===="
+	hive_matrix test-hive-eest.yml refs/heads/main false | jq -e --slurpfile versions "$here/.github/workflows/hive-versions.json" '
+		[.[] | select(.sim == "consume-wirex")] |
+		length > 0 and all(.[];
+			$versions[0].wirex_consumer_ref[.["fixtures-tarball"]] | type == "string" and length > 0
+		)' >/dev/null &&
+	hive_matrix ci-gate.yml refs/heads/main false | jq -e 'all(.[]; .sim != "consume-wirex")' >/dev/null &&
+	hive_matrix ci-gate.yml refs/heads/gh-readonly-queue/main/pr-26352 false | jq -e 'all(.[]; .sim != "consume-wirex")' >/dev/null &&
+	hive_matrix test-hive-eest.yml refs/heads/main true | jq -e '
+		any(.[]; .sim == "consume-wirex") and all(.[]; .["fixtures-tarball"] != "eest_devnet")
+	' >/dev/null
+}
 
 # Live regexes, one "route=regex" per line, read from the shard manifest's `run`
 # keys. Strip the mode suffix and dedupe to one entry per fork route.
@@ -42,10 +71,11 @@ check_transaction_race_shards() {
 	fi
 	printf '  ok  %s\n' "${actual//$'\n'/$'\n  ok  '}"
 }
-hive_consume_enginex_regexes() {
-	local fixture_set="$1"
-	yq -o=json '.jobs.load-matrix.steps[] | select(.id == "load") | .env.SHARDS | from_yaml' "$hive" \
-		| jq -r --arg fixture_set "$fixture_set" '.[] | select(.sim=="consume-enginex" and .["fixtures-tarball"]==$fixture_set) | "\(.shard)=\(.["sim-limit"])"' \
+# The full matrix: a direct Hive EEST run with the devnet rows included.
+hive_consumer_regexes() {
+	local fixture_set="$1" sim="$2"
+	hive_matrix test-hive-eest.yml refs/heads/main false \
+		| jq -r --arg fixture_set "$fixture_set" --arg sim "$sim" '.[] | select(.sim==$sim and .["fixtures-tarball"]==$fixture_set) | "\(.shard)=\(.["sim-limit"])"' \
 		| sort -u
 }
 
@@ -54,7 +84,7 @@ fork_rows() {
 	jq -r --arg f "$2" '.test_cases | map(select(.format==$f)) | group_by(.fork)[] | "\(.[0].fork)\t\(length)\t[fork_\(.[0].fork)-x]"' "$1"
 }
 test_rows() {
-	jq -r --arg f "$2" '.test_cases[] | select(.format==$f) | "\(.fork)\t1\teels/consume-enginex/\(.id)"' "$1"
+	jq -r --arg f "$2" --arg sim "$3" '.test_cases[] | select(.format==$f) | "\(.fork)\t1\teels/\($sim)/\(.id)"' "$1"
 }
 check_partition() {
 	local title="$1" format="$2" regexes="$3"
@@ -89,6 +119,8 @@ check_partition() {
 }
 
 rc=0
+check_hive_matrix || { echo "  ERROR: Hive matrix triggers, devnet filter, or WireX consumer pins changed" >&2; rc=1; }
+echo
 check_transaction_race_shards || rc=1
 echo
 fork_rows "$stable_index" blockchain_test | check_partition "spec race shards (blocktest --run)" blockchain_test "$(race_regexes)" || rc=1
@@ -105,18 +137,20 @@ else
 	echo "==== witness check SKIPPED (index not found: $witness_index) ===="
 fi
 echo
-test_rows "$stable_index" blockchain_test_engine_x | check_partition "hive stable consume-enginex (sim-limit)" blockchain_test_engine_x "$(hive_consume_enginex_regexes eest_stable)" || rc=1
-echo
-if [[ -f "$devnet_index" ]]; then
-	test_rows "$devnet_index" blockchain_test_engine_x | check_partition "hive devnet consume-enginex (sim-limit)" blockchain_test_engine_x "$(hive_consume_enginex_regexes eest_devnet)" || rc=1
+for sim in consume-enginex consume-wirex; do
+	test_rows "$stable_index" blockchain_test_engine_x "$sim" | check_partition "hive stable $sim (sim-limit)" blockchain_test_engine_x "$(hive_consumer_regexes eest_stable "$sim")" || rc=1
 	echo
-else
-	echo "==== devnet check SKIPPED (index not found: $devnet_index) ===="
-	echo
-fi
+	if [[ -f "$devnet_index" ]]; then
+		test_rows "$devnet_index" blockchain_test_engine_x "$sim" | check_partition "hive devnet $sim (sim-limit)" blockchain_test_engine_x "$(hive_consumer_regexes eest_devnet "$sim")" || rc=1
+		echo
+	else
+		echo "==== devnet $sim check SKIPPED (index not found: $devnet_index) ===="
+		echo
+	fi
+done
 if (( rc == 0 )); then
 	echo "EEST shard coverage OK."
 else
-	echo "EEST shard coverage FAILED: check tools/eest-spec-shards.yml and the Hive matrix in .github/workflows/test-hive-eest.yml." >&2
+	echo "EEST shard coverage FAILED: check tools/eest-spec-shards.yml and the Hive matrix in .github/workflows/test-hive-eest.yml (WireX rows are derived by tools/eest-hive-matrix.jq)." >&2
 fi
 exit $rc

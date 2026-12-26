@@ -192,8 +192,7 @@ func TestStartupRecoveryDiscardsOnlyUnacceptedMutableBlocks(t *testing.T) {
 				require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, tc.executedThrough))
 				return stages.SaveStageProgress(tx, stages.Finish, checkpoint.Number.Uint64())
 			}))
-			bad := &stagedsync.RejectedBlockError{Number: tc.rejected.Number.Uint64(), Hash: tc.rejected.Hash(), Err: rules.ErrInvalidBlock}
-			head, err := pe.discardRejectedCanonicalTail(t.Context(), bad)
+			head, err := pe.discardRejectedCanonicalTail(t.Context(), tc.rejected.Number.Uint64(), tc.rejected.Hash())
 			require.NoError(t, err)
 			wantTip := tip.Hash()
 			if tc.wantDiscard {

@@ -18,6 +18,7 @@ package mdbxtest
 
 import (
 	"context"
+	"maps"
 	"os"
 	"testing"
 
@@ -41,6 +42,15 @@ func InMem(tb testing.TB, opts mdbx.MdbxOpts, tmpDir string) mdbx.MdbxOpts {
 		opts = opts.MapSize(1 * datasize.GB)
 	}
 	return opts
+}
+
+// LegacyDomainVals gives domain values tables the flags they had before schema 7.2.
+func LegacyDomainVals(tables kv.TableCfg) kv.TableCfg {
+	tables = maps.Clone(tables)
+	for _, name := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+		tables[name] = kv.TableCfgItem{Flags: kv.DupSort}
+	}
+	return tables
 }
 
 func inMemOpts(tb testing.TB, tmpDir string, label kv.Label) mdbx.MdbxOpts {

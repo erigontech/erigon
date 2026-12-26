@@ -29,6 +29,8 @@ const (
 	legacyDataColumnSidecarFixedSize = 772
 )
 
+var ErrColumnUnreadable = fmt.Errorf("%w: stored column cannot be read", os.ErrNotExist)
+
 //go:generate mockgen -typed=true -destination=./mock_services/data_column_storage_mock.go -package=mock_services . DataColumnStorage
 type DataColumnStorage interface {
 	WriteColumnSidecars(ctx context.Context, blockRoot common.Hash, columnIndex int64, columnData *cltypes.DataColumnSidecar) error
@@ -41,7 +43,8 @@ type DataColumnStorage interface {
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error)
 	PruneBelow(slot uint64) error
-	EarliestStoredSlot() (uint64, error)
+	// EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
+	EarliestStoredSlot() (slot uint64, found bool, err error)
 }
 
 type dataColumnStorageImpl struct {
@@ -51,6 +54,7 @@ type dataColumnStorageImpl struct {
 	emitters           *beaconevents.EventEmitter
 	bitmaps            *columnBitmaps
 	warnedCorruptPacks sync.Map
+	earliest           earliestCache
 }
 
 func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) DataColumnStorage {
@@ -142,6 +146,9 @@ func (s *dataColumnStorageImpl) writeColumns(blockRoot common.Hash, slot uint64,
 		key := s.columnKey(slot, blockRoot)
 		for _, i := range slices.Concat(existing, created) {
 			s.bitmaps.set(key, entries[i].idx)
+		}
+		if len(created) > 0 {
+			s.earliest.written(slot)
 		}
 		return created, err
 	}()
@@ -277,11 +284,14 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 	version := s.beaconChainConfig.GetCurrentStateVersion(slot / s.beaconChainConfig.SlotsPerEpoch)
 	err = ssz_snappy.DecodeAndReadNoForkDigest(r, data, version)
 	if err == nil && data.Index != column {
-		err = fmt.Errorf("stored sidecar holds column %d", data.Index)
+		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
 	if err != nil {
 		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
-		return nil, os.ErrNotExist
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
 	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
 	data.BlockRoot = blockRoot
@@ -344,6 +354,14 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 	lock := s.forRoot(blockRoot)
 	lock.Lock()
 	defer lock.Unlock()
+	deleted := false
+	defer func() {
+		if deleted {
+			// Any slot of the bucket names the same files, so the stored slot may differ from slot.
+			start := slot / subdivisionSlot * subdivisionSlot
+			s.earliest.removed(start, start+subdivisionSlot-1)
+		}
+	}()
 	key := s.columnKey(slot, blockRoot)
 	drop := make([]bool, key.width)
 	for _, index := range columnIndices {
@@ -360,14 +378,18 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 		}
 	}()
 	for _, index := range columnIndices {
-		if err := s.remove(slot, blockRoot, uint64(index)); err != nil && firstErr == nil {
+		removed, err := s.removeFile(slot, blockRoot, uint64(index))
+		deleted = deleted || removed
+		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("failed to remove column sidecar: %w", err)
 		}
 	}
 	if firstErr != nil {
 		s.bitmaps.forget(blockRoot)
 	}
-	if err := s.dropFromPack(slot, blockRoot, drop); err != nil && firstErr == nil {
+	dropped, err := s.dropFromPack(slot, blockRoot, drop)
+	deleted = deleted || dropped
+	if err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("failed to remove column sidecars from the pack: %w", err)
 	}
 	if firstErr != nil {
@@ -460,6 +482,11 @@ func (s *dataColumnStorageImpl) PruneBelow(slot uint64) error {
 	log.Debug("pruning data column sidecars", "cutoff_slot", slot)
 	err := s.pruneBelow(slot)
 	floor := s.pruneFloor.Load() / subdivisionSlot
+	if err != nil {
+		s.earliest.removalFailed()
+	} else if floor > 0 {
+		s.earliest.removed(0, floor*subdivisionSlot-1)
+	}
 	s.bitmaps.dropBelow(floor)
 	s.warnedCorruptPacks.Range(func(root, bucket any) bool {
 		if bucket.(uint64) < floor {

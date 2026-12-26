@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"hash/maphash"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -48,11 +49,7 @@ type prefetchedRecord struct {
 }
 
 func (r prefetchedRecord) size(key string) int64 {
-	n := len(key) + len(r.data)
-	if r.refs != nil {
-		n += 32 * len(r.refs.Refs)
-	}
-	return int64(n)
+	return int64(len(key) + len(r.data))
 }
 
 type prefetchedShard struct {
@@ -147,26 +144,69 @@ func (p *branchPrefetcher) leafRefs(key, data []byte) *commitment.LeafRefs {
 	return r.refs
 }
 
-func (p *branchPrefetcher) put(key, data []byte, step kv.Step) []byte {
+// put stores the record, then queues its leaf refs in refs; a record another worker stored first is not hashed again.
+func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRefs) []byte {
 	if p.bytes.Load() >= branchPrefetchMaxBytes {
 		return data
 	}
 	data = bytes.Clone(data)
-	refs, _ := v3.ComputeLeafRefs(key, data)
 	s := p.shard(key)
 	s.mu.Lock()
 	if old, ok := s.records[string(key)]; ok {
 		s.mu.Unlock()
 		return old.data
 	}
-	r := prefetchedRecord{data: data, step: step, refs: refs}
+	r := prefetchedRecord{data: data, step: step}
 	s.records[string(key)] = r
 	p.bytes.Add(r.size(string(key)))
 	s.mu.Unlock()
+	if n := refs.add(key, data); n > 0 {
+		p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
+	}
 	return data
 }
 
+// pathLeafRefs hashes the leaf refs of the records one worker stored for one path in one v3.LeafRefBatch call, so
+// records with one or two long leaves fill its lanes too. A record is visible without refs until set.
+type pathLeafRefs struct {
+	batch   v3.LeafRefBatch
+	keys    []byte
+	keyEnds []int
+	refs    []*commitment.LeafRefs
+}
+
+// add queues the record's long leaves and returns how many hashes it queued.
+func (b *pathLeafRefs) add(key, data []byte) int {
+	refs, _ := b.batch.Add(key, data)
+	if refs == nil {
+		return 0
+	}
+	b.keys = append(b.keys, key...)
+	b.keyEnds = append(b.keyEnds, len(b.keys))
+	b.refs = append(b.refs, refs)
+	return bits.OnesCount16(refs.Mask)
+}
+
+func (b *pathLeafRefs) set(p *branchPrefetcher) {
+	b.batch.Hash()
+	start := 0
+	for i, end := range b.keyEnds {
+		key := b.keys[start:end]
+		start = end
+		s := p.shard(key)
+		s.mu.Lock()
+		if r, ok := s.records[string(key)]; ok { // the first record of a key stays: this worker stored it
+			r.refs = b.refs[i]
+			s.records[string(key)] = r
+		}
+		s.mu.Unlock()
+	}
+	clear(b.refs)
+	b.keys, b.keyEnds, b.refs = b.keys[:0], b.keyEnds[:0], b.refs[:0]
+}
+
 func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
+	var refs pathLeafRefs
 	for {
 		var it prefetchItem
 		select {
@@ -186,19 +226,21 @@ func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 			if err != nil {
 				return nil
 			}
-			return p.put(key, data, step)
+			return p.put(key, data, step, &refs)
 		}
-		p.walkChunk(it, read)
+		p.walkChunk(it, read, &refs)
 		tx.Rollback()
 	}
 }
 
-func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []byte) {
+func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []byte, refs *pathLeafRefs) {
 	it.touch(read)
+	refs.set(p)
 	for range branchPrefetchPerTx - 1 {
 		select {
 		case next := <-p.work:
 			next.touch(read)
+			refs.set(p)
 		default:
 			return
 		}

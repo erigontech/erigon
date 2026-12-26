@@ -213,3 +213,37 @@ func TestJoinIndexRangesCloseClosesEveryOpenedStreamOnce(t *testing.T) {
 		require.Equal(t, 1, *c, "stream %d", i)
 	}
 }
+
+func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		inputs := [3]stream.U64{stream.Array([]uint64{1}), stream.Array([]uint64{2}), stream.Array[uint64](nil)}
+		var closes [3]int
+		open := func(_ kv.InvertedIdx, k []byte, _, _ int, _ order.By, _ int) (stream.U64, error) {
+			return closeTracker{inputs[k[0]], &closes[k[0]]}, nil
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte{0}}}, {{Key: []byte{1}}}, {{Key: []byte{2}}}}, FromTs: -1, ToTs: -1, Asc: asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		require.False(t, joined.HasNext())
+		require.True(t, inputs[0].HasNext())
+		require.True(t, inputs[1].HasNext())
+		joined.Close()
+		require.Equal(t, [3]int{1, 1, 1}, closes)
+	}
+}
+
+func TestJoinIndexRangesLeavesUnusedPagesUnread(t *testing.T) {
+	for _, first := range [][]uint64{nil, {1, 3}} {
+		open := func(_ kv.InvertedIdx, k []byte, _, _ int, _ order.By, _ int) (stream.U64, error) {
+			return stream.PaginateU64(func(string) ([]uint64, string, error) {
+				require.Less(t, k[0], byte(2))
+				return [][]uint64{first, {2, 4}}[k[0]], "", nil
+			}), nil
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte{0}}}, {{Key: []byte{1}}}, {{Key: []byte{2}}}}, Asc: order.Asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		require.False(t, joined.HasNext())
+		joined.Close()
+	}
+}

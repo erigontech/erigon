@@ -318,19 +318,19 @@ func BenchmarkCreatedContractSetCode(b *testing.B) {
 	reader := NewNoopReader()
 	b.ReportAllocs()
 	for b.Loop() {
-		ibs := NewPooled(reader)
-		ibs.SetTxContext(1, 0)
+		ts := NewPooled(reader)
+		ts.WithTxContext(1, 0)
 		for _, a := range addrs {
-			if err := ibs.CreateAccount(a, true); err != nil {
+			if err := ts.CreateAccount(a, true); err != nil {
 				b.Fatal(err)
 			}
-			if err := ibs.SetNonce(a, 1, tracing.NonceChangeNewContract); err != nil {
+			if err := ts.SetNonce(a, 1, tracing.NonceChangeNewContract); err != nil {
 				b.Fatal(err)
 			}
-			if err := ibs.SetCode(a, code, tracing.CodeChangeContractCreation); err != nil {
+			if err := ts.SetCode(a, code, tracing.CodeChangeContractCreation); err != nil {
 				b.Fatal(err)
 			}
 		}
-		ReleasePooled(ibs)
+		ReleasePooled(ts)
 	}
 }

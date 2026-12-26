@@ -81,7 +81,7 @@ type SystemCall func(contract accounts.Address, data []byte) ([]byte, error)
 
 // Use more options to call contract
 type (
-	SysCallCustom func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error)
+	SysCallCustom func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error)
 	Call          func(contract accounts.Address, data []byte) ([]byte, error)
 )
 

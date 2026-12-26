@@ -110,11 +110,11 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
 		log.Debug("block below anchor slot", "slot", block.Slot, "hash", blockRoot)
-		f.badBlocks.Store(blockRoot, block.Slot)
+		f.badBlocks.Store(blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(blockRoot, block.Slot)
+		f.badBlocks.Store(blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 
@@ -169,7 +169,7 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		parentSlot:     parentState.Slot(),
 		runTransition:  runTransition,
 		storeDiffs:     f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
-		buildLCUpdate:  block.Version() >= clparams.AltairVersion && hasParentBlock && fullValidation && f.rcfg.Beacon && !isBlockRootTheCurrentState,
+		buildLCUpdate:  runTransition && fullValidation && f.rcfg.Beacon && hasParentBlock && block.Version().HasLightClient() && parentState.Version().HasLightClient(),
 		finalizedBlock: finalizedBlock,
 		parentBlock:    parentBlock,
 	}
@@ -276,11 +276,13 @@ func (s *ChainSegment) transition() error {
 	}
 
 	if s.storeDiffs {
-		s.syncCommittees = syncCommittees{
-			currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
-			nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+		if newState.Version().HasSyncCommittee() {
+			s.syncCommittees = syncCommittees{
+				currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
+				nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+			}
 		}
-		if block.Version() >= clparams.AltairVersion {
+		if block.Version().HasLightClient() && newState.Version().HasLightClient() {
 			lightclientBootstrap, err := lightclient_utils.CreateLightClientBootstrap(newState, s.signedBlock)
 			if err != nil {
 				return err
@@ -309,7 +311,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 		return nil, PreValidated, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(s.blockRoot, block.Slot)
+		f.badBlocks.Store(s.blockRoot, badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 
@@ -320,7 +322,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 	if s.transitionErr != nil {
 		f.blocks.Delete(s.blockRoot)
 		if !errors.Is(s.transitionErr, eth2.ErrInvalidBlockSignature) {
-			f.badBlocks.Store(s.blockRoot, block.Slot)
+			f.badBlocks.Store(s.blockRoot, badBlock{slot: block.Slot, failedTransition: true})
 		}
 		return nil, InvalidBlock, s.transitionErr
 	}
@@ -342,7 +344,9 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 			f.currentIndicies.add(epoch, newState.RawCurrentEpochParticipation())
 			f.previousIndicies.add(epoch, newState.RawPreviousEpochParticipation())
 		}
-		f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		if s.syncCommittees.currentSyncCommittee != nil {
+			f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		}
 		if s.lcBootstrap != nil {
 			f.lightclientBootstraps.Store(s.blockRoot, s.lcBootstrap)
 		}

@@ -60,11 +60,11 @@ func writeBALToFile(bal types.BlockAccessList, dataDir string, name string, logg
 
 // Process derives the block's access list from the executed VersionedIO and,
 // once Amsterdam is active, cross-checks it against the header commitment. It
-// returns the computed BAL so callers (e.g. the pre-Amsterdam experimental
-// path, where the header carries no BAL hash) can capture it. blockBal is the
-// block's BAL sidecar, nil when absent.
-func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isEIP7928 bool, experimental bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
-	if !isEIP7928 && !experimental {
+// returns the computed BAL so callers can capture it. blockBal is the block's
+// BAL sidecar, nil when absent. Building a BAL independently of this consensus
+// path (e.g. for a pre-Amsterdam block) is done through Create via a BalTracer.
+func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isEIP7928, isBogota bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
+	if !isEIP7928 {
 		return nil, nil
 	}
 	if h == nil {
@@ -73,7 +73,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	if built == nil {
 		built = state.NewBlockAccessListBuilder()
 	}
-	if isEIP7928 && matchesSidecar(blockBal, h, built, vio) {
+	if matchesSidecar(blockBal, h, built, vio, isBogota) {
 		return blockBal.BlockAccessList(), nil
 	}
 	blockNum := h.Number.Uint64()
@@ -83,11 +83,7 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	if err != nil {
 		return nil, fmt.Errorf("block %d: invalid computed block access list: %w", blockNum, err)
 	}
-	if !isEIP7928 {
-		return computedBlockBal, nil
-	}
-	// EIP-7928 size bound is only consensus-binding once Amsterdam activates.
-	if err := computedBlockBal.ValidateMaxItems(h.GasLimit); err != nil {
+	if err := computedBlockBal.ValidateMaxItems(h.GasLimit, isBogota); err != nil {
 		return nil, fmt.Errorf("%w, block %d: %w", rules.ErrInvalidBlock, blockNum, err)
 	}
 	if h.BlockAccessListHash == nil {
@@ -117,14 +113,14 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	return computedBlockBal, nil
 }
 
-func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO) bool {
+func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isBogota bool) bool {
 	if blockBal == nil || h.BlockAccessListHash == nil || dbg.TraceBlockAccessLists {
 		return false
 	}
 	if hash, err := blockBal.Hash(); err != nil || hash != *h.BlockAccessListHash {
 		return false
 	}
-	if blockBal.ValidateForHeader(h.GasLimit) != nil {
+	if blockBal.ValidateForHeader(h.GasLimit, isBogota) != nil {
 		return false
 	}
 	built.AddRemaining(vio)

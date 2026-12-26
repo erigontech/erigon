@@ -16,3 +16,11 @@ func TestVMErrorCodeWriteProtectionWrappedAsOutOfGas(t *testing.T) {
 		t.Fatalf("vmErrorCodeFromErr(write protection wrapped as out-of-gas) = %d, want VMErrorCodeWriteProtection (%d)", got, VMErrorCodeWriteProtection)
 	}
 }
+
+func TestVMErrorCodeSelfDelegateWithoutDelegation(t *testing.T) {
+	t.Parallel()
+	wrapped := fmt.Errorf("frame failed: %w", ErrSelfDelegateWithoutDelegation)
+	if got := vmErrorCodeFromErr(wrapped); got != VMErrorCodeSelfDelegateWithoutDelegation {
+		t.Fatalf("vmErrorCodeFromErr = %d, want VMErrorCodeSelfDelegateWithoutDelegation (%d)", got, VMErrorCodeSelfDelegateWithoutDelegation)
+	}
+}

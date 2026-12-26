@@ -93,6 +93,9 @@ func (r *ReceiptState) StampReceipt(receipt *types.Receipt) {
 // aggregate; a caller that holds them past the next reset must copy.
 func (r *ReceiptState) Logs() types.Logs { return r.logs.entries }
 
+// TruncateLogs discards the logs of a transaction rejected after execution.
+func (r *ReceiptState) TruncateLogs(n int) { r.logs.truncate(n) }
+
 // LogsRlpHash is the RLP hash of the block's aggregated logs.
 func (r *ReceiptState) LogsRlpHash() common.Hash { return types.RlpHashLogs(r.logs.entries) }
 
@@ -103,8 +106,9 @@ func (r *ReceiptState) Reset() {
 	r.cumulativeBlobGasUsed = 0
 }
 
-// ResumeLogIndexAt continues the block-wide log numbering at idx, for a caller that
-// starts mid-block and hands in the count the skipped transactions left.
+// ResumeLogIndexAt starts the block-wide log numbering at idx, for a caller that
+// replays a transaction in isolation and hands in the count the earlier, un-replayed
+// transactions left — so this block context numbers logs as if they had run.
 func (r *ReceiptState) ResumeLogIndexAt(idx uint32) { r.logs.indexInBlock = uint(idx) }
 
 // Validate reports whether the transaction at txIdx is still valid against the current

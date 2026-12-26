@@ -20,7 +20,7 @@ func BenchmarkUint64ListWarmHash(b *testing.B) {
 	}
 
 	b.Run("fulu_cached", func(b *testing.B) {
-		list := newBenchmarkUint64List()
+		list := newBenchmarkUint64List(false)
 		benchmarkUint64ListRoot = benchmarkUint64ListHash(b, list.HashSSZ)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -31,7 +31,7 @@ func BenchmarkUint64ListWarmHash(b *testing.B) {
 	})
 
 	b.Run("gloas_cached", func(b *testing.B) {
-		list := newBenchmarkUint64List()
+		list := newBenchmarkUint64List(true)
 		benchmarkUint64ListRoot = benchmarkUint64ListHash(b, list.HashSSZProgressive)
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -42,7 +42,7 @@ func BenchmarkUint64ListWarmHash(b *testing.B) {
 	})
 
 	b.Run("gloas_uncached", func(b *testing.B) {
-		list := newBenchmarkUint64List()
+		list := newBenchmarkUint64List(true)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for n := range b.N {
@@ -55,7 +55,7 @@ func BenchmarkUint64ListWarmHash(b *testing.B) {
 }
 
 func BenchmarkUint64ListProgressiveCopy(b *testing.B) {
-	source := newBenchmarkUint64List()
+	source := newBenchmarkUint64List(true)
 	benchmarkUint64ListRoot = benchmarkUint64ListHash(b, source.HashSSZProgressive)
 	b.Run("fresh", func(b *testing.B) {
 		b.ReportAllocs()
@@ -79,7 +79,7 @@ func BenchmarkUint64ListProgressiveCopy(b *testing.B) {
 
 func BenchmarkUint64ListProgressiveCacheMemory(b *testing.B) {
 	b.StopTimer()
-	list := newBenchmarkUint64List()
+	list := newBenchmarkUint64List(true)
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -95,8 +95,9 @@ func BenchmarkUint64ListProgressiveCacheMemory(b *testing.B) {
 	}
 }
 
-func newBenchmarkUint64List() *uint64ListSSZ {
+func newBenchmarkUint64List(progressive bool) *uint64ListSSZ {
 	list := NewUint64ListSSZ(1 << 40).(*uint64ListSSZ)
+	list.SetProgressiveHashing(progressive)
 	for i := range benchmarkUint64ListLength {
 		list.Append(uint64(i))
 	}

@@ -983,11 +983,12 @@ func TestFilterErrorAfterExportedTracesKeepsValidJSON(t *testing.T) {
 	stream.WriteString("2.0")
 	stream.Field("id")
 	stream.Int(1)
-	err := rpc.WriteFieldOrError(stream, "result", func(*jsonstream.Stream) error {
+	err := rpc.WriteFieldOrRewind(stream, "result", func(*jsonstream.Stream) error {
 		return api.Filter(context.Background(), traceReq, &config.TraceConfig{
 			BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(uint256.NewInt(1))},
 		}, stream)
 	})
+	rpc.HandleError(err, stream)
 	require.ErrorContains(t, err, "protected txn is not supported by signer")
 	stream.WriteObjectEnd()
 	require.NoError(t, stream.Flush())

@@ -85,7 +85,7 @@ func TestSubscriptions(t *testing.T) {
 			t.Fatalf("unable to register test service %v", err)
 		}
 	}
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 
 	// wait for message and write them to the given channels
@@ -149,7 +149,7 @@ func TestBatchSubscriptionsAllNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 
 	const subs = 16
@@ -187,7 +187,7 @@ func TestServerUnsubscribe(t *testing.T) {
 	if err := server.RegisterName("nftest2", service); err != nil {
 		t.Fatal(err)
 	}
-	go server.ServeCodec(NewCodec(p1), 0)
+	go server.ServeCodec(NewCodec(p1))
 
 	// Subscribe.
 	if err := p2.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -448,7 +448,7 @@ const subscribeRequest = `{"jsonrpc":"2.0","id":1,"method":"nftest_subscribe","p
 func serverCall(t *testing.T, server *Server) func(request string) *jsonrpcMessage {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	t.Cleanup(server.Stop)
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -519,7 +519,7 @@ func TestSubscriptionLimitAppliesWithinBatch(t *testing.T) {
 	server := newTestServer(log.New())
 	server.SetSubscriptionLimit(limit)
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -557,7 +557,7 @@ func TestSubscriptionLimitCountsPendingSubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	unblock := sync.OnceFunc(func() { close(service.unblockHangSubscription) })
 	defer unblock()
@@ -611,7 +611,7 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 	server := newTestServer(log.New())
 	server.SetSubscriptionLimit(1)
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)

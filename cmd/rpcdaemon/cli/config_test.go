@@ -34,26 +34,33 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/concurrent"
+	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
@@ -69,13 +76,13 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
 			dirs := datadir.New(t.TempDir())
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(semaphore.NewWeighted(1)).MustOpen()
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
 			t.Cleanup(db.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
 		})
@@ -224,7 +231,9 @@ func TestParseSocketUrl(t *testing.T) {
 // datadir-less rpcdaemon: block replay runs Initialize and Finalize on the
 // remote engine wrapper, so Finalize must delegate rather than panic.
 func TestRemoteRulesEngineFinalizeDelegates(t *testing.T) {
-	e := &remoteRulesEngine{engine: merge.New(ethash.NewFaker())}
+	e := &remoteRulesEngine{}
+	var eng rules.Engine = merge.New(ethash.NewFaker())
+	e.engine.Store(&eng)
 	header := &types.Header{Number: *uint256.NewInt(1)} // zero difficulty → PoS header
 	require.NotPanics(t, func() {
 		_, err := e.Finalize(&chain.Config{}, header, nil, nil, nil, nil, nil, nil, false, log.New())
@@ -426,4 +435,87 @@ func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
 	cmd, _ := RootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	listening := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- StartRpcServerWithJwtAuthentication(ctx, cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("listening was not signalled")
+	}
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing.T) {
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              busy.Addr().(*net.TCPAddr).Port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	listening := make(chan struct{})
+	require.Error(t, StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New()))
+	<-listening
+}
+
+func TestGasPriceOracleFlags(t *testing.T) {
+	parse := func(args ...string) *httpcfg.HttpCfg {
+		cfg := &httpcfg.HttpCfg{}
+		fs := pflag.NewFlagSet("rpcdaemon", pflag.ContinueOnError)
+		addGasPriceOracleFlags(fs, cfg)
+		require.NoError(t, fs.Parse(args))
+		return cfg
+	}
+
+	require.Equal(t, ethconfig.Defaults.GPO, *parse().GasPriceOracle)
+
+	want := ethconfig.Defaults.GPO
+	want.Blocks, want.Percentile = 7, 33
+	require.Equal(t, want, *parse("--gpo.blocks=7", "--gpo.percentile=33").GasPriceOracle)
+	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
+}
+
+func TestRemoteServicesRulesEngineDoesNotWaitForTxPool(t *testing.T) {
+	m := execmoduletester.New(t)
+	logger := log.New()
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	server, err := privateapi.StartGrpc(t.Context(),
+		remotedbserver.NewKvServer(t.Context(), m.DB, nil, nil, logger),
+		privateapi.NewEthBackendServer(t.Context(), nil, m.DB, m.Notifications, m.BlockReader, logger, nil, m.ChainConfig),
+		&txpool.GrpcDisabled{}, privateapi.NewMiningServer(t.Context(), nil, nil, logger),
+		addr, 0, nil, false, logger)
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	cfg := &httpcfg.HttpCfg{PrivateApiAddr: addr, TxPoolApiAddr: addr}
+	_, _, _, _, _, _, engine, _, err := RemoteServices(t.Context(), cfg, logger, func() {})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := engine.(*remoteRulesEngine).ready()
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }

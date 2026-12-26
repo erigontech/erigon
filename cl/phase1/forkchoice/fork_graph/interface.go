@@ -43,9 +43,12 @@ type ForkGraph interface {
 	BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error)
 	CommitChainSegment(segment *ChainSegment) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
 	SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState)
+	// ViewNextEpochState calls fn with the precomputed epoch-start state if it was advanced from parentRoot to slot.
+	// fn runs under the fork graph lock: it must be cheap and must not call back into fork choice.
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool)
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
-	RangeRetainedBlocks(visit func(*cltypes.BeaconBlock))
+	RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock))
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
 	// CurrentStateLocked is valid only while the caller holds the fork-choice lock.
@@ -57,6 +60,8 @@ type ForkGraph interface {
 	GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
 	IsBlockInvalid(blockRoot common.Hash) bool
+	FailedStateTransition(blockRoot common.Hash) bool
+	IsPayloadProcessed(blockRoot common.Hash) bool
 	MarkPayloadUnavailable(blockRoot common.Hash)
 	MarkPayloadAvailable(blockRoot common.Hash)
 	IsPayloadUnavailable(blockRoot common.Hash) bool
@@ -75,6 +80,7 @@ type ForkGraph interface {
 	KeepFinalizedLightClientUpdates(finalized common.Hash)
 	GetCurrentParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)
 	GetPreviousParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)
+	HasBeaconStateOnDisk(blockRoot common.Hash) bool
 	DumpBeaconStateOnDisk(blockRoot common.Hash, state *state.CachingBeaconState, forced bool) error
 	// [New in Gloas:EIP7732] Execution payload envelope persistence.
 	// With deferred payload processing, envelopes are stored for serving by range/root

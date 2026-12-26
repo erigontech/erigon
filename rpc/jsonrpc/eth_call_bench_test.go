@@ -65,3 +65,16 @@ func BenchmarkCreateAccessListAuthGas(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkLargeResult(b *testing.B) {
+	serve, getCode, call, want := largeResultServer(b)
+	for _, request := range []struct{ name, body string }{{"getCode", getCode}, {"call", call}} {
+		b.Run(request.name, func(b *testing.B) {
+			require.JSONEq(b, want, serve(request.body))
+			b.ReportAllocs()
+			for b.Loop() {
+				serve(request.body)
+			}
+		})
+	}
+}

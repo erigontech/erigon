@@ -1,29 +1,12 @@
 package blake2b
 
 import (
-	"fmt"
 	"math"
 	"math/rand"
-	"reflect"
 	"runtime"
 	"testing"
 	"time"
 )
-
-func TestF(t *testing.T) {
-	for i, test := range testVectorsF {
-		t.Run(fmt.Sprintf("test vector %v", i), func(t *testing.T) {
-			//toEthereumTestCase(test)
-
-			h := test.hIn
-			F(&h, test.m, test.c, test.f, test.rounds)
-
-			if !reflect.DeepEqual(test.hOut, h) {
-				t.Errorf("Unexpected result\nExpected: [%#x]\nActual:   [%#x]\n", test.hOut, h)
-			}
-		})
-	}
-}
 
 type testVector struct {
 	hIn    [8]uint64

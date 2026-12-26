@@ -17,9 +17,12 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -44,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
 var (
@@ -51,11 +57,29 @@ var (
 	ErrPublishedBlockJobExpired = errors.New("published block integration expired")
 	ErrPublishedBlockJobStopped = errors.New("block service stopped")
 	errBlockStorage             = errors.New("local block storage failed")
+	errGossipImportPanicked     = errors.New("gossip block import panicked")
 )
 
 var publishedBlockJobSequence atomic.Uint64
 
-const maxConcurrentBlockValidationContexts = 4
+var (
+	gossipBlockQueueRejected         = pendingJobQueueRejectedCounter.WithLabelValues("gossip_block")
+	gossipBlockProposerLimitRejected = pendingJobQueueRejectedCounter.WithLabelValues("gossip_block_proposer")
+)
+
+const (
+	maxConcurrentBlockValidationContexts = 4
+	maxConcurrentGossipBlockImports      = 8
+	maxConcurrentParentEnvelopeFetches   = 4
+)
+
+var gossipBlockImportAfterAcceptCounter = metrics.GetOrCreateCounterVec(
+	"caplin_gossip_block_import_after_accept_total",
+	[]string{"result"},
+	"Total outcomes of pre-Gloas gossip block imports that run after the block was accepted; dropped means that the retry job ended without a counted import result",
+)
+
+var gossipBlockImportInlineCounter = metrics.GetOrCreateCounter("caplin_gossip_block_import_inline_total")
 
 // AcceptedBlockWriteError carries the exact signed copy accepted by fork choice
 // so a failed database write can be retried even after its header is pruned.
@@ -81,6 +105,9 @@ type blockJob struct {
 	block            *cltypes.SignedBeaconBlock
 	creationTime     time.Time
 	scheduleSequence uint64
+	// The start of the current wait for an attempt: creation, or the last tick that saw an attempt. After creation only
+	// the service loop uses it.
+	waitingSince time.Time
 
 	mu                  sync.Mutex
 	store               func(context.Context) error
@@ -95,10 +122,31 @@ type blockJob struct {
 	waitsForColumns     bool
 	storageErrorLogged  bool
 	finishPayloadImport func()
+	// An attempt must not release a claim that a schedule brought while the attempt ran.
+	claimRefreshed bool
 	// Block roots exclude the block signature, so different signed copies can share a job.
 	// Retain the accepted copy to preserve its validated signature on retries.
 	pendingBlockWrite *cltypes.SignedBeaconBlock
+	// gossip marks a job that queueGossipBlock bounds: added by queueGossipBlock and not yet reused by a published or
+	// accepted block. prioritized marks one whose proposer the parent state confirmed and that is not marked cannotImport.
+	// cannotImport marks a proposerCannotImport block, which the head lookahead never protects.
+	gossip       bool
+	prioritized  bool
+	cannotImport bool
+	// afterAccept marks a retry of a pre-Gloas gossip block imported after its accept, whose final outcome is counted.
+	afterAccept bool
 }
+
+// proposerCheck is what gossip validation learned about the proposer of a block it could not validate fully.
+type proposerCheck uint8
+
+const (
+	// proposerUnchecked: the parent state is not available; the head lookahead may give the block priority.
+	proposerUnchecked proposerCheck = iota
+	proposerConfirmed
+	// proposerCannotImport: the parent state confirmed the proposer, but the parent payload is invalid or rejected.
+	proposerCannotImport
+)
 
 type blockJobAttempt struct {
 	done       chan struct{}
@@ -135,18 +183,21 @@ func newBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) e
 	if store != nil {
 		generation = 1
 	}
+	now := time.Now()
 	return &blockJob{
 		block:            block,
 		store:            store,
 		storeGeneration:  generation,
-		creationTime:     time.Now(),
+		creationTime:     now,
+		waitingSince:     now,
 		scheduleSequence: publishedBlockJobSequence.Add(1),
 		attempt:          &blockJobAttempt{done: make(chan struct{})},
 	}
 }
 
-func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) error, err error) *blockJob {
+func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) error, afterAccept bool, err error) *blockJob {
 	job := newBlockJob(block, store)
+	job.afterAccept = afterAccept
 	job.terminateLocked(err)
 	return job
 }
@@ -155,6 +206,9 @@ func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Cont
 func (job *blockJob) terminateLocked(err error) {
 	if job.terminal {
 		return
+	}
+	if job.afterAccept {
+		gossipBlockImportAfterAcceptCounter.WithLabelValues(string(gossipImportDropped)).Inc()
 	}
 	job.attempt.err = err
 	job.attempt.generation = job.storeGeneration
@@ -211,13 +265,23 @@ type blockValidationContext struct {
 type elColumnsPublisher interface {
 	PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar)
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
+	SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar))
 }
 
+// ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
+// first response that validate accepts.
+type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error)
+
 type blockService struct {
+	// ctx is independent of the gossip validator's context.
+	ctx                  context.Context
 	forkchoiceStore      forkchoice.ForkChoiceStorage
 	engine               execution_client.ExecutionEngine
 	dataColumns          elColumnsPublisher
 	startELColumnsImport func(context.Context, *cltypes.SignedBeaconBlock)
+	startGossipImport    func(func())
+	importSlots          chan struct{}
+	gossipImportTimeout  time.Duration
 	syncedData           *synced_data.SyncedDataManager
 	ethClock             eth_clock.EthereumClock
 	beaconCfg            *clparams.BeaconChainConfig
@@ -232,18 +296,26 @@ type blockService struct {
 	validationSlots chan struct{}
 
 	elImportsStarted *lru.Cache[proposerIndexAndSlot, struct{}]
+	// A column starts at most one EL import per proposer and slot. It does not take elImportsStarted, so the block
+	// still starts its own import unless the columns are stored by then: at most two getBlobs calls per block.
+	elImportsByColumn *lru.Cache[proposerIndexAndSlot, struct{}]
 	// Roots eligible for one retry on envelope arrival. The retry claims a root with Remove and never re-adds it.
 	elBlobRetryRoots *lru.Cache[common.Hash, struct{}]
 
 	// blocks that should be scheduled for later execution (e.g missing blobs).
 	emitter                          *beaconevents.EventEmitter
 	blocksScheduledForLaterExecution sync.Map
+	gossipQueueMu                    sync.Mutex
 	blockJobsLifecycleMu             sync.RWMutex
 	blockJobsStopped                 bool
 	publishedBlockScheduled          chan common.Hash
 	timelines                        *blockTimelines
 	// store the block in db
 	db kv.RwDB
+
+	fetchParentEnvelope ParentEnvelopeFetcher
+	envelopeFetchMu     sync.Mutex
+	envelopeFetches     map[common.Hash]struct{}
 }
 
 // NewBlockService creates a new block service
@@ -257,10 +329,16 @@ func NewBlockService(
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	emitter *beaconevents.EventEmitter,
+	fetchParentEnvelope ParentEnvelopeFetcher,
 ) BlockService {
 	b := newBlockService(db, forkchoiceStore, syncedData, ethClock, beaconCfg, emitter)
+	b.ctx = ctx
 	b.engine = engine
+	b.fetchParentEnvelope = fetchParentEnvelope
 	b.dataColumns = dataColumns
+	if dataColumns != nil {
+		dataColumns.SetELColumnsImport(b.startELColumnsImportForColumn)
+	}
 	go b.stopPublishedBlockJobsOnContext(ctx)
 	go b.loop(ctx)
 	go b.timelines.run(ctx)
@@ -291,20 +369,29 @@ func newBlockService(
 	if err != nil {
 		panic(err)
 	}
+	elImportsByColumn, err := lru.New[proposerIndexAndSlot, struct{}]("el_column_imports_by_column", seenBlockCacheSize)
+	if err != nil {
+		panic(err)
+	}
 	b := &blockService{
-		forkchoiceStore:  forkchoiceStore,
-		syncedData:       syncedData,
-		ethClock:         ethClock,
-		beaconCfg:        beaconCfg,
-		seenBlocksCache:  seenBlocksCache,
-		reservations:     make(map[proposerIndexAndSlot]*blockReservation),
-		validationCache:  validationCache,
-		validationCalls:  make(map[blockValidationContextKey]*blockValidationContextCall),
-		validationSlots:  make(chan struct{}, maxConcurrentBlockValidationContexts),
-		elImportsStarted: elImportsStarted,
-		elBlobRetryRoots: elBlobRetryRoots,
-		emitter:          emitter,
-		db:               db,
+		ctx:                 context.Background(),
+		forkchoiceStore:     forkchoiceStore,
+		syncedData:          syncedData,
+		ethClock:            ethClock,
+		beaconCfg:           beaconCfg,
+		seenBlocksCache:     seenBlocksCache,
+		reservations:        make(map[proposerIndexAndSlot]*blockReservation),
+		validationCache:     validationCache,
+		validationCalls:     make(map[blockValidationContextKey]*blockValidationContextCall),
+		validationSlots:     make(chan struct{}, maxConcurrentBlockValidationContexts),
+		importSlots:         make(chan struct{}, maxConcurrentGossipBlockImports),
+		gossipImportTimeout: executionPayloadImportTimeout,
+		elImportsStarted:    elImportsStarted,
+		elImportsByColumn:   elImportsByColumn,
+		elBlobRetryRoots:    elBlobRetryRoots,
+		emitter:             emitter,
+		db:                  db,
+		envelopeFetches:     make(map[common.Hash]struct{}),
 
 		publishedBlockScheduled: make(chan common.Hash, publishedBlockWakeBuffer),
 		timelines:               newBlockTimelines(ethClock, log.Root()),
@@ -312,7 +399,48 @@ func newBlockService(
 	b.startELColumnsImport = func(ctx context.Context, block *cltypes.SignedBeaconBlock) {
 		go b.importColumnsFromELBlobs(context.WithoutCancel(ctx), block)
 	}
+	b.startGossipImport = func(f func()) { go f() }
 	return b
+}
+
+func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
+	if b.fetchParentEnvelope == nil {
+		return
+	}
+	b.envelopeFetchMu.Lock()
+	if _, ok := b.envelopeFetches[root]; ok || len(b.envelopeFetches) >= maxConcurrentParentEnvelopeFetches {
+		b.envelopeFetchMu.Unlock()
+		return
+	}
+	b.envelopeFetches[root] = struct{}{}
+	b.envelopeFetchMu.Unlock()
+	go func() {
+		defer func() {
+			b.envelopeFetchMu.Lock()
+			delete(b.envelopeFetches, root)
+			b.envelopeFetchMu.Unlock()
+		}()
+		envelope, err := b.fetchParentEnvelope(b.ctx, root, b.validateFetchedEnvelope)
+		if err != nil || envelope == nil {
+			log.Debug("Failed to fetch parent envelope by root", "root", root, "err", err)
+			return
+		}
+		b.emitter.NotifyEnvelopeArrived(root)
+		ctx, cancel := context.WithTimeout(b.ctx, executionPayloadImportTimeout)
+		defer cancel()
+		if err := b.forkchoiceStore.OnExecutionPayload(ctx, envelope, true, b.engine != nil); err != nil {
+			log.Debug("Failed to apply fetched parent envelope", "root", root, "err", err)
+		}
+	}()
+}
+
+// validateFetchedEnvelope accepts an envelope whose block state is unavailable, so OnExecutionPayload can queue it
+// as pending as it does for gossip.
+func (b *blockService) validateFetchedEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	if err := b.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(envelope); !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) {
+		return err
+	}
+	return nil
 }
 
 func (b *blockService) Names() []string {
@@ -340,25 +468,85 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 	log.Trace("Received block via gossip", "slot", msg.Block.Slot)
 
 	// [IGNORE] The block is the first block with valid signature received for the proposer for the slot, signed_beacon_block.message.slot.
-	if err := b.validateFirstGossip(ctx, msg, func() {
+	if err := b.validateFirstGossip(ctx, msg, func(check proposerCheck) {
 		b.timelines.seen(msg, arrived)
-		b.scheduleBlockForLaterProcessing(msg, nil, false, false)
+		b.queueGossipBlock(msg, check)
 	}, true); err != nil {
 		return err
 	}
 	b.timelines.seen(msg, arrived)
 	b.publishBlockGossipEvent(msg)
-	afterAdmission := startsELColumnsImportAfterAdmission(msg)
-	if !afterAdmission {
+	if !startsELColumnsImportAfterAdmission(msg) {
 		b.startELColumnsImportOnce(ctx, msg)
 	}
+	if msg.Version() < clparams.GloasVersion {
+		b.importAfterAccept(msg)
+		return nil
+	}
+	_, err := b.importGossipBlock(ctx, msg, false)
+	return err
+}
+
+type gossipImportResult string
+
+const (
+	gossipImportImported gossipImportResult = "imported"
+	gossipImportSkipped  gossipImportResult = "skipped"
+	gossipImportWaiting  gossipImportResult = "waiting"
+	gossipImportRetry    gossipImportResult = "retry"
+	gossipImportInvalid  gossipImportResult = "invalid"
+	gossipImportPanic    gossipImportResult = "panic"
+	gossipImportDropped  gossipImportResult = "dropped"
+)
+
+// importAfterAccept imports a block the gossip validator has already accepted. It never drops a block: without a free
+// import slot the import runs on the caller.
+func (b *blockService) importAfterAccept(msg *cltypes.SignedBeaconBlock) {
+	finishPayloadImport := b.forkchoiceStore.BeginPayloadImport(msg.Block.Slot)
+	select {
+	case b.importSlots <- struct{}{}:
+		b.startGossipImport(func() {
+			defer func() { <-b.importSlots }()
+			b.runAcceptedImport(msg, finishPayloadImport)
+		})
+	default:
+		gossipBlockImportInlineCounter.Inc()
+		b.runAcceptedImport(msg, finishPayloadImport)
+	}
+}
+
+func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishPayloadImport func()) {
+	defer finishPayloadImport()
+	defer func() {
+		if r := recover(); r != nil {
+			gossipBlockImportAfterAcceptCounter.WithLabelValues(string(gossipImportPanic)).Inc()
+			log.Error("Panic while importing an accepted gossip block", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
+			if root, err := msg.Block.HashSSZ(); err == nil {
+				_, accepted := b.forkchoiceStore.GetHeader(root)
+				b.scheduleBlockAfterAccept(msg, nil, false, accepted, true)
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(b.ctx, b.gossipImportTimeout)
+	defer cancel()
+	result, err := b.importGossipBlock(ctx, msg, true)
+	gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
+	if result == gossipImportInvalid {
+		root, _ := msg.Block.HashSSZ()
+		log.Warn("Accepted gossip block failed import", "slot", msg.Block.Slot, "root", common.Hash(root), "proposer", msg.Block.ProposerIndex, "err", err)
+	} else if err != nil {
+		log.Debug("Accepted gossip block import failed, retrying", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "err", err)
+	}
+}
+
+func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.SignedBeaconBlock, afterAccept bool) (gossipImportResult, error) {
 	accepted, err := b.processAndStoreBlock(ctx, msg, false)
-	if accepted && afterAdmission {
+	if accepted && startsELColumnsImportAfterAdmission(msg) {
 		b.startELColumnsImportOnce(ctx, msg)
 	}
 	if err != nil {
 		if waitsForBlockDependency(err) {
-			job, _ := b.scheduleBlockForLaterProcessing(msg, nil, true, false)
+			job, _ := b.scheduleBlockAfterAccept(msg, nil, true, false, afterAccept)
 			if errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 				job.mu.Lock()
 				job.waitsForColumns = true
@@ -368,23 +556,23 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 					b.emitter.NotifyDataColumnStored(root)
 				}
 			}
-			return nil
+			return gossipImportWaiting, nil
 		}
-		// Retain canceled imports too: gossip validation has already marked the block as seen.
-		if shouldBackOffBlockRetry(err) || isCallerCancellation(ctx, err) {
-			job, _ := b.scheduleBlockForLaterProcessing(msg, nil, true, accepted)
-			job.logStorageErrorOnce(err)
-			if accepted {
-				return nil
-			}
-			return fmt.Errorf("%w: %w", ErrIgnore, err)
+		if errors.Is(err, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(err) && !isCallerCancellation(ctx, err) {
+			return gossipImportInvalid, err
 		}
-		if errors.Is(err, forkchoice.ErrBlockInvalid) {
-			return err
+		// Gossip validation has already marked the block as seen, so any other failure is retried.
+		job, _ := b.scheduleBlockAfterAccept(msg, nil, shouldRetainBlockImportClaim(err), accepted, afterAccept)
+		job.logStorageErrorOnce(err)
+		if accepted {
+			return gossipImportRetry, nil
 		}
-		return fmt.Errorf("%w: %w", ErrIgnore, err)
+		return gossipImportRetry, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
-	return nil
+	if !accepted {
+		return gossipImportSkipped, nil
+	}
+	return gossipImportImported, nil
 }
 
 // startsELColumnsImportAfterAdmission reports whether the EL column import waits for fork choice to admit the block:
@@ -399,7 +587,7 @@ func (b *blockService) startELColumnsImportOnce(ctx context.Context, block *clty
 	// The importer's fork and engine checks give the same result for every block of a proposer and slot, its blob-count
 	// check does not, so a block it would skip must not take the claim of a valid block of the same proposer and slot.
 	// A queued Fulu block also gets here before gossip validation checked that count.
-	if block.Version() >= clparams.FuluVersion && b.blobCountOutOfRange(block) {
+	if block.Version() >= clparams.FuluVersion && b.blobCountOutOfRange(block.Block.Slot, block.GetBlobKzgCommitments()) {
 		return
 	}
 	if started, _ := b.elImportsStarted.ContainsOrAdd(blockGossipKey(block), struct{}{}); !started {
@@ -408,13 +596,87 @@ func (b *blockService) startELColumnsImportOnce(ctx context.Context, block *clty
 }
 
 // blobCountOutOfRange reports whether a Fulu or Gloas block has no blobs or more than the blob limit of its epoch.
-func (b *blockService) blobCountOutOfRange(block *cltypes.SignedBeaconBlock) bool {
-	commitments := block.GetBlobKzgCommitments()
+func (b *blockService) blobCountOutOfRange(slot uint64, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
 	if commitments == nil {
 		return true
 	}
 	blobs := uint64(commitments.Len())
-	return blobs == 0 || blobs > b.beaconCfg.GetBlobParameters(block.Block.Slot/b.beaconCfg.SlotsPerEpoch).MaxBlobsPerBlock
+	return blobs == 0 || blobs > b.beaconCfg.GetBlobParameters(slot/b.beaconCfg.SlotsPerEpoch).MaxBlobsPerBlock
+}
+
+// startELColumnsImportForColumn starts the EL column import of a Fulu block on its first valid gossip column, which
+// usually arrives before the block.
+func (b *blockService) startELColumnsImportForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
+	if b.engine == nil {
+		return
+	}
+	header := column.SignedBlockHeader.Header
+	key := proposerIndexAndSlot{proposerIndex: header.ProposerIndex, slot: header.Slot}
+	if b.elImportsStarted.Contains(key) {
+		return
+	}
+	if started, _ := b.elImportsByColumn.ContainsOrAdd(key, struct{}{}); started {
+		return
+	}
+	go b.importColumnsFromELBlobsForColumn(context.WithoutCancel(ctx), column)
+}
+
+// importColumnsFromELBlobsForColumn is importColumnsFromELBlobsCore for the Fulu block of a gossip column.
+func (b *blockService) importColumnsFromELBlobsForColumn(ctx context.Context, column *cltypes.DataColumnSidecar) {
+	header := column.SignedBlockHeader.Header
+	peerDas := b.forkchoiceStore.GetPeerDas()
+	if peerDas == nil || b.blobCountOutOfRange(header.Slot, column.KzgCommitments) {
+		return
+	}
+	blockRoot, err := header.HashSSZ()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
+	defer cancel()
+	blobs, proofs, ok, _ := b.blobsFromEL(ctx, peerDas, header.Slot, blockRoot, column.Version(), column.KzgCommitments)
+	if !ok {
+		return
+	}
+	toPublish, err := peerDas.ImportFuluColumnsFromBlobs(ctx, column, blobs, proofs)
+	if err != nil {
+		log.Debug("[blockService] columns not imported from EL blobs", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "err", err)
+		return
+	}
+	b.dataColumns.PublishColumns(context.WithoutCancel(ctx), toPublish)
+	log.Debug("[blockService] imported columns from EL blobs on a column", "slot", header.Slot, "blockRoot", common.Hash(blockRoot), "blobs", len(blobs))
+}
+
+// blobsFromEL returns every blob of a block with its cell proofs from the EL's pool (engine_getBlobsV2). ok is false when
+// the block's columns are available already or the EL cannot give every blob; needsRetry then reports the latter.
+func (b *blockService) blobsFromEL(ctx context.Context, peerDas das.PeerDas, slot uint64, blockRoot common.Hash, version clparams.StateVersion, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) (blobs [][]byte, proofs [][][]byte, ok, needsRetry bool) {
+	if available, err := peerDas.IsDataAvailable(slot, blockRoot); err != nil || available {
+		return nil, nil, false, false
+	}
+	versionedHashes := make([]common.Hash, 0, commitments.Len())
+	for i := range commitments.Len() {
+		hash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*commitments.Get(i)))
+		if err != nil {
+			return nil, nil, false, false
+		}
+		versionedHashes = append(versionedHashes, hash)
+	}
+	blobs, proofs, err := b.engine.GetBlobs(ctx, versionedHashes, version)
+	if err != nil {
+		log.Debug("[blockService] engine_getBlobsV2 failed", "slot", slot, "blockRoot", blockRoot, "err", err)
+		return nil, nil, false, true
+	}
+	nonEmptyBlobs := 0
+	for _, blob := range blobs {
+		if len(blob) > 0 {
+			nonEmptyBlobs++
+		}
+	}
+	if len(blobs) != len(versionedHashes) || nonEmptyBlobs != len(blobs) {
+		log.Debug("[blockService] EL lacks some blobs", "slot", slot, "blockRoot", blockRoot, "expected", len(versionedHashes), "nonEmptyBlobs", nonEmptyBlobs)
+		return nil, nil, false, true
+	}
+	return blobs, proofs, true, false
 }
 
 func (b *blockService) importColumnsFromELBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock) {
@@ -437,7 +699,7 @@ func (b *blockService) retryELColumnsImport(ctx context.Context, blockRoot commo
 // (engine_getBlobsV2), stores the ones this node keeps and publishes those on its subscribed subnets, so the block need
 // not wait for them on gossip.
 func (b *blockService) importColumnsFromELBlobsCore(ctx context.Context, block *cltypes.SignedBeaconBlock) (blockRoot common.Hash, needsRetry bool) {
-	if block.Version() < clparams.FuluVersion || b.engine == nil || b.blobCountOutOfRange(block) {
+	if block.Version() < clparams.FuluVersion || b.engine == nil || b.blobCountOutOfRange(block.Block.Slot, block.GetBlobKzgCommitments()) {
 		return
 	}
 	peerDas := b.forkchoiceStore.GetPeerDas()
@@ -449,34 +711,11 @@ func (b *blockService) importColumnsFromELBlobsCore(ctx context.Context, block *
 		return
 	}
 	blockRoot = root
-	if available, err := peerDas.IsDataAvailable(block.Block.Slot, blockRoot); err != nil || available {
-		return
-	}
-	commitments := block.GetBlobKzgCommitments()
-	versionedHashes := make([]common.Hash, 0, commitments.Len())
-	for i := range commitments.Len() {
-		hash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*commitments.Get(i)))
-		if err != nil {
-			return
-		}
-		versionedHashes = append(versionedHashes, hash)
-	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
-	blobs, proofs, err := b.engine.GetBlobs(ctx, versionedHashes, block.Version())
-	if err != nil {
-		log.Debug("[blockService] engine_getBlobsV2 failed", "slot", block.Block.Slot, "blockRoot", blockRoot, "err", err)
-		return blockRoot, true
-	}
-	nonEmptyBlobs := 0
-	for _, blob := range blobs {
-		if len(blob) > 0 {
-			nonEmptyBlobs++
-		}
-	}
-	if len(blobs) != len(versionedHashes) || nonEmptyBlobs != len(blobs) {
-		log.Debug("[blockService] EL lacks some blobs", "slot", block.Block.Slot, "blockRoot", blockRoot, "expected", len(versionedHashes), "nonEmptyBlobs", nonEmptyBlobs)
-		return blockRoot, true
+	blobs, proofs, ok, needsRetry := b.blobsFromEL(ctx, peerDas, block.Block.Slot, blockRoot, block.Version(), block.GetBlobKzgCommitments())
+	if !ok {
+		return blockRoot, needsRetry
 	}
 	publishClaimed := func(context.Context) {}
 	var claim func([]*cltypes.DataColumnSidecar)
@@ -568,7 +807,7 @@ func (b *blockService) ReleaseGossipReservation(msg *cltypes.SignedBeaconBlock) 
 	b.releaseGossipKey(blockGossipKey(msg), common.Hash(root))
 }
 
-func (b *blockService) validateFirstGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(), waitForPending bool) error {
+func (b *blockService) validateFirstGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(proposerCheck), waitForPending bool) error {
 	key := blockGossipKey(msg)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -723,12 +962,16 @@ func blockGossipKey(msg *cltypes.SignedBeaconBlock) proposerIndexAndSlot {
 	return proposerIndexAndSlot{proposerIndex: msg.Block.ProposerIndex, slot: msg.Block.Slot}
 }
 
-func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func()) error {
+func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(proposerCheck)) error {
 	if msg == nil || msg.Block == nil || msg.Block.Body == nil {
 		return errors.New("missing beacon block")
 	}
 	if b.syncedData.Syncing() {
 		return fmt.Errorf("%w: syncing", ErrIgnore)
+	}
+	// [REJECT] The block contains no attester slashings.
+	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
+		return forkchoice.ErrAttesterSlashingsDisabled
 	}
 	currentSlot := b.ethClock.GetCurrentSlot()
 	if currentSlot < msg.Block.Slot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(msg.Block.Slot) {
@@ -748,6 +991,8 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		}
 	}
 	finalizedCheckpoint := b.forkchoiceStore.FinalizedCheckpoint()
+	var executionEnabled bool
+	var expectedTimestamp uint64
 
 	if err := b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// [IGNORE] The block is from a slot greater than the latest finalized slot -- i.e. validate that signed_beacon_block.message.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
@@ -768,9 +1013,49 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		} else if !ok {
 			return ErrInvalidSignature
 		}
+		if blockVersion >= clparams.BellatrixVersion && blockVersion < clparams.GloasVersion {
+			if payload := msg.Block.Body.ExecutionPayload; payload != nil {
+				// From Capella on, the timestamp check does not depend on is_execution_enabled.
+				executionEnabled = blockVersion >= clparams.CapellaVersion
+				if !executionEnabled {
+					enabled, err := b.isExecutionEnabled(headState, payload)
+					if err != nil {
+						return err
+					}
+					executionEnabled = enabled
+				}
+				expectedTimestamp = state.ComputeTimestampAtSlot(headState, msg.Block.Slot)
+			}
+		}
 		return nil
 	}); err != nil {
 		return err
+	}
+
+	preGloas := blockVersion < clparams.GloasVersion
+	// [REJECT] The block's parent passes validation. Before Gloas this is [IGNORE] if the parent payload was processed (VALID or INVALIDATED).
+	// It is also [IGNORE] if the parent is invalid for another reason than its state transition.
+	if b.forkchoiceStore.IsBlockInvalid(msg.Block.ParentRoot) {
+		if _, stored := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); !stored {
+			failedTransition := b.forkchoiceStore.FailedStateTransition(msg.Block.ParentRoot)
+			payloadProcessed := b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot)
+			if !failedTransition && !payloadProcessed {
+				return fmt.Errorf("%w: parent %v was not validated", ErrIgnore, msg.Block.ParentRoot)
+			}
+			if blockVersion == clparams.BellatrixVersion {
+				enabled, err := b.isExecutionEnabledAtJustified(msg.Block.Body.ExecutionPayload)
+				if err != nil {
+					return fmt.Errorf("%w: justified state: %w", ErrIgnore, err)
+				}
+				if !enabled {
+					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
+				}
+			}
+			if !failedTransition || (preGloas && blockVersion >= clparams.BellatrixVersion && payloadProcessed) {
+				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
+			}
+			return fmt.Errorf("parent %v failed validation", msg.Block.ParentRoot)
+		}
 	}
 
 	// Only signature-verified blocks may reach the retry checks below.
@@ -778,9 +1063,22 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	parentHeader, ok := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot)
 	if !ok {
 		if schedule != nil {
-			schedule()
+			schedule(proposerUnchecked)
 		}
 		return fmt.Errorf("%w: parent header not found: %v", ErrIgnore, msg.Block.ParentRoot)
+	}
+	parentPayloadInvalidated := preGloas && b.isParentPayloadInvalidated(msg.Block.ParentRoot, parentHeader, finalizedCheckpoint.Epoch)
+	// [IGNORE] [Capella..] The block's parent payload is not INVALIDATED, checked before the timestamp.
+	if parentPayloadInvalidated && blockVersion >= clparams.CapellaVersion {
+		return fmt.Errorf("%w: parent %v payload is invalidated", ErrIgnore, msg.Block.ParentRoot)
+	}
+	// [REJECT] block.body.execution_payload.timestamp == compute_timestamp_at_slot(state, block.slot), if execution is enabled for the block.
+	if executionEnabled && msg.Block.Body.ExecutionPayload.Time != expectedTimestamp {
+		return fmt.Errorf("invalid execution payload timestamp %d for slot %d", msg.Block.Body.ExecutionPayload.Time, msg.Block.Slot)
+	}
+	// [IGNORE] [Bellatrix] The block's parent passes all validation, including the execution node verification of its payload, when that is complete.
+	if parentPayloadInvalidated && executionEnabled {
+		return fmt.Errorf("%w: parent %v payload is invalidated", ErrIgnore, msg.Block.ParentRoot)
 	}
 	if parentHeader.Slot >= msg.Block.Slot {
 		return ErrBlockYoungerThanParent
@@ -807,7 +1105,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	validationContext, err := b.blockValidationContext(ctx, msg.Block.ParentRoot, msg.Block.Slot)
 	if err != nil {
 		if schedule != nil {
-			schedule()
+			schedule(proposerUnchecked)
 		}
 		return err
 	}
@@ -815,8 +1113,9 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		var parentBidBlockHash common.Hash
 		var hasParentBid bool
 		parentBlock, ok := b.forkchoiceStore.GetBlock(msg.Block.ParentRoot)
+		parentBlockKnown := ok && parentBlock != nil && parentBlock.Block != nil && parentBlock.Block.Body != nil
 		switch {
-		case ok && parentBlock != nil && parentBlock.Block != nil && parentBlock.Block.Body != nil:
+		case parentBlockKnown:
 			parentBid := parentBlock.Block.Body.GetSignedExecutionPayloadBid()
 			if parentBid != nil && parentBid.Message != nil {
 				parentBidBlockHash = parentBid.Message.BlockHash
@@ -832,8 +1131,20 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		if parentIsFull {
 			status, seen := b.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(msg.Block.ParentRoot)
 			if !seen || (status != execution_client.PayloadStatusValidated && status != execution_client.PayloadStatusNotValidated) {
-				if schedule != nil {
-					schedule()
+				// The expected proposer is checked after this IGNORE, so a block of another proposer is ignored unqueued.
+				if msg.Block.ProposerIndex == validationContext.expectedProposer {
+					payloadCanArrive := !(seen && status == execution_client.PayloadStatusInvalidated) &&
+						!b.forkchoiceStore.IsEnvelopeRejected(msg.Block.ParentRoot)
+					if schedule != nil {
+						check := proposerCannotImport
+						if payloadCanArrive {
+							check = proposerConfirmed
+						}
+						schedule(check)
+					}
+					if parentBlockKnown && payloadCanArrive {
+						b.fetchParentEnvelopeAsync(msg.Block.ParentRoot)
+					}
 				}
 				return fmt.Errorf("%w: parent payload is not verified", ErrIgnore)
 			}
@@ -873,6 +1184,55 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		return ErrInvalidCommitmentsCount
 	}
 	return nil
+}
+
+// isParentPayloadInvalidated also reports a payload invalid only because an ancestor's payload is. It walks up to the
+// first VALID ancestor, finality or a missing header; ancestors past a missing header are not checked.
+func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *cltypes.BeaconBlockHeader, finalizedEpoch uint64) bool {
+	finalizedStartSlot, ok := safeMultiplyUint64(finalizedEpoch, b.beaconCfg.SlotsPerEpoch)
+	if !ok {
+		return false
+	}
+	for {
+		if b.forkchoiceStore.IsBlockInvalid(root) {
+			return true
+		}
+		status, seen := b.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(root)
+		if seen && status == execution_client.PayloadStatusInvalidated {
+			return true
+		}
+		if (seen && status == execution_client.PayloadStatusValidated) || header.Slot <= finalizedStartSlot {
+			return false
+		}
+		root = header.ParentRoot
+		if header, ok = b.forkchoiceStore.GetHeader(root); !ok {
+			return false
+		}
+	}
+}
+
+func (b *blockService) isExecutionEnabledAtJustified(payload *cltypes.Eth1Block) (enabled bool, err error) {
+	err = b.forkchoiceStore.ViewStateAtBlockRoot(b.forkchoiceStore.JustifiedCheckpoint().Root, func(justifiedState *state.CachingBeaconState) error {
+		enabled, err = b.isExecutionEnabled(justifiedState, payload)
+		return err
+	})
+	return enabled, err
+}
+
+// isExecutionEnabled is is_execution_enabled: the merge is complete, or the payload is not the default one.
+func (b *blockService) isExecutionEnabled(s *state.CachingBeaconState, payload *cltypes.Eth1Block) (bool, error) {
+	if state.IsMergeTransitionComplete(s) {
+		return true, nil
+	}
+	payloadRoot, err := payload.HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	defaultRoot, err := cltypes.NewEth1Block(payload.Version(), b.beaconCfg).HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	return payloadRoot != defaultRoot, nil
 }
 
 func (b *blockService) blockValidationContext(ctx context.Context, parentRoot common.Hash, slot uint64) (*blockValidationContext, error) {
@@ -963,13 +1323,14 @@ func (b *blockService) computeBlockValidationContext(parentRoot common.Hash, slo
 		}
 	}
 
-	parentState, err := b.forkchoiceStore.GetStateAtBlockRoot(parentRoot)
+	parentState, release, err := b.forkchoiceStore.GetPooledStateAtBlockRoot(parentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: get parent block state: %w", ErrIgnore, err)
 	}
 	if parentState == nil {
 		return nil, fmt.Errorf("%w: parent block state not found", ErrIgnore)
 	}
+	defer release()
 	// The latest bid is read before advancing, as the fork upgrade may rewrite it.
 	bid := parentState.GetLatestExecutionPayloadBid()
 	if err := transition.DefaultMachine.ProcessSlots(parentState, slot); err != nil {
@@ -1099,6 +1460,128 @@ func (b *blockService) publishBlockGossipEvent(block *cltypes.SignedBeaconBlock)
 	})
 }
 
+// queueGossipBlock queues a gossip block that cannot be validated yet: its parent, the parent's state or the parent's
+// payload is not available. Any validator key can sign many such blocks, so the queue is bounded, and one proposer can
+// take only a part of it. When the queue is full, a proposerConfirmed block replaces the oldest idle gossip block without
+// priority. A proposerUnchecked block of the head lookahead proposer replaces the oldest such block that the lookahead
+// does not protect. The lookahead protects none from a proposerConfirmed block, as the parent state is the stronger
+// check. A proposerCannotImport block replaces none.
+func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock, check proposerCheck) {
+	root, err := block.Block.HashSSZ()
+	if err != nil {
+		log.Debug("Failed to hash gossip block", "slot", block.Block.Slot, "error", err)
+		return
+	}
+	b.gossipQueueMu.Lock()
+	defer b.gossipQueueMu.Unlock()
+	if value, ok := b.blocksScheduledForLaterExecution.Load(root); ok {
+		value.(*blockJob).applyProposerCheck(check)
+		return
+	}
+	var candidates []gossipEvictionCandidate
+	queued, fromProposer := 0, 0
+	b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
+		job := value.(*blockJob)
+		job.mu.Lock()
+		gossip, evictable, sequence, cannotImport := job.gossip, job.gossip && !job.prioritized && !job.running, job.scheduleSequence, job.cannotImport
+		job.mu.Unlock()
+		if !gossip {
+			return true
+		}
+		queued++
+		if job.block.Block.ProposerIndex == block.Block.ProposerIndex {
+			fromProposer++
+		}
+		if evictable {
+			candidates = append(candidates, gossipEvictionCandidate{key: key.([32]byte), job: job, sequence: sequence, cannotImport: cannotImport})
+		}
+		return true
+	})
+	if fromProposer >= maxQueuedGossipBlocksPerProposer {
+		gossipBlockProposerLimitRejected.Inc()
+		log.Debug("Gossip block not queued: proposer limit reached", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "fromProposer", fromProposer)
+		return
+	}
+	if queued >= maxQueuedGossipBlocks {
+		prioritized := check == proposerConfirmed
+		if check == proposerUnchecked {
+			// The lookahead gives only a priority, never a REJECT: the parent can be on a fork with another lookahead.
+			_ = b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+				if !isLookaheadProposer(headState, block.Block) {
+					return nil
+				}
+				prioritized = true
+				for i := range candidates {
+					candidates[i].lookahead = !candidates[i].cannotImport && isLookaheadProposer(headState, candidates[i].job.block.Block)
+				}
+				return nil
+			})
+		}
+		if !prioritized || !b.evictOldestGossipBlock(candidates) {
+			gossipBlockQueueRejected.Inc()
+			log.Debug("Gossip block not queued: queue full", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "queued", queued, "prioritized", prioritized)
+			return
+		}
+	}
+	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true, false)
+	job.applyProposerCheck(check)
+}
+
+func (job *blockJob) isGossipImportRetryLocked() bool {
+	return job.store == nil && job.pendingBlockWrite == nil
+}
+
+func (job *blockJob) applyProposerCheck(check proposerCheck) {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	switch check {
+	case proposerConfirmed:
+		job.prioritized = !job.cannotImport
+	case proposerCannotImport:
+		job.cannotImport = true
+		job.prioritized = false
+	}
+}
+
+type gossipEvictionCandidate struct {
+	key          [32]byte
+	job          *blockJob
+	sequence     uint64
+	cannotImport bool
+	lookahead    bool
+}
+
+// evictOldestGossipBlock replaces the oldest candidate that is not marked lookahead. A candidate that got priority or
+// started processing after the scan is skipped.
+func (b *blockService) evictOldestGossipBlock(candidates []gossipEvictionCandidate) bool {
+	slices.SortFunc(candidates, func(x, y gossipEvictionCandidate) int { return cmp.Compare(x.sequence, y.sequence) })
+	for _, c := range candidates {
+		if !c.lookahead && b.evictGossipBlock(c.key, c.job) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLookaheadProposer(headState *state.CachingBeaconState, block *cltypes.BeaconBlock) bool {
+	proposer, ok := headState.ProposerIndexFromLookahead(block.Slot)
+	return ok && proposer == block.ProposerIndex
+}
+
+func (b *blockService) evictGossipBlock(key [32]byte, job *blockJob) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if job.terminal || !job.gossip {
+		return true
+	}
+	if job.prioritized || job.running {
+		return false
+	}
+	job.terminateLocked(ErrPublishedBlockJobExpired)
+	b.removeScheduledBlock(key, job)
+	return true
+}
+
 // ScheduleBlockForLaterProcessing schedules a block for later processing.
 func (b *blockService) ScheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock) {
 	b.scheduleBlockForLaterProcessing(block, nil, true, false)
@@ -1110,20 +1593,29 @@ func (b *blockService) SchedulePublishedBlockForLaterProcessing(block *cltypes.S
 }
 
 func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {
+	return b.scheduleBlockAfterAccept(block, store, holdImport, accepted, false)
+}
+
+func (b *blockService) scheduleBlockAfterAccept(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted, afterAccept bool) (*blockJob, uint64) {
+	blockRoot, err := block.Block.HashSSZ()
+	if err != nil {
+		log.Debug("Failed to hash block", "block", block, "error", err)
+		job := newFailedBlockJob(block, store, afterAccept, err)
+		return job, job.storeGeneration
+	}
+	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted, false, afterAccept)
+}
+
+func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted, orphan, afterAccept bool) (*blockJob, uint64) {
 	// [Modified in Gloas:EIP7732] ExecutionPayload is not in block.body for GLOAS
 	var blockNum uint64
 	if block.Block.Body.ExecutionPayload != nil {
 		blockNum = block.Block.Body.ExecutionPayload.BlockNumber
 	}
 	log.Trace("Block scheduled for later processing", "slot", block.Block.Slot, "block", blockNum)
-	blockRoot, err := block.Block.HashSSZ()
-	if err != nil {
-		log.Debug("Failed to hash block", "block", block, "error", err)
-		job := newFailedBlockJob(block, store, err)
-		return job, job.storeGeneration
-	}
-
 	job := newBlockJob(block, store)
+	job.gossip = orphan
+	job.afterAccept = afterAccept
 	if accepted {
 		job.pendingBlockWrite = block
 	}
@@ -1131,7 +1623,7 @@ func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeac
 	b.blockJobsLifecycleMu.RLock()
 	defer b.blockJobsLifecycleMu.RUnlock()
 	if b.blockJobsStopped {
-		job = newFailedBlockJob(block, store, ErrPublishedBlockJobStopped)
+		job.terminateLocked(ErrPublishedBlockJobStopped)
 		return job, job.storeGeneration
 	}
 	if holdImport {
@@ -1175,13 +1667,18 @@ func (b *blockService) reuseScheduledBlockJob(key [32]byte, existing, job *block
 	if !ok || current != existing {
 		return nil, 0
 	}
-	if existing.finishPayloadImport == nil && job.finishPayloadImport != nil {
-		existing.finishPayloadImport = job.finishPayloadImport
-		job.finishPayloadImport = nil
+	if job.finishPayloadImport != nil {
+		existing.claimRefreshed = true
+		if existing.finishPayloadImport == nil {
+			existing.finishPayloadImport = job.finishPayloadImport
+			job.finishPayloadImport = nil
+		}
 	}
 	if job.pendingBlockWrite != nil {
 		existing.pendingBlockWrite = job.pendingBlockWrite
 	}
+	existing.gossip = existing.gossip && job.gossip
+	existing.afterAccept = existing.afterAccept || job.afterAccept
 	if store == nil {
 		return existing, existing.storeGeneration
 	}
@@ -1221,16 +1718,9 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 
 	// Fork choice may already contain a block whose database write failed.
 	// Check persistence separately so a retry can complete the write without reimporting it.
-	var persisted bool
-	if err := b.db.View(ctx, func(tx kv.Tx) error {
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
-		persisted = slot != nil
-		return err
-	}); err != nil {
-		if isCallerCancellation(ctx, err) {
-			return accepted, err
-		}
-		return accepted, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
+	persisted, err := b.isBlockPersisted(ctx, block, blockRoot)
+	if err != nil {
+		return accepted, err
 	}
 	if !accepted {
 		start := time.Now()
@@ -1249,25 +1739,46 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		}
 		go b.importBlockOperations(block)
 	}
+	return true, b.writeAcceptedBlock(ctx, block, persisted)
+}
+
+// recoverStoragePanic returns a panic as a storage error, so every caller keeps the block for a retry. It must be deferred.
+func recoverStoragePanic(err *error, operation string, block *cltypes.SignedBeaconBlock) {
+	if r := recover(); r != nil {
+		log.Error("Panic in beacon block storage", "operation", operation, "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
+		*err = fmt.Errorf("%w: %s panicked: %v", errBlockStorage, operation, r)
+	}
+}
+
+func (b *blockService) isBlockPersisted(ctx context.Context, block *cltypes.SignedBeaconBlock, blockRoot common.Hash) (persisted bool, err error) {
+	defer recoverStoragePanic(&err, "read block index", block)
+	if err := b.db.View(ctx, func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+		persisted = slot != nil
+		return err
+	}); err != nil {
+		if isCallerCancellation(ctx, err) {
+			return false, err
+		}
+		return false, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
+	}
+	return persisted, nil
+}
+
+func (b *blockService) writeAcceptedBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, persisted bool) (err error) {
+	defer recoverStoragePanic(&err, "write block", block)
 	if !persisted {
 		if err := b.db.Update(ctx, func(tx kv.RwTx) error {
 			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 		}); err != nil {
 			if isCallerCancellation(ctx, err) {
-				return true, err
+				return err
 			}
-			return true, fmt.Errorf("%w: write block: %w", errBlockStorage, err)
+			return fmt.Errorf("%w: write block: %w", errBlockStorage, err)
 		}
 		b.emitter.NotifyBlockIndicesChanged()
 	}
-
-	if err := b.db.Update(ctx, func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHighestFinalized(tx, b.forkchoiceStore.FinalizedSlot())
-	}); err != nil && !isCallerCancellation(ctx, err) {
-		// Import has succeeded; failure to update this local index is not a peer fault.
-		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
-	}
-	return true, nil
+	return nil
 }
 
 // importBlockOperations imports block operations in parallel
@@ -1280,7 +1791,7 @@ func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
 	}()
 	start := time.Now()
 	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if err := b.forkchoiceStore.OnBlockAttesterSlashing(a); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 			log.Debug("bad attester slashing received", "err", err)
 		}
 		return true
@@ -1314,13 +1825,51 @@ func (b *blockService) loop(ctx context.Context) {
 		if attempt == nil {
 			return
 		}
-		if errors.Is(attempt.err, errBlockStorage) {
+		if errors.Is(attempt.err, errBlockStorage) && !time.Now().Before(storageRetryAfter) {
 			storageRetryDelay = min(max(2*storageRetryDelay, blockRetryInitialDelay), blockRetryMaxDelay)
 			storageRetryAfter = time.Now().Add(storageRetryDelay)
 		}
 		if attempt.err == nil {
 			storageRetryDelay = 0
 		}
+	}
+	// Retries have their own slots, so they cannot push fresh gossip imports inline.
+	retrySlots := make(chan struct{}, maxConcurrentGossipBlockImports)
+	gossipRetryDone := make(chan *blockJobAttempt, cap(retrySlots))
+	// A gossip import retry may wait on the execution client, so it runs on a retry slot instead of holding the loop.
+	processScheduled := func(root [32]byte, job *blockJob, now time.Time) {
+		job.mu.Lock()
+		importRetry := job.isGossipImportRetryLocked()
+		running := job.running
+		notDue := running || job.terminal || now.Before(job.retryAfter)
+		job.mu.Unlock()
+		if running || !importRetry {
+			job.waitingSince = now
+		}
+		if !importRetry {
+			updateStorageBackoff(b.processScheduledBlock(ctx, root, job, now))
+			return
+		}
+		if !notDue {
+			select {
+			case retrySlots <- struct{}{}:
+				job.waitingSince = now
+				go func() {
+					defer func() { <-retrySlots }()
+					if attempt := b.processScheduledBlock(ctx, root, job, now); attempt != nil {
+						select {
+						case gossipRetryDone <- attempt:
+						case <-ctx.Done():
+						}
+					}
+				}()
+				return
+			default:
+			}
+		}
+		job.mu.Lock()
+		b.expireScheduledBlockLocked(root, job, now)
+		job.mu.Unlock()
 	}
 	for {
 		select {
@@ -1331,22 +1880,45 @@ func (b *blockService) loop(ctx context.Context) {
 			if time.Now().Before(storageRetryAfter) {
 				continue
 			}
+			type scheduledJob struct {
+				root        [32]byte
+				job         *blockJob
+				importRetry bool
+			}
+			var scheduled []scheduledJob
 			b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
-				root := key.([32]byte)
 				job := value.(*blockJob)
+				job.mu.Lock()
+				importRetry := job.isGossipImportRetryLocked()
+				job.mu.Unlock()
+				scheduled = append(scheduled, scheduledJob{key.([32]byte), job, importRetry})
+				return true
+			})
+			// Import retries run on their own slots, so they go first and cannot be starved by jobs that run on the
+			// loop. Within a group the longest waiting go first to keep them from holding every retry slot.
+			slices.SortFunc(scheduled, func(x, y scheduledJob) int {
+				if x.importRetry != y.importRetry {
+					if x.importRetry {
+						return -1
+					}
+					return 1
+				}
+				return x.job.waitingSince.Compare(y.job.waitingSince)
+			})
+			for _, s := range scheduled {
 				now := time.Now()
 				// Storage failures delay further attempts for scheduled jobs, but expiry
 				// checks must still run for the remaining jobs in this scan.
 				if now.Before(storageRetryAfter) {
-					job.mu.Lock()
-					b.expireScheduledBlockLocked(root, job, now)
-					job.mu.Unlock()
-					return true
+					s.job.mu.Lock()
+					b.expireScheduledBlockLocked(s.root, s.job, now)
+					s.job.mu.Unlock()
+					continue
 				}
-				attempt := b.processScheduledBlock(ctx, root, job, now)
-				updateStorageBackoff(attempt)
-				return true
-			})
+				processScheduled(s.root, s.job, now)
+			}
+		case attempt := <-gossipRetryDone:
+			updateStorageBackoff(attempt)
 		case root := <-envelopeArrived:
 			go b.retryELColumnsImport(ctx, root)
 		case root := <-dataColumnStored:
@@ -1375,7 +1947,7 @@ func (b *blockService) loop(ctx context.Context) {
 				if err != nil || !available {
 					continue
 				}
-				updateStorageBackoff(b.processScheduledBlock(ctx, root, job, time.Now()))
+				processScheduled(root, job, time.Now())
 			}
 		case root := <-publishedBlockScheduled:
 			for root := range drainBlockRoots(publishedBlockScheduled, root) {
@@ -1428,6 +2000,7 @@ func (b *blockService) expireScheduledBlockLocked(key [32]byte, job *blockJob, n
 	if job.running || job.pendingBlockWrite != nil || now.Sub(job.creationTime) <= blockJobExpiry {
 		return
 	}
+	log.Debug("Scheduled block expired before import", "slot", job.block.Block.Slot, "root", common.Hash(key))
 	job.terminateLocked(ErrPublishedBlockJobExpired)
 	b.removeScheduledBlock(key, job)
 }
@@ -1440,6 +2013,8 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		return nil
 	}
 	job.running = true
+	job.claimRefreshed = false
+	job.waitsForColumns = false
 	store := job.store
 	generation := job.storeGeneration
 	attempt := job.attempt
@@ -1453,8 +2028,23 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	authenticated := false
 	accepted := false
 	var blockErr error
+	gossipImport := store == nil
 	if store == nil {
-		store = func(ctx context.Context) error {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.gossipImportTimeout)
+		defer cancel()
+		store = func(ctx context.Context) (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error("Panic while retrying a gossip block import", "slot", job.block.Block.Slot, "root", common.Hash(key), "panic", r, "stack", string(debug.Stack()))
+					err = fmt.Errorf("%w: %v", errGossipImportPanicked, r)
+					blockErr = err
+					if !accepted {
+						// The panic may come after fork choice added the block, whose write must not be lost.
+						_, accepted = b.forkchoiceStore.GetHeader(key)
+					}
+				}
+			}()
 			if !hasPendingBlockWrite && needsImportClaim {
 				block := job.block.Block
 				parentHeader, ok := b.forkchoiceStore.GetHeader(block.ParentRoot)
@@ -1495,12 +2085,14 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	job.logStorageErrorOnce(err)
 	job.mu.Lock()
 	job.running = false
-	job.waitsForColumns = errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
+	job.waitsForColumns = job.waitsForColumns || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
+	job.prioritized = job.prioritized || (authenticated && !job.cannotImport)
 	if job.terminal && job.completedGeneration >= generation {
 		job.mu.Unlock()
 		return attempt
 	}
 	if accepted {
+		job.gossip = false
 		if blockErr == nil {
 			job.pendingBlockWrite = nil
 		} else if job.pendingBlockWrite == nil {
@@ -1512,9 +2104,11 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	close(attempt.done)
 	job.lastAttempt = attempt
 	latest := generation == job.storeGeneration
-	// Preserve the accumulated execution delay across other errors so alternating failures
+	// Each gossip import attempt cancels payload preparation for its slot, so a failed one backs off too; storage
+	// failures share the loop's backoff. Preserve the accumulated delay across other errors so alternating failures
 	// cannot bypass backoff.
-	if latest && errors.Is(err, forkchoice.ErrNewPayloadNoStatus) {
+	importFailed := gossipImport && blockErr != nil && !waitsForBlockDependency(blockErr) && !errors.Is(blockErr, errBlockStorage) && !errors.Is(blockErr, context.Canceled)
+	if latest && (errors.Is(err, forkchoice.ErrNewPayloadNoStatus) || importFailed) {
 		if job.retryDelay == 0 {
 			job.retryDelay = blockRetryInitialDelay
 		} else {
@@ -1522,12 +2116,16 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		}
 		job.retryAfter = time.Now().Add(job.retryDelay)
 	}
-	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid))
+	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid) || (errors.Is(err, errGossipImportPanicked) && !job.claimRefreshed))
 	if !terminal && authenticated && shouldRetainBlockImportClaim(err) && job.finishPayloadImport == nil {
 		current, ok := b.blocksScheduledForLaterExecution.Load(key)
 		if ok && current == job {
 			job.finishPayloadImport = b.forkchoiceStore.BeginPayloadImport(job.block.Block.Slot)
 		}
+	}
+	if gossipImport && !job.claimRefreshed && !needsImportClaim && job.pendingBlockWrite == nil && !shouldRetainBlockImportClaim(err) {
+		job.finishPayloadImport()
+		job.finishPayloadImport = nil
 	}
 	if terminal {
 		job.completedGeneration = generation
@@ -1538,8 +2136,29 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	if terminal {
 		b.removeScheduledBlock(key, job)
 	}
+	countOutcome := terminal && job.afterAccept
 	job.mu.Unlock()
-	if err != nil {
+	failedAsInvalid := gossipImport && errors.Is(blockErr, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(blockErr) && !isCallerCancellation(ctx, blockErr)
+	if countOutcome {
+		if !gossipImport && !accepted {
+			_, accepted = b.forkchoiceStore.GetHeader(key)
+		}
+		result := gossipImportSkipped
+		switch {
+		case errors.Is(blockErr, errGossipImportPanicked):
+			result = gossipImportPanic
+		case gossipImport && errors.Is(err, forkchoice.ErrBlockInvalid):
+			result = gossipImportInvalid
+		case accepted:
+			result = gossipImportImported
+		case err != nil:
+			result = gossipImportDropped
+		}
+		gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
+	}
+	if failedAsInvalid {
+		log.Warn("Gossip block retry failed import", "slot", job.block.Block.Slot, "root", common.Hash(key), "proposer", job.block.Block.ProposerIndex, "err", blockErr)
+	} else if err != nil {
 		log.Trace("Failed to process and store block", "block", job.block, "error", err)
 	}
 	return attempt

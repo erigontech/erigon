@@ -34,6 +34,35 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func gasSetSelfDelegate(evm *EVM, scope *CallContext, _ mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
+	if evm.readOnly {
+		return mdgas.MdGasCost{}, ErrWriteProtection
+	}
+	ts := evm.TransactionState()
+	code, err := ts.GetCode(scope.Address())
+	if err != nil {
+		return mdgas.MdGasCost{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	current, delegated := types.ParseDelegationForExecution(code, true)
+	// Let the opcode report a missing delegation. Returning that error here
+	// would cause the interpreter to wrap it with ErrOutOfGas.
+	scope.hasDelegation = delegated
+	delegate := scope.peekAddress(evm)
+	if !delegated || delegate == accounts.ZeroAddress {
+		return mdgas.MdGasCost{}, nil
+	}
+	// A pending indicator is always ECDSA-disabled. With no pending change,
+	// retiring an enabled key costs a write even when the delegate stays the same.
+	previous := ts.PendingDelegation(scope.Address())
+	if previous.IsNil() && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix) {
+		previous = current
+	}
+	if delegate == previous {
+		return mdgas.MdGasCost{}, nil
+	}
+	return mdgas.MdGasCost{Execution: params.AccountWriteCostEIP8038}, nil
+}
+
 func callValueTransferGas(rules *chain.Rules) uint64 {
 	if rules.IsAmsterdam {
 		return params.CallValueTransferGasEIP8038
@@ -55,6 +84,13 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
 	return params.ColdSloadCostEIP2929
 }
 
+// maxMemoryGasSize is the largest memory size whose word count squared fits in a uint64.
+const maxMemoryGasSize = 0x1FFFFFFFE0
+
+func totalMemoryGas(words uint64) uint64 {
+	return words*params.MemoryGas + words*words/params.QuadCoeffDiv
+}
+
 // memoryGasCost calculates the quadratic gas for memory expansion. It does so
 // only for the memory region that is expanded, not the total memory.
 func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
@@ -66,17 +102,14 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) 
 	// a newMemSizeWords larger than 0xFFFFFFFF will cause the square operation to
 	// overflow. The constant 0x1FFFFFFFE0 is the highest number that can be used
 	// without overflowing the gas calculation.
-	if newMemSize > 0x1FFFFFFFE0 {
+	if newMemSize > maxMemoryGasSize {
 		return 0, ErrGasUintOverflow
 	}
 	newMemSizeWords := ToWordSize(newMemSize)
 	newMemSize = newMemSizeWords * 32
 
 	if newMemSize > uint64(callContext.Memory.Len()) {
-		square := newMemSizeWords * newMemSizeWords
-		linCoef := newMemSizeWords * params.MemoryGas
-		quadCoef := square / params.QuadCoeffDiv
-		newTotalFee := linCoef + quadCoef
+		newTotalFee := totalMemoryGas(newMemSizeWords)
 
 		fee := newTotalFee - callContext.Memory.lastGasCost
 		callContext.Memory.lastGasCost = newTotalFee
@@ -750,6 +783,17 @@ func statelessGasDelegateCall(evm *EVM, callContext *CallContext, availableGas m
 	return mdgas.MdGasCost{Execution: gas}, false, err
 }
 
+func gasProofStaticCall(evm *EVM, call *CallContext, gas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	to := evm.intraBlockState.InternAddress(call.Stack.back(1))
+	p, active := evm.precompile(to)
+	if _, stateful := p.(StatefulPrecompiledContract); !active || stateful {
+		return mdgas.MdGasCost{}, ErrProofStaticCallTarget
+	}
+	// Eligible precompiles are always warm during proof execution, so pricing
+	// STATICCALL needs no lookup or update in the transaction's access list.
+	return gasStaticCall(evm, call, gas, memorySize)
+}
+
 func gasStaticCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
 	gas, _, err := statelessGasStaticCall(evm, callContext, availableGas, memorySize, true)
 	return gas, err
@@ -840,4 +884,13 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 		evm.TransactionState().AddRefund(params.SelfdestructRefundGas)
 	}
 	return gas, nil
+}
+
+// gasHasClaim charges 3 gas per word of a claim-sized slice plus memory
+// expansion. Other lengths cost only the constant 3 gas.
+func gasHasClaim(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	if _, ok := hasClaimLength(callContext.Stack.back(2)); !ok {
+		return mdgas.MdGasCost{}, nil
+	}
+	return gasCallDataCopy(evm, callContext, scopeGas, memorySize)
 }

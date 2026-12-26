@@ -344,6 +344,11 @@ func fieldStatement(ref, name, form string, t types.Type, omitempty, omitzero bo
 		write = fmt.Sprintf("s.Field(%q).WriteBool(%s)", name, ref)
 		present = ref
 	case "string":
+		for _, m := range []string{"MarshalJSON", "MarshalText"} {
+			if types.NewMethodSet(types.NewPointer(t)).Lookup(nil, m) != nil {
+				return "", fmt.Errorf(`ethjson:%q on %s, which has its own %s`, form, t, m)
+			}
+		}
 		write = fmt.Sprintf("ethjson.String(s, %q, %s)", name, ref)
 		present = ref + ` != ""`
 	case "objects":

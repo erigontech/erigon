@@ -433,12 +433,33 @@ func executedBALSidecar(t *testing.T) (*state.VersionedIO, types.BlockAccessList
 func TestProcessReturnsTheSidecarListWhenItMatches(t *testing.T) {
 	io, computed, sidecar := executedBALSidecar(t)
 	headerHash := computed.Hash()
-	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
+	for _, test := range []struct {
+		name     string
+		gasLimit uint64
+		bogota   bool
+	}{
+		{"within the pre-Bogota limit", 60_000_000, false},
+		{"within the Bogota allowance", types.BalItemCost, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := &types.Header{Number: *uint256.NewInt(1), GasLimit: test.gasLimit, BlockAccessListHash: &headerHash}
+			got, err := balpkg.Process(sidecar, h, nil, io, true, test.bogota, "", log.New())
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
+		})
+	}
+}
 
-	got, err := balpkg.Process(sidecar, h, nil, io, true, false, "", log.New())
+func TestProcessAppliesTheBogotaAllowanceToTheComputedList(t *testing.T) {
+	io, computed, _ := executedBALSidecar(t)
+	headerHash := computed.Hash()
+	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: types.BalItemCost, BlockAccessListHash: &headerHash}
+
+	_, err := balpkg.Process(nil, h, nil, io, true, false, "", log.New())
+	require.ErrorIs(t, err, rules.ErrInvalidBlock)
+	_, err = balpkg.Process(nil, h, nil, io, true, true, "", log.New())
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
 }
 
 func TestProcessRejectsAMatchingSidecarTheHeaderDoesNotAllow(t *testing.T) {

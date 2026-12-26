@@ -59,11 +59,13 @@ func checkPayloadStatus(payloadStatus *engine_types.PayloadStatus) error {
 // directly; remote mode uses authenticated HTTP JSON-RPC for Engine API and
 // eth_* calls.
 type ExecutionClientEngine struct {
-	engine    engineapi.EngineAPI
-	chainRW   *chainreader.ChainReaderWriterEth1 // non-nil for local mode
-	rpcClient *rpc.Client                        // non-nil for remote mode (eth_* calls)
-	txpool    txpoolproto.TxpoolClient           // non-nil for local mode
-	beaconCfg *clparams.BeaconChainConfig
+	EnableFastConfirmation bool
+	engine                 engineapi.EngineAPI
+	chainRW                *chainreader.ChainReaderWriterEth1 // non-nil for local mode
+	rpcClient              *rpc.Client                        // non-nil for remote mode (eth_* calls)
+	txpool                 txpoolproto.TxpoolClient           // non-nil for local mode
+	beaconCfg              *clparams.BeaconChainConfig
+	reach                  *reachability
 }
 
 // NewExecutionClientEngineLocal creates an in-process client with direct chain
@@ -95,11 +97,22 @@ func NewExecutionClientEngineRPC(jwtSecret []byte, addr string, port int, beacon
 		engine:    engineRPC,
 		rpcClient: rpcClient,
 		beaconCfg: beaconCfg,
+		reach:     engineRPC.reach,
 	}, nil
 }
 
 func (cc *ExecutionClientEngine) isLocal() bool {
 	return cc.chainRW != nil
+}
+
+// IsOffline reports whether a remote EL has been unreachable for at least one
+// slot. An in-process EL is never offline.
+func (cc *ExecutionClientEngine) IsOffline() bool {
+	if cc.reach == nil || cc.beaconCfg == nil {
+		return false
+	}
+	unreachable := cc.reach.unreachableFor()
+	return unreachable > 0 && unreachable >= time.Duration(cc.beaconCfg.SecondsPerSlot)*time.Second
 }
 
 func (cc *ExecutionClientEngine) SetBeaconChainConfig(beaconCfg *clparams.BeaconChainConfig) {
@@ -158,11 +171,7 @@ func (cc *ExecutionClientEngine) NewPayload(
 		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
 	}
 	if payloadStatus.Status == engine_types.InvalidStatus {
-		if payloadStatus.LatestValidHash != nil && (payload.Version() >= clparams.GloasVersion || *payloadStatus.LatestValidHash != (common.Hash{})) {
-			err = &InvalidPayloadError{LatestValidHash: *payloadStatus.LatestValidHash, Err: err}
-		} else if payload.Version() >= clparams.GloasVersion {
-			err = errors.Join(ErrInvalidEnvelope, err)
-		}
+		err = invalidPayloadError(payload.Version(), payloadStatus.LatestValidHash, err)
 	}
 	return status, err
 }
@@ -197,10 +206,29 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, final
 	if err != nil {
 		return false, err
 	}
+	if resp == nil || resp.PayloadStatus == nil {
+		if cc.EnableFastConfirmation {
+			return false, errors.New("engine forkchoice response is missing payload status")
+		}
+		return false, nil
+	}
 	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
 		return false, err
 	}
-	return resp.PayloadStatus != nil && resp.PayloadStatus.Status == engine_types.ValidStatus, nil
+	if !cc.EnableFastConfirmation {
+		return resp.PayloadStatus.Status == engine_types.ValidStatus, nil
+	}
+	if resp.PayloadId != nil {
+		return false, errors.New("engine forkchoice returned a payload ID without attributes")
+	}
+	switch resp.PayloadStatus.Status {
+	case engine_types.ValidStatus:
+		return true, nil
+	case engine_types.SyncingStatus:
+		return false, ErrForkChoiceUpdateSyncing
+	default:
+		return false, fmt.Errorf("engine forkchoice status: %s", resp.PayloadStatus.Status)
+	}
 }
 
 func (cc *ExecutionClientEngine) forkChoiceUpdated(

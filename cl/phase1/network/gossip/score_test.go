@@ -93,7 +93,6 @@ func TestTopicsWithoutAPeerLimiterPenalizeInvalidMessages(t *testing.T) {
 	for _, name := range []string{
 		gossipnames.TopicNameBeaconBlock,
 		gossipnames.TopicNameSyncCommitteeContributionAndProof,
-		gossipnames.TopicNameAttesterSlashing,
 		gossipnames.TopicNameProposerSlashing,
 		gossipnames.TopicNameVoluntaryExit,
 		gossipnames.TopicNameBlsToExecutionChange,

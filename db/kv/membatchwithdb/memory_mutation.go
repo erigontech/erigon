@@ -664,6 +664,10 @@ func (m *MemoryMutation) Delete(table string, k []byte) error {
 	return m.memTx.Delete(table, k)
 }
 
+func (m *MemoryMutation) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
+	return deleteRange(m, table, from, to, limit)
+}
+
 func (m *MemoryMutation) deleteDup(table string, k, v []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1046,10 +1050,6 @@ func (m *MemoryMutation) Cursor(bucket string) (kv.Cursor, error) {
 }
 
 func (m *MemoryMutation) Apply(_ context.Context, f func(tx kv.Tx) error) error {
-	return f(m)
-}
-
-func (m *MemoryMutation) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) error {
 	return f(m)
 }
 

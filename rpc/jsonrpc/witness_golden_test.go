@@ -322,7 +322,7 @@ func TestWitnessGoldenContractSStore(t *testing.T) {
 	require.NoError(t, m.InsertChain(generated))
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	block := rpc.BlockNumber(1)
-	code, err := api.GetCode(context.Background(), contract, bnhPtr(rpc.BlockNumberOrHashWithNumber(block)))
+	code, err := ethGetCode(api, context.Background(), contract, bnhPtr(rpc.BlockNumberOrHashWithNumber(block)))
 	require.NoError(t, err)
 	require.Equal(t, witnessBenchContractBytecode, []byte(code))
 	gotOne, err := api.GetStorageAt(context.Background(), contract, hexutil.Encode(slotOne[:]), bnhPtr(rpc.BlockNumberOrHashWithNumber(block)))

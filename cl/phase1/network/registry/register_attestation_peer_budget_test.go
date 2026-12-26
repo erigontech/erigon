@@ -116,10 +116,7 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 			accepted.Add(1)
 			return nil
 		}).AnyTimes()
-	// A fixed clock keeps every message in one budget window, however slow the delivery.
-	fixed := time.Now()
-	peerLimiterNow = func() time.Time { return fixed }
-	t.Cleanup(func() { peerLimiterNow = time.Now })
+	freezePeerLimiterClock(t)
 	registerWithAttestationService(t, ctrl, gm, clock, &beaconConfig, func() uint64 { return 0 }, attestationService)
 	require.NoError(t, gm.SubscribeWithExpiry(name, time.Now().Add(time.Minute)))
 
@@ -151,4 +148,11 @@ func TestAttestationGossipBudgetIsPerPeer(t *testing.T) {
 	require.NoError(t, honest.Publish(t.Context(), utils.CompressSnappy([]byte("attestation"))))
 	require.Eventually(t, func() bool { return accepted.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
 		"an honest peer's attestation is processed after another peer used its whole budget")
+}
+
+// freezePeerLimiterClock keeps the per-peer limiters registered after it in one window, however slow the test runs.
+func freezePeerLimiterClock(t *testing.T) {
+	fixed := time.Now()
+	peerLimiterNow = func() time.Time { return fixed }
+	t.Cleanup(func() { peerLimiterNow = time.Now })
 }

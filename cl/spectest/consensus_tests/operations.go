@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 )
@@ -48,6 +49,9 @@ const (
 	addressChangeFileName    = "address_change.ssz_snappy"
 	builderDepositFileName   = "builder_deposit_request.ssz_snappy"
 	builderExitFileName      = "builder_exit_request.ssz_snappy"
+
+	validatorPQRegistrationFileName = "validator_pq_registration_request.ssz_snappy"
+	builderPQRegistrationFileName   = "builder_pq_registration_request.ssz_snappy"
 )
 
 func operationAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
@@ -297,7 +301,7 @@ func operationVoluntaryExitHandler(t *testing.T, root fs.FS, c spectest.TestCase
 	if preState.Version() >= clparams.GloasVersion && state.IsBuilderIndex(voluntaryExit.ValidatorIndex) {
 		builderIndex := state.ConvertValidatorIndexToBuilderIndex(voluntaryExit.ValidatorIndex)
 		builders := preState.GetBuilders()
-		if builders == nil || int(builderIndex) >= builders.Len() {
+		if builders == nil || builderIndex >= uint64(builders.Len()) {
 			if expectedError {
 				return nil
 			}
@@ -539,6 +543,54 @@ func operationBuilderExitRequestHandler(t *testing.T, root fs.FS, c spectest.Tes
 	expectedRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
 
+	assert.EqualValues(t, expectedRoot, haveRoot)
+	return nil
+}
+
+func operationValidatorPQRegistrationRequestHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
+	request := &solid.ValidatorPQRegistrationRequest{}
+	if err := spectest.ReadSszOld(root, request, c.Version(), validatorPQRegistrationFileName); err != nil {
+		return err
+	}
+	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+		requests := cltypes.NewExecutionRequestsWithVersion(s.BeaconConfig(), c.Version()).ValidatorPQRegistrations
+		requests.Append(request)
+		return eth2.ProcessValidatorPQRegistrations(s, requests)
+	})
+}
+
+func operationBuilderPQRegistrationRequestHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
+	request := &solid.BuilderPQRegistrationRequest{}
+	if err := spectest.ReadSszOld(root, request, c.Version(), builderPQRegistrationFileName); err != nil {
+		return err
+	}
+	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+		requests := cltypes.NewExecutionRequestsWithVersion(s.BeaconConfig(), c.Version()).BuilderPQRegistrations
+		requests.Append(request)
+		return eth2.ProcessBuilderPQRegistrations(s, requests)
+	})
+}
+
+func runPQRegistrationRequest(t *testing.T, root fs.FS, c spectest.TestCase, apply func(*state.CachingBeaconState) error) error {
+	preState := readFrozenPreState(t, root, c.Version())
+	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
+	expectedError := os.IsNotExist(err)
+	if err != nil && !expectedError {
+		return err
+	}
+	if err := apply(preState); err != nil {
+		if expectedError {
+			return nil
+		}
+		return err
+	}
+	if expectedError {
+		return errors.New("expected error")
+	}
+	haveRoot, err := preState.HashSSZ()
+	require.NoError(t, err)
+	expectedRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
 	assert.EqualValues(t, expectedRoot, haveRoot)
 	return nil
 }

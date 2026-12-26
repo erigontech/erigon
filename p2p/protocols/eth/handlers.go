@@ -52,7 +52,7 @@ func AnswerGetBlockHeadersQuery(db kv.Tx, query *GetBlockHeadersPacket, blockRea
 		lookups int
 	)
 
-	for !unknown && len(headers) < int(query.Amount) && bytes < softResponseLimit &&
+	for !unknown && uint64(len(headers)) < query.Amount && bytes < softResponseLimit &&
 		len(headers) < MaxHeadersServe && lookups < 2*MaxHeadersServe {
 		lookups++
 		// Retrieve the next header satisfying the query

@@ -36,6 +36,7 @@ var memoryPool = sync.Pool{
 type Memory struct {
 	store       []byte
 	lastGasCost uint64
+	zeroed      uint64 // store[len(store):zeroed] holds only zeroes, so growing into it needs no clear
 }
 
 // NewMemory returns a new memory model.
@@ -115,23 +116,28 @@ func (m *Memory) Resize(size uint64) {
 	}
 
 	if uint64(cap(m.store)) >= size {
+		if size > m.zeroed {
+			clear(m.store[m.zeroed:size])
+			m.zeroed = size
+		}
 		m.store = m.store[:size]
-		// Use clear() for fast zeroing (compiler optimizes to memclr)
-		clear(m.store[currLen:])
 		return
 	}
 
 	store := make([]byte, size, max(uint64(cap(m.store))*2, alignUpToPage(size)))
 	copy(store, m.store)
 	m.store = store
+	m.zeroed = uint64(cap(store))
 }
 
 func alignUpToPage(n uint64) uint64 {
 	return (n + memoryPageSize - 1) &^ uint64(memoryPageSize-1)
 }
 
+// reset clears the bytes the frame used, so the next frame grows over zeroes.
 func (m *Memory) reset() {
 	m.lastGasCost = 0
+	clear(m.store)
 	m.store = m.store[:0]
 }
 
@@ -163,12 +169,41 @@ func (m *Memory) allocated32(off *uint256.Int) bool {
 	return off.IsUint64() && off.Uint64() < uint64(len(m.store)) && uint64(len(m.store))-off.Uint64() >= 32
 }
 
+// expand32 grows memory to cover the 32 bytes at off when *gas holds the expansion gas plus reserve, and takes the
+// expansion gas from *gas. Otherwise it leaves memory and *gas as they are.
+func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
+	if !off.IsUint64() || off.Uint64() > maxMemoryGasSize-32 {
+		return false
+	}
+	words := ToWordSize(off.Uint64() + 32)
+	fee := totalMemoryGas(words)
+	cost := fee - m.lastGasCost
+	if cost > *gas || *gas-cost < reserve {
+		return false
+	}
+	m.lastGasCost = fee
+	*gas -= cost
+	m.Resize(words * 32)
+	return true
+}
+
 // allocatedCopy reports whether a copy of length bytes between dst and src
 // stays in allocated memory, so it costs no expansion gas.
 func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {
 	n := uint64(len(m.store))
 	return dst[1]|dst[2]|dst[3]|src[1]|src[2]|src[3]|length[1]|length[2]|length[3] == 0 &&
 		length[0] <= n && max(dst[0], src[0]) <= n-length[0]
+}
+
+// allocatedWrite reports whether writing length bytes at off stays in allocated
+// memory, so it costs no expansion gas. Zero bytes do at any offset, as
+// calcMemSize64 has it.
+func (m *Memory) allocatedWrite(off, length *uint256.Int) bool {
+	n, l := uint64(len(m.store)), length[0]
+	// All ones for a non-empty write, else zero: a branch here spills run's loop registers.
+	nonEmpty := -((l | -l) >> 63)
+	return length[1]|length[2]|length[3] == 0 && l <= n &&
+		(off[1]|off[2]|off[3])&nonEmpty == 0 && off[0]&nonEmpty <= n-l
 }
 
 // Len returns the length of the backing slice

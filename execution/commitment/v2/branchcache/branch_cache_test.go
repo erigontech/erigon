@@ -17,6 +17,7 @@
 package branchcache
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/cachebudget"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -690,29 +692,35 @@ func TestBranchCache_FillDropsViewsOlderThanCommitted(t *testing.T) {
 	require.Equal(t, []byte("commit-view"), got)
 }
 
+// startFillers runs four goroutines that fill key with value until stop is called.
+func startFillers(c *BranchCache, key, value []byte) (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					c.Fill(key, value, 1, 1)
+					runtime.Gosched() // with few CPUs, busy fillers starve the goroutine under test
+				}
+			}
+		})
+	}
+	return func() { close(done); wg.Wait() }
+}
+
 func TestBranchCache_FillRacingCommittedDeletion(t *testing.T) {
 	key := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
 	for range 2000 {
 		c := NewBranchCache(100)
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						c.Fill(key, []byte("replaced"), 1, 1)
-					}
-				}
-			})
-		}
+		stop := startFillers(c, key, []byte("replaced"))
 		runtime.Gosched()
 		c.Committed(2)
 		c.Invalidate(key)
-		close(stop)
-		wg.Wait()
+		stop()
 		got, _, ok := c.Get(key)
 		c.Close()
 		require.False(t, ok, "served %q after the deletion committed", got)
@@ -722,29 +730,18 @@ func TestBranchCache_FillRacingCommittedDeletion(t *testing.T) {
 func TestBranchCache_FillRacingUnwindCommitted(t *testing.T) {
 	key := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
 	for range 2000 {
-		c := NewBranchCache(100)
-		stop := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						c.Fill(key, []byte("dead"), 1, 1)
-					}
-				}
-			})
-		}
-		runtime.Gosched()
-		c.UnwindCommitted(10, 2)
-		for range 100 {
-			got, _, ok := c.Get(key)
-			require.False(t, ok, "served %q after the unwind committed", got)
-		}
-		close(stop)
-		wg.Wait()
+		func() {
+			c := NewBranchCache(100)
+			defer c.Close()
+			stop := startFillers(c, key, []byte("dead"))
+			defer stop()
+			runtime.Gosched()
+			c.UnwindCommitted(10, 2)
+			for range 100 {
+				got, _, ok := c.Get(key)
+				require.False(t, ok, "served %q after the unwind committed", got)
+			}
+		}()
 	}
 }
 
@@ -770,4 +767,81 @@ func TestBranchCache_ReadFillHasNoKnownWriteTime(t *testing.T) {
 	got, _, ok = c.Get(written)
 	require.True(t, ok)
 	require.Equal(t, []byte("written"), got)
+}
+
+func TestBranchCacheTailKeepsFillsBelowCapacity(t *testing.T) {
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(2 * DefaultBranchCacheTailCapacity * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+	c := NewBranchCache(DefaultBranchCacheTailCapacity)
+	t.Cleanup(c.Close)
+
+	data := []byte("branch")
+	for i := range 4096 {
+		c.Fill(binary.BigEndian.AppendUint64(nil, uint64(i)), data, 1, 1)
+	}
+	for i := range 4096 {
+		_, _, ok := c.Get(binary.BigEndian.AppendUint64(nil, uint64(i)))
+		require.Truef(t, ok, "missing fill %d", i)
+	}
+}
+
+func TestBranchCacheTailStaysWithinBudget(t *testing.T) {
+	prev := cachebudget.Global
+	t.Cleanup(func() { cachebudget.Global = prev })
+
+	key := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}
+	for _, tc := range []struct{ capacity, grant, want int }{
+		{DefaultBranchCacheTailCapacity, 2049, 2048},
+		{DefaultBranchCacheTailCapacity, 752, 752},
+		{129, 2049, 129},
+	} {
+		cachebudget.Global = cachebudget.New(int64(tc.grant) * tailEntryBytes)
+		c := NewBranchCache(tc.capacity)
+		for i := range 20000 {
+			c.Fill(binary.BigEndian.AppendUint64(nil, uint64(i)), []byte("branch"), 1, 1)
+		}
+		require.Equal(t, tc.want, c.tailLen(), "%+v", tc)
+		require.Equal(t, int64(tc.want)*tailEntryBytes, cachebudget.Global.Used(), "%+v", tc)
+
+		c.Clear()
+		require.Zero(t, cachebudget.Global.Used())
+
+		c.Fill(key, []byte("branch"), 1, 1)
+		_, _, ok := c.Get(key)
+		require.True(t, ok)
+		c.Close()
+		_, _, ok = c.Get(key)
+		require.False(t, ok)
+		require.Zero(t, cachebudget.Global.Used())
+
+		c.Fill(key, []byte("branch"), 1, 1)
+		require.Zero(t, cachebudget.Global.Used())
+		require.Zero(t, c.tailLen())
+	}
+}
+
+func TestBranchCacheTailReleasesBudgetOnce(t *testing.T) {
+	prev := cachebudget.Global
+	cachebudget.Global = cachebudget.New(1024 * tailEntryBytes)
+	t.Cleanup(func() { cachebudget.Global = prev })
+
+	key := []byte{0x01, 0xaa, 0xbb, 0xcc, 0x21}
+	for range 1000 {
+		c := NewBranchCache(DefaultBranchCacheTailCapacity)
+		c.Fill(key, []byte("branch"), 1, 1)
+		var wg sync.WaitGroup
+		wg.Go(c.Clear)
+		wg.Go(c.Close)
+		wg.Wait()
+		require.Zero(t, cachebudget.Global.Used())
+
+		c = NewBranchCache(DefaultBranchCacheTailCapacity)
+		wg.Go(func() { c.Fill(key, []byte("branch"), 1, 1) })
+		wg.Go(c.Close)
+		wg.Wait()
+		require.Zero(t, cachebudget.Global.Used())
+		_, _, ok := c.Get(key)
+		require.False(t, ok)
+	}
 }

@@ -43,6 +43,10 @@ func (rawdbBlockReader) CanonicalHash(_ context.Context, tx kv.Getter, blockNum 
 	return h, h != (common.Hash{}), err
 }
 
+func (rawdbBlockReader) MinimumBlockAvailable(context.Context, kv.Tx) (uint64, error) {
+	return 0, nil
+}
+
 func (rawdbBlockReader) HeaderNumber(_ context.Context, tx kv.Getter, hash common.Hash) (*uint64, error) {
 	return rawdb.ReadHeaderNumber(tx, hash), nil
 }
@@ -81,6 +85,30 @@ func (r failingBlockReader) CanonicalHash(context.Context, kv.Getter, uint64) (c
 	return common.Hash{}, false, r.err
 }
 
+type earliestFloorReader struct {
+	rawdbBlockReader
+	floor uint64
+}
+
+func (r earliestFloorReader) EarliestBlock(context.Context, kv.Tx) (uint64, error) {
+	return r.floor, nil
+}
+
+func TestEarliestFollowsTheReaderFloor(t *testing.T) {
+	tx := newExecutedChainTx(t)
+	number, hash, _, err := ResolveExecutedBlock(t.Context(), true, byNumber(rpc.EarliestBlockNumber), tx, earliestFloorReader{floor: 2})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), number)
+	require.Equal(t, hashOf(2), hash)
+
+	number, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(0), tx, earliestFloorReader{floor: 2})
+	require.NoError(t, err)
+	require.Zero(t, number, "an explicit block 0 is not the earliest tag")
+
+	_, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(rpc.EarliestBlockNumber), tx, rawdbBlockReader{})
+	require.Error(t, err, "a reader without EarliestBlock must not fall back to another floor")
+}
+
 func TestResolveExecutedBlock(t *testing.T) {
 	tx := newExecutedChainTx(t)
 	rawdb.WriteForkchoiceHead(tx, hashOf(5))
@@ -95,7 +123,6 @@ func TestResolveExecutedBlock(t *testing.T) {
 	}{
 		{"number below execution", byNumber(2), 2, false},
 		{"number at execution", byNumber(3), 3, true},
-		{"earliest", byNumber(rpc.EarliestBlockNumber), 0, false},
 		{"latestExecuted", byNumber(rpc.LatestExecutedBlockNumber), 3, true},
 		{"safe", byNumber(rpc.SafeBlockNumber), 2, false},
 		{"finalized", byNumber(rpc.FinalizedBlockNumber), 1, false},

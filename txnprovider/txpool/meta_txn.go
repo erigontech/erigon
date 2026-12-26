@@ -17,10 +17,12 @@
 package txpool
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -36,7 +38,7 @@ func blobFeeCap(slot *TxnSlot, capSoFar uint64) uint64 {
 }
 
 func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
-	mt := &metaTxn{TxnSlot: slot, keyedNonce: slot.hasKeyedNonce(), worstIndex: -1, bestIndex: -1, timestamp: timestamp}
+	mt := &metaTxn{TxnSlot: slot, worstIndex: -1, bestIndex: -1, timestamp: timestamp}
 	mt.minBlobFeeCap = math.MaxUint64 // set in onSenderStateChange
 	if isLocal {
 		mt.subPool = IsLocal
@@ -52,14 +54,14 @@ type metaTxn struct {
 	nonceDistance             uint64 // how far their nonces are from the state's nonce for the sender
 	cumulativeBalanceDistance uint64 // how far their cumulativeRequiredBalance are from the state's balance for the sender
 	minTip                    uint64
-	followsRemote             bool // a lower-nonce txn of the same sender is remote
+	minExpiry                 uint64 // nearest frame deadline up to this txn in its sender's nonce chain; MaxUint64 if none
+	followsRemote             bool   // a lower-nonce txn of the same sender is remote
 	bestIndex                 int
 	worstIndex                int
 	timestamp                 uint64 // when it was added to pool
 	subPool                   SubPoolMarker
 	currentSubPool            SubPoolType
 	announced                 bool // has entered pending once; a later return is not announced
-	keyedNonce                bool
 	discardReason             txpoolcfg.DiscardReason
 	minedBlockNum             uint64
 }
@@ -82,8 +84,8 @@ func effectiveTip(minFeeCap, pendingBaseFee *uint256.Int, minTip uint64) uint256
 // it first compares the subpool markers of the two meta txns, then,
 // (since they have the same subpool marker, and thus same pool)
 // depending on the pool - pending (P), basefee (B), queued (Q) -
-// it compares the effective tip (for P), nonceDistance (for both P,Q)
-// minFeeCap (for B), and cumulative balance distance (for P, Q)
+// it compares the effective tip (for P), minFeeCap (for B), nonceDistance
+// (for P, B, Q) and cumulative balance distance (for P, Q)
 func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
@@ -124,6 +126,11 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 		if mt.minFeeCap.Cmp(&than.minFeeCap) != 0 {
 			return mt.minFeeCap.Cmp(&than.minFeeCap) > 0
 		}
+		// A sender's later nonce has at most the earlier nonce's minFeeCap, so on a tie the earlier nonce
+		// must come first.
+		if mt.nonceDistance != than.nonceDistance {
+			return mt.nonceDistance < than.nonceDistance
+		}
 	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance < than.nonceDistance
@@ -135,7 +142,32 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	return mt.timestamp < than.timestamp
 }
 
-func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
+// frameExpiry returns the signed deadline of a frame transaction, or MaxUint64
+// for a transaction that never expires.
+func frameExpiry(slot *TxnSlot) uint64 {
+	if frame, ok := slot.Txn.(*types.FrameTransaction); ok {
+		if expiry := frame.ExpiryFrame(); expiry != nil {
+			return binary.BigEndian.Uint64(expiry.Data)
+		}
+	}
+	return math.MaxUint64
+}
+
+// A deadline counts for eviction only within this many slots of the pending block.
+// A later one says little about the remaining value of a transaction.
+const frameExpiryWindowSlots = 2
+
+// closeExpiry returns minExpiry, or MaxUint64 when it is after expiryHorizon.
+func (mt *metaTxn) closeExpiry(expiryHorizon uint64) uint64 {
+	if mt.minExpiry > expiryHorizon {
+		return math.MaxUint64
+	}
+	return mt.minExpiry
+}
+
+// worse orders transactions for eviction: first those less eligible at the current
+// head, then the nearest close expiry, then the sub-pool's fee and nonce order.
+func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizon uint64) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
 	if mt.minFeeCap.Cmp(&pendingBaseFee) >= 0 {
@@ -147,13 +179,23 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	if subPool != thanSubPool {
 		return subPool < thanSubPool
 	}
+	if expiry, thanExpiry := mt.closeExpiry(expiryHorizon), than.closeExpiry(expiryHorizon); expiry != thanExpiry {
+		return expiry < thanExpiry
+	}
 
 	switch mt.currentSubPool {
 	case 0, PendingSubPool:
 		// Parked frames have no sub-pool. Keep pending fee ordering while their
 		// eligibility markers qualify, even though they cannot be selected yet.
-		if (mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock) && mt.minFeeCap != than.minFeeCap {
-			return mt.minFeeCap.Cmp(&than.minFeeCap) < 0
+		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock {
+			mtTip := effectiveTip(&mt.minFeeCap, &pendingBaseFee, mt.minTip)
+			thanTip := effectiveTip(&than.minFeeCap, &pendingBaseFee, than.minTip)
+			if mtTip != thanTip {
+				return mtTip.Lt(&thanTip)
+			}
+			if mt.minFeeCap != than.minFeeCap {
+				return mt.minFeeCap.Lt(&than.minFeeCap)
+			}
 		}
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance > than.nonceDistance
@@ -172,15 +214,10 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	return mt.timestamp > than.timestamp
 }
 
-// SortByNonceLess separates keyed sequences from account nonces. One keyed domain
-// in this index is enough because pool policy allows only one frame transaction
-// per sender; sender admission requires matching nonce keys for replacements.
+// SortByNonceLess orders transactions by sender and account nonce.
 func SortByNonceLess(a, b *metaTxn) bool {
 	if a.TxnSlot.SenderID != b.TxnSlot.SenderID {
 		return a.TxnSlot.SenderID < b.TxnSlot.SenderID
-	}
-	if a.keyedNonce != b.keyedNonce {
-		return !a.keyedNonce
 	}
 	return a.TxnSlot.Nonce < b.TxnSlot.Nonce
 }

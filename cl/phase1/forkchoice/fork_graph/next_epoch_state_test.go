@@ -19,9 +19,11 @@ package fork_graph
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -310,4 +312,86 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	log.Root().SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
 	t.Cleanup(func() { log.Root().SetHandler(oldHandler) })
 	return &logs
+}
+
+func TestViewNextEpochState(t *testing.T) {
+	graph, parent, block := newEpochBoundaryGraph(t, tests.GetBellatrixRandom)
+	advanced := precomputedEpochState(t, parent, block)
+	parentRoot := block.Block.ParentRoot
+	view := func(root common.Hash, slot uint64) (*state.CachingBeaconState, bool) {
+		var seen *state.CachingBeaconState
+		found, err := graph.ViewNextEpochState(root, slot, func(s *state.CachingBeaconState) error {
+			seen = s
+			return nil
+		})
+		require.NoError(t, err)
+		return seen, found
+	}
+
+	_, found := view(parentRoot, advanced.Slot())
+	require.False(t, found, "no state is set yet")
+
+	graph.SetNextEpochState(parentRoot, advanced)
+	seen, found := view(parentRoot, advanced.Slot())
+	require.True(t, found)
+	require.Same(t, advanced, seen)
+
+	_, found = view(common.Hash{0xff}, advanced.Slot())
+	require.False(t, found, "another parent root")
+	_, found = view(parentRoot, advanced.Slot()+1)
+	require.False(t, found, "another slot")
+
+	_, result, err := graph.AddChainSegment(block, true)
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	_, found = view(parentRoot, advanced.Slot())
+	require.False(t, found, "taken by the block import")
+}
+
+func TestViewNextEpochStateConcurrentWithAddChainSegment(t *testing.T) {
+	graph, parent, block := newEpochBoundaryGraph(t, tests.GetBellatrixRandom)
+	advanced := precomputedEpochState(t, parent, block)
+	parentRoot := block.Block.ParentRoot
+	wantSlot := advanced.Slot()
+	graph.SetNextEpochState(parentRoot, advanced)
+
+	view := func() bool {
+		found, err := graph.ViewNextEpochState(parentRoot, wantSlot, func(s *state.CachingBeaconState) error {
+			assert.Equal(t, wantSlot, s.Slot())
+			_, err := s.HashSSZ()
+			return err
+		})
+		assert.NoError(t, err)
+		return found
+	}
+
+	const viewers = 4
+	var (
+		wg      sync.WaitGroup
+		started sync.WaitGroup
+		done    = make(chan struct{})
+	)
+	started.Add(viewers)
+	for range viewers {
+		wg.Go(func() {
+			assert.True(t, view(), "the state is set before the import starts")
+			started.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					view()
+				}
+			}
+		})
+	}
+	started.Wait()
+
+	_, result, err := graph.AddChainSegment(block, true)
+	close(done)
+	wg.Wait()
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	require.False(t, view(), "taken by the block import")
 }

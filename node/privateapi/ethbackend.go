@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"github.com/holiman/uint256"
 	"google.golang.org/grpc/codes"
@@ -29,6 +28,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -66,7 +66,10 @@ import (
 // 4.2.0 - add BlockBody function
 // 5.0.0 - replace AAValidation with FrameValidation
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 0, Patch: 1}
+// 5.1.0 - add FrameValidationReply.signers
+// 5.2.0 - remove FrameValidationReply.proxy_dependencies
+// 5.2.1 - send txn hashes in place of txns to Block requests that set txn_hashes_only (opt-in, so a patch bump)
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 1}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -343,6 +346,10 @@ func (s *EthBackendServer) Block(ctx context.Context, req *remoteproto.BlockRequ
 		}
 	}
 
+	if req.TxnHashesOnly {
+		return s.blockTxnHashes(ctx, tx, blockHash, blockHeight)
+	}
+
 	block, senders, err := s.blockReader.BlockWithSenders(ctx, tx, blockHash, blockHeight)
 	if err != nil {
 		return nil, err
@@ -362,6 +369,25 @@ func (s *EthBackendServer) Block(ctx context.Context, req *remoteproto.BlockRequ
 		copy(sendersBytes[i*20:], sender[:])
 	}
 	return &remoteproto.BlockReply{BlockRlp: blockRlp, Senders: sendersBytes}, nil
+}
+
+func (s *EthBackendServer) blockTxnHashes(ctx context.Context, tx kv.Tx, hash common.Hash, blockHeight uint64) (*remoteproto.BlockReply, error) {
+	block, txnHashes, size, err := s.blockReader.BlockTxnHashes(ctx, tx, hash, blockHeight)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return &remoteproto.BlockReply{}, nil
+	}
+	blockRlp, err := rlp.EncodeToBytes(block)
+	if err != nil {
+		return nil, err
+	}
+	packed := make([]byte, len(txnHashes)*length.Hash)
+	for i, txnHash := range txnHashes {
+		copy(packed[i*length.Hash:], txnHash[:])
+	}
+	return &remoteproto.BlockReply{BlockRlp: blockRlp, TxnHashes: packed, Size: size}, nil
 }
 
 func (s *EthBackendServer) BlockBody(ctx context.Context, req *remoteproto.BlockRequest) (*remoteproto.BlockBodyReply, error) {
@@ -572,8 +598,8 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	} else {
 		reader = state.NewHistoryReaderV3(tx, maxTxNum+1)
 	}
-	ibs := state.NewVersionedCall(reader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(reader)
+	defer ts.Close()
 	// The validation hook rejects BLOCKHASH but does not stop the opcode from calling GetHash, where
 	// an error would be taken for the node's failure, not for an invalid transaction.
 	noBlockHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
@@ -581,8 +607,7 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	// block. Its context must account for fee changes and fork activation.
 	blockContext := protocol.NewEVMBlockContext(header, noBlockHash, nil, accounts.ZeroAddress, s.chainConfig)
 	blockContext.BlockNumber++
-	blockContext.SlotNumber = protocol.FrameValidationSlot(header.SlotNumber)
-	blockContext.Time = max(header.Time+s.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
+	blockContext.Time = protocol.FrameValidationTime(s.chainConfig, header.Time)
 	if header.BaseFee != nil {
 		blockContext.BaseFee = *misc.CalcBaseFee(s.chainConfig, header)
 	}
@@ -604,14 +629,14 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	if cap := frame.ExecutionFeeCap(&blockContext.BlobBaseFee); blockContext.BaseFee.Gt(cap) {
 		blockContext.BaseFee.Set(cap)
 	}
-	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, s.chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, s.chainConfig, vm.Config{})
 	defer context.AfterFunc(ctx, evm.Cancel)()
 	result, err := protocol.ValidateFrameTransaction(evm, frame)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if stateErr := ibs.StateReadError(); stateErr != nil {
+		if stateErr := ts.StateReadError(); stateErr != nil {
 			return nil, stateErr
 		}
 		if errors.Is(err, protocol.ErrNonceTooLow) {
@@ -619,20 +644,28 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 		}
 		return &remoteproto.FrameValidationReply{}, nil
 	}
-	dependencies := make([]*typesproto.H160, len(result.Dependencies))
-	for i := range result.Dependencies {
-		dependencies[i] = gointerfaces.ConvertAddressToH160(result.Dependencies[i])
-	}
+	toH160 := func(addr common.Address) *typesproto.H160 { return gointerfaces.ConvertAddressToH160(addr) }
 	creationNonces := make([]*remoteproto.FrameCreationNonce, len(result.CreationNonces))
 	for i, dependency := range result.CreationNonces {
 		creationNonces[i] = &remoteproto.FrameCreationNonce{
 			Address: gointerfaces.ConvertAddressToH160(dependency.Address), MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		}
 	}
+	signers := make([]*remoteproto.FrameSignerDependency, len(result.Signers))
+	for i, signer := range result.Signers {
+		signers[i] = &remoteproto.FrameSignerDependency{
+			Address:     gointerfaces.ConvertAddressToH160(signer.Address),
+			CodeAllowed: signer.CodeAllowed,
+			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
+		}
+	}
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
-		Paymaster: result.Paymaster, Deadline: result.Deadline, Dependencies: dependencies, CreationNonces: creationNonces,
+		Paymaster: result.Paymaster, Deadline: result.Deadline, CreationNonces: creationNonces,
+		Dependencies: common.SliceMap(result.Dependencies, toH160),
+		Signers:      signers,
 	}, nil
 }
 

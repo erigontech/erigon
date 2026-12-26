@@ -57,10 +57,7 @@ type SnapshotsCfg struct {
 	snapshotDownloader dbservices.DownloaderClient
 	blockReader        dbservices.FullBlockReader
 	notifier           *shards.Notifications
-	caplin             bool
-	blobs              bool
-	blobsFromSlot      uint64
-	caplinState        bool
+	caplinRetention    clparams.CaplinRetention
 	syncConfig         ethconfig.Sync
 	prune              prune.Mode
 	// Called once after snapshot downloads complete on the first sync cycle.
@@ -86,10 +83,7 @@ func StageSnapshotsCfg(db kv.TemporalRwDB,
 	snapshotDownloader dbservices.DownloaderClient,
 	blockReader dbservices.FullBlockReader,
 	notifier *shards.Notifications,
-	caplin bool,
-	blobs bool,
-	blobsFromSlot uint64,
-	caplinState bool,
+	caplinRetention clparams.CaplinRetention,
 	prune prune.Mode,
 	afterDownload func(ctx context.Context) error,
 	manifestReady <-chan struct{},
@@ -102,12 +96,9 @@ func StageSnapshotsCfg(db kv.TemporalRwDB,
 		snapshotDownloader: snapshotDownloader,
 		blockReader:        blockReader,
 		notifier:           notifier,
-		caplin:             caplin,
+		caplinRetention:    caplinRetention,
 		syncConfig:         syncConfig,
-		blobs:              blobs,
-		blobsFromSlot:      blobsFromSlot,
 		prune:              prune,
-		caplinState:        caplinState,
 		afterDownload:      afterDownload,
 		manifestReady:      manifestReady,
 	}
@@ -288,7 +279,7 @@ func startSnapshotDownloadProgressReporter(ctx context.Context, cfg SnapshotsCfg
 // snapshotBlobRetention resolves the blob serving window of the chain. An unknown chain keeps
 // an unbounded window, so no blob segment is skipped.
 func snapshotBlobRetention(cfg SnapshotsCfg) snapshotsync.BlobRetention {
-	r := snapshotsync.BlobRetention{SnapshotDir: cfg.dirs.Snap, FromSlot: cfg.blobsFromSlot, ServeWindowSlots: math.MaxUint64}
+	r := snapshotsync.BlobRetention{SnapshotDir: cfg.dirs.Snap, ServeWindowSlots: math.MaxUint64}
 	if _, beaconCfg, _, err := clparams.GetConfigsByNetworkName(cfg.chainConfig.ChainName); err == nil {
 		r.ServeWindowSlots = beaconCfg.MinSlotsForBlobsSidecarsRequest() + beaconCfg.SlotsPerEpoch
 	}
@@ -298,11 +289,6 @@ func snapshotBlobRetention(cfg SnapshotsCfg) snapshotsync.BlobRetention {
 func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.RwTx, cfg SnapshotsCfg, logger log.Logger) (err error) {
 	if !s.CurrentSyncCycle.IsFirstCycle {
 		return nil
-	}
-
-	cstate := snapshotsync.NoCaplin
-	if cfg.caplin {
-		cstate = snapshotsync.AlsoCaplin
 	}
 
 	log.Info("[OtterSync] Starting Ottersync")
@@ -338,11 +324,9 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 		s.LogPrefix(),
 		"header-chain",
 		true, /*headerChain=*/
-		cfg.blobs,
-		cfg.caplinState,
+		cfg.caplinRetention,
 		snapshotBlobRetention(cfg),
 		cfg.prune,
-		cstate,
 		tx,
 		cfg.blockReader,
 		cfg.chainConfig,
@@ -390,11 +374,9 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 		s.LogPrefix(),
 		"snapshots",
 		false, /*headerChain=*/
-		cfg.blobs,
-		cfg.caplinState,
+		cfg.caplinRetention,
 		snapshotBlobRetention(cfg),
 		cfg.prune,
-		cstate,
 		tx,
 		cfg.blockReader,
 		cfg.chainConfig,

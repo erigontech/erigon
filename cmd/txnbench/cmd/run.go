@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,12 +29,9 @@ var runCmd = &cobra.Command{
 			rpcURL = defaultRPC
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-
 		client := rpcclient.New(rpcURL, 30*time.Second)
 
-		result, err := bench.RunBenchmark(ctx, client, name)
+		result, err := bench.RunBenchmark(cmd.Context(), client, name)
 		if err != nil {
 			return err
 		}

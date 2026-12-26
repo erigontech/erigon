@@ -201,7 +201,6 @@ func setupOfflineExec(emt *ExecModuleTester, batchSize datasize.ByteSize, badBlo
 		emt.BlockReader,
 		emt.cfg.Genesis,
 		emt.cfg.Sync,
-		false, /*experimentalBAL*/
 		exec.NewBlockReadAheader(),
 	)
 	if agg, ok := emt.DB.(dbstate.HasAgg); ok {

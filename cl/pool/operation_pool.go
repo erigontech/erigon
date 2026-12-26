@@ -27,8 +27,9 @@ const lifeSpan = 30 * time.Minute
 
 type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
-	recentlySeen sync.Map         // map from K to time.Time
+	recentlySeen map[K]time.Time
 	lastPruned   time.Time
+	mu           sync.Mutex
 }
 
 func NewOperationPool[K comparable, T any](capacity int, matricName string) *OperationPool[K, T] {
@@ -38,25 +39,43 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 	}
 	return &OperationPool[K, T]{
 		pool:         pool,
-		recentlySeen: sync.Map{},
+		recentlySeen: make(map[K]time.Time),
 	}
 }
 
-func (o *OperationPool[K, T]) Insert(k K, operation T) {
-	if _, ok := o.recentlySeen.Load(k); ok {
-		return
+// A key inserted within lifeSpan is skipped, even if the pool has dropped it since.
+func (o *OperationPool[K, T]) Insert(k K, operation T) (stored bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.insert(k, operation)
+}
+
+func (o *OperationPool[K, T]) insert(k K, operation T) (stored bool) {
+	if _, ok := o.recentlySeen[k]; ok {
+		return false
 	}
+	now := time.Now()
+	o.recentlySeen[k] = now
 	o.pool.Add(k, operation)
-	o.recentlySeen.Store(k, time.Now())
-	if time.Since(o.lastPruned) > lifeSpan {
-		o.recentlySeen.Range(func(k, v any) bool {
-			if time.Since(v.(time.Time)) > lifeSpan {
-				o.recentlySeen.Delete(k)
+	if o.lastPruned.IsZero() || now.Sub(o.lastPruned) > lifeSpan {
+		for seenKey, seenAt := range o.recentlySeen {
+			if now.Sub(seenAt) > lifeSpan {
+				delete(o.recentlySeen, seenKey)
 			}
-			return true
-		})
-		o.lastPruned = time.Now()
+		}
+		o.lastPruned = now
 	}
+	return true
+}
+
+func (o *OperationPool[K, T]) InsertAfterEviction(k K, operation T) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.pool.Contains(k) {
+		return false
+	}
+	delete(o.recentlySeen, k)
+	return o.insert(k, operation)
 }
 
 func (o *OperationPool[K, T]) DeleteIfExist(k K) (removed bool) {

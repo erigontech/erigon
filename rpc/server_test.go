@@ -93,7 +93,7 @@ func runTestScript(t *testing.T, file string, logger log.Logger) {
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	readbuf := bufio.NewReader(clientConn)
 	for line := range strings.SplitSeq(string(content), "\n") {
 		line = strings.TrimSpace(line)
@@ -222,4 +222,25 @@ func TestServerCancelCallsOnDisconnect(t *testing.T) {
 	<-svc.started
 	client.Close()
 	svc.awaitDone(t)
+}
+
+type closeCountingCodec struct {
+	ServerCodec
+	closes int
+}
+
+func (c *closeCountingCodec) Close() { c.closes++ }
+
+func TestServerStopClosesEveryCodec(t *testing.T) {
+	server := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, log.New(), 100)
+	codecs := []*closeCountingCodec{{}, {}, {}}
+	for _, c := range codecs {
+		server.codecs.Add(c)
+	}
+	server.Stop()
+	for i, c := range codecs {
+		if c.closes != 1 {
+			t.Errorf("codec %d closed %d times, want 1", i, c.closes)
+		}
+	}
 }

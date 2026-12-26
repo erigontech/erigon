@@ -233,11 +233,14 @@ message FrameReceipt {
 message BlockRequest {
   uint64 block_height = 2;
   types.H256 block_hash = 3;
+  bool txn_hashes_only = 4; // ask Block to send the txn hashes and the block size in place of the txns and senders
 }
 
 message BlockReply {
   bytes block_rlp = 1;
   bytes senders = 2;
+  bytes txn_hashes = 3;
+  uint64 size = 4;
 }
 
 message TxnLookupRequest {
@@ -311,6 +314,9 @@ message FrameValidationReply {
   repeated FrameCreationNonce creation_nonces = 8;
   // Only meaningful when valid is false; unspecified reasons are generic rejections.
   RejectionReason rejection_reason = 9;
+  reserved 10;
+  reserved "proxy_dependencies";
+  repeated FrameSignerDependency signers = 11;
 }
 
 message BlockForTxNumRequest {
@@ -347,4 +353,11 @@ message FrameCreationNonce {
   types.H160 address = 1;
   uint64 min_nonce = 2;
   uint64 max_nonce = 3;
+}
+
+message FrameSignerDependency {
+  types.H160 address = 1;
+  bool code_allowed = 2;
+  bool canonical = 3;
+  bool paymaster = 4;
 }

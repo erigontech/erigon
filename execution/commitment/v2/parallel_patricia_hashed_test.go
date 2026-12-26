@@ -25,10 +25,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -681,7 +681,7 @@ func findHashForNibbles(t testing.TB, key []byte, counterOff int, prefix []byte,
 	counter := seed*salt + 1
 	for range 1 << 26 {
 		binary.BigEndian.PutUint64(key[counterOff:counterOff+8], counter)
-		h := crypto.Keccak256(key)
+		h := keccak.Sum256(key)
 		ok := true
 		for j, n := range prefix {
 			hn := h[j>>1] >> 4
@@ -832,9 +832,9 @@ func sparseBatch2(keys [][]byte, modN int, deletes bool) (k2 [][]byte, u2 []comm
 	return k2, u2
 }
 
-func requireIncrementalEquiv(t *testing.T, k1 [][]byte, u1 []commitment.Update, k2 [][]byte, u2 []commitment.Update, workers int) {
+func requireIncrementalEquiv(t *testing.T, k1 [][]byte, u1 []commitment.Update, k2 [][]byte, u2 []commitment.Update, workers ...int) {
 	t.Helper()
-	requireAllEnginesParity(t, k1, u1, k2, u2, workers)
+	requireAllEnginesParity(t, k1, u1, k2, u2, workers...)
 }
 
 func reusedInstanceIncrementalRoot(t *testing.T, workers int, k1 [][]byte, u1 []commitment.Update, k2 [][]byte, u2 []commitment.Update) []byte {
@@ -931,18 +931,14 @@ func TestVerifyParallel_RandomStorageIncremental(t *testing.T) {
 	t.Parallel()
 	keys, upds := genRandomAccountsStorage(256)
 	k2, u2 := sparseBatch2(keys, 3, false)
-	for _, w := range []int{1, 2, 4, 8} {
-		requireIncrementalEquiv(t, keys, upds, k2, u2, w)
-	}
+	requireIncrementalEquiv(t, keys, upds, k2, u2, 1, 2, 4, 8)
 }
 
 func TestVerifyParallel_StorageIncrementalDeletes(t *testing.T) {
 	t.Parallel()
 	keys, upds := genRandomAccountsStorage(256)
 	k2, u2 := sparseBatch2(keys, 3, true)
-	for _, w := range []int{1, 2, 4, 8} {
-		requireIncrementalEquiv(t, keys, upds, k2, u2, w)
-	}
+	requireIncrementalEquiv(t, keys, upds, k2, u2, 1, 2, 4, 8)
 }
 
 // Regression marker for #20961: a follow-up block that carries only part of an

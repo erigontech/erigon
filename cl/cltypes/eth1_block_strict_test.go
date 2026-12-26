@@ -70,7 +70,7 @@ func TestEth1BlockTransactionLimitsChangeAtGloas(t *testing.T) {
 		wantError bool
 	}{
 		{version: clparams.DenebVersion, wantError: true},
-		{version: clparams.GloasVersion},
+		{version: clparams.GloasVersion, wantError: true},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
 			block := NewEth1Block(test.version, &clparams.MainnetBeaconConfig)
@@ -92,6 +92,21 @@ func TestEth1BlockTransactionLimitsChangeAtGloas(t *testing.T) {
 	}
 }
 
+func TestEth1BlockGloasTransactionsAtConfiguredLimit(t *testing.T) {
+	decoderCfg := clparams.MainnetBeaconConfig
+	decoderCfg.MaxTransactionsPerPayload = 2
+	block := NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+	block.Extra = solid.NewExtraData()
+	block.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}})
+	block.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	decoded := NewEth1Block(clparams.GloasVersion, &decoderCfg)
+	require.NoError(t, decoded.DecodeSSZStrict(encoded, int(clparams.GloasVersion)))
+	require.Len(t, decoded.Transactions.UnderlyngReference(), 2)
+}
+
 func withdrawalsOverPreGloasLimit(cfg *clparams.BeaconChainConfig) []*Withdrawal {
 	withdrawals := make([]*Withdrawal, cfg.MaxWithdrawalsPerPayload+1)
 	for i := range withdrawals {
@@ -100,48 +115,50 @@ func withdrawalsOverPreGloasLimit(cfg *clparams.BeaconChainConfig) []*Withdrawal
 	return withdrawals
 }
 
-func TestEth1BlockWithdrawalLimitsChangeAtGloas(t *testing.T) {
+func TestEth1BlockWithdrawalLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	withdrawals := withdrawalsOverPreGloasLimit(&cfg)
-	count := len(withdrawals)
-	for _, test := range []struct {
-		version   clparams.StateVersion
-		wantError bool
-	}{
-		{version: clparams.FuluVersion, wantError: true},
-		{version: clparams.GloasVersion},
-	} {
-		t.Run(test.version.String(), func(t *testing.T) {
-			block := NewEth1Block(test.version, &cfg)
-			block.Extra = solid.NewExtraData()
-			block.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
-			block.Withdrawals = solid.NewStaticListSSZFromList(withdrawals, count, 44)
-			encoded, err := block.EncodeSSZ(nil)
-			require.NoError(t, err)
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		for _, test := range []struct {
+			name        string
+			withdrawals []*Withdrawal
+			wantError   bool
+		}{
+			{name: "at limit", withdrawals: withdrawalsOverPreGloasLimit(&cfg)[:cfg.MaxWithdrawalsPerPayload]},
+			{name: "over limit", withdrawals: withdrawalsOverPreGloasLimit(&cfg), wantError: true},
+		} {
+			t.Run(version.String()+"/"+test.name, func(t *testing.T) {
+				count := len(test.withdrawals)
+				block := NewEth1Block(version, &cfg)
+				block.Extra = solid.NewExtraData()
+				block.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+				block.Withdrawals = solid.NewStaticListSSZFromList(test.withdrawals, count, 44)
+				encoded, err := block.EncodeSSZ(nil)
+				require.NoError(t, err)
 
-			decoded := NewEth1Block(test.version, &cfg)
-			err = decoded.DecodeSSZ(encoded, int(test.version))
-			if test.wantError {
-				require.ErrorContains(t, err, "list too big")
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, count, decoded.Withdrawals.Len())
+				decoded := NewEth1Block(version, &cfg)
+				err = decoded.DecodeSSZ(encoded, int(version))
+				if test.wantError {
+					require.ErrorContains(t, err, "list too big")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, count, decoded.Withdrawals.Len())
 
-			reencoded, err := decoded.EncodeSSZ(nil)
-			require.NoError(t, err)
-			require.Equal(t, encoded, reencoded)
+				reencoded, err := decoded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, encoded, reencoded)
 
-			want, err := block.HashSSZ()
-			require.NoError(t, err)
-			got, err := decoded.HashSSZ()
-			require.NoError(t, err)
-			require.Equal(t, want, got)
-		})
+				want, err := block.HashSSZ()
+				require.NoError(t, err)
+				got, err := decoded.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			})
+		}
 	}
 }
 
-func TestEth1BlockJSONAcceptsGloasWithdrawalsOverPreGloasLimit(t *testing.T) {
+func TestEth1BlockJSONRejectsGloasWithdrawalsOverLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	withdrawals := withdrawalsOverPreGloasLimit(&cfg)
 	count := len(withdrawals)
@@ -153,6 +170,5 @@ func TestEth1BlockJSONAcceptsGloasWithdrawalsOverPreGloasLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	decoded := NewEth1Block(clparams.GloasVersion, &cfg)
-	require.NoError(t, decoded.UnmarshalJSON(encoded))
-	require.Equal(t, count, decoded.Withdrawals.Len())
+	require.Error(t, decoded.UnmarshalJSON(encoded))
 }

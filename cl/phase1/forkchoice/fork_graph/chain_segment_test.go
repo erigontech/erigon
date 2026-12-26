@@ -142,6 +142,19 @@ func TestAddChainSegmentPublishesImportArtifacts(t *testing.T) {
 	}
 }
 
+func TestRangeRetainedBlocksPassesTheBlockRoot(t *testing.T) {
+	g, blocks := newLightClientGraph(t)
+	_, result, err := g.AddChainSegment(blocks[0], true)
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	blockRoot, err := blocks[0].Block.HashSSZ()
+	require.NoError(t, err)
+
+	retained := make(map[common.Hash]*cltypes.BeaconBlock)
+	g.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) { retained[root] = block })
+	require.Same(t, blocks[0].Block, retained[blockRoot])
+}
+
 // An invalid block leaves no light-client update behind: its sync aggregate was never verified.
 func TestAddChainSegmentInvalidBlockLeavesNoLightClientUpdate(t *testing.T) {
 	g, blocks := newLightClientGraph(t)

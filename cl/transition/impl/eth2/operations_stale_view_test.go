@@ -35,12 +35,15 @@ func (d detachedViews) ValidatorForValidatorIndex(i int) (solid.ValidatorView, e
 	return v.Clone().View(), err
 }
 
-func electraStateWith(t *testing.T, cfg *clparams.BeaconChainConfig, vals ...solid.Validator) *state.CachingBeaconState {
+func electraStateWith(t testing.TB, cfg *clparams.BeaconChainConfig, vals ...solid.Validator) *state.CachingBeaconState {
 	t.Helper()
 	s := state.New(cfg)
 	s.SetVersion(clparams.ElectraVersion)
 	for _, v := range vals {
 		require.NoError(t, s.AddValidator(v, 40_000_000_000))
+		s.AddPreviousEpochParticipationFlags(0)
+		s.AddCurrentEpochParticipationFlags(0)
+		s.AddInactivityScore(0)
 	}
 	require.NoError(t, s.SetSlot(cfg.SlotsPerEpoch*(cfg.ShardCommitteePeriod+10)))
 	require.NoError(t, s.InitBeaconState())

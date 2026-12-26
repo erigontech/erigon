@@ -52,6 +52,7 @@ func NewEthApiConfig(cfg *httpcfg.HttpCfg) *rpccfg.EthApiConfig {
 		SubscribeLogsChannelSize:    cfg.WebsocketSubscribeLogsChannelSize,
 		RpcTxSyncDefaultTimeout:     cfg.RpcTxSyncDefaultTimeout,
 		RpcTxSyncMaxTimeout:         cfg.RpcTxSyncMaxTimeout,
+		GasPriceOracle:              cfg.GasPriceOracle,
 	}
 }
 
@@ -98,6 +99,7 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 	netImpl := NewNetAPIImpl(eth)
 	debugImpl := NewPrivateDebugAPI(base, db, eth, NewDebugApiConfig(cfg))
 	debugImpl.witnessCache = witnessCache
+	debugImpl.txPool = txPool
 	traceImpl := NewTraceAPI(base, db, NewTraceApiConfig(cfg))
 	web3Impl := NewWeb3APIImpl(eth)
 	adminImpl := NewAdminAPI(eth)
@@ -163,7 +165,7 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 			list = append(list, rpc.API{
 				Namespace: "trace",
 				Public:    true,
-				Service:   TraceAPI(traceImpl),
+				Service:   traceRPC{traceImpl},
 				Version:   "1.0",
 			})
 		case "db": /* Deprecated */

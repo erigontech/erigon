@@ -39,8 +39,6 @@ var globalSubscriptionId atomic.Uint64
 
 func generateSubscriptionID() SubscriptionID {
 	id := [16]byte{}
-	sb := new(strings.Builder)
-	hex := hex.NewEncoder(sb)
 	binary.LittleEndian.PutUint64(id[:], globalSubscriptionId.Add(1))
 	// try 4 times to generate an id
 	for range 4 {
@@ -50,6 +48,7 @@ func generateSubscriptionID() SubscriptionID {
 		}
 	}
 	// if the computer has no functioning secure rand source, it will just use the incrementing number
-	hex.Write(id[:]) //nolint:errcheck
-	return SubscriptionID(sb.String())
+	// The filter methods return the ID as a quantity, which has no leading zeros.
+	// The counter is never 0, so the trimmed ID is never empty.
+	return SubscriptionID(strings.TrimLeft(hex.EncodeToString(id[:]), "0"))
 }

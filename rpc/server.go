@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -36,19 +36,6 @@ import (
 const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
-
-// CodecOption specifies which type of messages a codec supports.
-//
-// Deprecated: this option is no longer honored by Server.
-type CodecOption int
-
-const (
-	// OptionMethodInvocation is an indication that the codec supports RPC method calls
-	OptionMethodInvocation CodecOption = 1 << iota
-
-	// OptionSubscriptions is an indication that the codec supports RPC notifications
-	OptionSubscriptions = 1 << iota // support pub sub
-)
 
 // Server is an RPC server.
 type Server struct {
@@ -67,6 +54,9 @@ type Server struct {
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
+	bodyLimit           int64
+	trustContentLength  bool
+	bodyBuf             *bodyBuffer
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -79,6 +69,7 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
+		bodyLimit:         MaxRequestContentLength,
 	}
 	server.run.Store(true)
 	// Register the default service providing meta information about the RPC service such
@@ -98,6 +89,53 @@ func (s *Server) SetAllowList(allowList AllowList) {
 // SetBatchLimit sets limit of number of requests in a batch
 func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
+}
+
+// SetBodyLimit sets the largest HTTP request body this server reads.
+func (s *Server) SetBodyLimit(limit int64) {
+	s.bodyLimit = limit
+}
+
+// SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
+// the bytes arrive. Use it only where the peer is authenticated before ServeHTTP.
+func (s *Server) SetTrustContentLength(trust bool) {
+	s.trustContentLength = trust
+}
+
+// SetReuseBodyBuffer keeps the largest HTTP request body buffer for later requests, for as long
+// as the Server is reachable. Use it only where no method keeps a slice of its params after it
+// returns.
+func (s *Server) SetReuseBodyBuffer() {
+	s.bodyBuf = &bodyBuffer{}
+}
+
+// bodyBuffer holds the largest request body buffer given back between requests, so a small
+// request served alongside a large one does not displace it. A nil bodyBuffer holds nothing.
+type bodyBuffer struct{ p atomic.Pointer[[]byte] }
+
+func (b *bodyBuffer) take() []byte {
+	if b == nil {
+		return nil
+	}
+	if p := b.p.Swap(nil); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (b *bodyBuffer) put(buf []byte) {
+	if b == nil {
+		return
+	}
+	for {
+		old := b.p.Load()
+		if old != nil && cap(*old) >= cap(buf) {
+			return
+		}
+		if b.p.CompareAndSwap(old, &buf) {
+			return
+		}
+	}
 }
 
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
@@ -123,16 +161,14 @@ func (s *Server) RegisterAPI(api API) error {
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
-//
-// Note that codec options are no longer supported.
-func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
-	s.ServeCodecWithContext(context.Background(), codec, options)
+func (s *Server) ServeCodec(codec ServerCodec) {
+	s.ServeCodecWithContext(context.Background(), codec)
 }
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
 // kv.WithNonBlockingAcquire) propagate to every method call on the connection.
-func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec, options CodecOption) {
+func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
 	// Check run only after Add: a Stop that misses the codec in its close pass
@@ -187,7 +223,7 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 
 	reqs, batch, err := codec.ReadBatch(s.batchLimit)
 	if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
-		h.handleBatchTooLarge(tooLarge, nil)
+		h.handleBatchTooLarge(tooLarge, codec.takeRelease())
 		return nil
 	}
 	if err != nil {
@@ -200,23 +236,23 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 		}
 		return errorMessage(&invalidMessageError{"parse error"})
 	}
+	release := codec.takeRelease()
 	if batch {
-		h.handleBatch(reqs, nil)
+		h.handleBatch(reqs, release)
 	} else {
-		h.handleMsg(reqs[0], stream, nil)
+		h.handleMsg(reqs[0], stream, release)
 	}
 	return nil
 }
 
-// Stop stops reading new requests, waits for stopPendingRequestTimeout to allow pending
-// requests to finish, then closes all codecs which will cancel pending requests and
+// Stop stops reading new requests and closes all codecs, which cancels pending requests and
 // subscriptions.
 func (s *Server) Stop() {
 	if s.run.CompareAndSwap(true, false) {
 		s.logger.Info("RPC server shutting down")
 		s.codecs.Each(func(c ServerCodec) bool {
 			c.Close()
-			return true
+			return false
 		})
 	}
 }

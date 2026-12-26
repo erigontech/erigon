@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/diagnostics/metrics"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -46,7 +47,7 @@ type CacheValidationResult struct {
 }
 
 type Cache interface {
-	// View - returns CacheView consistent with given kv.Tx
+	// View uses tx as its database snapshot. A cache may overlay newer announcements.
 	View(ctx context.Context, tx kv.TemporalTx) (CacheView, error)
 	OnNewBlock(sc *remoteproto.StateChangeBatch)
 	Len() int
@@ -54,7 +55,8 @@ type Cache interface {
 }
 type CacheView interface {
 	Get(k []byte) ([]byte, error)
-	GetCode(k []byte) ([]byte, error)
+	// GetCode reads the bytecode at a 20-byte account address.
+	GetCode(address []byte) ([]byte, error)
 }
 
 // Coherent works on top of a database transaction and the pair Coherent+ReadTransaction must
@@ -137,8 +139,8 @@ func (c *CoherentView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err er
 	return nil, false, nil
 }
 
-func (c *CoherentView) GetCode(k []byte) ([]byte, error) {
-	return c.cache.GetCode(k, c.tx, c.stateVersionID)
+func (c *CoherentView) GetCode(address []byte) ([]byte, error) {
+	return c.cache.GetCode(address, c.tx, c.stateVersionID)
 }
 
 var (
@@ -280,8 +282,10 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 				addr := gointerfaces.ConvertH160toAddress(change.Address)
 				if change.Action == remoteproto.Action_UPSERT_CODE {
 					c.add(addr[:], change.Data, r, id)
+				} else {
+					// A code-only change carries no account record with the new hash.
+					c.evictKey(addr[:], r)
 				}
-				c.evictCodeAtAddress(addr[:], r)
 				hash := crypto.Keccak256Hash(change.Code)
 				c.addCode(hash[:], change.Code, r, id)
 			case remoteproto.Action_REMOVE:
@@ -289,7 +293,6 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 				// WithStorage controls how the cache handles individual slot notifications.
 				// Reads can cache slots even when it is off, so evict every slot for this address.
 				c.evictStorage(addr[:], r)
-				c.evictCodeAtAddress(addr[:], r)
 				c.add(addr[:], nil, r, id)
 			case remoteproto.Action_STORAGE:
 				// skip, will check later
@@ -396,42 +399,48 @@ func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err err
 	return v, nil
 }
 
-func (c *Coherent) GetCode(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
-	it, r, err := c.getFromCache(k, id, kv.CodeDomain)
+// GetCode uses the account's code hash to look up cached bytecode and its address to read the database.
+func (c *Coherent) GetCode(address []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	account, err := c.Get(address, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	codeHash := accounts.DeserialiseV3CodeHash(account)
+	if codeHash == nil {
+		return nil, nil
+	}
+	it, r, err := c.getFromCache(codeHash, id, kv.CodeDomain)
 	if err != nil {
 		return nil, err
 	}
 
 	if it != nil {
-		//fmt.Printf("from cache:  %#x,%x\n", k, it.(*Element).V)
 		c.codeHits.Inc()
 		return it.V, nil
 	}
 	c.codeMiss.Inc()
 
-	v, _, err = tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
-	if err != nil {
+	v, _, err = tx.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
+	if err != nil || len(v) == 0 {
 		return nil, err
 	}
-	//fmt.Printf("from db: %#x,%x\n", k, v)
+	hash := crypto.Keccak256Hash(v)
+	if !bytes.Equal(hash[:], codeHash) {
+		return nil, fmt.Errorf("code at %x does not match account code hash %x", address, codeHash)
+	}
 
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	v = c.addCode(bytes.Clone(k), bytes.Clone(v), r, id).V
+	v = c.addCode(bytes.Clone(codeHash), bytes.Clone(v), r, id).V
 	return v, nil
 }
 
 func (c *Coherent) evictKey(k []byte, r *CoherentRoot) {
 	if e, ok := r.cache.Delete(&Element{K: k}); ok {
 		c.stateEvict.Remove(e)
-	}
-}
-
-// Notifications cache bytecode by hash. Reads cache it by address, where a
-// previous lookup can hold old bytecode or a cached absence.
-func (c *Coherent) evictCodeAtAddress(address []byte, r *CoherentRoot) {
-	if e, ok := r.codeCache.Delete(&Element{K: address}); ok {
-		c.codeEvict.Remove(e)
 	}
 }
 
@@ -501,6 +510,8 @@ func (c *Coherent) addCode(k, v []byte, r *CoherentRoot, id uint64) *Element {
 	return it
 }
 
+// ValidateCurrentRoot checks cached entries against the database. For bytecode
+// cached by hash, it checks that the bytes hash to the cache key.
 func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*CacheValidationResult, error) {
 	result := &CacheValidationResult{
 		Enabled:          true,
@@ -521,8 +532,8 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	result.LatestStateID = stateID
 
-	// if the latest view id in the cache is not the same as the tx or one below it
-	// then the cache will be a new one for the next call so return early
+	// Comparing an older cache root with a newer database snapshot can report
+	// false mismatches and cause valid cache entries to be cleared.
 	if stateID > c.latestStateVersionID {
 		result.LatestStateBehind = true
 		return result, nil
@@ -555,13 +566,19 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 				break
 			}
 
-			// check the db
-			inDb, _, err := tx.GetLatest(domainOf(val.K), val.K, kv.GetLatestOptions{})
-			if err != nil {
-				return false, keys, err
+			domain := domainOf(val.K)
+			var matches bool
+			if domain == kv.CodeDomain {
+				hash := crypto.Keccak256Hash(val.V)
+				matches = bytes.Equal(val.K, hash[:])
+			} else {
+				inDb, _, err := tx.GetLatest(domain, val.K, kv.GetLatestOptions{})
+				if err != nil {
+					return false, keys, err
+				}
+				matches = bytes.Equal(inDb, val.V)
 			}
-
-			if !bytes.Equal(inDb, val.V) {
+			if !matches {
 				keys = append(keys, val.K)
 				clearCache = true
 			}

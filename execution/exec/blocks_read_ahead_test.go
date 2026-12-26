@@ -1059,7 +1059,7 @@ func TestStartSendersRecovery(t *testing.T) {
 	}
 	blockHash := common.HexToHash("0x01")
 	bra := NewBlockReadAheader()
-	bra.AddSendersRecovery(blockHash, StartSendersRecovery(context.Background(), signer, txns))
+	bra.AddSendersRecovery(blockHash, StartSendersRecovery(context.Background(), nil, signer, txns))
 
 	r, ok := bra.TakeSendersRecovery(blockHash)
 	require.True(t, ok)
@@ -1068,6 +1068,19 @@ func TestStartSendersRecovery(t *testing.T) {
 	require.Equal(t, want, senders)
 	_, ok = bra.TakeSendersRecovery(blockHash)
 	require.False(t, ok, "a taken recovery is not kept as a second copy of the senders")
+}
+
+func TestSendersRecoveryIgnoresPresetSender(t *testing.T) {
+	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	txn, err := types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}, *signer, key)
+	require.NoError(t, err)
+	txn.SetSender(accounts.InternAddress(common.Address{19: 1}))
+
+	senders, err := StartSendersRecovery(context.Background(), types.NewSenderCache(), signer, types.Transactions{txn}).Wait(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []accounts.Address{accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))}, senders, "a sender set on a payload tx is not trusted")
 }
 
 func TestSendersRecoveryMissingOrInvalid(t *testing.T) {
@@ -1080,7 +1093,7 @@ func TestSendersRecoveryMissingOrInvalid(t *testing.T) {
 	signed, err := types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}, *signer, key)
 	require.NoError(t, err)
 	unsigned := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 1, GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}
-	r := StartSendersRecovery(context.Background(), signer, types.Transactions{signed, unsigned})
+	r := StartSendersRecovery(context.Background(), nil, signer, types.Transactions{signed, unsigned})
 	_, err = r.Wait(context.Background())
 	require.ErrorIs(t, err, rules.ErrInvalidBlock)
 	require.Equal(t, 1, r.FailedTx())
@@ -1098,7 +1111,7 @@ func TestStartSendersRecoveryCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	r := StartSendersRecovery(ctx, signer, types.Transactions{txn})
+	r := StartSendersRecovery(ctx, nil, signer, types.Transactions{txn})
 	_, err = r.Wait(context.Background())
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, -1, r.FailedTx())

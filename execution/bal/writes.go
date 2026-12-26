@@ -70,8 +70,6 @@ func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, 
 			})
 		}
 		if code, ok := changedIn(accountChanges.CodeChanges, afterTxIndex, maxTxIndex); ok {
-			// Emit CodeHashPath alongside CodePath so codeHash is single-sourced from
-			// the bytecode on every path; the BAL carries only the bytecode.
 			c := accounts.NewCode(code.Bytecode)
 			writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{
 				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodePath}, Val: c,

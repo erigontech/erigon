@@ -147,3 +147,48 @@ func TestFrameReceiptDecodeReuse(t *testing.T) {
 		}
 	}
 }
+
+// The storage encoding of a frame receipt must keep the layout decodeFrameStorage reads.
+func TestFrameReceiptForStorageMatchesStoredLayout(t *testing.T) {
+	t.Parallel()
+	payer := common.HexToAddress("0x1234")
+	log := &Log{Address: payer, Topics: []common.Hash{{1}, {2}}, Data: bytes.Repeat([]byte{3}, 56)}
+	cases := []*Receipt{
+		{Type: FrameTxType, Payer: &payer},
+		{Type: FrameTxType, Payer: &payer, FrameReceipts: []FrameReceipt{{}}},
+		{
+			Type: FrameTxType, CumulativeGasUsed: 12_000, Payer: &payer, FirstLogIndexWithinBlock: 7, TransactionIndex: 3, GasUsed: 9_000,
+			FrameReceipts: []FrameReceipt{
+				{Status: 1, GasUsed: mdgas.MdGas{Execution: 100, State: 200}, Logs: Logs{log, log}},
+				{Status: 0, Logs: Logs{}},
+				{Status: 1, GasUsed: mdgas.MdGas{Execution: 1 << 40}},
+			},
+		},
+	}
+	for i, r := range cases {
+		var got bytes.Buffer
+		require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got), "case %d", i)
+		want, err := rlp.EncodeToBytes([]any{r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts, r.FirstLogIndexWithinBlock, r.TransactionIndex, r.GasUsed})
+		require.NoError(t, err)
+		require.Equal(t, want, got.Bytes(), "case %d", i)
+		var decoded ReceiptForStorage
+		require.NoError(t, rlp.DecodeBytes(got.Bytes(), &decoded), "case %d", i)
+		require.Equal(t, r.Payer, decoded.Payer, "case %d", i)
+		require.Equal(t, len(r.FrameReceipts), len(decoded.FrameReceipts), "case %d", i)
+	}
+}
+
+func TestFrameReceiptForStorageEncodeDoesNotAllocate(t *testing.T) {
+	payer := common.HexToAddress("0x1234")
+	logs := Logs{{Address: payer, Topics: []common.Hash{{1}}, Data: []byte{2}}}
+	r := &ReceiptForStorage{Type: FrameTxType, Payer: &payer, FrameReceipts: []FrameReceipt{{Status: 1, Logs: logs}, {Logs: logs}}}
+	var buf bytes.Buffer
+	buf.Grow(1024)
+	allocs := testing.AllocsPerRun(100, func() {
+		buf.Reset()
+		if err := r.EncodeRLP(&buf); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
+}

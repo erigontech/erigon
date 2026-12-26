@@ -18,11 +18,13 @@ package forkchoice
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -559,6 +562,8 @@ func TestBlockConflictingWithPendingPromotedFinalityIsRejected(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrNotFinalizedDescendant)
 			requireBlockNotAdded(t, f, block)
+			_, recorded := f.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
+			require.False(t, recorded)
 		})
 	}
 }
@@ -600,4 +605,124 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 	f.advanceTime(tickMs(f))
 
 	requireSameCheckpoints(t, serial, f)
+}
+
+func TestGloasEmptyBlockInvalidationFollowsOwnBidParentHash(t *testing.T) {
+	store, _, _ := newForkNodesTestStore(t)
+	store.beaconCfg.GloasForkEpoch = 0
+	store.beaconCfg.InitializeForkSchedule()
+	parentRoot, childRoot := common.Hash{1}, common.Hash{2}
+	parentPayloadHash, emptyParentHash := common.Hash{0xa1}, common.Hash{0xa2}
+	store.eth2Roots.Add(parentRoot, parentPayloadHash)
+	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	child.Block.ParentRoot = parentRoot
+	child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = emptyParentHash
+	store.mu.Lock()
+	store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
+	store.mu.Unlock()
+
+	store.invalidatedExecutionPayloads.Store(parentPayloadHash, nil)
+	require.False(t, store.payloadExecutionHashInvalidated(childRoot))
+
+	store.invalidatedExecutionPayloads.Store(emptyParentHash, nil)
+	status, ok := store.GetRecentExecutionPayloadStatusByRoot(childRoot)
+	require.True(t, ok)
+	require.True(t, status == execution_client.PayloadStatusInvalidated)
+}
+
+func TestGloasBlockWithoutBidKeepsParentExecutionHash(t *testing.T) {
+	bids := map[string]*cltypes.SignedExecutionPayloadBid{
+		"nil bid":         nil,
+		"bid without msg": {},
+	}
+	for name, bid := range bids {
+		t.Run(name, func(t *testing.T) {
+			store, _, _ := newForkNodesTestStore(t)
+			store.beaconCfg.GloasForkEpoch = 0
+			store.beaconCfg.InitializeForkSchedule()
+			parentRoot, childRoot := common.Hash{1}, common.Hash{2}
+			parentPayloadHash := common.Hash{0xa1}
+			store.eth2Roots.Add(parentRoot, parentPayloadHash)
+
+			child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+			child.Block.ParentRoot = parentRoot
+			child.Block.Body.SignedExecutionPayloadBid = bid
+
+			store.mu.Lock()
+			store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
+			store.mu.Unlock()
+
+			require.Equal(t, parentPayloadHash, store.GetEth1Hash(childRoot))
+		})
+	}
+}
+
+func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBlock(t *testing.T) {
+	cases := map[string]struct {
+		status       execution_client.PayloadStatus
+		err          error
+		badSignature bool
+	}{
+		"validated": {status: execution_client.PayloadStatusValidated},
+		"invalid":   {status: execution_client.PayloadStatusInvalidated, err: errors.New("invalid payload")},
+		"no status": {status: execution_client.PayloadStatusNone, err: errors.New("EL unavailable")},
+		"bad signature": {
+			status:       execution_client.PayloadStatusValidated,
+			badSignature: true,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			block := blocks[0]
+			if c.badSignature {
+				block.Signature[0] ^= 0xff
+			}
+			store := newBlockTestStore(t, anchor)
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().
+				NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(c.status, c.err).MinTimes(1)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+
+			err := store.OnBlock(t.Context(), block, true, true, false)
+
+			payload := block.Block.Body.ExecutionPayload
+			gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+			if c.err != nil || c.badSignature {
+				require.Error(t, err)
+				if c.badSignature {
+					require.ErrorIs(t, err, eth2.ErrInvalidBlockSignature)
+				}
+				require.False(t, ok)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, payload.GasLimit, gasLimit)
+		})
+	}
+}
+
+func TestOnBlockRecordsGossipPayloadGasLimitForPreValidatedBlock(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	block := blocks[0]
+	store := newBlockTestStore(t, anchor)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().
+		NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusValidated, nil).MinTimes(1)
+	store.engine = engine
+	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+	payload := block.Block.Body.ExecutionPayload
+
+	require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+	_, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	require.False(t, ok)
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	require.True(t, ok)
+	require.Equal(t, payload.GasLimit, gasLimit)
 }

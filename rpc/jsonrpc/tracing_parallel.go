@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -59,15 +60,19 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			if err != nil {
 				return err
 			}
-			ibs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum))
-			defer ibs.Close()
-			api.shareCodeByHash(ibs)
-			ibs.ResumeLogIndexAt(firstLogIndex)
-			ibs.SetTxContext(blockCtx.BlockNumber, txnIndex)
+			ts := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum)).WithTxContext(blockCtx.BlockNumber, txnIndex)
+			defer ts.Close()
+			api.shareCodeByHash(ts)
+			ts.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
 
 			s := jsonstream.Get(&outs[txnIndex])
 			defer jsonstream.Put(s)
-			usages[txnIndex] = api.writeTxnTrace(ctx, s, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, nil)
+			usages[txnIndex], err = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
+			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
+			// say so, so it is not written.
+			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {
+				return err
+			}
 			if err := s.Flush(); err != nil {
 				return err
 			}

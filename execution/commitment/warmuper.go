@@ -124,6 +124,10 @@ func (w *Warmuper) Start() {
 					if !ok {
 						return nil
 					}
+					if err := w.ctx.Err(); err != nil {
+						w.releaseGen(item.gen)
+						return err
+					}
 					w.warmupKey(trieCtx, item.hashedKey, item.startDepth)
 					w.keysProcessed.Add(1)
 					w.releaseGen(item.gen)
@@ -140,6 +144,32 @@ func (w *Warmuper) Start() {
 		w.mu.Unlock()
 		return nil
 	})
+}
+
+type leafPrefetcher interface {
+	PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte)
+}
+
+func cellPlainKeys(data []byte, pos int, fields branch.CellFields) (accountAddr, storageAddr []byte) {
+	for f := branch.FieldExtension; f <= branch.FieldStateHash; f <<= 1 {
+		if fields&f == 0 {
+			continue
+		}
+		l, n := binary.Uvarint(data[pos:])
+		if n <= 0 || uint64(len(data)-pos-n) < l {
+			return nil, nil
+		}
+		pos += n
+		v := data[pos : pos+int(l)]
+		pos += int(l)
+		switch f {
+		case branch.FieldAccountAddr:
+			accountAddr = v
+		case branch.FieldStorageAddr:
+			storageAddr = v
+		}
+	}
+	return accountAddr, storageAddr
 }
 
 func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDepth int) {
@@ -195,6 +225,9 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 		extLen := 0
 		if fields&branch.FieldExtension != 0 {
 			if l, n := binary.Uvarint(branchData[pos:]); n > 0 {
+				if l > uint64(len(hashedKey)) {
+					break
+				}
 				extLen = int(l)
 			}
 		}
@@ -202,6 +235,10 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 		case fields&(branch.FieldAccountAddr|branch.FieldStorageAddr|branch.FieldHash) == branch.FieldAccountAddr|branch.FieldHash && depth < 64 && len(hashedKey) > 64:
 			depth = 64 + extLen
 		case fields&(branch.FieldAccountAddr|branch.FieldStorageAddr) != 0:
+			if lp, ok := trieCtx.(leafPrefetcher); ok {
+				acc, stor := cellPlainKeys(branchData, pos, fields)
+				lp.PrefetchLeaf(hashedKey, acc, stor)
+			}
 			return
 		default:
 			depth += 1 + extLen

@@ -612,7 +612,7 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 			return nil, nil, nil, fmt.Errorf("merge %s FileExist err [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
 		if exists {
-			valuesIn.existence, err = dt.d.openExistenceFilter(bloomIndexPath)
+			valuesIn.existence, err = dt.d.openExistenceFilter(bloomIndexPath, fromStep)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("merge %s existence [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 			}
@@ -781,6 +781,9 @@ func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem
 func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r HistoryRanges, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
 	if !r.any() {
 		return nil, nil, nil
+	}
+	if r.history.needMerge && !r.index.needMerge {
+		r.index = r.history
 	}
 	var indexIn, historyIn *FilesItem
 	var comp *seg.Compressor

@@ -125,11 +125,11 @@ type forkGraphDisk struct {
 	fs      afero.Fs
 	blocks  sync.Map // set of blocks (block root -> block)
 	headers sync.Map // set of headers
-	// badBlocks maps an invalid block root to the slot it was seen at, so Prune
+	// badBlocks maps an invalid block root to a badBlock with the slot it was seen at, so Prune
 	// can drop it: an invalid block is deleted from blocks before its root is
 	// recorded here, so the block-keyed pruning below never reaches it. Roots
 	// marked with no header to take a slot from are stored as slotUnknown.
-	badBlocks           sync.Map // common.Hash -> uint64 slot
+	badBlocks           sync.Map // common.Hash -> badBlock
 	unavailablePayloads sync.Map
 	acceptedPayloads    sync.Map
 	childrenMu          sync.RWMutex
@@ -274,6 +274,15 @@ func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.C
 	f.nextEpochState = state
 }
 
+func (f *forkGraphDisk) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	f.addPruneMu.Lock()
+	defer f.addPruneMu.Unlock()
+	if f.nextEpochState == nil || f.nextEpochParentRoot != parentRoot || f.nextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.nextEpochState)
+}
+
 func recordNextEpochStateOutcome(outcome string, slot uint64) {
 	nextEpochStateOutcomes.WithLabelValues(outcome).Inc()
 	log.Debug("Precomputed epoch state", "outcome", outcome, "slot", slot)
@@ -343,12 +352,12 @@ func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBl
 	return block, true
 }
 
-func (f *forkGraphDisk) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
+func (f *forkGraphDisk) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
 	lowest := f.lowestAvailableBlock.Load()
-	f.blocks.Range(func(_, value any) bool {
+	f.blocks.Range(func(key, value any) bool {
 		block := value.(*cltypes.SignedBeaconBlock).Block
 		if !isBelowPrunedBoundary(block.Slot, lowest) {
-			visit(block)
+			visit(key.(common.Hash), block)
 		}
 		return true
 	})
@@ -640,12 +649,27 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	if header, ok := f.GetHeader(blockRoot); ok {
 		slot = header.Slot
 	}
-	f.badBlocks.Store(blockRoot, slot)
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot)})
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	_, invalid := f.badBlocks.Load(blockRoot)
 	return invalid
+}
+
+func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
+	bad, ok := f.badBlocks.Load(blockRoot)
+	return ok && bad.(badBlock).failedTransition
+}
+
+// IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
+// (a bad block with an unknown slot is only ever stored for an invalidated payload).
+func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {
+	if bad, ok := f.badBlocks.Load(blockRoot); ok && bad.(badBlock).slot == slotUnknown {
+		return true
+	}
+	verified, _ := f.PayloadAccepted(blockRoot)
+	return verified
 }
 
 func (f *forkGraphDisk) MarkPayloadUnavailable(blockRoot common.Hash) {
@@ -704,9 +728,16 @@ func (f *forkGraphDisk) WithRetainedBlock(blockRoot common.Hash, fn func(func(co
 	return true
 }
 
-func (f *forkGraphDisk) hasBeaconState(blockRoot common.Hash) bool {
+func (f *forkGraphDisk) HasBeaconStateOnDisk(blockRoot common.Hash) bool {
 	exists, err := afero.Exists(f.fs, getBeaconStateFilename(blockRoot))
 	return err == nil && exists
+}
+
+type badBlock struct {
+	slot uint64
+	// failedTransition is false for a block that is bad only because the EL rejected its payload, or because it is below
+	// the anchor or the pruned boundary.
+	failedTransition bool
 }
 
 // slotUnknown marks a bad block with no header to take a slot from, so no prune
@@ -718,7 +749,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	defer f.pruneMu.Unlock()
 
 	f.badBlocks.Range(func(key, value any) bool {
-		if value.(uint64) < pruneSlot {
+		if value.(badBlock).slot < pruneSlot {
 			f.badBlocks.Delete(key)
 		}
 		return true
@@ -727,7 +758,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	f.blocks.Range(func(key, value any) bool {
 		hash := key.(common.Hash)
 		signedBlock := value.(*cltypes.SignedBeaconBlock)
-		if f.hasBeaconState(hash) && highestStoredBeaconStateSlot < signedBlock.Block.Slot {
+		if f.HasBeaconStateOnDisk(hash) && highestStoredBeaconStateSlot < signedBlock.Block.Slot {
 			highestStoredBeaconStateSlot = signedBlock.Block.Slot
 		}
 		return true

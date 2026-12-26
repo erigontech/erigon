@@ -274,20 +274,28 @@ func (b *CachingBeaconState) UpgradeToFulu() error {
 	// Update the state root cache
 	b.SetVersion(clparams.FuluVersion)
 
-	// initialize the proposer lookahead
-	lookahead := solid.NewUint64VectorSSZ(int((b.BeaconConfig().MinSeedLookahead + 1) * b.BeaconConfig().SlotsPerEpoch))
-	for i := 0; i < int(b.BeaconConfig().MinSeedLookahead+1); i++ {
+	if err := b.InitProposerLookahead(epoch); err != nil {
+		return err
+	}
+
+	log.Debug("Upgrade to Fulu complete")
+	return nil
+}
+
+// InitProposerLookahead sets proposer_lookahead for epoch and the following MinSeedLookahead epochs.
+func (b *CachingBeaconState) InitProposerLookahead(epoch uint64) error {
+	cfg := b.BeaconConfig()
+	lookahead := solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch))
+	for i := 0; i < int(cfg.MinSeedLookahead+1); i++ {
 		proposerIndices, err := b.GetBeaconProposerIndices(epoch + uint64(i))
 		if err != nil {
 			return err
 		}
 		for j := range proposerIndices {
-			lookahead.Set(i*int(b.BeaconConfig().SlotsPerEpoch)+j, proposerIndices[j])
+			lookahead.Set(i*int(cfg.SlotsPerEpoch)+j, proposerIndices[j])
 		}
 	}
 	b.SetProposerLookahead(lookahead)
-
-	log.Debug("Upgrade to Fulu complete")
 	return nil
 }
 
@@ -380,6 +388,30 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 	return nil
 }
 
+func (b *CachingBeaconState) UpgradeToHeze() error {
+	b.previousStateRoot = common.Hash{}
+	epoch := Epoch(b.BeaconState)
+	cfg := b.BeaconConfig()
+
+	forkData := b.Fork()
+	forkData.Epoch = epoch
+	forkData.PreviousVersion = forkData.CurrentVersion
+	forkData.CurrentVersion = utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))
+	b.SetFork(forkData)
+
+	b.SetEth1Data(&cltypes.Eth1Data{})
+	b.ResetEth1DataVotes()
+	b.SetEth1DepositIndex(0)
+	b.SetDepositRequestsStartIndex(0)
+	b.SetValidatorPQRegistrations(solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit))
+	b.SetBuilderPQRegistrations(solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit))
+
+	b.SetVersion(clparams.HezeVersion)
+
+	log.Debug("Upgrade to Heze complete")
+	return nil
+}
+
 // onboardBuildersFromPendingDeposits applies deposits with builder credentials in queue order.
 // If the pubkey is still unregistered as a builder, keep the deposit for a validator
 // that already exists or has an earlier valid deposit in the pending queue.
@@ -401,7 +433,7 @@ func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 			return err
 		}
 		if !IsBuilderPubkey(b, deposit.PubKey) {
-			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey[:]); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
 				newPendingDeposits.Append(deposit)
 			}
 		}

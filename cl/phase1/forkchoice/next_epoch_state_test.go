@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
@@ -139,6 +140,32 @@ func TestPrecomputeNextEpochStateIsUsedByOnBlock(t *testing.T) {
 	importedBytes, err := imported.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, normalBytes, importedBytes)
+}
+
+// The marker survives only if the pull-up used the cache.
+func TestEpochBoundaryImportReusesPrecomputedTargetBalances(t *testing.T) {
+	test := newEpochPrecomputeTest(t)
+	require.NoError(t, test.manager.OnHeadStateWithBlockRoot(test.parent, test.block.Block.ParentRoot))
+	require.NoError(t, test.store.precomputeNextEpochState(t.Context(), test.nextEpochStart))
+	require.NotNil(t, test.graph.state)
+
+	previous, current, ok := test.graph.state.CachedTargetBalances()
+	require.True(t, ok, "precomputed state must carry target balances")
+	test.graph.state.SetCachedTargetBalances(previous+1, current)
+
+	require.NoError(t, test.store.OnBlock(t.Context(), test.block, false, true, false))
+
+	blockRoot, err := test.block.Block.HashSSZ()
+	require.NoError(t, err)
+	imported := test.realGraph.CurrentStateLocked(common.Hash(blockRoot))
+	require.Same(t, test.graph.state, imported)
+	cold, err := imported.Copy()
+	require.NoError(t, err)
+	wantPrevious, wantCurrent, err := statechange.WarmTargetBalances(cold)
+	require.NoError(t, err)
+	gotPrevious, gotCurrent, ok := imported.CachedTargetBalances()
+	require.True(t, ok)
+	require.Equal(t, [2]uint64{wantPrevious + 1, wantCurrent}, [2]uint64{gotPrevious, gotCurrent})
 }
 
 func TestPrecomputeNextEpochStateDoesNotPublishAfterCancellation(t *testing.T) {
