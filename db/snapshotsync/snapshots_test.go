@@ -2954,30 +2954,27 @@ func TestMergeSkippedTypeIgnoresItsHiddenOutput(t *testing.T) {
 	}
 }
 
-// With indexing, the transactions output needs a bodies file of its own range, which the skip leaves out:
-// the merge fails and keeps every input file.
-func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
+func TestMergeWithIndexUnderALargerBodiesFileSkipsTheRangeAndKeepsInputs(t *testing.T) {
 	d, s := mergeUnderLargerHeadersLayout(t, false)
 	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
-	before, err := os.ReadDir(d)
-	require.NoError(t, err)
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	before := fileNames(t, d)
+	logger := log.New()
+	skips := make(chan *log.Record, 2)
+	logger.SetHandler(log.MatchFilterHandler("msg", "[snapshots] Merge skipped, transaction index needs bodies", log.ChannelHandler(skips)))
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.DisableFsync()
 	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 	var merged, deleted []string
-	err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
+	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
 		func(l []string) error { merged = append(merged, l...); return nil },
 		func(_ context.Context, l []string) error { deleted = append(deleted, l...); return nil })
-	require.ErrorContains(t, err, "bodies")
+	require.NoError(t, err)
+	require.Len(t, skips, 1)
+	require.Equal(t, []any{"from", uint64(100_000), "to", uint64(200_000)}, (<-skips).Ctx)
 	require.Empty(t, merged)
 	require.Empty(t, deleted)
-	for _, e := range before {
-		require.FileExists(t, filepath.Join(d, e.Name()))
-	}
-	after, err := os.ReadDir(d)
-	require.NoError(t, err)
-	require.Len(t, after, len(before), "the failed merge leaves no output on disk")
+	require.Equal(t, before, fileNames(t, d))
 	require.NoError(t, s.OpenFolder())
 	require.Len(t, visibleRanges(s, snaptype2.Transactions), 11)
 }
