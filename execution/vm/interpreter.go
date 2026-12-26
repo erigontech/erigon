@@ -250,11 +250,17 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	ctx.input = input
 	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
 	ctx.Contract = *contract
-	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
-		ctx.Contract.analysis = prevAnalysis
+	if !ctx.Contract.CodeHash.IsZero() {
+		if prevHash == ctx.Contract.CodeHash {
+			ctx.Contract.analysis = prevAnalysis
+		} else {
+			ctx.Contract.analysis = evm.jumpDests[ctx.Contract.CodeHash]
+		}
 	}
 	return ctx
 }
+
+const maxJumpDests = 128
 
 // putCallContext parks one nested frame's context on the EVM so the next nested
 // frame takes it without the pool; the spare is not tied to the depth that left
@@ -284,6 +290,15 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
 	// A later call with the same hash can reuse the verified bitmap.
+	if evm.depth > 1 && ctx.Contract.analysisLookedUp && !ctx.Contract.analysisFrameLocal {
+		if len(evm.jumpDests) >= maxJumpDests {
+			clear(evm.jumpDests)
+		}
+		if evm.jumpDests == nil {
+			evm.jumpDests = make(map[accounts.CodeHash]bitvec)
+		}
+		evm.jumpDests[ctx.Contract.CodeHash] = ctx.Contract.analysis
+	}
 	if ctx.Contract.analysisFrameLocal {
 		ctx.Contract = Contract{}
 	} else {
