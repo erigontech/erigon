@@ -136,10 +136,10 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 		c.analysisFrameLocal = true
 		return codeBitmap(c.Code)
 	}
-	c.analysisLookedUp = true
 	codeHash := c.CodeHash.Value()
 	analysis, seen := jumpDestCache.Get(codeHash[:])
 	if len(analysis) > 0 {
+		c.analysisLookedUp = true
 		return analysis
 	}
 
@@ -151,6 +151,7 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 	c.analysisFrameLocal = !c.isInitCode && (!seen || crypto.Keccak256Hash(c.Code) != codeHash)
 	switch {
 	case !c.analysisFrameLocal:
+		c.analysisLookedUp = true
 		jumpDestCache.Put(codeHash[:], analysis, 0)
 	case !seen:
 		jumpDestCache.PutIfAbsent(codeHash[:], bitvec{}, 0)

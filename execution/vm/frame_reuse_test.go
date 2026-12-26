@@ -113,3 +113,47 @@ func TestFrameDoesNotReuseUnverifiedAnalysisOfEarlierFrame(t *testing.T) {
 	require.Nil(t, ctx.Contract.analysis, "the unverified bitmap must not reach a later frame")
 	require.True(t, ctx.Contract.validJumpdest(uint256.NewInt(1)))
 }
+
+// sharedCodes returns n distinct codes whose bitmaps sit in the shared cache.
+func sharedCodes(t *testing.T, n int) []accounts.Code {
+	codes := make([]accounts.Code, n)
+	for i := range codes {
+		codes[i] = accounts.NewCode([]byte{byte(JUMPDEST), byte(PUSH4), byte(i >> 24), byte(i >> 16), byte(i >> 8), byte(i)})
+		key := codes[i].Hash.Value()
+		jumpDestCache.Put(key[:], codeBitmap(codes[i].Bytes), 0)
+		t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+	}
+	return codes
+}
+
+// runFrames runs one frame per code in turn and returns how many started with a bitmap.
+func runFrames(evm *EVM, codes []accounts.Code) (reused int) {
+	for _, code := range codes {
+		ctx := evm.getCallContext(&Contract{Code: code.Bytes, CodeHash: code.Hash}, nil, mdgas.MdGas{})
+		if ctx.Contract.analysis != nil {
+			reused++
+		}
+		ctx.Contract.validJumpdest(uint256.NewInt(0))
+		evm.putCallContext(ctx)
+	}
+	return reused
+}
+
+func TestJumpDestsStayWithinLimit(t *testing.T) {
+	evm := &EVM{depth: 2}
+	runFrames(evm, sharedCodes(t, 3*maxJumpDests))
+	require.LessOrEqual(t, len(evm.jumpDests), maxJumpDests)
+}
+
+func TestFrameReusesAnalysisPastJumpDestsLimit(t *testing.T) {
+	codes := sharedCodes(t, maxJumpDests+1)
+	evm := &EVM{depth: 2}
+	runFrames(evm, codes)
+	require.GreaterOrEqual(t, runFrames(evm, codes), maxJumpDests/2, "frames called in turn over more codes than the limit should still reuse bitmaps")
+}
+
+func TestTopLevelFrameKeepsNoJumpDests(t *testing.T) {
+	evm := &EVM{depth: 1}
+	runFrames(evm, sharedCodes(t, 3))
+	require.Empty(t, evm.jumpDests)
+}

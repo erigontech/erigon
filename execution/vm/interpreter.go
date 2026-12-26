@@ -287,10 +287,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
 	// A later call with the same hash can reuse the verified bitmap.
-	if evm.depth > 1 && ctx.Contract.analysisLookedUp && !ctx.Contract.analysisFrameLocal {
-		if len(evm.jumpDests) >= maxJumpDests {
-			clear(evm.jumpDests)
-		}
+	if evm.depth > 1 && ctx.Contract.analysisLookedUp && len(evm.jumpDests) < maxJumpDests {
 		if evm.jumpDests == nil {
 			evm.jumpDests = make(map[accounts.CodeHash]bitvec)
 		}
