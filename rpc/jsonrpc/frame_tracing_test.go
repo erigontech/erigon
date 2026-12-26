@@ -194,18 +194,17 @@ func TestFrameCallTracerDefaultVerification(t *testing.T) {
 	require.NoError(t, err)
 	tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
 	require.NoError(t, evm.TransactionState().SetBalance(accounts.InternAddress(tx.SenderAddress), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
-	claimKey, claimMsg := common.BytesToHash(tx.SenderAddress[:]), common.Hash{}
-	proof := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]).ProofFrame(make([]byte, 65), 3100)
+	proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:])}).ProofFrame(make([]byte, 65), 3100)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	copy(tx.Frames[0].Data[66:], append([]byte{sig[64]}, sig[:64]...))
+	copy(tx.Frames[0].Data[types.StdClaimLen:], append([]byte{sig[64]}, sig[:64]...))
 	var trace frameCallTrace
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
 	require.Len(t, trace.Calls, 3)
 	require.Equal(t, types.FrameSecp256k1Verifier, trace.Calls[0].To)
-	require.Equal(t, hash, common.Hash(trace.Calls[0].Input[34:types.FrameClaim32Size]))
+	require.Equal(t, hash, common.Hash(trace.Calls[0].Input[34:66]))
 	require.EqualValues(t, 3100, trace.Calls[0].GasUsed)
 	require.Equal(t, "STATICCALL", trace.Calls[1].Type)
 	require.Equal(t, tx.SenderAddress, trace.Calls[1].To)
@@ -224,8 +223,7 @@ func TestFrameContractProofTracing(t *testing.T) {
 		code := program.New().StaticCall(uint256.NewInt(1000), target, 0, 0, 0, 0).Op(vm.POP).
 			Mstore(wantOutput, 0).Push(len(wantOutput)).Push0().Op(exit).Bytes()
 		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
-		claimKey, claimMsg := common.Hash{1}, common.Hash{}
-		proof := types.NewFrameClaim(verifier, claimKey[:], claimMsg[:]).ProofFrame(nil, 8000)
+		proof := (types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 8000)
 		tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 		return evm, tx
 	}
@@ -471,18 +469,18 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 		name             string
 		frames           []types.Frame
 		wantChildBalance uint64
-		wantChildDeleted bool
 	}{
-		{name: "no revert", frames: []types.Frame{selfdestruct}, wantChildDeleted: true},
-		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}, wantChildDeleted: true},
-		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}, wantChildDeleted: true},
+		// EIP-4758 SENDALL never deletes: the child keeps its code and nonce in
+		// every case; only its balance differs by whether the send was rolled back.
+		{name: "no revert", frames: []types.Frame{selfdestruct}},
+		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}},
+		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}},
 		{
 			name: "earlier frame catches an inner revert",
 			frames: []types.Frame{
 				{Mode: types.FrameSender, Target: &revertCatcher, Limits: mdgas.MdGas{Execution: 20_000}},
 				selfdestruct,
 			},
-			wantChildDeleted: true,
 		},
 		{
 			name: "enclosing call reverts selfdestruct",
@@ -509,10 +507,6 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, balance)
 			require.NotContains(t, diff.Pre, child)
-			if tc.wantChildDeleted {
-				require.NotContains(t, diff.Post, child)
-				return
-			}
 			require.Contains(t, diff.Post, child)
 			account := diff.Post[child]
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, uint256.Int(account.Balance))
@@ -542,9 +536,10 @@ func TestFramePrestateTracerSelfdestructToSelf(t *testing.T) {
 	require.Contains(t, diff.Post, child)
 	account := diff.Post[child]
 	require.Equal(t, uint256.Int{7}, uint256.Int(account.Balance))
-	require.Empty(t, account.Code)
-	require.Zero(t, account.Nonce)
-	require.Empty(t, account.Storage)
+	// EIP-4758 SENDALL sends to self (balance unchanged) and keeps the contract.
+	require.Equal(t, hexutil.Bytes(runtime), account.Code)
+	require.EqualValues(t, 1, account.Nonce)
+	require.Equal(t, map[common.Hash]common.Hash{{}: common.HexToHash("0x1")}, account.Storage)
 }
 
 func traceParityFrame(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, traceVM bool) (*TraceCallResult, *types.Receipt) {
@@ -630,8 +625,8 @@ func TestFrameRawTransactionGasCap(t *testing.T) {
 		{name: "separate budgets", execution: 15_000_000, state: 40_000_000, cap: 50_000_000},
 		{name: "state exceeds cap", state: 50_000_001, cap: 50_000_000, wantErr: "exceeds the RPC gas cap"},
 		{name: "execution exceeds cap", execution: 1_000_000, cap: 500_000, wantErr: "exceeds the RPC gas cap"},
-		{name: "invalid budget", execution: math.MaxUint64, cap: 50_000_000, wantErr: "frame gas limit overflow"},
-		{name: "invalid budget without cap", execution: math.MaxUint64, wantErr: "frame gas limit overflow"},
+		{name: "invalid budget", execution: math.MaxUint64, cap: 50_000_000, wantErr: "gas limit too high"},
+		{name: "invalid budget without cap", execution: math.MaxUint64, wantErr: "gas limit too high"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn.Frames[1].Limits = mdgas.MdGas{Execution: tc.execution, State: tc.state}
@@ -642,7 +637,7 @@ func TestFrameRawTransactionGasCap(t *testing.T) {
 			result, err := api.RawTransaction(m.Ctx, encoded.Bytes(), []string{TraceTypeTrace})
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
-				if tc.wantErr == "frame gas limit overflow" {
+				if tc.wantErr == "gas limit too high" {
 					var invalidParams *rpc.InvalidParamsError
 					require.ErrorAs(t, err, &invalidParams)
 				}

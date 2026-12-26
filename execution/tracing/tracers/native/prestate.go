@@ -157,7 +157,6 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
-			OnStorageAccess:     t.OnStorageAccess,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -187,12 +186,7 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to a
 	if t.frameTx == nil || depth != 1 || precompile || t.interrupt.Load() {
 		return
 	}
-	op := vm.OpCode(typ)
-	if op != vm.CALL && op != vm.STATICCALL {
-		return
-	}
-	// A frame at a keyed account loads nothing from its delegate.
-	if code, _ := t.env.TransactionState.GetCode(to); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+	if vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL {
 		t.lookupDelegate(to)
 	}
 }
@@ -250,13 +244,6 @@ func (t *prestateTracer) OnAccountRead(addr accounts.Address) {
 	}
 }
 
-func (t *prestateTracer) OnStorageAccess(addr accounts.Address, slot accounts.StorageKey) {
-	if !t.interrupt.Load() {
-		t.lookupAccount(addr)
-		t.lookupStorage(addr, slot.Value())
-	}
-}
-
 func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
 	t.env = env
 	t.frameTx, _ = tx.Unwrap().(*types.FrameTransaction)
@@ -267,9 +254,7 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
-			if code, _ := env.TransactionState.GetCode(target); !bytes.Equal(code, types.FrameKeyedAccountCode) {
-				t.lookupDelegate(target)
-			}
+			t.lookupDelegate(target)
 		}
 	} else if tx.IsContractDeploy() {
 		nonce, _ := env.TransactionState.GetNonce(from)

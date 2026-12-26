@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,25 +27,17 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-type referenceVector struct {
-	Name      string
-	Valid     bool
-	PublicKey hexutil.Bytes
-	Message   hexutil.Bytes
-	Signature hexutil.Bytes
-}
-
-func loadReferenceVectors(t *testing.T) []referenceVector {
-	t.Helper()
+func TestReferenceVectors(t *testing.T) {
 	data, err := os.ReadFile("testdata/reference.json")
 	require.NoError(t, err)
-	var vectors []referenceVector
+	var vectors []struct {
+		Name      string
+		Valid     bool
+		PublicKey hexutil.Bytes
+		Message   hexutil.Bytes
+		Signature hexutil.Bytes
+	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
-	return vectors
-}
-
-func TestReferenceVectors(t *testing.T) {
-	vectors := loadReferenceVectors(t)
 	require.Len(t, vectors, 37)
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
@@ -60,11 +51,13 @@ func TestReferenceVectors(t *testing.T) {
 }
 
 func TestTopLeaf(t *testing.T) {
-	// top_leaf_fffff signs with the last leaf of the top tree.
-	vectors := loadReferenceVectors(t)
-	i := slices.IndexFunc(vectors, func(v referenceVector) bool { return v.Name == "top_leaf_fffff" })
-	require.GreaterOrEqual(t, i, 0)
-	key, message, signature := vectors[i].PublicKey, vectors[i].Message, vectors[i].Signature
+	// top-leaf.bin is a frame-style proof: a 32-byte sighash right-padded with
+	// eight zero bytes, signed by the reference signer (see testdata/README.md).
+	input, err := os.ReadFile("testdata/top-leaf.bin")
+	require.NoError(t, err)
+	const keyEnd = MessageSize + PublicKeySize
+	require.Len(t, input, keyEnd+SignatureSize)
+	message, key, signature := input[:MessageSize], input[MessageSize:keyEnd], input[keyEnd:]
 	require.True(t, Verify(key, message, signature))
 	require.False(t, Verify(message, message, signature))
 	require.False(t, Verify(key, key, signature))

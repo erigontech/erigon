@@ -387,6 +387,13 @@ func (p *Program) Tstore(slot any, value any) *Program {
 	return p.Op(vm.TSTORE)
 }
 
+// Vouch implements the EIP-8565 VOUCH opcode: a TSTORE for the vouch store.
+func (p *Program) Vouch(slot any, value any) *Program {
+	p.Push(value)
+	p.Push(slot)
+	return p.Op(vm.VOUCH)
+}
+
 // Return implements RETURN
 func (p *Program) Return(offset, len int) *Program {
 	p.Push(len)

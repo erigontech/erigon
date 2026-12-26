@@ -69,10 +69,10 @@ func (r IntrinsicGasCalcResult) ExceedsExecutionGasCap(isAmsterdam bool) bool {
 type FrameIntrinsicGasCalcArgs struct {
 	FramesLen         uint64
 	EncodedFramesLen  uint64 // Sum of the RLP-encoded frame lengths, excluding the enclosing list prefix.
+	SignatureBytes    uint64 // Proof bytes of proof frames targeting a protocol verifier, priced at the signature floor.
 	ValueTransfersLen uint64
 	DataLen           uint64
 	DataNonZeroLen    uint64
-	ProtocolProofsLen uint64 // Sum of the proof lengths of frames that target a protocol verifier.
 }
 
 // CalcFrameIntrinsicGas charges transaction overhead before any frame executes.
@@ -81,10 +81,10 @@ func CalcFrameIntrinsicGas(args FrameIntrinsicGasCalcArgs) IntrinsicGasCalcResul
 	base := params.FrameIntrinsicGas + params.FrameOverheadGas*args.FramesLen
 	base += args.ValueTransfersLen * params.TxValueCostEIP2780
 	dataGas := (args.DataLen-args.DataNonZeroLen)*params.TxDataZeroGas + args.DataNonZeroLen*params.TxDataNonZeroGasEIP2028
+	floor := params.FrameIntrinsicGas + floorGasPerByte*(args.EncodedFramesLen-args.SignatureBytes) + params.SignatureFloorGasPerByte*args.SignatureBytes
 	return IntrinsicGasCalcResult{
 		ExecutionGas: base + dataGas,
-		FloorGasCost: params.FrameIntrinsicGas + floorGasPerByte*(args.EncodedFramesLen-args.ProtocolProofsLen) +
-			params.FrameProofFloorGasPerByte*args.ProtocolProofsLen,
+		FloorGasCost: floor,
 	}
 }
 

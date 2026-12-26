@@ -1511,7 +1511,13 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	if !scope.hasDelegation {
-		return pc, nil, ErrSelfDelegateWithoutDelegation
+		beingCreated, err := evm.TransactionState().IsBeingCreated(scope.Address())
+		if err != nil {
+			return pc, nil, err
+		}
+		if !beingCreated {
+			return pc, nil, ErrSelfDelegateWithoutDelegation
+		}
 	}
 	delegate := scope.peekAddress(evm)
 	scope.Stack.drop()
@@ -1585,6 +1591,39 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	}
 	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
 		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
+	tracer := evm.Config().Tracer
+	depth := evm.callTraceDepth(evm.depth)
+	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
+	tracer.EmitExit(depth, []byte{}, mdgas.MdGasUsage{}, nil, false)
+	return pc, nil, errStopToken
+}
+
+// opSendall is EIP-4758: SELFDESTRUCT moves all ETH to the beneficiary and halts,
+// without destroying code or storage, altering the nonce, or granting a refund.
+func opSendall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if evm.readOnly {
+		return pc, nil, ErrWriteProtection
+	}
+	beneficiaryAddr := scope.peekAddress(evm)
+	scope.Stack.drop()
+	self := scope.Contract.Address()
+	ts := evm.TransactionState()
+	balance, err := ts.GetBalance(self)
+	if err != nil {
+		return pc, nil, err
+	}
+	if self != beneficiaryAddr {
+		if err := ts.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
+			return pc, nil, err
+		}
+		if err := ts.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+			return pc, nil, err
+		}
+		if evm.ChainRules().IsEIPEnabled(7708) && !balance.IsZero() { // EIP-7708
+			ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+		}
 	}
 	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
