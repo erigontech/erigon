@@ -4045,6 +4045,56 @@ func TestPublishBlindedBlocksRejectsNullAttestations(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 }
 
+func TestPublishBlocksRejectsFieldsOfAnotherFork(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	h := &ApiHandler{beaconChainCfg: cfg}
+	for _, tc := range []struct {
+		name    string
+		block   any
+		header  clparams.StateVersion
+		publish func(*http.Request, int) (*beaconhttp.BeaconResponse, error)
+		wantErr string
+	}{
+		{
+			name:    "blinded Electra block as Deneb",
+			block:   cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.ElectraVersion),
+			header:  clparams.DenebVersion,
+			publish: h.publishBlindedBlocks,
+			wantErr: "execution requests are not part of this fork",
+		},
+		{
+			name:    "Gloas block as Fulu",
+			block:   map[string]any{"signed_block": cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)},
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "list is not configured for decoding",
+		},
+		{
+			name:    "Fulu block as Gloas",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion),
+			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "execution payload is not part of this fork",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.block)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", tc.header.String())
+
+			require.NotPanics(t, func() {
+				_, err = tc.publish(req, 2)
+			})
+			require.ErrorContains(t, err, tc.wantErr)
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+		})
+	}
+}
+
 func TestValidateBuilderPayload(t *testing.T) {
 	validPayload := func(version clparams.StateVersion) *cltypes.Eth1Block {
 		payload := cltypes.NewEth1Block(version, &clparams.MainnetBeaconConfig)
