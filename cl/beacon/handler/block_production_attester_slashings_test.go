@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,6 +127,28 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			require.Equal(t, originalRoot, pooledRoot)
 			slashings.Get(0).Attestation_1.AttestingIndices.Set(0, 1)
 			require.Zero(t, submitted.Attestation_1.AttestingIndices.Get(0))
+		})
+	}
+}
+
+func TestGetBlockOperationsIncludesAttesterSlashingsInIzarBlocks(t *testing.T) {
+	for name, disabledEpoch := range map[string]uint64{"disabled from genesis": 0, "never disabled": math.MaxUint64} {
+		t.Run(name, func(t *testing.T) {
+			cfg := pqConfig()
+			cfg.AttesterSlashingsDisabledEpoch = disabledEpoch
+			s, _ := izarPackingStateWithConfig(t, cfg, 1, 0)
+			slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+			slashing.SetVersionWithConfig(clparams.IzarVersion, cfg)
+			for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+				att.AttestingIndices.Append(0)
+				att.XMSSSignatures.Append(new(solid.XMSSSignature))
+			}
+			opPool := pool.NewOperationsPool(cfg)
+			opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
+			handler := &ApiHandler{beaconChainCfg: cfg, operationsPool: opPool}
+
+			slashings, _, _, _ := handler.getBlockOperations(s, s.Slot())
+			require.Equal(t, 1, slashings.Len())
 		})
 	}
 }
