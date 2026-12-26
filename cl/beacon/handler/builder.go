@@ -401,7 +401,7 @@ func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r 
 		a.logger.Debug("[Caplin] Registered new validator", "fee_recipient", v.Message.FeeRecipient)
 	}
 	log.Info("Registered new validator", "count", len(registerReq))
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 // forkchoiceStateAtBlockSlot returns the fork choice state of blockRoot. For a
