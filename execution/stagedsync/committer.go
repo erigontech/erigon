@@ -70,6 +70,8 @@ var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 // so far, leaving the block open so its block-end fold covers only the residual.
 var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 64)
 
+var commitmentIntraBlockHalf = dbg.EnvBool("COMMITMENT_INTRABLOCK_HALF", false)
+
 // ComputedAheadCountForTest reports the number of BAL compute-ahead computations
 // performed so far; ResetComputedAheadForTest zeroes it. Test-only observability.
 func ComputedAheadCountForTest() int64 { return computedAheadCount.Load() }
@@ -456,7 +458,8 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			}
 			cc.blockTxs++
 			intraBlock = commitmentIntraBlockTxs > 0 && perBlock && !cc.balBlock &&
-				cc.blockTxs >= commitmentIntraBlockTxs && cc.blockTxs&(cc.blockTxs-1) == 0
+				cc.blockTxs >= commitmentIntraBlockTxs && cc.blockTxs&(cc.blockTxs-1) == 0 &&
+				(!commitmentIntraBlockHalf || (pb != nil && r.txNum-pb.req.firstTxNum <= pb.req.lastTxNum-r.txNum))
 		}
 
 		// A computed-ahead block already emitted its interior step checkpoints from
