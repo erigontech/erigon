@@ -2831,6 +2831,54 @@ func TestRemoveOverlapsKeepsAReversedRangeIdx(t *testing.T) {
 	require.FileExists(t, reversed)
 }
 
+func TestRemoveOverlapsRemovesCoveredIdxAfterInterruptedDeletion(t *testing.T) {
+	for _, typ := range []snaptype.Type{snaptype2.Headers, snaptype.BeaconBlocks, snaptype.BlobSidecars, snaptype.BlockRoot} {
+		for unlinked := 0; unlinked <= 4; unlinked++ {
+			t.Run(fmt.Sprintf("%s/%d_unlinked", typ.Name(), unlinked), func(t *testing.T) {
+				logger := log.New()
+				dir := t.TempDir()
+				createTestSegmentFile(t, 0, 2_000, typ.Enum(), dir, version.V1_1, logger)
+				createTestSegmentFile(t, 0, 1_000, typ.Enum(), dir, version.V1_1, logger)
+				segPath := filepath.Join(dir, typ.FileName(version.V1_1, 0, 1_000))
+				idxPath := filepath.Join(dir, typ.IdxFileName(version.V1_1, 0, 1_000))
+				require.NoError(t, os.WriteFile(segPath+".torrent", []byte{1}, 0o644))
+				require.NoError(t, os.WriteFile(idxPath+".torrent", []byte{1}, 0o644))
+				files := []string{segPath, segPath + ".torrent", idxPath, idxPath + ".torrent"}
+				for _, path := range files[:unlinked] {
+					require.NoError(t, dir2.RemoveFile(path))
+				}
+				s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, logger)
+				defer s.Close()
+				require.NoError(t, s.OpenFolder())
+
+				for range 3 {
+					require.NoError(t, s.RemoveOverlaps(nil))
+				}
+
+				require.NoFileExists(t, idxPath)
+				require.FileExists(t, filepath.Join(dir, typ.IdxFileName(version.V1_1, 0, 2_000)))
+			})
+		}
+	}
+}
+
+func TestRemoveOverlapsRemovesTmpAndCoveredIdxInOneCall(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))
+	require.NoError(t, os.Rename(segPath, segPath+".tmp"))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	require.NoError(t, s.RemoveOverlaps(nil))
+
+	require.NoFileExists(t, segPath+".tmp")
+	require.NoFileExists(t, filepath.Join(dir, snaptype2.Headers.IdxFileName(version.V1_1, 0, 1_000)))
+}
+
 func TestRemoveOverlapsKeepsTheIdxOfAnUnopenedSegment(t *testing.T) {
 	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
 		t.Run(typ.Name(), func(t *testing.T) {

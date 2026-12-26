@@ -156,10 +156,6 @@ func TestRemoveOwnTmpFilesToleratesAlreadyGone(t *testing.T) {
 	require.NoError(t, s.RemoveOwnTmpFiles())
 }
 
-// By the time RemoveOverlaps sweeps, the merge is committed: subsumed segments are retired and
-// orphan indexes are gone. Failing the call would tell the caller the merge did not happen, and a
-// leftover nothing can unlink — a root-owned file after a container run — would make that
-// permanent rather than transient.
 func TestRemoveOverlapsSurvivesUnsweepableTmp(t *testing.T) {
 	dir := t.TempDir()
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},

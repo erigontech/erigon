@@ -1725,7 +1725,16 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
+	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
+	// be reported as a failed merge.
+	if err := s.RemoveOwnTmpFiles(); err != nil {
+		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
+	}
+
 	entries, err := dir.ReadDir(s.dir)
+	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for covered indexes", "err", err)
+	}
 	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
 		if err != nil || idx.To < idx.From {
 			return true
@@ -1733,16 +1742,10 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
 		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
 			matched, _ := filepath.Match(mask, e.Name())
-			return matched
+			return matched && filepath.Ext(e.Name()) != ".torrent"
 		})
 	})
 	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
-
-	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
-	// be reported as a failed merge.
-	if err := s.RemoveOwnTmpFiles(); err != nil {
-		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
-	}
 	return nil
 }
 
