@@ -152,7 +152,7 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 }
 
 func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, hash common.Hash, tracer *tracers.Tracer) (*evmtypes.ExecutionResult, error) {
-	viewID := tx.ViewID()
+	view := currentTxView(tx)
 	txn, block, _, _, txIndex, err := api.getTransactionByHash(ctx, tx, hash)
 	if err != nil {
 		return nil, err
@@ -182,7 +182,7 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	if err != nil {
 		return nil, err
 	}
-	if err := api.requireCanonicalInView(ctx, tx, viewID, block.NumberU64(), block.Hash()); err != nil {
+	if err := api.requireCanonicalInView(ctx, tx, view, block.NumberU64(), block.Hash()); err != nil {
 		return nil, err
 	}
 

@@ -452,7 +452,7 @@ func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
 	return api._blockReader
 }
 
-func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, viewID, number uint64, hash common.Hash) error {
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.TemporalTx, view txView, number uint64, hash common.Hash) error {
 	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
 		return err
 	}
@@ -463,8 +463,8 @@ func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, viewID
 	if !ok || canonicalHash != hash {
 		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
 	}
-	if tx.ViewID() != viewID {
-		return errors.New("database view changed during the request; retry it")
+	if currentTxView(tx) != view {
+		return errTxViewChanged
 	}
 	return nil
 }
@@ -914,6 +914,18 @@ func historyFloorCacheKey(tx kv.TemporalTx, head uint64) (pruneFloorCacheKey, bo
 		historyFilesGeneration: generation,
 		blockFilesGeneration:   blockFilesGeneration(tx),
 	}, true
+}
+
+var errTxViewChanged = errors.New("database view changed during the request; retry it")
+
+type txView struct {
+	id, historyFilesGeneration uint64
+	hasGeneration              bool
+}
+
+func currentTxView(tx kv.TemporalTx) txView {
+	generation, ok := historyFilesGeneration(tx)
+	return txView{id: tx.ViewID(), historyFilesGeneration: generation, hasGeneration: ok}
 }
 
 func historyFilesGeneration(tx kv.TemporalTx) (uint64, bool) {

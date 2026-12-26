@@ -191,11 +191,9 @@ func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read fun
 			var zero T
 			return zero, err
 		}
-		viewID := tx.ViewID()
-		generation, hasGeneration := historyFilesGeneration(tx)
+		view := currentTxView(tx)
 		result, err := read()
-		currentGeneration, hasCurrentGeneration := historyFilesGeneration(tx)
-		if tx.ViewID() == viewID && hasCurrentGeneration == hasGeneration && currentGeneration == generation {
+		if currentTxView(tx) == view {
 			return result, err
 		}
 	}
@@ -1011,7 +1009,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, err
 	}
 	defer tx.Rollback()
-	viewID := tx.ViewID()
+	view := currentTxView(tx)
 
 	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.viewReader())
 	if err != nil {
@@ -1059,6 +1057,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, fmt.Errorf("block %d has %d transactions, its txNum bounds hold %d", blockNum, len(block.Transactions()), txCount)
 	}
 	if len(block.Transactions()) == 0 {
+		if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
+			return nil, err
+		}
 		return []common.Hash{}, nil
 	}
 	chainConfig, err := api.chainConfig(ctx, tx)
@@ -1095,7 +1096,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	if seekBlockNum != blockNum-1 {
 		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
 	}
-	if err := api.requireCanonicalInView(ctx, tx, viewID, blockNum, hash); err != nil {
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
 		return nil, err
 	}
 

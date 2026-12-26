@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -256,8 +255,6 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		}
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
-	replacementGrandparent, replacementParent := replacement[0].Hash(), replacement[1].Hash()
-	replacementHashes := hexutil.Encode(slices.Concat(replacementGrandparent[:], replacementParent[:]))
 	roots, err := newDebugApiForTest(m).IntermediateRoots(t.Context(), block.Hash(), nil)
 	require.NoError(t, err)
 	encodedBlock, err := rlp.EncodeToBytes(block)
@@ -316,6 +313,9 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		{name: "debug_intermediateRoots", want: roots, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
 			return debugAPI(db).IntermediateRoots(ctx, block.Hash(), nil)
 		}},
+		{name: "debug_intermediateRoots of an empty block", want: []common.Hash{}, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			return debugAPI(db).IntermediateRoots(ctx, parentHash, nil)
+		}},
 		{name: "ots", byTxn: true, want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
 			tx, err := db.BeginTemporalRo(ctx)
 			if err != nil {
@@ -352,53 +352,65 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				require.Equal(t, tc.want, got)
 			})
 		}
-		for _, reorg := range []struct {
-			name                   string
-			beforeRequest, returns bool
+		for _, change := range []struct {
+			name                                       string
+			beforeRequest, returns, filesOnly, unwinds bool
 		}{
 			{name: "view renewed onto a reorg"},
 			{name: "view renewed onto an earlier reorg", beforeRequest: true},
 			{name: "view renewed onto a reorg and back", returns: true},
+			{name: "view renewed onto an unwind", unwinds: true},
+			{name: "history files changed in the same view", filesOnly: true},
 		} {
-			t.Run(tc.name+"/"+reorg.name, func(t *testing.T) {
-				var errs []error
-				for renewal := 1; ; renewal++ {
+			t.Run(tc.name+"/"+change.name, func(t *testing.T) {
+				renewals := 0
+				for {
 					view := &renewingTx{}
 					renew := func() {
+						if change.filesOnly {
+							view.generation++
+							return
+						}
 						tx, err := m.DB.BeginTemporalRo(t.Context())
 						require.NoError(t, err)
 						t.Cleanup(tx.Rollback)
 						view.TemporalTx = tx
 					}
-					renew()
-					if reorg.beforeRequest {
+					tx, err := m.DB.BeginTemporalRo(t.Context())
+					require.NoError(t, err)
+					t.Cleanup(tx.Rollback)
+					view.TemporalTx = tx
+					if change.beforeRequest {
 						setCanonical(replacement)
 					}
 					reads := 0
 					view.beforeRead = func() {
 						switch reads++; {
-						case reads == renewal:
-							setCanonical(replacement)
+						case reads == renewals+1:
+							switch {
+							case change.unwinds:
+								require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+									return rawdb.TruncateCanonicalHash(tx, 1, false)
+								}))
+							case !change.filesOnly:
+								setCanonical(replacement)
+							}
 							renew()
-						case reads == renewal+1 && reorg.returns:
+						case reads == renewals+2 && change.returns:
 							setCanonical(generated.Headers)
 							renew()
 						}
 					}
-					got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: view})
+					_, err = tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: view})
 					setCanonical(generated.Headers)
-					if reads < renewal {
+					if reads <= renewals {
 						break
 					}
-					if err == nil && !reflect.DeepEqual(got, tc.want) {
-						require.Equal(t, replacementHashes, got, "read %d", renewal)
-					}
-					errs = append(errs, err)
+					renewals++
+					require.Error(t, err, "read %d", renewals)
+					require.NotErrorAs(t, err, new(*json.SyntaxError), "read %d", renewals)
 				}
-				require.Greater(t, len(errs), 2)
-				for i, err := range errs[len(errs)-2:] {
-					require.Error(t, err, "read %d of %d", len(errs)-1+i, len(errs))
-				}
+				require.Greater(t, renewals, 2)
 			})
 		}
 	}
@@ -513,6 +525,11 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 type renewingTx struct {
 	kv.TemporalTx
 	beforeRead func()
+	generation uint64
+}
+
+func (tx *renewingTx) Debug() kv.TemporalDebugTx {
+	return renewingDebugTx{tx.TemporalTx.Debug(), tx.generation}
 }
 
 func (tx *renewingTx) Cursor(table string) (kv.Cursor, error) {
@@ -524,3 +541,10 @@ func (tx *renewingTx) GetOne(table string, key []byte) ([]byte, error) {
 	tx.beforeRead()
 	return tx.TemporalTx.GetOne(table, key)
 }
+
+type renewingDebugTx struct {
+	kv.TemporalDebugTx
+	generation uint64
+}
+
+func (tx renewingDebugTx) HistoryFilesGeneration() uint64 { return tx.generation }
