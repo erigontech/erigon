@@ -1543,7 +1543,7 @@ func (f *Fetch) dropAlternateLocked(peer fetchPeer) {
 	delete(f.retriesOutstanding, peer)
 	count := f.alternatesOf[peer]
 	delete(f.alternatesOf, peer)
-	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer })
+	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer }, nil)
 }
 
 // Replay contains only current connections. Quarantine previously known
@@ -1571,7 +1571,10 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 			delete(f.alternatesOf, peer)
 		}
 	}
-	f.removeAlternates(count, func(p fetchPeer) bool { return p.sentry == sentry })
+	// Even a successful send can lose its response when the stream breaks.
+	// Release the old owner, but retry only on a fresh announcement and
+	// Connect. In-flight retries are settled separately by finishRetry.
+	f.removeAlternates(count, func(p fetchPeer) bool { return p.sentry == sentry }, awaitReplay)
 }
 
 func (f *Fetch) pruneDisconnected() time.Time {
@@ -1586,14 +1589,18 @@ func (f *Fetch) pruneDisconnected() time.Time {
 
 // Scan both queues once, even when a whole sentry disconnects. The caller
 // holds requestedLock and has removed the matching counts from alternatesOf.
-func (f *Fetch) removeAlternates(count int, matches func(fetchPeer) bool) {
+func (f *Fetch) removeAlternates(count int, matches func(fetchPeer) bool, awaitReplay func(fetchPeer)) {
 	f.waitingReady = true
 	for _, queue := range [][]pendingFetch{f.pending, f.waiting} {
 		for _, p := range queue {
-			if count == 0 {
+			if count == 0 && awaitReplay == nil {
 				return
 			}
-			if r, ok := f.requested.Get(p.hash[:]); ok && r.at.Equal(p.at) {
+			if r, ok := f.requested.Peek(p.hash[:]); ok && r.at.Equal(p.at) {
+				if awaitReplay != nil && !r.unsent && r.requestID <= initialRequestID && matches(r.peer) {
+					awaitReplay(r.peer)
+					r.peer = fetchPeer{}
+				}
 				before := len(r.alternates)
 				r.alternates = slices.DeleteFunc(r.alternates, matches)
 				count -= before - len(r.alternates)
