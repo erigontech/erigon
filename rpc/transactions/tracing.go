@@ -111,7 +111,6 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
 	rules := blockContext.Rules(cfg)
 
-	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
 
 	return statedb, blockContext, reader, rules, signer, nil

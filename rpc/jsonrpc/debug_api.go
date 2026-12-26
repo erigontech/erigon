@@ -1070,7 +1070,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, errors.New("engine does not support full rules.Engine interface")
 	}
 	header := block.HeaderNoCopy()
-	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api._blockReader, nil, api._txNumReader, tx, -1)
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.logReader(), nil, api._txNumReader, tx, -1)
 	if err != nil {
 		return nil, err
 	}
