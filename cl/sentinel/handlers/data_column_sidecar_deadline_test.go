@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -206,13 +207,14 @@ func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *col
 	}
 	return &columnHandlerFixture{
 		handlers: &ConsensusHandlers{
-			ctx:               t.Context(),
-			indiciesDB:        indiciesDB,
-			beaconConfig:      &cfg,
-			dataColumnStorage: store,
-			ethClock:          eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
-			rateLimiter:       newPeerRateLimiter(),
-			now:               clock.now,
+			ctx:                t.Context(),
+			indiciesDB:         indiciesDB,
+			beaconConfig:       &cfg,
+			dataColumnStorage:  store,
+			ethClock:           eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
+			rateLimiter:        newPeerRateLimiter(),
+			now:                clock.now,
+			peerdasStateReader: peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		},
 		db:      indiciesDB,
 		clock:   clock,
