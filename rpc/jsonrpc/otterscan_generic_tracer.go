@@ -50,7 +50,7 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if header == nil {
 		return fmt.Errorf("header not found for block %d", blockNum)
 	}
-	executor.ChangeBlock(header)
+	executor.ChangeBlock(ctx, header)
 
 	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
 	if err != nil {

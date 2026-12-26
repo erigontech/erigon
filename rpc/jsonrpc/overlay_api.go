@@ -200,8 +200,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, fmt.Errorf("block %d(%x) not found", blockNum, block.Hash())
 	}
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), nil)
-	blockCtx := protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, api.engine(), header, tx, api.viewReader(), chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, block.Time())
 	rules := blockCtx.Rules(chainConfig)
 

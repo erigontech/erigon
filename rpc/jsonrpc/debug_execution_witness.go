@@ -659,7 +659,7 @@ func (api *BaseAPI) buildAccessedState(
 	header := block.HeaderNoCopy()
 
 	// Create EVM block context
-	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api.viewReader(), chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api._blockReader, chainConfig)
 	blockRules := blockCtx.Rules(chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, header.Time)
 

@@ -82,9 +82,9 @@ func NewTraceWorker(tx kv.TemporalTx, cc *chain.Config, engine rules.EngineReade
 	return ie
 }
 
-func (e *TraceWorker) ChangeBlock(header *types.Header) {
+func (e *TraceWorker) ChangeBlock(ctx context.Context, header *types.Header) {
 	e.blockNum = header.Number.Uint64()
-	blockCtx := transactions.NewEVMBlockContext(context.Background(), e.engine, header, e.tx, e.canonicalReader, e.evm.ChainConfig())
+	blockCtx := transactions.NewEVMBlockContext(ctx, e.engine, header, e.tx, e.canonicalReader, e.evm.ChainConfig())
 	e.blockCtx = &blockCtx
 	e.blockHash = header.Hash()
 	e.header = header
