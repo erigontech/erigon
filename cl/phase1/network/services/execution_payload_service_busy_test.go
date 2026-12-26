@@ -17,12 +17,14 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
@@ -98,4 +100,22 @@ func TestExecutionPayloadServiceImportsSignedEnvelopeAfterForgedCopiesHoldAdmiss
 		require.True(t, fcu.HasEnvelope(blockRoot), "the signed envelope is lost")
 		require.Zero(t, impl.pending.count.Load())
 	})
+}
+
+func TestExecutionPayloadServiceQueuesBusySelfBuildEnvelopeOfPreviousEpoch(t *testing.T) {
+	const proposer = 3
+	service, fcu := setupExecutionPayloadService(t)
+	blockRoot := common.Hash{1}
+	slot := testEnvelopeSlot - clparams.MainnetBeaconConfig.SlotsPerEpoch
+	block := newTestGloasBlock(slot, clparams.BuilderIndexSelfBuild)
+	block.Block.ProposerIndex = proposer
+	fcu.Blocks[blockRoot] = block
+	fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+		return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+	}
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer+1)), ErrIgnore)
+	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer)), ErrIgnore)
+	require.Equal(t, int32(1), service.(*executionPayloadService).pending.count.Load())
 }

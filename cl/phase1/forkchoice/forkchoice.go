@@ -276,6 +276,7 @@ type ForkChoiceStore struct {
 	envelopeIndexRepairs        envelopeIndexRepairTracker
 	executionPayloadFirstSeenMu sync.Mutex
 	executionPayloadFirstSeen   map[common.Hash]executionPayloadArrival
+	pendingEnvelopeParkMu       sync.Mutex
 	pendingEnvelopeArrivalOnce  sync.Once
 	pendingEnvelopeArrivalMu    sync.Mutex
 	pendingEnvelopeArrival      *statelru.Cache[pendingEnvelopeArrivalKey, time.Time]

@@ -1005,7 +1005,11 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
 			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
 		f.pendingEnvelopes.Remove(blockRoot)
 	}
 }

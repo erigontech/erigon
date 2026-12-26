@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	state2 "github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -666,6 +667,8 @@ func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
 		for _, signedFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("selfBuild=%t signedFirst=%t", selfBuild, signedFirst), func(t *testing.T) {
 				cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+				cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+				cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
 				if selfBuild {
 					configureSelfBuildEnvelope(t, cfg, blockState, block, signed, admissionSigningKey)
 				}
@@ -684,6 +687,8 @@ func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, head.AddValidator(solid.NewValidatorFromParameters(common.Bytes48(bls.CompressPublicKey(other.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
 				head.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{ProposerIndex: 1})
+				fuluVersion := utils.Uint32ToBytes4(uint32(cfg.FuluForkVersion))
+				head.SetFork(&cltypes.Fork{PreviousVersion: fuluVersion, CurrentVersion: fuluVersion})
 				store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
 				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{0xff}))
 
@@ -749,4 +754,40 @@ func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testi
 			require.Same(t, signed, parked)
 		})
 	}
+}
+
+func TestRejectedForgedEnvelopeDoesNotRemoveSignedReplacement(t *testing.T) {
+	cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+	forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
+	stubBLSVerify(t)
+	store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, returnNilState: true}
+	store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(blockState, common.Hash{0xff}))
+	pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	store.pendingEnvelopes = pending
+	root := signed.Message.BeaconBlockRoot
+
+	lost := 0
+	for range 20_000 {
+		pending.Add(root, forged)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			store.settlePendingEnvelopeError(root, forged, false, ErrInvalidExecutionPayloadEnvelope)
+		})
+		wg.Go(func() {
+			<-start
+			store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+		})
+		close(start)
+		wg.Wait()
+		if parked, _ := pending.Peek(root); parked != signed {
+			lost++
+		}
+	}
+	require.Zero(t, lost, "the signed copy was removed with the forged one")
 }

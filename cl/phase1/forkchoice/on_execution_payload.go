@@ -258,40 +258,9 @@ func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
 	blockState abstract.BeaconState,
 	blockSlot uint64,
 ) error {
-	return f.verifyEnvelopeSignatureOfProposer(signedEnvelope, blockState, blockSlot, blockState.LatestBlockHeader().ProposerIndex)
-}
-
-func (f *ForkChoiceStore) verifyEnvelopeSignatureOfProposer(
-	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
-	blockState abstract.BeaconState,
-	blockSlot uint64,
-	proposerIndex uint64,
-) error {
-	envelope := signedEnvelope.Message
-	builderIndex := envelope.BuilderIndex
-
-	var pk [48]byte
-	if builderIndex == clparams.BuilderIndexSelfBuild {
-		// Self-build: use the proposer's pubkey
-		validator, err := blockState.ValidatorForValidatorIndex(int(proposerIndex))
-		if err != nil {
-			return fmt.Errorf("failed to get proposer validator: %w", err)
-		}
-		pk = validator.PublicKey()
-	} else {
-		// Builder: use the builder's pubkey
-		builders := blockState.GetBuilders()
-		if builders == nil {
-			return errors.New("builders not found in state")
-		}
-		if builderIndex >= uint64(builders.Len()) {
-			return fmt.Errorf("builder index %d out of range (max: %d)", builderIndex, builders.Len())
-		}
-		builder := builders.Get(int(builderIndex))
-		if builder == nil {
-			return errors.New("builder not found")
-		}
-		pk = builder.Pubkey
+	pk, err := envelopeSignerPubkey(blockState, signedEnvelope.Message.BuilderIndex, blockState.LatestBlockHeader().ProposerIndex)
+	if err != nil {
+		return err
 	}
 
 	// Get domain for builder signature
@@ -302,6 +271,30 @@ func (f *ForkChoiceStore) verifyEnvelopeSignatureOfProposer(
 	}
 
 	return VerifyEnvelopeSignature(signedEnvelope, domain, pk)
+}
+
+func envelopeSignerPubkey(beaconState abstract.BeaconState, builderIndex, proposerIndex uint64) (pk [48]byte, err error) {
+	if builderIndex == clparams.BuilderIndexSelfBuild {
+		// Self-build: use the proposer's pubkey
+		validator, err := beaconState.ValidatorForValidatorIndex(int(proposerIndex))
+		if err != nil {
+			return pk, fmt.Errorf("failed to get proposer validator: %w", err)
+		}
+		return validator.PublicKey(), nil
+	}
+	// Builder: use the builder's pubkey
+	builders := beaconState.GetBuilders()
+	if builders == nil {
+		return pk, errors.New("builders not found in state")
+	}
+	if builderIndex >= uint64(builders.Len()) {
+		return pk, fmt.Errorf("builder index %d out of range (max: %d)", builderIndex, builders.Len())
+	}
+	builder := builders.Get(int(builderIndex))
+	if builder == nil {
+		return pk, errors.New("builder not found")
+	}
+	return builder.Pubkey, nil
 }
 
 // VerifyEnvelopeSignature verifies the signature of the envelope message under the given domain.
@@ -1442,13 +1435,13 @@ func (f *ForkChoiceStore) queuePendingEnvelope(signedEnvelope *cltypes.SignedExe
 	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
 		return
 	}
-	if parked, ok, _ := f.pendingEnvelopes.PeekOrAdd(root, signedEnvelope); ok && parked != signedEnvelope {
-		if parked != nil && !f.envelopeSignedPerHeadState(signedEnvelope) {
-			return
-		}
-		f.pendingEnvelopes.Add(root, signedEnvelope)
+	f.pendingEnvelopeParkMu.Lock()
+	defer f.pendingEnvelopeParkMu.Unlock()
+	if parked, ok := f.pendingEnvelopes.Peek(root); ok && parked != nil && !f.envelopeSignedPerHeadState(signedEnvelope) {
+		return
 	}
 	f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt)
+	f.pendingEnvelopes.Add(root, signedEnvelope)
 }
 
 func (f *ForkChoiceStore) envelopeSignedPerHeadState(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) bool {
@@ -1456,9 +1449,19 @@ func (f *ForkChoiceStore) envelopeSignedPerHeadState(signedEnvelope *cltypes.Sig
 	if !ok || block == nil {
 		return false
 	}
-	return f.syncedDataManager.ViewHeadState(func(head *state.CachingBeaconState) error {
-		return f.verifyEnvelopeSignatureOfProposer(signedEnvelope, head, block.Block.Slot, block.Block.ProposerIndex)
-	}) == nil
+	var pk [48]byte
+	var domain []byte
+	if err := f.syncedDataManager.ViewHeadState(func(head *state.CachingBeaconState) (err error) {
+		if pk, err = envelopeSignerPubkey(head, signedEnvelope.Message.BuilderIndex, block.Block.ProposerIndex); err != nil {
+			return err
+		}
+		epoch := state.GetEpochAtSlot(f.beaconCfg, block.Block.Slot)
+		domain, err = fork.ComputeDomainAtEpoch(f.beaconCfg, f.beaconCfg.DomainBeaconBuilder, epoch, head.GenesisValidatorsRoot())
+		return err
+	}); err != nil {
+		return false
+	}
+	return VerifyEnvelopeSignature(signedEnvelope, domain, pk) == nil
 }
 
 func (f *ForkChoiceStore) QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
