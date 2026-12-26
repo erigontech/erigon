@@ -9,6 +9,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
+	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
@@ -100,18 +102,16 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return nil
 	}
 	effectiveStart := max(startSlot, c.beaconConfig.DataColumnSidecarServeRangeStartSlot(curSlot))
-	needAllColumnsBelow := uint64(0)
-	if effectiveStart < endSlot {
-		if earliest := c.peerdasStateReader.GetEarliestAvailableSlot(); effectiveStart < earliest {
-			stored, found, err := c.dataColumnStorage.EarliestStoredSlot()
-			if err != nil {
-				log.Debug("failed to read the earliest stored column slot", "error", err)
-			}
-			if err != nil || !found || effectiveStart < stored {
-				return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
-			}
-			needAllColumnsBelow = earliest
+	var checkCustodyBelow uint64
+	if earliest := c.peerdasStateReader.GetEarliestAvailableSlot(); effectiveStart < endSlot && effectiveStart < earliest {
+		stored, found, err := c.dataColumnStorage.EarliestStoredSlot()
+		if err != nil {
+			log.Debug("failed to read the earliest stored column slot", "error", err)
 		}
+		if err != nil || !found || effectiveStart < stored {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		}
+		checkCustodyBelow = earliest
 	}
 
 	tx, err := c.indiciesDB.BeginRo(requestCtx)
@@ -119,11 +119,19 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return err
 	}
 	defer tx.Rollback()
-	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, needAllColumnsBelow)
+	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, effectiveStart, checkCustodyBelow)
 }
 
 // writeColumnsByRange serves whole blocks. Columns a block does not store take none of the response limit.
-func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot, needAllColumnsBelow uint64) error {
+func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot, effectiveStart, checkCustodyBelow uint64) error {
+	var custody map[cltypes.CustodyIndex]bool
+	if checkCustodyBelow != 0 {
+		var err error
+		custody, err = peerdasutils.GetCustodyColumns(c.me.ID(), c.peerdasStateReader.GetAdvertisedCgc())
+		if err != nil {
+			return err
+		}
+	}
 	requested := make([]uint64, 0, req.Columns.Length())
 	req.Columns.Range(func(_ int, columnIndex uint64, _ int) bool {
 		requested = append(requested, columnIndex)
@@ -153,6 +161,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 		}
 
 		columns := make([]uint64, 0, len(requested))
+		missingCustodyColumn := false
 		for _, columnIndex := range requested {
 			if ctx.Err() != nil {
 				break
@@ -163,6 +172,8 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			}
 			if exists {
 				columns = append(columns, columnIndex)
+			} else if effectiveStart <= slot && slot < checkCustodyBelow && custody[columnIndex] {
+				missingCustodyColumn = true
 			}
 		}
 		if ctx.Err() != nil {
@@ -172,18 +183,17 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			log.Debug("failed to check if data column sidecar exists", "error", err)
 			return err
 		}
-		if slot < needAllColumnsBelow && len(columns) < len(requested) {
-			saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+		if missingCustodyColumn && len(columns) == 0 {
+			missingCustodyColumn, err = c.blockHasBlobs(ctx, tx, slot, blockRoot)
 			if err != nil {
-				log.Debug("failed to list the stored data column sidecars", "error", err)
 				return err
 			}
-			if len(saved) > 0 {
-				if served == 0 {
-					return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
-				}
-				break
+		}
+		if missingCustodyColumn {
+			if served == 0 {
+				return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 			}
+			break
 		}
 		if len(columns) == 0 {
 			continue
@@ -220,6 +230,19 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 		return ctx.Err() // an aborted scan must not look like an empty range
 	}
 	return nil
+}
+
+func (c *ConsensusHandlers) blockHasBlobs(ctx context.Context, tx kv.Tx, slot uint64, blockRoot common.Hash) (bool, error) {
+	saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+	if err != nil || len(saved) > 0 {
+		return len(saved) > 0, err
+	}
+	block, err := c.beaconDB.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	if err != nil || block == nil {
+		return false, err
+	}
+	commitments, err := das.BlobCommitmentsForColumns(tx, blockRoot, block)
+	return commitments != nil, err
 }
 
 func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) error {
