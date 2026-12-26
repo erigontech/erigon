@@ -1569,14 +1569,13 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	if err := f.validateEnvelopeAgainstBlock(signedEnvelope, block, blockState); err != nil {
 		return fmt.Errorf("execution payload envelope failed gossip validation: %w", err)
 	}
-	// Only authenticated candidates may occupy an admission slot.
-	if !f.forkGraph.HasEnvelope(root) {
-		token, err := f.claimEnvelopeApply(ctx, root)
-		if err != nil {
-			return err
-		}
-		defer f.envelopeApplyAdmissions.Finish(token, false)
+	// Even a stored envelope needs a fresh EL verdict for consensus.
+	// Claim only after authenticating the candidate.
+	token, err := f.claimEnvelopeApply(ctx, root)
+	if err != nil {
+		return err
 	}
+	defer f.envelopeApplyAdmissions.Finish(token, false)
 	finishImport := f.BeginPayloadImport(block.Block.Slot)
 	defer finishImport()
 	blockState.SetPreviousStateRoot(block.Block.StateRoot)

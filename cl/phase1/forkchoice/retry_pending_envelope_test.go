@@ -604,7 +604,7 @@ func TestBusyEnvelopeChecksColumnsBeforeDeferring(t *testing.T) {
 	require.True(t, parked)
 }
 
-func TestPersistedEnvelopeBypassesBusyApply(t *testing.T) {
+func TestPersistedEnvelopeOnlySkipsAdmissionForDuplicateImport(t *testing.T) {
 	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
 	f, _ := newRetryPendingStore(t, nil)
@@ -612,15 +612,14 @@ func TestPersistedEnvelopeBypassesBusyApply(t *testing.T) {
 	holder, err := f.claimEnvelopeApply(t.Context(), root)
 	require.NoError(t, err)
 	waiting := applyWaitingAtTheGate(t, f, root)
-	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
-	f.engine = engine
-	consensusErr := f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
-	err = f.OnExecutionPayload(t.Context(), envelope, false, true)
-	f.envelopeApplyAdmissions.Finish(holder, false)
-	awaitSignal(t, waiting, "the admitted waiter")
-	require.NoError(t, consensusErr)
-	require.ErrorIs(t, err, ErrIgnore)
+	defer func() {
+		f.envelopeApplyAdmissions.Finish(holder, false)
+		awaitSignal(t, waiting, "the admitted waiter")
+	}()
+	// A stored duplicate is a no-op, but consensus still needs an EL verdict.
+	f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrIgnore)
+	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), ErrExecutionPayloadEnvelopeAdmissionBusy)
 }
 
 func TestBusyPendingEnvelopeKeepsProbeInterval(t *testing.T) {
