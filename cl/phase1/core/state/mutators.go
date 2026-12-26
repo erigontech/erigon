@@ -16,7 +16,10 @@
 
 package state
 
-import "github.com/erigontech/erigon/cl/abstract"
+import (
+	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+)
 
 func IncreaseBalance(b abstract.BeaconState, index, delta uint64) error {
 	currentBalance, err := b.ValidatorBalance(int(index))
@@ -36,4 +39,33 @@ func DecreaseBalance(b abstract.BeaconState, index, delta uint64) error {
 		newBalance = currentBalance - delta
 	}
 	return b.SetValidatorBalance(int(index), newBalance)
+}
+
+func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
+	beaconConfig := s.BeaconConfig()
+	histeresisIncrement := beaconConfig.EffectiveBalanceIncrement / beaconConfig.HysteresisQuotient
+	downwardThreshold := histeresisIncrement * beaconConfig.HysteresisDownwardMultiplier
+	upwardThreshold := histeresisIncrement * beaconConfig.HysteresisUpwardMultiplier
+
+	var err error
+	var balance uint64
+	s.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
+		balance, err = s.ValidatorBalance(index)
+		if err != nil {
+			return false
+		}
+		eb := validator.EffectiveBalance()
+		if balance+downwardThreshold < eb || eb+upwardThreshold < balance {
+			maxEffectiveBalance := GetMaxEffectiveBalanceByVersion(validator, beaconConfig, s.Version())
+			effectiveBalance := min(balance-(balance%beaconConfig.EffectiveBalanceIncrement), maxEffectiveBalance)
+			if effectiveBalance == eb {
+				return true
+			}
+			if err = s.SetEffectiveBalanceForValidatorAtIndex(index, effectiveBalance); err != nil {
+				return false
+			}
+		}
+		return true
+	})
+	return err
 }

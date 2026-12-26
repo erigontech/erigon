@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/utils"
 )
 
@@ -62,4 +63,41 @@ func TestUpgradeToIzarMatchesPyspec(t *testing.T) {
 	gotRoot, err := s.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, gotRoot)
+}
+
+func TestUpgradeToIzarKeepsLockedBalanceOfLegacySource(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, izarUpgradePre, int(clparams.HezeVersion)))
+	const source, target, eth = 3, 9, uint64(1_000_000_000)
+	s.AppendPendingConsolidation(&solid.PendingConsolidation{SourceIndex: source, TargetIndex: target})
+	s.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{ValidatorIndex: source, Amount: 15 * eth})
+	require.NoError(t, s.SetValidatorBalance(source, 40*eth))
+
+	require.NoError(t, s.UpgradeToIzar())
+
+	sourceBalance, err := s.ValidatorBalance(source)
+	require.NoError(t, err)
+	require.Equal(t, 15*eth, sourceBalance)
+	targetBalance, err := s.ValidatorBalance(target)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2_045_000_000_017), targetBalance)
+	require.Equal(t, 1, s.GetPendingPartialWithdrawals().Len())
+	require.Equal(t, uint64(target), s.GetPendingPartialWithdrawals().Get(0).ValidatorIndex)
+}
+
+func TestUpgradeToIzarKeepsEpochsOfWithdrawableLegacyValidator(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, izarUpgradePre, int(clparams.HezeVersion)))
+	const legacy = 3
+	epoch := Epoch(s)
+	require.NoError(t, s.SetExitEpochForValidatorAtIndex(legacy, epoch-2))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(legacy, epoch-1))
+
+	require.NoError(t, s.UpgradeToIzar())
+
+	validator, err := s.ValidatorForValidatorIndex(legacy)
+	require.NoError(t, err)
+	require.False(t, validator.Slashed())
+	require.Equal(t, epoch-2, validator.ExitEpoch())
+	require.Equal(t, epoch-1, validator.WithdrawableEpoch())
 }

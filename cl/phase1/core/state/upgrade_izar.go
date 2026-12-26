@@ -18,9 +18,6 @@ package state
 
 import (
 	"fmt"
-	"maps"
-	"slices"
-	"sort"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -35,16 +32,15 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	b.previousStateRoot = common.Hash{}
 	epoch := Epoch(b.BeaconState)
 	cfg := b.BeaconConfig()
+	finalizedSlot := b.FinalizedCheckpoint().Epoch * cfg.SlotsPerEpoch
 
-	b.removeUnfinalizedPQRegistrations()
 	legacyPubkeys := b.legacyValidatorPubkeys()
-	registrations := b.selfPQRegistrations(legacyPubkeys)
-	sweepThresholds, err := b.processValidatorPQRegistrations(registrations)
-	if err != nil {
+	validators := b.computeIzarValidators(b.selfPQRegistrations(finalizedSlot), legacyPubkeys)
+	if err := b.processIzarConsolidations(validators, legacyPubkeys, finalizedSlot); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
-	validators := b.computeIzarValidators(registrations, sweepThresholds, legacyPubkeys)
 	pendingDeposits := b.computeIzarPendingDeposits(validators)
+	pendingPartialWithdrawals := b.computeIzarPendingPartialWithdrawals(validators, legacyPubkeys)
 	registeredBuilders := b.builderPQRegistrations()
 	builders := b.computeIzarBuilders(registeredBuilders)
 	builderPendingPayments := b.computeIzarBuilderPendingPayments(registeredBuilders)
@@ -63,8 +59,13 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	b.rebuildPubkeyIndex()
 	b.SetBuilders(builders)
 	b.SetPendingDeposits(pendingDeposits)
+	b.SetPendingPartialWithdrawals(pendingPartialWithdrawals)
+	b.SetPendingConsolidations(solid.NewPendingConsolidationList(cfg))
 	b.SetBuilderPendingPayments(builderPendingPayments)
 	b.SetBuilderPendingWithdrawals(builderPendingWithdrawals)
+	if err := ProcessEffectiveBalanceUpdates(b); err != nil {
+		return fmt.Errorf("UpgradeToIzar: %w", err)
+	}
 	if err := InitializeAttestingSets(b); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
@@ -83,30 +84,6 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	return nil
 }
 
-// removeUnfinalizedPQRegistrations is remove_unfinalized_pq_registrations.
-func (b *CachingBeaconState) removeUnfinalizedPQRegistrations() {
-	cfg := b.BeaconConfig()
-	finalizedSlot := b.FinalizedCheckpoint().Epoch * cfg.SlotsPerEpoch
-
-	validatorRegistrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
-	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
-		if registration.Slot <= finalizedSlot {
-			validatorRegistrations.Append(registration)
-		}
-		return true
-	})
-	b.SetValidatorPQRegistrations(validatorRegistrations)
-
-	builderRegistrations := solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit)
-	b.GetBuilderPQRegistrations().Range(func(_ int, registration *solid.BuilderPQRegistration, _ int) bool {
-		if registration.Slot <= finalizedSlot {
-			builderRegistrations.Append(registration)
-		}
-		return true
-	})
-	b.SetBuilderPQRegistrations(builderRegistrations)
-}
-
 // legacyValidatorPubkeys returns compute_legacy_xmss_pubkey of each validator, in registry order.
 func (b *CachingBeaconState) legacyValidatorPubkeys() []common.Bytes40 {
 	keys := make([]common.Bytes40, b.ValidatorLength())
@@ -116,15 +93,10 @@ func (b *CachingBeaconState) legacyValidatorPubkeys() []common.Bytes40 {
 	return keys
 }
 
-// selfPQRegistrations is get_validator_pq_registrations, keyed by validator index.
-func (b *CachingBeaconState) selfPQRegistrations(legacyPubkeys []common.Bytes40) map[uint64]*solid.ValidatorPQRegistration {
-	legacy := make(map[common.Bytes40]struct{}, len(legacyPubkeys))
-	for _, key := range legacyPubkeys {
-		legacy[key] = struct{}{}
-	}
+func (b *CachingBeaconState) selfPQRegistrations(finalizedSlot uint64) map[uint64]*solid.ValidatorPQRegistration {
 	registrations := map[uint64]*solid.ValidatorPQRegistration{}
 	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
-		if _, isLegacy := legacy[common.Bytes40(registration.PQData[:40])]; registration.TargetIndex == registration.ValidatorIndex && !isLegacy {
+		if registration.Slot <= finalizedSlot && registration.TargetIndex == registration.ValidatorIndex {
 			registrations[registration.ValidatorIndex] = registration
 		}
 		return true
@@ -133,153 +105,72 @@ func (b *CachingBeaconState) selfPQRegistrations(legacyPubkeys []common.Bytes40)
 }
 
 // upgradeSweepThreshold is get_upgrade_sweep_threshold.
-func (b *CachingBeaconState) upgradeSweepThreshold(registration *solid.ValidatorPQRegistration) (uint64, error) {
+func (b *CachingBeaconState) upgradeSweepThreshold(registration *solid.ValidatorPQRegistration, validator solid.ValidatorView) uint64 {
 	cfg := b.BeaconConfig()
-	validator, err := b.ValidatorForValidatorIndex(int(registration.ValidatorIndex))
-	if err != nil {
-		return 0, err
-	}
 	sweepThreshold := uint64(registration.SweepThreshold) * cfg.EffectiveBalanceIncrement
 	if sweepThreshold < cfg.MinActivationBalance || sweepThreshold > cfg.MaxEffectiveBalanceIzar {
 		sweepThreshold = getMaxEffectiveBalanceElectra(validator, cfg)
 	}
-	return max(sweepThreshold, validator.EffectiveBalance()), nil
+	return max(sweepThreshold, validator.EffectiveBalance())
 }
 
-// consolidationTargets is get_consolidation_targets. It returns source and target pairs.
-func (b *CachingBeaconState) consolidationTargets(registered map[uint64]*solid.ValidatorPQRegistration) ([][2]uint64, error) {
+func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Validator, legacyPubkeys []common.Bytes40, finalizedSlot uint64) error {
+	cfg := b.BeaconConfig()
 	epoch := Epoch(b.BeaconState)
-	var registrations []*solid.ValidatorPQRegistration
-	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
-		registrations = append(registrations, registration)
+
+	lockedBalances := map[uint64]uint64{}
+	b.GetPendingPartialWithdrawals().Range(func(_ int, withdrawal *solid.PendingPartialWithdrawal, _ int) bool {
+		lockedBalances[withdrawal.ValidatorIndex] += withdrawal.Amount
 		return true
 	})
-	sort.SliceStable(registrations, func(i, j int) bool {
-		if registrations[i].Slot != registrations[j].Slot {
-			return registrations[i].Slot < registrations[j].Slot
-		}
-		return registrations[i].ValidatorIndex < registrations[j].ValidatorIndex
-	})
 
-	var consolidations [][2]uint64
-	for _, registration := range registrations {
-		if registration.TargetIndex == registration.ValidatorIndex {
-			continue
+	consolidate := func(sourceIndex, targetIndex uint64) error {
+		source, target := validators[sourceIndex], validators[targetIndex]
+		if source.ActivationEpoch() > epoch || source.Slashed() || target.ExitEpoch() != cfg.FarFutureEpoch ||
+			target.XMSSPublicKey() == legacyPubkeys[targetIndex] {
+			return nil
 		}
-		if _, ok := registered[registration.TargetIndex]; !ok {
-			continue
-		}
-		source, err := b.ValidatorForValidatorIndex(int(registration.ValidatorIndex))
+		targetBalance, err := b.ValidatorBalance(int(targetIndex))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if source.ActivationEpoch() > epoch {
-			continue
+		sourceBalance, err := b.ValidatorBalance(int(sourceIndex))
+		if err != nil {
+			return err
 		}
-		consolidations = append(consolidations, [2]uint64{registration.ValidatorIndex, registration.TargetIndex})
+		sweepThreshold := target.MaxEffectiveBalance()
+		amount := min(sweepThreshold-min(sweepThreshold, targetBalance), sourceBalance-min(sourceBalance, lockedBalances[sourceIndex]))
+		if err := DecreaseBalance(b, sourceIndex, amount); err != nil {
+			return err
+		}
+		return IncreaseBalance(b, targetIndex, amount)
 	}
 
 	var err error
 	b.GetPendingConsolidations().Range(func(_ int, pending *solid.PendingConsolidation, _ int) bool {
+		err = consolidate(pending.SourceIndex, pending.TargetIndex)
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	b.GetValidatorPQRegistrations().Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
+		if registration.Slot > finalizedSlot || registration.TargetIndex == registration.ValidatorIndex {
+			return true
+		}
 		var source solid.ValidatorView
-		if source, err = b.ValidatorForValidatorIndex(int(pending.SourceIndex)); err != nil {
+		if source, err = b.ValidatorForValidatorIndex(int(registration.ValidatorIndex)); err != nil {
 			return false
 		}
-		if source.Slashed() {
-			return true
+		if source.ExitEpoch() == cfg.FarFutureEpoch {
+			err = consolidate(registration.ValidatorIndex, registration.TargetIndex)
 		}
-		if _, ok := registered[pending.TargetIndex]; !ok {
-			return true
-		}
-		consolidations = append(consolidations, [2]uint64{pending.SourceIndex, pending.TargetIndex})
-		return true
+		return err == nil
 	})
-	return consolidations, err
+	return err
 }
 
-// applyUpgradeConsolidation is apply_upgrade_consolidation.
-func (b *CachingBeaconState) applyUpgradeConsolidation(source, target, amount uint64) error {
-	if err := IncreaseBalance(b, target, amount); err != nil {
-		return err
-	}
-	if err := DecreaseBalance(b, source, amount); err != nil {
-		return err
-	}
-	validator, err := b.ValidatorForValidatorIndex(int(source))
-	if err != nil {
-		return err
-	}
-	balance, err := b.ValidatorBalance(int(source))
-	if err != nil {
-		return err
-	}
-	floored := balance - balance%b.BeaconConfig().EffectiveBalanceIncrement
-	return b.SetEffectiveBalanceForValidatorAtIndex(int(source), min(validator.EffectiveBalance(), floored))
-}
-
-// processValidatorPQRegistrations is process_validator_pq_registrations. It returns the sweep thresholds.
-func (b *CachingBeaconState) processValidatorPQRegistrations(registered map[uint64]*solid.ValidatorPQRegistration) (map[uint64]uint64, error) {
-	sweepThresholds := make(map[uint64]uint64, len(registered))
-	for index, registration := range registered {
-		threshold, err := b.upgradeSweepThreshold(registration)
-		if err != nil {
-			return nil, err
-		}
-		sweepThresholds[index] = threshold
-	}
-
-	consolidations, err := b.consolidationTargets(registered)
-	if err != nil {
-		return nil, err
-	}
-	sources := map[uint64]struct{}{}
-	targets := map[uint64]struct{}{}
-	for _, consolidation := range consolidations {
-		source, target := consolidation[0], consolidation[1]
-		sources[source] = struct{}{}
-		targetBalance, err := b.ValidatorBalance(int(target))
-		if err != nil {
-			return nil, err
-		}
-		if targetBalance >= sweepThresholds[target] {
-			continue
-		}
-		sourceBalance, err := b.ValidatorBalance(int(source))
-		if err != nil {
-			return nil, err
-		}
-		if err := b.applyUpgradeConsolidation(source, target, min(sourceBalance, sweepThresholds[target]-targetBalance)); err != nil {
-			return nil, err
-		}
-		targets[target] = struct{}{}
-	}
-
-	pendingConsolidations := solid.NewPendingConsolidationList(b.BeaconConfig())
-	b.GetPendingConsolidations().Range(func(_ int, pending *solid.PendingConsolidation, _ int) bool {
-		if _, ok := sources[pending.SourceIndex]; !ok {
-			pendingConsolidations.Append(pending)
-		}
-		return true
-	})
-	b.SetPendingConsolidations(pendingConsolidations)
-
-	increment := b.BeaconConfig().EffectiveBalanceIncrement
-	for _, target := range slices.Sorted(maps.Keys(targets)) {
-		balance, err := b.ValidatorBalance(int(target))
-		if err != nil {
-			return nil, err
-		}
-		if err := b.SetEffectiveBalanceForValidatorAtIndex(int(target), balance-balance%increment); err != nil {
-			return nil, err
-		}
-	}
-	// The builder payment quorum of the upgrade counts the consolidated effective balances.
-	b.totalActiveBalanceCache = nil
-	return sweepThresholds, nil
-}
-
-// computeIzarValidators is compute_validators.
-func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.ValidatorPQRegistration, sweepThresholds map[uint64]uint64, legacyPubkeys []common.Bytes40) []solid.Validator {
+func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.ValidatorPQRegistration, legacyPubkeys []common.Bytes40) []solid.Validator {
 	cfg := b.BeaconConfig()
 	epoch := Epoch(b.BeaconState)
 	validators := make([]solid.Validator, 0, b.ValidatorLength())
@@ -293,15 +184,18 @@ func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.
 		if registration, ok := registered[uint64(index)]; ok {
 			pubkey = common.Bytes40(registration.PQData[:40])
 			vrfRoot = common.Bytes40(registration.PQData[40:])
-			sweepThreshold = sweepThresholds[uint64(index)]
+			sweepThreshold = b.upgradeSweepThreshold(registration, validator)
 		} else {
 			pubkey = legacyPubkeys[index]
 			vrfRoot = ComputeLegacyVrfRoot(validator.PublicKey())
 			sweepThreshold = getMaxEffectiveBalanceElectra(validator, cfg)
-			exitEpoch = min(exitEpoch, epoch)
-			if !validator.Slashed() {
-				withdrawableEpoch = min(withdrawableEpoch, epoch+cfg.UnregisteredValidatorWithdrawabilityDelay)
+		}
+		if pubkey == legacyPubkeys[index] && !validator.Slashed() && withdrawableEpoch >= epoch {
+			delayedEpoch := epoch + cfg.UnregisteredValidatorWithdrawabilityDelay
+			if exitEpoch != cfg.FarFutureEpoch {
+				delayedEpoch = max(withdrawableEpoch, delayedEpoch)
 			}
+			exitEpoch, withdrawableEpoch = min(exitEpoch, epoch), delayedEpoch
 		}
 		var executionAddress common.Address
 		if HasExecutionWithdrawalCredential(validator, cfg) {
@@ -324,7 +218,6 @@ func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.
 	return validators
 }
 
-// computeIzarPendingDeposits is compute_pending_deposits. It must run before the registry changes.
 func (b *CachingBeaconState) computeIzarPendingDeposits(validators []solid.Validator) *solid.ListSSZ[*solid.PendingDeposit] {
 	pendingDeposits := solid.NewPendingDepositList(b.BeaconConfig())
 	b.GetPendingDeposits().Range(func(_ int, deposit *solid.PendingDeposit, _ int) bool {
@@ -346,16 +239,29 @@ func (b *CachingBeaconState) computeIzarPendingDeposits(validators []solid.Valid
 	return pendingDeposits
 }
 
-// builderPQRegistrations is get_builder_pq_registrations, as a map from builder pubkey to XMSS key.
+func (b *CachingBeaconState) computeIzarPendingPartialWithdrawals(validators []solid.Validator, legacyPubkeys []common.Bytes40) *solid.ListSSZ[*solid.PendingPartialWithdrawal] {
+	withdrawals := solid.NewPendingWithdrawalList(b.BeaconConfig())
+	b.GetPendingPartialWithdrawals().Range(func(_ int, withdrawal *solid.PendingPartialWithdrawal, _ int) bool {
+		if validators[withdrawal.ValidatorIndex].XMSSPublicKey() != legacyPubkeys[withdrawal.ValidatorIndex] {
+			withdrawals.Append(withdrawal)
+		}
+		return true
+	})
+	return withdrawals
+}
+
 func (b *CachingBeaconState) builderPQRegistrations() map[common.Bytes48]common.Bytes40 {
-	legacy := map[common.Bytes40]struct{}{}
+	cfg := b.BeaconConfig()
+	notExiting := map[common.Bytes48]struct{}{}
 	b.GetBuilders().Range(func(_ int, builder *cltypes.Builder, _ int) bool {
-		legacy[ComputeLegacyXMSSPubkey(builder.Pubkey)] = struct{}{}
+		if builder.WithdrawableEpoch == cfg.FarFutureEpoch {
+			notExiting[builder.Pubkey] = struct{}{}
+		}
 		return true
 	})
 	registered := map[common.Bytes48]common.Bytes40{}
 	b.GetBuilderPQRegistrations().Range(func(_ int, registration *solid.BuilderPQRegistration, _ int) bool {
-		if _, isLegacy := legacy[registration.PQData]; !isLegacy {
+		if _, ok := notExiting[registration.BuilderPubkey]; ok {
 			registered[registration.BuilderPubkey] = registration.PQData
 		}
 		return true
@@ -363,7 +269,6 @@ func (b *CachingBeaconState) builderPQRegistrations() map[common.Bytes48]common.
 	return registered
 }
 
-// computeIzarBuilders is compute_builders.
 func (b *CachingBeaconState) computeIzarBuilders(registered map[common.Bytes48]common.Bytes40) *solid.ListSSZ[*cltypes.Builder] {
 	cfg := b.BeaconConfig()
 	epoch := Epoch(b.BeaconState)
