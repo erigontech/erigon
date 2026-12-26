@@ -482,6 +482,7 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 		Gascap:                  utils.RpcGasCap(ctx),
 		BlockRangeLimit:         ctx.Int(utils.RpcBlockRangeLimit.Name),
 		GetLogsMaxResults:       ctx.Int(utils.RpcGetLogsMaxResults.Name),
+		GetLogsMaxBytes:         ctx.Int(utils.RpcGetLogsMaxBytes.Name),
 		LogQueryLimit:           ctx.Int(utils.RpcLogQueryLimit.Name),
 		Feecap:                  ctx.Float64(utils.RPCGlobalTxFeeCapFlag.Name),
 		TraceCompatibility:      ctx.Bool(utils.RpcTraceCompatFlag.Name),
