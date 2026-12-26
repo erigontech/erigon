@@ -3948,19 +3948,21 @@ func TestTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 	overrides := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}
 	callConfig := &TraceCallConfig{StateOverrides: &overrides}
 	burn := `[{"to":"0x00000000000000000000000000000000000000ac","gas":"0x186a0"},["trace"]]`
-	calls := json.RawMessage("[" + burn + "," + burn + "]")
+	calls := json.RawMessage("[" + burn + "," + burn + "," + burn + "]")
 	latest := rpc.LatestBlockNumber
 	block := &rpc.BlockNumberOrHash{BlockNumber: &latest}
 
 	t.Run("budget used up", func(t *testing.T) {
-		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: 100_000})
+		// The second call gets the 50,000 left, so the third finds the budget used up.
+		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: 150_000})
 		_, err := api.CallMany(t.Context(), calls, block, callConfig, nil)
 		require.ErrorContains(t, err, "--rpc.gascap")
+		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
 	})
 	t.Run("no gas cap", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 		results, err := api.CallMany(t.Context(), calls, block, callConfig, nil)
 		require.NoError(t, err)
-		require.Len(t, results, 2)
+		require.Len(t, results, 3)
 	})
 }

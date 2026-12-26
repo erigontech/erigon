@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"time"
@@ -827,7 +828,7 @@ func (api *TraceAPIImpl) callBlock(
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, bs, txs, msgs, callParams,
-			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */, nil /* gasBudget */)
+			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */, math.MaxUint64/2 /* gasBudget */)
 	}
 
 	if cmErr != nil {
