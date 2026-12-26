@@ -139,33 +139,21 @@ func TestInvalidatedBlockIsNotOptimistic(t *testing.T) {
 	requireOptimistic(t, store, false, roots...)
 }
 
-func TestValidVerdictCoversUnverifiedAncestors(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		validate func(*testing.T, *ForkChoiceStore, *cltypes.SignedBeaconBlock)
-	}{
-		{"new payload", func(t *testing.T, store *ForkChoiceStore, head *cltypes.SignedBeaconBlock) {
-			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
-			require.NoError(t, store.OnBlock(t.Context(), head, true, true, false))
-		}},
-		{"forkchoice update", func(t *testing.T, store *ForkChoiceStore, head *cltypes.SignedBeaconBlock) {
-			require.NoError(t, store.OnBlock(t.Context(), head, false, true, false))
-			store.OnHeadPayloadValidated(mustRoot(t, head), head.Block.Body.ExecutionPayload.BlockHash)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blocks, anchor, _ := tests.GetBellatrixRandom()
-			store := newBlockTestStore(t, anchor)
-			roots := importUnverifiedBlocks(t, store, blocks[:3])
-			requireOptimistic(t, store, true, roots...)
+func TestValidPayloadCoversUnverifiedAncestors(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	notValidated, head := blocks[0], blocks[3]
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	store.OnTick(slotStartTimeMs(store, notValidated.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), notValidated, true, true, false))
+	roots := append(importUnverifiedBlocks(t, store, blocks[1:3]), mustRoot(t, notValidated))
+	requireOptimistic(t, store, true, roots...)
 
-			head := blocks[3]
-			store.OnTick(slotStartTimeMs(store, head.Block.Slot))
-			tc.validate(t, store, head)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
+	store.OnTick(slotStartTimeMs(store, head.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), head, true, true, false))
 
-			requireOptimistic(t, store, false, append(roots, mustRoot(t, head))...)
-		})
-	}
+	requireOptimistic(t, store, false, append(roots, mustRoot(t, head))...)
 }
 
 func TestValidGloasPayloadCoversUnverifiedPreGloasAncestors(t *testing.T) {
