@@ -149,6 +149,15 @@ type stubFrozenHeaders struct {
 
 func (s stubFrozenHeaders) FrozenBlocks() uint64 { return s.frozen }
 
+// The pinned generation is self-consistent: its bound is its own coverage end,
+// which is where its header walk stops. frozen stays the tier-level counter, so a
+// caller still reading that is visible as a disagreement.
+func (s stubFrozenHeaders) FrozenBlocksInView(kv.Getter) uint64 { return s.visibleTo }
+
+func (s stubFrozenHeaders) HeadersRangeInView(_ kv.Getter, walker func(*types.Header) error) error {
+	return s.headersRange(context.Background(), walker)
+}
+
 // GetPruneMarkerSafeThreshold consults these; the embedded interface is
 // nil so they must be real.
 func (s stubFrozenHeaders) FrozenBorBlocks(bool) uint64             { return s.frozen }
@@ -260,12 +269,10 @@ func TestExtendTDFromSnapshots_SkipsBlocksAlreadySeeded(t *testing.T) {
 	require.Equal(t, uint256.NewInt(4242).String(), td.String(), "an existing TD row must not be rewritten")
 }
 
-// headersRange makes stubFrozenHeaders yield only the headers whose
-// files are "visible", which can stop short of FrozenBlocks(). Real
-// ForEachHeader walks the visible segment set, and that set ends at the
-// first coverage gap, while FrozenBlocks() reports segmentsMax and
-// ignores gaps.
-func (s stubFrozenHeaders) HeadersRange(ctx context.Context, walker func(*types.Header) error) error {
+// headersRange yields the headers of the pinned generation, which ends at
+// visibleTo. FrozenBlocks() can sit above that: it is the live files' bound, and
+// a set published since is a different generation from the one being walked.
+func (s stubFrozenHeaders) headersRange(ctx context.Context, walker func(*types.Header) error) error {
 	for n := uint64(0); n <= s.visibleTo; n++ {
 		h, _ := s.HeaderByNumber(ctx, nil, n)
 		if h == nil {
@@ -312,4 +319,35 @@ func TestFillDBFromSnapshots_WatermarkRecordsWhatWasWritten(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), got,
 		"watermark must be the highest block seeded, not FrozenBlocks() — otherwise the unwritten remainder is stranded")
+}
+
+// TestFillDBFromSnapshots_StageProgressStopsWhereTheFilesDo pins that the
+// stages the fill advances are advanced to what the block files can actually
+// serve, not to the tier-level frozen counter.
+//
+// A stage progress above the files' coverage is a claim the files cannot
+// answer: execution asks for a header in the gap, the read reports it absent,
+// and the node halts instead of fetching it.
+func TestFillDBFromSnapshots_StageProgressStopsWhereTheFilesDo(t *testing.T) {
+	t.Parallel()
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	ctx := context.Background()
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	// The frozen counter claims 200; the set the headers are read from ends at 100.
+	br := stubFrozenHeaders{frozen: 200, visibleTo: 100, difficulty: 1}
+
+	for _, st := range []stages.SyncStage{stages.Bodies, stages.BlockHashes, stages.Senders} {
+		require.NoError(t, stages.SaveStageProgress(tx, st, 200))
+	}
+
+	require.NoError(t, rawdbreset.FillDBFromSnapshots("test", ctx, tx, dirs, br, log.New()))
+
+	got, err := stages.GetStageProgress(tx, stages.Headers)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), got,
+		"the Headers stage must stop where the files the fill read from stop, not where the frozen counter claims")
 }

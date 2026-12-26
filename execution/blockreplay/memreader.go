@@ -281,8 +281,13 @@ func (r *memBlockReader) BadHeaderNumber(ctx context.Context, tx kv.Getter, hash
 
 // --- misc / freezing ---
 
-func (r *memBlockReader) FrozenBlocks() uint64                      { return 0 }
-func (r *memBlockReader) FrozenBlocksInView(kv.Getter) uint64       { return 0 }
+func (r *memBlockReader) FrozenBlocks() uint64                { return 0 }
+func (r *memBlockReader) FrozenBlocksInView(kv.Getter) uint64 { return 0 }
+
+// HeadersRangeInView walks nothing: this reader serves from memory and holds no
+// block files.
+func (r *memBlockReader) HeadersRangeInView(kv.Getter, func(*types.Header) error) error { return nil }
+
 func (r *memBlockReader) FrozenBlocksObserved() (uint64, bool)      { return 0, false }
 func (r *memBlockReader) FrozenBorBlocks(align bool) uint64         { return 0 }
 func (r *memBlockReader) FreezingCfg() ethconfig.BlocksFreezing     { return ethconfig.BlocksFreezing{} }

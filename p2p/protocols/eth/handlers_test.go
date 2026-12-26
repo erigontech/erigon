@@ -508,9 +508,6 @@ func (m *mockHeaderReader) ReadAncestor(_ kv.Getter, hash common.Hash, number, a
 	return anc.Hash(), number - ancestor
 }
 
-func (m *mockHeaderReader) HeadersRange(_ context.Context, _ func(*types.Header) error) error {
-	return nil
-}
 func (m *mockHeaderReader) Integrity(_ context.Context, _ kv.Getter) error { return nil }
 
 // TestAnswerGetBlockHeadersQuery_HashModeSkip guards against a regression where
@@ -587,9 +584,6 @@ func (balHeaderReader) ReadAncestor(kv.Getter, common.Hash, uint64, uint64, *uin
 	panic("not expected")
 }
 
-func (balHeaderReader) HeadersRange(context.Context, func(*types.Header) error) error {
-	panic("not expected")
-}
 func (balHeaderReader) Integrity(context.Context, kv.Getter) error { panic("not expected") }
 
 // TestAnswerGetBlockAccessListsQuery_OrderedResponseWithMissing verifies that

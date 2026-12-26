@@ -1623,11 +1623,10 @@ func DumpBodies(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blo
 	return lastTxNum, nil
 }
 
-func ForEachHeader(s *blocksnapshots.RoSnapshots, walker func(header *types.Header) error) error {
+// ForEachHeaderInView walks every header of a generation the caller pins, so the
+// walk and whatever else the caller asks of that generation describe one set.
+func ForEachHeaderInView(view *blocksnapshots.View, walker func(header *types.Header) error) error {
 	word := make([]byte, 0, 2*4096)
-
-	view := s.View()
-	defer view.Close()
 
 	// header is hoisted: walker must not retain &header beyond its callback.
 	var header types.Header

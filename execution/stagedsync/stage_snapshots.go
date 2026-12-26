@@ -599,7 +599,9 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 		cfg.notifier.Events.OnNewSnapshot()
 	}
 
-	frozenBlocks := cfg.blockReader.FrozenBlocks()
+	// The generation tx pinned above is the one FillDBFromSnapshots reads, so the
+	// progress written here is bounded by it rather than by the live files.
+	frozenBlocks := cfg.blockReader.FrozenBlocksInView(tx)
 	if s.BlockNumber < frozenBlocks { // allow genesis
 		if err := s.Update(tx, frozenBlocks); err != nil {
 			return err

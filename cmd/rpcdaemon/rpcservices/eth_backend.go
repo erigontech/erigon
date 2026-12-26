@@ -141,6 +141,10 @@ func (back *RemoteBackend) FrozenBlocksInView(tx kv.Getter) uint64 {
 	return back.blockReader.FrozenBlocksInView(tx)
 }
 
+func (back *RemoteBackend) HeadersRangeInView(tx kv.Getter, walker func(header *types.Header) error) error {
+	return back.blockReader.HeadersRangeInView(tx, walker)
+}
+
 func (back *RemoteBackend) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (body *types.BodyForStorage, err error) {
 	return back.blockReader.CanonicalBodyForStorage(ctx, tx, blockNum)
 }

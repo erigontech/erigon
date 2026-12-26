@@ -16,11 +16,48 @@ answers. The other documents in this directory build on it.
 | Erigon | Tier operation |
 | --- | --- |
 | retire | write back a range from hot to cold, local |
+| promote | fill hot from cold for a range cold already holds |
 | prune | free the hot tier for a range the cold tier now holds |
 | download | fill a cold local line from cold remote |
 | merge | compaction within the cold tier |
 | seed | serve cold local to cold remote |
 | unwind | invalidate hot, and invalidate the cold lines the reorg orphaned |
+
+## Promote: filling hot from cold
+
+The table above names every direction but one. `retire` writes a range from hot
+to cold and `prune` frees hot once cold holds it; nothing named the inverse.
+The operation exists all the same - removing the database and restarting is
+that operation, asked for the whole chain at once - and because it had no name
+it had no specification, so it runs on whatever the directory happens to
+contain.
+
+**A promote is a set operation, and the set is the unit.** Demote already works
+that way: a block triple is built in staging, verified, and given its real name
+only once every member is there, so a partial generation never carries a name a
+reader would trust. A promote takes the same constraint from the other side.
+The range it fills is the range the cold set supports completely - every type
+present, every dependency present, contiguous from the frontier - and a range
+the set supports only in part is not promoted at all.
+
+**The bound belongs to the set, not to either tier alone.** Hot's stage
+progress and the state files' commitment each name a coordinate, and neither is
+the answer on its own: a promote reaches as far as the whole set reaches, which
+is the lowest of what its types and families agree on. Taking the bound from
+one family and serving the reads from another is how a promote begins past what
+it can read.
+
+**Removing the database is the degenerate promote** - fill hot from cold for
+everything cold supports, starting from nothing. Stated that way the second
+operational step disappears: "remove the newest files too, if it will not
+start" is a person computing the largest complete prefix by hand, and that
+prefix is the promote's own bound.
+
+**A promote that cannot reach what hot requires is a fault, not a halt.** When
+the state the node resumes from names a coordinate the cold set does not
+support, the set answers `unreadable` - it claims the coordinate and cannot
+serve it - and the node resumes from the last coordinate the set does support.
+Halting hands the operator back the manual step this section exists to remove.
 
 ## The lookup contract
 

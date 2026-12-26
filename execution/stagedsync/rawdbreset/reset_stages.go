@@ -139,15 +139,16 @@ func ResetBlocks(db kv.RwDB, tx kv.RwTx, br dbservices.FullBlockReader, bw *bloc
 		return err
 	}
 
-	if br.FrozenBlocks() > 0 {
-		logger.Info("filling db from snapshots", "blocks", br.FrozenBlocks())
+	// The bound comes from the generation tx pinned, the one the fill reads, so the
+	// stages are not left claiming blocks that generation cannot serve.
+	if blocksAvailable := br.FrozenBlocksInView(tx); blocksAvailable > 0 {
+		logger.Info("filling db from snapshots", "blocks", blocksAvailable)
 		if err := FillDBFromSnapshots("filling_db_from_snapshots", context.Background(), tx, dirs, br, logger); err != nil {
 			return err
 		}
-		_ = stages.SaveStageProgress(tx, stages.Snapshots, br.FrozenBlocks())
-		_ = stages.SaveStageProgress(tx, stages.Headers, br.FrozenBlocks())
-		_ = stages.SaveStageProgress(tx, stages.Bodies, br.FrozenBlocks())
-		_ = stages.SaveStageProgress(tx, stages.Senders, br.FrozenBlocks())
+		for _, stage := range []stages.SyncStage{stages.Snapshots, stages.Headers, stages.Bodies, stages.Senders} {
+			_ = stages.SaveStageProgress(tx, stage, blocksAvailable)
+		}
 	}
 
 	return nil
@@ -266,16 +267,19 @@ func Reset(ctx context.Context, db kv.RwDB, stagesList ...stages.SyncStage) erro
 }
 
 func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs datadir.Dirs, blockReader dbservices.FullBlockReader, logger log.Logger) error {
-	blocksAvailable := blockReader.FrozenBlocks()
+	// Every block this fill reads comes from the generation tx pinned, so the
+	// bound it writes into the stages comes from there too. The live files can
+	// already be a set ahead, and a stage left claiming blocks that generation
+	// cannot serve halts execution instead of fetching them.
+	blocksAvailable := blockReader.FrozenBlocksInView(tx)
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 	pruneMarkerBlockThreshold := GetPruneMarkerSafeThreshold(blockReader)
 
-	// Highest block for which TD was actually written below. Distinct
-	// from blocksAvailable: HeadersRange yields only the headers whose
-	// .seg files are open, which can lag FrozenBlocks(). Recording the
-	// intent rather than the outcome leaves the unseeded remainder
-	// permanently invisible to ExtendTDFromSnapshots.
+	// Highest block for which TD was actually written below. It falls short of
+	// blocksAvailable when the last file holds fewer records than its name
+	// claims; recording the intent rather than the outcome would leave the
+	// unseeded remainder permanently invisible to ExtendTDFromSnapshots.
 	var tdSeededTo uint64
 
 	// updating the progress of further stages (but only forward) that are contained inside of snapshots
@@ -305,7 +309,7 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 				var td uint256.Int
 				var walkFirst, walkLast, walkCount uint64
 				blockNumBytes := make([]byte, 8)
-				if err := blockReader.HeadersRange(ctx, func(header *types.Header) error {
+				if err := blockReader.HeadersRangeInView(tx, func(header *types.Header) error {
 					blockNum, blockHash := header.Number.Uint64(), header.Hash()
 					if walkCount == 0 {
 						walkFirst = blockNum
@@ -318,7 +322,7 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 					// What can happen if chaindata is deleted is that maybe header.seg progress is lower or higher than
 					// body.seg progress. In this case we need to skip the header, and "normalize" the progress to keep them in sync.
 					if blockNum > blocksAvailable {
-						return nil // This can actually happen as FrozenBlocks() is SegmentIdMax() and not the last .seg
+						return nil
 					}
 					// Always write TD. Caplin's BlockCollector.Flush reads parent.TD
 					// for the block right after the mode-B unwind target; if that
@@ -350,7 +354,7 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 						return ctx.Err()
 					case <-logEvery.C:
 						logger.Info(fmt.Sprintf("[%s] Total difficulty index: %s/%s", logPrefix,
-							common.PrettyExact(header.Number.Uint64()), common.PrettyExact(blockReader.FrozenBlocks())))
+							common.PrettyExact(header.Number.Uint64()), common.PrettyExact(blocksAvailable)))
 					default:
 					}
 					return nil
@@ -390,7 +394,7 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-logEvery.C:
-					logger.Info(fmt.Sprintf("[%s] MaxTxNums index: %s/%s", logPrefix, common.PrettyExact(blockNum), common.PrettyExact(blockReader.FrozenBlocks())))
+					logger.Info(fmt.Sprintf("[%s] MaxTxNums index: %s/%s", logPrefix, common.PrettyExact(blockNum), common.PrettyExact(blocksAvailable)))
 				default:
 				}
 				if baseTxNum+txAmount == 0 {
@@ -400,7 +404,7 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 				// What can happen if chaindata is deleted is that maybe header.seg progress is lower or higher than
 				// body.seg progress. In this case we need to skip the header, and "normalize" the progress to keep them in sync.
 				if blockNum > blocksAvailable {
-					return nil // This can actually happen as FrozenBlocks() is SegmentIdMax() and not the last .seg
+					return nil
 				}
 				if blockNum >= pruneMarkerBlockThreshold || blockNum == 0 {
 					if err := rawdbv3.TxNums.Append(tx, blockNum, maxTxNum); err != nil {
@@ -411,16 +415,13 @@ func FillDBFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, dirs
 			}); err != nil {
 				return fmt.Errorf("build txNum => blockNum mapping: %w", err)
 			}
-			if blockReader.FrozenBlocks() > 0 {
+			if blocksAvailable > 0 {
 				retiredBody := func(blockNum uint64, _ common.Hash) (*types.BodyForStorage, error) {
 					return blockReader.CanonicalBodyForStorage(ctx, tx, blockNum)
 				}
-				// FrozenBlocks() is the segment-id max, which the loop above
-				// warns can sit either side of the frozen bodies it just
-				// indexed. So this start is derived from the chain rather
-				// than from a truncation, and has to tolerate the index tip
-				// already being past it.
-				if err := rawdb.AppendCanonicalTxNumsFromTip(tx, blockReader.FrozenBlocks()+1, retiredBody); err != nil {
+				// The start is derived from the chain rather than from a truncation,
+				// so it has to tolerate the index tip already being past it.
+				if err := rawdb.AppendCanonicalTxNumsFromTip(tx, blocksAvailable+1, retiredBody); err != nil {
 					return err
 				}
 			} else {
@@ -533,8 +534,8 @@ func ExtendTDFromSnapshots(logPrefix string, ctx context.Context, tx kv.RwTx, bl
 			return fmt.Errorf("header %d during snapshot TD seed: %w", blockNum, err)
 		}
 		if header == nil {
-			// FrozenBlocks() is SegmentIdMax(), not the last .seg, so the
-			// tail can be short. Seed what exists and record it.
+			// blocksAvailable is the live files' bound; the generation tx pinned
+			// need not reach it. Seed what exists and record it.
 			blocksAvailable = blockNum - 1
 			break
 		}

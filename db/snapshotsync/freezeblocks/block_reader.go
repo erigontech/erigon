@@ -104,7 +104,7 @@ func (r *RemoteBlockReader) ReadAncestor(tx kv.Getter, hash common.Hash, number,
 	panic("not implemented")
 }
 
-func (r *RemoteBlockReader) HeadersRange(ctx context.Context, walker func(header *types.Header) error) error {
+func (r *RemoteBlockReader) HeadersRangeInView(tx kv.Getter, walker func(header *types.Header) error) error {
 	panic("not implemented")
 }
 
@@ -536,6 +536,12 @@ func (r *BlockReader) IsFrozen(_ context.Context, blockNum uint64) (bool, error)
 // must ask the same generation it reads from, not the live set that may be ahead of it.
 func (r *BlockReader) FrozenBlocksInView(tx kv.Getter) uint64 { return r.view(tx).BlocksAvailable() }
 
+// HeadersRangeInView walks the headers of tx's pinned generation, so a pass that
+// reads its other blocks through tx walks the same set it bounds itself by.
+func (r *BlockReader) HeadersRangeInView(tx kv.Getter, walker func(header *types.Header) error) error {
+	return ForEachHeaderInView(r.view(tx), walker)
+}
+
 // MinimumBlockAvailable returns a best-effort block-availability floor from tx's
 // pinned snapshots, falling back to MDBX when the snapshot set is incomplete.
 // If MDBX has no body after genesis, it keeps the bound from the available snapshot
@@ -590,10 +596,6 @@ func (r *BlockReader) findFirstCompleteBlock(tx kv.Tx) (uint64, bool, error) {
 	return result, true, nil
 }
 func (r *BlockReader) FreezingCfg() ethconfig.BlocksFreezing { return r.sn.Cfg() }
-
-func (r *BlockReader) HeadersRange(ctx context.Context, walker func(header *types.Header) error) error {
-	return ForEachHeader(r.sn, walker)
-}
 
 // HasBlockFilesRoTx is a tx (e.g. a temporal tx) that can carry a block-files
 // view pinned for its lifetime. BlockFilesRoTx returns nil when it carries none

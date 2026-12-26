@@ -2474,11 +2474,11 @@ var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 //
 // The code is [github.com/erigontech/erigon/execution/stagedsync/rawdbreset.FillDBFromSnapshots].
 //
-// Code hash 40ba5c91df551686; a test runs it.
+// Code hash 96c140b81c3befa4; a test runs it.
 var RawdbresetFillDBFromSnapshots = Translation{
 	File:     "execution/stagedsync/rawdbreset/reset_stages.go",
 	Decl:     "FillDBFromSnapshots",
-	Hash:     "40ba5c91df551686",
+	Hash:     "96c140b81c3befa4",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_seedFromFiles,
