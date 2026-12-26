@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -45,9 +48,18 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 		return nil, err
 	}
 	defer tx.Rollback()
+	finalizedSlot := a.forkchoiceStore.FinalizedSlot()
+	selectedRoot, selectedSlot := a.memoizedSelectedHead()
+	canonicalRoots := make(map[uint64]common.Hash)
+	canonicalRootAt := func(slot uint64) (common.Hash, error) {
+		if root, ok := canonicalRoots[slot]; ok {
+			return root, nil
+		}
+		root, err := a.canonicalRootAt(tx, selectedRoot, selectedSlot, slot)
+		canonicalRoots[slot] = root
+		return root, err
+	}
 	var candidates []common.Hash
-	var potentialRoot common.Hash
-	// First lets find some good candidates for the query. TODO(Giulio2002): this does not give all the headers.
 	switch {
 	case queryParentHash != nil:
 		// get all blocks with this parent
@@ -55,31 +67,35 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, blockRoots...)
+		candidates = putFirst(blockRoots, selectedRoot)
 	case querySlot != nil:
-		potentialRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, *querySlot)
+		canonicalRoot, err := canonicalRootAt(*querySlot)
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, potentialRoot)
-	default:
-		headSlot := a.syncedData.HeadSlot()
-		if headSlot == 0 {
-			break
-		}
-		potentialRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, headSlot)
+		candidates, err = blockRootsAtSlot(tx, canonicalRoot, *querySlot)
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, potentialRoot)
+	case a.syncedData.HeadSlot() != 0:
+		if selectedRoot == (common.Hash{}) {
+			var statusCode int
+			selectedRoot, selectedSlot, statusCode, err = a.getSelectedHead()
+			if err != nil {
+				return nil, beaconhttp.NewEndpointError(statusCode, err)
+			}
+		}
+		candidates, err = blockRootsAtSlot(tx, selectedRoot, selectedSlot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Now we assemble the response
 	anyOptimistic := false
 	allFinalized := true
-	finalizedSlot := a.forkchoiceStore.FinalizedSlot()
 	headers := make([]*headerResponse, 0, len(candidates))
 	for _, root := range candidates {
-		signedHeader, err := a.blockReader.ReadHeaderByRoot(ctx, tx, root)
+		signedHeader, err := a.readHeaderByRoot(ctx, tx, root)
 		if err != nil {
 			return nil, err
 		}
@@ -87,7 +103,7 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 			continue
 		}
 
-		canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, signedHeader.Header.Slot)
+		canonicalRoot, err := canonicalRootAt(signedHeader.Header.Slot)
 		if err != nil {
 			return nil, err
 		}
@@ -103,6 +119,21 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 	return newBeaconResponse(headers).WithFinalized(len(headers) > 0 && allFinalized).WithOptimistic(anyOptimistic), nil
 }
 
+func blockRootsAtSlot(tx kv.Tx, first common.Hash, slot uint64) ([]common.Hash, error) {
+	roots, err := beacon_indicies.ReadBlockRootsAtSlot(tx, slot)
+	if err != nil {
+		return nil, err
+	}
+	return putFirst(roots, first), nil
+}
+
+func putFirst(roots []common.Hash, first common.Hash) []common.Hash {
+	if first == (common.Hash{}) {
+		return roots
+	}
+	return slices.Insert(slices.DeleteFunc(roots, func(root common.Hash) bool { return root == first }), 0, first)
+}
+
 func (a *ApiHandler) getHeader(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
 	tx, err := a.indiciesDB.BeginRo(ctx)
@@ -114,30 +145,31 @@ func (a *ApiHandler) getHeader(w http.ResponseWriter, r *http.Request) (*beaconh
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	root, err := a.rootFromBlockId(tx, blockId)
+	selectedRoot, selectedSlot := a.memoizedSelectedHead()
+	slot := blockId.GetSlot()
+	var root common.Hash
+	if slot != nil {
+		root, err = a.canonicalRootAt(tx, selectedRoot, selectedSlot, *slot)
+	} else {
+		root, err = a.rootFromBlockId(tx, blockId)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	signedHeader, live, err := a.readHeaderByRoot(ctx, tx, root)
+	signedHeader, err := a.readHeaderByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}
 
-	if signedHeader == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
+	if signedHeader == nil || (slot != nil && signedHeader.Header.Slot != *slot) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %s", chi.URLParam(r, "block_id")))
 	}
-	var canonicalRoot common.Hash
-	canonicalRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, signedHeader.Header.Slot)
+	canonicalRoot, err := a.canonicalRootAt(tx, selectedRoot, selectedSlot, signedHeader.Header.Slot)
 	if err != nil {
 		return nil, err
 	}
 	canonical := blockId.Head() || canonicalRoot == root
-	if live && !canonical && a.enableMemoizedHeadState {
-		if selectedRoot, _, ok := a.syncedData.SelectedHead(); ok {
-			canonical = selectedRoot == root || a.forkchoiceStore.Ancestor(selectedRoot, signedHeader.Header.Slot).Root == root
-		}
-	}
 
 	return newBeaconResponse(&headerResponse{
 		Root:      root,
@@ -147,21 +179,44 @@ func (a *ApiHandler) getHeader(w http.ResponseWriter, r *http.Request) (*beaconh
 		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 }
 
-func (a *ApiHandler) readHeaderByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlockHeader, bool, error) {
+func (a *ApiHandler) memoizedSelectedHead() (common.Hash, uint64) {
+	if !a.enableMemoizedHeadState {
+		return common.Hash{}, 0
+	}
+	root, slot, _ := a.syncedData.SelectedHead()
+	return root, slot
+}
+
+func (a *ApiHandler) canonicalRootAt(tx kv.Tx, selectedRoot common.Hash, selectedSlot, slot uint64) (common.Hash, error) {
+	descendant := selectedRoot
+	if slot <= a.forkchoiceStore.FinalizedSlot() {
+		descendant = a.forkchoiceStore.FinalizedCheckpoint().Root
+	} else if slot >= selectedSlot && selectedRoot != (common.Hash{}) {
+		return selectedRoot, nil
+	}
+	if descendant != (common.Hash{}) {
+		if root := a.forkchoiceStore.Ancestor(descendant, slot).Root; root != (common.Hash{}) {
+			return root, nil
+		}
+	}
+	return beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+}
+
+func (a *ApiHandler) readHeaderByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlockHeader, error) {
 	signedHeader, err := a.blockReader.ReadHeaderByRoot(ctx, tx, root)
 	if err != nil || signedHeader != nil {
-		return signedHeader, false, err
+		return signedHeader, err
 	}
 	blk, header, ok := a.liveBlockAndHeader(root)
 	if !ok {
-		return nil, false, nil
+		return nil, nil
 	}
 	headerRoot, err := header.HashSSZ()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if headerRoot != root {
-		return nil, false, nil
+		return nil, nil
 	}
-	return &cltypes.SignedBeaconBlockHeader{Header: header.Copy(), Signature: blk.Signature}, true, nil
+	return &cltypes.SignedBeaconBlockHeader{Header: header.Copy(), Signature: blk.Signature}, nil
 }
