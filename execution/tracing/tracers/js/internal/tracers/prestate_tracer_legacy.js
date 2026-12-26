@@ -23,6 +23,14 @@
 	// prestate is the genesis that we're building.
 	prestate: null,
 
+	// senderStorage holds the slots that storageAccess reports for the sender
+	// until result reads the sender's account.
+	senderStorage: {},
+
+	// senderCode holds the code the sender had before default code changed it
+	// without executing an opcode, until result reads the sender's account.
+	senderCode: undefined,
+
 		// lookupAccount injects the specified account into the prestate object.
 		lookupAccount: function(addr, db) {
 			var acc = toHex(addr);
@@ -58,6 +66,12 @@
 		// At this point, we need to deduct the 'value' from the
 		// outer transaction, and move it back to the origin
 		this.lookupAccount(ctx.from, db);
+		for (var idx in this.senderStorage) {
+			this.prestate[toHex(ctx.from)].storage[idx] = this.senderStorage[idx];
+		}
+		if (this.senderCode !== undefined) {
+			this.prestate[toHex(ctx.from)].code = this.senderCode;
+		}
 
 		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
 		var toBal = bigInt(this.prestate[toHex(ctx.to)].balance.slice(2), 16);
@@ -87,15 +101,42 @@
 		this.lookupAccount(addr, db);
 	},
 
-	// step is invoked for every opcode that the VM executes.
-	step: function(log, db) {
-		// Add the current account if we just started tracing
+	storageAccess: function(addr, slot, db, ctx) {
 		if (this.prestate === null) {
 			this.prestate = {};
-			// Balance will potentially be wrong here, since this will include the value
-			// sent along with the message. We fix that in 'result()'.
-			this.lookupAccount(log.contract.getAddress(), db);
 		}
+		var acc = toHex(addr);
+		// result reads the sender after the gas refund and undoes its payments.
+		if (acc === toHex(ctx.from) && this.prestate[acc] === undefined) {
+			var idx = toHex(slot);
+			if (this.senderStorage[idx] === undefined) {
+				this.senderStorage[idx] = toHex(db.getState(addr, slot));
+			}
+			return;
+		}
+		this.lookupAccount(addr, db);
+		this.lookupStorage(addr, slot, db);
+	},
+
+	codeChange: function(addr, prevCode, db, ctx) {
+		// An EIP-7702 authorization changes code before ctx.from is set.
+		if (ctx.from === undefined) {
+			return;
+		}
+		var acc = toHex(addr);
+		if (acc === toHex(ctx.from) && this.senderCode === undefined && (this.prestate === null || this.prestate[acc] === undefined)) {
+			this.senderCode = toHex(prevCode);
+		}
+	},
+
+	// step is invoked for every opcode that the VM executes.
+	step: function(log, db) {
+		if (this.prestate === null) {
+			this.prestate = {};
+		}
+		// Balance will potentially be wrong here, since this will include the value
+		// sent along with the message. We fix that in 'result()'.
+		this.lookupAccount(log.contract.getAddress(), db);
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":
