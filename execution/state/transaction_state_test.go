@@ -438,6 +438,22 @@ func TestTransientStorage(t *testing.T) {
 	}
 }
 
+func TestTransientHashSpreadsOneWordKeys(t *testing.T) {
+	t.Parallel()
+	const n, buckets = 512, 1024
+	for word := range 4 {
+		seen := map[uint64]struct{}{}
+		for i := range n {
+			var k TransientKey
+			k[word] = uint64(i)
+			seen[transientHash(&k)%buckets] = struct{}{}
+		}
+		if len(seen) < n/2 {
+			t.Fatalf("keys differing in word %d fill %d of %d buckets", word, len(seen), buckets)
+		}
+	}
+}
+
 // Crosses transientScanLimit and grows the index several times.
 func TestTransientStorageManySlots(t *testing.T) {
 	t.Parallel()
