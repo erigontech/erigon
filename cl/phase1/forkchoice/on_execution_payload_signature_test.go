@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -657,4 +659,94 @@ func configureSelfBuildEnvelope(
 	envelope.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	rebindAdmissionBlockRoot(t, blockState, block, envelope)
 	signAdmissionEnvelopeWithKey(t, cfg, blockState, envelope, signingKey)
+}
+
+func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
+	for _, selfBuild := range []bool{false, true} {
+		for _, signedFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("selfBuild=%t signedFirst=%t", selfBuild, signedFirst), func(t *testing.T) {
+				cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+				if selfBuild {
+					configureSelfBuildEnvelope(t, cfg, blockState, block, signed, admissionSigningKey)
+				}
+				forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+				signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, "forged-envelope-key-0123456789abcdef")
+
+				store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+				pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+				require.NoError(t, err)
+				store.pendingEnvelopes = pending
+				store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, returnNilState: true}
+
+				head, err := blockState.Copy()
+				require.NoError(t, err)
+				other, err := bls.NewPrivateKeyFromIKM([]byte(otherSigningKey))
+				require.NoError(t, err)
+				require.NoError(t, head.AddValidator(solid.NewValidatorFromParameters(common.Bytes48(bls.CompressPublicKey(other.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
+				head.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{ProposerIndex: 1})
+				store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{0xff}))
+
+				copies := []*cltypes.SignedExecutionPayloadEnvelope{forged, signed}
+				if signedFirst {
+					copies = []*cltypes.SignedExecutionPayloadEnvelope{signed, forged}
+				}
+				for _, envelope := range copies {
+					require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeStateUnavailable)
+				}
+
+				parked, ok := pending.Peek(signed.Message.BeaconBlockRoot)
+				require.True(t, ok)
+				require.Equal(t, signed.Signature, parked.Signature, "a forged copy replaced the signed one")
+			})
+		}
+	}
+}
+
+type vanishingBlockForkGraph struct {
+	*replayingEnvelopeForkGraph
+	remainingReads atomic.Int32
+}
+
+func (g *vanishingBlockForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if g.remainingReads.Add(-1) < 0 {
+		return nil, false
+	}
+	return g.replayingEnvelopeForkGraph.GetBlock(root)
+}
+
+func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		blockReads int32
+		wantErr    string
+	}{
+		{name: "state", blockReads: 1 << 20, wantErr: "block state disappeared during commitment validation"},
+		{name: "block", blockReads: 1, wantErr: "failed to refresh block after commitment validation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+			forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+			signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
+			store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+			graph := &vanishingBlockForkGraph{replayingEnvelopeForkGraph: &replayingEnvelopeForkGraph{
+				persistingEnvelopeForkGraph: baseGraph, currentStateOnce: true, returnNilState: true,
+			}}
+			graph.remainingReads.Store(tc.blockReads)
+			store.forkGraph = graph
+			store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, false)
+			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+			require.NoError(t, err)
+			store.pendingEnvelopes = pending
+			root := signed.Message.BeaconBlockRoot
+			pending.Add(root, signed)
+
+			_, err = store.applyEnvelope(t.Context(), forged, false, true, false, queueMissingEnvelope, time.Now())
+
+			require.ErrorContains(t, err, tc.wantErr)
+			parked, ok := pending.Peek(root)
+			require.True(t, ok)
+			require.Same(t, signed, parked)
+		})
+	}
 }

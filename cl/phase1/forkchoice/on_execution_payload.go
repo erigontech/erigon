@@ -258,13 +258,21 @@ func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
 	blockState abstract.BeaconState,
 	blockSlot uint64,
 ) error {
+	return f.verifyEnvelopeSignatureOfProposer(signedEnvelope, blockState, blockSlot, blockState.LatestBlockHeader().ProposerIndex)
+}
+
+func (f *ForkChoiceStore) verifyEnvelopeSignatureOfProposer(
+	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
+	blockState abstract.BeaconState,
+	blockSlot uint64,
+	proposerIndex uint64,
+) error {
 	envelope := signedEnvelope.Message
 	builderIndex := envelope.BuilderIndex
 
 	var pk [48]byte
 	if builderIndex == clparams.BuilderIndexSelfBuild {
 		// Self-build: use the proposer's pubkey
-		proposerIndex := blockState.LatestBlockHeader().ProposerIndex
 		validator, err := blockState.ValidatorForValidatorIndex(int(proposerIndex))
 		if err != nil {
 			return fmt.Errorf("failed to get proposer validator: %w", err)
@@ -1434,8 +1442,23 @@ func (f *ForkChoiceStore) queuePendingEnvelope(signedEnvelope *cltypes.SignedExe
 	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
 		return
 	}
+	if parked, ok, _ := f.pendingEnvelopes.PeekOrAdd(root, signedEnvelope); ok && parked != signedEnvelope {
+		if parked != nil && !f.envelopeSignedPerHeadState(signedEnvelope) {
+			return
+		}
+		f.pendingEnvelopes.Add(root, signedEnvelope)
+	}
 	f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt)
-	f.pendingEnvelopes.Add(root, signedEnvelope)
+}
+
+func (f *ForkChoiceStore) envelopeSignedPerHeadState(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	block, ok := f.forkGraph.GetBlock(signedEnvelope.Message.BeaconBlockRoot)
+	if !ok || block == nil {
+		return false
+	}
+	return f.syncedDataManager.ViewHeadState(func(head *state.CachingBeaconState) error {
+		return f.verifyEnvelopeSignatureOfProposer(signedEnvelope, head, block.Block.Slot, block.Block.ProposerIndex)
+	}) == nil
 }
 
 func (f *ForkChoiceStore) QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
@@ -1669,9 +1692,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 		block, err = f.refreshEnvelopeBlockLocked(beaconBlockRoot)
 		if err != nil {
-			if missingMode == queueMissingEnvelope {
-				f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
-			}
+			f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
 			return false, fmt.Errorf("OnExecutionPayload: failed to refresh block after commitment validation: %w", err)
 		}
 		blockState, err = f.getStateLocked(beaconBlockRoot)
@@ -1679,9 +1700,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 			return false, fmt.Errorf("%w: OnExecutionPayload: failed to refresh block state: %w", errPendingEnvelopeAgeBounded, err)
 		}
 		if blockState == nil {
-			if missingMode == queueMissingEnvelope {
-				f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
-			}
+			f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
 			return false, fmt.Errorf("%w: block state disappeared during commitment validation for beacon_block_root %v", ErrIgnore, beaconBlockRoot)
 		}
 	}
