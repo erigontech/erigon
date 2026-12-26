@@ -60,6 +60,21 @@ func TestProposerLookaheadIsServedPerBlock(t *testing.T) {
 	}
 }
 
+func TestUnchangedProposerLookaheadIsSharedWithTheParent(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	for _, block := range blocks[:2] {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+	}
+
+	parent, ok := store.GetProposerLookahead(blocks[1].Block.ParentRoot)
+	require.True(t, ok)
+	child, ok := store.GetProposerLookahead(mustRoot(t, blocks[1]))
+	require.True(t, ok)
+	require.Same(t, parent, child)
+}
+
 func TestProposerLookaheadIsServedForTheAnchor(t *testing.T) {
 	_, anchor, _ := tests.GetBellatrixRandom()
 	lookahead := solid.NewUint64VectorSSZ(anchor.ProposerLookahead().Length())
