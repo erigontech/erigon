@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -335,27 +336,29 @@ func TestForwardSyncFetchesWhenBatchAnchorEnvelopeIsInvalid(t *testing.T) {
 }
 
 func TestForwardSyncRecoversFromForgedAnchorEnvelopeWithFullChild(t *testing.T) {
-	f, store, engine := newAnchorGateFixture(t)
-	f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
-	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
-	anchorRoot := store.AnchorRoot()
-	f.sign(t, f.full)
-	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
-	forged := *f.envelope
-	forged.Signature[0] ^= 1
-	process := func(env *cltypes.SignedExecutionPayloadEnvelope) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		_, _, err := processDownloadedBlockBatches(ctx, ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, batch,
-			map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: env})
-		require.NoError(t, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f, store, engine := newAnchorGateFixture(t)
+		f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
+		engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+		anchorRoot := store.AnchorRoot()
+		f.sign(t, f.full)
+		batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+		forged := *f.envelope
+		forged.Signature[0] ^= 1
+		process := func(env *cltypes.SignedExecutionPayloadEnvelope) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, _, err := processDownloadedBlockBatches(ctx, ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, batch,
+				map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: env})
+			require.NoError(t, err)
+		}
 
-	process(&forged)
-	require.False(t, store.HasEnvelope(anchorRoot))
-	process(f.envelope)
+		process(&forged)
+		require.False(t, store.HasEnvelope(anchorRoot))
+		process(f.envelope)
 
-	require.True(t, store.IsPayloadVerified(anchorRoot))
+		require.True(t, store.IsPayloadVerified(anchorRoot))
+	})
 }
 
 func TestForwardSyncDoesNotBlamePeerForChildOfInvalidAnchor(t *testing.T) {
@@ -623,35 +626,37 @@ func TestForwardSyncAnchorEnvelopeSource(t *testing.T) {
 }
 
 func TestForwardSyncPassesAnchorWhenPeersStopServingItsEnvelope(t *testing.T) {
-	f, store, engine := holdAnchorEnvelope(t)
-	f.sign(t, f.full)
-	lookahead := f.childOf(f.full, f.full.Block.Slot+1, false)
-	lookahead.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
-	clock := &steppedClock{EthereumClock: eth_clock.NewEthereumClock(0, common.Hash{}, f.cfg.beaconCfg), slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
-	clock.slot.Store(lookahead.Block.Slot)
-	f.cfg.ethClock = clock
-	digest, err := clock.ComputeForkDigest(f.parent.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
-	require.NoError(t, err)
-	encoder := &forwardSyncTipFixture{digest: digest}
-	blocks := encoder.encode(t, f.parent)
-	for _, block := range []*cltypes.SignedBeaconBlock{f.full, lookahead} {
-		blocks = append(append(blocks, 0), encoder.encode(t, block)...)
-	}
-	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &forwardSyncTipSentinel{firstBlocks: blocks, laterBlocks: blocks}, f.cfg.beaconCfg, clock)
-	f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	answers := 0
-	engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-		if answers++; answers == 1 {
-			return execution_client.PayloadStatusNone, errors.New("engine unreachable")
+	synctest.Test(t, func(t *testing.T) {
+		f, store, engine := holdAnchorEnvelope(t)
+		f.sign(t, f.full)
+		lookahead := f.childOf(f.full, f.full.Block.Slot+1, false)
+		lookahead.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
+		clock := &steppedClock{EthereumClock: eth_clock.NewEthereumClock(0, common.Hash{}, f.cfg.beaconCfg), slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
+		clock.slot.Store(lookahead.Block.Slot)
+		f.cfg.ethClock = clock
+		digest, err := clock.ComputeForkDigest(f.parent.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
+		require.NoError(t, err)
+		encoder := &forwardSyncTipFixture{digest: digest}
+		blocks := encoder.encode(t, f.parent)
+		for _, block := range []*cltypes.SignedBeaconBlock{f.full, lookahead} {
+			blocks = append(append(blocks, 0), encoder.encode(t, block)...)
 		}
-		return execution_client.PayloadStatusValidated, nil
-	}
+		f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &forwardSyncTipSentinel{firstBlocks: blocks, laterBlocks: blocks}, f.cfg.beaconCfg, clock)
+		f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		answers := 0
+		engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+			if answers++; answers == 1 {
+				return execution_client.PayloadStatusNone, errors.New("engine unreachable")
+			}
+			return execution_client.PayloadStatusValidated, nil
+		}
 
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
 
-	_, imported := store.GetHeader(rootOf(t, f.full))
-	require.True(t, imported)
-	require.Equal(t, 2, answers)
+		_, imported := store.GetHeader(rootOf(t, f.full))
+		require.True(t, imported)
+		require.Equal(t, 2, answers)
+	})
 }

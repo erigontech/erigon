@@ -60,6 +60,8 @@ type ForkGraph interface {
 	GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
 	IsBlockInvalid(blockRoot common.Hash) bool
+	FailedStateTransition(blockRoot common.Hash) bool
+	IsPayloadProcessed(blockRoot common.Hash) bool
 	MarkPayloadUnavailable(blockRoot common.Hash)
 	MarkPayloadAvailable(blockRoot common.Hash)
 	IsPayloadUnavailable(blockRoot common.Hash) bool
@@ -78,6 +80,7 @@ type ForkGraph interface {
 	KeepFinalizedLightClientUpdates(finalized common.Hash)
 	GetCurrentParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)
 	GetPreviousParticipationIndicies(epoch uint64) (*solid.ParticipationBitList, error)
+	HasBeaconStateOnDisk(blockRoot common.Hash) bool
 	DumpBeaconStateOnDisk(blockRoot common.Hash, state *state.CachingBeaconState, forced bool) error
 	// [New in Gloas:EIP7732] Execution payload envelope persistence.
 	// With deferred payload processing, envelopes are stored for serving by range/root

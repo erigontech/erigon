@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -34,9 +35,11 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/tests/testutil"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -59,6 +62,8 @@ var blockTestCommand = cli.Command{
 }
 
 func blockTestCmd(_ context.Context, ctx *cli.Command) error {
+	crypto.PrefaultKeccakCache()
+	types.PrefaultSenderCache()
 	// Set up logging
 	if ctx.Int(VerbosityFlag.Name) > 0 {
 		log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(ctx.Int(VerbosityFlag.Name)), log.StderrHandler))
@@ -299,6 +304,7 @@ func runBlockTest(ctx *cli.Command, fname string, filter testFilter, reportPath 
 
 // A fixture decodes from JSON and runs on the BlockTest newTest returns with it.
 type fixture interface {
+	json.Unmarshaler
 	RunCLI() error
 }
 
@@ -308,17 +314,12 @@ type fixture interface {
 func runFixtures(ctx *cli.Command, fname string, filter testFilter, reportPath func(ethconfig.BlockExecutionPath), newTest func() (fixture, *testutil.BlockTest)) ([]testResult, error) {
 	results := []testResult{}
 	var unreadable []error
-	err := decodeFixtures(fname, func(name string, dec *json.Decoder) error {
+	err := decodeFixtures(fname, func(name string, raw jsontext.Value, _ int64) error {
 		if !filter.includeCase(fname, name) {
-			var skipped json.RawMessage
-			return dec.Decode(&skipped)
+			return nil
 		}
 		test, bt := newTest()
-		start := dec.InputOffset()
-		if err := dec.Decode(test); err != nil {
-			if dec.InputOffset() == start {
-				return err // a syntax error: the decoder cannot move on to the next fixture
-			}
+		if err := test.UnmarshalJSON(raw); err != nil {
 			results = append(results, unreadableFixture(name, err))
 			unreadable = append(unreadable, fmt.Errorf("fixture %s: %w", name, err))
 			return nil

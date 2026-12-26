@@ -4171,28 +4171,30 @@ func (s *dropColumnStorage) WriteColumnSidecars(ctx context.Context, blockRoot c
 func TestLazyBlobRecoveryEndsAfterOneStoreAttempt(t *testing.T) {
 	for _, silent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("silent=%t", silent), func(t *testing.T) {
-			var columns *dropColumnStorage
-			r := startRecoveryWithPublisher(t, recoveryOptions{
-				caplinConfig: &clparams.CaplinConfig{},
-				supernode:    true,
-				unscheduled:  true,
-				instrument: func(r *recoveryRun) {
-					atFuluFromGenesis(r)
-					columns = &dropColumnStorage{DataColumnStorage: r.d.columnStorage, column: r.d.beaconConfig.NumberOfColumns - 1, silent: silent}
-					r.d.columnStorage = columns
-				},
+			synctest.Test(t, func(t *testing.T) {
+				var columns *dropColumnStorage
+				r := startRecoveryWithPublisher(t, recoveryOptions{
+					caplinConfig: &clparams.CaplinConfig{},
+					supernode:    true,
+					unscheduled:  true,
+					instrument: func(r *recoveryRun) {
+						atFuluFromGenesis(r)
+						columns = &dropColumnStorage{DataColumnStorage: r.d.columnStorage, column: r.d.beaconConfig.NumberOfColumns - 1, silent: silent}
+						r.d.columnStorage = columns
+					},
+				})
+				r.scheduleWithoutMetadata(t)
+
+				requireBlobRecoveryReleased(t, r.d, r.root)
+
+				require.Never(t, func() bool { return columns.batches.Load() != 1 }, 2*blobRecoveryValidationRetryInterval+100*time.Millisecond, 10*time.Millisecond, "column batch writes by the worker")
+				saved, err := r.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, r.root)
+				require.NoError(t, err)
+				require.Len(t, saved, int(r.d.beaconConfig.NumberOfColumns)-1)
+				require.NotContains(t, saved, columns.column)
+				r.requireNoBlobSidecars(t)
+				r.requireNoCachedRecoveryResult(t)
 			})
-			r.scheduleWithoutMetadata(t)
-
-			requireBlobRecoveryReleased(t, r.d, r.root)
-
-			require.Never(t, func() bool { return columns.batches.Load() != 1 }, 2*blobRecoveryValidationRetryInterval+100*time.Millisecond, 10*time.Millisecond, "column batch writes by the worker")
-			saved, err := r.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, r.root)
-			require.NoError(t, err)
-			require.Len(t, saved, int(r.d.beaconConfig.NumberOfColumns)-1)
-			require.NotContains(t, saved, columns.column)
-			r.requireNoBlobSidecars(t)
-			r.requireNoCachedRecoveryResult(t)
 		})
 	}
 }

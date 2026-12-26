@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -319,6 +320,53 @@ func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.
 		require.NoError(t, err)
 		assert.Equal(t, want, found, "column at slot %d", slot)
 	}
+}
+
+func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	ctrl := gomock.NewController(t)
+	blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
+	peerDas := das_mock_services.NewMockPeerDas(ctrl)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.DenebForkEpoch = 0
+	dirs := datadir.New(t.TempDir())
+	writeSegment := func(from uint64) {
+		f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+limit))
+		require.True(t, ok)
+		compressor, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		defer compressor.Close()
+		for range limit {
+			require.NoError(t, compressor.AddWord(nil))
+		}
+		require.NoError(t, compressor.Compress())
+		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+	}
+	writeSegment(0)
+	writeSegment(limit)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beaconCfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+
+	clock.EXPECT().GetCurrentSlot().Return(uint64(1_000_000))
+	blobStore.EXPECT().PruneBelow(uint64(700_000)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	cfg := &Cfg{
+		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+		ethClock:     clock,
+		beaconCfg:    &beaconCfg,
+		blobStore:    blobStore,
+		peerDas:      peerDas,
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}},
+	}
+
+	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+
+	view := sn.View()
+	defer view.Close()
+	require.Len(t, view.BlobSidecars(), 2)
 }
 
 func writePruningBlobSegment(t *testing.T, dirs datadir.Dirs, f snaptype.FileInfo, blobSlot uint64) {
