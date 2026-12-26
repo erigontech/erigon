@@ -52,10 +52,6 @@ func ReadSszOld(root fs.FS, obj ssz.Unmarshaler, version clparams.StateVersion, 
 
 func ReadBeaconState(root fs.FS, version clparams.StateVersion, name string) (*state.CachingBeaconState, error) {
 	config := clparams.MainnetBeaconConfig
-	return readBeaconState(root, version, name, &config)
-}
-
-func readBeaconState(root fs.FS, version clparams.StateVersion, name string, config *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
 	sszSnappy, err := fs.ReadFile(root, name)
 	if err != nil {
 		return nil, err
@@ -90,13 +86,13 @@ func readBeaconState(root fs.FS, version clparams.StateVersion, name string, con
 		config.IzarForkEpoch = 0
 	}
 	if configBytes, err := fs.ReadFile(root, "config.yaml"); err == nil {
-		if err := yaml.Unmarshal(configBytes, config); err != nil {
+		if err := yaml.Unmarshal(configBytes, &config); err != nil {
 			return nil, fmt.Errorf("couldn't parse config: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("couldn't read config: %w", err)
 	}
-	testState := state.New(config)
+	testState := state.New(&config)
 	if err := utils.DecodeSSZSnappy(testState, sszSnappy, int(version)); err != nil {
 		return nil, err
 	}
