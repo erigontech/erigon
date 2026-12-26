@@ -395,7 +395,9 @@ func addSszTests() {
 		With("DepositMessage", sszStaticTestByEmptyObject(&depositMessage{})).
 		With("Eth1Block", sszStaticTestByEmptyObject(&validatorEth1Block{})).
 		With("ForkData", sszStaticTestByEmptyObject(&forkData{})).
-		With("HistoricalBatch", sszStaticTestByEmptyObject(newHistoricalBatch(int(clparams.MainnetBeaconConfig.SlotsPerHistoricalRoot)))).
+		With("HistoricalBatch", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *historicalBatch {
+			return newHistoricalBatch(int(clparams.MainnetBeaconConfig.SlotsPerHistoricalRoot))
+		})).
 		With("NewPayloadRequest", sszStaticTestNewObjectByFunc(newNewPayloadRequest)).
 		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnGroupID{})).
 		With("PowBlock", sszStaticTestByEmptyObject(&powBlock{})).

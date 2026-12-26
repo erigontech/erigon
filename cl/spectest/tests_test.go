@@ -28,7 +28,16 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 )
 
-var fixturesDir = filepath.Join("..", "..", "test-fixtures-cache", "cl_"+spectest.Preset, "tests")
+func TestMain(m *testing.M) {
+	if err := spectest.UsePreset(dbg.EnvString("ERIGON_CL_SPECTEST_PRESET", "mainnet")); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+func fixturesDir() string {
+	return filepath.Join("..", "..", "test-fixtures-cache", "cl_"+spectest.Preset, "tests")
+}
 
 func Test(t *testing.T) {
 	// Skip when run as part of the broader test-all sweep; the dedicated
@@ -46,5 +55,5 @@ func Test(t *testing.T) {
 		t.Run("mainnet_gloas_gossip_time_rewind", testGloasGossipTimeRewind)
 		t.Run("mainnet_gloas_gossip_failed_block_floor", testGloasGossipFailedBlockFloor)
 	}
-	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, os.DirFS(fixturesDir))
+	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, os.DirFS(fixturesDir()))
 }

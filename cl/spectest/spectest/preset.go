@@ -20,19 +20,20 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/common/dbg"
 )
 
-var Preset = dbg.EnvString("ERIGON_CL_SPECTEST_PRESET", "mainnet")
+var Preset = "mainnet"
 
-func init() {
-	switch Preset {
+func UsePreset(name string) error {
+	switch name {
 	case "mainnet":
 	case "minimal":
 		ApplyMinimalConfig(&clparams.MainnetBeaconConfig)
 	default:
-		panic(fmt.Sprintf("unknown ERIGON_CL_SPECTEST_PRESET %q", Preset))
+		return fmt.Errorf("unknown preset %q", name)
 	}
+	Preset = name
+	return nil
 }
 
 func ApplyMinimalConfig(cfg *clparams.BeaconChainConfig) {

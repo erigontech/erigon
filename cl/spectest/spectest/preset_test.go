@@ -17,9 +17,6 @@
 package spectest
 
 import (
-	"math"
-	"os"
-	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -27,27 +24,19 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 )
 
-func TestMinimalPresetReplacesMainnetConfig(t *testing.T) {
-	if os.Getenv("ERIGON_SPECTEST_CHILD") == t.Name() {
-		cfg := clparams.MainnetBeaconConfig
-		require.Equal(t, "minimal", cfg.ConfigName)
-		require.Equal(t, uint64(8), cfg.SlotsPerEpoch)
-		require.Equal(t, uint64(32), cfg.ChurnLimitQuotient)
-		require.Equal(t, uint64(411392), cfg.FuluForkEpoch)
-		require.Equal(t, uint64(math.MaxUint64), cfg.GloasForkEpoch)
-		return
-	}
+func TestUsePreset(t *testing.T) {
+	savedConfig, savedPreset := clparams.MainnetBeaconConfig, Preset
+	t.Cleanup(func() { clparams.MainnetBeaconConfig, Preset = savedConfig, savedPreset })
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
-	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_CHILD="+t.Name(), "ERIGON_CL_SPECTEST_PRESET=minimal")
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
-}
+	require.EqualError(t, UsePreset("minimall"), `unknown preset "minimall"`)
+	require.Equal(t, savedPreset, Preset)
 
-func TestUnknownPresetFails(t *testing.T) {
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "ERIGON_CL_SPECTEST_PRESET=minimall")
-	output, err := cmd.CombinedOutput()
-	require.Error(t, err)
-	require.Contains(t, string(output), `unknown ERIGON_CL_SPECTEST_PRESET "minimall"`)
+	require.NoError(t, UsePreset("minimal"))
+	require.Equal(t, "minimal", Preset)
+	cfg := clparams.MainnetBeaconConfig
+	require.Equal(t, "minimal", cfg.ConfigName)
+	require.Equal(t, uint64(8), cfg.SlotsPerEpoch)
+	require.Equal(t, uint64(32), cfg.ChurnLimitQuotient)
+	require.Equal(t, savedConfig.FuluForkEpoch, cfg.FuluForkEpoch)
+	require.Equal(t, savedConfig.GloasForkEpoch, cfg.GloasForkEpoch)
 }

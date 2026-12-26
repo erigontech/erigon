@@ -70,7 +70,7 @@ var gloasPayloadAttestationValidCase = spectest.TestCase{
 
 func readGloasPayloadAttestationValidFixture(t *testing.T) (fstest.MapFS, map[string]any) {
 	c := gloasPayloadAttestationValidCase
-	root := os.DirFS(filepath.Join(fixturesDir, c.ConfigName, c.ForkPhaseName, c.RunnerName, c.HandlerName, c.SuiteName, c.CaseName))
+	root := os.DirFS(filepath.Join(fixturesDir(), c.ConfigName, c.ForkPhaseName, c.RunnerName, c.HandlerName, c.SuiteName, c.CaseName))
 	files := fstest.MapFS{}
 	require.NoError(t, fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {

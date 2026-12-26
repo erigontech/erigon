@@ -41,7 +41,7 @@ type configValueCount struct {
 }
 
 func testPresetConfig(t *testing.T) {
-	reference, err := readConfigReference(os.DirFS(fixturesDir), spectest.Preset)
+	reference, err := readConfigReference(os.DirFS(fixturesDir()), spectest.Preset)
 	if err != nil {
 		t.Fatalf("read %s config fixtures: %v", spectest.Preset, err)
 	}
