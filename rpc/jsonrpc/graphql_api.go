@@ -61,6 +61,9 @@ type GraphQLReceipt struct {
 	MaxPriorityFeePerGas *uint256.Int     `json:"maxPriorityFeePerGas,omitempty"`
 	MaxFeePerBlobGas     *hexutil.U256    `json:"maxFeePerBlobGas,omitempty"`
 	AccessList           types.AccessList `json:"accessList"`
+	V                    *hexutil.U256    `json:"v"`
+	R                    *hexutil.U256    `json:"r"`
+	S                    *hexutil.U256    `json:"s"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -69,6 +72,7 @@ func (r GraphQLReceipt) MarshalFastJSONTo(s *jsonstream.Stream) error {
 }
 
 func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfig *chain.Config, header *types.Header) *GraphQLReceipt {
+	v, r, s := txn.RawSignatureValues()
 	transaction := &GraphQLReceipt{
 		RPCReceipt: ethutils.MarshalReceipt(receipt, txn, chainConfig, header, true),
 		Nonce:      txn.GetNonce(),
@@ -76,6 +80,9 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 		Data:       txn.GetData(),
 		Gas:        txn.GetGasLimit(),
 		AccessList: txn.GetAccessList(),
+		V:          (*hexutil.U256)(v),
+		R:          (*hexutil.U256)(r),
+		S:          (*hexutil.U256)(s),
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil

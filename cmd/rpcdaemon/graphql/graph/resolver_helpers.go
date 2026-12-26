@@ -201,6 +201,9 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		Nonce:             hexutil.EncodeUint64(receipt.Nonce),
 		Type:              ptr(uint64(receipt.Type)),
 		Value:             receipt.Value.Hex(),
+		V:                 receipt.V.String(),
+		R:                 receipt.R.String(),
+		S:                 receipt.S.String(),
 	}
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
