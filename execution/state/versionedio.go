@@ -1357,55 +1357,58 @@ func (ws *WriteSet) zeroSameTxCreateDestructStorage() {
 // marker); the rest drop.
 func (ws *WriteSet) Snapshot() *WriteSet {
 	out := &WriteSet{}
-
-	addrs := make(map[accounts.Address]struct{})
-	for h := range ws.AllHeaders() {
-		addrs[h.Address] = struct{}{}
+	destructed := func(addr accounts.Address) bool {
+		vw, ok := ws.selfDestruct[addr]
+		return ok && vw.Val
 	}
-
-	for addr := range addrs {
-		sd := false
-		if vw, ok := ws.selfDestruct[addr]; ok {
-			out.SetSelfDestruct(addr, cloneVW(vw))
-			sd = vw.Val
+	for addr, vw := range ws.selfDestruct {
+		out.SetSelfDestruct(addr, cloneVW(vw))
+	}
+	for addr, vw := range ws.balance {
+		out.SetBalance(addr, cloneVW(vw))
+	}
+	for addr, vw := range ws.incarnation {
+		out.SetIncarnation(addr, cloneVW(vw))
+	}
+	for addr, inner := range ws.storage {
+		for k, vw := range inner {
+			out.SetStorage(addr, k, cloneVW(vw))
 		}
-		if vw, ok := ws.balance[addr]; ok {
-			out.SetBalance(addr, cloneVW(vw))
+	}
+	// CreateContract survives self-destruct: fee finalization and the BAL need
+	// the creation marker. ApplyWrites skips applying it under
+	// self-destruct, so keeping it here does not resurrect the account.
+	for addr, vw := range ws.createContract {
+		out.SetCreateContract(addr, cloneVW(vw))
+	}
+	for addr, vw := range ws.address {
+		if destructed(addr) {
+			continue
 		}
-		if vw, ok := ws.incarnation[addr]; ok {
-			out.SetIncarnation(addr, cloneVW(vw))
+		c := cloneVW(vw)
+		if ws.cells != nil && c.Val != nil {
+			c.Val = c.Val.SelfCopy()
 		}
-		if inner, ok := ws.storage[addr]; ok {
-			for k, vw := range inner {
-				out.SetStorage(addr, k, cloneVW(vw))
-			}
+		out.SetAddress(addr, c)
+	}
+	for addr, vw := range ws.nonce {
+		if !destructed(addr) {
+			out.SetNonce(addr, cloneVW(vw))
 		}
-		// CreateContract survives self-destruct: fee finalization and the BAL need
-		// the creation marker. ApplyWrites skips applying it under
-		// self-destruct, so keeping it here does not resurrect the account.
-		if vw, ok := ws.createContract[addr]; ok {
-			out.SetCreateContract(addr, cloneVW(vw))
+	}
+	for addr, vw := range ws.code {
+		if !destructed(addr) {
+			out.SetCode(addr, cloneVW(vw))
 		}
-		if !sd {
-			if vw, ok := ws.address[addr]; ok {
-				c := cloneVW(vw)
-				if ws.cells != nil && c.Val != nil {
-					c.Val = c.Val.SelfCopy()
-				}
-				out.SetAddress(addr, c)
-			}
-			if vw, ok := ws.nonce[addr]; ok {
-				out.SetNonce(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.code[addr]; ok {
-				out.SetCode(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeHash[addr]; ok {
-				out.SetCodeHash(addr, cloneVW(vw))
-			}
-			if vw, ok := ws.codeSize[addr]; ok {
-				out.SetCodeSize(addr, cloneVW(vw))
-			}
+	}
+	for addr, vw := range ws.codeHash {
+		if !destructed(addr) {
+			out.SetCodeHash(addr, cloneVW(vw))
+		}
+	}
+	for addr, vw := range ws.codeSize {
+		if !destructed(addr) {
+			out.SetCodeSize(addr, cloneVW(vw))
 		}
 	}
 	return out
