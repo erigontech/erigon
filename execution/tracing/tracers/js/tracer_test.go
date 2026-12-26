@@ -811,3 +811,21 @@ func TestTopLevelPrimitiveResults(t *testing.T) {
 	_, err = run(`42n`)
 	require.EqualError(t, err, nestedErr.Error(), "a top-level BigInt fails as a nested one does")
 }
+
+func TestCodeChangeBufferDoesNotAliasPrevCode(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		codeChange: function(addr, prevCode, db, ctx) { prevCode[0] = 0xfe; },
+		fault: function() {},
+		result: function() { return null; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnCodeChangeV2)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), addr)
+	prevCode := []byte{byte(vm.STOP)}
+	tracer.OnCodeChangeV2(addr, accounts.EmptyCodeHash, prevCode, accounts.EmptyCodeHash, nil, tracing.CodeChangeUnspecified)
+	_, err = tracer.GetResult()
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(vm.STOP)}, prevCode)
+}
