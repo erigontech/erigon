@@ -20,13 +20,18 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/posidx"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -310,4 +315,67 @@ func TestRemoveIncompatibleIndicesSkipsPositionalVi(t *testing.T) {
 
 	require.NoError(t, RemoveIncompatibleIndices(dirs))
 	require.FileExists(t, path)
+}
+
+func newSuspendTestBlockRetire(t *testing.T, snBuildAllowed *semaphore.Weighted) *BlockRetire {
+	snapshots := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), log.New())
+	t.Cleanup(snapshots.Close)
+	br := NewBlockRetire(t.Context(), 1, datadir.New(t.TempDir()), NewBlockReader(snapshots), nil, nil, &chain.Config{}, &ethconfig.Defaults, nil, snBuildAllowed, log.New())
+	t.Cleanup(br.Close)
+	return br
+}
+
+func TestSuspendRetireWaitsForRunningRetire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		br := newSuspendTestBlockRetire(t, nil)
+		finish, done := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(finish) })
+		t.Cleanup(release)
+		require.True(t, br.BuildFilesInBackground(t.Context(), 100, log.LvlDebug, dbservices.NoopSeederClient{},
+			func() error { <-finish; return nil }, func() { close(done) }))
+		synctest.Wait()
+
+		suspended := make(chan func())
+		go func() {
+			resume, err := br.SuspendRetire(t.Context())
+			assert.NoError(t, err)
+			suspended <- resume
+		}()
+		synctest.Wait()
+		select {
+		case <-suspended:
+			t.Fatal("SuspendRetire returned while a retire was running")
+		default:
+		}
+
+		release()
+		<-done
+		(<-suspended)()
+	})
+}
+
+// A rewind lowers the cutoff, so a retire scheduled before SuspendRetire must not keep its higher one.
+func TestSuspendRetireDropsScheduledCutoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		snBuildAllowed := semaphore.NewWeighted(1)
+		require.NoError(t, snBuildAllowed.Acquire(t.Context(), 1))
+		br := newSuspendTestBlockRetire(t, snBuildAllowed)
+		staleDone := make(chan struct{})
+		require.True(t, br.BuildFilesInBackground(t.Context(), 900, log.LvlDebug, dbservices.NoopSeederClient{}, nil, func() { close(staleDone) }))
+		synctest.Wait()
+
+		resume, err := br.SuspendRetire(t.Context())
+		require.NoError(t, err)
+		snBuildAllowed.Release(1)
+		synctest.Wait()
+		resume()
+		<-staleDone
+
+		var used uint64
+		done := make(chan struct{})
+		require.True(t, br.BuildFilesInBackground(t.Context(), 100, log.LvlDebug, dbservices.NoopSeederClient{},
+			func() error { used = br.retireRequest.Load().retireToBlock; return nil }, func() { close(done) }))
+		<-done
+		require.Equal(t, uint64(100), used)
+	})
 }
