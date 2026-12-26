@@ -41,18 +41,26 @@ import (
 const runForkChoiceHelperEnv = "RUN_FORK_CHOICE_HELPER"
 
 func TestForkChoiceRunnerRunsStepsAfterPayloadInfo(t *testing.T) {
+	requireForkChoiceFailsOnInvalidTick(t, "{}", "invalid on_tick is not supported")
+}
+
+func TestForkChoiceRunnerRefusesInvalidStepWithoutSignatureChecks(t *testing.T) {
+	requireForkChoiceFailsOnInvalidTick(t, "{bls_setting: 2}", "an invalid step with bls_setting 2 is not supported")
+}
+
+func requireForkChoiceFailsOnInvalidTick(t *testing.T, meta, message string) {
 	if os.Getenv(runForkChoiceHelperEnv) == "1" {
-		runForkChoiceWithTrailingInvalidTick(t)
+		runForkChoiceWithTrailingInvalidTick(t, meta)
 		return
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestForkChoiceRunnerRunsStepsAfterPayloadInfo$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), runForkChoiceHelperEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	require.Error(t, err, string(out))
-	require.Contains(t, string(out), "invalid on_tick is not supported", string(out))
+	require.Contains(t, string(out), message, string(out))
 }
 
-func runForkChoiceWithTrailingInvalidTick(t *testing.T) {
+func runForkChoiceWithTrailingInvalidTick(t *testing.T, meta string) {
 	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
 	require.NoError(t, err)
 	anchor, err := utils.EncodeSSZSnappy(genesis)
@@ -65,6 +73,7 @@ func runForkChoiceWithTrailingInvalidTick(t *testing.T) {
 `
 	root := fstest.MapFS{
 		"anchor_state.ssz_snappy": {Data: anchor},
+		"meta.yaml":               {Data: []byte(meta)},
 		"steps.yaml":              {Data: []byte(steps)},
 	}
 	c := spectest.TestCase{ForkPhaseName: "phase0"}

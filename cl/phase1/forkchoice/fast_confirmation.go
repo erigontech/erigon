@@ -109,7 +109,7 @@ type FastConfirmationVariables struct {
 	ConfirmedRoot                             common.Hash
 }
 
-func (f *ForkChoiceStore) FastConfirmationVariables() (FastConfirmationVariables, bool) {
+func (f *ForkChoiceStore) FastConfirmationVariablesForSpecTest() (FastConfirmationVariables, bool) {
 	tracker := f.fastConfirmation
 	if tracker == nil {
 		return FastConfirmationVariables{}, false

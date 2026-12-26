@@ -404,6 +404,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 
 	for stepIdx, step := range steps {
 		stepstr := fmt.Sprintf("step %d: %s", stepIdx, step.StepType())
+		require.True(t, step.GetValid() || !blsDisabled, "%s: an invalid step with bls_setting 2 is not supported by the runner", stepstr)
 		switch step.StepType() {
 		case "on_payload_info":
 			require.NotNil(t, step.BlockHash, stepstr)
@@ -652,7 +653,7 @@ func doCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e 
 }
 
 func doFastConfirmationCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e FastConfirmationChecks) {
-	got, ok := store.FastConfirmationVariables()
+	got, ok := store.FastConfirmationVariablesForSpecTest()
 	require.True(t, ok, "fast confirmation is not enabled: %s", stepstr)
 	assertExpected(t, stepstr, "previous_epoch_observed_justified_checkpoint", e.PreviousEpochObservedJustifiedCheckpoint, got.PreviousEpochObservedJustifiedCheckpoint)
 	assertExpected(t, stepstr, "current_epoch_observed_justified_checkpoint", e.CurrentEpochObservedJustifiedCheckpoint, got.CurrentEpochObservedJustifiedCheckpoint)
