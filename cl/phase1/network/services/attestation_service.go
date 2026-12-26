@@ -398,6 +398,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	// (a client MAY queue attestations for processing once block is retrieved).
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	if !ok {
+		// [REJECT] The block being voted for passes validation.
+		if s.forkchoiceStore.FailedStateTransition(root) {
+			return fmt.Errorf("block %v failed validation", root)
+		}
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
 				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
