@@ -169,7 +169,7 @@ type ForkChoiceStore struct {
 	payloadStatusByRoot     *lru.Cache[common.Hash, execution_client.PayloadStatus]
 	envelopeApplyAdmissions ExecutionPayloadEnvelopeAdmissions
 	envelopeAppliesMu       sync.Mutex
-	envelopeApplies         map[common.Hash]int // envelope applies past the signature check, by block root
+	envelopeApplies         map[common.Hash]struct{} // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
 	// Used by block production to request builder bids.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]

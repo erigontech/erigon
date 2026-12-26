@@ -1550,6 +1550,13 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 		return err
 	}
 
+	checkFinality := func() error {
+		finalizedSlot := f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch)
+		if signedEnvelope.Message.Payload.SlotNumber < finalizedSlot {
+			return fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot)
+		}
+		return nil
+	}
 	root := signedEnvelope.Message.BeaconBlockRoot
 	f.mu.RLock()
 	blockState, err := f.copyStateAtBlockRootLocked(root)
@@ -1558,13 +1565,12 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 		return fmt.Errorf("beacon block state %v is unavailable", root)
 	}
 	block, ok := f.forkGraph.GetBlock(root)
-	finalizedSlot := f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch)
 	f.mu.RUnlock()
 	if !ok || block == nil || block.Block == nil {
 		return fmt.Errorf("beacon block %v is unavailable", root)
 	}
-	if signedEnvelope.Message.Payload.SlotNumber < finalizedSlot {
-		return fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot)
+	if err := checkFinality(); err != nil {
+		return err
 	}
 	if err := f.validateEnvelopeAgainstBlock(signedEnvelope, block, blockState); err != nil {
 		return fmt.Errorf("execution payload envelope failed gossip validation: %w", err)
@@ -1576,6 +1582,9 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 		return err
 	}
 	defer f.envelopeApplyAdmissions.Finish(token, false)
+	if err := checkFinality(); err != nil {
+		return err
+	}
 	finishImport := f.BeginPayloadImport(block.Block.Slot)
 	defer finishImport()
 	blockState.SetPreviousStateRoot(block.Block.StateRoot)
@@ -1603,9 +1612,8 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	if f.payloadInvalidatedLocked(root, signedEnvelope.Message.Payload.BlockHash) {
 		return fmt.Errorf("%w: execution payload was invalidated during consensus validation", ErrInvalidExecutionPayloadEnvelope)
 	}
-	finalizedSlot = f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch)
-	if signedEnvelope.Message.Payload.SlotNumber < finalizedSlot {
-		return fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot)
+	if err := checkFinality(); err != nil {
+		return err
 	}
 	_, err = f.refreshEnvelopeBlockLocked(root)
 	return err
@@ -1781,7 +1789,8 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	}
 	if checkBlobData {
 		if err := f.checkDataAvailability(block, common.Hash(beaconBlockRoot)); err != nil {
-			if missingMode == queueMissingEnvelope && errors.Is(err, ErrEIP7594ColumnDataNotAvailable) {
+			// A local read error also needs a paced retry. Preserve the error for the caller.
+			if missingMode == queueMissingEnvelope {
 				f.addPendingEnvelope(beaconBlockRoot, signedEnvelope)
 				f.emitters.WakePendingEnvelopeRetry()
 			}
@@ -1860,26 +1869,23 @@ func (f *ForkChoiceStore) ExecutionPayloadApplyInFlight(blockRoot common.Hash) b
 	}
 	f.envelopeAppliesMu.Lock()
 	defer f.envelopeAppliesMu.Unlock()
-	return f.envelopeApplies[blockRoot] > 0
+	_, ok := f.envelopeApplies[blockRoot]
+	return ok
 }
 
 func (f *ForkChoiceStore) beginEnvelopeApply(blockRoot common.Hash) {
 	f.envelopeAppliesMu.Lock()
 	defer f.envelopeAppliesMu.Unlock()
 	if f.envelopeApplies == nil {
-		f.envelopeApplies = make(map[common.Hash]int)
+		f.envelopeApplies = make(map[common.Hash]struct{})
 	}
-	f.envelopeApplies[blockRoot]++
+	f.envelopeApplies[blockRoot] = struct{}{}
 }
 
 func (f *ForkChoiceStore) endEnvelopeApply(blockRoot common.Hash) {
 	f.envelopeAppliesMu.Lock()
 	defer f.envelopeAppliesMu.Unlock()
-	if f.envelopeApplies[blockRoot] <= 1 {
-		delete(f.envelopeApplies, blockRoot)
-		return
-	}
-	f.envelopeApplies[blockRoot]--
+	delete(f.envelopeApplies, blockRoot)
 }
 
 func (f *ForkChoiceStore) recordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time) {

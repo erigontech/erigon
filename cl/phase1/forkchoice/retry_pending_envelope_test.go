@@ -538,6 +538,7 @@ func TestEnvelopeApplyBoundsWaitersAcrossOrigins(t *testing.T) {
 	queued, _ = pending.Peek(root)
 	require.Same(t, envelope, queued, "a bad signature cannot displace a valid copy")
 	require.ErrorIs(t, f.ApplyLocalSelfBuildEnvelope(t.Context(), envelope), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	require.NoError(t, preparation.Err(), "a parked local copy must not interrupt preparation")
 	local, ok := f.pendingLocalSelfBuildEnvelopes.Peek(root)
 	require.True(t, ok)
 	require.Same(t, envelope, local)
@@ -611,14 +612,24 @@ func TestPersistedEnvelopeOnlySkipsAdmissionForDuplicateImport(t *testing.T) {
 	f.beaconCfg, f.forkGraph = cfg, &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{block: block, state: state}, hasEnvelope: true}
 	holder, err := f.claimEnvelopeApply(t.Context(), root)
 	require.NoError(t, err)
+	// A stored duplicate is a no-op, but consensus still needs an EL verdict.
+	f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	signal := &gateWaitSignal{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- f.OnExecutionPayload(signal, envelope, false, true) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrIgnore)
+	case <-signal.waiting:
+		t.Fatal("stored duplicate waited for admission")
+	}
 	waiting := applyWaitingAtTheGate(t, f, root)
 	defer func() {
 		f.envelopeApplyAdmissions.Finish(holder, false)
 		awaitSignal(t, waiting, "the admitted waiter")
 	}()
-	// A stored duplicate is a no-op, but consensus still needs an EL verdict.
-	f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrIgnore)
 	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), ErrExecutionPayloadEnvelopeAdmissionBusy)
 }
 
@@ -826,11 +837,27 @@ func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 	root := common.Hash{1}
 	old, replacement := new(cltypes.SignedExecutionPayloadEnvelope), new(cltypes.SignedExecutionPayloadEnvelope)
 	for _, local := range []bool{false, true} {
+		// The LRU invokes the callback before Add or Remove returns. Check both
+		// writers use the same lock without relying on a particular scheduling order.
+		evictions := 0
+		queue, err := lru.NewWithEvict[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1, func(common.Hash, *cltypes.SignedExecutionPayloadEnvelope) {
+			evictions++
+			if f.pendingEnvelopeMu.TryLock() {
+				f.pendingEnvelopeMu.Unlock()
+				t.Error("pending writer did not hold the replacement lock")
+			}
+		})
+		require.NoError(t, err)
 		add := f.addPendingEnvelope
 		if local {
+			f.pendingLocalSelfBuildEnvelopes = queue
 			add = f.addPendingLocalEnvelope
+		} else {
+			f.pendingEnvelopes = queue
 		}
+		add(common.Hash{2}, old)
 		add(root, old)
+		require.Equal(t, 1, evictions)
 		add(root, replacement)
 		f.removePendingEnvelope(root, old, local)
 		current, fromLocal, ok := f.parkedEnvelope(root)
@@ -838,5 +865,75 @@ func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 		require.Equal(t, local, fromLocal)
 		require.Same(t, replacement, current)
 		f.removePendingEnvelope(root, replacement, local)
+		require.Equal(t, 2, evictions)
+	}
+}
+
+func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		f, _ := newRetryPendingStore(t, nil)
+		f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		f.engine = engine
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil).Times(0)
+		holder, err := f.claimEnvelopeApply(t.Context(), envelope.Message.BeaconBlockRoot)
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false) }()
+		synctest.Wait()
+		f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+		f.envelopeApplyAdmissions.Finish(holder, false)
+		require.ErrorContains(t, <-done, "before finalized slot")
+	})
+}
+
+func TestOnBlockWakesBusyPendingEnvelope(t *testing.T) {
+	f, _, block := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	waiting := applyWaitingAtTheGate(t, f, root)
+	defer func() {
+		f.pendingEnvelopes.Remove(root)
+		f.envelopeApplyAdmissions.Finish(holder, false)
+		awaitSignal(t, waiting, "the admitted waiter")
+	}()
+	f.addPendingEnvelope(root, new(cltypes.SignedExecutionPayloadEnvelope))
+	wake := f.PendingEnvelopeRetryWake()
+	require.Empty(t, wake)
+	require.NoError(t, f.OnBlock(t.Context(), block, false, false, false))
+	require.Len(t, wake, 1)
+	require.True(t, f.pendingEnvelopes.Contains(root))
+}
+
+func TestEnvelopeCustodyReadErrorParksCopy(t *testing.T) {
+	for name, busy := range map[string]bool{"admitted": false, "busy": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg, state, block, envelope := validBlobEnvelopeFixture(t)
+			root := envelope.Message.BeaconBlockRoot
+			peer := das_mock.NewMockPeerDas(gomock.NewController(t))
+			f, pending := newRetryPendingStore(t, peer)
+			f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+			if busy {
+				holder, err := f.claimEnvelopeApply(t.Context(), root)
+				require.NoError(t, err)
+				waiting := applyWaitingAtTheGate(t, f, root)
+				defer func() {
+					pending.Remove(root)
+					f.envelopeApplyAdmissions.Finish(holder, false)
+					awaitSignal(t, waiting, "the admitted waiter")
+				}()
+			}
+			readErr := errors.New("temporary custody read error")
+			peer.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, readErr)
+			wake := f.PendingEnvelopeRetryWake()
+			require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, true, true), readErr)
+			queued, ok := pending.Peek(root)
+			require.True(t, ok)
+			require.Same(t, envelope, queued)
+			require.Len(t, wake, 1)
+		})
 	}
 }

@@ -1995,3 +1995,45 @@ func TestPostEnvelopeContentsRepostNotAnsweredFromStateKeepsItsStatus(t *testing
 		f.requireContentsRequiredRecord(false)
 	})
 }
+
+func TestStoredDuplicateNeedsCustodyBeforePublication(t *testing.T) {
+	for _, route := range []string{"legacy", "late block"} {
+		t.Run(route, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			f.expirePendingLocal()
+			block := f.forkchoice.Blocks[f.root]
+			if route == "late block" {
+				delete(f.forkchoice.Blocks, f.root)
+			}
+			f.wrapImport(func(context.Context, func() error) error {
+				f.forkchoice.Blocks[f.root] = block
+				return forkchoice.ErrIgnore
+			})
+			f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) { return f.signedEnvelope, nil }
+			var response *httptest.ResponseRecorder
+			if route == "legacy" {
+				response = f.postLegacy(t.Context())
+			} else {
+				response = f.postAllBlobs(true, "?broadcast_validation=gossip")
+			}
+			require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			require.Empty(t, f.eventsOf(eventEnvelopePublish))
+			f.requireClaimReleased()
+		})
+	}
+}
+
+func TestConsensusPostKeepsOriginalArrival(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	var validation, arrival time.Time
+	f.duringConsensusValidation = func() { validation = time.Now() }
+	f.forkchoice.OnExecutionPayloadAtFn = func(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, check, validate bool, receivedAt time.Time) error {
+		arrival = receivedAt
+		return f.forkchoice.OnExecutionPayload(ctx, env, check, validate)
+	}
+	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
+	require.Equal(t, http.StatusOK, response.Code)
+	require.NotZero(t, validation)
+	require.NotZero(t, arrival)
+	require.False(t, arrival.After(validation))
+}

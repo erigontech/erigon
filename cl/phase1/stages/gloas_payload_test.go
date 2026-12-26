@@ -983,7 +983,6 @@ func TestPersistedEnvelopeMatchesExactIdentity(t *testing.T) {
 type envelopeReadTestStore struct {
 	forkchoice.ForkChoiceStorage
 	onErr     error
-	busy      int
 	calls     int
 	persisted *cltypes.SignedExecutionPayloadEnvelope
 	readErr   error
@@ -991,9 +990,6 @@ type envelopeReadTestStore struct {
 
 func (s *envelopeReadTestStore) OnExecutionPayload(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
 	s.calls++
-	if s.calls <= s.busy {
-		return fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
-	}
 	return s.onErr
 }
 
@@ -1044,7 +1040,7 @@ func TestProcessDownloadedGloasEnvelopeCollectorReconciliation(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 64}
 
 	t.Run("busy admission gives the batch back to sync", func(t *testing.T) {
-		store := &envelopeReadTestStore{busy: 1}
+		store := &envelopeReadTestStore{onErr: fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)}
 		collector := &gloasCollectorTest{}
 		err := processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, true, true, false)
 		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)

@@ -2443,9 +2443,15 @@ func (q *deferredColumnSyncs) add(root common.Hash, block cltypes.ColumnSyncable
 	if q.entries == nil {
 		q.entries = map[common.Hash]*deferredColumnSync{}
 	}
-	if _, ok := q.entries[root]; !ok {
-		q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
+	if e := q.entries[root]; e != nil {
+		// The stored payload requires backfill even if fork choice finalized EMPTY.
+		// Preserve the active round and retry schedule.
+		if _, backfill := block.(*backfillColumnBlock); backfill {
+			e.block = block
+		}
+		return
 	}
+	q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
 }
 
 // due drops the roots below serveRangeStart and returns the roots that are not in a round and

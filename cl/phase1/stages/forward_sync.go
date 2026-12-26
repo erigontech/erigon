@@ -125,7 +125,7 @@ func processDownloadedBlockBatches(
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
 					if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-						// Retry this batch without advancing past an envelope not yet added to the collector.
+						// Keep the cursor at the start of the batch for retry.
 						return initialProgress, imported, nil
 					}
 					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
@@ -383,7 +383,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		if envelope == nil {
 			return true
 		}
-		// The apply checks data availability before the signature, and may not check the signature at all.
+		// Check the signature and bid before recording the arrival time.
 		err := cfg.forkChoice.ValidateExecutionPayloadEnvelopeForGossip(envelope)
 		if err == nil {
 			err = cltypes.ValidateExecutionPayloadEnvelopeBidCommitments(cfg.beaconCfg, tip, envelope)
