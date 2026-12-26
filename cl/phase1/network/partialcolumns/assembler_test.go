@@ -480,7 +480,7 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 		synctest.Wait()
 
 		limit := h.blocks[testRoot].budget
-		for i := range limit/blobs + 1 {
+		for i := range keptCopies + limit/blobs {
 			h.send(fmt.Sprint(i), testCells(1, blobs)...)
 			h.send(fmt.Sprint(i), testCells(1, blobs)...)
 		}
@@ -493,8 +493,9 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 		require.Equal(t, blobs/2, h.blocks[testRoot].sources["last"].copies)
 		other := common.Hash{2}
 		h.addBlock(testBlock(other, 11, blobs, 1))
-		require.NoError(t, h.addCells("a", other, testCells(1, blobs)))
-		require.NoError(t, h.addCells("b", other, testCells(1, blobs)), "each block has its own limit")
+		for i := range keptCopies + 1 {
+			require.NoError(t, h.addCells(fmt.Sprint(i), other, testCells(1, blobs)), "each block has its own limit")
+		}
 		h.send("last", testCells(2, blobs)...)
 		close(h.hold)
 		synctest.Wait()
@@ -522,12 +523,12 @@ func (h *harness) sendColumns(source string, columns []uint64, blobs int, cell f
 func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 	const blobs = 21
 	for _, tc := range []struct {
-		badSources, goodColumns int
-		goodFirst               bool
+		badBefore, badAfter, goodColumns int
 	}{
-		{badSources: 5, goodColumns: 128},
-		{badSources: 15, goodColumns: 32},
-		{badSources: 22, goodColumns: 128, goodFirst: true},
+		{badBefore: 5, goodColumns: 128},
+		{badBefore: 15, goodColumns: 32},
+		{badAfter: 22, goodColumns: 128},
+		{badBefore: 1, badAfter: 22, goodColumns: 128},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
@@ -537,24 +538,19 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 			h.send("0", badCell(0, 0))
 			synctest.Wait()
 			limit := h.blocks[testRoot].budget
-			sendGood := func() {
-				require.NoError(t, h.sendColumns("good", columns[:tc.goodColumns], blobs, testCell))
-			}
-			if tc.goodFirst {
-				sendGood()
-			}
-			for source := range tc.badSources {
+			for source := range tc.badBefore {
 				_ = h.sendColumns(fmt.Sprint(source), columns, blobs, badCell)
 			}
-			if !tc.goodFirst {
-				sendGood()
+			require.NoError(t, h.sendColumns("good", columns[:tc.goodColumns], blobs, testCell))
+			for source := range tc.badAfter {
+				_ = h.sendColumns(fmt.Sprint(tc.badBefore+source), columns, blobs, badCell)
 			}
 			require.LessOrEqual(t, h.blocks[testRoot].queuedCopies, limit)
 			close(h.hold)
 			time.Sleep(time.Second)
 			synctest.Wait()
 
-			require.Len(t, h.rejectedSources(), tc.badSources)
+			require.Len(t, h.rejectedSources(), tc.badBefore+tc.badAfter)
 			require.ElementsMatch(t, columns[:tc.goodColumns], slices.Concat(h.completedCalls()...))
 			h.requireIdle()
 		})
@@ -641,13 +637,14 @@ func TestAssemblerMakesRoom(t *testing.T) {
 		err    error
 	}{
 		{name: "for each new copy", budget: 52, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
+		{name: "for the first copy that is not kept", budget: 52, cells: testCells(4, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/4": 5}},
 		{name: "only for the copies of the message", budget: 52, cells: slices.Concat(testCells(1, 5), testCells(5, blobs), testCells(9, 5)), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "only what is missing", budget: 54, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 18, "small/1": 10, "new/1": 5}},
 		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}, err: errQueueFull},
 		{name: "more copies than the budget has cells left", budget: 30, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "not if there is enough", budget: 60, cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10, "new/1": 1}},
 		{name: "not for cells that are not needed", budget: 52, cells: testCells(9, blobs), want: start},
-		{name: "not for first copies", budget: 52, cells: testCells(5, blobs), want: start},
+		{name: "not for the oldest copies", budget: 52, cells: slices.Concat(testCells(3, blobs), testCells(5, blobs)), want: start},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -656,7 +653,8 @@ func TestAssemblerMakesRoom(t *testing.T) {
 				h.start(blobs, 1, 2, 3, 4, 5)
 				h.send("oldest", testCell(3, 0))
 				synctest.Wait()
-				require.NoError(t, h.sendColumns("oldest", []uint64{1, 2, 3}, blobs, testCell))
+				require.NoError(t, h.sendColumns("oldest", []uint64{1, 2, 3, 4}, blobs, testCell))
+				require.NoError(t, h.sendColumns("second", []uint64{1, 2}, blobs, testCell))
 				require.NoError(t, h.sendColumns("large", []uint64{1, 2, 4}, blobs, testCell))
 				h.send("small", testCells(1, 10)...)
 				h.setBudget(tc.budget)
@@ -664,13 +662,13 @@ func TestAssemblerMakesRoom(t *testing.T) {
 
 				queued := h.queuedCells()
 				for blob := range blobs {
-					for column, source := range map[uint64]string{1: "oldest", 2: "oldest", 3: "oldest", 4: "large"} {
-						require.Equal(t, source, queued[cellKey{column: column, blob: blob}][0], "the oldest copy stays")
+					for column, second := range map[uint64]string{1: "second", 2: "second", 4: "large"} {
+						require.Equal(t, []string{"oldest", second}, queued[cellKey{column: column, blob: blob}][:keptCopies], "the oldest copies stay")
 					}
 				}
 				copies := map[string]int{}
 				for cell, sources := range queued {
-					for _, source := range sources[1:] {
+					for _, source := range sources[min(keptCopies, len(sources)):] {
 						copies[fmt.Sprintf("%s/%d", source, cell.column)]++
 					}
 				}
@@ -1074,7 +1072,7 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 	cells, commitments := realCells(t, blobs, columns)
 	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, commitments: commitments, columns: columnRange(columns)})
 	a.addBlock(testBlock(common.Hash{2}, 10, blobs, columnRange(columns)...))
-	require.NoError(t, a.addCells("another block", common.Hash{2}, slices.Clone(cells)))
+	require.NoError(t, a.addCells("another block", common.Hash{2}, cells))
 	require.Equal(t, "another block", receive(t, rejected), "the cells do not match the commitments of this block")
 
 	bad := cells[0]

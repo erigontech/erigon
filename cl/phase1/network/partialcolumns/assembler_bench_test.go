@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -65,7 +64,7 @@ func BenchmarkAssembler(b *testing.B) {
 		a.addBlock(info)
 		for source := range sources {
 			for _, cells := range messages {
-				if err := a.addCells(fmt.Sprint(source), info.root, slices.Clone(cells)); err != nil {
+				if err := a.addCells(fmt.Sprint(source), info.root, cells); err != nil {
 					b.Fatal(err)
 				}
 			}

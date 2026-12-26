@@ -45,6 +45,9 @@ const (
 	// below, valid cells that arrive one by one do not use it up within a slot.
 	verifyBudgetBase    = 3000
 	verifyBudgetPerCell = 4
+	// keptCopies is how many queued copies of a cell always have room, the oldest ones. With two, one source that sends
+	// invalid cells before all others cannot take the place of the valid ones.
+	keptCopies = 2
 	// After batchIntervalAfter batches, the batches of a block start at least batchInterval apart.
 	batchIntervalAfter = 50
 	batchInterval      = 50 * time.Millisecond
@@ -122,7 +125,7 @@ type queuedCell struct {
 type source struct {
 	id       string
 	rejected bool
-	copies   int // queued cells that are not the oldest copy
+	copies   int // queued cells that are not among the keptCopies oldest
 }
 
 // message holds cells that one source sent.
@@ -242,21 +245,23 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errBudgetUsed
 	}
 	if slices.ContainsFunc(cells, b.conflicts) {
-		b.sources[from] = s
 		b.reject(s, cells[0].Column)
-		b.dropRejected()
+		if b.sources[from] != nil {
+			b.dropRejected()
+		}
+		b.sources[from] = s
 		return errInvalidCell
 	}
 
 	copies := 0
 	for _, cell := range cells {
-		if b.wants(s, cell) && len(b.columns[cell.Column].queued[cell.Blob]) > 0 {
+		if b.wants(s, cell) && len(b.columns[cell.Column].queued[cell.Blob]) >= keptCopies {
 			copies++
 		}
 	}
 	// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source, and
 	// a peer does not send a cell again. To bound the memory, the block takes no more copies than its budget has cells
-	// left. After that, a copy is only queued in place of another one. The oldest copy of a cell always has room.
+	// left, besides the oldest keptCopies of each cell. After that, a copy is only queued in place of another one.
 	room := max(0, b.budget-b.queuedCopies)
 	if copies > room {
 		room += b.makeRoom(s, copies-room)
@@ -267,7 +272,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 			continue
 		}
 		c := b.columns[cell.Column]
-		if len(c.queued[cell.Blob]) > 0 {
+		if len(c.queued[cell.Blob]) >= keptCopies {
 			if room == 0 {
 				full = true
 				continue
@@ -289,7 +294,6 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// wants reports whether the cell is needed, not verified yet and not queued by the source.
 func (b *block) wants(s *source, cell das.PartialCell) bool {
 	c := b.columns[cell.Column]
 	return c != nil && c.cells[cell.Blob] == nil &&
@@ -312,10 +316,8 @@ func (b *block) makeRoom(s *source, n int) (dropped int) {
 			if dropped == n {
 				return dropped
 			}
-			if i := slices.IndexFunc(queued, func(q queuedCell) bool { return q.source == largest }); i > 0 {
-				c.queued[blob] = slices.Delete(queued, i, i+1)
-				largest.copies--
-				b.queuedCopies--
+			if slices.IndexFunc(queued, func(q queuedCell) bool { return q.source == largest }) >= keptCopies {
+				b.filterCopies(c, blob, func(q queuedCell) bool { return q.source != largest })
 				dropped++
 			}
 		}
@@ -348,7 +350,6 @@ func (b *block) clearQueue() {
 	}
 }
 
-// filterCopies drops the queued copies of a cell for which keep returns false.
 func (b *block) filterCopies(c *column, blob int, keep func(queuedCell) bool) {
 	b.countCopies(c.queued[blob], -1)
 	c.queued[blob] = slices.DeleteFunc(c.queued[blob], func(q queuedCell) bool { return !keep(q) })
@@ -359,7 +360,7 @@ func (b *block) filterCopies(c *column, blob int, keep func(queuedCell) bool) {
 }
 
 func (b *block) countCopies(queued []queuedCell, sign int) {
-	for _, q := range queued[min(1, len(queued)):] {
+	for _, q := range queued[min(keptCopies, len(queued)):] {
 		q.source.copies += sign
 		b.queuedCopies += sign
 	}
