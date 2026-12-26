@@ -63,7 +63,7 @@ Use this map when reviewing `cl/transition/impl/eth2/operations.go`.
 | `operations.go`: `ProcessAttestations`, `processAttestation`, `IsAttestationApplicable` | Phase0 `process_attestation`; Altair participation flags; Deneb/Electra modified inclusion and committee-index checks |
 | `operations.go`: `processAttestationPhase0` | Phase0 `process_attestation`, pending attestation queues, matching source/target/head helpers |
 | `operations.go`: `processAttestationPostAltair` | Altair modified `process_attestation`; Electra committee bits; Gloas same-slot builder pending-payment weight accumulation |
-| `operations.go`: `verifyAttestations`, `batchVerifyAttestations` | Phase0 `is_valid_indexed_attestation`; local batched aggregate signature verification |
+| `operations.go`: `verifyAttestations`, `batchVerifyAttestations` | Phase0 `is_valid_indexed_attestation` without the sorted-set check (`IsValidUniqueIndexedAttestation`), as one slot's committees are disjoint so block attesting indices are unique; local batched aggregate signature verification |
 | `operations.go`: `ProcessBlockHeader` | Phase0 `process_block_header` |
 | `operations.go`: `ProcessRandao` | Phase0 `process_randao` |
 | `operations.go`: `ProcessEth1Data` | Phase0 `process_eth1_data` |
