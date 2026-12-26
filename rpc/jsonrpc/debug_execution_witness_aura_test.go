@@ -247,15 +247,13 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 		_, err := api.ExecutionWitness(context.WithValue(t.Context(), marked{}, true), block, nil)
 		rebuilt <- err
 	}()
-	arrives := func(c <-chan struct{}) bool {
-		select {
-		case <-c:
-			return true
-		case <-time.After(10 * time.Second):
-			return false
-		}
+	free := sync.OnceFunc(func() { close(release) })
+	defer free()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first request did not start to rebuild")
 	}
-	require.True(t, arrives(stopped), "the first request did not start to rebuild")
 	go func() {
 		_, err := api.ExecutionWitness(ctx, block, nil)
 		waited <- err
@@ -264,9 +262,9 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 	case err := <-waited:
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(10 * time.Second):
-		t.Error("the request still waits after its context ended")
+		t.Fatal("the request still waits after its context ended")
 	}
-	close(release)
+	free()
 	require.NoError(t, <-rebuilt)
 }
 

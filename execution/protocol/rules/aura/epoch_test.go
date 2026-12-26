@@ -389,11 +389,13 @@ func TestReplayEpochsShared(t *testing.T) {
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
 	require.Nil(t, node.shared.last.Load().epochs)
 
-	// So is a canonical hash that is not read, of the base or of the shared epochs' block.
+	// So is a canonical hash that is not read: of the base, of an epoch's block, or of the shared epochs' block.
 	unread := errors.New("canonical hash not read")
-	_, _, _, err = f.replay(node, headerChain{headers: main.headers, failing: map[uint64]error{5: unread}}, 5, nil)
-	require.ErrorIs(t, err, unread)
-	require.Nil(t, node.shared.last.Load().epochs)
+	for _, number := range []uint64{5, 2} {
+		_, _, _, err = f.replay(node, headerChain{headers: main.headers, failing: map[uint64]error{number: unread}}, 5, nil)
+		require.ErrorIs(t, err, unread)
+		require.Nil(t, node.shared.last.Load().epochs)
+	}
 
 	sim, from, calls := replay(node, main, 5)
 	require.Equal(t, []uint64{0, 2, 4}, common.SortedKeys(sim.e.epochs))
