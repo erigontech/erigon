@@ -2944,8 +2944,8 @@ func TestReannounceRevokedRetry(t *testing.T) {
 			duringSend bool
 			sendErr    error
 		}{
-			{"beforeClaim", true, nil},
-			{"afterClaim", false, nil},
+			{"duringSuccessfulSend", true, nil},
+			{"afterSuccessfulSend", false, nil},
 			{"duringFailedSend", true, context.DeadlineExceeded},
 			{"afterFailedSend", false, errPeerGone},
 		} {
@@ -2976,11 +2976,9 @@ func TestReannounceRevokedRetry(t *testing.T) {
 					announce()
 				}
 				a.timeoutSweep()
-				if tc.sendErr == nil {
-					require.Equal(t, []Hashes{h2[:]}, a.sentHashes[2:])
-				} else {
-					require.Equal(t, []Hashes{h1[:], h2[:]}, a.sentHashes[2:])
-				}
+				// Even a successful return on the old connection does not
+				// mean h1 arrived. Both hashes are missing at the timeout.
+				require.Equal(t, []Hashes{h1[:], h2[:]}, a.sentHashes[2:])
 				for _, peer := range a.requestedFrom[2:] {
 					require.Equal(t, to, peer)
 				}
@@ -3541,40 +3539,76 @@ func TestPeerReplayReleasesEachReservationOnce(t *testing.T) {
 }
 
 func TestPeerStreamRestartAfterSuccessfulSend(t *testing.T) {
-	for _, send := range []string{"initial", "retry"} {
-		for _, order := range []string{"beforeConnect", "afterConnect"} {
-			t.Run(send+"/"+order, func(t *testing.T) {
-				a := newAnnounceFetchTest(t)
-				peer := [64]byte{1}
-				missing, held, silent := [32]byte{1}, [32]byte{2}, [32]byte{3}
-				if send == "retry" {
-					a.announce(t, [64]byte{2}, missing, held, silent)
-				}
-				a.announce(t, peer, missing, held, silent)
-				if send == "retry" {
-					a.timeoutSweep()
-				}
-				require.Equal(t, peer, a.requestedFrom[len(a.requestedFrom)-1])
-				a.requestedFrom, a.sentHashes = nil, nil
-				a.fetch.dropSentryAlternates(a.sentryClient)
-				if order == "beforeConnect" {
-					a.announce(t, peer, missing, held)
-					a.timeoutSweep()
+	for _, loss := range []string{"disconnect", "stream"} {
+		for _, send := range []string{"initial", "retry"} {
+			for _, order := range []string{"beforeConnect", "afterConnect"} {
+				t.Run(loss+"/"+send+"/"+order, func(t *testing.T) {
+					a := newAnnounceFetchTest(t)
+					peer := [64]byte{1}
+					missing, held, silent := [32]byte{1}, [32]byte{2}, [32]byte{3}
+					if send == "retry" {
+						a.announce(t, [64]byte{2}, missing, held, silent)
+					}
+					a.announce(t, peer, missing, held, silent)
+					if send == "retry" {
+						a.timeoutSweep()
+					}
+					require.Equal(t, peer, a.requestedFrom[len(a.requestedFrom)-1])
+					a.requestedFrom, a.sentHashes = nil, nil
+					if loss == "stream" {
+						a.fetch.dropSentryAlternates(a.sentryClient)
+					} else {
+						require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(peer), EventId: sentryproto.PeerEvent_Disconnect}))
+					}
+					if order == "beforeConnect" {
+						a.announce(t, peer, missing, held)
+						a.timeoutSweep()
+						require.Empty(t, a.requestedFrom)
+					}
+					require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(peer), EventId: sentryproto.PeerEvent_Connect}))
+					if order == "afterConnect" {
+						a.announce(t, peer, missing, held)
+					}
 					require.Empty(t, a.requestedFrom)
-				}
-				require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(peer), EventId: sentryproto.PeerEvent_Connect}))
-				if order == "afterConnect" {
-					a.announce(t, peer, missing, held)
-				}
-				require.Empty(t, a.requestedFrom)
-				a.known = map[[32]byte]bool{held: true}
-				a.timeoutSweep()
-				require.Equal(t, [][64]byte{peer}, a.requestedFrom)
-				require.Equal(t, []Hashes{missing[:]}, a.sentHashes)
-				a.announce(t, peer, missing)
-				a.timeoutSweep()
-				require.Len(t, a.requestedFrom, 1, "same-session duplicates must not cause another retry")
-			})
+					a.known = map[[32]byte]bool{held: true}
+					a.timeoutSweep()
+					require.Equal(t, [][64]byte{peer}, a.requestedFrom)
+					require.Equal(t, []Hashes{missing[:]}, a.sentHashes)
+					a.announce(t, peer, missing)
+					a.timeoutSweep()
+					require.Len(t, a.requestedFrom, 1, "same-session duplicates must not cause another retry")
+					require.Empty(t, a.fetch.owners)
+				})
+			}
 		}
 	}
+}
+
+func TestPeerOwnerReleasedByLastLiveRequest(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	id := [64]byte{1}
+	peer := fetchPeer{a.sentryClient, id}
+	first, second, third := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	a.announce(t, id, first)
+	old := a.fetch.owners[peer]
+	require.NotNil(t, old)
+	a.fetch.dropAlternate(peer)
+	require.Empty(t, a.fetch.owners)
+	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}))
+	*a.now = a.now.Add(time.Second)
+	a.announce(t, id, second)
+	current := a.fetch.owners[peer]
+	require.NotSame(t, old, current)
+	*a.now = a.now.Add(time.Second)
+	a.announce(t, id, third)
+	require.Equal(t, 2, current.requests)
+	*a.now = a.now.Add(txFetchTimeout - 2*time.Second)
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Same(t, current, a.fetch.owners[peer], "expiring the old request must not revoke the new connection")
+	require.Zero(t, old.requests)
+	*a.now = a.now.Add(time.Second)
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Equal(t, 1, current.requests)
+	a.timeoutSweep()
+	require.Empty(t, a.fetch.owners)
 }
