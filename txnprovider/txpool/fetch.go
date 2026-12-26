@@ -560,6 +560,7 @@ func (f *Fetch) claimUnsent(peer fetchPeer, requestID uint64, hashes Hashes, res
 	defer f.requestedLock.Unlock()
 	now := f.now()
 	revoked := f.retryRevoked(peer, requestID)
+	owner := f.owners[peer]
 	var claimed Hashes
 	for i := 0; i < len(hashes); i += 32 {
 		r, ok := f.requested.Get(hashes[i : i+32])
@@ -571,12 +572,16 @@ func (f *Fetch) claimUnsent(peer fetchPeer, requestID uint64, hashes Hashes, res
 			r.peer = fetchPeer{}
 			continue
 		}
-		r.owner = f.owners[peer]
-		if r.owner == nil {
-			r.owner = new(requestOwner)
-			f.owners[peer] = r.owner
+		if owner == nil {
+			owner = new(requestOwner)
+			// A send during replay cannot identify the connection. Keep its
+			// owner private to this batch so a later Connect can retry it.
+			if _, waiting := f.disconnected[peer]; !waiting {
+				f.owners[peer] = owner
+			}
 		}
-		r.owner.requests++
+		r.owner = owner
+		owner.requests++
 		if !now.Equal(reservedAt) {
 			r.at = now
 			f.pending = append(f.pending, pendingFetch{[32]byte(hashes[i : i+32]), now})

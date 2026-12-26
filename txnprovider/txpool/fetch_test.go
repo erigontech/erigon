@@ -3612,3 +3612,51 @@ func TestPeerOwnerReleasedByLastLiveRequest(t *testing.T) {
 	a.timeoutSweep()
 	require.Empty(t, a.fetch.owners)
 }
+
+func TestPeerReplayClaimDuringQuarantine(t *testing.T) {
+	for _, loss := range []string{"beforeRequest", "betweenBatches"} {
+		for _, order := range []string{"beforeConnect", "afterConnect"} {
+			t.Run(loss+"/"+order, func(t *testing.T) {
+				a := newAnnounceFetchTest(t)
+				id := [64]byte{1}
+				peer := fetchPeer{a.sentryClient, id}
+				restart := func() { a.fetch.dropSentryAlternates(a.sentryClient) }
+				hash := [32]byte{1}
+				if loss == "beforeRequest" {
+					a.announce(t, id, [32]byte{2})
+					restart()
+					a.announce(t, id, hash)
+				} else {
+					hashes := make([][32]byte, 257)
+					for i := range hashes {
+						binary.BigEndian.PutUint64(hashes[i][:], uint64(i)+1)
+					}
+					hash = hashes[256]
+					a.onSend = restart
+					a.announce(t, id, hashes...)
+				}
+				require.Len(t, a.sentHashes, 2)
+				require.Equal(t, Hashes(hash[:]), a.sentHashes[1])
+				require.Contains(t, a.fetch.disconnected, peer)
+				require.NotContains(t, a.fetch.owners, peer)
+				connect := func() {
+					require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}))
+				}
+				if order == "afterConnect" {
+					connect()
+				}
+				a.announce(t, id, hash)
+				if order == "beforeConnect" {
+					a.timeoutSweep()
+					require.Len(t, a.sentHashes, 2, "wait for replay")
+					connect()
+				}
+				a.timeoutSweep()
+				require.Equal(t, []Hashes{hash[:]}, a.sentHashes[2:])
+				a.timeoutSweep()
+				require.Empty(t, a.fetch.owners)
+				require.Zero(t, a.fetch.replayAnnouncements)
+			})
+		}
+	}
+}
