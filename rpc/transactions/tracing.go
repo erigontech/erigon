@@ -62,7 +62,7 @@ type BlockGetter interface {
 
 // ComputeBlockContext returns the execution environment of a certain block.
 func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, cfg *chain.Config,
-	headerReader dbservices.HeaderReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
+	canonicalReader dbservices.CanonicalReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
 	txIndex int,
 ) (*state.TransactionState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
 	var reader state.StateReader
@@ -97,21 +97,20 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		if hash, ok := hashes[n]; ok {
 			return hash, nil
 		}
-		child, err := headerReader.HeaderByNumber(ctx, dbtx, n+1)
+		hash, ok, err := canonicalReader.CanonicalHash(ctx, dbtx, n)
 		if err != nil {
 			return common.Hash{}, err
 		}
-		if child == nil {
-			return common.Hash{}, fmt.Errorf("header %d not found", n+1)
+		if !ok {
+			return common.Hash{}, fmt.Errorf("canonical hash of block %d not found", n)
 		}
-		hashes[n] = child.ParentHash
-		return child.ParentHash, nil
+		hashes[n] = hash
+		return hash, nil
 	}
 
 	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
 	rules := blockContext.Rules(cfg)
 
-	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
 
 	return statedb, blockContext, reader, rules, signer, nil
