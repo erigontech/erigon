@@ -35,8 +35,8 @@
         "source": "ci"
       },
       "minimal": {
-        "bytes": 185689849256,
-        "display": "185.69 GB",
+        "bytes": 244973691556,
+        "display": "244.97 GB",
         "measured_at": "2026-12-26",
         "source": "ci"
       }
@@ -75,8 +75,8 @@
         "source": "ci"
       },
       "minimal": {
-        "bytes": 479760712088,
-        "display": "479.76 GB",
+        "bytes": 638058849330,
+        "display": "638.06 GB",
         "measured_at": "2026-12-26",
         "source": "ci"
       }
