@@ -1250,7 +1250,12 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
+	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee, scope.flat)
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		scope.entering = true
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
@@ -1272,6 +1277,39 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	scope.Contract.selfBalanceCached = false
 	evm.returnData = ret
 	return pc, ret, nil
+}
+
+// setReturnArea records where the top frame's callee leaves its return data in the caller's memory.
+func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
+	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	f.retOffset, f.retSize = retOffset, retSize
+}
+
+// callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode whose callee ran in the caller's loop.
+func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, childGasUsage mdgas.MdGasUsage, err error) {
+	res := ctx.Stack.pushRef()
+	if err != nil {
+		res.Clear()
+	} else {
+		res.SetOne()
+	}
+	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
+		ctx.Memory.Set(retOffset, retSize, ret)
+	}
+
+	ctx.restoreChildGas(returnGas, evm.config.Tracer)
+	if evm.chainRules.IsAmsterdam {
+		if err == nil {
+			ctx.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+		} else if typ == CALL && ctx.newAccountCharged {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+		}
+	}
+	// APPROVE can debit the payer even inside a static call.
+	if typ != STATICCALL || evm.FrameContext != nil {
+		ctx.Contract.selfBalanceCached = false
+	}
+	evm.returnData = ret
 }
 
 func stCall(_ uint64, scope *CallContext) string {
@@ -1303,7 +1341,12 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee)
+	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee, scope.flat)
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		scope.entering = true
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
@@ -1338,7 +1381,12 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee)
+	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee, scope.flat)
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		scope.entering = true
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
@@ -1383,7 +1431,12 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee)
+	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee, scope.flat)
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		scope.entering = true
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
