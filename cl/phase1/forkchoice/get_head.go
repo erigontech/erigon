@@ -505,6 +505,32 @@ func (f *ForkChoiceStore) getFilteredNodeTree(justifiedCheckpoint solid.Checkpoi
 	return nodes, nodeChildren, false
 }
 
+func (f *ForkChoiceStore) ViableForHeadForSpecTest() (map[ForkChoiceNode]uint64, error) {
+	if _, _, err := f.GetHeadNode(); err != nil {
+		return nil, err
+	}
+	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
+	cs, err := f.getCheckpointState(justifiedCheckpoint)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	currentSlot := f.slotStartsRunThrough
+	nodes, nodeChildren, _ := f.getFilteredNodeTree(justifiedCheckpoint, currentSlot)
+	ws := f.gloasWeightTree.prepare(justifiedCheckpoint, cs)
+	leaves := make(map[ForkChoiceNode]uint64)
+	for node := range nodes {
+		if !slices.ContainsFunc(nodeChildren[node], func(child ForkChoiceNode) bool {
+			_, viable := nodes[child]
+			return viable
+		}) {
+			leaves[node] = ws.GetWeight(node, currentSlot)
+		}
+	}
+	return leaves, nil
+}
+
 // getHead returns the head using pre-GLOAS fork choice rules.
 func (f *ForkChoiceStore) getHead(viewAuxiliaryState auxiliaryStateView, try bool) (ForkChoiceNode, uint64, error) {
 	for {

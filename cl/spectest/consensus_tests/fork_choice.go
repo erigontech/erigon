@@ -295,6 +295,11 @@ type ForkChoiceChecks struct {
 	ProposerBoostRoot           *common.Hash        `yaml:"proposer_boost_root,omitempty"`
 	PayloadTimelinessVote       *ForkChoicePTCVotes `yaml:"payload_timeliness_vote,omitempty"`
 	PayloadDataAvailabilityVote *ForkChoicePTCVotes `yaml:"payload_data_availability_vote,omitempty"`
+	ViableForHead               []struct {
+		Root          common.Hash           `yaml:"root"`
+		Weight        uint64                `yaml:"weight"`
+		PayloadStatus cltypes.PayloadStatus `yaml:"payload_status"`
+	} `yaml:"viable_for_head_roots_and_weights,omitempty"`
 }
 
 type ForkChoicePTCVotes struct {
@@ -581,6 +586,15 @@ func doCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e 
 		_, dataAvailability, _, present := store.PayloadAttestationVotes(e.PayloadDataAvailabilityVote.BlockRoot)
 		require.True(t, present, "payload data availability vote entry missing for %x: %s", e.PayloadDataAvailabilityVote.BlockRoot, stepstr)
 		assert.Equal(t, expectedPTCVotes(t, stepstr, e.PayloadDataAvailabilityVote), dataAvailability, stepstr)
+	}
+	if e.ViableForHead != nil {
+		expected := make(map[forkchoice.ForkChoiceNode]uint64, len(e.ViableForHead))
+		for _, leaf := range e.ViableForHead {
+			expected[forkchoice.ForkChoiceNode{Root: leaf.Root, PayloadStatus: leaf.PayloadStatus}] = leaf.Weight
+		}
+		viable, err := store.ViableForHeadForSpecTest()
+		require.NoError(t, err, stepstr)
+		assert.Equal(t, expected, viable, stepstr)
 	}
 }
 
