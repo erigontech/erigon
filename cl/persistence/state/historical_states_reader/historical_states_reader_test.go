@@ -17,6 +17,7 @@
 package historical_states_reader_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"testing"
@@ -182,6 +183,32 @@ func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
 	_, _, err = hr.ReadParticipations(tx, getter, 3)
 	require.ErrorContains(t, err, "invalid block root length")
+}
+
+func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
+	db, blocks, expected, hr, _ := setupGloasReplay(t, "attestation")
+	tx, err := db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	block := blocks[len(blocks)-1].Block
+	slotsPerEpoch := expected[block.Slot].BeaconConfig().SlotsPerEpoch
+	key := base_encoding.Encode64ToBytes4((block.Slot/slotsPerEpoch - 1) * slotsPerEpoch)
+	stored, err := tx.GetOne(kv.ActiveValidatorIndicies, key)
+	require.NoError(t, err)
+	require.NotEmpty(t, stored)
+	indices := bytes.Clone(stored)
+	require.NoError(t, tx.Delete(kv.ActiveValidatorIndicies, key))
+
+	_, err = hr.ReadHistoricalState(context.Background(), tx, block.Slot)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+
+	require.NoError(t, tx.Put(kv.ActiveValidatorIndicies, key, indices))
+	got, err := hr.ReadHistoricalState(context.Background(), tx, block.Slot)
+	require.NoError(t, err)
+	root, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, block.StateRoot, common.Hash(root))
 }
 
 func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {

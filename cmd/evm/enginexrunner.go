@@ -38,9 +38,11 @@ import (
 	"github.com/felixge/fgprof"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 var engineXTestCommand = cli.Command{
@@ -117,6 +119,8 @@ type engineXGroupKey struct {
 }
 
 func engineXTestCmd(ctx context.Context, cliCtx *cli.Command) error {
+	crypto.PrefaultKeccakCache()
+	types.PrefaultSenderCache()
 	if cliCtx.Int(VerbosityFlag.Name) > 0 {
 		log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cliCtx.Int(VerbosityFlag.Name)), log.StderrHandler))
 	} else {

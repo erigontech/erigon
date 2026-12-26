@@ -24,8 +24,11 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -94,14 +97,17 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 		return nil, err
 	}
 
-	blk, err := a.readBlockByRoot(ctx, tx, root)
+	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	status, _ := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(root)
+	unverified := status != execution_client.PayloadStatusValidated && errors.Is(err, snapshot_format.ErrExecutionBodyNotFound)
+	blk, err = a.orLiveBlockByRoot(root, blk, err)
 	if err != nil {
 		return nil, err
 	}
 	if blk == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
 	}
-	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
+	isOptimistic := unverified || a.forkchoiceStore.IsRootOptimistic(root)
 	// Check if the block is canonical
 	var canonicalRoot common.Hash
 	canonicalRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
@@ -115,8 +121,19 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 
 func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	if err != nil || blk != nil {
-		return blk, err
+	return a.orLiveBlockByRoot(root, blk, err)
+}
+
+func (a *ApiHandler) orLiveBlockByRoot(root common.Hash, blk *cltypes.SignedBeaconBlock, readErr error) (*cltypes.SignedBeaconBlock, error) {
+	if errors.Is(readErr, snapshot_format.ErrExecutionBodyNotFound) {
+		live, err := a.readLiveBlockByRoot(root)
+		if err == nil && live == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, readErr)
+		}
+		return live, err
+	}
+	if readErr != nil || blk != nil {
+		return blk, readErr
 	}
 	return a.readLiveBlockByRoot(root)
 }
@@ -184,6 +201,11 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 		return nil, err
+	}
+	if blk.Version() >= clparams.BellatrixVersion {
+		if err := blinded.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
+			return nil, err
+		}
 	}
 	return newBeaconResponse(blinded).
 		WithFinalized(root == canonicalRoot && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
