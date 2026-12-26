@@ -104,6 +104,7 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, "clean tmp dir")
 	require.DirExists(t, dirs.CaplinIndexing)
+	markCaplinRan(t, dirs.CaplinIndexing)
 	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
@@ -126,6 +127,25 @@ func newWithCaplinLogs(t *testing.T, stack *node.Node, cfg *ethconfig.Config) (s
 	return logs.String(), err
 }
 
+func markCaplinRan(t *testing.T, indexPath string) {
+	t.Helper()
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	}))
+}
+
+func runCaplinWithRetention(t *testing.T, stack *node.Node, config clparams.CaplinConfig) string {
+	t.Helper()
+	cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID, CaplinConfig: config}
+	logs, err := newWithCaplinLogs(t, stack, &cfg)
+	require.ErrorContains(t, err, "clean tmp dir")
+	markCaplinRan(t, stack.Config().Dirs.CaplinIndexing)
+	return logs
+}
+
 func TestNewCaplinRetention(t *testing.T) {
 	minimal := clparams.CaplinRetention{}
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
@@ -137,14 +157,12 @@ func TestNewCaplinRetention(t *testing.T) {
 	t.Run("upgrade without flags then archive", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		indexPath := stack.Config().Dirs.CaplinIndexing
-		db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
-		require.NoError(t, err)
-		db.Close()
+		markCaplinRan(t, indexPath)
 
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
 		logs, err := newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, nil)
+		requireCaplinRetention(t, indexPath, nil, nil)
 		require.Equal(t, minimal, cfg.CaplinConfig.Retention)
 		require.Empty(t, logs)
 
@@ -152,7 +170,7 @@ func TestNewCaplinRetention(t *testing.T) {
 		cfg.CaplinConfig.Retention = archive
 		_, err = newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, &archive)
+		requireCaplinRetention(t, indexPath, &archive, nil)
 		require.Equal(t, archive, cfg.CaplinConfig.Retention)
 	})
 
@@ -187,6 +205,9 @@ func TestNewCaplinRetention(t *testing.T) {
 				db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 				require.NoError(t, err)
 				err = db.Update(t.Context(), func(tx kv.RwTx) error {
+					if writeErr := beacon_indicies.WriteHighestFinalized(tx, 0); writeErr != nil {
+						return writeErr
+					}
 					return beacon_indicies.WriteCaplinRetention(tx, *tc.stored)
 				})
 				db.Close()
@@ -239,13 +260,23 @@ func TestNewCaplinRetention(t *testing.T) {
 				require.Empty(t, output)
 			}
 
-			requireCaplinRetention(t, dirs.CaplinIndexing, &tc.want)
+			requireCaplinRetention(t, dirs.CaplinIndexing, &tc.want, nil)
 		})
 	}
 }
 
 func TestNewCaplinOverrideFlags(t *testing.T) {
 	const advice = "use --caplin.prune.sidecars=131072"
+	minimal := clparams.CaplinRetention{}
+	window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
+	override := clparams.CaplinConfig{ImmediateBlobsBackfilling: true, RetentionAdvice: advice, AdvisedRetention: window}
+	blocks := clparams.CaplinRetention{Blocks: true}
+	blocksWindow := clparams.CaplinRetention{Blocks: true, Sidecars: window.Sidecars}
+	archiveOverride := clparams.CaplinConfig{
+		RetentionSet: true, LegacyArchiveSet: true, Retention: blocks, ImmediateBlobsBackfilling: true,
+		RetentionAdvice:  "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=131072",
+		AdvisedRetention: blocksWindow,
+	}
 	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}
 	for _, tc := range []struct {
 		name    string
@@ -261,13 +292,11 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := newStackWithTmpFile(t)
 			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-			cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: tc.stored}
-			_, err := newWithCaplinLogs(t, stack, &cfg)
-			require.ErrorContains(t, err, "clean tmp dir")
-			requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &tc.stored)
+			runCaplinWithRetention(t, stack, clparams.CaplinConfig{RetentionSet: true, Retention: tc.stored})
+			requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &tc.stored, nil)
 
 			cfg.CaplinConfig = clparams.CaplinConfig{ColumnKeepSlots: tc.columns}
-			_, err = newWithCaplinLogs(t, stack, &cfg)
+			_, err := newWithCaplinLogs(t, stack, &cfg)
 			if tc.refused {
 				require.ErrorContains(t, err, fmt.Sprintf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s", tc.columns, tc.stored.Flags()))
 			} else {
@@ -276,46 +305,45 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		})
 	}
 
-	t.Run("new datadir", func(t *testing.T) {
+	t.Run("immediate backfill recommends one window", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		indexPath := stack.Config().Dirs.CaplinIndexing
-		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		cfg.CaplinConfig.RetentionAdvice = advice
-		logs, err := newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, nil)
+		logs := runCaplinWithRetention(t, stack, override)
 		require.Contains(t, logs, "Deprecated Caplin flags: "+advice)
-
-		window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
-		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: window}
-		_, err = newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, &window)
+		requireCaplinRetention(t, indexPath, nil, &minimal)
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{RetentionSet: true, Retention: window})
+		requireCaplinRetention(t, indexPath, &window, nil)
 	})
 
-	t.Run("new datadir, engine API", func(t *testing.T) {
+	t.Run("engine API override then one window", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
-		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		cfg.CaplinConfig = clparams.CaplinConfig{EnableEngineAPI: true, RetentionAdvice: advice}
-		logs, err := newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, nil)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		logs := runCaplinWithRetention(t, stack, clparams.CaplinConfig{
+			EnableEngineAPI: true, ImmediateBlobsBackfilling: true,
+			RetentionAdvice: "the --caplin.prune.* flags are ignored when engine API is enabled",
+		})
+		requireCaplinRetention(t, indexPath, nil, &minimal)
 		require.Empty(t, logs)
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{RetentionSet: true, Retention: window})
+		requireCaplinRetention(t, indexPath, &window, nil)
 	})
 
 	t.Run("new datadir, archive flag and override", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
-		blocks := clparams.CaplinRetention{Blocks: true}
+		indexPath := stack.Config().Dirs.CaplinIndexing
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		cfg.CaplinConfig = clparams.CaplinConfig{
-			RetentionSet:    true,
-			Retention:       blocks,
-			RetentionAdvice: "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=131072",
-		}
-		_, err := newWithCaplinLogs(t, stack, &cfg)
+		cfg.CaplinConfig = archiveOverride
+		logs, err := newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, nil)
 		require.Equal(t, blocks, cfg.CaplinConfig.Retention)
+		require.Contains(t, logs, "use "+blocksWindow.Flags())
+		markCaplinRan(t, indexPath)
+		requireCaplinRetention(t, indexPath, nil, &blocks)
+
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blocksWindow}
+		_, err = newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "clean tmp dir")
+		requireCaplinRetention(t, indexPath, &blocksWindow, nil)
 	})
 
 	t.Run("new datadir, fewer columns than the serving window", func(t *testing.T) {
@@ -344,15 +372,11 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 			_, err := newWithCaplinLogs(t, stack, &cfg)
 			require.ErrorContains(t, err, tc.ends)
 			if tc.caplinRan {
-				db, openErr := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
-				require.NoError(t, openErr)
-				db.Close()
+				markCaplinRan(t, indexPath)
 			}
 
-			cfg.CaplinConfig = clparams.CaplinConfig{}
-			_, err = newWithCaplinLogs(t, stack, &cfg)
-			require.ErrorContains(t, err, "clean tmp dir")
-			requireCaplinRetention(t, indexPath, &clparams.CaplinRetention{})
+			runCaplinWithRetention(t, stack, clparams.CaplinConfig{})
+			requireCaplinRetention(t, indexPath, &minimal, nil)
 
 			cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: clparams.CaplinRetention{Blocks: true}}
 			_, err = newWithCaplinLogs(t, stack, &cfg)
@@ -363,77 +387,181 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 	blobs := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
 	const blobsAdvice = "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 
-	t.Run("archive and override flags, then plain", func(t *testing.T) {
-		stack := newStackWithTmpFile(t)
-		indexPath := stack.Config().Dirs.CaplinIndexing
-		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		for _, first := range []clparams.CaplinConfig{{RetentionSet: true, Retention: blobs, RetentionAdvice: blobsAdvice}, {}} {
-			cfg.CaplinConfig = first
-			_, err := newWithCaplinLogs(t, stack, &cfg)
-			require.ErrorContains(t, err, "clean tmp dir")
-			requireCaplinRetention(t, indexPath, nil)
-		}
-
-		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blobs}
-		_, err := newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, &blobs)
-	})
-
-	distanceWithBlocks := func(slots uint64) clparams.CaplinConfig {
-		return clparams.CaplinConfig{RetentionSet: true, Retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: slots}}}
-	}
-	for _, tc := range []struct {
-		name    string
-		next    clparams.CaplinConfig
-		refused bool
-	}{
-		{"archive flag", clparams.CaplinConfig{RetentionSet: true, Retention: blobs}, true},
-		{"archive and override flags", clparams.CaplinConfig{RetentionSet: true, Retention: blobs, RetentionAdvice: blobsAdvice}, true},
-		{"all blocks and a distance inside the block window", distanceWithBlocks(300_000), true},
-		{"all blocks for a distance above the block window", distanceWithBlocks(2_000_000), false},
-	} {
-		t.Run("override flag, then "+tc.name, func(t *testing.T) {
+	blobOverride := clparams.CaplinConfig{RetentionSet: true, LegacyArchiveSet: true, Retention: blobs, BlobPruningDisabled: true, RetentionAdvice: blobsAdvice, AdvisedRetention: blobs}
+	for _, first := range []clparams.CaplinConfig{archiveOverride, blobOverride} {
+		t.Run("plain start reduces pending archive "+first.Retention.Flags(), func(t *testing.T) {
 			stack := newStackWithTmpFile(t)
 			indexPath := stack.Config().Dirs.CaplinIndexing
-			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-			cfg.CaplinConfig.RetentionAdvice = advice
-			_, err := newWithCaplinLogs(t, stack, &cfg)
-			require.ErrorContains(t, err, "clean tmp dir")
+			runCaplinWithRetention(t, stack, first)
+			requireCaplinRetention(t, indexPath, nil, &first.Retention)
 
-			cfg.CaplinConfig = tc.next
-			_, err = newWithCaplinLogs(t, stack, &cfg)
-			if tc.refused {
-				require.ErrorContains(t, err, "cannot change Caplin retention (stored --caplin.prune.mode=minimal")
-				requireCaplinRetention(t, indexPath, nil)
-			} else {
-				require.ErrorContains(t, err, "clean tmp dir")
-				requireCaplinRetention(t, indexPath, &tc.next.Retention)
-			}
+			logs := runCaplinWithRetention(t, stack, clparams.CaplinConfig{})
+			require.Contains(t, logs, "Reduced Caplin retention")
+			requireCaplinRetention(t, indexPath, &minimal, nil)
+
+			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+			cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: first.Retention}
+			_, err := newWithCaplinLogs(t, stack, &cfg)
+			require.ErrorContains(t, err, "cannot change Caplin retention")
+			requireCaplinRetention(t, indexPath, &minimal, nil)
 		})
 	}
+
+	t.Run("same archive and override stay pending", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		runCaplinWithRetention(t, stack, archiveOverride)
+		logs := runCaplinWithRetention(t, stack, archiveOverride)
+		require.NotContains(t, logs, "Reduced Caplin retention")
+		requireCaplinRetention(t, indexPath, nil, &blocks)
+	})
+
+	requirePendingRefusal := func(t *testing.T, stack *node.Node, err error, request clparams.CaplinRetention) {
+		t.Helper()
+		require.ErrorContains(t, err, "cannot change Caplin retention")
+		require.ErrorContains(t, err, "deprecated flags")
+		require.ErrorContains(t, err, minimal.Flags())
+		require.ErrorContains(t, err, "requested "+request.Flags())
+		require.ErrorContains(t, err, "erigon seg reset --datadir="+dir.ShellArg(stack.Config().Dirs.DataDir))
+		require.NotContains(t, err.Error(), "stored")
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, nil, &minimal)
+	}
+
+	t.Run("override cannot add a blob archive", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		runCaplinWithRetention(t, stack, override)
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID, CaplinConfig: blobOverride}
+		_, err := newWithCaplinLogs(t, stack, &cfg)
+		requirePendingRefusal(t, stack, err, blobs)
+	})
+
+	bounded := func(slot uint64) clparams.CaplinConfig {
+		r := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: slot}}
+		return clparams.CaplinConfig{
+			RetentionSet: true, LegacyArchiveSet: true, Retention: r, BlobPruningDisabled: true, AdvisedRetention: r,
+			RetentionAdvice: "use " + r.Flags() + "; --caplin.blobs-no-pruning has no new form: without it, Caplin deletes expired blob folders except those kept as history",
+		}
+	}
+	t.Run("override reduces pending bounded archive", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		first := bounded(9_000_000)
+		runCaplinWithRetention(t, stack, first)
+		logs := runCaplinWithRetention(t, stack, override)
+		requireCaplinRetention(t, indexPath, nil, &minimal)
+		require.Contains(t, logs, "Reduced Caplin retention")
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: first.Retention}
+		_, err := newWithCaplinLogs(t, stack, &cfg)
+		requirePendingRefusal(t, stack, err, first.Retention)
+	})
+
+	t.Run("later archive slot reduces pending retention", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		runCaplinWithRetention(t, stack, bounded(9_000_000))
+		next := bounded(9_500_000)
+		logs := runCaplinWithRetention(t, stack, next)
+		requireCaplinRetention(t, indexPath, nil, &next.Retention)
+		require.Contains(t, logs, "Reduced Caplin retention")
+	})
+
+	for _, tc := range []struct {
+		name   string
+		starts []clparams.CaplinConfig
+	}{
+		{"after override", []clparams.CaplinConfig{override}},
+		{"after override then plain", []clparams.CaplinConfig{override, {}}},
+		{"after plain", []clparams.CaplinConfig{{}}},
+	} {
+		for _, request := range []clparams.CaplinRetention{
+			window,
+			distance,
+			{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}},
+			{Blocks: true, Sidecars: distance.Sidecars},
+			blocks,
+			{Blocks: true, States: true},
+			blobs,
+		} {
+			t.Run(tc.name+"/"+request.Flags(), func(t *testing.T) {
+				stack := newStackWithTmpFile(t)
+				indexPath := stack.Config().Dirs.CaplinIndexing
+				for _, start := range tc.starts {
+					runCaplinWithRetention(t, stack, start)
+				}
+				cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+				cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: request}
+				_, err := newWithCaplinLogs(t, stack, &cfg)
+				if request == window {
+					require.ErrorContains(t, err, "clean tmp dir")
+					requireCaplinRetention(t, indexPath, &request, nil)
+					return
+				}
+				if tc.starts[len(tc.starts)-1].RetentionAdvice != "" {
+					requirePendingRefusal(t, stack, err, request)
+				} else {
+					require.ErrorContains(t, err, "cannot change Caplin retention")
+					requireCaplinRetention(t, indexPath, &minimal, nil)
+				}
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		first       *clparams.CaplinConfig
+		replacement clparams.CaplinRetention
+	}{
+		{"long column override needs a new database", nil, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}},
+		{"longer columns after immediate backfill", &override, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}},
+		{"longer columns after plain start", &clparams.CaplinConfig{}, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			if tc.first != nil {
+				runCaplinWithRetention(t, stack, *tc.first)
+			}
+			replacement := tc.replacement
+			logs := runCaplinWithRetention(t, stack, clparams.CaplinConfig{
+				ColumnKeepSlots: replacement.Sidecars.Distance, AdvisedRetention: replacement,
+				RetentionAdvice: "use " + replacement.Flags() + "; --caplin.prune.sidecars also takes all data columns and stores whole blobs",
+			})
+			require.Contains(t, logs, "need a new Caplin database")
+			require.Contains(t, logs, replacement.Flags())
+			require.NotContains(t, logs, "use "+replacement.Flags())
+		})
+	}
+
+	t.Run("column override does not retain blocks", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		replacement := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{
+			ColumnKeepSlots: 2_000_000, AdvisedRetention: replacement, RetentionAdvice: "use " + replacement.Flags(),
+		})
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blocks}
+		_, err := newWithCaplinLogs(t, stack, &cfg)
+		requirePendingRefusal(t, stack, err, blocks)
+	})
 
 	t.Run("stored archive", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: archive}
-		_, err := newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive)
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{RetentionSet: true, Retention: archive})
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive, nil)
 
-		cfg.CaplinConfig = clparams.CaplinConfig{RetentionAdvice: advice}
+		cfg.CaplinConfig = override
 		logs, err := newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
 		require.Regexp(t, `lvl=warn .*Remove the deprecated Caplin flags.*stored="--caplin\.prune\.mode=archive"`, logs)
 		require.NotContains(t, logs, "131072")
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive)
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive, nil)
 
-		blocks := clparams.CaplinRetention{Blocks: true}
 		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blocks, ColumnKeepSlots: 1}
 		_, err = newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "--caplin.columns-keep-slots=1 keeps fewer data columns than the requested Caplin retention "+blocks.Flags())
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive)
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive, nil)
 
 		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blocks, RetentionAdvice: advice}
 		logs, err = newWithCaplinLogs(t, stack, &cfg)
@@ -441,32 +569,70 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		require.Contains(t, logs, "Reduced Caplin retention")
 		require.Contains(t, logs, "Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps.")
 		require.NotContains(t, logs, "this run only")
-		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &blocks)
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &blocks, nil)
 	})
 
-	t.Run("older datadir", func(t *testing.T) {
+	t.Run("empty index after interrupted start", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		indexPath := stack.Config().Dirs.CaplinIndexing
 		db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
 		require.NoError(t, err)
 		db.Close()
-
-		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-		cfg.CaplinConfig.RetentionAdvice = advice
-		logs, err := newWithCaplinLogs(t, stack, &cfg)
-		require.ErrorContains(t, err, "clean tmp dir")
-		require.Contains(t, logs, "Deprecated Caplin flags: "+advice)
-		requireCaplinRetention(t, indexPath, nil)
-
-		blobs := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
-		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blobs}
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID, CaplinConfig: override}
 		_, err = newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, &blobs)
+		requireCaplinRetention(t, indexPath, nil, &minimal)
+	})
+
+	t.Run("one byte marker means minimal", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
+		require.NoError(t, err)
+		err = db.Update(t.Context(), func(tx kv.RwTx) error {
+			if putErr := tx.Put(kv.DatabaseInfo, []byte("CaplinRetentionPending"), []byte{1}); putErr != nil {
+				return putErr
+			}
+			return beacon_indicies.WriteHighestFinalized(tx, 0)
+		})
+		db.Close()
+		require.NoError(t, err)
+		requireCaplinRetention(t, indexPath, nil, &minimal)
+
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: distance}
+		_, err = newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "cannot change Caplin retention")
+		require.ErrorContains(t, err, "deprecated flags")
+		requireCaplinRetention(t, indexPath, nil, &minimal)
+
+		cfg.CaplinConfig = clparams.CaplinConfig{}
+		_, err = newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "clean tmp dir")
+		requireCaplinRetention(t, indexPath, &minimal, nil)
+	})
+
+	t.Run("older datadir", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		markCaplinRan(t, indexPath)
+
+		for _, start := range []clparams.CaplinConfig{
+			{}, override, archiveOverride, {RetentionSet: true, LegacyArchiveSet: true, Retention: blocks, AdvisedRetention: blocks},
+		} {
+			logs := runCaplinWithRetention(t, stack, start)
+			if start.RetentionAdvice != "" {
+				require.Contains(t, logs, "Deprecated Caplin flags: "+start.RetentionAdvice)
+			}
+			requireCaplinRetention(t, indexPath, nil, nil)
+		}
+
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{RetentionSet: true, Retention: blobs})
+		requireCaplinRetention(t, indexPath, &blobs, nil)
 	})
 }
 
-func requireCaplinRetention(t *testing.T, indexPath string, want *clparams.CaplinRetention) {
+func requireCaplinRetention(t *testing.T, indexPath string, stored, pending *clparams.CaplinRetention) {
 	t.Helper()
 	require.DirExists(t, indexPath)
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
@@ -477,7 +643,10 @@ func requireCaplinRetention(t *testing.T, indexPath string, want *clparams.Capli
 	defer tx.Rollback()
 	got, err := beacon_indicies.ReadCaplinRetention(tx)
 	require.NoError(t, err)
-	require.Equal(t, want, got)
+	require.Equal(t, stored, got)
+	got, err = beacon_indicies.ReadCaplinRetentionPending(tx)
+	require.NoError(t, err)
+	require.Equal(t, pending, got)
 }
 
 func TestNewSkipsCaplinRetention(t *testing.T) {

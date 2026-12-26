@@ -56,10 +56,6 @@ func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
 	return beaconCfg.SlotsPerEpoch * max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 }
 
-func caplinBlockWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
-	return beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForBlockRequests()
-}
-
 func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRetention, error) {
 	var retention clparams.CaplinRetention
 	for _, old := range caplinLegacyRetentionFlags {
@@ -145,13 +141,14 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	if window := caplinSidecarWindow(beaconCfg); slot < window {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is below the sidecar window of this chain: the minimum is %d", slot, window)
 	}
-	if blockWindow := caplinBlockWindow(beaconCfg); slot > blockWindow && !allBlocks {
+	if blockWindow := beaconCfg.MinSlotsForBlockRequests(); slot > blockWindow && !allBlocks {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is above the block window %d and needs --caplin.prune.distance=keep-all", slot, blockWindow)
 	}
 	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) string {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, retention clparams.CaplinRetention) (string, clparams.CaplinRetention) {
+	var advised clparams.CaplinRetention
 	var set []string
 	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
 		if ctx.IsSet(name) {
@@ -169,14 +166,14 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 			const ignored = "the --caplin.prune.* flags are ignored when engine API is enabled"
 			log.Warn(strings.Join(set, ", ") + warning + "; " + ignored)
 			if deferAdvice {
-				return ignored
+				return ignored, advised
 			}
-			return ""
+			return "", advised
 		}
-		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
+		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!retention.Sidecars.Archive || retention.Sidecars.Slot > 0)
 		var advice string
 		if !caplinPruneFlagsSet(ctx) {
-			advice = caplinNewRetentionForm(ctx, networkID)
+			advice, advised = caplinNewRetentionForm(ctx, networkID, retention)
 			if wouldDelete {
 				advice += "; --caplin.blobs-no-pruning has no new form"
 			}
@@ -184,7 +181,7 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 			advice = "it has no new form"
 		}
 		if wouldDelete {
-			advice += ": without it, blob sidecars older than the retention are deleted"
+			advice += ": without it, Caplin deletes expired blob folders except those kept as history"
 		}
 		var deferred string
 		if deferAdvice {
@@ -193,9 +190,9 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
-		return deferred
+		return deferred, advised
 	}
-	return ""
+	return "", advised
 }
 
 func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
@@ -208,17 +205,16 @@ func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
 	}
 }
 
-func caplinNewRetentionForm(ctx *cli.Command, networkID uint64) string {
+func caplinNewRetentionForm(ctx *cli.Command, networkID uint64, retention clparams.CaplinRetention) (string, clparams.CaplinRetention) {
 	beaconCfg, err := caplinRetentionBeaconConfig(ctx, networkID)
 	if err != nil {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
 	columnWindow := beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForDataColumnSidecarsRequests
-	retention := caplinArchiveRetention(ctx)
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
 	if !retention.Sidecars.Archive && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > 0 && columns >= columnWindow) {
 		retention.Sidecars.Distance = max(columns, caplinSidecarWindow(beaconCfg))
-		if retention.Sidecars.Distance > caplinBlockWindow(beaconCfg) {
+		if retention.Sidecars.Distance > beaconCfg.MinSlotsForBlockRequests() {
 			retention.Blocks = true
 		}
 	}
@@ -232,5 +228,5 @@ func caplinNewRetentionForm(ctx *cli.Command, networkID uint64) string {
 	case columns > 0 && retention.Sidecars.Distance > 0:
 		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
 	}
-	return message
+	return message, retention
 }

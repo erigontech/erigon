@@ -110,6 +110,7 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 			}
 			cfg, logs := parseCaplin(t, tc.network, strings.Fields(tc.args)...)
 			require.Equal(t, tc.args != "", cfg.RetentionSet)
+			require.False(t, cfg.LegacyArchiveSet)
 			require.Equal(t, tc.want, cfg.Retention)
 			flags := strings.Fields(cfg.Retention.Flags())
 			if cfg.CustomConfigPath != "" {
@@ -128,10 +129,12 @@ func TestCaplinLegacyRetentionSet(t *testing.T) {
 	} {
 		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
 		require.True(t, cfg.RetentionSet, arg)
+		require.True(t, cfg.LegacyArchiveSet, arg)
 	}
 	for _, arg := range []string{"--caplin.blocks-archive=false", "--caplin.states-archive=false", "--caplin.blobs-archive=false"} {
 		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
 		require.False(t, cfg.RetentionSet, arg)
+		require.False(t, cfg.LegacyArchiveSet, arg)
 	}
 	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.blobs-no-pruning", "--caplin.blobs-immediate-backfill", "--caplin.columns-keep-slots=1", "--caplin.snapgen")
 	require.False(t, cfg.RetentionSet)
@@ -206,7 +209,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		blocksForm          = "use --caplin.prune.distance=keep-all"
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
-		pruningEffect       = ": without it, blob sidecars older than the retention are deleted"
+		pruningEffect       = ": without it, Caplin deletes expired blob folders except those kept as history"
 		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form" + pruningEffect
 		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "; it has no new form"
 		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
@@ -279,6 +282,13 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			require.Len(t, lines, 1)
 			require.Contains(t, lines[0], `msg="`+tc.want+`"`)
 			require.Equal(t, tc.advice, cfg.RetentionAdvice)
+			if strings.HasPrefix(tc.advice, "use --") {
+				flags, _, _ := strings.Cut(strings.TrimPrefix(tc.advice, "use "), ";")
+				next, _ := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(flags)...)
+				require.Equal(t, next.Retention, cfg.AdvisedRetention)
+			} else if tc.advice != "" {
+				require.Equal(t, clparams.CaplinRetention{}, cfg.AdvisedRetention)
+			}
 		})
 	}
 }
@@ -306,6 +316,7 @@ func TestCaplinPrintedNewFormGivesTheRetentionOfTheOldFlags(t *testing.T) {
 func TestCaplinImmediateBackfillWarningUsesTheWindowOfTheChain(t *testing.T) {
 	cfg, _ := parseCaplin(t, chainspec.GnosisChainID, "--caplin.blobs-immediate-backfill")
 	require.Contains(t, cfg.RetentionAdvice, "--caplin.prune.sidecars=262144")
+	require.Equal(t, uint64(262_144), cfg.AdvisedRetention.Sidecars.Distance)
 }
 
 func TestCaplinColumnWarningWithShorterColumnWindow(t *testing.T) {

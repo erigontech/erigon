@@ -177,26 +177,22 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return err
 	}
 	config.RetentionStored = stored != nil
+	config.RetentionPending = false
+	previous := stored
 	if stored == nil {
-		pending, err := beacon_indicies.ReadCaplinRetentionPending(tx)
+		previous, err = beacon_indicies.ReadCaplinRetentionPending(tx)
 		if err != nil {
 			return err
 		}
-		asked := config.Retention
-		blocksForSidecars := beaconCfg != nil && asked.Sidecars.Distance > beaconCfg.SlotsPerEpoch*beaconCfg.MinEpochsForBlockRequests()
-		switch {
-		case pending && (asked.States || asked.Sidecars.Archive || asked.Blocks && !blocksForSidecars):
-			stored = &clparams.CaplinRetention{}
-		case config.RetentionAdvice != "":
-			if existed || config.RetentionSet {
-				return nil
-			}
-			if err := beacon_indicies.WriteCaplinRetentionPending(tx); err != nil {
+		if previous == nil && (!config.RetentionSet || config.LegacyArchiveSet || config.RetentionAdvice != "") {
+			ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+			if err != nil || ran {
 				return err
 			}
-			return tx.Commit()
-		case existed && !pending && !config.RetentionSet:
-			return nil
+		}
+		config.RetentionPending = config.RetentionAdvice != ""
+		if previous != nil && !config.RetentionSet {
+			config.Retention = clparams.CaplinRetention{}
 		}
 	}
 	source := "requested"
@@ -205,33 +201,41 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		source = "stored"
 		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
 	}
-	if existed {
+	if existed && !config.RetentionPending {
 		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
 			return err
 		}
 	}
-	if stored != nil {
-		if *stored == config.Retention {
-			return nil
+	sidecarWindow := beaconCfg.DefaultSidecarWindowSlots()
+	if previous != nil && !previous.MayChangeTo(config.Retention, sidecarWindow) {
+		origin := "stored"
+		if stored == nil {
+			origin = "earlier starts of this datadir used deprecated flags, retention limit"
 		}
-		if !stored.MayChangeTo(config.Retention) {
-			reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
-			if chain != "" {
-				reset += " --chain=" + chain
-			}
-			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
-				stored.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
+		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
+		if chain != "" {
+			reset += " --chain=" + chain
 		}
+		return fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
+			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
 	}
-	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {
+	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
+		return nil
+	}
+	if config.RetentionPending {
+		err = beacon_indicies.WriteCaplinRetentionPending(tx, config.Retention)
+	} else {
+		err = beacon_indicies.WriteCaplinRetention(tx, config.Retention)
+	}
+	if err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	config.RetentionStored = true
-	if stored != nil {
-		logger.Warn("Reduced Caplin retention", "old", stored.Flags(), "new", config.Retention.Flags())
+	config.RetentionStored = !config.RetentionPending
+	if previous != nil && !config.Retention.MayChangeTo(*previous, sidecarWindow) {
+		logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", config.Retention.Flags())
 	}
 	return nil
 }
@@ -435,6 +439,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		<-ctx.Done()
 		closeDBs()
 	}(ctx)
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		return fmt.Errorf("forget blob history: %w", err)
+	}
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
