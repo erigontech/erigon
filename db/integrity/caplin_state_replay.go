@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -209,7 +208,7 @@ func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSna
 		logger.Warn("[integrity] CaplinStateReplay: no local finalized state loaded", "file", finalizedPath, "err", err)
 	}
 	validators := state_accessors.NewStaticValidatorTable()
-	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(ctx, logger, stateSnapshots, validators); err != nil {
+	if _, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, logger, stateSnapshots, validators); err != nil {
 		return nil, fmt.Errorf("build the validator table from state events: %w", err)
 	}
 	return historical_states_reader.NewHistoricalStatesReader(beaconCfg, beaconBlocks, validators, genesisState, stateSnapshots, history), nil

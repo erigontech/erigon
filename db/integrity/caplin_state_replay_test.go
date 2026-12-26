@@ -90,7 +90,7 @@ func newCaplinStateReplayFixture(t *testing.T) *caplinStateReplayFixture {
 	dirs := datadir.New(t.TempDir())
 	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(db, &cfg), log.New())
 	defer stateSn.Close()
-	a := antiquary.NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &cfg, dirs, nil, db, stateSn, nil, reader, syncedData, log.New(), true, true, true, false, nil)
+	a := antiquary.NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &cfg, dirs, nil, db, stateSn, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(t.Context(), replayLastBlockSlot+33))
 
 	genesisStateRoot, err := preState.HashSSZ()

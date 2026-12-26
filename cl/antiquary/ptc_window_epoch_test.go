@@ -104,7 +104,7 @@ func newGloasAntiquaryEnv(t *testing.T, fixture tests.GloasFixture) gloasAntiqua
 
 func (env gloasAntiquaryEnv) newAntiquary(stateSn *snapshotsync.CaplinStateSnapshots) *Antiquary {
 	return NewAntiquary(context.Background(), nil, env.genesis, state_accessors.NewStaticValidatorTable(), env.cfg,
-		env.dirs, nil, env.db, stateSn, nil, env.reader, env.synced, log.New(), true, true, true, false, nil)
+		env.dirs, nil, env.db, stateSn, nil, env.reader, env.synced, log.New(), true, true, true, false, 0, nil, nil)
 }
 
 func runGloasAntiquary(t *testing.T, fixture tests.GloasFixture) gloasAntiquaryEnv {

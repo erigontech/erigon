@@ -464,7 +464,7 @@ func TestNewAntiquary(t *testing.T) {
 	ctx := context.Background()
 	cfg := &clparams.MainnetBeaconConfig
 
-	a := NewAntiquary(ctx, nil, nil, nil, cfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, cfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	require.NotNil(t, a)
 	require.True(t, a.states)
 	require.True(t, a.blocks)
@@ -476,7 +476,7 @@ func TestNewAntiquary(t *testing.T) {
 
 func TestNotifyBackfilled(t *testing.T) {
 	ctx := context.Background()
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 
 	require.False(t, a.backfilled.Load())
 	a.NotifyBackfilled()
@@ -485,7 +485,7 @@ func TestNotifyBackfilled(t *testing.T) {
 
 func TestNotifyBlobBackfilled(t *testing.T) {
 	ctx := context.Background()
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 
 	require.False(t, a.blobBackfilled.Load())
 	a.NotifyBlobBackfilled(true)
