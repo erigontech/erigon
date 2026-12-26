@@ -33,10 +33,8 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res    []byte // result of the opcode execution function
 		tracer = evm.config.Tracer
 	)
-	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
-	callContext.slots.misses = 0
-	callContext.flat = !anyTrace
-	frame0, frameBase := callContext, len(evm.frames)
+	evm.startFrame(callContext, !anyTrace)
+	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
 	}
@@ -50,7 +48,7 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
-		if !anyTrace && len(evm.frames) > frameBase {
+		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -1044,13 +1042,13 @@ frames:
 			// Valid iff numPop <= sLen <= maxStack, as one unsigned range check:
 			// a stack shallower than numPop wraps negative and fails the compare.
 			if sLen := stack.len(); uint(sLen-operation.numPop) > uint(operation.maxStack-operation.numPop) {
-				res, err, gasLeft = nil, stackBoundsErr(sLen, operation), callContext.gas
-				break run
+				res, err = nil, stackBoundsErr(sLen, operation)
+				goto failed
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
 			if callContext.gas < cost.Execution {
-				res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-				break run
+				res, err = nil, ErrOutOfGas
+				goto failed
 			} else {
 				callContext.gas -= cost.Execution
 			}
@@ -1065,14 +1063,14 @@ frames:
 				if operation.memorySize != nil {
 					memSize, overflow := operation.memorySize(callContext)
 					if overflow {
-						res, err, gasLeft = nil, ErrGasUintOverflow, callContext.gas
-						break run
+						res, err = nil, ErrGasUintOverflow
+						goto failed
 					}
 					// memory is expanded in words of 32 bytes. Gas
 					// is also calculated in words.
 					if memorySize, overflow = math.SafeMul(ToWordSize(memSize), 32); overflow {
-						res, err, gasLeft = nil, ErrGasUintOverflow, callContext.gas
-						break run
+						res, err = nil, ErrGasUintOverflow
+						goto failed
 					}
 				}
 				// Reset callGasTemp so we can detect if dynamicGas sets it (CALL variants)
@@ -1086,20 +1084,20 @@ frames:
 					if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 						err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 					}
-					res, gasLeft = nil, callContext.gas
-					break run
+					res = nil
+					goto failed
 				}
 				if anyTrace {
 					cost = cost.Plus(dynamicCost)
 				}
 				if callContext.gas < dynamicCost.Execution {
-					res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-					break run
+					res, err = nil, ErrOutOfGas
+					goto failed
 				}
 				callContext.gas -= dynamicCost.Execution
 				if dynamicCost.State != 0 && !applyStateGas(callContext, dynamicCost.State) {
-					res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-					break run
+					res, err = nil, ErrOutOfGas
+					goto failed
 				}
 			}
 
@@ -1126,19 +1124,12 @@ frames:
 			}
 			pc++
 		}
+		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
-		if !anyTrace && len(evm.frames) > frameBase {
-			if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-				callContext = evm.enterCallFrame(callContext, pc)
-				contract, pc, err = &callContext.Contract, 0, nil
-				continue frames
-			}
-			if errors.Is(err, errStopToken) {
-				err = nil
-			}
-			callContext, pc = evm.leaveCallFrame(callContext, res, err)
-			contract, res, err = &callContext.Contract, evm.returnData, nil
-			pc++
+	failed:
+		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
+			contract = &callContext.Contract
 			continue frames
 		}
 		break

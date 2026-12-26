@@ -209,7 +209,6 @@ type EVM struct {
 	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
 	// the same code skips the shared cache. At most maxJumpDests entries.
 	jumpDests map[accounts.CodeHash]bitvec
-	frames    []callFrame // calls whose callees run in their callers' loops
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
@@ -786,7 +785,6 @@ type callFrame struct {
 	// Set when the frame runs in its caller's loop.
 	parent          *CallContext
 	child           *CallContext
-	parentPC        uint64
 	retOffset       uint64
 	retSize         uint64
 	restoreReadonly bool

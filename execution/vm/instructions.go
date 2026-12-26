@@ -1264,7 +1264,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
 	if scope.flat {
-		evm.frames = evm.frames[:len(evm.frames)-1]
+		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	}
 	scope.callReturned(evm, CALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
@@ -1340,7 +1340,7 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
 	if scope.flat {
-		evm.frames = evm.frames[:len(evm.frames)-1]
+		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	}
 	scope.callReturned(evm, CALLCODE, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
@@ -1375,7 +1375,7 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
 	if scope.flat {
-		evm.frames = evm.frames[:len(evm.frames)-1]
+		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	}
 	scope.callReturned(evm, DELEGATECALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
@@ -1420,7 +1420,7 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
 	}
 	if scope.flat {
-		evm.frames = evm.frames[:len(evm.frames)-1]
+		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	}
 	scope.callReturned(evm, STATICCALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil

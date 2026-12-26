@@ -651,10 +651,8 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
-	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
-	callContext.slots.misses = 0
-	callContext.flat = !anyTrace
-	frame0, frameBase := callContext, len(evm.frames)
+	evm.startFrame(callContext, !anyTrace)
+	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
 	}
@@ -668,7 +666,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
-		if !anyTrace && len(evm.frames) > frameBase {
+		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -753,13 +751,13 @@ frames:
 			// Valid iff numPop <= sLen <= maxStack, as one unsigned range check:
 			// a stack shallower than numPop wraps negative and fails the compare.
 			if sLen := stack.len(); uint(sLen-operation.numPop) > uint(operation.maxStack-operation.numPop) {
-				res, err, gasLeft = nil, stackBoundsErr(sLen, operation), callContext.gas
-				break run
+				res, err = nil, stackBoundsErr(sLen, operation)
+				goto failed
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
 			if callContext.gas < cost.Execution {
-				res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-				break run
+				res, err = nil, ErrOutOfGas
+				goto failed
 			} else {
 				callContext.gas -= cost.Execution
 			}
@@ -774,14 +772,14 @@ frames:
 				if operation.memorySize != nil {
 					memSize, overflow := operation.memorySize(callContext)
 					if overflow {
-						res, err, gasLeft = nil, ErrGasUintOverflow, callContext.gas
-						break run
+						res, err = nil, ErrGasUintOverflow
+						goto failed
 					}
 					// memory is expanded in words of 32 bytes. Gas
 					// is also calculated in words.
 					if memorySize, overflow = math.SafeMul(ToWordSize(memSize), 32); overflow {
-						res, err, gasLeft = nil, ErrGasUintOverflow, callContext.gas
-						break run
+						res, err = nil, ErrGasUintOverflow
+						goto failed
 					}
 				}
 				// Reset callGasTemp so we can detect if dynamicGas sets it (CALL variants)
@@ -795,8 +793,8 @@ frames:
 					if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 						err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 					}
-					res, gasLeft = nil, callContext.gas
-					break run
+					res = nil
+					goto failed
 				}
 				if anyTrace {
 					cost = cost.Plus(dynamicCost)
@@ -808,13 +806,13 @@ frames:
 					}
 				}
 				if callContext.gas < dynamicCost.Execution {
-					res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-					break run
+					res, err = nil, ErrOutOfGas
+					goto failed
 				}
 				callContext.gas -= dynamicCost.Execution
 				if dynamicCost.State != 0 && !applyStateGas(callContext, dynamicCost.State) {
-					res, err, gasLeft = nil, ErrOutOfGas, callContext.gas
-					break run
+					res, err = nil, ErrOutOfGas
+					goto failed
 				}
 			}
 
@@ -855,19 +853,12 @@ frames:
 			}
 			pc++
 		}
+		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
-		if !anyTrace && len(evm.frames) > frameBase {
-			if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-				callContext = evm.enterCallFrame(callContext, pc)
-				contract, pc, err = &callContext.Contract, 0, nil
-				continue frames
-			}
-			if errors.Is(err, errStopToken) {
-				err = nil
-			}
-			callContext, pc = evm.leaveCallFrame(callContext, res, err)
-			contract, res, err = &callContext.Contract, evm.returnData, nil
-			pc++
+	failed:
+		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
+			contract = &callContext.Contract
 			continue frames
 		}
 		break
@@ -880,24 +871,41 @@ frames:
 	return res, callContext.Gas(), mdgas.MdGasUsage{}, err
 }
 
+func (evm *EVM) startFrame(ctx *CallContext, flat bool) {
+	_, ctx.slots.on = evm.intraBlockState.ReadStamp()
+	ctx.slots.misses = 0
+	ctx.flat = flat
+}
+
 var errEnterFrame = errors.New("enter call frame")
+
+// switchFrame moves the loop into the callee of the top frame on errEnterFrame, or else back to
+// the caller after the callee stopped with ret and err.
+func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64, []byte, error) {
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
+		return evm.enterCallFrame(ctx), 0, nil, nil
+	}
+	if errors.Is(err, errStopToken) {
+		err = nil
+	}
+	ctx = evm.leaveCallFrame(ctx, ret, err)
+	return ctx, ctx.savedPC + 1, evm.returnData, nil
+}
 
 // pushFrame returns a new top frame; the call's begin function fills it.
 func (evm *EVM) pushFrame() *callFrame {
-	evm.frames = slices.Grow(evm.frames, 1)[:len(evm.frames)+1]
-	return &evm.frames[len(evm.frames)-1]
+	evm.frameStacks.frames = slices.Grow(evm.frameStacks.frames, 1)[:len(evm.frameStacks.frames)+1]
+	return &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
 }
 
 // enterCallFrame opens the callee of the top frame in the caller's loop, as Run does for a callee it runs.
-func (evm *EVM) enterCallFrame(parent *CallContext, pc uint64) *CallContext {
-	f := &evm.frames[len(evm.frames)-1]
-	f.parent, f.parentPC = parent, pc
+func (evm *EVM) enterCallFrame(parent *CallContext) *CallContext {
+	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	f.parent = parent
 	evm.returnData = nil
 	child := evm.getCallContext(&f.contract, f.input, f.gas)
 	f.child = child
-	_, child.slots.on = evm.intraBlockState.ReadStamp()
-	child.slots.misses = 0
-	child.flat = true
+	evm.startFrame(child, true)
 	f.restoreReadonly = f.readOnly && !evm.readOnly
 	if f.restoreReadonly {
 		evm.readOnly = true
@@ -907,10 +915,10 @@ func (evm *EVM) enterCallFrame(parent *CallContext, pc uint64) *CallContext {
 }
 
 // leaveCallFrame closes the top frame's callee after it stopped with ret and err, ends the call
-// opcode in the caller and returns the caller with the opcode's pc.
-func (evm *EVM) leaveCallFrame(child *CallContext, ret []byte, err error) (*CallContext, uint64) {
-	n := len(evm.frames) - 1
-	f := &evm.frames[n]
+// opcode in the caller and returns the caller.
+func (evm *EVM) leaveCallFrame(child *CallContext, ret []byte, err error) *CallContext {
+	n := len(evm.frameStacks.frames) - 1
+	f := &evm.frameStacks.frames[n]
 	if err != nil && evm.config.OnInitCodeOverrideError != nil {
 		evm.reportCreateError(child, err)
 	}
@@ -922,17 +930,17 @@ func (evm *EVM) leaveCallFrame(child *CallContext, ret []byte, err error) (*Call
 	}
 	evm.depth--
 	ret, gasRemaining, gasUsed, err = evm.endCall(f, ret, gasRemaining, gasUsed, err)
-	parent, pc := f.parent, f.parentPC
+	parent := f.parent
 	parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
 	f.parent, f.child, f.input, f.contract = nil, nil, nil, Contract{}
-	evm.frames = evm.frames[:n]
-	return parent, pc
+	evm.frameStacks.frames = evm.frameStacks.frames[:n]
+	return parent
 }
 
 // unwindCallFrames releases the callees a loop left open when it panicked.
 func (evm *EVM) unwindCallFrames(base int) {
-	for n := len(evm.frames) - 1; n >= base; n-- {
-		if f := &evm.frames[n]; f.child != nil {
+	for n := len(evm.frameStacks.frames) - 1; n >= base; n-- {
+		if f := &evm.frameStacks.frames[n]; f.child != nil {
 			evm.putCallContext(f.child)
 			if f.restoreReadonly {
 				evm.readOnly = false
@@ -940,6 +948,6 @@ func (evm *EVM) unwindCallFrames(base int) {
 			evm.depth--
 		}
 	}
-	clear(evm.frames[base:])
-	evm.frames = evm.frames[:base]
+	clear(evm.frameStacks.frames[base:])
+	evm.frameStacks.frames = evm.frameStacks.frames[:base]
 }
