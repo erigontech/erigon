@@ -118,10 +118,10 @@ func (d *peerdas) storeColumnsFromBlobs(ctx context.Context, slot uint64, blockR
 	if err := d.TryScheduleRecover(slot, blockRoot); err != nil {
 		log.Warn("[peerdas] failed to schedule blob recovery after EL import", "slot", slot, "blockRoot", blockRoot, "err", err)
 	}
-	if writeErr != nil && claim == nil {
-		return nil, writeErr
-	}
 	if claim == nil {
+		if writeErr != nil {
+			return nil, writeErr
+		}
 		toPublish = d.columnsToPublish(sidecars, stored)
 	}
 	return toPublish, writeErr
