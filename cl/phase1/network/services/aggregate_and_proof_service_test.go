@@ -1148,6 +1148,17 @@ func TestAggregateAndProofForFailedBlockIsRejectedOutsideTheSlotWindow(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofForBlockThatFailsDuringTheChecksIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &failsOnSecondLook{ForkChoiceStorageMock: fcu}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
 func TestAggregateAndProofForBlockWithInvalidPayloadIsIgnored(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, fcu := setupAggregateAndProofTest(t)

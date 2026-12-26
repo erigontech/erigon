@@ -1013,6 +1013,29 @@ func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideThe
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
+type failsOnSecondLook struct {
+	*mock_services.ForkChoiceStorageMock
+	looks int
+}
+
+func (f *failsOnSecondLook) FailedStateTransition(common.Hash) bool {
+	f.looks++
+	return f.looks > 1
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheChecksIsRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &failsOnSecondLook{ForkChoiceStorageMock: t.mockForkChoice}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
 func (t *attestationTestSuite) TestAttestationForBlockWithInvalidPayloadIsIgnored() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)

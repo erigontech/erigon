@@ -384,6 +384,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
 	if !blockHeaderOK {
+		// [REJECT] The block being voted for passes validation.
+		if a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
+			return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
+		}
 		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
 		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
