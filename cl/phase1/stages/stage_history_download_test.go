@@ -18,23 +18,31 @@ package stages
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -44,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 )
 
@@ -114,12 +123,77 @@ func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
 
 type blobBackfillBlockReader struct {
 	freezeblocks.BeaconSnapshotReader
-	slots []uint64
+	slots  []uint64
+	blocks map[uint64]*cltypes.SignedBeaconBlock
 }
 
 func (r *blobBackfillBlockReader) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	r.slots = append(r.slots, slot)
-	return nil, nil
+	return r.blocks[slot], nil
+}
+
+func (r *blobBackfillBlockReader) ReadBlindedBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
+	return r.blocks[slot].Blinded()
+}
+
+func TestSidecarDistanceFetchesFuluBlobsOutsideTheColumnWindow(t *testing.T) {
+	const head = uint64(100)
+	beacon := clparams.MainnetBeaconConfig
+	beacon.DenebForkEpoch, beacon.FuluForkEpoch = 0, 0
+	beacon.MinEpochsForBlobSidecarsRequests = 2
+	beacon.MinEpochsForDataColumnSidecarsRequests = 1
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-head*beacon.SecondsPerSlot, common.Hash{}, &beacon)
+	client := rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beacon, clock)
+	store := &forkchoice.ForkChoiceStore{}
+	store.SetSynced(true)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beacon, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	blobs := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	reader := &blobBackfillBlockReader{blocks: make(map[uint64]*cltypes.SignedBeaconBlock)}
+	commitment, err := kzg.Ctx().BlobToKZGCommitment(&goethkzg.Blob{}, 0)
+	require.NoError(t, err)
+	roots := make(map[uint64]common.Hash)
+	for _, slot := range []uint64{31, 32, 63} {
+		block := cltypes.NewSignedBeaconBlock(&beacon, clparams.FuluVersion)
+		block.Block.Slot = slot
+		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+		block.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitment))
+		reader.blocks[slot] = block
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[slot] = root
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		}))
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/eth/v1/beacon/blobs/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		requests.Add(1)
+		if err := json.NewEncoder(w).Encode(map[string]any{"data": []*cltypes.Blob{{}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	caplin := clparams.CaplinConfig{BlobsBackfillEndpoints: []string{srv.URL}}
+	caplin.Retention.Sidecars.Distance = 96
+	cfg := ClStagesCfg(t.Context(), client, nil, clock, &beacon, nil, nil, store, db, snapshots, reader,
+		dirs, caplin, nil, nil, blobs, nil, nil)
+	t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+	var completed atomic.Bool
+	startBlobHistoryDownload(true, cfg.blobDownloader, head, completed.Store)
+	require.Eventually(t, completed.Load, 10*time.Second, time.Millisecond)
+	require.Equal(t, int32(2), requests.Load(), "backfill completed")
+	for slot, root := range roots {
+		exists, err := blobs.BlobSidecarExists(t.Context(), slot, root, 0)
+		require.NoError(t, err)
+		require.Equal(t, slot >= 32, exists, "slot %d", slot)
+	}
 }
 
 func TestClStagesCfgBackfillsOneWindowForSidecarDistance(t *testing.T) {
