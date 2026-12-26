@@ -111,7 +111,6 @@ type executionPayloadService struct {
 	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
 	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
 
-	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
@@ -289,7 +288,7 @@ func (s *executionPayloadService) processMessage(
 			!s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(envelope.Payload.SlotNumber) {
 			return fmt.Errorf("%w: envelope is from a future slot: %d > %d", ErrIgnore, envelope.Payload.SlotNumber, currentSlot)
 		}
-		queued, err := s.queueSignedEnvelope(beaconBlockRoot, signedEnvelope, receivedAt)
+		queued, err := s.queueSignedEnvelope(beaconBlockRoot, nil, signedEnvelope, receivedAt)
 		if err != nil {
 			return err
 		}
@@ -337,7 +336,7 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, signedEnvelope, receivedAt); queueErr != nil {
+				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
 					return fmt.Errorf("%w: %w", err, queueErr)
 				}
 				return err
@@ -521,7 +520,7 @@ func newPendingEnvelopeKey(blockRoot common.Hash, envelope *cltypes.SignedExecut
 }
 
 // A signature that does not match is only ignored: the head may be on another fork.
-func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
+func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
@@ -529,7 +528,7 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, env
 	if _, loaded := s.pending.jobs.Load(key); loaded {
 		return false, nil
 	}
-	signer, pk, domain, err := s.resolveEnvelopeSigner(envelope.Message)
+	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
@@ -549,13 +548,18 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, env
 	return queued, nil
 }
 
-func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
+func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBeaconBlock, envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
 	slot := envelope.Payload.SlotNumber
 	err = s.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
 		if envelope.BuilderIndex == clparams.BuilderIndexSelfBuild {
-			proposer, ok := head.ProposerIndexFromLookahead(slot)
-			if !ok {
-				return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
+			var proposer uint64
+			if block != nil {
+				proposer = block.Block.ProposerIndex
+			} else {
+				var ok bool
+				if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
+					return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
+				}
 			}
 			validator, err := head.ValidatorForValidatorIndex(int(proposer))
 			if err != nil {
@@ -749,7 +753,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	return pendingJobRemoveThenProcess
 }
 
-// publishPendingEnvelope relays an envelope that gossip ignored, and so did not forward, while its block was unknown.
 func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	if s.gossipManager == nil {
 		return
