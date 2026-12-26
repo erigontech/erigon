@@ -1154,16 +1154,16 @@ func TestAggregateAndProofForImportedBlockWithAnOldFailedMarkIsNotRejected(t *te
 	require.NoError(t, sd.OnHeadState(s))
 	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
 	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, func() bool { return true }}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, true}
 
 	require.NotContains(t, fmt.Sprint(service.ProcessMessage(t.Context(), nil, agg)), "failed validation")
 }
 
-func TestAggregateAndProofForBlockThatFailsDuringTheChecksIsRejected(t *testing.T) {
+func TestAggregateAndProofForBlockThatFailsDuringTheHeadReadIsRejected(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, failsOnSecondLook()}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, false}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
 	require.ErrorContains(t, err, "failed validation")
