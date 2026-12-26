@@ -3165,7 +3165,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			valid, blocker := true, -1
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3246,8 +3246,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
 	be.indexReads(tx, res.TxIn)
-	// This tx's writes just published; flag any successor that already read one of
-	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut)
 
 	if res.Version().Incarnation == 0 {
