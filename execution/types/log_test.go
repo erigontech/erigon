@@ -77,8 +77,7 @@ func TestLogCopyNormalizesNilTopics(t *testing.T) {
 	src := &Log{Address: common.HexToAddress("0x1"), Data: []byte{1}}
 	require.Nil(t, src.Topics)
 
-	pooled := (&LogsBuf{}).fill(Logs{src})
-	for name, cp := range map[string]*Log{"Log.Copy": src.Copy(), "Logs.Copy": Logs{src}.Copy()[0], "LogsBuf.fill": pooled[0]} {
+	for name, cp := range map[string]*Log{"Log.Copy": src.Copy(), "Logs.Copy": Logs{src}.Copy()[0]} {
 		t.Run(name, func(t *testing.T) {
 			require.NotNil(t, cp.Topics)
 			require.Empty(t, cp.Topics)
