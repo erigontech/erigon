@@ -1083,7 +1083,8 @@ frames:
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
 		if !false && (callContext.nested || callContext.entering) {
-			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
+			callContext, pc = evm.switchFrame(callContext, res, err)
+			err = nil
 			contract = &callContext.Contract
 			continue frames
 		}

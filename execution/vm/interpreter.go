@@ -862,7 +862,8 @@ frames:
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
 		if !anyTrace && (callContext.nested || callContext.entering) {
-			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
+			callContext, pc = evm.switchFrame(callContext, res, err)
+			err = nil
 			contract = &callContext.Contract
 			continue frames
 		}
@@ -890,7 +891,7 @@ var errEnterFrame = errors.New("enter call frame")
 
 // switchFrame moves the loop into the callee of the top frame on errEnterFrame, as Run would
 // start it, or else back to the caller after the callee stopped with ret and err.
-func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64, []byte, error) {
+func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
 	frames := evm.frameStacks.frames
 	f := &frames[len(frames)-1]
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
@@ -906,7 +907,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 			evm.readOnly = true
 		}
 		evm.depth++
-		return child, 0, nil, nil
+		return child, 0
 	}
 	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil
@@ -926,7 +927,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
 	f.parent, f.child, f.input, f.contract.Code = nil, nil, nil, nil
 	evm.frameStacks.frames = frames[:len(frames)-1]
-	return parent, parent.savedPC + 1, ret, nil
+	return parent, parent.savedPC + 1
 }
 
 // pushFrame returns a new top frame; the call's begin function fills it.

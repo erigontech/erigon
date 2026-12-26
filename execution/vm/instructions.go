@@ -1286,28 +1286,28 @@ func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
 }
 
 // callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode whose callee ran in the caller's loop.
-func (scope *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, childGasUsage mdgas.MdGasUsage, err error) {
-	res := scope.Stack.pushRef()
+func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, childGasUsage mdgas.MdGasUsage, err error) {
+	res := ctx.Stack.pushRef()
 	if err != nil {
 		res.Clear()
 	} else {
 		res.SetOne()
 	}
 	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+		ctx.Memory.Set(retOffset, retSize, ret)
 	}
 
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
+	ctx.restoreChildGas(returnGas, evm.config.Tracer)
 	if evm.chainRules.IsAmsterdam {
 		if err == nil {
-			scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-		} else if typ == CALL && scope.newAccountCharged {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+			ctx.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+		} else if typ == CALL && ctx.newAccountCharged {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		}
 	}
 	// APPROVE can debit the payer even inside a static call.
 	if typ != STATICCALL || evm.FrameContext != nil {
-		scope.Contract.selfBalanceCached = false
+		ctx.Contract.selfBalanceCached = false
 	}
 	evm.returnData = ret
 }
