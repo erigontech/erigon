@@ -657,6 +657,18 @@ func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	return invalid
 }
 
+func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash) {
+	value, ok := f.badBlocks.Load(blockRoot)
+	if !ok || !value.(badBlock).failedTransition {
+		return
+	}
+	if value.(badBlock).slot == slotUnknown {
+		f.badBlocks.CompareAndSwap(blockRoot, value, badBlock{slot: slotUnknown})
+		return
+	}
+	f.badBlocks.CompareAndDelete(blockRoot, value)
+}
+
 func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
 	bad, ok := f.badBlocks.Load(blockRoot)
 	return ok && bad.(badBlock).failedTransition

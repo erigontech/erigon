@@ -17,6 +17,7 @@
 package fork_graph
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
@@ -195,6 +196,43 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 	_, status, err = graph.AddChainSegment(blockB, true)
 	require.NoError(t, err)
 	require.Equal(t, Success, status)
+}
+
+func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
+	for _, payloadInvalidated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("payload invalidated=%t", payloadInvalidated), func(t *testing.T) {
+			blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+			blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+			anchorState := state.New(&clparams.MainnetBeaconConfig)
+			require.NoError(t, utils.DecodeSSZSnappy(blockA, block1, int(clparams.Phase0Version)))
+			require.NoError(t, utils.DecodeSSZSnappy(blockC, block2, int(clparams.Phase0Version)))
+			require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+			graph, err := NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			disk := graph.(*forkGraphDisk)
+			_, status, err := graph.AddChainSegment(blockA, true)
+			require.NoError(t, err)
+			require.Equal(t, Success, status)
+			rootC, err := blockC.Block.HashSSZ()
+			require.NoError(t, err)
+
+			disk.currentState.SetEth1DepositIndex(disk.currentState.Eth1DepositIndex() + 1)
+			_, status, err = graph.AddChainSegment(blockC, true)
+			require.Error(t, err)
+			require.Equal(t, InvalidBlock, status)
+			require.True(t, graph.FailedStateTransition(rootC))
+			if payloadInvalidated {
+				graph.MarkHeaderAsInvalid(rootC)
+			}
+
+			_, status, err = graph.AddChainSegment(blockC, true)
+			require.NoError(t, err)
+			require.Equal(t, Success, status)
+			require.False(t, graph.FailedStateTransition(rootC))
+			require.Equal(t, payloadInvalidated, graph.IsBlockInvalid(rootC))
+			require.Equal(t, payloadInvalidated, graph.IsPayloadProcessed(rootC))
+		})
+	}
 }
 
 func TestForkGraphIsPayloadProcessed(t *testing.T) {

@@ -364,6 +364,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 
 	f.lifecycleMu.Lock()
 	f.headers.Store(s.blockRoot, header)
+	f.clearFailedTransition(s.blockRoot)
 	f.addValidatedChild(block.ParentRoot, s.blockRoot, block.Slot)
 	f.currentJustifiedCheckpoints.Store(s.blockRoot, currentJustified)
 	f.finalizedCheckpoints.Store(s.blockRoot, finalized)
