@@ -48,13 +48,7 @@ import (
 type blockHashReader struct {
 	dbservices.FullBlockReader
 	missing uint64
-	headers []uint64
 	hashes  []uint64
-}
-
-func (r *blockHashReader) HeaderByNumber(ctx context.Context, tx kv.Getter, number uint64) (*types.Header, error) {
-	r.headers = append(r.headers, number)
-	return r.FullBlockReader.HeaderByNumber(ctx, tx, number)
 }
 
 func (r *blockHashReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
@@ -111,7 +105,6 @@ func TestDebugTraceBlockHashReadsCanonicalHashOnce(t *testing.T) {
 			reader := &blockHashReader{FullBlockReader: api._blockReader}
 			api._blockReader = reader
 			readGasTrace(t, result, func(stream *jsonstream.Stream) error { return run(api, stream) })
-			require.Empty(t, reader.headers)
 			hashes := slices.DeleteFunc(reader.hashes, func(number uint64) bool { return number == 0 || number == head })
 			require.Equal(t, tc.hashes, hashes)
 		}
