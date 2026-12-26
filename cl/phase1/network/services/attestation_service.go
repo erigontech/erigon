@@ -353,7 +353,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	// [REJECT] The block being voted for passes validation.
-	if s.forkchoiceStore.FailedStateTransition(root) {
+	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
 		return fmt.Errorf("block %v failed validation", root)
 	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
