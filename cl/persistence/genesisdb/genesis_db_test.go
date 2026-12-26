@@ -3,6 +3,7 @@ package genesisdb
 import (
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -133,4 +134,54 @@ func TestGenesisDBIzarRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wantBidRoot, gotBidRoot)
 	require.Equal(t, genesisState.GetLatestExecutionPayloadBid().ExecutionRequestsRoot, got.GetLatestExecutionPayloadBid().ExecutionRequestsRoot)
+}
+
+func requireStoredGenesis(t *testing.T, db *genesisDB, want []byte) {
+	t.Helper()
+	have, err := afero.ReadFile(db.fs, genesisStateFileName)
+	require.NoError(t, err)
+	require.Equal(t, want, have)
+}
+
+func TestGenesisDBInitializeComparesTheStoredIzarState(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	db := &genesisDB{fs: afero.NewMemMapFs(), beaconConfig: &cfg}
+	genesisState := newIzarGenesisState(t, &cfg)
+	require.NoError(t, db.Initialize(genesisState))
+	stored, err := afero.ReadFile(db.fs, genesisStateFileName)
+	require.NoError(t, err)
+
+	require.NoError(t, db.Initialize(genesisState))
+	other := newIzarGenesisState(t, &cfg)
+	other.SetGenesisTime(7)
+	require.ErrorContains(t, db.Initialize(other), "differs from the one stored")
+	requireStoredGenesis(t, db, stored)
+}
+
+func TestGenesisDBKeepsADamagedIzarFile(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	db := &genesisDB{fs: afero.NewMemMapFs(), beaconConfig: &cfg}
+	damaged := []byte{0xff, 0xff, 0xff}
+	require.NoError(t, afero.WriteFile(db.fs, genesisStateFileName, damaged, 0o644))
+
+	require.ErrorContains(t, db.Initialize(newIzarGenesisState(t, &cfg)), "delete it and start again")
+	_, err := db.ReadGenesisState()
+	require.ErrorContains(t, err, "delete it and start again")
+	requireStoredGenesis(t, db, damaged)
+}
+
+func TestGenesisDBInitializeKeepsTheFirstStateBeforeIzar(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	cfg.IzarForkEpoch = cfg.FarFutureEpoch
+	cfg.InitializeForkSchedule()
+	db := &genesisDB{fs: afero.NewMemMapFs(), beaconConfig: &cfg}
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.HezeVersion)
+	require.NoError(t, db.Initialize(genesisState))
+	stored, err := afero.ReadFile(db.fs, genesisStateFileName)
+	require.NoError(t, err)
+
+	genesisState.SetGenesisTime(7)
+	require.NoError(t, db.Initialize(genesisState))
+	requireStoredGenesis(t, db, stored)
 }

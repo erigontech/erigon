@@ -30,7 +30,7 @@ func (b *CachingBeaconState) SetSlot(slot uint64) error {
 	b.proposerIndex = nil
 	if slot%b.BeaconConfig().SlotsPerEpoch == 0 {
 		b.totalActiveBalanceCache = nil
-		b.totalActiveStakeCache = nil
+		b.activeStakeRootCache.Store(0)
 	}
 	return nil
 }
@@ -42,7 +42,7 @@ func (b *CachingBeaconState) AddValidator(validator solid.Validator, balance uin
 	b.publicKeyIndices.add(validator.PublicKey(), uint64(b.ValidatorLength())-1)
 	// change in validator set means cache purging
 	b.totalActiveBalanceCache = nil
-	b.totalActiveStakeCache = nil
+	b.activeStakeRootCache.Store(0)
 	return nil
 }
 
@@ -58,7 +58,7 @@ func (b *CachingBeaconState) SetEffectiveBalanceForValidatorAtIndex(index int, b
 		return err
 	}
 	b.totalActiveBalanceCache = nil
-	b.totalActiveStakeCache = nil
+	b.activeStakeRootCache.Store(0)
 	return nil
 }
 
