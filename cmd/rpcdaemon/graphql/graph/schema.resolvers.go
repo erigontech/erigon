@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/99designs/gqlgen/graphql"
+
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -236,22 +238,14 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 	if err != nil {
 		return nil, err
 	}
-	transactions := make([]*model.Transaction, 0, len(txns))
-	for _, txn := range txns {
-		v, sigR, s := txn.RawSignatureValues()
-		transactions = append(transactions, &model.Transaction{
-			Nonce: hexutil.EncodeUint64(txn.GetNonce()),
-			Gas:   txn.GetGasLimit(),
-			Hash:  txn.Hash().Hex(),
-			V:     v.Hex(),
-			R:     sigR.Hex(),
-			S:     s.Hex(),
-		})
+	pending := &model.Pending{TransactionCount: uint64(len(txns))}
+	if graphql.AnyFieldRequested(ctx, "transactions") {
+		pending.Transactions = make([]*model.Transaction, 0, len(txns))
+		for _, txn := range txns {
+			pending.Transactions = append(pending.Transactions, buildPendingTransaction(txn))
+		}
 	}
-	return &model.Pending{
-		TransactionCount: uint64(len(txns)),
-		Transactions:     transactions,
-	}, nil
+	return pending, nil
 }
 
 // Transaction is the resolver for the transaction field.
@@ -342,7 +336,7 @@ func (r *transactionResolver) From(ctx context.Context, obj *model.Transaction, 
 	if obj.From == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.From.BlockNum, block)
 }
 
 // To is the resolver for the to field.
@@ -350,7 +344,7 @@ func (r *transactionResolver) To(ctx context.Context, obj *model.Transaction, bl
 	if obj.To == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.To.BlockNum, block)
 }
 
 // CreatedContract is the resolver for the createdContract field.
@@ -358,7 +352,7 @@ func (r *transactionResolver) CreatedContract(ctx context.Context, obj *model.Tr
 	if obj.CreatedContract == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.CreatedContract.BlockNum, block)
 }
 
 // Account returns AccountResolver implementation.

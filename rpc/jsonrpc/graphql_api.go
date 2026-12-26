@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -501,6 +502,7 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		if decErr != nil {
 			return nil, fmt.Errorf("decoding pending transaction: %w", decErr)
 		}
+		txn.SetSender(accounts.InternAddress(gointerfaces.ConvertH160toAddress(txInfo.Sender)))
 		result = append(result, txn)
 	}
 	return result, nil

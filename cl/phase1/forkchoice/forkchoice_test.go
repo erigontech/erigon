@@ -1308,6 +1308,49 @@ func TestUpdateCheckpointsKeepsFinalizedLightClientUpdates(t *testing.T) {
 	require.Equal(t, []common.Hash{finalizedRoot}, graph.keptLightClientRoots)
 }
 
+func TestHeadStaysWhenJustifiedAndFinalizedRootsAreEqual(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			store, graph := newHeadSnapshotTestStore()
+			cfg := store.beaconCfg
+			if version < clparams.GloasVersion {
+				cfg.GloasForkEpoch = cfg.FarFutureEpoch
+				cfg.InitializeForkSchedule()
+			}
+			addBlock := func(root, parent common.Hash, slot uint64) {
+				block := cltypes.NewSignedBeaconBlock(cfg, version)
+				block.Block.Slot = slot
+				block.Block.ParentRoot = parent
+				graph.headers[root] = block.SignedBeaconBlockHeader().Header
+				graph.blocks[root] = block
+				store.updateChildren(slot-1, parent, root)
+			}
+			old, finalized, late, head := common.Hash{0x1}, common.Hash{0x2}, common.Hash{0x3}, common.Hash{0x4}
+			finalizedSlot := cfg.SlotsPerEpoch
+			headSlot := 2*cfg.SlotsPerEpoch + 1
+			addBlock(finalized, old, finalizedSlot)
+			addBlock(head, finalized, headSlot)
+			addBlock(late, finalized, finalizedSlot+1)
+			justified := solid.Checkpoint{Epoch: 2, Root: finalized}
+			graph.currentJustified = justified
+			store.unrealizedJustifications.Store(head, justified)
+			store.checkpointStates.Store(justified, &checkpointState{beaconConfig: cfg})
+			store.setTimeWithSlotStartsRun(headSlot * cfg.SecondsPerSlot * 1000)
+			store.emitters = beaconevents.NewEventEmitter()
+
+			store.mu.Lock()
+			store.updateCheckpoints(justified, solid.Checkpoint{Epoch: 1, Root: finalized})
+			store.mu.Unlock()
+
+			got, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, head, got.Root)
+			require.Equal(t, headSlot, slot)
+			require.Empty(t, store.children(old))
+		})
+	}
+}
+
 // The updates are looked up on the selected head's chain, and only among settled updates without a selected head.
 func TestGetLightClientUpdatesUsesTheSelectedHead(t *testing.T) {
 	graph := &getFinalizedExecutionHashForkGraph{}
@@ -2478,6 +2521,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetCurrentParticipationIndicies(uin
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetPreviousParticipationIndicies(uint64) (*solid.ParticipationBitList, error) {
+	panic("not used")
+}
+
+func (g *getFinalizedExecutionHashForkGraph) HasBeaconStateOnDisk(common.Hash) bool {
 	panic("not used")
 }
 

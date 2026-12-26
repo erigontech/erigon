@@ -678,6 +678,53 @@ func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
 	require.Equal(t, want, ret)
 }
 
+func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	c := accounts.InternAddress(common.HexToAddress("0xc"))
+	set := func(addrs ...accounts.Address) map[accounts.Address]struct{} {
+		m := map[accounts.Address]struct{}{}
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(b, a)
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, c)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, set(a, b, c), froms)
+	require.Equal(t, set(a, b, c), tos)
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(c, a)
+	froms, tos = evm.TakeTraceAddresses()
+	require.Equal(t, set(c), froms)
+	require.Equal(t, set(a), tos)
+}
+
+func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.RecordTraceAddresses()
+	evm.TakeTraceAddresses()
+	allocs := testing.AllocsPerRun(100, func() {
+		evm.RecordTraceAddresses()
+		evm.TakeTraceAddresses()
+	})
+	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
+}
+
 func TestCreate2JumpdestCache(t *testing.T) {
 	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
 	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}

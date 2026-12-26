@@ -18,6 +18,7 @@ package scalar_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar"
@@ -70,6 +71,31 @@ func TestUnmarshalUint64(t *testing.T) {
 			}
 			if !tt.wantErr && got != tt.want {
 				t.Errorf("UnmarshalUint64(%v) = %d, want %d", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnmarshalBigInt(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   any
+		want    string
+		wantErr bool
+	}{
+		{"string", "0x2", "0x2", false},
+		{"int64", int64(10), "10", false},
+		{"json number", json.Number("12345678901234567891"), "12345678901234567891", false},
+		{"float64", float64(7), "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := scalar.UnmarshalBigInt(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("UnmarshalBigInt(%v) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("UnmarshalBigInt(%v) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
 	}

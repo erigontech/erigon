@@ -27,16 +27,20 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/ast"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
@@ -191,6 +195,66 @@ func TestDecodeOptionalBig(t *testing.T) {
 	}
 	if b == nil || b.ToInt().Uint64() != 0x1234 {
 		t.Fatal("unexpected big value")
+	}
+}
+
+func TestCallDataBigIntInputForms(t *testing.T) {
+	t.Parallel()
+
+	call := func(value, variables string) (string, *mockGraphQLAPI) {
+		operation := "query"
+		if value == "$v" {
+			operation = "query($v:BigInt)"
+		}
+		mock := &mockGraphQLAPI{callResult: &jsonrpc.GraphQLCallResult{Status: 1}}
+		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+		srv.AddTransport(transport.POST{})
+		body, err := json.Marshal(map[string]any{
+			"query":     operation + "{pending{call(data:{value:" + value + "}){status}}}",
+			"variables": json.RawMessage(variables),
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Body.String(), mock
+	}
+
+	const maxU256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+	for _, tt := range []struct{ name, value, variables, want string }{
+		{"hexString", `"0x3e8"`, `{}`, "0x3e8"},
+		{"decimalString", `"1000"`, `{}`, "0x3e8"},
+		{"number", `1000`, `{}`, "0x3e8"},
+		{"numberVariable", `$v`, `{"v":1000}`, "0x3e8"},
+		{"decimalStringVariable", `$v`, `{"v":"1000"}`, "0x3e8"},
+		{"zero", `0`, `{}`, "0x0"},
+		{"maxDecimalString", `"` + maxU256 + `"`, `{}`, "0x" + strings.Repeat("f", 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, mock := call(tt.value, tt.variables)
+			require.JSONEq(t, `{"data":{"pending":{"call":{"status":"0x1"}}}}`, got)
+			require.Equal(t, tt.want, mock.callArgs.Value.String())
+		})
+	}
+	for _, tt := range []struct{ value, variables, wantErr string }{
+		{`-1`, `{}`, `invalid value "-1"`},
+		{`"1.5"`, `{}`, `invalid value "1.5"`},
+		{`"3e8"`, `{}`, `invalid value "3e8"`},
+		{`""`, `{}`, `invalid value ""`},
+		{`"` + maxU256 + `0"`, `{}`, `invalid value "` + maxU256 + `0"`},
+		{`1000.0`, `{}`, "must be an integer"},
+		{`1e3`, `{}`, "must be an integer"},
+		{`12345678901234567891.0`, `{}`, "must be an integer"},
+		{`$v`, `{"v":12345678901234567891.0}`, `invalid value "12345678901234567891.0"`},
+	} {
+		t.Run("rejects "+tt.value+" "+tt.variables, func(t *testing.T) {
+			t.Parallel()
+			got, mock := call(tt.value, tt.variables)
+			require.Contains(t, strings.ReplaceAll(got, `\"`, `"`), tt.wantErr)
+			require.Nil(t, mock.callArgs.Value)
+		})
 	}
 }
 
@@ -729,10 +793,17 @@ func TestQueryResolver_Transaction_InvalidHash(t *testing.T) {
 }
 
 func TestQueryResolver_Pending(t *testing.T) {
+	requesting := func(field string) context.Context {
+		ctx := graphql.WithOperationContext(t.Context(), &graphql.OperationContext{})
+		return graphql.WithFieldContext(ctx, &graphql.FieldContext{Field: graphql.CollectedField{
+			Selections: ast.SelectionSet{&ast.Field{Name: field, Alias: field}},
+		}})
+	}
+
 	t.Run("empty pool — zero count and empty slice", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(context.Background())
+		got, err := r.Pending(requesting("transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -751,7 +822,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 		tx := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 50, GasLimit: 1048575, V: *uint256.NewInt(27), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}}
 		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{tx}}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(context.Background())
+		got, err := r.Pending(requesting("transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -772,14 +843,92 @@ func TestQueryResolver_Pending(t *testing.T) {
 		}
 	})
 
+	t.Run("only the count requested — transactions are not built", func(t *testing.T) {
+		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{&types.LegacyTx{}}}
+		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
+		got, err := r.Pending(requesting("transactionCount"))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), got.TransactionCount)
+		require.Nil(t, got.Transactions)
+	})
+
 	t.Run("error from GetPendingTransactions propagates", func(t *testing.T) {
 		mock := &mockGraphQLAPI{pendingErr: errors.New("pool unavailable")}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		_, err := r.Pending(context.Background())
+		_, err := r.Pending(requesting("transactions"))
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
 	})
+}
+
+func TestQueryResolver_PendingTransactionFields(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := strings.ToLower(crypto.PubkeyToAddress(key.PublicKey).Hex())
+	to := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf04")
+	signer := *types.LatestSignerForChainID(uint256.NewInt(1337))
+	sign := func(txn types.Transaction, signer types.Signer) types.Transaction {
+		signed, err := types.SignTx(txn, signer, key)
+		require.NoError(t, err)
+		return signed
+	}
+	blobTxn := sign(&types.BlobTx{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: 3, GasLimit: 21000, To: &to, Value: *uint256.NewInt(5), Data: []byte{0xde, 0xad}},
+			ChainID:  *uint256.NewInt(1337), TipCap: *uint256.NewInt(2), FeeCap: *uint256.NewInt(100),
+			AccessList: types.AccessList{{Address: to, StorageKeys: []common.Hash{{0x0a}}}},
+		},
+		MaxFeePerBlobGas:    *uint256.NewInt(9),
+		BlobVersionedHashes: []common.Hash{{0x01}},
+	}, signer).(*types.BlobTx)
+	v, r, s := blobTxn.RawSignatureValues()
+	pooledBlobTxn := blobTxn.WithSidecar(&types.BlobTxWrapper{WrapperVersion: 1})
+	creation := sign(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 53000}, GasPrice: *uint256.NewInt(60)}, *types.MakeFrontierSigner())
+
+	query := func(txn types.Transaction, fields string) (string, *mockGraphQLAPI) {
+		mock := &mockGraphQLAPI{accountBalance: "0x1", accountCode: "0x", pendingTxns: []types.Transaction{txn}}
+		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+		srv.AddTransport(transport.POST{})
+		body, err := json.Marshal(map[string]string{"query": "{pending{transactions{" + fields + "}}}"})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Body.String(), mock
+	}
+	want := func(txn string) string { return `{"data":{"pending":{"transactions":[` + txn + `]}}}` }
+
+	got, _ := query(pooledBlobTxn, `hash nonce gas type value gasPrice maxFeePerGas maxPriorityFeePerGas maxFeePerBlobGas inputData v r s accessList{address storageKeys}`)
+	require.JSONEq(t, want(`{"hash":"`+blobTxn.Hash().Hex()+`","nonce":"0x3","gas":"0x5208","type":"0x3","value":"0x5",
+		"gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2","maxFeePerBlobGas":"0x9","inputData":"0xdead",
+		"v":"`+v.Hex()+`","r":"`+r.Hex()+`","s":"`+s.Hex()+`",
+		"accessList":[{"address":"0xabcdef0123456789abcdef0123456789abcdef04","storageKeys":["`+common.Hash{0x0a}.Hex()+`"]}]}`), got)
+
+	got, mock := query(pooledBlobTxn, `from{address balance}`)
+	require.JSONEq(t, want(`{"from":{"address":"`+sender+`","balance":"0x1"}}`), got)
+	require.Equal(t, rpc.LatestBlockNumber, mock.accountInfoBlockNum)
+
+	got, mock = query(pooledBlobTxn, `to{address balance}`)
+	require.JSONEq(t, want(`{"to":{"address":"0xabcdef0123456789abcdef0123456789abcdef04","balance":"0x1"}}`), got)
+	require.Equal(t, rpc.LatestBlockNumber, mock.accountInfoBlockNum)
+
+	_, mock = query(pooledBlobTxn, `from(block:7){address}`)
+	require.Equal(t, rpc.BlockNumber(7), mock.accountInfoBlockNum)
+
+	got, _ = query(creation, `from{address} to{address} value gasPrice maxFeePerGas maxPriorityFeePerGas inputData accessList{address}
+		block{number} index status gasUsed cumulativeGasUsed effectiveGasPrice createdContract{address} logs{index}`)
+	require.JSONEq(t, want(`{"from":{"address":"`+sender+`"},"to":null,"value":"0x0","gasPrice":"0x3c","maxFeePerGas":null,
+		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
+		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
+
+	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
+	frame.SetSender(accounts.InternAddress(frame.SenderAddress))
+	got, _ = query(frame, `type accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x6","accessList":null}`), got)
 }
 
 func TestPendingResolver_Account_InvalidAddress(t *testing.T) {
