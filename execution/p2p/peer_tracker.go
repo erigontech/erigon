@@ -50,6 +50,7 @@ type PeerTracker struct {
 	peerEventRegistrar      peerEventRegistrar
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
+	previousProgress        map[PeerId]*peerSyncProgress
 	peerKnownBlockAnnounces map[PeerId]simplelru.LRUCache[common.Hash, struct{}]
 	peerShuffle             PeerShuffle
 }
@@ -57,7 +58,9 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(newPeerEventObserver(pt), WithReplayConnected(ctx))
+	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
+		newPeerEventObserver(pt), WithReplayConnected(ctx), withPeerStreamEnd(pt.resetPeers),
+	)
 	defer peerEventUnreg()
 
 	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
@@ -151,6 +154,35 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
+func (psp *peerSyncProgress) hasMissingRange() bool {
+	return psp.minMissingBlockNum != 0 && !psp.minMissingBlockNumTsExpired() || !psp.maxMissingBALNumTsExpired()
+}
+
+// Only replayed peers become eligible again. A replay may itself be
+// interrupted, so keep progress up to the largest observed live set.
+func (pt *PeerTracker) resetPeers() {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	limit := max(len(pt.peerSyncProgresses), len(pt.previousProgress))
+	// A newly replayed peer with no progress must not displace a missing range.
+	for id, progress := range pt.peerSyncProgresses {
+		if !progress.hasMissingRange() {
+			delete(pt.peerSyncProgresses, id)
+		}
+	}
+	for id, progress := range pt.previousProgress {
+		if len(pt.peerSyncProgresses) >= limit {
+			break
+		}
+		if _, live := pt.peerSyncProgresses[id]; !live && progress.hasMissingRange() {
+			pt.peerSyncProgresses[id] = progress
+		}
+	}
+	pt.previousProgress = pt.peerSyncProgresses
+	pt.peerSyncProgresses = make(map[PeerId]*peerSyncProgress)
+	clear(pt.peerKnownBlockAnnounces)
+}
+
 func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
 
@@ -158,6 +190,7 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	defer pt.mu.Unlock()
 
 	delete(pt.peerSyncProgresses, *peerId)
+	delete(pt.previousProgress, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
 
@@ -173,9 +206,11 @@ func (pt *PeerTracker) peerConnected(peerId *PeerId) {
 
 	peerIdVal := *peerId
 	if _, ok := pt.peerSyncProgresses[peerIdVal]; !ok {
-		pt.peerSyncProgresses[peerIdVal] = &peerSyncProgress{
-			peerId: peerId,
+		progress := pt.previousProgress[peerIdVal]
+		if progress == nil {
+			progress = &peerSyncProgress{peerId: peerId}
 		}
+		pt.peerSyncProgresses[peerIdVal] = progress
 	}
 
 	if _, ok := pt.peerKnownBlockAnnounces[peerIdVal]; !ok {

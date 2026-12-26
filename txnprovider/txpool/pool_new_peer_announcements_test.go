@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -31,6 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -491,6 +494,64 @@ func TestWaitingPeersOfASentryLeaveWhenItsPeerEventsStreamEnds(t *testing.T) {
 	require.Equal(t, 1, waitingPeers(pool), "only the waiting peer of the other sentry stays")
 	_, ok := pool.recentlyConnectedPeers.peers[fetchPeer{b, [64]byte{2}}]
 	require.True(t, ok)
+}
+
+func TestPeerStreamRestartClearsOnlyItsOwnRetries(t *testing.T) {
+	ctx, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	f := NewFetch(ctx, nil, pool, nil, nil, *uint256.NewInt(1), log.New())
+	a, b := sentryproto.NewMockSentryClient(gomock.NewController(t)), &namedSentry{}
+	id := [64]byte{1}
+	lost, other := fetchPeer{a, id}, fetchPeer{b, id}
+	for _, peer := range []fetchPeer{lost, other} {
+		require.NoError(t, f.handleNewPeer(peer.sentry, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}))
+		f.retriesOutstanding[peer] = []retrySlot{{id: 2, sent: f.now()}}
+	}
+	for i, queue := range []*[]pendingFetch{&f.pending, &f.waiting} {
+		h := [32]byte{byte(i)}
+		r := &fetchRequest{at: f.now()}
+		f.requested.Set(h[:], r)
+		f.addAlternate(r, lost)
+		f.addAlternate(r, other)
+		*queue = append(*queue, pendingFetch{h, r.at})
+	}
+	// Both the disconnect and a different peer's reconnect can be lost.
+	reconnected := fetchPeer{a, [64]byte{2}}
+	f.dropAlternate(reconnected)
+	connect := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(reconnected.peerID), EventId: sentryproto.PeerEvent_Connect}
+	events, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+	events.Err(status.Error(codes.ResourceExhausted, "sentry peer event queue overflow"))
+	f.waitingReady = false
+	a.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).Return(stream, nil)
+	require.Equal(t, codes.ResourceExhausted, status.Code(f.receivePeer(a)))
+	require.Equal(t, 1, waitingPeers(pool))
+	require.NotContains(t, f.retriesOutstanding, lost)
+	require.Len(t, f.retriesOutstanding[other], 1)
+	require.True(t, f.waitingReady)
+	require.Equal(t, map[fetchPeer]int{other: 2}, f.alternatesOf)
+	for _, p := range []pendingFetch{f.pending[0], f.waiting[0]} {
+		r, ok := f.requested.Get(p.hash[:])
+		require.True(t, ok)
+		f.rememberAnnouncer(r, lost, p.hash[:]) // buffered before the missing disconnect
+		require.Equal(t, []fetchPeer{other}, r.alternates)
+	}
+	replay, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+	require.NoError(t, replay.Send(connect))
+	defer replay.Close()
+	a.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).Return(stream, nil)
+	f.wg = new(sync.WaitGroup)
+	f.wg.Add(1)
+	done := make(chan error, 1)
+	go func() { done <- f.receivePeer(a) }()
+	f.wg.Wait()
+	require.Equal(t, 2, waitingPeers(pool))
+	r, _ := f.requested.Get(f.pending[0].hash[:])
+	f.rememberAnnouncer(r, reconnected, f.pending[0].hash[:])
+	f.rememberAnnouncer(r, lost, f.pending[0].hash[:])
+	require.Equal(t, []fetchPeer{other, reconnected}, r.alternates)
+	replay.Close()
+	require.ErrorIs(t, <-done, io.EOF)
+	require.Equal(t, 1, waitingPeers(pool))
+	require.Equal(t, []fetchPeer{other}, r.alternates)
 }
 
 func TestRecentlyConnectedPeersListsAPeerOnce(t *testing.T) {

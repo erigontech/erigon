@@ -39,14 +39,15 @@ type SentryStreamS[T protoreflect.ProtoMessage] struct {
 	grpc.ServerStream
 }
 
-// Send queues m without copying and evicts old messages instead of waiting for
-// a slow receiver. After a successful send, the caller must not modify m or its
+// Send queues m without copying. Peer event streams wait for space or
+// cancellation. Other streams evict old messages for a slow receiver.
+// After a successful send, the caller must not modify m or its
 // payload, since queued messages and receivers may share the same data.
 func (s *SentryStreamS[T]) Send(m T) error {
 	if err := s.Ctx.Err(); err != nil {
 		return err
 	}
-	return s.queue.push(m)
+	return s.queue.push(s.Ctx, m)
 }
 
 func (s *SentryStreamS[T]) Context() context.Context { return s.Ctx }

@@ -375,3 +375,42 @@ func send[T any](ctx context.Context, t *testing.T, ch chan T, e T) {
 	case ch <- e: // no-op
 	}
 }
+
+func TestPeerTrackerInterruptedReplay(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	first, second := PeerIdFromUint64(1), PeerIdFromUint64(2)
+	pt.PeerConnected(first)
+	pt.PeerConnected(second)
+	pt.BlockNumMissing(second, 50)
+	pt.resetPeers()
+	pt.PeerConnected(first)
+	pt.resetPeers()
+	require.Empty(t, pt.ListPeers())
+	pt.PeerConnected(second)
+	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
+	require.Equal(t, []*PeerId{second}, pt.ListPeersMayHaveBlockNum(49))
+	pt.PeerDisconnected(second)
+	pt.PeerConnected(second)
+	require.Equal(t, []*PeerId{second}, pt.ListPeersMayHaveBlockNum(100))
+}
+
+func TestPeerTrackerProgressAcrossDisjointReplays(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
+	pt.PeerConnected(old)
+	pt.BlockNumMissing(old, 50)
+	pt.resetPeers()
+	pt.PeerConnected(fresh)
+	pt.resetPeers()
+	pt.PeerConnected(old)
+	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
+	pt.resetPeers()
+	for i := uint64(3); i < 10; i++ {
+		peer := PeerIdFromUint64(i)
+		pt.PeerConnected(peer)
+		pt.BlockNumMissing(peer, 100)
+		pt.resetPeers()
+		require.LessOrEqual(t, len(pt.previousProgress), 1)
+		require.Contains(t, pt.previousProgress, *peer)
+	}
+}
