@@ -400,8 +400,17 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		var dd accounts.Address
 		var ok bool
 		if !repeat {
-			if dd, ok, err = evm.CallDelegation(addr); err != nil {
+			var code accounts.Code
+			if dd, ok, code, err = evm.callDelegation(addr); err != nil {
 				return mdgas.MdGasCost{}, err
+			}
+			if !ok && !callContext.callee.off && evm.intraBlockState.ReusesCallee(addr) {
+				callContext.callee.addr = addr
+				if !code.Hash.IsNil() {
+					if _, isPrecompile := evm.precompile(addr); !isPrecompile {
+						callContext.callee.code = code
+					}
+				}
 			}
 		}
 
@@ -421,9 +430,6 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			}
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
-		}
-		if !ok && !callContext.callee.off && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
-			callContext.callee.addr = addr
 		}
 
 		// 63/64ths rule with the reduced gas (after base + state + delegation).
