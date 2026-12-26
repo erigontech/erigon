@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -215,10 +217,14 @@ func TestBlobServiceSuccess(t *testing.T) {
 
 type blobProposerForkChoice struct {
 	*mock_services.ForkChoiceStorageMock
-	stored []*cltypes.BlobSidecar
+	stored   []*cltypes.BlobSidecar
+	storeErr error
 }
 
 func (f *blobProposerForkChoice) AddPreverifiedBlobSidecar(sidecar *cltypes.BlobSidecar) error {
+	if f.storeErr != nil {
+		return f.storeErr
+	}
 	f.stored = append(f.stored, sidecar)
 	return nil
 }
@@ -334,4 +340,78 @@ func TestBlobServiceExpectedProposer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBlobServiceRejectsFailedParent(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	parentRoot := sidecar.SignedBlockHeader.Header.ParentRoot
+	delete(fc.Headers, parentRoot)
+	fc.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	subnet := uint64(0)
+
+	err := service.ProcessMessage(t.Context(), &subnet, sidecar)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.Empty(t, fc.stored)
+}
+
+func TestBlobServiceIgnoresChildOfInvalidPayload(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	parentRoot := sidecar.SignedBlockHeader.Header.ParentRoot
+	delete(fc.Headers, parentRoot)
+	fc.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	fc.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+	subnet := uint64(0)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
+}
+
+func TestBlobServiceRejectsNonAncestorFinalizedCheckpoint(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	fc.FinalizedCheckpointVal.Root = common.Hash{2}
+	subnet := uint64(0)
+
+	err := service.ProcessMessage(t.Context(), &subnet, sidecar)
+	require.ErrorContains(t, err, "not an ancestor")
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.Empty(t, fc.stored)
+}
+
+func TestBlobServiceIgnoresOnlyRepeatsOfAcceptedSidecar(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	invalid := *sidecar
+	invalid.KzgProof = common.Bytes48{}
+
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), &subnet, &invalid), "KZG proof")
+	require.NoError(t, service.ProcessMessage(t.Context(), &subnet, sidecar))
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
+	require.Equal(t, []*cltypes.BlobSidecar{sidecar}, fc.stored)
+}
+
+func TestBlobServiceStoresOnlyOneOfConcurrentSidecars(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	concurrent := *sidecar
+	expectedProposer := service.expectedProposer
+	service.expectedProposer = func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error) {
+		service.expectedProposer = expectedProposer
+		require.NoError(t, service.ProcessMessage(ctx, &subnet, &concurrent))
+		return expectedProposer(ctx, parentRoot, parentSlot, slot)
+	}
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
+	require.Len(t, fc.stored, 1)
+	require.Same(t, &concurrent, fc.stored[0])
+}
+
+func TestBlobServiceAcceptsSidecarAgainAfterFailedStore(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	fc.storeErr = errors.New("store failed")
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), fc.storeErr)
+
+	fc.storeErr = nil
+	require.NoError(t, service.ProcessMessage(t.Context(), &subnet, sidecar))
+	require.Len(t, fc.stored, 1)
 }

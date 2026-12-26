@@ -760,6 +760,17 @@ func TestGetRawBlock_PinsOverlayView(t *testing.T) {
 	require.NotNil(t, block)
 }
 
+func TestGetRawTransactions_PinsOverlayView(t *testing.T) {
+	t.Parallel()
+	base, m, overlayHeader := newOverlayUnpublishTestAPI(t)
+	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	txs, err := api.GetRawTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(overlayHeader.Number.Uint64())))
+	require.NoError(t, err)
+	require.Len(t, txs, 1)
+	require.Equal(t, marshalOverlayRaceTestTx(t, signOverlayRaceTestTx(t, m, 1)), []byte(txs[0]))
+}
+
 func TestGetRawReceipts_PinsOverlayView(t *testing.T) {
 	t.Parallel()
 	base, m, overlayHeader, events := newOverlayAheadTestAPIWithEvents(t)
@@ -820,8 +831,9 @@ func TestRawHeaderAndBlockReturnNullForPublishedPendingBlock(t *testing.T) {
 	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
 
 	tests := map[string]func() (any, error){
-		"header": func() (any, error) { return api.GetRawHeader(m.Ctx, pending) },
-		"block":  func() (any, error) { return api.GetRawBlock(m.Ctx, pending) },
+		"header":       func() (any, error) { return api.GetRawHeader(m.Ctx, pending) },
+		"block":        func() (any, error) { return api.GetRawBlock(m.Ctx, pending) },
+		"transactions": func() (any, error) { return api.GetRawTransactions(m.Ctx, pending) },
 	}
 	for name, call := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1650,7 +1662,7 @@ func TestFeeHistory_SeesOverlayHead(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.NotEmpty(t, got.BaseFee)
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt(),
@@ -1672,7 +1684,7 @@ func TestFeeHistory_OverlayHeadWithRewards(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, []float64{10})
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.Len(t, got.Reward, 1)
 	require.Len(t, got.Reward[0], 1)
@@ -1823,7 +1835,7 @@ func TestFeeHistory_DeadOverlayBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the dead overlay block must not be served for its same-height sibling")
 }
@@ -2000,7 +2012,7 @@ func TestFeeHistory_ReorgedCommittedBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the reorged-out committed block must not be served for its same-height sibling")
 }
@@ -2247,7 +2259,7 @@ func TestFeeHistory_PublishCycleDuringTxAcquisition(t *testing.T) {
 
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2415,7 +2427,7 @@ func TestFeeHistory_OverlayUnstableDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err,
 		"a request whose overlay capture never stabilizes must still answer, not fail")
-	require.Equal(t, committed.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, committed.Number.Uint64(), uint64(got.OldestBlock),
 		"the window must fall back to the committed head, the only coherent view left")
 	require.Equal(t, committed.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2580,7 +2592,7 @@ func TestFeeHistory_HeadCommittedDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"a commit and unpublish landing during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2781,7 +2793,7 @@ func TestFeeHistory_SnapshotsStageProgressIsNotTheFrozenBoundary(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"a height the Snapshots stage progress covers is still reorgable, so it must not be cached by number")
 }

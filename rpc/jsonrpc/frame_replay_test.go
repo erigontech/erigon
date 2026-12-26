@@ -67,10 +67,11 @@ func newMixedFrameReplayChain(t *testing.T, ordinaryReverts bool) (*execmodulete
 		0, ordinaryTarget, new(uint256.Int), 40_000, uint256.NewInt(2), nil,
 	), *types.LatestSigner(cfg), key)
 	require.NoError(t, err)
+	claimKey, claimMsg := common.BytesToHash(sender[:]), common.Hash{}
 	frameTx := &types.FrameTransaction{
 		ChainID: *cfg.ChainID, Nonce: 1, SenderAddress: sender,
 		Frames: []types.Frame{
-			(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(sender[:])}).ProofFrame(make([]byte, 65), 3100),
+			types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]).ProofFrame(make([]byte, 65), 3100),
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &frameTarget, Limits: mdgas.MdGas{Execution: 10_000}},
 		},
@@ -79,7 +80,7 @@ func newMixedFrameReplayChain(t *testing.T, ordinaryReverts bool) (*execmodulete
 	hash := frameTx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	copy(frameTx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
+	copy(frameTx.Frames[0].Data[66:], append([]byte{sig[64]}, sig[:64]...))
 	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		if ordinaryReverts {
 			b.AddFailedTx(ordinaryTx)

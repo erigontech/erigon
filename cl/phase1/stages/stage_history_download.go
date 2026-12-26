@@ -121,12 +121,16 @@ func elBackfillFinished(slot, elBlock, destinationSlot, destinationBlock uint64)
 }
 
 func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable bool) error {
+	withEnvelope := block.Version() >= clparams.GloasVersion && envelope != nil
+	if inSnapshots && !withEnvelope {
+		return nil
+	}
+	blockRoot, err := block.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
 	if !inSnapshots {
-		root, err := block.Block.HashSSZ()
-		if err != nil {
-			return err
-		}
-		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 		if err != nil {
 			return err
 		}
@@ -140,12 +144,8 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 			return err
 		}
 	}
-	if block.Version() < clparams.GloasVersion || envelope == nil {
+	if !withEnvelope {
 		return nil
-	}
-	blockRoot, err := block.Block.HashSSZ()
-	if err != nil {
-		return err
 	}
 	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
 		return err
@@ -185,7 +185,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	currentSlot := cfg.startingSlot
 
 	if !clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID) {
-		cfg.caplinConfig.ArchiveBlocks = false // disable backfilling if not on a supported network
+		cfg.caplinConfig.Retention.Blocks = false // disable backfilling if not on a supported network
 	}
 
 	var hasFinishedDownloadingElBlocks atomic.Bool
@@ -310,7 +310,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 						return false, tx.Commit()
 					}
 				}
-				if hasELBlock && !cfg.caplinConfig.ArchiveBlocks {
+				if hasELBlock && !cfg.caplinConfig.Retention.Blocks {
 					return hasDownloadEnoughForImmediateBlobsBackfilling, tx.Commit()
 				}
 				hasFinishedDownloadingElBlocks.Store(hasELBlock)
@@ -343,7 +343,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			return true, tx.Commit()
 		}
 		return hasDownloadEnoughForImmediateBlobsBackfilling &&
-				(!cfg.caplinConfig.ArchiveBlocks || slot <= cfg.sn.SegmentsMax()) &&
+				(!cfg.caplinConfig.Retention.Blocks || slot <= cfg.sn.SegmentsMax()) &&
 				(elBackfillFinished(slot, uint64(currEth1Progress.Load()), destinationSlotForEL, destinationBlockForEL) || isInElSnapshots),
 			tx.Commit()
 	})
@@ -395,7 +395,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 					"snapshots", cfg.sn.SegmentsMax(),
 				)
 
-				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.ArchiveBlocks) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
+				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.Retention.Blocks) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
 
 				if cfg.engine != nil && cfg.engine.SupportInsertion() {
 					logArgs = append(logArgs, "frozenBlocks", cfg.engine.FrozenBlocks(ctx))
@@ -461,7 +461,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		cfg.antiquary.NotifyBackfilled()
-		if cfg.caplinConfig.ArchiveBlocks {
+		if cfg.caplinConfig.Retention.Blocks {
 			cfg.logger.Info("Full backfilling finished")
 		}
 

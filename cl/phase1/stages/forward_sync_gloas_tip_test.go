@@ -180,52 +180,56 @@ func TestForwardSyncEndsAtGloasTipWithoutSuccessor(t *testing.T) {
 // The tip has no child that built on its payload, so its envelope must pass the data availability check before it
 // takes effect; a miss queues it for the retry.
 func TestForwardSyncQueuesTipEnvelopeUntilDataIsAvailable(t *testing.T) {
-	f := newForwardSyncTipFixtureWithBlob(t, 2, false, true)
-	var available atomic.Bool
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().IsDataAvailable(gomock.Any(), gomock.Any()).DoAndReturn(func(uint64, common.Hash) (bool, error) {
-		return available.Load(), nil
-	}).AnyTimes()
-	peerDas.EXPECT().SyncColumnDataLater(gomock.Any()).Return(nil).AnyTimes()
-	peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-	f.cfg.forkChoice.InitPeerDas(peerDas)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixtureWithBlob(t, 2, false, true)
+		var available atomic.Bool
+		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		peerDas.EXPECT().IsDataAvailable(gomock.Any(), gomock.Any()).DoAndReturn(func(uint64, common.Hash) (bool, error) {
+			return available.Load(), nil
+		}).AnyTimes()
+		peerDas.EXPECT().SyncColumnDataLater(gomock.Any()).Return(nil).AnyTimes()
+		peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
+		f.cfg.forkChoice.InitPeerDas(peerDas)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
-	require.Equal(t, f.tipRoot, f.cfg.forwardSyncTipRoot)
-	require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
-	require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
-	require.Equal(t, f.tipRoot, f.head(t))
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		require.Equal(t, f.tipRoot, f.cfg.forwardSyncTipRoot)
+		require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
+		require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
+		require.Equal(t, f.tipRoot, f.head(t))
 
-	available.Store(true)
-	require.Eventually(t, func() bool {
-		f.cfg.forkChoice.RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx, f.tip.Block.Slot)
-		return f.cfg.forkChoice.HasEnvelope(f.tipRoot)
-	}, 3*time.Second, 50*time.Millisecond)
+		available.Store(true)
+		require.Eventually(t, func() bool {
+			f.cfg.forkChoice.RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx, f.tip.Block.Slot)
+			return f.cfg.forkChoice.HasEnvelope(f.tipRoot)
+		}, 3*time.Second, 50*time.Millisecond)
+	})
 }
 
 // Fork choice does not schedule a column download while the head is unpublished, so ForwardSync schedules the tip's.
 func TestForwardSyncSchedulesTipColumnsWhenDataIsMissing(t *testing.T) {
-	f := newForwardSyncTipFixtureWithBlob(t, 0, false, true)
-	var scheduled []common.Hash
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().IsDataAvailable(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-	peerDas.EXPECT().SyncColumnDataLater(gomock.Any()).DoAndReturn(func(block *cltypes.SignedBeaconBlock) error {
-		root, err := block.Block.HashSSZ()
-		require.NoError(t, err)
-		scheduled = append(scheduled, root)
-		return nil
-	}).AnyTimes()
-	peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-	f.cfg.forkChoice.InitPeerDas(peerDas)
-	f.cfg.peerDas = peerDas
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixtureWithBlob(t, 0, false, true)
+		var scheduled []common.Hash
+		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		peerDas.EXPECT().IsDataAvailable(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+		peerDas.EXPECT().SyncColumnDataLater(gomock.Any()).DoAndReturn(func(block *cltypes.SignedBeaconBlock) error {
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			scheduled = append(scheduled, root)
+			return nil
+		}).AnyTimes()
+		peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
+		f.cfg.forkChoice.InitPeerDas(peerDas)
+		f.cfg.peerDas = peerDas
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
-	require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
-	require.Contains(t, scheduled, f.tipRoot)
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
+		require.Contains(t, scheduled, f.tipRoot)
+	})
 }
 
 // With an execution client that inserts blocks, the tip's envelope skips EL validation. Its arrival still counts for
@@ -380,38 +384,42 @@ func TestForwardSyncKeepsSyncingWhenTipEnvelopeIsRejected(t *testing.T) {
 
 // The marker holds for less than an epoch after it was recorded, and only while no newer block is seen.
 func TestForwardSyncTipMarkerExpires(t *testing.T) {
-	f := newForwardSyncTipFixture(t, 2, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
 
-	expirySlot := f.currentSlot + f.cfg.beaconCfg.SlotsPerEpoch
-	argsAt := func(slot uint64) Args {
-		f.clock.slot.Store(slot)
-		return ConsensusClStages().ArgsFunc(ctx, f.cfg)
-	}
-	require.True(t, argsAt(expirySlot-1).atForwardSyncTip)
-	require.False(t, argsAt(expirySlot).atForwardSyncTip)
+		expirySlot := f.currentSlot + f.cfg.beaconCfg.SlotsPerEpoch
+		argsAt := func(slot uint64) Args {
+			f.clock.slot.Store(slot)
+			return ConsensusClStages().ArgsFunc(ctx, f.cfg)
+		}
+		require.True(t, argsAt(expirySlot-1).atForwardSyncTip)
+		require.False(t, argsAt(expirySlot).atForwardSyncTip)
 
-	require.NoError(t, f.cfg.forkChoice.OnBlock(ctx, f.successor, false, false, false))
-	require.False(t, argsAt(expirySlot-1).atForwardSyncTip)
+		require.NoError(t, f.cfg.forkChoice.OnBlock(ctx, f.successor, false, false, false))
+		require.False(t, argsAt(expirySlot-1).atForwardSyncTip)
+	})
 }
 
 // Fork choice has seen a block above the tip that the peers do not serve. The marker records the highest seen block,
 // so the stage loop does not go back to ForwardSync.
 func TestForwardSyncMarkerHoldsWhenHighestSeenIsAboveTip(t *testing.T) {
-	f := newForwardSyncTipFixture(t, 2*32, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	require.NoError(t, f.cfg.forkChoice.OnBlock(ctx, f.emptyChild, false, false, false))
-	childRoot, err := f.emptyChild.Block.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, common.Hash(childRoot), f.cfg.forkChoice.HighestSeenRoot())
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2*32, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, f.cfg.forkChoice.OnBlock(ctx, f.emptyChild, false, false, false))
+		childRoot, err := f.emptyChild.Block.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, common.Hash(childRoot), f.cfg.forkChoice.HighestSeenRoot())
 
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
-	args := ConsensusClStages().ArgsFunc(ctx, f.cfg)
-	require.True(t, args.atForwardSyncTip)
-	require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, args, nil))
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		args := ConsensusClStages().ArgsFunc(ctx, f.cfg)
+		require.True(t, args.atForwardSyncTip)
+		require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, args, nil))
+	})
 }
 
 type steppedClock struct {
@@ -435,15 +443,17 @@ func (c *flushHookCollector) Flush(ctx context.Context) error {
 
 // The marker's epoch starts when ForwardSync returns, after the block collector flush, which can take long.
 func TestForwardSyncDatesTipMarkerAfterFlush(t *testing.T) {
-	f := newForwardSyncTipFixture(t, 2, true)
-	f.cfg.executionClient.(*testExecutionEngine).supportInsertion = true
-	afterFlush := f.currentSlot + f.cfg.beaconCfg.SlotsPerEpoch
-	f.cfg.blockCollector = &flushHookCollector{onFlush: func() { f.clock.slot.Store(afterFlush) }}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2, true)
+		f.cfg.executionClient.(*testExecutionEngine).supportInsertion = true
+		afterFlush := f.currentSlot + f.cfg.beaconCfg.SlotsPerEpoch
+		f.cfg.blockCollector = &flushHookCollector{onFlush: func() { f.clock.slot.Store(afterFlush) }}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
-	require.Equal(t, afterFlush, f.cfg.forwardSyncTipSlot)
+		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+		require.Equal(t, afterFlush, f.cfg.forwardSyncTipSlot)
+	})
 }
 
 // More than an epoch of empty slots after the tip keeps the seen epoch behind the target epoch. The stage loop must
