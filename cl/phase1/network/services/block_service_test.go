@@ -2942,23 +2942,28 @@ func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 }
 
 func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
+	const disabledEpoch = 2
+	firstSlot := disabledEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	for _, test := range []struct {
 		name      string
+		slot      uint64
 		slashings int
-		enforced  bool
 		reject    bool
 	}{
-		{name: "one slashing", slashings: 1, enforced: true, reject: true},
-		{name: "no slashing", enforced: true},
-		{name: "not enforced", slashings: 1},
+		{name: "last slot before the epoch", slot: firstSlot - 1, slashings: 1},
+		{name: "first slot of the epoch", slot: firstSlot, slashings: 1, reject: true},
+		{name: "no slashing", slot: firstSlot},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Slot = test.slot
 				for range test.slashings {
 					block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 				}
 			})
-			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
+			cfg := service.(*blockService).beaconCfg
+			cfg.AttesterSlashingsDisabledEpoch = disabledEpoch
+			fcu.RejectsAttesterSlashingsFn = cfg.AttesterSlashingsDisabled
 			fcu.SlotVal = child.Block.Slot + 1000
 			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
 
