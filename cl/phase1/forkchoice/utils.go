@@ -293,38 +293,60 @@ func (f *ForkChoiceStore) computeSlotsSinceEpochStart(slot uint64) uint64 {
 	return slot - f.computeStartSlotAtEpoch(f.computeEpochAtSlot(slot))
 }
 
-func (f *ForkChoiceStore) getAncestor(node ForkChoiceNode, slot uint64) ForkChoiceNode {
-	header, has := f.forkGraph.GetHeader(node.Root)
-	if !has {
-		return ForkChoiceNode{Root: common.Hash{}, PayloadStatus: cltypes.PayloadStatusPending}
+// ancestorAndChild walks headers only. A tip at or before slot has no child on this path.
+func (f *ForkChoiceStore) ancestorAndChild(root common.Hash, slot uint64) (ancestor, child common.Hash, ok bool) {
+	for {
+		header, found := f.forkGraph.GetHeader(root)
+		if !found {
+			return common.Hash{}, common.Hash{}, false
+		}
+		if header.Slot <= slot {
+			return root, child, true
+		}
+		child, root = root, header.ParentRoot
 	}
+}
 
-	if header.Slot <= slot {
+func (f *ForkChoiceStore) getAncestor(node ForkChoiceNode, slot uint64) ForkChoiceNode {
+	unknown := ForkChoiceNode{PayloadStatus: cltypes.PayloadStatusPending}
+	parentRoot, childRoot, ok := f.ancestorAndChild(node.Root, slot)
+	if !ok {
+		return unknown
+	}
+	if parentRoot == node.Root {
 		return node
 	}
-
-	// Walk the headers: only the returned ancestor's payload status counts, and it needs its child's block.
-	childRoot := node.Root
-	for {
-		parentRoot := header.ParentRoot
-		parentHeader, hasParent := f.forkGraph.GetHeader(parentRoot)
-		if !hasParent {
-			return ForkChoiceNode{Root: common.Hash{}, PayloadStatus: cltypes.PayloadStatusPending}
-		}
-		if parentHeader.Slot <= slot {
-			child, hasChild := f.forkGraph.GetBlock(childRoot)
-			if !hasChild || child == nil {
-				return ForkChoiceNode{Root: common.Hash{}, PayloadStatus: cltypes.PayloadStatusPending}
-			}
-			status := f.getParentPayloadStatus(child.Block)
-			// Prune runs outside f.mu: re-read the header so a prune between the reads gives its own result, not a mix.
-			if _, stillStored := f.forkGraph.GetHeader(parentRoot); !stillStored {
-				return ForkChoiceNode{Root: common.Hash{}, PayloadStatus: cltypes.PayloadStatusPending}
-			}
-			return ForkChoiceNode{Root: parentRoot, PayloadStatus: status}
-		}
-		childRoot, header = parentRoot, parentHeader
+	child, hasChild := f.forkGraph.GetBlock(childRoot)
+	if !hasChild || child == nil {
+		return unknown
 	}
+	status := f.getParentPayloadStatus(child.Block)
+	// Prune runs outside f.mu: re-read the header so a prune between the reads gives its own result, not a mix.
+	if _, stillStored := f.forkGraph.GetHeader(parentRoot); !stillStored {
+		return unknown
+	}
+	return ForkChoiceNode{Root: parentRoot, PayloadStatus: status}
+}
+
+// IsFinalizedPayloadEmpty requires a finalized descendant that skipped this exact
+// payload. The checkpoint block itself has no finalized payload choice yet.
+func (f *ForkChoiceStore) IsFinalizedPayloadEmpty(root common.Hash, slot uint64) bool {
+	finalized := f.FinalizedCheckpoint()
+	if slot >= f.computeStartSlotAtEpoch(finalized.Epoch) || root == finalized.Root {
+		return false
+	}
+	// Avoid walking the retained history for every retry of a pruned root.
+	if header, ok := f.forkGraph.GetHeader(root); !ok || header.Slot != slot {
+		return false
+	}
+	parent, child, ok := f.ancestorAndChild(finalized.Root, slot)
+	if !ok || parent != root {
+		return false
+	}
+	// The fork-choice default for missing bids and pre-Gloas parents is EMPTY.
+	// Dropping a column retry requires positive evidence from both Gloas bids.
+	parentBid, childBid := f.executionPayloadBid(parent), f.executionPayloadBid(child)
+	return parentBid != nil && childBid != nil && childBid.ParentBlockHash != parentBid.BlockHash
 }
 
 type ancestorKey struct {

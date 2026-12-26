@@ -114,6 +114,10 @@ func processDownloadedBlockBatches(
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
+					if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+						// Keep the cursor at the start of the batch for retry.
+						return initialProgress, imported, nil
+					}
 					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
@@ -151,7 +155,7 @@ func processDownloadedGloasEnvelope(ctx context.Context, logger log.Logger, stor
 	persisted := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending) ||
 		(errors.Is(err, forkchoice.ErrIgnore) && persistedEnvelopeMatches(store, blockRoot, envelope))
 	if err != nil && !persisted {
-		if !errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+		if !errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) && !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
 			logger.Warn("[Caplin] forward sync: failed to process GLOAS envelope", "slot", block.Slot, "err", err)
 		}
 		return err
@@ -369,7 +373,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		if envelope == nil {
 			return true
 		}
-		// The apply checks data availability before the signature, and may not check the signature at all.
+		// Check the signature and bid before recording the arrival time.
 		err := cfg.forkChoice.ValidateExecutionPayloadEnvelopeForGossip(envelope)
 		if err == nil {
 			err = cltypes.ValidateExecutionPayloadEnvelopeBidCommitments(cfg.beaconCfg, tip, envelope)

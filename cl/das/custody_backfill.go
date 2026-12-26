@@ -22,7 +22,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -35,35 +34,8 @@ const maxBackfillQueued = 32
 
 type slotRange struct{ from, to uint64 }
 
-// backfillColumnBlock is the part of a block the column sync needs, so a backfill does not keep
-// whole blocks queued.
-type backfillColumnBlock struct {
-	version     clparams.StateVersion
-	slot        uint64
-	root        common.Hash
-	commitments *solid.ListSSZ[*cltypes.KZGCommitment]
-	signature   common.Bytes96
-}
-
-func (b *backfillColumnBlock) Version() clparams.StateVersion {
-	return b.version
-}
-
-func (b *backfillColumnBlock) GetSlot() uint64 {
-	return b.slot
-}
-
-func (b *backfillColumnBlock) BlockHashSSZ() ([32]byte, error) {
-	return b.root, nil
-}
-
-func (b *backfillColumnBlock) GetBlobKzgCommitments() *solid.ListSSZ[*cltypes.KZGCommitment] {
-	return b.commitments
-}
-
-func (b *backfillColumnBlock) BlockSignature() common.Bytes96 {
-	return b.signature
-}
+// Keep the backfill origin distinct for retry limits and blob recovery holds.
+type backfillColumnBlock struct{ columnSyncBlock }
 
 // BackfillCustodyColumns queues the custody columns that the stored blocks between fromSlot and
 // toSlot miss. It returns at once; a request that comes while another one waits is merged into it.
@@ -204,7 +176,7 @@ func (d *peerdas) backfillBlock(ctx context.Context, slot uint64) (*backfillColu
 		if err != nil || body == nil {
 			return err
 		}
-		block, err = newBackfillColumnBlock(tx, slot, root, body)
+		block, err = newBackfillColumnBlock(tx, root, body)
 		return err
 	})
 	return block, err
@@ -214,7 +186,7 @@ func (d *peerdas) backfillBlock(ctx context.Context, slot uint64) (*backfillColu
 // fetch: it predates Fulu or commits to no blobs, or it is a Gloas block whose envelope was not
 // processed (a Gloas block commits to blobs in its bid, but its columns exist only if the payload
 // was revealed).
-func newBackfillColumnBlock(tx kv.Tx, slot uint64, root common.Hash, block *cltypes.SignedBeaconBlock) (*backfillColumnBlock, error) {
+func newBackfillColumnBlock(tx kv.Tx, root common.Hash, block *cltypes.SignedBeaconBlock) (*backfillColumnBlock, error) {
 	if block.Version() < clparams.FuluVersion {
 		return nil, nil
 	}
@@ -229,7 +201,7 @@ func newBackfillColumnBlock(tx kv.Tx, slot uint64, root common.Hash, block *clty
 			return nil, err
 		}
 	}
-	return &backfillColumnBlock{version: block.Version(), slot: slot, root: root, commitments: commitments, signature: block.BlockSignature()}, nil
+	return &backfillColumnBlock{newColumnSyncBlock(block, root)}, nil
 }
 
 // backfillSideBranchBlocks queues, newest slot first, the stored blocks that are not canonical at
@@ -307,7 +279,7 @@ func (d *peerdas) sideBranchBlock(tx kv.Tx, root common.Hash) (*backfillColumnBl
 	if !ok {
 		return nil, nil
 	}
-	entry, err := newBackfillColumnBlock(tx, block.Block.Slot, root, block)
+	entry, err := newBackfillColumnBlock(tx, root, block)
 	if err != nil || entry == nil {
 		return nil, err
 	}
@@ -316,5 +288,7 @@ func (d *peerdas) sideBranchBlock(tx kv.Tx, root common.Hash) (*backfillColumnBl
 		return nil, err
 	}
 	entry.signature = header.Signature
+	// Unlike a privately decoded canonical body, this block belongs to fork choice.
+	entry.commitments = entry.commitments.CopyWithoutRoots()
 	return entry, nil
 }

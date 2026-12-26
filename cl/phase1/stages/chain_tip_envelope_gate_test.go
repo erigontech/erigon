@@ -447,8 +447,8 @@ func TestChainTipGapFinalizedParentTimeout(t *testing.T) {
 
 func TestChainTipGapColumnReadError(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		queued bool
+		name           string
+		alreadyPending bool
 	}{{"initial import", false}, {"pending limit", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -457,22 +457,28 @@ func TestChainTipGapColumnReadError(t *testing.T) {
 				f.openGap(f.full)
 				das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
 				var readErr error
-				das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return false, readErr }).AnyTimes()
+				available := false
+				das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return available, readErr }).AnyTimes()
 				das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).AnyTimes()
 				f.cfg.peerDas = das
 				f.cfg.forkChoice.InitPeerDas(das)
 				for i := range chainTipGapPendingParts {
-					if !tc.queued || i == chainTipGapPendingParts-1 {
+					if !tc.alreadyPending || i == chainTipGapPendingParts-1 {
 						readErr = context.DeadlineExceeded
 					}
 					require.NotNil(t, f.cfg.chainTipGap)
 					require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 				}
-				require.Equal(t, tc.queued, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+				require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
 				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 				require.Nil(t, f.cfg.chainTipGap)
 				require.Equal(t, f.full.Block.Slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 				require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
+				// Recovery must not depend on another announcement or parent fetch.
+				readErr, available = nil, true
+				f.cfg.forkChoice.ProcessPendingExecutionPayloadEnvelope(t.Context(), f.parentRoot, true)
+				require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+				require.False(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
 			})
 		})
 	}

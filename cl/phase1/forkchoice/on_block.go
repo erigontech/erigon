@@ -622,7 +622,11 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool
 	if pendingEnvelopeFound {
-		appliedEnvelope, appliedEnvelopeLocal, envelopeApplied = f.applyPendingEnvelope(ctx, common.Hash(blockRoot), checkDataAvaiability)
+		var applyErr error
+		appliedEnvelope, appliedEnvelopeLocal, envelopeApplied, applyErr = f.applyPendingEnvelope(ctx, common.Hash(blockRoot), checkDataAvaiability)
+		if errors.Is(applyErr, ErrExecutionPayloadEnvelopeAdmissionBusy) {
+			f.emitters.WakePendingEnvelopeRetry()
+		}
 	}
 	f.mu.Lock()
 	blockData := &beaconevents.BlockData{
@@ -727,13 +731,17 @@ func (f *ForkChoiceStore) checkPreGloasBlockDataAvailability(ctx context.Context
 }
 
 func (f *ForkChoiceStore) ProcessPendingExecutionPayloadEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) {
-	if !f.HasPendingExecutionPayloadEnvelope(blockRoot) {
-		return
+	if f.HasPendingExecutionPayloadEnvelope(blockRoot) {
+		_ = f.processPendingEnvelope(ctx, blockRoot, checkDataAvailability)
 	}
-	appliedEnvelope, local, envelopeApplied := f.applyPendingEnvelope(ctx, blockRoot, checkDataAvailability)
+}
+
+func (f *ForkChoiceStore) processPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) error {
+	appliedEnvelope, local, envelopeApplied, err := f.applyPendingEnvelope(ctx, blockRoot, checkDataAvailability)
 	if appliedEnvelope != nil {
 		f.writePendingEnvelopeIndices(ctx, blockRoot, appliedEnvelope, local, envelopeApplied)
 	}
+	return err
 }
 
 func (f *ForkChoiceStore) writePendingEnvelopeIndices(ctx context.Context, blockRoot common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope, local, envelopeApplied bool) {
@@ -754,9 +762,9 @@ func (f *ForkChoiceStore) writePendingEnvelopeIndices(ctx context.Context, block
 	}
 	if !tracked {
 		if local {
-			f.pendingLocalSelfBuildEnvelopes.Add(blockRoot, indexEnvelope)
+			f.addPendingLocalEnvelope(blockRoot, indexEnvelope)
 		} else {
-			f.pendingEnvelopes.Add(blockRoot, indexEnvelope)
+			f.addPendingEnvelope(blockRoot, indexEnvelope)
 		}
 	}
 	log.Warn("OnBlock: failed to write execution payload indices for pending envelope", "blockRoot", blockRoot, "local", local, "err", err)
@@ -886,11 +894,14 @@ func (f *ForkChoiceStore) retryPendingEnvelopeWhenDue(ctx context.Context, root 
 	if !f.rebookPendingEnvelopeRetry(root, booked, attempt) {
 		return booked.at
 	}
-	f.ProcessPendingExecutionPayloadEnvelope(ctx, root, true)
+	err := f.processPendingEnvelope(ctx, root, true)
 	if ctx.Err() != nil {
 		// The caller's context ended the attempt before a verdict, so it does not hold the interval.
 		f.rebookPendingEnvelopeRetry(root, attempt, nil)
 		return time.Now()
+	}
+	if errors.Is(err, ErrExecutionPayloadEnvelopeAdmissionBusy) && f.rebookPendingEnvelopeRetry(root, attempt, booked) {
+		return booked.at
 	}
 	return attempt.at
 }
@@ -1009,6 +1020,31 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 	}
 }
 
+func (f *ForkChoiceStore) addPendingEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	f.pendingEnvelopeMu.Lock()
+	defer f.pendingEnvelopeMu.Unlock()
+	return f.pendingEnvelopes.Add(root, envelope)
+}
+
+func (f *ForkChoiceStore) addPendingLocalEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	f.pendingEnvelopeMu.Lock()
+	defer f.pendingEnvelopeMu.Unlock()
+	return f.pendingLocalSelfBuildEnvelopes.Add(root, envelope)
+}
+
+// A retry can finish after a replacement was parked for the same root.
+func (f *ForkChoiceStore) removePendingEnvelope(root common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope, local bool) {
+	f.pendingEnvelopeMu.Lock()
+	defer f.pendingEnvelopeMu.Unlock()
+	queue := f.pendingEnvelopes
+	if local {
+		queue = f.pendingLocalSelfBuildEnvelopes
+	}
+	if current, ok := queue.Peek(root); ok && current == pending {
+		queue.Remove(root)
+	}
+}
+
 // settlePendingEnvelopeError keeps a parked envelope for a later retry, or drops it when the
 // error says the copy is stale.
 func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope, local bool, err error) {
@@ -1018,40 +1054,7 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	if !local {
 		f.forgetPendingEnvelopeArrival(pending)
 	}
-	if local {
-		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
-			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
-		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
-		f.pendingEnvelopes.Remove(blockRoot)
-	}
-}
-
-// enterPendingEnvelopeApply admits one apply of a parked envelope per root at a time, so no two of
-// them reach NewPayload for one parked copy. A later caller waits for the holder and then runs
-// itself, because the holder may have stopped without a verdict.
-func (f *ForkChoiceStore) enterPendingEnvelopeApply(ctx context.Context, blockRoot common.Hash) bool {
-	done := make(chan struct{})
-	for {
-		if ctx.Err() != nil {
-			return false
-		}
-		inFlight, busy := f.pendingEnvelopeApplyGate.LoadOrStore(blockRoot, done)
-		if !busy {
-			return true
-		}
-		select {
-		case <-inFlight.(chan struct{}):
-		case <-ctx.Done():
-			return false
-		}
-	}
-}
-
-func (f *ForkChoiceStore) leavePendingEnvelopeApply(blockRoot common.Hash) {
-	if done, ok := f.pendingEnvelopeApplyGate.LoadAndDelete(blockRoot); ok {
-		close(done.(chan struct{}))
-	}
+	f.removePendingEnvelope(blockRoot, pending, local)
 }
 
 // parkedEnvelope returns the copy parked for blockRoot and its origin, the self-built queue first,
@@ -1072,15 +1075,23 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
 // and returns the signed copy it applied or found persisted, with its origin.
-func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
-	if !f.enterPendingEnvelopeApply(ctx, blockRoot) {
-		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
-			log.Debug("OnBlock: pending envelope apply not admitted before the context ended", "blockRoot", blockRoot, "local", local, "err", ctx.Err())
-			f.settlePendingEnvelopeError(blockRoot, pending, local, fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, ctx.Err()))
+func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool, error) {
+	token, err := f.claimEnvelopeApply(ctx, blockRoot)
+	if err != nil {
+		if errors.Is(err, ErrPayloadValidationInterrupted) {
+			if pending, local, ok := f.parkedEnvelope(blockRoot); ok && pending != nil {
+				log.Debug("OnBlock: pending envelope apply not admitted before the context ended", "blockRoot", blockRoot, "local", local, "err", err)
+				f.settlePendingEnvelopeError(blockRoot, pending, local, err)
+			}
 		}
-		return nil, false, false
+		return nil, false, false, err
 	}
-	defer f.leavePendingEnvelopeApply(blockRoot)
+	defer f.envelopeApplyAdmissions.Finish(token, false)
+	pending, local, applied := f.applyAdmittedPendingEnvelope(ctx, blockRoot, checkDataAvailability)
+	return pending, local, applied, nil
+}
+
+func (f *ForkChoiceStore) applyAdmittedPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
 	// Pick the copy only now: an earlier holder of the gate may have settled one or parked another.
 	pending, local, ok := f.parkedEnvelope(blockRoot)
 	if !ok {
@@ -1088,26 +1099,14 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 	}
 	if pending == nil {
 		if !f.forkGraph.HasEnvelope(blockRoot) {
-			if local {
-				if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == nil {
-					f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
-				}
-			} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == nil {
-				f.pendingEnvelopes.Remove(blockRoot)
-			}
+			f.removePendingEnvelope(blockRoot, nil, local)
 			return nil, false, false
 		}
 		persisted, err := f.forkGraph.ReadEnvelopeFromDisk(blockRoot)
 		if err != nil || persisted == nil || persisted.Message == nil {
 			return nil, false, false
 		}
-		if local {
-			if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == nil {
-				f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
-			}
-		} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == nil {
-			f.pendingEnvelopes.Remove(blockRoot)
-		}
+		f.removePendingEnvelope(blockRoot, nil, local)
 		return persisted, local, false
 	}
 	var applied bool
@@ -1152,13 +1151,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 			completedSameEnvelope = persistedErr == nil && pendingErr == nil && persistedRoot == pendingRoot
 		}
 	}
-	if local {
-		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
-			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
-		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
-		f.pendingEnvelopes.Remove(blockRoot)
-	}
+	f.removePendingEnvelope(blockRoot, pending, local)
 	if !completedSameEnvelope {
 		return nil, false, false
 	}

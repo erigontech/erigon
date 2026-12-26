@@ -894,6 +894,10 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 					log.Debug("[chainTipSync] failed to apply parent envelope", "slot", block.Block.Slot, "err", envErr)
 				}
 				parentBlock := parentBlockByRoot(parentRoot)
+				if parentImportPending(cfg.forkChoice, block, parentBlock, envErr) {
+					rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent envelope pending", forkchoice.ErrParentEnvelopePending)
+					continue
+				}
 				if parentBlock != nil {
 					imported.add(parentBlock.Block.Slot)
 				}
@@ -1024,6 +1028,11 @@ func parentEnvelopeUnavailable(cfg *Cfg, block *cltypes.SignedBeaconBlock, envel
 		return false
 	}
 	return parentEnvelopeRequired(block, parentBlockByRoot(parentRoot))
+}
+
+func parentImportPending(store envelopeStatusReader, child, parent *cltypes.SignedBeaconBlock, err error) bool {
+	return errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) &&
+		parentEnvelopeRequired(child, parent) && !store.HasEnvelope(child.Block.ParentRoot)
 }
 
 func parentEnvelopeRequired(child, parent *cltypes.SignedBeaconBlock) bool {

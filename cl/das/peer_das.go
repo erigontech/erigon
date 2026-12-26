@@ -42,12 +42,13 @@ const (
 	deferredColumnSyncMaxTick = time.Second
 )
 
-// BlockGetter is an interface for getting blocks by root and the fork-choice slot.
+// BlockGetter is an interface for getting blocks, the current slot and finalized payload decisions.
 // Used to avoid import cycle with forkchoice package.
 // [New in Gloas:EIP7732]
 type BlockGetter interface {
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
 	Slot() uint64
+	IsFinalizedPayloadEmpty(root common.Hash, slot uint64) bool
 }
 
 // gloasBlockData holds only the fields needed from a block for GLOAS sidecar verification.
@@ -2349,6 +2350,42 @@ func (d *downloadRequest) requestData() (*solid.ListSSZ[*cltypes.DataColumnsByRo
 	return payload, requested
 }
 
+// columnSyncBlock retains only what column verification and recovery need across retries.
+type columnSyncBlock struct {
+	version     clparams.StateVersion
+	slot        uint64
+	root        common.Hash
+	commitments *solid.ListSSZ[*cltypes.KZGCommitment]
+	signature   common.Bytes96
+}
+
+func (b *columnSyncBlock) Version() clparams.StateVersion {
+	return b.version
+}
+
+func (b *columnSyncBlock) GetSlot() uint64 {
+	return b.slot
+}
+
+func (b *columnSyncBlock) BlockHashSSZ() ([32]byte, error) {
+	return b.root, nil
+}
+
+func (b *columnSyncBlock) GetBlobKzgCommitments() *solid.ListSSZ[*cltypes.KZGCommitment] {
+	return b.commitments
+}
+
+func (b *columnSyncBlock) BlockSignature() common.Bytes96 {
+	return b.signature
+}
+
+func newColumnSyncBlock(block *cltypes.SignedBeaconBlock, root common.Hash) columnSyncBlock {
+	return columnSyncBlock{
+		version: block.Version(), slot: block.GetSlot(), root: root, signature: block.BlockSignature(),
+		commitments: block.GetBlobKzgCommitments(),
+	}
+}
+
 func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	if block.Version() < clparams.FuluVersion {
 		return nil
@@ -2369,9 +2406,9 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	if slotStart := d.ethClock.GetSlotTime(block.Block.Slot); slotStart.After(start) {
 		start = slotStart
 	}
-	// [Modified in Gloas:EIP7732] Store SignedBeaconBlock directly via ColumnSyncableSignedBlock interface
-	// instead of calling Blinded() which fails for GLOAS blocks
-	d.blocksToCheckSync.add(common.Hash(blockRoot), block, start.Add(d.deferredColumnSyncDelay(block)))
+	entry := newColumnSyncBlock(block, blockRoot)
+	entry.commitments = kzgCommitments.CopyWithoutRoots()
+	d.blocksToCheckSync.add(blockRoot, &entry, start.Add(d.deferredColumnSyncDelay(block)))
 	return nil
 }
 
@@ -2404,9 +2441,15 @@ func (q *deferredColumnSyncs) add(root common.Hash, block cltypes.ColumnSyncable
 	if q.entries == nil {
 		q.entries = map[common.Hash]*deferredColumnSync{}
 	}
-	if _, ok := q.entries[root]; !ok {
-		q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
+	if e := q.entries[root]; e != nil {
+		// The stored payload requires backfill even if fork choice finalized EMPTY.
+		// Preserve the active round and retry schedule.
+		if _, backfill := block.(*backfillColumnBlock); backfill {
+			e.block = block
+		}
+		return
 	}
+	q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
 }
 
 // due drops the roots below serveRangeStart and returns the roots that are not in a round and
@@ -2541,6 +2584,15 @@ func (q *deferredColumnSyncs) isBackfill(root common.Hash) bool {
 	return ok
 }
 
+// A backfill can replace the entry after due returns its snapshot.
+func (q *deferredColumnSyncs) forgetIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if e := q.entries[root]; e != nil && e.block == block {
+		delete(q.entries, root)
+	}
+}
+
 func (q *deferredColumnSyncs) forget(root common.Hash) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -2647,7 +2699,19 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		now := time.Now()
 		serveRangeStart := d.beaconConfig.DataColumnSidecarServeRangeStartSlot(d.ethClock.GetCurrentSlot())
 		dueRoots, due := d.blocksToCheckSync.due(now, serveRangeStart)
-		if len(due) == 0 {
+		// A finalized EMPTY decision needs no peers. Custody backfill
+		// follows stored payloads and has its own retry limit.
+		n := 0
+		for i, block := range due {
+			root := dueRoots[i]
+			if _, backfill := block.(*backfillColumnBlock); !backfill && block.Version() >= clparams.GloasVersion && d.forkChoice != nil && d.forkChoice.IsFinalizedPayloadEmpty(root, block.GetSlot()) {
+				d.blocksToCheckSync.forgetIfCurrent(root, block)
+				continue
+			}
+			dueRoots[n], due[n] = root, block
+			n++
+		}
+		if n == 0 {
 			continue
 		}
 		// Without peers nothing can be downloaded, so the availability scan waits as well.
@@ -2664,7 +2728,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		}
 		blocks := []cltypes.ColumnSyncableSignedBlock{}
 		roots := []common.Hash{}
-		for i, root := range dueRoots {
+		for i, root := range dueRoots[:n] {
 			block := due[i]
 			available, err := d.IsDataAvailable(block.GetSlot(), root)
 			switch {
