@@ -540,11 +540,15 @@ run:
 						continue run
 					}
 				case NOT:
-					if sLen >= 1 && gasLeft >= GasFastestStep {
+					for sLen >= 1 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x := stack.peek()
 						x.Not(x)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case BYTE:
@@ -650,10 +654,14 @@ run:
 						continue run
 					}
 				case CALLDATASIZE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(uint64(len(callContext.input)))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CALLDATALOAD:
@@ -981,10 +989,14 @@ run:
 						continue run
 					}
 				case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
-					if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
+					for sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						stack.dup(int(op - DUP1))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				}

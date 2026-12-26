@@ -462,6 +462,11 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			programs["over"+op.String()] = prog(pushes(stackLimit), op)
 		}
 	}
+	for _, op := range []OpCode{NOT, CALLDATASIZE, DUP9, DUP16} {
+		run := bytes.Repeat([]byte{byte(op)}, 4)
+		programs["run"+op.String()] = prog(pushes(16), run)
+		programs["runOver"+op.String()] = prog(pushes(stackLimit-2), run)
+	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	// The generic MOD sees whether the fast path stored gasLeft back.
 	alphabet := append(slices.Sorted(maps.Keys(fastPathOps)), MOD)
