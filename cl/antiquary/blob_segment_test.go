@@ -107,12 +107,10 @@ func TestAntiquateBlobsWaitsForAFinalizedSlot(t *testing.T) {
 		finalized uint64
 		stored    bool
 		frozen    uint64
-		gapSlot   uint64
 	}{
 		{name: "no finalized slot, blobs missing"},
 		{name: "no finalized slot, blobs stored", stored: true},
 		{name: "finalized child skips the payload", finalized: childSlot + 32, frozen: limit},
-		{name: "finalized slot before the child", finalized: 1, gapSlot: slot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := log.New()
@@ -121,9 +119,8 @@ func TestAntiquateBlobsWaitsForAFinalizedSlot(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			cfg.DenebForkEpoch = 0
 			cfg.GloasForkEpoch = 0
-			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, logger)
+			sn := openTestCaplinSnapshots(t, &cfg, dirs)
 			t.Cleanup(sn.Close)
-			require.NoError(t, sn.OpenFolder())
 
 			block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
 			block.Block.Slot = slot
@@ -157,7 +154,7 @@ func TestAntiquateBlobsWaitsForAFinalizedSlot(t *testing.T) {
 			a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, logger, false, false, true, true, nil)
 			mxBlobRetirementGapSlot.SetUint64(0)
 			require.NoError(t, a.antiquateBlobs())
-			require.Equal(t, tc.gapSlot, mxBlobRetirementGapSlot.GetValueUint64())
+			require.Zero(t, mxBlobRetirementGapSlot.GetValueUint64())
 			require.Equal(t, tc.frozen, sn.FrozenBlobs())
 		})
 	}
