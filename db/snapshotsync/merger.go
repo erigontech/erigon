@@ -103,6 +103,30 @@ func tilesRange(files []*DirtySegment, r Range) bool {
 	return end == r.To()
 }
 
+func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range) (out []Range) {
+	i := slices.IndexFunc(snaptype.MergeSteps, func(step uint64) bool { return step < r.To()-r.From() })
+	if i < 0 {
+		return nil
+	}
+	step := snaptype.MergeSteps[i]
+	for from := r.From(); from+step <= r.To(); from += step {
+		sub := NewRange(from, from+step)
+		tiled, unmerged := true, false
+		for _, t := range snapTypes {
+			files := m.filesByRangeOfType(v, sub.From(), sub.To(), t)
+			tiled = tiled && tilesRange(files, sub)
+			unmerged = unmerged || len(files) > 1
+		}
+		switch {
+		case !tiled:
+			out = append(out, m.smallerRanges(v, snapTypes, sub)...)
+		case unmerged:
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
 // removeMergedFiles removes a merge output's files. A same-range input with an older segment version resolves to the
 // output's index names, so its index is kept unless the output's index was built: that replaced the file.
 func removeMergedFiles(sn snaptype.FileInfo, inputs []*DirtySegment, indexBuilt bool) {
@@ -268,7 +292,10 @@ func (m *Merger) Merge(
 			files := toMerge[t.Enum()]
 			return len(files) > 0 && !tilesRange(files, r)
 		}); i >= 0 {
-			m.logger.Warn("[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
+			m.logger.Log(m.lvl, "[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
+			if err := m.Merge(ctx, snapshots, snapTypes, m.smallerRanges(v, snapTypes, r), snapDir, doIndex, onMerge, onDelete); err != nil {
+				return err
+			}
 			continue
 		}
 		for snapType, t := range toMerge {
