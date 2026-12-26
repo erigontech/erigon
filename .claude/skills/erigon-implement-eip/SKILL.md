@@ -167,7 +167,7 @@ make mainnet      # runs the full mainnet CL spec test suite
 
 For faster iteration when only one fork is relevant, the `cl/spectest/Makefile` exposes per-fork targets such as `make capella`, `make deneb`, `make electra`, `make fulu`, etc. Use the one matching the fork the EIP belongs to. If no per-fork target exists yet for the new fork, add one or run `CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/<fork>/ -v --timeout 30m` from `cl/spectest` (the `CGO_CFLAGS` flag mirrors the Makefile and is required for the BLS portable build).
 
-If `make tests` fails (e.g. fixture download issue), the CI workflow treats it as a soft skip — but locally you should investigate and fix it before relying on the CL test results.
+If `make tests` fails (e.g. fixture download issue), the CI job fails too. Locally, investigate and fix it before relying on the CL test results.
 
 ## Step 9 — Wrap up
 
