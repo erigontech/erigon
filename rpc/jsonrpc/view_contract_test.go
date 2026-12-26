@@ -180,6 +180,7 @@ func TestPendingTagKeepsExplicitEndpointsIntact(t *testing.T) {
 		{"debug_getRawHeader", func() (any, error) { return dbg.GetRawHeader(ctx, pending) }},
 		{"debug_getRawBlock", func() (any, error) { return dbg.GetRawBlock(ctx, pending) }},
 		{"debug_getRawReceipts", func() (any, error) { return dbg.GetRawReceipts(ctx, pending) }},
+		{"debug_getRawTransactions", func() (any, error) { return dbg.GetRawTransactions(ctx, pending) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.call()
