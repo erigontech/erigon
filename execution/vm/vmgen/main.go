@@ -251,9 +251,12 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 	astutil.Apply(body, nil, func(c *astutil.Cursor) bool {
 		switch n := c.Node().(type) {
 		case *ast.SelectorExpr:
-			// run keeps the gas in gasLeft.
+			// run keeps the gas in gasLeft and the stack in stack.
 			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "gas" {
 				c.Replace(ast.NewIdent("gasLeft"))
+			}
+			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "Stack" {
+				c.Replace(&ast.Ident{NamePos: n.Pos(), Name: "stack"})
 			}
 		case *ast.BasicLit:
 			// A shared SWAP case swaps by the op's distance from SWAP1, not by its own constant.
