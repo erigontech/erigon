@@ -1989,6 +1989,130 @@ func TestGetRawReceipts(t *testing.T) {
 	require.True(testedNonEmpty, "test chain has no receipts")
 }
 
+// TestGetRawTransactions checks debug_getRawTransactions on every block of the test chain, by number and by hash, cold
+// and cached, against eth_getRawTransactionByBlockNumberAndIndex and the transaction hashes; and its answer for an
+// empty, an unknown and a non-canonical block.
+func TestGetRawTransactions(t *testing.T) {
+	m, chain, orphaned := rpcdaemontest.CreateTestExecModule(t)
+	base := newBaseApiForTest(m)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(base, m.DB, nil, nil))))
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{}))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(selector any) json.RawMessage {
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_getRawTransactions", selector))
+		return raw
+	}
+
+	withTxs := 0
+	for range 2 {
+		for _, b := range chain.Blocks {
+			var byNumber, byHash []hexutil.Bytes
+			require.NoError(t, json.Unmarshal(call(hexutil.Uint64(b.NumberU64())), &byNumber))
+			require.NoError(t, json.Unmarshal(call(b.Hash()), &byHash))
+			require.NotNil(t, byNumber, "block %d", b.NumberU64())
+			require.Equal(t, byNumber, byHash)
+			require.Len(t, byNumber, len(b.Transactions()))
+			for i, txn := range b.Transactions() {
+				var single hexutil.Bytes
+				require.NoError(t, client.Call(&single, "eth_getRawTransactionByBlockNumberAndIndex", hexutil.Uint64(b.NumberU64()), hexutil.Uint(i)))
+				require.Equal(t, single, byNumber[i])
+				require.Equal(t, txn.Hash(), crypto.Keccak256Hash(byNumber[i]))
+			}
+			if len(byNumber) > 0 {
+				withTxs++
+			}
+		}
+	}
+	require.NotZero(t, withTxs)
+	require.JSONEq(t, "[]", string(call(hexutil.Uint64(0))))
+	require.JSONEq(t, "null", string(call(hexutil.Uint64(chain.TopBlock.NumberU64()+1))))
+	require.JSONEq(t, "null", string(call(common.Hash{0x01})))
+
+	// A stored block that is not canonical is found by its hash, as debug_getRawBlock finds it. The side chain has
+	// no transactions, so the answer is [], not null.
+	side := orphaned[0].TopBlock
+	var rawBlock hexutil.Bytes
+	require.NoError(t, client.Call(&rawBlock, "debug_getRawBlock", side.Hash()))
+	require.NotEmpty(t, rawBlock)
+	require.Empty(t, side.Transactions())
+	require.JSONEq(t, "[]", string(call(side.Hash())))
+
+	// Selectors that are refused are refused as debug_getRawBlock refuses them.
+	for name, params := range map[string][]any{
+		"canonical only":   {map[string]any{"blockHash": side.Hash(), "requireCanonical": true}},
+		"malformed":        {"foo"},
+		"missing selector": {},
+	} {
+		var got, want json.RawMessage
+		gotErr := client.Call(&got, "debug_getRawTransactions", params...)
+		wantErr := client.Call(&want, "debug_getRawBlock", params...)
+		require.Error(t, wantErr, name)
+		require.EqualError(t, gotErr, wantErr.Error(), name)
+	}
+}
+
+// TestGetRawTransactionsTypedTransactions checks that debug_getRawTransactions gives every transaction type in its
+// EIP-2718 form, a blob transaction without its sidecar, as eth_getRawTransactionByBlockHashAndIndex gives it.
+func TestGetRawTransactionsTypedTransactions(t *testing.T) {
+	m, bankKey, bank := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	authorityKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	chainID := *uint256.MustFromBig(m.ChainConfig.ChainID.ToBig())
+	to := common.Address{0x30}
+	fee := *uint256.NewInt(1_000_000_000_000)
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		commonTx := func() types.CommonTx { return types.CommonTx{Nonce: b.TxNonce(bank), GasLimit: 100_000, To: &to} }
+		dynamicFee := func() types.DynamicFeeTransaction {
+			return types.DynamicFeeTransaction{CommonTx: commonTx(), ChainID: chainID, TipCap: fee, FeeCap: fee}
+		}
+		auth, err := types.SignAuthorization(authorityKey, chainID, to, 0)
+		require.NoError(t, err)
+		for _, txn := range []func() types.Transaction{
+			func() types.Transaction { return &types.LegacyTx{CommonTx: commonTx(), GasPrice: fee} },
+			func() types.Transaction {
+				return &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx(), GasPrice: fee}, ChainID: chainID}
+			},
+			func() types.Transaction { tx := dynamicFee(); return &tx },
+			func() types.Transaction {
+				return &types.BlobTx{DynamicFeeTransaction: dynamicFee(), MaxFeePerBlobGas: fee, BlobVersionedHashes: []common.Hash{{0x01}}}
+			},
+			func() types.Transaction {
+				return &types.SetCodeTransaction{DynamicFeeTransaction: dynamicFee(), Authorizations: []types.Authorization{auth}}
+			},
+		} {
+			signed, err := types.SignTx(txn(), *signer, bankKey)
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	block := pack.TopBlock
+	require.Len(t, block.Transactions(), 5)
+
+	base := newBaseApiForTest(m)
+	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	raw, err := api.GetRawTransactions(m.Ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true))
+	require.NoError(t, err)
+	require.Len(t, raw, 5)
+	for i, txn := range block.Transactions() {
+		if txn.Type() == types.LegacyTxType {
+			require.GreaterOrEqual(t, raw[i][0], byte(0xc0), "a legacy transaction is an RLP list")
+		} else {
+			require.Equal(t, txn.Type(), raw[i][0], "transaction %d starts with its type", i)
+		}
+		require.Equal(t, txn.Hash(), crypto.Keccak256Hash(raw[i]))
+		single, err := eth.GetRawTransactionByBlockHashAndIndex(m.Ctx, block.Hash(), hexutil.Uint(i))
+		require.NoError(t, err)
+		require.Equal(t, single, raw[i])
+	}
+}
+
 func TestExecutionWitness(t *testing.T) {
 	previousAssert := dbg.AssertEnabled
 	dbg.AssertEnabled = true // stateless verification of every witness runs only under assert

@@ -50,7 +50,7 @@ func (h *hashVector) Append(val common.Hash) {
 }
 
 func (h hashVector) MarshalJSON() ([]byte, error) {
-	return json.Marshal(h.u)
+	return h.u.MarshalJSON()
 }
 
 func (h *hashVector) UnmarshalJSON(buf []byte) error {

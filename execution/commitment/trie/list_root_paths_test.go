@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"runtime"
+	"sync"
 	"testing"
 
 	keccak "github.com/erigontech/fastkeccak"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -65,12 +67,50 @@ func TestDeriveListRootLargeItemsAllocation(t *testing.T) {
 		values[i] = bytes.Repeat([]byte{byte(i + 1)}, itemLen)
 	}
 	encode := func(i int, w *bytes.Buffer) { w.Write(values[i]) }
-	DeriveListRoot(n, encode)
+	// Two collections empty the buffer pool, so the call allocates every buffer it needs.
+	runtime.GC()
+	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	DeriveListRoot(n, encode)
 	runtime.ReadMemStats(&after)
-	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen))
+	// Under the race detector bytes.Buffer allocates twice per growth: twice the items plus rounding.
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen+n*listOwnLeafBytes))
+}
+
+func TestDeriveListRootConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			tr := NewTestRLPTrie(common.Hash{})
+			values := make([][]byte, 20)
+			var key [maxListIndexBytes]byte
+			for i := range values {
+				values[i] = bytes.Repeat([]byte{byte(g + 1)}, 1+i*(g+1)*500)
+				tr.Update(key[:rlp.EncodeU64ToBuf(uint64(i), key[:])], values[i])
+			}
+			want := tr.Hash()
+			for range 50 {
+				assert.Equal(t, want, DeriveListRoot(len(values), func(i int, w *bytes.Buffer) { w.Write(values[i]) }))
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestFitsListPool(t *testing.T) {
+	bufs := func(caps ...int) []*bytes.Buffer {
+		out := make([]*bytes.Buffer, len(caps))
+		for i, c := range caps {
+			out[i] = bytes.NewBuffer(make([]byte, 0, c))
+		}
+		return out
+	}
+	half := maxPooledListBytes / 2
+	require.True(t, fitsListPool(bufs(maxPooledListBytes)))
+	require.True(t, fitsListPool(bufs(half, half)))
+	require.False(t, fitsListPool(bufs(half, half+1)))
+	require.False(t, fitsListPool(bufs(maxPooledListBytes+1)))
 }
 
 func TestSumManyParallelMatchesSumMany256(t *testing.T) {

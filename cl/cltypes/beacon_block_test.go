@@ -709,6 +709,26 @@ func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
 	}
 }
 
+func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
+	const deneb = `{"aggregation_bits":"0x03","data":{}}`
+	const electra = `{"aggregation_bits":"0x03","data":{},"committee_bits":"0x0100000000000000"}`
+	denebJSON := []byte(`{"attestations":[` + deneb + `]}`)
+	electraJSON := []byte(`{"attestations":[` + electra + `]}`)
+	mixedJSON := []byte(`{"attestations":[` + deneb + `,` + electra + `]}`)
+	cfg := &clparams.MainnetBeaconConfig
+
+	before := NewBeaconBody(cfg, clparams.DenebVersion)
+	require.NoError(t, json.Unmarshal(denebJSON, before))
+	require.ErrorContains(t, json.Unmarshal(electraJSON, before), "committee bits before Electra")
+	require.ErrorContains(t, json.Unmarshal(mixedJSON, before), "committee bits before Electra")
+	require.Equal(t, 1, before.Attestations.Len())
+
+	after := NewBeaconBody(cfg, clparams.ElectraVersion)
+	require.NoError(t, json.Unmarshal(electraJSON, after))
+	require.NotNil(t, after.Attestations.Get(0).CommitteeBits)
+	require.ErrorContains(t, json.Unmarshal(denebJSON, after), "missing committee bits after Electra")
+}
+
 func TestBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion} {
 		for _, tc := range incompleteOperationsJSON(version) {
@@ -992,7 +1012,7 @@ func TestBlindedBeaconBodySetVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
 	requireSSZRoot(t, body)
-	body.SetVersion(clparams.DenebVersion)
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
 	data, err := json.Marshal(body)
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), `"execution_requests"`)
@@ -1008,7 +1028,7 @@ func TestBlindedBeaconBodySetVersionWithSlashing(t *testing.T) {
 	original := requireSSZRoot(t, full.AttesterSlashings.Get(0))
 	body, err := full.BlindedWithHeader(NewEth1Header(full.Version))
 	require.NoError(t, err)
-	body.SetVersion(clparams.DenebVersion)
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
 	assert.Equal(t, original, requireSSZRoot(t, full.AttesterSlashings.Get(0)))
 
 	fresh := NewBlindedBeaconBody(&cfg, clparams.DenebVersion)
@@ -1028,7 +1048,7 @@ func TestBlindedBeaconBodyDecodeAfterSetVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
 	body.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
-	body.SetVersion(clparams.DenebVersion)
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
 	encoded := requireEncodedSSZ(t, NewBlindedBeaconBody(cfg, body.Version))
 	require.NoError(t, body.DecodeSSZ(encoded, int(body.Version)))
 	require.Zero(t, body.Deposits.Len())

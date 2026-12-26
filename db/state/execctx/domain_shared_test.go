@@ -644,6 +644,193 @@ func TestSharedDomain_MergeFlushesValuesInWriteOrder(t *testing.T) {
 	}
 }
 
+func TestSharedDomain_HandOffBufferedThenFlushKeepsWriteOrder(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	out, commitmentOut := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, commitmentOut, 0)
+	latest := func(domain kv.Domain, key []byte) []byte {
+		v, _, err := rwTx.GetLatest(domain, key, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		return v
+	}
+
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	key := addr[:]
+	branchKey := []byte{0x01}
+	older, newest := []byte{0x14}, []byte{0x15}
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, older, 4, nil))
+	require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, branchKey, older, 4, nil))
+	sd.HandOffBuffered()
+	require.Len(t, out, 1)
+	require.NoError(t, (<-out).Flush(ctx, rwTx))
+	require.Equal(t, older, latest(kv.AccountsDomain, key), "the handed-off writes are flushed")
+	require.Empty(t, latest(kv.CommitmentDomain, branchKey), "commitment writes have their own hand-off")
+	sd.HandOffCommitment()
+	require.Len(t, commitmentOut, 1)
+	require.NoError(t, (<-commitmentOut).Flush(ctx, rwTx))
+	require.Equal(t, older, latest(kv.CommitmentDomain, branchKey), "the handed-off commitment writes are flushed")
+
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, newest, 5, older))
+	require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, branchKey, newest, 5, older))
+	require.NoError(t, sd.Flush(ctx, rwTx))
+	require.Equal(t, newest, latest(kv.AccountsDomain, key), "a later write to the same step wins")
+	require.Equal(t, newest, latest(kv.CommitmentDomain, branchKey), "a later commitment write to the same step wins")
+	got, _, err := rwTx.GetAsOf(kv.AccountsDomain, key, 4)
+	require.NoError(t, err)
+	require.Empty(t, got, "the history row of txNum 4, which only the hand-off writes")
+}
+
+func TestSharedDomain_HandOffBufferedSkipsAFullChannelAndAnUnwoundBatch(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	out := make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, nil, 0)
+
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	key := addr[:]
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, []byte{1}, 4, nil))
+	sd.HandOffBuffered()
+	sd.HandOffBuffered() // returns although out is full
+	require.Len(t, out, 1)
+	(<-out).Close()
+
+	sd.Unwind(6, nil)
+	sd.HandOffBuffered()
+	require.Empty(t, out, "an unwound batch hands nothing off")
+}
+
+// The hand-off contract: the exec loop and the commitment calculator go on writing over a read tx while another
+// goroutine flushes the handed-off writes into its own write tx, then the batch flushes the rest into the same tx.
+func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	out, commitmentOut := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, commitmentOut, 0)
+
+	flushed := make(chan error, 1)
+	var handedOff, commitmentHandedOff int
+	go func() {
+		flushed <- db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			for out, commitmentOut := (<-chan kv.BufferedWrites)(out), (<-chan kv.BufferedWrites)(commitmentOut); out != nil || commitmentOut != nil; {
+				var b kv.BufferedWrites
+				var ok bool
+				select {
+				case b, ok = <-out:
+					if !ok {
+						out = nil
+						continue
+					}
+					handedOff++
+				case b, ok = <-commitmentOut:
+					if !ok {
+						commitmentOut = nil
+						continue
+					}
+					commitmentHandedOff++
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if err := b.Flush(ctx, tx); err != nil {
+					return err
+				}
+			}
+			return sd.Flush(ctx, tx)
+		})
+	}()
+
+	const keys, txs = 10, 300
+	branches := make([][]byte, keys)
+	calculated := make(chan error, 1)
+	calcTx, err := db.BeginTemporalRo(ctx) // a kv.Tx needs serialized access, so the calculator reads through its own
+	require.NoError(t, err)
+	defer calcTx.Rollback()
+	go func() {
+		defer close(commitmentOut)
+		calculated <- func() error {
+			for txNum := uint64(1); txNum <= txs; txNum++ {
+				v := binary.BigEndian.AppendUint64(nil, txNum)
+				if err := sd.DomainPutCommitmentDiff(calcTx, []byte{0xc0, byte(txNum % keys)}, v, txNum, branches[txNum%keys], nil); err != nil {
+					return err
+				}
+				branches[txNum%keys] = v
+				sd.HandOffCommitment()
+			}
+			return nil
+		}()
+	}()
+
+	// A failed write stops the loop, not the test: the goroutines still use calcTx and sd until they return.
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	prev := make([][]byte, keys)
+	var writeErr error
+	for txNum := uint64(1); txNum <= txs && writeErr == nil; txNum++ {
+		key := []byte{byte(txNum % keys)}
+		v := binary.BigEndian.AppendUint64(nil, txNum)
+		sd.SetChangesetAccumulator(&changeset.StateChangeSet{})
+		if writeErr = sd.DomainPut(kv.AccountsDomain, roTx, key, v, txNum, prev[txNum%keys]); writeErr == nil {
+			prev[txNum%keys] = v
+			writeErr = sd.IndexAdd(kv.LogAddrIdx, addr[:], txNum)
+		}
+		sd.HandOffBuffered()
+	}
+	sd.SetChangesetAccumulator(nil)
+	close(out)
+	calcErr, flushErr := <-calculated, <-flushed
+	require.NoError(t, writeErr)
+	require.NoError(t, calcErr)
+	require.NoError(t, flushErr)
+	require.Positive(t, handedOff)
+	require.Positive(t, commitmentHandedOff)
+
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		for k := range keys {
+			got, _, err := tx.GetLatest(kv.AccountsDomain, []byte{byte(k)}, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, prev[k], got, "key %d", k)
+			got, _, err = tx.GetLatest(kv.CommitmentDomain, []byte{0xc0, byte(k)}, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, branches[k], got, "branch %d", k)
+		}
+		got, ok, err := tx.GetAsOf(kv.AccountsDomain, []byte{1}, 12)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, binary.BigEndian.AppendUint64(nil, 11), got, "history of a handed-off write")
+		it, err := tx.IndexRange(kv.LogAddrIdx, addr[:], -1, -1, order.Asc, kv.Unlim)
+		require.NoError(t, err)
+		n := 0
+		for it.HasNext() {
+			txNum, err := it.Next()
+			require.NoError(t, err)
+			n++
+			require.Equal(t, uint64(n), txNum)
+		}
+		require.Equal(t, txs, n, "every index write is flushed once")
+		return nil
+	}))
+}
+
 func TestSharedDomain_MergeKeepsReceiverRowsWrittenAfterItsUnwind(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 

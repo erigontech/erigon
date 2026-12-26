@@ -1340,7 +1340,7 @@ func TestGetBuilderPayloadRejectsInvalidBidSignature(t *testing.T) {
 			signBuilderHeaderForTest(t, postState, header)
 			pubKey, err := postState.ValidatorPublicKey(0)
 			require.NoError(t, err)
-			header.Data.Message.PubKey = pubKey
+			header.Data.Message.PubKey = common.Bytes48(pubKey)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3798,6 +3798,51 @@ func TestPublishBlockContentType(t *testing.T) {
 	}
 }
 
+func TestPublishBlindedBlocksPreDeneb(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			_, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, version, log.Root(), true)
+			block := blocks[1]
+			blinded, err := block.Blinded()
+			require.NoError(t, err)
+			want, err := blinded.Block.HashSSZ()
+			require.NoError(t, err)
+			payload, err := json.Marshal(block.Block.Body.ExecutionPayload)
+			require.NoError(t, err)
+			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/eth/v1/builder/status" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(builder.BlindedBlockResponse{Version: version.String(), Data: payload}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer relay.Close()
+			h.builderClient = builder.NewBlockBuilderClientWithPolicy(relay.URL, h.beaconChainCfg, builder.BuilderTargetPolicy{})
+			service := network_services_mock.NewMockBlockService(gomock.NewController(t))
+			service.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
+				root, err := got.Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, root)
+				return nil
+			})
+			service.EXPECT().CommitGossipReservation(gomock.Any())
+			service.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
+			h.blockService = service
+
+			body, err := json.Marshal(blinded)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", version.String())
+			resp, err := h.publishBlindedBlocks(req, 2)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+		})
+	}
+}
+
 func TestPublishBlindedBlocksAcceptsEmptyFuluBuilderResponse(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	builderClient := builder_mock.NewMockBuilderClient(ctrl)
@@ -5206,36 +5251,38 @@ func newGloasProductionHandler(t *testing.T, fixture *gloasBidSelectionFixture, 
 }
 
 func TestPostEthV4ValidatorBlockKeepsSelfBuildEnvelopeByBlockRoot(t *testing.T) {
-	fixture := newGloasBidSelectionFixture(t, gloasBidSelectionOptions{slotOffset: 1})
-	handler, _ := newGloasProductionHandler(t, &fixture, 2, big.NewInt(1))
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newGloasBidSelectionFixture(t, gloasBidSelectionOptions{slotOffset: 1})
+		handler, _ := newGloasProductionHandler(t, &fixture, 2, big.NewInt(1))
 
-	produce := func() *cltypes.BeaconBlock {
-		request := postV4BlockRequest(t.Context(), fixture.block.Slot, false, "&graffiti=0x01", v4RequestBody(0, 100))
-		response, err := handler.PostEthV4ValidatorBlock(httptest.NewRecorder(), request)
+		produce := func() *cltypes.BeaconBlock {
+			request := postV4BlockRequest(t.Context(), fixture.block.Slot, false, "&graffiti=0x01", v4RequestBody(0, 100))
+			response, err := handler.PostEthV4ValidatorBlock(httptest.NewRecorder(), request)
+			require.NoError(t, err)
+			producedBlock, ok := response.Data.(*cltypes.BeaconBlock)
+			require.True(t, ok)
+			return producedBlock
+		}
+
+		selfBuiltBlock := produce()
+		require.Equal(t, uint64(clparams.BuilderIndexSelfBuild), selfBuiltBlock.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+		// Exercises the graffiti wiring end-to-end (graffitiFromHex, requestGraffiti,
+		// combinedGraffiti), not just those functions directly: the request's graffiti=0x01
+		// combines with the (EL-unavailable) consensus-only identification segment.
+		clCommit := graffitiCommitPrefix(dbversion.GitCommit)
+		require.Equal(t, graffitiFromString(caplinClientCode+clCommit+" \x01"), selfBuiltBlock.Body.Graffiti)
+		selfBuiltRoot, err := selfBuiltBlock.HashSSZ()
 		require.NoError(t, err)
-		producedBlock, ok := response.Data.(*cltypes.BeaconBlock)
-		require.True(t, ok)
-		return producedBlock
-	}
+		key := selfBuildEnvelopeKey{Slot: fixture.block.Slot, BeaconBlockRoot: common.Hash(selfBuiltRoot)}
+		_, found := handler.selfBuildEnvelopes.Get(key)
+		require.True(t, found)
 
-	selfBuiltBlock := produce()
-	require.Equal(t, uint64(clparams.BuilderIndexSelfBuild), selfBuiltBlock.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
-	// Exercises the graffiti wiring end-to-end (graffitiFromHex, requestGraffiti,
-	// combinedGraffiti), not just those functions directly: the request's graffiti=0x01
-	// combines with the (EL-unavailable) consensus-only identification segment.
-	clCommit := graffitiCommitPrefix(dbversion.GitCommit)
-	require.Equal(t, graffitiFromString(caplinClientCode+clCommit+" \x01"), selfBuiltBlock.Body.Graffiti)
-	selfBuiltRoot, err := selfBuiltBlock.HashSSZ()
-	require.NoError(t, err)
-	key := selfBuildEnvelopeKey{Slot: fixture.block.Slot, BeaconBlockRoot: common.Hash(selfBuiltRoot)}
-	_, found := handler.selfBuildEnvelopes.Get(key)
-	require.True(t, found)
-
-	handler.epbsPool.StoreHighestBid(fixture.bidKey, fixture.externalBid)
-	externalBlock := produce()
-	require.Equal(t, fixture.externalBid.Message.BuilderIndex, externalBlock.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
-	_, found = handler.selfBuildEnvelopes.Get(key)
-	require.True(t, found)
+		handler.epbsPool.StoreHighestBid(fixture.bidKey, fixture.externalBid)
+		externalBlock := produce()
+		require.Equal(t, fixture.externalBid.Message.BuilderIndex, externalBlock.Body.SignedExecutionPayloadBid.Message.BuilderIndex)
+		_, found = handler.selfBuildEnvelopes.Get(key)
+		require.True(t, found)
+	})
 }
 
 // produceAcrossAHeadChange runs PostEthV4ValidatorBlock while the head changes during the wait for
@@ -5353,14 +5400,16 @@ func produceAcrossAHeadChange(t *testing.T, publish, cancel bool) (*beaconhttp.B
 // The head changes while production waits for the parked envelope of the old head: production is
 // retried once the new head's state is published, and the block builds on the new head.
 func TestGetEthV3ValidatorBlockRetriesOnTheNewHeadAfterAHeadChange(t *testing.T) {
-	logs := captureAllProductionLogs(t)
-	response, err, newRoot := produceAcrossAHeadChange(t, true, false)
-	require.NoError(t, err)
-	producedBlock, ok := response.Data.(*cltypes.BeaconBlock)
-	require.True(t, ok)
-	require.Equal(t, newRoot, producedBlock.ParentRoot)
-	require.Equal(t, 1, strings.Count(logs(), "retrying on the new head"))
-	require.Zero(t, headChangeWarnings(logs()))
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureAllProductionLogs(t)
+		response, err, newRoot := produceAcrossAHeadChange(t, true, false)
+		require.NoError(t, err)
+		producedBlock, ok := response.Data.(*cltypes.BeaconBlock)
+		require.True(t, ok)
+		require.Equal(t, newRoot, producedBlock.ParentRoot)
+		require.Equal(t, 1, strings.Count(logs(), "retrying on the new head"))
+		require.Zero(t, headChangeWarnings(logs()))
+	})
 }
 
 func headChangeWarnings(logs string) int {
