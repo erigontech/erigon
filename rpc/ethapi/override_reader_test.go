@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
@@ -64,6 +65,7 @@ func TestOverrideReader(t *testing.T) {
 	balance := (*hexutil.U256)(uint256.NewInt(5))
 	code := hexutil.Bytes{0x60, 0x00}
 	moveTo := common.HexToAddress("0xbb")
+	zeroNonce, zeroBalance, noCode := hexutil.Uint64(0), new(hexutil.U256), hexutil.Bytes{}
 
 	tests := []struct {
 		name         string
@@ -75,6 +77,7 @@ func TestOverrideReader(t *testing.T) {
 		wantListed   uint64
 		wantUnlisted uint64
 		wantCode     []byte
+		eip161       bool
 	}{
 		{
 			name: "full state hides unlisted slots", base: &baseAccount, override: Account{State: &overrideSlots},
@@ -100,11 +103,25 @@ func TestOverrideReader(t *testing.T) {
 			name: "precompile move only, absent base account", override: Account{MovePrecompileTo: &moveTo},
 			wantListed: 1, wantUnlisted: 2, wantCode: []byte{0xfe},
 		},
+		{
+			name: "emptied account is removed with its storage", base: &baseAccount, eip161: true,
+			override: Account{Nonce: &zeroNonce, Balance: &zeroBalance, Code: &noCode}, wantCode: []byte{},
+		},
+		{
+			name: "emptied account with a non-zero slot is kept", base: &baseAccount, eip161: true,
+			override:   Account{Nonce: &zeroNonce, Balance: &zeroBalance, Code: &noCode, StateDiff: &overrideSlots},
+			wantExists: true, wantListed: 9, wantUnlisted: 2, wantCode: []byte{},
+		},
+		{
+			name: "emptied account before EIP-161 is kept", base: &baseAccount,
+			override:   Account{Nonce: &zeroNonce, Balance: &zeroBalance, Code: &noCode},
+			wantExists: true, wantListed: 1, wantUnlisted: 2, wantCode: []byte{},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			base := &overrideTestBase{account: tt.base, storage: baseStorage, code: []byte{0xfe}}
-			r, err := NewOverrideReader(base, &StateOverrides{addr: tt.override})
+			r, err := NewOverrideReader(base, &StateOverrides{addr: tt.override}, &chain.Rules{IsSpuriousDragon: tt.eip161})
 			require.NoError(t, err)
 
 			exists, err := r.HasAccount(addr.Value())
@@ -128,11 +145,11 @@ func TestOverrideReader(t *testing.T) {
 			if tt.wantCode == nil {
 				tt.wantCode = []byte{0xfe}
 			}
-			require.Equal(t, tt.wantCode, gotCode)
+			require.Equal(t, string(tt.wantCode), string(gotCode))
 		})
 	}
 
-	_, err := NewOverrideReader(&overrideTestBase{}, &StateOverrides{addr: {State: &overrideSlots, StateDiff: &overrideSlots}})
+	_, err := NewOverrideReader(&overrideTestBase{}, &StateOverrides{addr: {State: &overrideSlots, StateDiff: &overrideSlots}}, &chain.Rules{})
 	require.ErrorContains(t, err, "has both 'state' and 'stateDiff'")
 	var rpcErr *rpc.InvalidParamsError
 	require.ErrorAs(t, err, &rpcErr)
