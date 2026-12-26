@@ -31,6 +31,7 @@ import (
 	"math/big"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1077,7 +1078,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 	f.Add([]byte{2}, []byte{3}, []byte{})
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
-		if len(base) > 1024 || len(exp) > 512 || len(mod) > 1024 {
+		if len(base) > 1024 || len(exp) > 1024 || len(mod) > 1024 {
 			return
 		}
 		got, err := p.Run(modExpInput(base, exp, mod))
@@ -1089,6 +1090,26 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.True(t, bytes.Equal(want, got), "base %x exp %x mod %x: want %x got %x", base, exp, mod, want, got)
 	})
+}
+
+func TestLargeModExpPrefersBigInt(t *testing.T) {
+	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
+	pow2 := append([]byte{0x80}, make([]byte, 511)...)
+	amd64 := runtime.GOARCH == "amd64"
+	for _, tc := range []struct {
+		name     string
+		exp, mod []byte
+		want     bool
+	}{
+		{"odd 512-byte modulus, 16-byte exponent", full(16, 0x9b), full(512, 0xc5), amd64},
+		{"padded odd modulus", append([]byte{0}, full(16, 0x9b)...), append(full(8, 0), full(512, 0xc5)...), amd64},
+		{"even modulus", full(16, 0x9b), full(512, 0xc4), false},
+		{"power-of-two modulus", full(512, 0xff), pow2, false},
+		{"511-byte modulus", full(16, 0x9b), full(511, 0xc5), false},
+		{"15-byte exponent", full(15, 0x9b), full(512, 0xc5), false},
+	} {
+		require.Equal(t, tc.want, largeModExpPrefersBigInt(tc.exp, tc.mod), tc.name)
+	}
 }
 
 // Writers whose keys share one slot replace each other's results while they read them back: a hit
