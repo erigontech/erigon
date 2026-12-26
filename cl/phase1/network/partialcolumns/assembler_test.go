@@ -754,12 +754,23 @@ func TestAssemblerSharesSlotDuringSourceChecks(t *testing.T) {
 		synctest.Wait()
 		h.send("bad", badCell(2, 0))
 		h.send("good", testCell(3, 0))
-		h.hold <- struct{}{}
-		synctest.Wait()
-		other := common.Hash{2}
-		h.addBlock(testBlock(other, 11, 1, 9))
-		require.NoError(t, h.addCells("a", other, testCells(9, 1)))
-		synctest.Wait()
+		finishCall := func() {
+			h.hold <- struct{}{}
+			synctest.Wait()
+		}
+		sendOther := func(column uint64) {
+			root := common.Hash{byte(column)}
+			h.addBlock(testBlock(root, 11, 1, column))
+			require.NoError(t, h.addCells("a", root, testCells(column, 1)))
+			synctest.Wait()
+		}
+		finishCall()
+		sendOther(8)
+		require.Len(t, h.batchSizes(), 2, "the other block waits for the call")
+		finishCall()
+		finishCall()
+		sendOther(9)
+		require.Len(t, h.batchSizes(), 4, "the other block waits for the call")
 		close(h.hold)
 		synctest.Wait()
 
@@ -771,9 +782,37 @@ func TestAssemblerSharesSlotDuringSourceChecks(t *testing.T) {
 			}
 			columns = append(columns, indices)
 		}
-		require.Equal(t, [][]uint64{{1}, {2, 3}, {9}, {2}, {3}}, columns, "the other block does not wait for the check of each source")
+		require.Equal(t, [][]uint64{{1}, {2, 3}, {8}, {2}, {9}, {3}}, columns, "but not for the check of each source")
 		require.Equal(t, []string{"bad/2"}, h.rejectedSources())
 		h.requireIdle()
+	})
+}
+
+func TestAssemblerDoesNotWaitForSlotWithoutBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.verifySlots = make(chan struct{}, 1)
+		h.hold = make(chan struct{})
+		h.start(1, 1, 2, 3)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		h.send("good", testCell(2, 0))
+		h.send("bad", badCell(3, 0))
+		h.setBudget(2 + verifyCallCost + 1 + verifyCallCost)
+		h.hold <- struct{}{}
+		synctest.Wait()
+		h.hold <- struct{}{}
+		synctest.Wait()
+		other := common.Hash{2}
+		h.addBlock(testBlock(other, 11, 1, 1))
+		require.NoError(t, h.addCells("a", other, testCells(1, 1)))
+		synctest.Wait()
+		h.hold <- struct{}{}
+		synctest.Wait()
+
+		require.Equal(t, []int{1, 2, 1, 1}, h.batchSizes(), "the other block uses the slot")
+		require.Equal(t, [][]uint64{{1}, {2}}, h.completedCalls())
+		close(h.hold)
 	})
 }
 
@@ -1019,6 +1058,7 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 				close(h.hold)
 				synctest.Wait()
 				require.Equal(t, []int{1}, h.batchSizes())
+				require.Empty(t, h.verifySlots)
 			})
 		}
 	})

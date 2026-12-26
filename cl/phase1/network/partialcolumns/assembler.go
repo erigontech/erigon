@@ -442,14 +442,18 @@ func (a *assembler) verifyQueue(b *block) {
 	}
 }
 
-// takeSlot waits until a KZG call can start. It returns false if the block is dropped first.
+// takeSlot waits until a KZG call can start. It returns false if the block is dropped.
 func (a *assembler) takeSlot(b *block) bool {
 	select {
 	case a.verifySlots <- struct{}{}:
-		return true
 	case <-b.ctx.Done():
 		return false
 	}
+	if b.ctx.Err() != nil {
+		<-a.verifySlots
+		return false
+	}
+	return true
 }
 
 // nextBatch takes the oldest copy of the next cells off the queue, as one message for each source. Other copies stay
@@ -458,7 +462,7 @@ func (a *assembler) nextBatch(b *block) (batch []*message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	limit := b.batchLimit()
-	if limit <= 0 || b.ctx.Err() != nil {
+	if limit <= 0 {
 		b.clearQueue()
 	}
 
@@ -508,27 +512,27 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		return nil, batch
 	}
 	for _, m := range batch {
+		if !a.spend(b, len(m.cells)+verifyCallCost) {
+			continue
+		}
 		if !a.takeSlot(b) {
 			break
 		}
-		if a.spend(b, len(m.cells)+verifyCallCost) {
-			if a.verify(m.cells, b.commitments) == nil {
-				valid = append(valid, m)
-			} else {
-				invalid = append(invalid, m)
-			}
+		if a.verify(m.cells, b.commitments) == nil {
+			valid = append(valid, m)
+		} else {
+			invalid = append(invalid, m)
 		}
 		<-a.verifySlots
 	}
 	return valid, invalid
 }
 
-// spend takes the cost off the block's budget. It returns false if the budget is too small or the result is no longer
-// needed.
+// spend takes the cost off the block's budget. It returns false if the budget is too small.
 func (a *assembler) spend(b *block, cost int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if b.ctx.Err() != nil || b.budget < cost {
+	if b.budget < cost {
 		return false
 	}
 	b.budget -= cost
