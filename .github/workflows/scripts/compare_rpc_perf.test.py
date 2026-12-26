@@ -639,6 +639,13 @@ def rep_node(cpu_percent, rss_gib=1.0, anon_gib=0.5, **kwargs):
                      "rssAnonMaxBytes": int(anon_gib * 2**30), "rssFileMaxBytes": int((rss_gib - anon_gib) * 2**30)}}
 
 
+def rep_node_total_rss(cpu_percent, rss_gib):
+    """A repetition of an older runner, that reports the total RSS without its parts."""
+    r = rep_node(cpu_percent, rss_gib)
+    del r["node"]["rssAnonMaxBytes"], r["node"]["rssFileMaxBytes"]
+    return r
+
+
 def write_cpu(root, client, label, steps):
     write_result(root, client, label, [{"qps": q, "testRepetitions": reps} for q, reps in steps.items()])
 
@@ -730,6 +737,29 @@ with tempfile.TemporaryDirectory() as tmp:
     code, out = run_main(["--results-dir", tmp])
     check("main prints the memory table after the CPU table and before the details",
           code == 0 and out.find("CPU of the client") < out.find("Memory of the client") < out.find("<details>"), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_cpu(tmp, "erigon", "eth_call", {"1": [rep_node_total_rss(50, 4)]})
+    write_cpu(tmp, "geth", "eth_call", {"1": [rep_node_total_rss(100, 6)]})
+    code, out = run_main(["--results-dir", tmp])
+    check("reports with only the total RSS keep the CPU table and the max RSS, with no memory table",
+          code == 0 and "CPU of the client" in out and "Memory of the client" not in out
+          and "RSS             4.0    6.0" in out and "anonymous         -      -" in out
+          and "mapped files      -      -" in out, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_cpu(tmp, "erigon", "eth_call", {"1": [rep_node(50, 4, 1), rep_node_total_rss(50, 5)]})
+    write_cpu(tmp, "geth", "eth_call", {"1": [rep_node_total_rss(100, 6)]})
+    write_cpu(tmp, "reth", "eth_call", {"1": [rep_node(100, 7, 2)]})
+    code, out = run_main(["--results-dir", tmp])
+    check("main renders old and new reports together", code == 0 and "<details>" in out, out)
+    md = mod.render_memory(mod.load_results(tmp))
+    row = overview_row(md, "eth_call", "1")
+    check("a client without the anonymous RSS is not compared on the memory",
+          row == ["eth_call", "1", "1.0*", "-", "2.0", "-50%", "reth", "🟢🟢"], row)
+    check("each max is over the repetitions that have it",
+          "RSS             5.0    6.0    7.0" in md and "anonymous       1.0      -    2.0" in md
+          and "mapped files    3.0      -    5.0" in md, md)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

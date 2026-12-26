@@ -91,9 +91,10 @@ def add_resources(stats, nodes):
     cpu = [100 * n["cpuSeconds"] / n["seconds"] for n in nodes if n["seconds"] > 0]
     if cpu:
         stats["cpu"] = statistics.median(cpu)
-    if nodes:
-        for key, field in (("rss", "rssMaxBytes"), ("anon", "rssAnonMaxBytes"), ("file", "rssFileMaxBytes")):
-            stats[key] = max(n[field] for n in nodes) / 2**30
+    for key, field in (("rss", "rssMaxBytes"), ("anon", "rssAnonMaxBytes"), ("file", "rssFileMaxBytes")):
+        values = [n[field] for n in nodes if field in n]
+        if values:
+            stats[key] = max(values) / 2**30
 
 
 def load_patterns(root):
