@@ -179,6 +179,7 @@ type Fetch struct {
 	retriesOutstanding       map[fetchPeer][]retrySlot // the retries a peer has not answered, oldest first
 	lastRetryID              uint64
 	lastReplayPrune          time.Time
+	connected                map[fetchPeer]struct{} // current peer stream membership, including idle peers
 	owners                   map[fetchPeer]*requestOwner
 	alternatesOf             map[fetchPeer]int              // hashes each peer waits on as an alternate
 	disconnected             map[fetchPeer]disconnectedPeer // suppress alternates, not requests for new hashes
@@ -224,6 +225,7 @@ func NewFetch(
 		requested:            requested,
 		retriesOutstanding:   map[fetchPeer][]retrySlot{},
 		lastRetryID:          initialRequestID,
+		connected:            make(map[fetchPeer]struct{}),
 		owners:               make(map[fetchPeer]*requestOwner),
 		alternatesOf:         map[fetchPeer]int{},
 		disconnected:         map[fetchPeer]disconnectedPeer{},
@@ -1559,6 +1561,7 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		peer := fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}
+		f.connected[peer] = struct{}{}
 		f.replayAnnouncers(peer)
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
@@ -1605,6 +1608,7 @@ func (f *Fetch) dropAlternateLocked(peer fetchPeer) {
 	now := f.pruneDisconnected()
 	f.takeDisconnected(peer)
 	f.disconnected[peer] = disconnectedPeer{at: now}
+	delete(f.connected, peer)
 	delete(f.owners, peer)
 	delete(f.retriesOutstanding, peer)
 	count := f.alternatesOf[peer]
@@ -1621,6 +1625,14 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 	awaitReplay := func(peer fetchPeer) {
 		if _, known := f.disconnected[peer]; !known {
 			f.disconnected[peer] = disconnectedPeer{at: now}
+		}
+	}
+	// A buffered announcement may be an idle peer's first request.
+	// Treat it as unconfirmed until the new stream reports Connect.
+	for peer := range f.connected {
+		if peer.sentry == sentry {
+			awaitReplay(peer)
+			delete(f.connected, peer)
 		}
 	}
 	for peer := range f.owners {

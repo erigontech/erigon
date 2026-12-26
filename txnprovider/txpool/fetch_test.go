@@ -3717,3 +3717,27 @@ func TestPeerReplayReclaimsExpiredQuotaWithoutPeerEvents(t *testing.T) {
 	require.Zero(t, a.fetch.replayAnnouncements)
 	require.Len(t, a.requestedFrom, 1)
 }
+
+func TestPeerStreamRestartWithIdlePeer(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	other := newAnnounceFetchTest(t).sentryClient
+	id, hash := [64]byte{1}, [32]byte{1}
+	event := func(client sentryproto.SentryClient, kind sentryproto.PeerEvent_PeerEventId) {
+		require.NoError(t, a.fetch.handleNewPeer(client, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: kind}))
+	}
+	event(a.sentryClient, sentryproto.PeerEvent_Connect)
+	event(other, sentryproto.PeerEvent_Connect)
+	// No request, retry or alternate references this peer when the stream ends.
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	require.Contains(t, a.fetch.connected, fetchPeer{other, id})
+	require.NotContains(t, a.fetch.disconnected, fetchPeer{other, id})
+	require.NotContains(t, a.fetch.connected, fetchPeer{a.sentryClient, id})
+	a.announce(t, id, hash)
+	a.announce(t, id, hash)
+	event(a.sentryClient, sentryproto.PeerEvent_Connect)
+	a.timeoutSweep()
+	require.Equal(t, [][64]byte{id, id}, a.requestedFrom)
+	event(a.sentryClient, sentryproto.PeerEvent_Disconnect)
+	event(other, sentryproto.PeerEvent_Disconnect)
+	require.Empty(t, a.fetch.connected)
+}
