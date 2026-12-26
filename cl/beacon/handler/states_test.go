@@ -1300,7 +1300,7 @@ func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
 		lookahead.Set(i, uint64(i)*17+1)
 	}
 	lookahead.Set(0, math.MaxUint64)
-	fcu.ProposerLookaheadVal = lookahead
+	fcu.ProposerLookaheadVal = map[common.Hash]solid.Uint64VectorSSZ{headRoot: lookahead}
 
 	code, _, body := doProposerLookahead(t, server, "head", "")
 	require.Equal(t, http.StatusBadRequest, code, string(body))
@@ -1328,7 +1328,7 @@ func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
 // A state that left the fork-choice cache is served from the epoch data stored under the
 // epoch's start slot. States before Fulu have no proposer lookahead.
 func TestGetStateProposerLookaheadHistorical(t *testing.T) {
-	db, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	cfg := handler.beaconChainCfg
 	epoch := postState.Slot() / cfg.SlotsPerEpoch
 	require.NotZero(t, epoch%cfg.SlotsPerEpoch, "the epoch must not also be an epoch-start slot")
@@ -1344,7 +1344,9 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 		lookahead.Set(i, uint64(i))
 	}
 	// Every raw state carries a zero-filled lookahead, so a cached pre-Fulu state is still refused.
-	fcu.ProposerLookaheadVal = lookahead
+	blockRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.ProposerLookaheadVal = map[common.Hash]solid.Uint64VectorSSZ{blockRoot: lookahead}
 	code, _, _ := doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusBadRequest, code)
 	fcu.ProposerLookaheadVal = nil
@@ -1368,8 +1370,14 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 
 	// The row belongs to the canonical chain; a side-branch state must not be served from it.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return beacon_indicies.MarkRootCanonical(tx, postState.Slot(), common.Hash{1}) }))
+	fcu.ProposerLookaheadVal = map[common.Hash]solid.Uint64VectorSSZ{{1}: lookahead}
 	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
+
+	sideLookahead := solid.NewUint64VectorSSZ(lookahead.Length())
+	sideLookahead.Set(0, 7)
+	fcu.ProposerLookaheadVal[blockRoot] = sideLookahead
+	requireProposerLookaheadJSONAndSSZ(t, server, stateID, false, false, sideLookahead)
 }
 
 // The row of the first Fulu epoch has no lookahead, so the handler takes it from the reconstructed state.
