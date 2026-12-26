@@ -18,7 +18,6 @@ package fork_graph
 
 import (
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -199,7 +198,7 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 }
 
 func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
-	for _, verdict := range []string{"none", "before the failure", "after the failure", "during the retry"} {
+	for _, verdict := range []string{"none", "before the failure", "after the failure"} {
 		t.Run("payload verdict "+verdict, func(t *testing.T) {
 			blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 			blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
@@ -228,25 +227,38 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 				graph.MarkHeaderAsInvalid(rootC)
 			}
 
-			var imported atomic.Bool
-			var marks sync.WaitGroup
-			if verdict == "during the retry" {
-				marks.Go(func() {
-					for done := false; !done; {
-						done = imported.Load()
-						graph.MarkHeaderAsInvalid(rootC)
-					}
-				})
-			}
 			_, status, err = graph.AddChainSegment(blockC, true)
-			imported.Store(true)
-			marks.Wait()
 			require.NoError(t, err)
 			require.Equal(t, Success, status)
 			require.False(t, graph.FailedStateTransition(rootC))
 			require.Equal(t, verdict != "none", graph.IsBlockInvalid(rootC))
 			require.Equal(t, verdict != "none", graph.IsPayloadProcessed(rootC))
 		})
+	}
+}
+
+func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
+	disk := &forkGraphDisk{}
+	root := common.Hash{1}
+	markFailed := func() { disk.markFailedTransition(root, 1) }
+	clearFailed := func() { disk.clearFailedTransition(root) }
+	withVerdict := func(update func()) {
+		var wg sync.WaitGroup
+		wg.Go(update)
+		wg.Go(func() { disk.MarkHeaderAsInvalid(root) })
+		wg.Wait()
+	}
+	for range 10_000 {
+		withVerdict(markFailed)
+		require.True(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
+
+		markFailed()
+		withVerdict(clearFailed)
+		require.False(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
 	}
 }
 
