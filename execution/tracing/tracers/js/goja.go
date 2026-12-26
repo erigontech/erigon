@@ -168,7 +168,7 @@ type jsTracer struct {
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
 // SSTORE, after the access is paid and before a write changes the slot.
 // codeChange(addr, prevCode, db, ctx) receives byte buffers for an account and the code it
-// had before a change, after the change is made.
+// had before a change, before the change is made.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c

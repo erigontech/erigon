@@ -123,8 +123,7 @@
 		if (ctx.from === undefined) {
 			return;
 		}
-		var acc = toHex(addr);
-		if (acc === toHex(ctx.from) && this.senderCode === undefined && (this.prestate === null || this.prestate[acc] === undefined)) {
+		if (toHex(addr) === toHex(ctx.from) && this.senderCode === undefined) {
 			this.senderCode = toHex(prevCode);
 		}
 	},
