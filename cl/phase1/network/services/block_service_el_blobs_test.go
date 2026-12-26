@@ -907,13 +907,7 @@ func TestGossipGloasBlockIsStoredByRetryAfterForkChoiceFailure(t *testing.T) {
 
 	require.NoError(t, job.lastAttempt.err)
 	require.Equal(t, int32(2), f.processing.calls.Load())
-	require.NoError(t, f.service.db.View(t.Context(), func(tx kv.Tx) error {
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, f.root)
-		require.NoError(t, err)
-		require.NotNil(t, slot)
-		require.Equal(t, f.child.Block.Slot, *slot)
-		return nil
-	}))
+	require.True(t, blockPersisted(t, f.service, f.root))
 	_, queued := f.service.blocksScheduledForLaterExecution.Load([32]byte(f.root))
 	require.False(t, queued)
 }
