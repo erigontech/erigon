@@ -102,7 +102,8 @@ type incompleteBlock struct {
 	payloadUnresolved bool
 	// retry marks a slot from the retry list: retries visit scattered slots in their own order, so they do not count
 	// toward an endpoint's window, which assumes the scan's descending order.
-	retry bool
+	retry        bool
+	endpointOnly bool
 }
 
 // rootedColumnBlock supplies the canonical root to the PeerDAS column request, which otherwise
@@ -752,7 +753,8 @@ func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor, fuluRetentionF
 			b.resolveRetrySlot(slot)
 			continue
 		}
-		if b.outsideFuluRetention(block, slot, fuluRetentionFloor) {
+		item.endpointOnly = b.outsideFuluRetention(block, slot, fuluRetentionFloor)
+		if item.endpointOnly && len(b.endpoints) == 0 {
 			b.resolveRetrySlot(slot)
 			continue
 		}
@@ -1182,7 +1184,8 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 			break
 		}
 		slot := currentSlot - visited
-		if b.outsideFuluRetention(block, slot, fuluRetentionFloor) {
+		endpointOnly := b.outsideFuluRetention(block, slot, fuluRetentionFloor)
+		if endpointOnly && len(b.endpoints) == 0 {
 			continue
 		}
 		// The canonical root from the index, never block.Block.HashSSZ():
@@ -1226,7 +1229,7 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 				continue
 			}
 		}
-		batch = append(batch, incompleteBlock{block: block, root: blockRoot, payloadUnresolved: payloadUnresolved})
+		batch = append(batch, incompleteBlock{block: block, root: blockRoot, payloadUnresolved: payloadUnresolved, endpointOnly: endpointOnly})
 	}
 	return batch, visited, nil
 }
@@ -1503,6 +1506,7 @@ func (b *denebRecoveryBatch) remaining() *solid.ListSSZ[*cltypes.BlobIdentifier]
 // timeout bounds the attempt so unavailable historical columns cannot block the
 // backfill indefinitely.
 func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []incompleteBlock) bool {
+	completeBatch := true
 	candidates := make([]incompleteBlock, 0, len(blocks))
 	for i, item := range blocks {
 		block, blockRoot := item.block, item.root
@@ -1523,12 +1527,15 @@ func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []incompleteBlock) boo
 			b.logger.Warn("[BlobHistoryDownloader] Failed to read stored blobs", "err", err, "slot", block.GetSlot())
 			return false
 		}
-		if !complete {
+		if !complete && item.endpointOnly {
+			b.addRetrySlot(block.GetSlot())
+			completeBatch = false
+		} else if !complete {
 			candidates = append(candidates, item)
 		}
 	}
 	if len(candidates) == 0 {
-		return true
+		return completeBatch
 	}
 	if !b.peersAvailable() {
 		b.addRetryBlocks(candidates)
@@ -1548,7 +1555,6 @@ func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []incompleteBlock) boo
 		return false
 	}
 
-	completeBatch := true
 	for _, item := range candidates {
 		stored, complete, err := b.waitForStoredBlobSidecars(ctx, item.block, item.root)
 		if err != nil && ctx.Err() != nil && b.ctx.Err() == nil {
