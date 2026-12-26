@@ -73,6 +73,36 @@ func TestBlockRetireUsesRetireToBlock(t *testing.T) {
 	require.False(t, can)
 }
 
+func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 200_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 165_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	txns := signTxns(t, 200)
+	for from := uint64(100_000); from < 200_000; from += 1_000 {
+		base := (from - 100_000) / 1_000 * 2
+		createTestTxnSegment(t, from, from+1_000, d, version.V1_0, base, txns[base:base+2], logger)
+		if from >= 165_000 {
+			createTestBodySegment(t, from, from+1_000, d, version.V1_0, base, map[uint64]uint32{from: 2}, logger)
+		}
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	for range 3 {
+		ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+		require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	}
+	v := s.View()
+	defer v.Close()
+	require.Len(t, v.Txs(), 74)
+	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path)
+}
+
 func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
@@ -97,6 +127,17 @@ func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	before := snapshots.View()
+	defer before.Close()
+	for range 5 {
+		merged, err := br.MergeBlocks(ctx, log.LvlInfo, dbservices.NoopSeederClient{})
+		require.NoError(t, err)
+		require.False(t, merged)
+	}
+	after := snapshots.View()
+	defer after.Close()
+	require.Equal(t, before.Generation(), after.Generation())
+
 	passes := 0
 	require.NoError(t, br.BuildFiles(ctx, 0, 0, log.LvlInfo, dbservices.NoopSeederClient{}, func() error {
 		passes++

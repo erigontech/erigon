@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -112,14 +113,22 @@ func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range) (out
 	for from := r.From(); from+step <= r.To(); from += step {
 		sub := NewRange(from, from+step)
 		tiled, unmerged := true, false
+		var missingBodies, hasTransactions bool
 		for _, t := range snapTypes {
 			files := m.filesByRangeOfType(v, sub.From(), sub.To(), t)
+			missingBodies = missingBodies || t.Enum() == snaptype2.Enums.Bodies && len(files) == 0
+			hasTransactions = hasTransactions || t.Enum() == snaptype2.Enums.Transactions && len(files) > 0
+			if len(files) == 0 && t.Enum() != v.s.baseSegType.Enum() {
+				continue
+			}
 			tiled = tiled && tilesRange(files, sub)
 			unmerged = unmerged || len(files) > 1
 		}
 		switch {
 		case !tiled:
 			out = append(out, m.smallerRanges(v, snapTypes, sub)...)
+		case missingBodies && hasTransactions && v.s.IndexBuilder(snaptype2.Transactions) == nil:
+			continue
 		case unmerged:
 			out = append(out, sub)
 		}
@@ -278,6 +287,7 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapshots *BaseRoSnap
 		}
 	}()
 
+	merged := 0
 	for _, r := range mergeRanges {
 		mergedFileNames = mergedFileNames[:0]
 		in = make(map[snaptype.Enum][]*DirtySegment)
@@ -412,9 +422,12 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapshots *BaseRoSnap
 			}
 		}
 		m.integrateMergedDirtyFiles(snapshots, in, out)
+		merged++
 		in = nil
 	}
-	m.logger.Log(m.lvl, "[snapshots] Merge done", "ranges", len(mergeRanges), "from", mergeRanges[0].from, "to", mergeRanges[len(mergeRanges)-1].to)
+	if merged > 0 {
+		m.logger.Log(m.lvl, "[snapshots] Merge done", "ranges", merged, "from", mergeRanges[0].from, "to", mergeRanges[len(mergeRanges)-1].to)
+	}
 	return nil
 }
 

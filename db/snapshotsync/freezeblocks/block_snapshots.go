@@ -292,6 +292,9 @@ func (br *BlockRetire) MergeBlocks(
 	if err := merger.Merge(ctx, &snapshots.BaseRoSnapshots, snapshots.Types(), rangesToMerge, snapshots.Dir(), true /* doIndex */, onMerge, seeder.Delete); err != nil {
 		return false, err
 	}
+	if !merged {
+		return false, nil
+	}
 
 	// remove old garbage files
 	if err := snapshots.RemoveOverlaps(func(l []string) error {
