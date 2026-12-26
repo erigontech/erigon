@@ -178,7 +178,7 @@ func TestAttestationServicePQ(t *testing.T) {
 		require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 	})
-	t.Run("target epoch older than head previous epoch ignored", func(t *testing.T) {
+	t.Run("target epoch older than head previous epoch ignored unless the block failed validation", func(t *testing.T) {
 		service, _ := f.attestationService(t)
 		headCopy, err := f.headState.Copy()
 		require.NoError(t, err)
@@ -196,6 +196,12 @@ func TestAttestationServicePQ(t *testing.T) {
 		err = service.ProcessMessage(t.Context(), &zero, att)
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorContains(t, err, "older than head state's previous epoch")
+
+		delete(f.fc.Headers, f.data.BeaconBlockRoot)
+		f.fc.InvalidBlocks = map[common.Hash]struct{}{f.data.BeaconBlockRoot: {}}
+		err = service.ProcessMessage(t.Context(), &zero, att)
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.ErrorContains(t, err, "failed validation")
 	})
 }
 
