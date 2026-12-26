@@ -121,12 +121,16 @@ func elBackfillFinished(slot, elBlock, destinationSlot, destinationBlock uint64)
 }
 
 func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable bool) error {
+	withEnvelope := block.Version() >= clparams.GloasVersion && envelope != nil
+	if inSnapshots && !withEnvelope {
+		return nil
+	}
+	blockRoot, err := block.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
 	if !inSnapshots {
-		root, err := block.Block.HashSSZ()
-		if err != nil {
-			return err
-		}
-		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 		if err != nil {
 			return err
 		}
@@ -140,12 +144,8 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 			return err
 		}
 	}
-	if block.Version() < clparams.GloasVersion || envelope == nil {
+	if !withEnvelope {
 		return nil
-	}
-	blockRoot, err := block.Block.HashSSZ()
-	if err != nil {
-		return err
 	}
 	if !inSnapshots {
 		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
