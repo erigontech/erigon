@@ -445,7 +445,7 @@ func (api *BaseAPI) resolveCommittedBlockNumber(ctx context.Context, tx kv.Tx, b
 	return 0, fmt.Errorf("block %s is not available in the committed view", blockNrOrHash.String())
 }
 
-func (api *BaseAPI) logReader() dbservices.FullBlockReader {
+func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
 	if api.remoteBlocks {
 		return canonicalViewReader{api._blockReader}
 	}
@@ -456,7 +456,7 @@ func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, number
 	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
 		return err
 	}
-	canonicalHash, ok, err := api.logReader().CanonicalHash(ctx, tx, number)
+	canonicalHash, ok, err := api.viewReader().CanonicalHash(ctx, tx, number)
 	if err != nil {
 		return err
 	}

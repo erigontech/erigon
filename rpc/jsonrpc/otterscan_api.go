@@ -169,7 +169,7 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	engine := api.engine()
 
-	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.logReader(), nil, api._txNumReader, tx, int(txIndex))
+	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, int(txIndex))
 	if err != nil {
 		return nil, err
 	}

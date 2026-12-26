@@ -644,7 +644,7 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 
 func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
 	// The requested hash and the indexed state must belong to the same canonical view.
-	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, canonicalViewReader{api._blockReader})
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
@@ -1012,7 +1012,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	}
 	defer tx.Rollback()
 
-	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.logReader())
+	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
@@ -1070,7 +1070,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, errors.New("engine does not support full rules.Engine interface")
 	}
 	header := block.HeaderNoCopy()
-	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.logReader(), nil, api._txNumReader, tx, -1)
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.viewReader(), nil, api._txNumReader, tx, -1)
 	if err != nil {
 		return nil, err
 	}
