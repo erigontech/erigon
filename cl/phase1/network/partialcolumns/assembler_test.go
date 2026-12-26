@@ -744,6 +744,39 @@ func TestAssemblerLimitsParallelCalls(t *testing.T) {
 	})
 }
 
+func TestAssemblerSharesSlotDuringSourceChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.verifySlots = make(chan struct{}, 1)
+		h.hold = make(chan struct{})
+		h.start(1, 1, 2, 3)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		h.send("bad", badCell(2, 0))
+		h.send("good", testCell(3, 0))
+		h.hold <- struct{}{}
+		synctest.Wait()
+		other := common.Hash{2}
+		h.addBlock(testBlock(other, 11, 1, 9))
+		require.NoError(t, h.addCells("a", other, testCells(9, 1)))
+		synctest.Wait()
+		close(h.hold)
+		synctest.Wait()
+
+		var columns [][]uint64
+		for _, batch := range h.batches {
+			var indices []uint64
+			for _, c := range batch {
+				indices = append(indices, c.Column)
+			}
+			columns = append(columns, indices)
+		}
+		require.Equal(t, [][]uint64{{1}, {2, 3}, {9}, {2}, {3}}, columns, "the other block does not wait for the check of each source")
+		require.Equal(t, []string{"bad/2"}, h.rejectedSources())
+		h.requireIdle()
+	})
+}
+
 func TestAssemblerSplitsLargeBatches(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
@@ -912,12 +945,19 @@ func TestAssemblerSlowStorageKeepsOneDroppedBlock(t *testing.T) {
 			}
 			return nil
 		}
-		for i := range uint64(3 * maxBlocks) {
+		h.addBlock(testBlock(common.Hash{1}, 0, 1, 1, 2))
+		dropped := h.blocks[common.Hash{1}]
+		require.NoError(t, h.addCells("a", dropped.root, testCells(1, 1)))
+		synctest.Wait()
+		dropped.batches = batchIntervalAfter
+		require.NoError(t, h.addCells("a", dropped.root, testCells(2, 1)))
+		for i := uint64(1); i < 3*maxBlocks; i++ {
 			root := common.Hash{byte(i) + 1}
 			h.addBlock(testBlock(root, i, 1, 1))
 			require.NoError(t, h.addCells("a", root, testCells(1, 1)))
 			synctest.Wait()
 		}
+		require.Empty(t, dropped.columns[2].queued[0], "storage still holds the block, but not its queued cells")
 		close(storage)
 		synctest.Wait()
 		require.ElementsMatch(t, []uint64{0, 8, 9, 10, 11}, stored)

@@ -72,7 +72,7 @@ type blockInfo struct {
 	slot        uint64
 	version     clparams.StateVersion
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
-	columns     []uint64                               // without duplicates
+	columns     []uint64                               // without duplicates; the assembler keeps the slice
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -184,7 +184,6 @@ func (a *assembler) addBlock(info blockInfo) {
 		oldest.clearQueue()
 		delete(a.blocks, oldest.root)
 	}
-	info.columns = slices.Clone(info.columns)
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
 		blockInfo: info,
@@ -428,20 +427,28 @@ func (a *assembler) verifyQueue(b *block) {
 		if b.batches >= batchIntervalAfter && common.Sleep(b.ctx, batchInterval) != nil {
 			return
 		}
-		select {
-		case a.verifySlots <- struct{}{}:
-		case <-b.ctx.Done():
+		if !a.takeSlot(b) {
 			return
 		}
 		batch := a.nextBatch(b)
-		valid, invalid := a.verifyBatch(b, batch)
-		<-a.verifySlots
 		if len(batch) == 0 {
+			<-a.verifySlots
 			return
 		}
+		valid, invalid := a.verifyBatch(b, batch)
 		for _, r := range a.apply(b, valid, invalid) {
 			a.reject(r.source.id, b.root, r.column)
 		}
+	}
+}
+
+// takeSlot waits until a KZG call can start. It returns false if the block is dropped first.
+func (a *assembler) takeSlot(b *block) bool {
+	select {
+	case a.verifySlots <- struct{}{}:
+		return true
+	case <-b.ctx.Done():
+		return false
 	}
 }
 
@@ -485,30 +492,33 @@ func (a *assembler) nextBatch(b *block) (batch []*message) {
 }
 
 // verifyBatch splits the batch into the messages of valid and invalid sources. If the batch fails, it verifies each
-// source alone, as far as the block's budget allows.
+// source alone, as far as the block's budget allows. It gives back the slot after each KZG call, so that other blocks do
+// not wait for all of them.
 func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*message) {
-	if len(batch) == 0 {
-		return nil, nil
-	}
 	var cells []das.PartialCell
 	for _, m := range batch {
 		cells = append(cells, m.cells...)
 	}
-	if a.verify(cells, b.commitments) == nil {
+	err := a.verify(cells, b.commitments)
+	<-a.verifySlots
+	if err == nil {
 		return batch, nil
 	}
 	if len(batch) == 1 {
 		return nil, batch
 	}
 	for _, m := range batch {
-		if !a.spend(b, len(m.cells)+verifyCallCost) {
-			continue
+		if !a.takeSlot(b) {
+			break
 		}
-		if a.verify(m.cells, b.commitments) == nil {
-			valid = append(valid, m)
-		} else {
-			invalid = append(invalid, m)
+		if a.spend(b, len(m.cells)+verifyCallCost) {
+			if a.verify(m.cells, b.commitments) == nil {
+				valid = append(valid, m)
+			} else {
+				invalid = append(invalid, m)
+			}
 		}
+		<-a.verifySlots
 	}
 	return valid, invalid
 }
