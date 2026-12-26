@@ -516,8 +516,8 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	return false
 }
 
-// hasNoCellsBelow is hasNoCells limited to path cells of txs below txIdx; lifecycle and
-// address cells still count at any index.
+// hasNoCellsBelow is hasNoCells limited to cells of txs below txIdx: a tx reads only
+// the writes of lower txs.
 func (vm *VersionMap) hasNoCellsBelow(addr accounts.Address, path AccountPath, txIdx int) bool {
 	e := vm.load(addr)
 	if e == nil {
@@ -525,7 +525,8 @@ func (vm *VersionMap) hasNoCellsBelow(addr accounts.Address, path AccountPath, t
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if hasLifecycleCells(e) || e.Address != nil && e.Address.Len() > 0 {
+	if !noKeyBelow(e.SelfDestruct, txIdx) || !noKeyBelow(e.Incarnation, txIdx) ||
+		!noKeyBelow(e.CreateContract, txIdx) || !noKeyBelow(e.Address, txIdx) {
 		return false
 	}
 	switch path {
