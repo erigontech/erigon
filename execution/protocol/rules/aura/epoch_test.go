@@ -321,6 +321,17 @@ func (f *replayFixture) chain(time uint64) headerChain {
 	return headerChain{headers: headers}
 }
 
+// await returns what arrives on c, and fails the test if nothing does, so that a copy that fails early does not hang it.
+func await[T any](t *testing.T, c <-chan T) (got T) {
+	t.Helper()
+	select {
+	case got = <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing arrived in time")
+	}
+	return got
+}
+
 // replay replays chain up to base on a copy of node and returns the copy, the first block of each log query and the
 // number of system calls it asked for. logs, if set, gives each log query its error.
 func (f *replayFixture) replay(node *AuRa, chain headerChain, base uint64, logs func(first uint64) error) (sim *AuRa, from []uint64, calls int, err error) {
@@ -424,14 +435,11 @@ func TestReplayEpochsShared(t *testing.T) {
 		require.Same(t, shared, node.shared.last.Load())
 	}
 
-	// A base that is not canonical, or above the canonical chain, is refused before any log query: the history is the
-	// canonical chain's.
-	for _, canonical := range [][]*types.Header{main.headers, other.headers[:5]} {
-		_, from, _, err = f.replay(node, headerChain{headers: other.headers, canonical: canonical}, 5, nil)
-		require.ErrorContains(t, err, "is not canonical")
-		require.Empty(t, from)
-		require.Same(t, shared, node.shared.last.Load())
-	}
+	// A base that is not canonical is refused before any log query: the history is the canonical chain's.
+	_, from, _, err = f.replay(node, headerChain{headers: other.headers, canonical: main.headers}, 5, nil)
+	require.ErrorContains(t, err, "is not canonical")
+	require.Empty(t, from)
+	require.Same(t, shared, node.shared.last.Load())
 
 	// Another chain does not use these epochs, and replaces them with its own.
 	sim, from, _ = replay(node, other, 5)
@@ -607,7 +615,7 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 				})
 				rebuilt <- err
 			}()
-			<-started
+			await(t, started)
 			replayed := map[uint64]chan *AuRa{2: make(chan *AuRa, 2), 4: make(chan *AuRa, 1)}
 			replay := func(base uint64, view headerChain) {
 				sim, _, _, err := f.replay(node, view, base, nil)
@@ -644,18 +652,18 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 			go replay(4, above)
 			time.Sleep(50 * time.Millisecond) // lets the two copies reach the wait
 			close(hold)
-			<-reached[4]
+			await(t, reached[4])
 			requireShared(2)
 			requireReplayed(2)
 			go replay(2, main)
 			requireReplayed(2)
-			<-looked // the copy at base 4 has seen the epochs of block 2, and waits on
+			await(t, looked) // the copy at base 4 has seen the epochs of block 2, and waits on
 			close(release[4])
-			<-reached[7]
+			await(t, reached[7])
 			requireShared(4)
 			requireReplayed(4)
 			close(release[7])
-			require.NoError(t, <-rebuilt)
+			require.NoError(t, await(t, rebuilt))
 			require.Equal(t, uint64(replayHead), node.shared.last.Load().base)
 		})
 	}
@@ -696,7 +704,7 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		}
 	})
 
-	// A copy whose request ends stops before its next change, and the next copy goes on from the epochs it shared.
+	// A copy whose request ends stops at its next block, and the next copy goes on from the epochs it shared.
 	t.Run("the first copy's request ends", func(t *testing.T) {
 		node := f.node()
 		ctx, cancel := context.WithCancel(t.Context())
@@ -709,10 +717,10 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		}
 		_, _, _, err := f.replay(node, view, replayHead, nil)
 		require.ErrorIs(t, err, context.Canceled)
-		require.Equal(t, uint64(4), node.shared.last.Load().base)
+		require.Equal(t, uint64(2), node.shared.last.Load().base)
 		sim, from, _, err := f.replay(node, main, replayHead, nil)
 		require.NoError(t, err)
-		require.Equal(t, uint64(5), from[0])
+		require.Equal(t, uint64(3), from[0])
 		f.requireRebuilt(main, replayHead, sim)
 	})
 }

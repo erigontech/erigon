@@ -264,7 +264,7 @@ type AuRa struct {
 }
 
 // replayShare is the epochs the engine's copies rebuilt last, which the next copy on that chain starts from, and the
-// slot a copy holds while its epochs replace them, so the copies that wait start from what it shares.
+// slot a copy holds while its epochs replace them.
 type replayShare struct {
 	slot chan struct{}
 	last atomic.Pointer[replayedEpochs]
@@ -280,7 +280,7 @@ type replayedEpochs struct {
 
 // ChainHistory reads the canonical chain up to the block a copy starts on, to rebuild its epochs.
 type ChainHistory struct {
-	// Ctx is the request's: when it ends, a copy stops waiting for another copy's epochs and stops its own rebuild.
+	// Ctx ends a copy's wait for another copy's epochs, and its own rebuild.
 	Ctx context.Context
 	// Logs returns the logs of contract with topic in blocks from through to.
 	Logs func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error)
@@ -817,18 +817,23 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	canonicalHash, ok, err := c.history.CanonicalHash(base)
+	canonicalHash, _, err := c.history.CanonicalHash(base)
 	if err != nil {
 		return err
 	}
 	// The history is the canonical chain's, so it can't rebuild the epochs of a block on another branch.
-	if !ok || canonicalHash != baseHash {
+	if canonicalHash != baseHash {
 		return fmt.Errorf("aura: block %d (%x) is not canonical", base, baseHash)
 	}
-	// The copy waits for the slot while its epochs would replace what is shared, and looks again once it has the slot
-	// and each time another copy shares epochs: it stops waiting once they reach its base.
+	// The copy waits for the slot while its epochs would replace what is shared, and looks again each time it is woken:
+	// it keeps the slot only if it still replaces them.
 	known, replace, newer, err := c.sharedEpochs(base)
 	held := false
+	defer func() {
+		if held {
+			<-c.shared.slot
+		}
+	}()
 	for replace && !held {
 		select {
 		case c.shared.slot <- struct{}{}:
@@ -839,10 +844,9 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		}
 		known, replace, newer, err = c.sharedEpochs(base)
 	}
-	if held && replace {
-		defer func() { <-c.shared.slot }()
-	} else if held {
+	if held && !replace {
 		<-c.shared.slot
+		held = false
 	}
 	if err != nil {
 		return err
@@ -868,10 +872,6 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		return err
 	}
 	for _, change := range common.SortedKeys(changes) {
-		// A copy whose request ended stops here; the epochs it shared stay for the next copy.
-		if err := c.history.Ctx.Err(); err != nil {
-			return err
-		}
 		header := chain.GetHeaderByNumber(change)
 		if header == nil {
 			return rules.ErrUnknownAncestor
@@ -891,6 +891,10 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		// set cut short does not carry over to the next change.
 		epochs := NewEpochManager()
 		for n := change; n <= base; n++ {
+			// A copy whose request ended stops here; the epochs it shared stay for the next copy.
+			if err := c.history.Ctx.Err(); err != nil {
+				return err
+			}
 			if header = chain.GetHeaderByNumber(n); header == nil {
 				return rules.ErrUnknownAncestor
 			}
@@ -908,8 +912,8 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 					return err
 				}
 				epoch = n
-				// Each epoch is shared as it is found: a copy that needs no more stops waiting, and the next copy goes
-				// on from here if this one's request ends.
+				// Each epoch is shared as it is found: a copy that waits for no more goes on, and the next copy starts
+				// here if this one's request ends.
 				if replace && !chain.missing {
 					c.share(n, header.Hash())
 				}

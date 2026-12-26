@@ -199,21 +199,27 @@ func TestExecutionWitnessAuRaCanonicalHashError(t *testing.T) {
 }
 
 // stopsRebuild stops the marked request in the first log query of its engine copy, which the copy makes while it
-// rebuilds the epochs.
+// rebuilds the epochs, and ends any other request once its copy has read the canonical hash of its block, which is
+// right before the copy waits.
 type stopsRebuild struct {
 	*merge.Merge
-	stop func()
+	stop, end func()
 }
 
 type marked struct{}
 
 func (e stopsRebuild) ForReplay(history aura.ChainHistory) rules.Engine {
-	logs := history.Logs
-	history.Logs = func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
-		if history.Ctx.Value(marked{}) != nil {
+	logs, canonicalHash := history.Logs, history.CanonicalHash
+	if history.Ctx.Value(marked{}) != nil {
+		history.Logs = func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
 			e.stop()
+			return logs(contract, topic, from, to)
 		}
-		return logs(contract, topic, from, to)
+	} else {
+		history.CanonicalHash = func(number uint64) (common.Hash, bool, error) {
+			defer e.end()
+			return canonicalHash(number)
+		}
 	}
 	return e.Merge.ForReplay(history)
 }
@@ -226,26 +232,32 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 	c := newAuRaChain(t, ab, contractSet{2, ab})
 	c.extend(t, a, b, a, b)
 	stopped, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
 	base := newBaseApiForTest(c.m)
-	base._engine = stopsRebuild{Merge: merge.New(c.newEngine(t)), stop: sync.OnceFunc(func() { close(stopped); <-release })}
+	base._engine = stopsRebuild{Merge: merge.New(c.newEngine(t)), stop: sync.OnceFunc(func() { close(stopped); <-release }), end: cancel}
 	api := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{})
 	block := rpc.BlockNumberOrHashWithNumber(4)
-	rebuilt := make(chan error, 1)
+	rebuilt, waited := make(chan error, 1), make(chan error, 1)
 	go func() {
 		_, err := api.ExecutionWitness(context.WithValue(t.Context(), marked{}, true), block, nil)
 		rebuilt <- err
 	}()
-	<-stopped
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	waited := make(chan error, 1)
+	arrives := func(c <-chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		case <-time.After(10 * time.Second):
+			return false
+		}
+	}
+	require.True(t, arrives(stopped), "the first request did not start to rebuild")
 	go func() {
 		_, err := api.ExecutionWitness(ctx, block, nil)
 		waited <- err
 	}()
 	select {
 	case err := <-waited:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(10 * time.Second):
 		t.Error("the request still waits after its context ended")
 	}
