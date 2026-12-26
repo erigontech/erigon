@@ -1,7 +1,6 @@
 package sentinel
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -10,7 +9,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -97,14 +95,6 @@ func TestSubnetsOfConnectedPeersIgnoresTopicPeersThatAreGone(t *testing.T) {
 	require.NotContains(t, peerToSubnets, peer.ID("gone"))
 }
 
-type noDialHost struct {
-	host.Host
-}
-
-func (h noDialHost) NewStream(ctx context.Context, pid peer.ID, protocols ...protocol.ID) (network.Stream, error) {
-	return h.Host.NewStream(network.WithNoDial(ctx, "keep evicted peers closed"), pid, protocols...)
-}
-
 // idleTestSentinel returns a Sentinel whose router tracks remote subscriptions
 // without joining the subnet topics itself.
 func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time.Time) *Sentinel {
@@ -113,7 +103,7 @@ func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
 	s.ethClock = clock
-	ps, err := pubsub.NewGossipSub(t.Context(), noDialHost{local})
+	ps, err := pubsub.NewGossipSub(network.WithNoDial(t.Context(), "keep evicted peers closed"), local)
 	require.NoError(t, err)
 	s.p2p = stubP2P{host: local, ps: ps, lastUseful: lastUseful}
 	return s
