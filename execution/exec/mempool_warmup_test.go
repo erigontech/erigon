@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -117,6 +118,54 @@ func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 			require.Equal(t, read.value, durable)
 			return nil
 		}))
+	}
+}
+
+func TestMempoolWarmupReadsSystemCallSlots(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	previousCache := dbg.UseStateCache
+	dbg.SetUseStateCache(true)
+	t.Cleanup(func() { dbg.SetUseStateCache(previousCache) })
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	stateCache := newTestStateCache()
+	t.Cleanup(stateCache.Close)
+	header := &types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000}
+	child := mempoolWarmupChild(header)
+	storageKey := func(addr accounts.Address, slot uint64) []byte {
+		address, hash := addr.Value(), uint256.NewInt(slot).Bytes32()
+		return append(address[:], hash[:]...)
+	}
+	slots := [][]byte{
+		storageKey(params.BeaconRootsAddress, child.Time%8191),
+		storageKey(params.BeaconRootsAddress, child.Time%8191+8191),
+		storageKey(params.HistoryStorageAddress, (child.Number.Uint64()-1)%8191),
+	}
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.BindStateCache(stateCache)
+	domains.SetTxNum(10)
+	for i, slot := range slots {
+		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, slot, []byte{byte(i + 1)}, 10, nil))
+	}
+	_, err := domains.ComputeCommitment(ctx, rwTx, true, header.Number.Uint64(), 10, "", nil)
+	require.NoError(t, err)
+	rawdb.WriteHeadBlockHash(rwTx, header.Hash())
+	require.NoError(t, stages.SaveStageProgress(rwTx, stages.Execution, header.Number.Uint64()))
+	require.NoError(t, domains.Commit(ctx, rwTx))
+	stateCache.Applier().Clear()
+
+	bra := NewBlockReadAheader()
+	bra.SetStateCache(stateCache)
+	bra.WarmMempool(ctx, db, nil, chain.TestChainOsakaConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		cancel()
+		return nil, nil
+	}, log.New())
+
+	for i, slot := range slots {
+		cached, ok := stateCache.View(nil).Get(kv.StorageDomain, slot)
+		require.True(t, ok, "the pass must read system call slot %d", i)
+		require.Equal(t, []byte{byte(i + 1)}, cached)
 	}
 }
 

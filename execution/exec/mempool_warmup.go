@@ -25,6 +25,7 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
+	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -39,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -62,6 +64,32 @@ const (
 const mempoolWarmupMaxBranchPaths = 50_000
 
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
+
+// systemHistoryLength is the ring buffer length of the EIP-4788 and EIP-2935 system contracts.
+const systemHistoryLength = 8191
+
+// systemCallWrites returns the storage slots that child's EIP-4788 and EIP-2935 system calls write. A ring buffer slot
+// is written once per systemHistoryLength blocks, so it is cold when the block arrives.
+func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAccessList {
+	slot := func(index uint64) types.SlotChanges {
+		return types.SlotChanges{Slot: accounts.InternKey(uint256.NewInt(index).Bytes32())}
+	}
+	var writes types.BlockAccessList
+	if config.IsCancun(child.Time) {
+		index := child.Time % systemHistoryLength
+		writes = append(writes, types.AccountChanges{
+			Address:        params.BeaconRootsAddress.Value(),
+			StorageChanges: []types.SlotChanges{slot(index), slot(index + systemHistoryLength)},
+		})
+	}
+	if config.IsPrague(child.Time) {
+		writes = append(writes, types.AccountChanges{
+			Address:        params.HistoryStorageAddress.Value(),
+			StorageChanges: []types.SlotChanges{slot((child.Number.Uint64() - 1) % systemHistoryLength)},
+		})
+	}
+	return writes
+}
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
@@ -122,6 +150,9 @@ func (bra *BlockReadAheader) WarmMempool(
 	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
+	if writes := systemCallWrites(config, child); len(writes) > 0 {
+		lastErr = bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, writes, nil, balCodeWarmupNone, len(writes))
+	}
 	for ctx.Err() == nil {
 		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
 		rounds++
