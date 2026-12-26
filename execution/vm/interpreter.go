@@ -88,6 +88,7 @@ type CallContext struct {
 	newAccountCharged bool
 	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	flat              bool // the frame's loop runs the callees of its calls, see callFrame
+	nested            bool // started by switchFrame: the caller's frame waits in the same loop
 	input             []byte
 	Memory            Memory
 
@@ -285,6 +286,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
 	ctx.flat = false
+	ctx.nested = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
@@ -856,7 +858,8 @@ frames:
 		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
 	failed:
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
+		if !anyTrace && callContext.flat && (callContext.nested || err == errEnterFrame) { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
 			contract = &callContext.Contract
 			continue frames
@@ -894,6 +897,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		child := evm.getCallContext(&f.contract, f.input, f.gas)
 		f.child = child
 		evm.startFrame(child, true)
+		child.nested = true
 		f.restoreReadonly = f.readOnly && !evm.readOnly
 		if f.restoreReadonly {
 			evm.readOnly = true

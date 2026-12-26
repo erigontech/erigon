@@ -1127,7 +1127,8 @@ frames:
 		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
 	failed:
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
+		if !anyTrace && callContext.flat && (callContext.nested || err == errEnterFrame) { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
 			contract = &callContext.Contract
 			continue frames
