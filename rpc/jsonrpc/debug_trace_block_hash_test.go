@@ -521,6 +521,7 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
+			defer tx.Rollback()
 			got, err := ethAPI(db).systemCallAfter(ctx, tx, m.ChainConfig, 2, accounts.InternAddress(contract), nil)
 			return hexutil.Encode(got), err
 		}},
@@ -532,7 +533,7 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			return hexutil.Encode(got.Data), nil
 		}},
 		"trace_callMany": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
-			calls := fmt.Sprintf(`[[{"from":"%s","to":"%s","gas":"0x186a0"},["trace"]]]`, testAddr, contract)
+			calls := fmt.Sprintf(`[[{"from":%q,"to":%q,"gas":"0x186a0"},["trace"]]]`, testAddr, contract)
 			got, err := traceAPI(db).CallMany(ctx, json.RawMessage(calls), &latest, nil, nil)
 			if err != nil {
 				return nil, err
