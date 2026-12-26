@@ -331,7 +331,7 @@ func requestAndCompare(request string, methodName string, errCtx string, reqGen 
 	if needCompare {
 		resg := reqGen.Geth2(methodName, request)
 		if resg.Err != nil {
-			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodName, res.Err)
+			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodName, resg.Err)
 		}
 		errValg := resg.Result.Get("error")
 		if errVal == nil && errValg == nil {
@@ -386,7 +386,7 @@ func requestAndCompareErigon(requestA, requestB string, methodNameA, methodNameB
 	if needCompare {
 		resg := reqGen.Erigon2(methodNameB, requestB)
 		if resg.Err != nil {
-			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodNameB, res.Err)
+			return fmt.Errorf("could not invoke %s (Erigon): %w", methodNameB, resg.Err)
 		}
 		errValg := resg.Result.Get("error")
 		if errVal == nil && errValg == nil {
