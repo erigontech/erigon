@@ -32,17 +32,22 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestGetStateFork(t *testing.T) {
@@ -294,6 +299,77 @@ func TestGetStateFullHistorical(t *testing.T) {
 			otherRoot, err := other.HashSSZ()
 			require.NoError(t, err)
 			require.Equal(t, postRoot, otherRoot)
+		})
+	}
+}
+
+func readWithoutExecutionBodies(t *testing.T, handler *ApiHandler, db kv.RoDB, genesis *state.CachingBeaconState) {
+	validators := state_accessors.NewStaticValidatorTable()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return state_accessors.ReadValidatorsTable(tx, validators) }))
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, handler.beaconChainCfg, datadir.New(t.TempDir()), log.Root())
+	t.Cleanup(snapshots.Close)
+	handler.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, failingExecutionReader{}, handler.beaconChainCfg)
+	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(handler.beaconChainCfg, handler.blockReader, validators, genesis, nil, handler.syncedData)
+}
+
+func getDebugState(t *testing.T, handler *ApiHandler, version clparams.StateVersion, slot uint64) *state.CachingBeaconState {
+	rec := serveBeaconGet(t, handler, fmt.Sprintf("/eth/v2/debug/beacon/states/%d", slot), "application/octet-stream")
+	require.Equal(t, http.StatusOK, rec.Code, "slot %d: %s", slot, rec.Body.String())
+	got := state.New(handler.beaconChainCfg)
+	require.NoError(t, got.DecodeSSZ(rec.Body.Bytes(), int(version)))
+	return got
+}
+
+func TestGetStateFullHistoricalWithoutExecutionBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		version     clparams.StateVersion
+		fromSlot    uint64
+		beforeMerge bool
+	}{
+		{name: "phase0", version: clparams.Phase0Version},
+		{name: "bellatrix", version: clparams.BellatrixVersion, fromSlot: 96},
+		{name: "bellatrix block before the merge", version: clparams.BellatrixVersion, fromSlot: 160, beforeMerge: true},
+		{name: "capella", version: clparams.CapellaVersion},
+		{name: "electra", version: clparams.ElectraVersion, fromSlot: 8288},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, blocks, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, tc.version, log.Root(), true)
+			if tc.beforeMerge {
+				slot := blocks[len(blocks)-1].Block.Slot
+				blocks[len(blocks)-1] = newStoredBlock(t, db, handler.beaconChainCfg, tc.version, slot, common.Hash{}, nil)
+				handler.blockReader.(*tests.MockBlockReader).U[slot] = blocks[len(blocks)-1]
+			}
+			readStateRoots := func() (roots []common.Hash) {
+				for _, block := range blocks {
+					slot := block.Block.Slot
+					if slot < tc.fromSlot {
+						continue
+					}
+					got := getDebugState(t, handler, tc.version, slot)
+					blockHeader := block.SignedBeaconBlockHeader().Header
+					blockHeader.Root = common.Hash{}
+					require.Equal(t, *blockHeader, got.LatestBlockHeader(), "slot %d", slot)
+					if tc.version >= clparams.BellatrixVersion {
+						payloadHeader, err := block.Block.Body.ExecutionPayload.PayloadHeader()
+						require.NoError(t, err)
+						wantRoot, err := payloadHeader.HashSSZ()
+						require.NoError(t, err)
+						gotRoot, err := got.LatestExecutionPayloadHeader().HashSSZ()
+						require.NoError(t, err)
+						require.Equal(t, wantRoot, gotRoot, "slot %d", slot)
+					}
+					root, err := got.HashSSZ()
+					require.NoError(t, err)
+					roots = append(roots, root)
+				}
+				require.NotEmpty(t, roots)
+				return roots
+			}
+
+			want := readStateRoots()
+			readWithoutExecutionBodies(t, handler, db, preState)
+			require.Equal(t, want, readStateRoots())
 		})
 	}
 }
