@@ -123,7 +123,22 @@ func (p *taskPool) pop() *poolTask {
 	return heap.Pop(&p.queue).(*poolTask)
 }
 
+var stubPregrowKB = dbg.EnvInt("STUB_PREGROW_KB", 0)
+
+//go:noinline
+func pregrowStack(n int) byte {
+	var b [64 << 10]byte
+	b[n&(len(b)-1)] = byte(n)
+	if n > 1 {
+		return pregrowStack(n-1) + b[0]
+	}
+	return b[0]
+}
+
 func (p *taskPool) workerLoop(wk *poolWorker) {
+	if stubPregrowKB > 0 {
+		pregrowStack(stubPregrowKB / 64)
+	}
 	defer func() {
 		if wk.tx != nil {
 			wk.tx.Rollback()
