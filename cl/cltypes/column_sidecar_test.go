@@ -17,6 +17,8 @@
 package cltypes_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
 	"testing"
 
@@ -54,6 +56,29 @@ func TestNewDataColumnSidecarWithVersionFulu(t *testing.T) {
 	assert.NotNil(t, sidecar.KzgCommitments, "KzgCommitments should be initialized for Fulu")
 	assert.NotNil(t, sidecar.SignedBlockHeader, "SignedBlockHeader should be initialized for Fulu")
 	assert.NotNil(t, sidecar.KzgCommitmentsInclusionProof, "KzgCommitmentsInclusionProof should be initialized for Fulu")
+}
+
+func TestDataColumnSidecarJSONEncodesSlotAsString(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		for _, slot := range []uint64{0, math.MaxUint64} {
+			t.Run(fmt.Sprintf("%s slot %d", version, slot), func(t *testing.T) {
+				sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
+				sidecar.Slot = slot
+				encoded, err := json.Marshal(sidecar)
+				require.NoError(t, err)
+				require.Contains(t, string(encoded), fmt.Sprintf(`"slot":"%d"`, slot))
+
+				decoded := cltypes.NewDataColumnSidecarWithVersion(version)
+				require.NoError(t, json.Unmarshal(encoded, decoded))
+				require.Equal(t, slot, decoded.Slot)
+				want, err := sidecar.HashSSZ()
+				require.NoError(t, err)
+				got, err := decoded.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			})
+		}
+	}
 }
 
 func TestNewDataColumnSidecarWithVersionGloas(t *testing.T) {

@@ -121,6 +121,10 @@ func (c CaplinConfig) IsDevnet() bool {
 	return c.CustomConfigPath != "" || c.CustomGenesisStatePath != "" || c.DevValidatorSeed != ""
 }
 
+func (c CaplinConfig) IsArchivedMode() bool {
+	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+}
+
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
 // sizes the serving window from the built-in config of the chain, so a custom beacon config,
 // whose window may be longer, downloads every blob segment and leaves the cut to pruning.
