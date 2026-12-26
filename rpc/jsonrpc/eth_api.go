@@ -486,7 +486,7 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 			}
 		},
 		CanonicalHash: func(number uint64) (common.Hash, bool, error) {
-			return api._blockReader.CanonicalHash(ctx, tx, number)
+			return api.logReader().CanonicalHash(ctx, tx, number)
 		},
 	})
 }

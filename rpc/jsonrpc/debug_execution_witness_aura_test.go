@@ -32,11 +32,14 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/execution/builder"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
@@ -44,6 +47,8 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -263,6 +268,35 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 	}
 	close(release)
 	require.NoError(t, <-rebuilt)
+}
+
+// TestExecutionWitnessAuRaRemoteReorg checks an rpcdaemon whose block lookups go to the node, which is on a newer
+// branch than the request's own transaction: the request is refused, and the engine shares no epochs of it.
+func TestExecutionWitnessAuRaRemoteReorg(t *testing.T) {
+	c, branches := auraBranches(t)
+	fork := c.head.Number.Uint64()
+	c.switchTo(t, branches[0])
+	engine := c.newEngine(t)
+	tx, err := c.m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	c.switchTo(t, branches[1])
+
+	backend := privateapi.NewEthBackendServer(t.Context(), nil, c.m.DB, c.m.Notifications, c.m.BlockReader, log.New(), builder.NewLatestBlockBuiltStore(), c.m.ChainConfig)
+	blocks := freezeblocks.NewRemoteBlockReader(direct.NewEthBackendClientDirect(backend))
+	base := NewBaseApi(nil, c.m.StateCache, blocks, merge.New(engine), &rpccfg.BaseApiConfig{Dirs: c.m.Dirs})
+	api := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{})
+	info, err := api.resolveWitnessBlock(t.Context(), tx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(fork+4)))
+	require.NoError(t, err)
+	_, err = api.buildWitnessResult(t.Context(), tx, nil, info, witnessModeLegacy)
+	require.ErrorContains(t, err, "is not canonical")
+	for n := fork + 1; n <= c.head.Number.Uint64(); n++ {
+		want, err := c.witness(c.newEngine(t), n)
+		require.NoError(t, err)
+		got, err := c.witness(engine, n)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "block %d", n)
+	}
 }
 
 // TestAuRaReplayFromSharedEpochs checks, on chains with validator set changes, that requests in any order on one engine,

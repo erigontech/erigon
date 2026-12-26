@@ -453,6 +453,22 @@ func TestReplayEpochsShared(t *testing.T) {
 	shared = node.shared.last.Load()
 	require.Equal(t, other.headers[5].Hash(), shared.baseHash)
 
+	// A chain reader that moves to another branch during the replay: the epoch found there is refused, and the copies
+	// on either branch end with what a new engine rebuilds.
+	mixed := f.node()
+	moved := headerChain{headers: slices.Clone(main.headers), canonical: main.headers}
+	moved.read = func(number uint64) {
+		if number == 7 {
+			copy(moved.headers[5:], other.headers[5:])
+		}
+	}
+	_, _, _, err = f.replay(mixed, moved, head, nil)
+	require.ErrorContains(t, err, "is not canonical")
+	for _, chain := range []headerChain{main, other} {
+		sim, _, _ = replay(mixed, chain, head)
+		f.requireRebuilt(chain, head, sim)
+	}
+
 	// A chain that ends below the shared epochs' block does not use them, is not missing a header for it, and leaves
 	// them for the next copy that has that block.
 	sim, from, _ = replay(node, headerChain{headers: other.headers[:4]}, 3)

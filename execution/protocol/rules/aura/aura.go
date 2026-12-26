@@ -913,9 +913,17 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 				}
 				epoch = n
 				// Each epoch is shared as it is found: a copy that waits for no more goes on, and the next copy starts
-				// here if this one's request ends.
+				// here if this one's request ends. The chain reader can be on a newer chain than the history, so the
+				// header is checked first.
 				if replace && !chain.missing {
-					c.share(n, header.Hash())
+					canonicalHash, _, err := c.history.CanonicalHash(n)
+					if err != nil {
+						return err
+					}
+					if canonicalHash != header.Hash() {
+						return fmt.Errorf("aura: block %d (%x) is not canonical", n, header.Hash())
+					}
+					c.share(n, canonicalHash)
 				}
 				break
 			}
