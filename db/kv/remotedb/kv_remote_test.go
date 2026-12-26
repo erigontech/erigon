@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -268,4 +269,29 @@ func TestBeginRoNonBlockingAtReadTxLimit(t *testing.T) {
 
 	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
 	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+}
+
+// A served request waits for a slot, unlike a caller that holds one already.
+func TestBeginRoRequestWaitsAtReadTxLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &DB{roTxsLimiter: semaphore.NewWeighted(1)}
+		require.True(t, db.roTxsLimiter.TryAcquire(1))
+		ctx, cancel := context.WithTimeout(kv.WithRequestAcquire(t.Context()), time.Minute)
+		defer cancel()
+
+		start := time.Now()
+		_, err := db.BeginRo(ctx) //nolint:gocritic // no slot is free, so there is no tx.
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, time.Minute, time.Since(start))
+	})
+}
+
+func TestRollbackTwiceReleasesOneSlot(t *testing.T) {
+	db := &DB{roTxsLimiter: semaphore.NewWeighted(2)}
+	require.True(t, db.roTxsLimiter.TryAcquire(2))
+	tx := &tx{db: db, streamCancelFn: func() {}}
+	tx.Rollback()
+	tx.Rollback()
+	require.True(t, db.roTxsLimiter.TryAcquire(1))
+	require.False(t, db.roTxsLimiter.TryAcquire(1))
 }

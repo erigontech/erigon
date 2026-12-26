@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -122,6 +123,21 @@ func iteration(t *testing.T, c kv.RwCursorDupSort, start []byte, val []byte) ([]
 	}
 
 	return keys, values
+}
+
+// A served request and a caller that must not wait are both refused at the read-tx limit of a local database.
+func TestBeginRoRefusesAtReadTxLimit(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).InMem(t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = db.BeginRo(kv.WithRequestAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
 }
 
 func TestSeekBothRange(t *testing.T) {

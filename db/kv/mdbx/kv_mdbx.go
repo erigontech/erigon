@@ -795,7 +795,7 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		return nil, errors.New("db closed")
 	}
 
-	if kv.IsNonBlockingAcquire(ctx) {
+	if kv.IsNonBlockingAcquire(ctx) || kv.IsRequestAcquire(ctx) {
 		if !db.roTxsLimiter.TryAcquire() {
 			db.txs.Done()
 			dbRoTxOverloaded.Inc()

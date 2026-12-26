@@ -374,23 +374,23 @@ func wsPingTestHandler(t *testing.T, conn *websocket.Conn, shutdown, sendPing <-
 }
 
 // dbOverloadSvc simulates a service whose method returns ErrReadTxLimitExceeded.
-// It also records whether the handler context had kv.NonBlockingAcquire set.
+// It also records whether the handler context had kv.WithRequestAcquire set.
 type dbOverloadSvc struct {
-	sawNonBlocking atomic.Bool
+	sawRequestAcquire atomic.Bool
 }
 
 func (s *dbOverloadSvc) Overload(ctx context.Context) error {
-	s.sawNonBlocking.Store(kv.IsNonBlockingAcquire(ctx))
+	s.sawRequestAcquire.Store(kv.IsRequestAcquire(ctx) && !kv.IsNonBlockingAcquire(ctx)) // a remote database refuses the latter
 	return kv.ErrReadTxLimitExceeded
 }
 
-// TestWebsocketNonBlockingAcquire verifies two things about the WS handler:
-//  1. The context passed to method handlers has kv.WithNonBlockingAcquire tagged,
-//     so a real BeginRo would use TryAcquire instead of blocking.
+// TestWebsocketRequestAcquire verifies two things about the WS handler:
+//  1. The context passed to method handlers has kv.WithRequestAcquire tagged,
+//     so BeginRo of a local database would use TryAcquire instead of blocking.
 //  2. When a handler returns kv.ErrReadTxLimitExceeded, remapDBOverload converts it
 //     to JSON-RPC -32005 and the client receives that error code (no HTTP 503 is
 //     possible on an already-upgraded WebSocket connection).
-func TestWebsocketNonBlockingAcquire(t *testing.T) {
+func TestWebsocketRequestAcquire(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
@@ -413,9 +413,9 @@ func TestWebsocketNonBlockingAcquire(t *testing.T) {
 	var result any
 	callErr := client.Call(&result, "db_overload")
 
-	// The handler context must have NonBlockingAcquire set.
-	if !svc.sawNonBlocking.Load() {
-		t.Error("handler context did not have kv.NonBlockingAcquire tagged")
+	// The handler context must have RequestAcquire set.
+	if !svc.sawRequestAcquire.Load() {
+		t.Error("handler context did not have kv.WithRequestAcquire tagged")
 	}
 
 	// The client must receive a JSON-RPC -32005 (not a nil error, not a generic error).

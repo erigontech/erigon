@@ -50,9 +50,23 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 		return nil, errors.New("maxFeePerBlobGas, if specified, must be non-zero")
 	}
 
+	if args.Nonce == nil {
+		var nonce uint64
+		if args.From != nil {
+			pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+			count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
+			if err != nil {
+				return nil, err
+			}
+			nonce = uint64(*count)
+		}
+		args.Nonce = (*hexutil.Uint64)(&nonce)
+	}
+
 	// The pinned view keeps the current header and the gas-oracle fee defaults
-	// on one head (including the in-flight overlay block); the nonce and
-	// gas-estimate sub-calls still open their own txs.
+	// on one head (including the in-flight overlay block). The nonce and
+	// gas-estimate sub-calls open their own txs, before and after this one: a
+	// request that waits for a tx while it holds another can deadlock.
 	overlayTx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -73,19 +87,6 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 
 	if args.Value == nil {
 		args.Value = new(hexutil.U256)
-	}
-
-	if args.Nonce == nil {
-		var nonce uint64
-		if args.From != nil {
-			pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
-			count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
-			if err != nil {
-				return nil, err
-			}
-			nonce = uint64(*count)
-		}
-		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
 	if args.Blobs != nil && args.AuthorizationList != nil {
@@ -155,6 +156,7 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 	}
 
 	if args.Gas == nil {
+		overlayTx.Rollback()
 		estimated, err := api.EstimateGas(ctx, &args, &latestNumOrHash, nil, nil)
 		if err != nil {
 			return nil, err
