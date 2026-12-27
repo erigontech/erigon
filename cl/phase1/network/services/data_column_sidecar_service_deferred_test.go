@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -709,6 +710,84 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredAndRelayedA
 	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
 	t.False(t.isQueued(service, sidecar))
 	t.Zero(t.quotaUsed(service, peerN(1), 0))
+	t.Empty(service.writeFailed)
+}
+
+// An archive node queues a column outside custody before it knows whether it still needs the column. If it does not,
+// the validated column is still announced and relayed.
+func (t *dataColumnSidecarTestSuite) assertDeferredArchiveSidecarIsRelayedWithoutStoring(blobsRecovered bool) {
+	service, _, stored, _ := t.setupDeferred()
+	delete(t.mockForkChoice.Blocks, testBlockRoot)
+	delete(t.mockForkChoice.Headers, testBlockRoot)
+	t.mockForkChoice.MockPeerDas = t.archivePeerDas(blobsRecovered)
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := t.emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+	sidecar := deferredCandidate(1, testBlockRoot, 1, true)
+	t.Require().ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), ErrIgnore)
+	t.Require().True(t.isQueued(service, sidecar))
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	t.expectRelayOnNewGossipMock(service, sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Empty(*stored)
+	t.Len(events, 1)
+	t.True(service.seenGloas.contains(seenGloasSidecarKey{beaconBlockRoot: testBlockRoot, index: 1}))
+	t.False(t.isQueued(service, sidecar))
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredArchiveSidecarIsRelayedWithoutStoringWhenColumnsAreOverHalf() {
+	t.assertDeferredArchiveSidecarIsRelayedWithoutStoring(false)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredArchiveSidecarIsRelayedWithoutStoringWhenBlobsAreRecovered() {
+	t.assertDeferredArchiveSidecarIsRelayedWithoutStoring(true)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsDroppedWhenTheCustodyLookupFails() {
+	service, counts, stored, _ := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+	t.Require().True(t.isQueued(service, sidecar))
+	t.failCustodyLookup()
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal(1, counts.kzg)
+	t.Empty(*stored)
+	t.False(t.isQueued(service, sidecar))
+	t.Zero(t.quotaUsed(service, peerN(1), 0))
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedWithoutStoringWhenBlobsAreRecoveredAfterAFailedWrite() {
+	// Registered before setupDeferred, so it matches first.
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full"))
+	service, counts, stored, _ := t.setupDeferred()
+	peerDas := t.archivePeerDasWithCustodyColumn0()
+	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
+	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(false).Times(1)
+	t.mockForkChoice.MockPeerDas = peerDas
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := t.emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+	sidecar := deferredCandidate(1, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().Len(service.writeFailed, 1)
+	t.Empty(events)
+
+	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
+	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(true).Times(1)
+	t.expectRelayOnNewGossipMock(service, sidecar)
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Empty(*stored)
+	t.Len(events, 1)
+	t.Equal(1, counts.kzg)
+	t.False(t.isQueued(service, sidecar))
 	t.Empty(service.writeFailed)
 }
 

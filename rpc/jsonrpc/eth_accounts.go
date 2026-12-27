@@ -77,7 +77,8 @@ func (api *APIImpl) Accounts(_ context.Context) ([]common.Address, error) {
 }
 
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
-func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.U256, error) {
+func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ *hexutil.U256, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
@@ -98,7 +99,8 @@ func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, bloc
 }
 
 // GetTransactionCount implements eth_getTransactionCount. Returns the number of transactions sent from an address (the nonce).
-func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.Uint64, error) {
+func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ *hexutil.Uint64, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	if blockNrOrHash.IsPending() {
 		reply, err := api.txPool.Nonce(ctx, &txpoolproto.NonceRequest{
@@ -129,7 +131,7 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 
 // GetCode implements eth_getCode. Returns the byte code at a given address (if it's a smart contract).
 func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error {
-	return api.code(ctx, address, blockNrOrHashArg, stream.WriteHex)
+	return wrapPrunedHistory(api.code(ctx, address, blockNrOrHashArg, stream.WriteHex))
 }
 
 // CodeBytes is eth_getCode for Go callers: it returns a copy of the code.
@@ -177,7 +179,8 @@ type AccountInfo struct {
 
 // GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
 // account that does not exist.
-func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
+func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ *AccountInfo, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
 	if err != nil {
 		return nil, err
@@ -202,7 +205,8 @@ func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, 
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ StorageValues, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -242,7 +246,8 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 }
 
 // GetStorageAt implements eth_getStorageAt. Returns the value from a storage position at a given address.
-func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHashArg *rpc.BlockNumberOrHash) (common.Hash, error) {
+func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ common.Hash, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	// Validation for index i.e. storage slot is non-standard: it can be interpreted as QUANTITY (stricter) or as DATA (like Hive tests do).
 	// Waiting for a spec, we choose the latter because it's more general, but we check that the length is not greater than 64 hex-digits.
@@ -273,7 +278,8 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 }
 
 // Exist returns whether an account for a given address exists in the database.
-func (api *APIImpl) Exist(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (bool, error) {
+func (api *APIImpl) Exist(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (_ bool, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return false, err

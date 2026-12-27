@@ -34,3 +34,18 @@ func UnmarshalUint64(v any) (uint64, error) {
 		return graphql.UnmarshalUint64(v)
 	}
 }
+
+type BigInt = string
+
+func MarshalBigInt(v string) graphql.Marshaler {
+	return graphql.MarshalString(v)
+}
+
+// UnmarshalBigInt rejects float literals: they arrive as float64, which has
+// already lost precision for large amounts.
+func UnmarshalBigInt(v any) (string, error) {
+	if val, ok := v.(float64); ok {
+		return "", fmt.Errorf("type BigInt must be an integer: %v", val)
+	}
+	return graphql.UnmarshalString(v)
+}

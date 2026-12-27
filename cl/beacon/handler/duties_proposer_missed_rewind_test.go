@@ -39,9 +39,9 @@ type slotHookReader struct {
 	stateReadHook func(slot uint64)
 }
 
-func (h *slotHookReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (h *slotHookReader) ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
 	h.stateReadHook(slot)
-	return h.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
+	return h.MockBlockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
 }
 
 func (h *slotHookReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {

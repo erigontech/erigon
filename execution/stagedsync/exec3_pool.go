@@ -176,6 +176,7 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
 	tv.Incarnation++
+	tv.NoDeferredCredits = be.noDeferredCredits[tv.Index].Load()
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
 			be.blockNum, tv.Index, len(be.tasks)+8))
@@ -300,6 +301,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		if result.Err == nil {
+			return pt.rerunAfter(-1)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {

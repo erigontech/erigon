@@ -225,7 +225,8 @@ func (tr *TRand) RandFrameTransaction(withProof bool) *FrameTransaction {
 		Fees:          FrameFees{MaxFee: *uint256.NewInt(100), TipCap: *uint256.NewInt(1)},
 	}
 	if withProof {
-		claim := FrameClaim{Verifier: tr.RandAddress(), Key: tr.RandHash(), Message: tr.RandHash()}
+		claimKey, claimMsg := tr.RandHash(), tr.RandHash()
+		claim := NewFrameClaim(tr.RandAddress(), claimKey[:], claimMsg[:])
 		witness := tr.RandBytes(tr.RandIntInRange(1, 100))
 		tx.Frames = append(tx.Frames, claim.ProofFrame(witness, 10_000))
 	}
@@ -747,9 +748,10 @@ type storedReceiptRLP struct {
 	GasUsed          uint64
 }
 
-// TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
-// encoding of storedReceiptRLP, the stored layout DecodeRLP reads, and decodes the bytes back.
-func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
+// TestReceiptEncodersMatchReflection checks the hand-written encoders against the reflection
+// encoding: the consensus encoder against receiptRLP, and ReceiptForStorage against storedReceiptRLP,
+// the stored layout DecodeRLP reads, whose bytes it also decodes back.
+func TestReceiptEncodersMatchReflection(t *testing.T) {
 	tr := NewTRand()
 
 	failed := tr.RandReceipt()
@@ -784,6 +786,13 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 
 	for i, r := range cases {
 		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
+			var consensus bytes.Buffer
+			data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
+			require.NoError(t, data.encode(&consensus))
+			wantConsensus, err := rlp.EncodeToBytes(data)
+			require.NoError(t, err)
+			require.Equal(t, wantConsensus, consensus.Bytes())
+
 			var got bytes.Buffer
 			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got))
 

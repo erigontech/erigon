@@ -13,6 +13,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -23,7 +24,9 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -34,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -1602,30 +1607,43 @@ func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
 	simulated := types.CopyHeader(stored)
 	simulated.Time = 20
 	reader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
-		parent: simulated,
+		Reader:  consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
+		headers: []*types.Header{simulated},
+	}
+	requireHeader := func(t *testing.T, want, got *types.Header) {
+		t.Helper()
+		if want == nil {
+			require.Nil(t, got)
+		} else {
+			require.NotNil(t, got)
+			require.Equal(t, want.Hash(), got.Hash())
+		}
 	}
 	for _, tc := range []struct {
-		name   string
-		hash   common.Hash
-		number uint64
-		want   *types.Header
+		name       string
+		hash       common.Hash
+		number     uint64
+		want       *types.Header
+		wantByHash *types.Header
 	}{
-		{name: "simulated", hash: simulated.Hash(), number: 1, want: simulated},
-		{name: "stored", hash: stored.Hash(), number: 1, want: stored},
+		{name: "simulated", hash: simulated.Hash(), number: 1, want: simulated, wantByHash: simulated},
+		{name: "stored", hash: stored.Hash(), number: 1, want: stored, wantByHash: stored},
 		{name: "wrong hash", hash: common.Hash{1}, number: 1},
-		{name: "wrong number", hash: simulated.Hash(), number: 2},
+		{name: "wrong number", hash: simulated.Hash(), number: 2, wantByHash: simulated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := reader.GetHeader(tc.hash, tc.number)
-			if tc.want == nil {
-				require.Nil(t, got)
-			} else {
-				require.NotNil(t, got)
-				require.Equal(t, tc.want.Hash(), got.Hash())
-			}
+			requireHeader(t, tc.want, reader.GetHeader(tc.hash, tc.number))
+			requireHeader(t, tc.wantByHash, reader.GetHeaderByHash(tc.hash))
 		})
 	}
+
+	// By number, a simulated block wins over the canonical block at its number.
+	parent := &types.Header{Time: 5}
+	require.NoError(t, rawdb.WriteHeader(tx, parent))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, parent.Hash(), 0))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, stored.Hash(), 1))
+	requireHeader(t, simulated, reader.GetHeaderByNumber(1))
+	requireHeader(t, parent, reader.GetHeaderByNumber(0))
 }
 
 func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {
@@ -1649,6 +1667,55 @@ func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {
 		require.Len(t, result[i].Calls, 1)
 		require.EqualValues(t, types.ReceiptStatusSuccessful, result[i].Calls[0].Status)
 		require.Equal(t, fmt.Sprintf("0x%064x", want), result[i].Calls[0].ReturnData)
+	}
+}
+
+// TestSimulateV1AuRa simulates two empty blocks on the genesis of the two AuRa chains, with requests running at the
+// same time. None of them may change the finality state of the engine or store AuRa epoch data.
+func TestSimulateV1AuRa(t *testing.T) {
+	for name, tc := range map[string]struct {
+		genesis  *types.Genesis
+		gasLimit *hexutil.Uint64
+		root     common.Hash
+	}{
+		// The gas limit contract of Chiado sets 12,500,000 gas from block 1 on.
+		"chiado": {chainspec.ChiadoGenesisBlock(), new(hexutil.Uint64(12_500_000)), common.HexToHash("0xa59f6ea19d9ee6d7e79bcb286e6d8838b47b48351b37960e24c0a72d41fa1629")},
+		"gnosis": {chainspec.GnosisGenesisBlock(), nil, common.HexToHash("0x40cf4430ecaa733787d1a65154a3b9efb560c95d9e324a23b97f0609b539133b")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			consensusDB := mdbxtest.NewTestDB(t, dbcfg.ConsensusDB)
+			engine, err := aura.NewAuRa(tc.genesis.Config.Aura, consensusDB)
+			require.NoError(t, err)
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(tc.genesis), execmoduletester.WithEngine(merge.New(engine)))
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			results := make([]SimulationResult, 4)
+			var g errgroup.Group
+			for i := range results {
+				g.Go(func() (err error) {
+					results[i], err = api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
+						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
+					}}, new(rpc.BlockNumberOrHashWithNumber(0)))
+					return err
+				})
+			}
+			require.NoError(t, g.Wait())
+			for _, result := range results {
+				require.Len(t, result, 2)
+				require.Equal(t, tc.root, result[0].StateRoot)
+				require.Equal(t, *result[0].Hash, result[1].ParentHash)
+				require.Equal(t, results[0], result)
+			}
+			require.Equal(t, aura.NewEpochManager(), engine.EpochManager)
+			require.NoError(t, consensusDB.View(t.Context(), func(tx kv.Tx) error {
+				for _, table := range []string{kv.Epoch, kv.PendingEpoch} {
+					n, err := tx.Count(table)
+					require.NoError(t, err)
+					require.Zero(t, n, table)
+				}
+				return nil
+			}))
+		})
 	}
 }
 
