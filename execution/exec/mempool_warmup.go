@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -68,8 +69,9 @@ var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 // systemHistoryLength is the ring buffer length of the EIP-4788 and EIP-2935 system contracts.
 const systemHistoryLength = 8191
 
-// systemCallWrites returns the storage slots that child's EIP-4788 and EIP-2935 system calls write. A ring buffer slot
-// is written once per systemHistoryLength blocks, so it is cold when the block arrives.
+// systemCallWrites returns the storage slots that child's EIP-4788 and EIP-2935 system calls write. The EIP-2935 ring
+// writes a slot again after systemHistoryLength blocks and the EIP-4788 ring after at least systemHistoryLength seconds,
+// so both slots are usually cold when the block arrives.
 func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAccessList {
 	slot := func(index uint64) types.SlotChanges {
 		return types.SlotChanges{Slot: accounts.InternKey(uint256.NewInt(index).Bytes32())}
@@ -89,6 +91,29 @@ func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAcce
 		})
 	}
 	return writes
+}
+
+// warmSystemCalls skips system contracts without code: a system call to an address without code reads no storage.
+func (bra *BlockReadAheader) warmSystemCalls(ctx context.Context, db kv.TemporalRoDB, config *chain.Config, child *types.Header) error {
+	var writes types.BlockAccessList
+	err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		reader := state.NewReaderV3(readAheadGetter(tx, bra.stateCache, false))
+		calls := systemCallWrites(config, child)
+		for i := range calls {
+			data, err := reader.ReadAccountData(accounts.InternAddress(calls[i].Address))
+			if err != nil {
+				return err
+			}
+			if data != nil && !data.CodeHash.IsEmpty() {
+				writes = append(writes, calls[i])
+			}
+		}
+		return nil
+	})
+	if err != nil || len(writes) == 0 {
+		return err
+	}
+	return bra.warmBAL(ctx, db, writes, nil, balCodeWarmupNone, len(writes))
 }
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
@@ -150,8 +175,9 @@ func (bra *BlockReadAheader) WarmMempool(
 	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
-	if writes := systemCallWrites(config, child); len(writes) > 0 {
-		lastErr = bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, writes, nil, balCodeWarmupNone, len(writes))
+	var systemCalls errgroup.Group
+	if dbg.ReadAhead {
+		systemCalls.Go(func() error { return bra.warmSystemCalls(kv.WithNonBlockingAcquire(ctx), db, config, child) })
 	}
 	for ctx.Err() == nil {
 		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
@@ -171,6 +197,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		case <-ticker.C:
 		}
 	}
+	lastErr = cmp.Or(lastErr, systemCalls.Wait())
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
