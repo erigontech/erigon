@@ -72,18 +72,23 @@ func TestSpareFrameDoesNotReuseAnalysisForZeroCodeHash(t *testing.T) {
 func TestFrameReusesAnalysisOfEarlierNestedFrame(t *testing.T) {
 	codes := sharedCodes(t, 2)
 	evm := &EVM{depth: 2}
-	runFrames(evm, codes)
+	runFrames(t, evm, codes)
 	keyA := codes[0].Hash.Value()
 	jumpDestCache.Delete(keyA[:])
 
-	require.Equal(t, 1, runFrames(evm, codes[:1]), "a frame after another code hash did not reuse the earlier analysis")
+	require.Equal(t, 1, runFrames(t, evm, codes[:1]), "a frame after another code hash did not reuse the earlier analysis")
 }
 
-// sharedCodes returns n distinct codes whose bitmaps sit in the shared cache.
+// sharedCodes returns n codes with distinct bitmaps that sit in the shared cache.
 func sharedCodes(t *testing.T, n int) []accounts.Code {
+	require.Less(t, n, 256)
 	codes := make([]accounts.Code, n)
 	for i := range codes {
-		codes[i] = accounts.NewCode([]byte{byte(JUMPDEST), byte(PUSH4), byte(i >> 24), byte(i >> 16), byte(i >> 8), byte(i)})
+		code := []byte{byte(JUMPDEST)}
+		for bit := range 8 {
+			code = append(code, byte(STOP)+byte(i>>bit&1)*byte(JUMPDEST))
+		}
+		codes[i] = accounts.NewCode(code)
 		key := codes[i].Hash.Value()
 		jumpDestCache.Put(key[:], codeBitmap(codes[i].Bytes), 0)
 		t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
@@ -92,10 +97,11 @@ func sharedCodes(t *testing.T, n int) []accounts.Code {
 }
 
 // runFrames runs one frame per code in turn and returns how many started with a bitmap.
-func runFrames(evm *EVM, codes []accounts.Code) (reused int) {
+func runFrames(t *testing.T, evm *EVM, codes []accounts.Code) (reused int) {
 	for _, code := range codes {
 		ctx := evm.getCallContext(&Contract{Code: code.Bytes, CodeHash: code.Hash}, nil, mdgas.MdGas{})
 		if ctx.Contract.analysis != nil {
+			require.Equal(t, codeBitmap(code.Bytes), ctx.Contract.analysis)
 			reused++
 		}
 		ctx.Contract.validJumpdest(uint256.NewInt(0))
@@ -107,21 +113,21 @@ func runFrames(evm *EVM, codes []accounts.Code) (reused int) {
 func TestFrameReusesAnalysisPastJumpDestsLimit(t *testing.T) {
 	codes := sharedCodes(t, maxJumpDests+1)
 	evm := &EVM{depth: 2}
-	runFrames(evm, codes)
-	require.GreaterOrEqual(t, runFrames(evm, codes), maxJumpDests/2, "frames called in turn over more codes than the limit should still reuse bitmaps")
+	runFrames(t, evm, codes)
+	require.GreaterOrEqual(t, runFrames(t, evm, codes), maxJumpDests/2, "frames called in turn over more codes than the limit should still reuse bitmaps")
 	require.Len(t, evm.jumpDests, maxJumpDests)
 }
 
 func TestTopLevelFrameKeepsNoJumpDests(t *testing.T) {
 	evm := &EVM{depth: 1}
-	runFrames(evm, sharedCodes(t, 3))
+	runFrames(t, evm, sharedCodes(t, 3))
 	require.Empty(t, evm.jumpDests)
 }
 
 func TestFrameWithoutJumpsDoesNotHideKeptAnalysis(t *testing.T) {
 	codes := sharedCodes(t, 2)
 	evm := &EVM{depth: 2}
-	runFrames(evm, codes) // keeps both bitmaps
+	runFrames(t, evm, codes) // keeps both bitmaps
 	for _, code := range codes {
 		key := code.Hash.Value()
 		jumpDestCache.Delete(key[:])
@@ -132,16 +138,24 @@ func TestFrameWithoutJumpsDoesNotHideKeptAnalysis(t *testing.T) {
 	evm.putCallContext(ctx)
 
 	ctx = evm.getCallContext(&Contract{Code: codes[1].Bytes, CodeHash: codes[1].Hash}, nil, mdgas.MdGas{})
-	require.NotNil(t, ctx.Contract.analysis, "a spare frame without a bitmap must not hide the kept one")
+	require.Equal(t, codeBitmap(codes[1].Bytes), ctx.Contract.analysis, "a spare frame without a bitmap must not hide the kept one")
 }
 
 func TestNewBlockMakesRoomInJumpDests(t *testing.T) {
 	codes := sharedCodes(t, maxJumpDests+1)
 	evm := &EVM{depth: 2}
-	runFrames(evm, codes[:maxJumpDests])
+	runFrames(t, evm, codes[:maxJumpDests])
 	evm.ResetBetweenBlocks(evmtypes.BlockContext{BlockNumber: 1}, evmtypes.TxContext{}, nil, Config{}, &chain.Rules{})
 	evm.depth = 2
-	runFrames(evm, codes[maxJumpDests:])
+	runFrames(t, evm, codes[maxJumpDests:])
 	_, kept := evm.jumpDests[codes[maxJumpDests].Hash]
 	require.True(t, kept, "the codes of an earlier block must not keep the hot codes of a later block out")
+}
+
+func TestSameBlockKeepsJumpDests(t *testing.T) {
+	codes := sharedCodes(t, 1)
+	evm := &EVM{depth: 2}
+	runFrames(t, evm, codes)
+	evm.ResetBetweenBlocks(evmtypes.BlockContext{BlockNumber: evm.Context.BlockNumber}, evmtypes.TxContext{}, nil, Config{}, &chain.Rules{})
+	require.Contains(t, evm.jumpDests, codes[0].Hash, "a new transaction in the same block must keep the bitmaps")
 }
