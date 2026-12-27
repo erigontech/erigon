@@ -109,14 +109,11 @@ type forkGraphDisk struct {
 	pruneChildrenHook func()
 
 	// Alternate beacon states
-	fs      afero.Fs
-	blocks  sync.Map // set of blocks (block root -> block)
-	headers sync.Map // set of headers
-	// badBlocks maps an invalid block root to the slot it was seen at, so Prune
-	// can drop it: an invalid block is deleted from blocks before its root is
-	// recorded here, so the block-keyed pruning below never reaches it. Roots
-	// marked with no header to take a slot from are stored as slotUnknown.
-	badBlocks           sync.Map // common.Hash -> uint64 slot
+	fs                  afero.Fs
+	blocks              sync.Map // set of blocks (block root -> block)
+	headers             sync.Map // set of headers
+	badBlocks           sync.Map
+	badBlocksMu         sync.Mutex
 	unavailablePayloads sync.Map
 	acceptedPayloads    sync.Map
 	childrenMu          sync.RWMutex
@@ -312,11 +309,11 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
 		log.Debug("block below anchor slot", "slot", block.Slot, "hash", common.Hash(blockRoot))
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
+		f.badBlocks.Store(common.Hash(blockRoot), badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
+		f.badBlocks.Store(common.Hash(blockRoot), badBlock{slot: block.Slot})
 		return nil, BelowAnchor, nil
 	}
 
@@ -403,7 +400,7 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 				log.Warn("Invalid beacon block", "slot", block.Slot, "blockRoot", common.Bytes2Hex(blockRoot[:]), "reason", invalidBlockErr)
 				f.blocks.Delete(common.Hash(blockRoot)) // remove early-stored block
 				if !errors.Is(invalidBlockErr, eth2.ErrInvalidBlockSignature) {
-					f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
+					f.markFailedTransition(common.Hash(blockRoot), block.Slot)
 				}
 				f.currentState = nil
 				f.currentStateBlockRoot = common.Hash{}
@@ -486,6 +483,7 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 	}
 	f.lifecycleMu.Lock()
 	f.headers.Store(common.Hash(blockRoot), header)
+	f.clearFailedTransition(common.Hash(blockRoot), block.Slot)
 	f.addValidatedChild(block.ParentRoot, common.Hash(blockRoot), block.Slot)
 	f.currentJustifiedCheckpoints.Store(common.Hash(blockRoot), currentJustified)
 	f.finalizedCheckpoints.Store(common.Hash(blockRoot), finalized)
@@ -770,16 +768,43 @@ func (f *forkGraphDisk) GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Che
 }
 
 func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
-	slot := uint64(slotUnknown)
-	if header, ok := f.GetHeader(blockRoot); ok {
-		slot = header.Slot
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	bad := badBlock{slot: slotUnknown}
+	if old, ok := f.badBlocks.Load(blockRoot); ok {
+		bad = old.(badBlock)
 	}
-	f.badBlocks.Store(blockRoot, slot)
+	if header, ok := f.GetHeader(blockRoot); ok {
+		bad.slot = header.Slot
+	}
+	bad.payloadInvalidated = true
+	f.badBlocks.Store(blockRoot, bad)
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	_, invalid := f.badBlocks.Load(blockRoot)
 	return invalid
+}
+
+func (f *forkGraphDisk) markFailedTransition(blockRoot common.Hash, slot uint64) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, payloadInvalidated: f.payloadInvalidated(blockRoot)})
+}
+
+func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash, slot uint64) {
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	if f.payloadInvalidated(blockRoot) {
+		f.badBlocks.Store(blockRoot, badBlock{slot: slot, payloadInvalidated: true})
+	} else {
+		f.badBlocks.Delete(blockRoot)
+	}
+}
+
+func (f *forkGraphDisk) payloadInvalidated(blockRoot common.Hash) bool {
+	bad, ok := f.badBlocks.Load(blockRoot)
+	return ok && bad.(badBlock).payloadInvalidated
 }
 
 func (f *forkGraphDisk) MarkPayloadUnavailable(blockRoot common.Hash) {
@@ -843,8 +868,11 @@ func (f *forkGraphDisk) hasBeaconState(blockRoot common.Hash) bool {
 	return err == nil && exists
 }
 
-// slotUnknown marks a bad block with no header to take a slot from, so no prune
-// drops it; MarkHeaderAsInvalid records the header's slot when there is one.
+type badBlock struct {
+	slot               uint64
+	payloadInvalidated bool
+}
+
 const slotUnknown = math.MaxUint64
 
 func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
@@ -852,7 +880,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	defer f.pruneMu.Unlock()
 
 	f.badBlocks.Range(func(key, value any) bool {
-		if value.(uint64) < pruneSlot {
+		if value.(badBlock).slot < pruneSlot {
 			f.badBlocks.Delete(key)
 		}
 		return true
