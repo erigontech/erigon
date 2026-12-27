@@ -1119,6 +1119,11 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()
+		// The recipient is pre-warmed by EIP-2929, so it stays out of the list unless it has
+		// storage keys. Run the message with that list, so gasUsed is the gas of the result.
+		if args.To != nil {
+			accessList = removeAddressOnlyEntry(accessList, *args.To)
+		}
 		log.Trace("Creating access list", "input", accessList)
 
 		// If no gas amount was specified, each unique access list needs it's own
@@ -1159,9 +1164,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			errString = res.Err.Error()
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
-		if args.To != nil {
-			optimizeWarmAddrAndAdjustGas(result, *args.To)
-		}
 		if optimizeGas != nil && *optimizeGas {
 			optimizeWarmAddrInAccessList(result, header.Coinbase)
 			for addr := range tracer.CreatedContracts() {
@@ -1222,21 +1224,16 @@ func removeIndex(s types.AccessList, index int) types.AccessList {
 	return append(s[:index], s[index+1:]...)
 }
 
-// optimizeWarmAddrAndAdjustGas removes a zero-slot entry for addr from the access list
-// and subtracts TxAccessListAddressGas from GasUsed. Use for the recipient address:
-// EIP-2929 pre-warms it for free, so an address-only entry is pure intrinsic-gas overhead
-// with no EVM benefit. Entries with storage keys are left untouched.
-func optimizeWarmAddrAndAdjustGas(accessList *accessListResult, addr common.Address) {
-	for i, entry := range *accessList.Accesslist {
+// removeAddressOnlyEntry removes the entry for addr from the access list if it has no storage keys.
+func removeAddressOnlyEntry(accessList types.AccessList, addr common.Address) types.AccessList {
+	for i, entry := range accessList {
 		if entry.Address != addr {
 			continue
 		}
 		if len(entry.StorageKeys) == 0 {
-			if uint64(accessList.GasUsed) >= params.TxAccessListAddressGas {
-				accessList.GasUsed -= hexutil.Uint64(params.TxAccessListAddressGas)
-			}
-			*accessList.Accesslist = removeIndex(*accessList.Accesslist, i)
+			return removeIndex(accessList, i)
 		}
-		return
+		return accessList
 	}
+	return accessList
 }
