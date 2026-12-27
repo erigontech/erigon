@@ -86,7 +86,7 @@ func newAuRaChain(t *testing.T, list []common.Address, contracts ...contractSet)
 }
 
 // newAuRaChainFromGenesis starts a chain from an AuRa genesis, with historical commitment for the state roots.
-func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
+func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis, opts ...execmoduletester.Option) *auraChain {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
@@ -94,7 +94,7 @@ func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
 	c := &auraChain{genesis: genesis}
 	c.epochs, c.builder = mdbxtest.NewTestDB(t, dbcfg.ConsensusDB), c.newEngine(t)
 	c.engine = c.engineOn(t, c.epochs)
-	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))
+	c.m = execmoduletester.New(t, append(opts, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))...)
 	c.head = c.m.Genesis.Header()
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
@@ -141,6 +141,13 @@ func (c *auraChain) signal(t *testing.T, signer, contract common.Address) {
 }
 
 func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *common.Address) {
+	block := c.buildBlock(t, signer, contract)
+	require.NoError(t, c.m.InsertChain(block))
+	c.head = block.Headers[0]
+}
+
+// buildBlock returns the next block of signer, with a transaction to contract if set, ready to import.
+func (c *auraChain) buildBlock(t *testing.T, signer common.Address, contract *common.Address) *blockgen.ChainPack {
 	parent := c.head
 	header := builder.MakeEmptyHeader(parent, c.genesis.Config, parent.Time+5, nil)
 	header.Coinbase = signer
@@ -158,8 +165,7 @@ func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *c
 	header.UncleHash, header.TxHash = empty.UncleHash, types.DeriveSha(txs)
 	header.Difficulty = c.engine.CalcDifficulty(nil, header.Time, 0, parent.Difficulty, 0, parent.Hash(), parent.UncleHash, parent.AuRaStep)
 	imported := types.NewBlockFromNetwork(header, &types.Body{Transactions: txs}, nil)
-	require.NoError(t, c.m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{imported}, Receipts: make([]types.Receipts, 1), TopBlock: imported}))
-	c.head = header
+	return &blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{imported}, Receipts: make([]types.Receipts, 1), TopBlock: imported}
 }
 
 // simulatedBlock returns a block signed by signer that, if contract is set, calls it from auraSender with nonce.
@@ -356,8 +362,8 @@ func TestSimulateV1AuRaMissingAncestor(t *testing.T) {
 	}
 }
 
-// TestSimulateV1AuRaMissingAncestorSharesNothing checks that a request which fails on a missing ancestor leaves no
-// epochs for the next one: that one fails too, and once the header is back the engine answers as a new engine does.
+// TestSimulateV1AuRaMissingAncestorSharesNothing checks that a request shares no epoch that it finds after a missing
+// ancestor, here block 1: the next request fails too, and once the header is back the engine answers as a new engine does.
 func TestSimulateV1AuRaMissingAncestorSharesNothing(t *testing.T) {
 	a, b := common.Address{0x11}, common.Address{0x22}
 	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a, b}}, contractSet{5, []common.Address{a, b}})
@@ -607,6 +613,25 @@ func TestSimulateV1AuRaValidatorContract(t *testing.T) {
 	result, err := c.simulate(t, snapshotNode, 2, validator)
 	require.NoError(t, err)
 	require.Equal(t, roots[2], result[0].StateRoot)
+}
+
+// TestAuRaImportWithMissingHeader imports a block whose finality proof needs a header the node does not find: the
+// import ends as a failure of the node, and the block is not called invalid.
+func TestAuRaImportWithMissingHeader(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{3, ab})
+	c.extend(t, a, b, a)
+	third := c.head
+	c.extend(t, a)
+	fifth := c.buildBlock(t, b, nil) // finalizes the change of the third block
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		rawdb.DeleteHeader(tx, third.Hash(), third.Number.Uint64())
+		return nil
+	}))
+	err := c.m.InsertChain(fifth)
+	require.ErrorContains(t, err, "not found header")
+	require.NotContains(t, err.Error(), "invalid block")
 }
 
 // TestSimulateV1AuRaValidatorSetChange finalizes in the fifth simulated block a validator set change of the third, so

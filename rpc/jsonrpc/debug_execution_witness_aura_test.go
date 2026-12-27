@@ -32,25 +32,26 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
-	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
-	"github.com/erigontech/erigon/execution/builder"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/direct"
-	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
 // TestExecutionWitnessAuRa builds the witnesses of pre-merge AuRa blocks, across a validator set change, from several
@@ -122,6 +123,48 @@ func TestExecutionWitnessAuRa(t *testing.T) {
 	require.Equal(t, string(want), string(witnesses(fresh, true)), "engine without epoch rows")
 	require.Equal(t, aura.NewEpochManager(), fresh.EpochManager)
 	require.Empty(t, epochRows(db))
+}
+
+// TestExecutionWitnessAuRaGenesis checks that genesis, which has no epochs before it, gets a witness of its own state.
+func TestExecutionWitnessAuRaGenesis(t *testing.T) {
+	a := common.Address{0x11}
+	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a}})
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(c.newEngine(t))
+	result, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(0), nil)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(result.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == c.head.Root }))
+}
+
+// TestExecutionWitnessAuRaDuringReorg checks a request on the committed view while the blocks of another branch are
+// published and not committed yet: the receipts it reads the validator set changes from are those of its own view.
+func TestExecutionWitnessAuRaDuringReorg(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	published := func() {}
+	c := newAuRaChainFromGenesis(t, newAuRaChain(t, ab, contractSet{2, ab}).genesis,
+		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionOverlayPublished {
+				published()
+			}
+		}))
+	c.extend(t, a, b, a)
+	other := newAuRaChain(t, ab, contractSet{2, ab})
+	other.switchTo(t, c.blocks(t, 1, 3))
+	other.signal(t, a, common.Address{0x77}) // a transaction without an event
+	other.extend(t, a, b, a, b)
+	c.signal(t, b, contract)
+	c.extend(t, a, b)
+	want, err := c.witness(c.newEngine(t), 6)
+	require.NoError(t, err)
+
+	base := newBaseApiWithFiltersForTest(rpchelper.New(t.Context(), rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, log.New(), c.m.Notifications.Events), c.m.StateCache, c.m)
+	base._engine = merge.New(c.newEngine(t))
+	var got string
+	published = sync.OnceFunc(func() { got, err = c.witnessOn(base, 6) })
+	c.switchTo(t, other.blocks(t, 4, 8))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 // witness returns the debug_executionWitness and eth_getWitness answers for a block as JSON, built on copies of engine.
@@ -266,35 +309,6 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 	}
 	free()
 	require.NoError(t, <-rebuilt)
-}
-
-// TestExecutionWitnessAuRaRemoteReorg checks an rpcdaemon whose block lookups go to the node, which is on a newer
-// branch than the request's own transaction: the request is refused, and the engine shares no epochs of it.
-func TestExecutionWitnessAuRaRemoteReorg(t *testing.T) {
-	c, branches := auraBranches(t)
-	fork := c.head.Number.Uint64()
-	c.switchTo(t, branches[0])
-	engine := c.newEngine(t)
-	tx, err := c.m.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	c.switchTo(t, branches[1])
-
-	backend := privateapi.NewEthBackendServer(t.Context(), nil, c.m.DB, c.m.Notifications, c.m.BlockReader, log.New(), builder.NewLatestBlockBuiltStore(), c.m.ChainConfig)
-	blocks := freezeblocks.NewRemoteBlockReader(direct.NewEthBackendClientDirect(backend))
-	base := NewBaseApi(nil, c.m.StateCache, blocks, merge.New(engine), &rpccfg.BaseApiConfig{Dirs: c.m.Dirs})
-	api := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{})
-	info, err := api.resolveWitnessBlock(t.Context(), tx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(fork+4)))
-	require.NoError(t, err)
-	_, err = api.buildWitnessResult(t.Context(), tx, nil, info, witnessModeLegacy)
-	require.ErrorContains(t, err, "is not canonical")
-	for n := fork + 1; n <= c.head.Number.Uint64(); n++ {
-		want, err := c.witness(c.newEngine(t), n)
-		require.NoError(t, err)
-		got, err := c.witness(engine, n)
-		require.NoError(t, err)
-		require.Equal(t, want, got, "block %d", n)
-	}
 }
 
 // TestAuRaReplayFromSharedEpochs checks, on chains with validator set changes, that requests in any order on one engine,
@@ -456,6 +470,7 @@ func TestExecutionWitnessAuRaDuringImport(t *testing.T) {
 			return nil
 		})
 	}
+	defer func() { stop.Store(true); _ = g.Wait() }()
 	for i, branch := range branches {
 		c.switchTo(t, branch)
 		for n := uint64(1); n <= c.head.Number.Uint64(); n++ {

@@ -17,6 +17,7 @@
 package aura
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -290,23 +291,35 @@ type ChainHistory struct {
 	CanonicalHash func(number uint64) (common.Hash, bool, error)
 }
 
-// replayChain records a header the replay asked for and did not get: the finality code reads a missing ancestor as
-// nothing finalized, without an error.
+// replayChain reads the headers for a replay. After the first header it does not find, or once
+// the request ended, it finds none, and err says why: the finality code reads a missing ancestor as nothing finalized,
+// without an error.
 type replayChain struct {
 	rules.ChainHeaderReader
-	missing bool
+	history ChainHistory
+	err     error
 }
 
-func (r *replayChain) GetHeaderByNumber(number uint64) *types.Header {
-	header := r.ChainHeaderReader.GetHeaderByNumber(number)
-	r.missing = r.missing || header == nil
+func (r *replayChain) found(header *types.Header) *types.Header {
+	if r.err = cmp.Or(r.err, r.history.Ctx.Err()); r.err == nil && header == nil {
+		r.err = rules.ErrUnknownAncestor
+	}
+	if r.err != nil {
+		return nil
+	}
 	return header
+}
+
+func (r *replayChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	return r.found(r.ChainHeaderReader.GetHeader(hash, number))
 }
 
 func (r *replayChain) GetHeaderByHash(hash common.Hash) *types.Header {
-	header := r.ChainHeaderReader.GetHeaderByHash(hash)
-	r.missing = r.missing || header == nil
-	return header
+	return r.found(r.ChainHeaderReader.GetHeaderByHash(hash))
+}
+
+func (r *replayChain) GetHeaderByNumber(number uint64) *types.Header {
+	return r.found(r.ChainHeaderReader.GetHeaderByNumber(number))
 }
 
 func NewAuRa(spec *chain.AuRaConfig, db kv.RwDB) (*AuRa, error) {
@@ -772,7 +785,7 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 	// A copy does not use the node's epoch rows, which a node that took the AuRa blocks from snapshots does
 	// not have, and which RPC calls or other branches can write. It rebuilds them from history before its first block;
 	// on genesis, block 1 stored the only epoch above.
-	if c.e.epochs != nil && len(c.e.epochs) == 0 {
+	if c.e.epochs != nil && len(c.e.epochs) == 0 && blockNum > 0 {
 		if err := c.replayEpochs(chain, header.ParentHash, blockNum-1); err != nil {
 			return err
 		}
@@ -805,10 +818,10 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 // replayEpochs stores in memory the epochs and pending epochs the engine stores up to the block base, from the chain's
 // history only, and loads the validator set the engine uses after base.
 func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
-	chain := &replayChain{ChainHeaderReader: reader}
+	chain := &replayChain{ChainHeaderReader: reader, history: c.history}
 	first := chain.GetHeaderByNumber(1)
 	if first == nil {
-		return rules.ErrUnknownAncestor
+		return chain.err
 	}
 	genesis, err := c.GenesisEpochData(first, nil)
 	if err != nil {
@@ -817,12 +830,12 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	canonicalHash, _, err := c.history.CanonicalHash(base)
+	canonicalHash, ok, err := c.history.CanonicalHash(base)
 	if err != nil {
 		return err
 	}
 	// The history is the canonical chain's, so it can't rebuild the epochs of a block on another branch.
-	if canonicalHash != baseHash {
+	if !ok || canonicalHash != baseHash {
 		return fmt.Errorf("aura: block %d (%x) is not canonical", base, baseHash)
 	}
 	// The copy waits for the slot while its epochs would replace what is shared, and looks again each time it is woken:
@@ -874,7 +887,7 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	for _, change := range common.SortedKeys(changes) {
 		header := chain.GetHeaderByNumber(change)
 		if header == nil {
-			return rules.ErrUnknownAncestor
+			return chain.err
 		}
 		pending, err := c.cfg.Validators.signalEpochEnd(false, header, changes[change])
 		if err != nil {
@@ -891,12 +904,8 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		// set cut short does not carry over to the next change.
 		epochs := NewEpochManager()
 		for n := change; n <= base; n++ {
-			// A copy whose request ended stops here; the epochs it shared stay for the next copy.
-			if err := c.history.Ctx.Err(); err != nil {
-				return err
-			}
 			if header = chain.GetHeaderByNumber(n); header == nil {
-				return rules.ErrUnknownAncestor
+				return chain.err
 			}
 			// The engine reads an epoch's validator set when it finalizes the block after the epoch's.
 			finalized, err := buildFinality(epochs, chain, c.e, c.cfg.Validators, header, c.history.SystemCall(epoch+1))
@@ -904,7 +913,7 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 				return err
 			}
 			proof, err := isEpochEnd(chain, c.e, finalized, header)
-			if err != nil {
+			if err := cmp.Or(chain.err, err); err != nil {
 				return err
 			}
 			if proof != nil {
@@ -913,17 +922,9 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 				}
 				epoch = n
 				// Each epoch is shared as it is found: a copy that waits for no more goes on, and the next copy starts
-				// here if this one's request ends. The chain reader can be on a newer chain than the history, so the
-				// header is checked first.
-				if replace && !chain.missing {
-					canonicalHash, _, err := c.history.CanonicalHash(n)
-					if err != nil {
-						return err
-					}
-					if canonicalHash != header.Hash() {
-						return fmt.Errorf("aura: block %d (%x) is not canonical", n, header.Hash())
-					}
-					c.share(n, canonicalHash)
+				// here if this one's request ends.
+				if replace {
+					c.share(n, header.Hash())
 				}
 				break
 			}
@@ -934,12 +935,12 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		if _, _, _, err := c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1)); err != nil {
 			return err
 		}
-	}
-	if chain.missing {
-		return rules.ErrUnknownAncestor
-	}
-	if replace {
-		c.share(base, baseHash)
+		if chain.err != nil {
+			return chain.err
+		}
+		if replace {
+			c.share(base, baseHash)
+		}
 	}
 	return nil
 }
@@ -1059,6 +1060,11 @@ func (c *AuRa) Finalize(config *chain.Config, header *types.Header, state *state
 	}
 	c.EpochManager.finalityChecker.print(header.Number.Uint64())
 	epochEndProof, err := isEpochEnd(chain, c.e, finalized, header)
+	// A header that the node itself does not find is not the block's fault. Block execution reports a panic as a
+	// failure of the node, and any error from here as an invalid block.
+	if errors.Is(err, rules.ErrUnknownAncestor) {
+		panic("not found header")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1118,12 +1124,18 @@ func isEpochEnd(chain rules.ChainHeaderReader, e *NonTransactionalEpochReader, f
 			fmt.Printf("pending transition: %d,%x,len=%d\n", finalized[i].number, finalized[i].hash, len(pendingTransitionProof))
 		}
 
-		finalityProof := allHeadersUntil(chain, header, finalized[i].hash)
+		finalityProof, err := allHeadersUntil(chain, header, finalized[i].hash)
+		if err != nil {
+			return nil, err
+		}
 		var finalizedHeader *types.Header
 		if finalized[i].hash == header.Hash() {
 			finalizedHeader = header
 		} else {
 			finalizedHeader = chain.GetHeader(finalized[i].hash, finalized[i].number)
+			if finalizedHeader == nil {
+				return nil, rules.ErrUnknownAncestor
+			}
 		}
 		signalNumber := finalizedHeader.Number
 		finalityProof = append(finalityProof, finalizedHeader)
@@ -1152,16 +1164,16 @@ func isEpochEnd(chain rules.ChainHeaderReader, e *NonTransactionalEpochReader, f
 // allHeadersUntil walk the chain backwards from current head until finalized_hash
 // to construct transition proof. author == ec_recover(sig) known
 // since the blocks are in the DB.
-func allHeadersUntil(chain rules.ChainHeaderReader, from *types.Header, to common.Hash) (out []*types.Header) {
+func allHeadersUntil(chain rules.ChainHeaderReader, from *types.Header, to common.Hash) (out []*types.Header, err error) {
 	// A block that finalizes itself, as in a one-validator set, has no headers in between.
 	if to == from.Hash() {
-		return nil
+		return nil, nil
 	}
 	header := from
 	for {
 		header = chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 		if header == nil {
-			panic("not found header")
+			return nil, rules.ErrUnknownAncestor
 		}
 		if header.Number.Sign() == 0 {
 			break
@@ -1171,7 +1183,7 @@ func allHeadersUntil(chain rules.ChainHeaderReader, from *types.Header, to commo
 		}
 		out = append(out, header)
 	}
-	return out
+	return out, nil
 }
 
 //func (c *AuRa) check_epoch_end(cc *chain.Config, header *types.Header, state *state.TransactionState, txs []types.Transaction, uncles []*types.Header, syscall rules.SystemCall) {

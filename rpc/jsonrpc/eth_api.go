@@ -488,6 +488,7 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 	if !ok {
 		return engine
 	}
+	tx = rpchelper.PinToOverlay(tx, nil) // the log query would read receipts through a newer overlay
 	return e.ForReplay(aura.ChainHistory{
 		Ctx: ctx,
 		Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
@@ -503,7 +504,7 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 			}
 		},
 		CanonicalHash: func(number uint64) (common.Hash, bool, error) {
-			return api.logReader().CanonicalHash(ctx, tx, number)
+			return api.viewReader().CanonicalHash(ctx, tx, number)
 		},
 	})
 }
