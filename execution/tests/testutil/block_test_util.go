@@ -25,7 +25,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/big"
 	"sync"
 	"testing"
 	"time"
@@ -169,13 +168,13 @@ type btSlotChanges struct {
 }
 
 type btStorageChange struct {
-	BlockAccessIndex hexutil.Uint32       `json:"blockAccessIndex"`
-	PostValue        math.HexOrDecimal256 `json:"postValue"`
+	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
+	PostValue        btU256         `json:"postValue"`
 }
 
 type btBalanceChange struct {
-	BlockAccessIndex hexutil.Uint32       `json:"blockAccessIndex"`
-	PostBalance      math.HexOrDecimal256 `json:"postBalance"`
+	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
+	PostBalance      btU256         `json:"postBalance"`
 }
 
 type btNonceChange struct {
@@ -186,6 +185,35 @@ type btNonceChange struct {
 type btCodeChange struct {
 	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
 	NewCode          hexutil.Bytes  `json:"newCode"`
+}
+
+// btU256 is a hex or decimal quantity. Unlike uint256's own parser it accepts the
+// leading zeros fixtures write in hex values.
+type btU256 uint256.Int
+
+func (u *btU256) UnmarshalJSON(input []byte) error {
+	if len(input) >= 2 && input[0] == '"' && input[len(input)-1] == '"' {
+		input = input[1 : len(input)-1]
+	}
+	z := (*uint256.Int)(u)
+	if len(input) < 2 || input[0] != '0' || (input[1] != 'x' && input[1] != 'X') {
+		return z.SetFromDecimal(string(input))
+	}
+	digits := bytes.TrimLeft(input[2:], "0")
+	if len(digits) > 64 {
+		return fmt.Errorf("hex quantity above 256 bits: %q", input)
+	}
+	var text [64]byte
+	for i := range 64 - len(digits) {
+		text[i] = '0'
+	}
+	copy(text[64-len(digits):], digits)
+	var word [32]byte
+	if _, err := hex.Decode(word[:], text[:]); err != nil {
+		return err
+	}
+	z.SetBytes32(word[:])
+	return nil
 }
 
 func (bal btBlockAccessList) toBAL() types.BlockAccessList {
@@ -211,7 +239,7 @@ func (bal btBlockAccessList) toBAL() types.BlockAccessList {
 			for _, change := range sc.SlotChanges {
 				slotChanges.Changes = append(slotChanges.Changes, &types.StorageChange{
 					Index: uint32(change.BlockAccessIndex),
-					Value: *uint256.MustFromBig((*big.Int)(&change.PostValue)),
+					Value: uint256.Int(change.PostValue),
 				})
 			}
 			entry.StorageChanges = append(entry.StorageChanges, slotChanges)
@@ -222,7 +250,7 @@ func (bal btBlockAccessList) toBAL() types.BlockAccessList {
 		for _, bc := range ac.BalanceChanges {
 			entry.BalanceChanges = append(entry.BalanceChanges, &types.BalanceChange{
 				Index: uint32(bc.BlockAccessIndex),
-				Value: *uint256.MustFromBig((*big.Int)(&bc.PostBalance)),
+				Value: uint256.Int(bc.PostBalance),
 			})
 		}
 		for _, nc := range ac.NonceChanges {
