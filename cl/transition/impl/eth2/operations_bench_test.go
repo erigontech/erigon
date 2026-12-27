@@ -204,6 +204,8 @@ func BenchmarkVerifyAttestations(b *testing.B) {
 // One aggregate that covers every committee of a slot, with a mainnet-sized registry.
 func BenchmarkProcessAttestationAllCommittees(b *testing.B) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.InitializeForkSchedule()
 	vals := make([]solid.Validator, 1<<20)
 	for i := range vals {
 		vals[i] = solid.NewValidatorFromParameters([48]byte{byte(i), byte(i >> 8), byte(i >> 16)}, common.Hash{}, 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
