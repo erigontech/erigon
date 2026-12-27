@@ -31,6 +31,7 @@ DISABLED_TEST_LIST=(
    debug_traceCall/test_42.json # default gas cap of 200M (#27707)
    debug_traceCall/test_43.json # default gas cap of 200M (#27707)
    eth_blobBaseFee/test_01.json # blob base fee of the next block (#27930)
+   eth_simulateV1 # default gas cap of 200M (#27707), EIP-7825 gas cap with validation (#27444)
    debug_traceBlockByNumber/test_30.json # huge JSON response => slow diff
    debug_traceCallMany
    erigon_
