@@ -237,11 +237,46 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 	}
 }
 
+func TestForkGraphBelowAnchorKeepsOldMarks(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		add  func(*testing.T, *forkGraphDisk, *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
+	}{
+		{"at the anchor slot", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
+			g.anchorSlot = block.Block.Slot
+			return g.AddChainSegment(block, true)
+		}},
+		{"below the pruned boundary", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
+			g.lowestAvailableBlock.Store(block.Block.Slot + 2)
+			return g.AddChainSegment(block, true)
+		}},
+		{"pruned during the transition", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
+			seg := beginStartedSegment(t, g, block)
+			seg.Transition()
+			g.lowestAvailableBlock.Store(block.Block.Slot + 2)
+			return g.CommitChainSegment(seg)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g, blocks := newLightClientGraph(t)
+			root := common.Hash(mustBlockRoot(t, blocks[0]))
+			g.badBlocks.Store(root, badBlock{slot: slotUnknown, failedTransition: true, payloadInvalidated: true})
+
+			_, result, err := tt.add(t, g, blocks[0])
+			require.NoError(t, err)
+			require.Equal(t, BelowAnchor, result)
+			bad, _ := g.badBlocks.Load(root)
+			require.Equal(t, badBlock{slot: blocks[0].Block.Slot, failedTransition: true, payloadInvalidated: true}, bad)
+		})
+	}
+}
+
 func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	disk := &forkGraphDisk{}
 	root := common.Hash{1}
 	markFailed := func() { disk.markFailedTransition(root, 1) }
 	clearFailed := func() { disk.clearFailedTransition(root, 1) }
+	belowAnchor := func() { disk.markBelowAnchor(root, 1) }
 	withVerdict := func(update func()) {
 		var wg sync.WaitGroup
 		wg.Go(update)
@@ -257,6 +292,10 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 		markFailed()
 		withVerdict(clearFailed)
 		require.False(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
+
+		withVerdict(belowAnchor)
 		require.True(t, disk.IsPayloadProcessed(root))
 		disk.badBlocks.Delete(root)
 	}
