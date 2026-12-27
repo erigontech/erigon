@@ -34,13 +34,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	peerdasstatemock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -350,7 +348,6 @@ func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, s
 }
 
 func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
-	const statusV2EarliestSlot = uint64(1000)
 	for _, tc := range []struct {
 		name            string
 		missingBodies   []uint64
@@ -380,13 +377,10 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			for _, slot := range tc.missingBodies {
 				delete(store.U, slot)
 			}
-			peerDasStateReader := peerdasstatemock.NewMockPeerDasStateReader(gomock.NewController(t))
-			peerDasStateReader.EXPECT().GetEarliestAvailableSlot().Return(statusV2EarliestSlot).AnyTimes()
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
 				ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
-				peerdasStateReader: peerDasStateReader,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
