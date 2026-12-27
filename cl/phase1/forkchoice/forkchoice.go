@@ -674,33 +674,9 @@ func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash c
 // for a given block. Used by the payload_attestation_data beacon API so PTC validators
 // can independently determine the blob_data_available flag.
 // [New in Gloas:EIP7732]
-func (f *ForkChoiceStore) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
-	// Get the block to inspect its committed bid's blob commitments
+func (f *ForkChoiceStore) IsBlobDataAvailable(blockRoot common.Hash) bool {
 	block, ok := f.forkGraph.GetBlock(blockRoot)
-	if !ok || block == nil {
-		return false
-	}
-
-	committedBid := block.Block.Body.GetSignedExecutionPayloadBid()
-	if committedBid == nil || committedBid.Message == nil {
-		// No bid → no blobs → trivially available
-		return true
-	}
-
-	if committedBid.Message.BlobKzgCommitments.Len() == 0 {
-		// No blob commitments → trivially available
-		return true
-	}
-
-	// Has blob commitments — check PeerDAS
-	if f.peerDas == nil {
-		return false
-	}
-	available, err := f.peerDas.IsDataAvailable(slot, blockRoot)
-	if err != nil {
-		return false
-	}
-	return available
+	return ok && block != nil && f.envelopeColumnsAvailable(blockRoot, block)
 }
 
 // Highest seen returns highest seen slot

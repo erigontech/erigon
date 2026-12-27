@@ -221,6 +221,7 @@ func TestOnBlockSkipsColumnReadForEmptyCommitments(t *testing.T) {
 func TestIsBlobDataAvailableNeedsColumnsNotEnvelope(t *testing.T) {
 	cfg := gloasTestConfig()
 	withBlobs := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	withBlobs.Block.Slot = 5
 	withBlobs.Block.Body.GetSignedExecutionPayloadBid().Message.BlobKzgCommitments.Append(new(cltypes.KZGCommitment))
 	withoutBlobs := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
 	root := common.Hash{1}
@@ -237,16 +238,13 @@ func TestIsBlobDataAvailableNeedsColumnsNotEnvelope(t *testing.T) {
 		{name: "unknown block", columns: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			graph := &getFinalizedExecutionHashForkGraph{blocks: map[common.Hash]*cltypes.SignedBeaconBlock{}}
-			if tt.block != nil {
-				graph.blocks[root] = tt.block
-			}
+			graph := &getFinalizedExecutionHashForkGraph{blocks: map[common.Hash]*cltypes.SignedBeaconBlock{root: tt.block}}
 			require.False(t, graph.HasEnvelope(root))
 			peerDas := das_mock.NewMockPeerDas(gomock.NewController(t))
 			peerDas.EXPECT().IsDataAvailable(uint64(5), root).Return(tt.columns, nil).AnyTimes()
 			f := &ForkChoiceStore{forkGraph: graph, peerDas: peerDas}
 
-			require.Equal(t, tt.want, f.IsBlobDataAvailable(5, root))
+			require.Equal(t, tt.want, f.IsBlobDataAvailable(root))
 		})
 	}
 }

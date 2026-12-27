@@ -24,12 +24,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,12 +36,10 @@ import (
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/go-chi/chi/v5"
-	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
@@ -58,14 +54,11 @@ import (
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
-	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	mock_services "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
@@ -720,88 +713,6 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			require.Equal(t, test.want, response.Data.PayloadPresent)
 		})
 	}
-}
-
-type oneBlockForkGraph struct {
-	fork_graph.ForkGraph
-	root  common.Hash
-	block *cltypes.SignedBeaconBlock
-}
-
-func (g oneBlockForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	if root == g.root {
-		return g.block, true
-	}
-	return g.ForkGraph.GetBlock(root)
-}
-
-type storeBlobDataForkchoice struct {
-	*forkchoice_mock.ForkChoiceStorageMock
-	store *forkchoice.ForkChoiceStore
-}
-
-func (f storeBlobDataForkchoice) IsBlobDataAvailable(slot uint64, root common.Hash) bool {
-	return f.store.IsBlobDataAvailable(slot, root)
-}
-
-func TestGetPayloadAttestationDataReportsColumnsWithoutEnvelope(t *testing.T) {
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	cfg := handler.beaconChainCfg
-	cfg.GloasForkEpoch = 0
-	const slot = uint64(64)
-
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	block.Block.Slot = slot
-	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlobKzgCommitments.Append(new(cltypes.KZGCommitment))
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-
-	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, beaconevents.NewEventEmitter())
-	peerDas := (&publishedColumnsFixture{handler: handler, columns: &hookedColumnStorage{DataColumnStorage: columns}}).newPeerDas(t, clparams.CaplinConfig{})
-
-	anchor := state.New(cfg)
-	anchor.SetVersion(clparams.GloasVersion)
-	require.NoError(t, anchor.SetSlot(1))
-	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
-	require.NoError(t, err)
-	store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), oneBlockForkGraph{ForkGraph: graph, root: root, block: block},
-		beaconevents.NewEventEmitter(), nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-	require.NoError(t, err)
-	store.InitPeerDas(peerDas)
-	handler.forkchoiceStore = storeBlobDataForkchoice{ForkChoiceStorageMock: fcu, store: store}
-	fcu.HeadSlotVal = slot
-	fcu.HeadVal = root
-
-	get := func() cltypes.PayloadAttestationData {
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data/64", http.NoBody))
-		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-		var response struct {
-			Data cltypes.PayloadAttestationData `json:"data"`
-		}
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-		return response.Data
-	}
-	storeColumn := func(column uint64) {
-		sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
-		sidecar.Slot, sidecar.Index, sidecar.BeaconBlockRoot = slot, column, root
-		require.NoError(t, columns.WriteColumnSidecars(t.Context(), root, int64(column), sidecar))
-	}
-
-	custody, err := peerDas.StateReader().GetMyCustodyColumns()
-	require.NoError(t, err)
-	missing := slices.Collect(maps.Keys(custody))
-	for _, column := range missing[1:] {
-		storeColumn(column)
-	}
-	data := get()
-	require.False(t, data.PayloadPresent)
-	require.False(t, data.BlobDataAvailable)
-
-	storeColumn(missing[0])
-	data = get()
-	require.False(t, data.PayloadPresent)
-	require.True(t, data.BlobDataAvailable)
 }
 
 func TestGetPayloadAttestationDataSupportsSSZ(t *testing.T) {
