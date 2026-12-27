@@ -187,24 +187,20 @@ func (f *ForkChoiceStore) advanceJustifiedStateForIzar(s *state.CachingBeaconSta
 	return s, nil
 }
 
-func (f *ForkChoiceStore) viewIzarJustifiedState(slashing *cltypes.AttesterSlashing, fn func(*state.CachingBeaconState) error) error {
+func (f *ForkChoiceStore) izarJustifiedState(slashing *cltypes.AttesterSlashing) (*state.CachingBeaconState, error) {
 	cp := f.justifiedCheckpoint.Load().(solid.Checkpoint)
 	s, err := f.GetOwnedStateAtBlockRoot(cp.Root, nil)
 	if err != nil {
 		if f.syncedDataManager.Syncing() {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
-			return validateAttesterSlashingData(nil, slashing)
+			return nil, validateAttesterSlashingData(nil, slashing)
 		}
-		return err
+		return nil, err
 	}
 	if s == nil {
-		return validateAttesterSlashingData(nil, slashing)
+		return nil, validateAttesterSlashingData(nil, slashing)
 	}
-	s, err = f.advanceJustifiedStateForIzar(s, cp, slashing)
-	if err != nil {
-		return err
-	}
-	return fn(s)
+	return f.advanceJustifiedStateForIzar(s, cp, slashing)
 }
 
 func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) error {
@@ -219,7 +215,11 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 	}
 	equivocating := intersection
 	if fromBlock || f.syncedDataManager.Syncing() {
-		if err := f.viewIzarJustifiedState(slashing, check); err != nil {
+		s, err := f.izarJustifiedState(slashing)
+		if err != nil {
+			return err
+		}
+		if err := check(s); err != nil {
 			return err
 		}
 	} else {
@@ -228,15 +228,12 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		}); err != nil {
 			return err
 		}
-		var justifiedErr error
-		if err := f.viewIzarJustifiedState(slashing, func(s *state.CachingBeaconState) error {
-			justifiedErr = validateIzarAttesterSlashing(s, slashing, !test)
-			return nil
-		}); err != nil {
+		s, err := f.izarJustifiedState(slashing)
+		if err != nil {
 			return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, err)
 		}
-		if justifiedErr != nil {
-			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", justifiedErr)
+		if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
+			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", err)
 			equivocating = nil
 		}
 	}
