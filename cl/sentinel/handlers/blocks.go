@@ -18,17 +18,20 @@ package handlers
 
 import (
 	"errors"
+	"math"
 
 	"github.com/libp2p/go-libp2p/core/network"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 const (
@@ -62,16 +65,29 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
 	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
+	nextSlot := req.StartSlot
+	blockNotHeld := false
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+				blockNotHeld = true
 				break
 			}
 			return err
 		}
 		if block == nil {
 			continue
+		}
+		if slot > nextSlot {
+			linked, err := parentIsBefore(tx, block.Block.ParentRoot, nextSlot)
+			if err != nil {
+				return err
+			}
+			if !linked {
+				blockNotHeld = true
+				break
+			}
 		}
 
 		// Read the fork digest
@@ -91,9 +107,43 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		written++
+		nextSlot = slot + 1
 	}
 
-	return nil
+	if written > 0 || endSlot == req.StartSlot {
+		return nil
+	}
+	if !blockNotHeld {
+		var firstSlot uint64
+		var firstRoot common.Hash
+		if err := beacon_indicies.RangeBlockRoots(tx, min(req.StartSlot, math.MaxUint32), math.MaxUint32, func(slot uint64, root common.Hash) bool {
+			firstSlot, firstRoot = slot, root
+			return false
+		}); err != nil {
+			return err
+		}
+		if firstRoot == (common.Hash{}) {
+			return nil
+		}
+		if firstSlot >= endSlot {
+			parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
+			if err != nil {
+				return err
+			}
+			if linked, err := parentIsBefore(tx, parentRoot, req.StartSlot); err != nil || linked {
+				return err
+			}
+		}
+	}
+	if err := c.renewChunkWriteDeadline(s, start); err != nil {
+		return err
+	}
+	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+}
+
+func parentIsBefore(tx kv.Tx, parentRoot common.Hash, slot uint64) (bool, error) {
+	parentSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, parentRoot)
+	return parentSlot != nil && *parentSlot < slot, err
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
