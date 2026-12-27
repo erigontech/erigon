@@ -121,20 +121,25 @@ func (c *auraChain) simulateBlocks(t *testing.T, engine *aura.AuRa, base uint64,
 // extend imports one block per signer; the import executes each block and checks its root.
 func (c *auraChain) extend(t *testing.T, signers ...common.Address) {
 	for _, signer := range signers {
-		c.importBlock(t, signer, nil)
+		c.importBlock(t, signer, nil, 0)
 	}
 }
 
 // signal imports a block signed by signer with a transaction that makes contract emit InitiateChange.
 func (c *auraChain) signal(t *testing.T, signer, contract common.Address) {
-	c.importBlock(t, signer, &contract)
+	c.importBlock(t, signer, &contract, 0)
 }
 
-func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *common.Address) {
+// importBlock imports a block signed by signer, with a transaction to contract if set, and with gasLimit gas if set.
+func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *common.Address, gasLimit uint64) {
 	parent := c.head
 	header := builder.MakeEmptyHeader(parent, c.genesis.Config, parent.Time+5, nil)
 	header.Coinbase = signer
 	block := simulatedBlock(signer, contract, c.nonce)
+	if gasLimit > 0 {
+		header.GasLimit = gasLimit
+		block.BlockOverrides.GasLimit = (*hexutil.Uint64)(&gasLimit)
+	}
 	var txs types.Transactions
 	if contract != nil {
 		txn, err := types.SignTx(types.NewTransaction(c.nonce, *contract, new(uint256.Int), uint64(*block.Calls[0].Gas), uint256.NewInt(1), nil), *types.LatestSignerForChainID(c.genesis.Config.ChainID), auraSenderKey)
@@ -560,4 +565,36 @@ func TestSimulateV1AuRaValidatorSetChange(t *testing.T) {
 		c.extend(t, signer)
 		require.Equal(t, c.head.Root, result[i].StateRoot, "block %d", i+1)
 	}
+}
+
+// TestSimulateV1AuRaGasLimitContract checks that the gas limit contract runs in the context of the parent block, as on
+// import. At block 75, near the end of Chiado's first staking epoch, the contract returns 4,000,000 gas, so import takes
+// 12,500,000 gas for block 75, 4,000,000 for block 76 and 12,500,000 for block 77.
+func TestSimulateV1AuRaGasLimitContract(t *testing.T) {
+	genesis := chainspec.ChiadoGenesisBlock()
+	signer := common.Address(genesis.Config.Aura.Validators.Multi[0].List[0])
+	c := newAuRaChainFromGenesis(t, genesis)
+	for range 74 {
+		c.importBlock(t, signer, nil, 12_500_000)
+	}
+	base := c.head.Hash()
+	limits := []uint64{12_500_000, 4_000_000, 12_500_000}
+	blocks := make([]SimulatedBlock, len(limits))
+	for i := range blocks {
+		blocks[i] = simulatedBlock(signer, nil, 0)
+		blocks[i].BlockOverrides.GasLimit = (*hexutil.Uint64)(&limits[i])
+	}
+	result, err := c.simulateBlocks(t, c.engine, 74, blocks)
+	require.NoError(t, err)
+	for i, gasLimit := range limits {
+		c.importBlock(t, signer, nil, gasLimit)
+		require.Equal(t, c.head.Root, result[i].StateRoot, "block %d", 75+i)
+	}
+
+	// Without the parent's header the contract has no context to run in, so the request fails as for any missing ancestor.
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.HeaderNumber, base[:])
+	}))
+	_, err = c.simulateBlocks(t, c.engine, 74, blocks[:1])
+	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
 }
