@@ -43,14 +43,12 @@ type unavailableBlocksReader struct {
 	blocksBySlot map[uint64]*cltypes.SignedBeaconBlock
 }
 
-func (r *unavailableBlocksReader) ReadBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r *unavailableBlocksReader) ReadBlockBySlotWithCoverage(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
 	if slot == 42 {
-		return nil, snapshot_format.ErrExecutionBodyNotFound
+		return nil, false, snapshot_format.ErrExecutionBodyNotFound
 	}
-	return r.blocksBySlot[slot], nil
+	return r.blocksBySlot[slot], false, nil
 }
-
-func (r *unavailableBlocksReader) IsFrozen(uint64) bool { return false }
 
 func (r *unavailableBlocksReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	return nil, snapshot_format.ErrExecutionBodyNotFound
