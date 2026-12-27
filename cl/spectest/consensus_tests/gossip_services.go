@@ -193,6 +193,8 @@ type gossipServices struct {
 	payloadAttestation services.PayloadAttestationService
 	preferences        services.ProposerPreferencesService
 	exit               services.VoluntaryExitService
+	attesterSlashing   services.AttesterSlashingService
+	proposerSlashing   services.ProposerSlashingService
 	attestation        services.AttestationService
 	aggregate          services.AggregateAndProofService
 	blob               services.BlobSidecarsService
@@ -294,6 +296,8 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		payloadAttestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
 		preferences:        services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
 		exit:               services.NewVoluntaryExitService(operationsPool, emitters, syncedData, &gossipCfg, clock, verifier),
+		attesterSlashing:   services.NewAttesterSlashingService(forkStore, &gossipCfg),
+		proposerSlashing:   services.NewProposerSlashingService(operationsPool, syncedData, &gossipCfg, clock, emitters),
 		attestation: services.NewAttestationService(ctx, store, aggregation.NewAggregationPool(ctx, &gossipCfg, networkCfg, clock), operationsPool.PQAttestations,
 			clock, syncedData, &gossipCfg, networkCfg, emitters, verifier, false),
 		aggregate: services.NewAggregateAndProofService(ctx, syncedData, store, clock, &gossipCfg, networkCfg, operationsPool, false, verifier, false),
@@ -301,6 +305,7 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		column:    services.NewDataColumnSidecarService(ctx, &gossipCfg, clock, store, syncedData, columnStorage, emitters, nil),
 	}
 
+	gossipCtx := serviceinterface.WithGossipPeer(ctx, "spectest")
 	// Messages without a fixture time are validated at the store time.
 	now.Set(time.UnixMilli(int64(store.timeMs)))
 	for i, message := range meta.Messages {
@@ -308,7 +313,7 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 			now.Set(time.UnixMilli(int64(*message.CurrentTimeMS)))
 			store.tick(*message.CurrentTimeMS)
 		}
-		serviceErr, err := fixtureServices.process(ctx, root, c.Version(), message)
+		serviceErr, err := fixtureServices.process(gossipCtx, root, c.Version(), message)
 		if err != nil {
 			return fmt.Errorf("message %d %s: %w", i, message.Message, err)
 		}
@@ -552,6 +557,10 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		return processGossip(ctx, s.preferences, nil, data, version)
 	case strings.HasPrefix(name, "voluntary_exit_"):
 		return processGossip(ctx, s.exit, nil, data, version)
+	case strings.HasPrefix(name, "attester_slashing_"):
+		return processGossip(ctx, s.attesterSlashing, nil, data, version)
+	case strings.HasPrefix(name, "proposer_slashing_"):
+		return processGossip(ctx, s.proposerSlashing, nil, data, version)
 	case strings.HasPrefix(name, "attestation_"):
 		// The service decodes only the Electra message.
 		attestation := &solid.Attestation{}
