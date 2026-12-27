@@ -36,19 +36,35 @@ import (
 
 const caplinPruneArgsEnv = "ERIGON_TEST_CAPLIN_PRUNE_ARGS"
 
+func caplinDevnetFlags(t *testing.T, dir, config string) (string, string) {
+	t.Helper()
+	path := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	return "--caplin.custom-config=" + path, "--caplin.custom-genesis=" + filepath.Join(dir, "genesis.ssz")
+}
+
+func caplinRetentionArgs(cfg clparams.CaplinConfig, flags string) []string {
+	args := strings.Fields(flags)
+	if cfg.Devnet != nil {
+		args = append(args, "--caplin.custom-config="+cfg.CustomConfigPath, "--caplin.custom-genesis="+cfg.CustomGenesisStatePath)
+	}
+	return args
+}
+
 func parseCaplin(t *testing.T, networkID uint64, args ...string) (clparams.CaplinConfig, string) {
 	t.Helper()
 	mode, distance, sidecars, pruneStates := CaplinPruneModeFlag, CaplinPruneDistanceFlag, CaplinPruneSidecarsFlag, CaplinPruneStatesFlag
 	blocks, states, blobs := CaplinArchiveBlocksFlag, CaplinArchiveStatesFlag, CaplinArchiveBlobsFlag
 	fromSlot, columns, noPruning := CaplinArchiveBlobsFromSlotFlag, CaplinColumnKeepSlotsFlag, CaplinDisableBlobPruningFlag
-	immediate, snapgen, engineAPI, customConfig := CaplinImmediateBlobBackfillFlag, CaplinEnableSnapshotGeneration, CaplinUseEngineApiFlag, CaplinCustomConfigFlag
+	immediate, snapgen, engineAPI := CaplinImmediateBlobBackfillFlag, CaplinEnableSnapshotGeneration, CaplinUseEngineApiFlag
+	customConfig, customGenesis := CaplinCustomConfigFlag, CaplinCustomGenesisFlag
 	var out bytes.Buffer
 	previous := log.Root().GetHandler()
 	log.Root().SetHandler(log.StreamHandler(&out, log.LogfmtFormat()))
 	defer log.Root().SetHandler(previous)
 	cfg := ethconfig.Config{NetworkID: networkID}
 	app := &cli.Command{
-		Flags: []cli.Flag{&mode, &distance, &sidecars, &pruneStates, &blocks, &states, &blobs, &fromSlot, &columns, &noPruning, &immediate, &snapgen, &engineAPI, &customConfig},
+		Flags: []cli.Flag{&mode, &distance, &sidecars, &pruneStates, &blocks, &states, &blobs, &fromSlot, &columns, &noPruning, &immediate, &snapgen, &engineAPI, &customConfig, &customGenesis},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			setCaplin(cmd, &cfg)
 			return nil
@@ -69,8 +85,7 @@ func deprecationLines(logs string) []string {
 }
 
 func TestCaplinPruneFlagsSetRetention(t *testing.T) {
-	custom := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(custom, []byte("MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 10\n"), 0o644))
+	custom, genesis := caplinDevnetFlags(t, t.TempDir(), "MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 10\n")
 	from := func(slot uint64) clparams.CaplinFloor {
 		return clparams.CaplinFloor{Archive: true, Slot: slot}
 	}
@@ -101,7 +116,7 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: sidecars(true, from(9_000_000))},
 		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all", want: sidecars(true, from(0))},
 		{args: "--caplin.prune.sidecars=262144", network: chainspec.GnosisChainID, want: sidecars(false, distance(262_144))},
-		{args: "--caplin.prune.sidecars=320 --caplin.custom-config=" + custom, want: sidecars(false, distance(320))},
+		{args: "--caplin.prune.sidecars=320 " + custom + " " + genesis, want: sidecars(false, distance(320))},
 		{args: "--caplin.snapgen --caplin.prune.sidecars=300000", want: sidecars(false, distance(300_000))},
 		{args: "--caplin.snapgen --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: sidecars(true, from(9_000_000))},
 	} {
@@ -113,10 +128,7 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 			require.Equal(t, tc.args != "", cfg.RetentionSet)
 			require.Equal(t, tc.args != "", cfg.PruneFlagsSet)
 			require.Equal(t, tc.want, cfg.Retention)
-			flags := strings.Fields(cfg.Retention.Flags())
-			if cfg.CustomConfigPath != "" {
-				flags = append(flags, "--caplin.custom-config="+cfg.CustomConfigPath)
-			}
+			flags := caplinRetentionArgs(cfg, cfg.Retention.Flags())
 			got, _ := parseCaplin(t, tc.network, flags...)
 			require.Equal(t, tc.want, got.Retention)
 			require.Empty(t, deprecationLines(logs))
@@ -151,6 +163,8 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 	combined := func(flag string) string {
 		return "--" + flag + " cannot be combined with the --caplin.prune.* flags"
 	}
+	custom := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(custom, []byte("PRESET_BASE: mainnet\n"), 0o600))
 	for _, tc := range []struct {
 		args, network, want string
 	}{
@@ -164,6 +178,7 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 		{args: "--caplin.prune.states=keep-all", want: "--caplin.prune.states=keep-all needs --caplin.prune.distance=keep-all"},
 		{args: "--caplin.prune.sidecars=131071", want: "below the sidecar window of this chain: the minimum is 131072"},
 		{args: "--caplin.prune.sidecars=131072", network: "gnosis", want: "below the sidecar window of this chain: the minimum is 262144"},
+		{args: "--caplin.prune.sidecars=131072 --caplin.custom-config=" + custom, want: "devnet config and genesis state paths must be set together"},
 		{args: "--caplin.prune.sidecars=1056769", want: "is above the block window 1056768 and needs --caplin.prune.distance=keep-all"},
 		{args: "--caplin.prune.sidecars=from:9000000", want: "--caplin.prune.sidecars=from:9000000 needs --caplin.prune.distance=keep-all"},
 		{args: "--caplin.prune.sidecars=keep-all", want: "--caplin.prune.sidecars=keep-all needs --caplin.prune.distance=keep-all"},
@@ -208,6 +223,7 @@ func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
 }
 
 func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
+	custom, genesis := caplinDevnetFlags(t, t.TempDir(), "MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 10\n")
 	const (
 		singular            = " is deprecated and goes away in the next release"
 		plural              = " are deprecated and go away in the next release"
@@ -215,7 +231,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
 		pruningEffect       = ": without it, Caplin deletes expired blob folders except those kept as history"
-		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form" + pruningEffect
+		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form"
 		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "; it has no new form"
 		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
 		engineAPINoForm     = "the --caplin.prune.* flags are ignored when engine API is enabled"
@@ -259,6 +275,16 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		},
 		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular, "use --caplin.prune.sidecars=131072"},
 		{
+			"--caplin.blobs-immediate-backfill " + custom + " " + genesis,
+			"--caplin.blobs-immediate-backfill" + singular,
+			"use --caplin.prune.sidecars=320",
+		},
+		{
+			"--caplin.blobs-immediate-backfill --caplin.custom-config=" + filepath.Join(t.TempDir(), "missing.yaml") + " " + genesis,
+			"--caplin.blobs-immediate-backfill" + singular,
+			"use --caplin.prune.sidecars=131072",
+		},
+		{
 			"--caplin.blobs-immediate-backfill --caplin.custom-config=" + filepath.Join(t.TempDir(), "missing.yaml"),
 			"--caplin.blobs-immediate-backfill" + singular,
 			"use --caplin.prune.sidecars=131072",
@@ -272,14 +298,14 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"--caplin.blocks-archive, --caplin.blobs-immediate-backfill" + plural,
 			blocksForm + " --caplin.prune.sidecars=131072",
 		},
-		{"--caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular, "use no new flag" + noPruningHasNoForm},
+		{"--caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular, "use no new flag" + noPruningHasNoForm + pruningEffect},
 		{"--caplin.prune.mode=archive --caplin.blobs-no-pruning", withPruneFlags, ""},
 		{"--caplin.prune.sidecars=131072 --caplin.blobs-no-pruning", withPruneFlags + pruningEffect, ""},
 		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + plural, "use " + sidecarsAll},
 		{
 			"--caplin.blobs-archive-from-slot=9000000 --caplin.blobs-no-pruning",
 			"--caplin.blobs-archive-from-slot, --caplin.blobs-no-pruning" + plural,
-			blocksForm + " --caplin.prune.sidecars=from:9000000" + noPruningHasNoForm,
+			blocksForm + " --caplin.prune.sidecars=from:9000000" + noPruningHasNoForm + ": without it, Caplin deletes blobs older than both the start slot and the serving window",
 		},
 		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + "; " + engineAPINoForm, ""},
 		{"--caplin.use-engine-api --caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "; " + engineAPINoForm, engineAPINoForm},
@@ -300,13 +326,21 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			require.Equal(t, tc.advice, cfg.RetentionAdvice)
 			if strings.HasPrefix(tc.advice, "use --") {
 				flags, _, _ := strings.Cut(strings.TrimPrefix(tc.advice, "use "), ";")
-				next, _ := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(flags)...)
+				next, _ := parseCaplin(t, chainspec.MainnetChainID, caplinRetentionArgs(cfg, flags)...)
 				require.Equal(t, next.Retention, cfg.AdvisedRetention)
 			} else if tc.advice != "" {
 				require.Equal(t, clparams.CaplinRetention{}, cfg.AdvisedRetention)
 			}
 		})
 	}
+}
+
+func TestCaplinImmediateBackfillAlreadyStoresWholeBlobs(t *testing.T) {
+	cfg, logs := parseCaplin(t, chainspec.MainnetChainID, "--caplin.blobs-immediate-backfill", "--caplin.columns-keep-slots=200000")
+	require.True(t, cfg.IsArchivedMode())
+	require.Contains(t, cfg.RetentionAdvice, "use --caplin.prune.sidecars=200000")
+	require.NotContains(t, cfg.RetentionAdvice, "also takes all data columns and stores whole blobs")
+	require.NotContains(t, logs, "also takes all data columns and stores whole blobs")
 }
 
 func TestCaplinPrintedNewFormGivesTheRetentionOfTheOldFlags(t *testing.T) {
@@ -340,13 +374,12 @@ func TestCaplinImmediateBackfillWarningUsesTheWindowOfTheChain(t *testing.T) {
 }
 
 func TestCaplinColumnWarningWithShorterColumnWindow(t *testing.T) {
-	custom := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(custom, []byte("MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 5\n"), 0o644))
+	custom, genesis := caplinDevnetFlags(t, t.TempDir(), "MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 5\n")
 
-	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.custom-config="+custom, "--caplin.columns-keep-slots=200")
+	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, custom, genesis, "--caplin.columns-keep-slots=200")
 	require.Contains(t, cfg.RetentionAdvice, "use --caplin.prune.sidecars=320")
 
-	cfg, _ = parseCaplin(t, chainspec.MainnetChainID, "--caplin.custom-config="+custom, "--caplin.columns-keep-slots=200", "--caplin.blobs-archive")
+	cfg, _ = parseCaplin(t, chainspec.MainnetChainID, custom, genesis, "--caplin.columns-keep-slots=200", "--caplin.blobs-archive")
 	require.Contains(t, cfg.RetentionAdvice, "--caplin.columns-keep-slots has no new form with a blob archive")
 }
 

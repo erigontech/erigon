@@ -46,10 +46,11 @@ func parseCaplinFlags(t *testing.T, args ...string) clparams.CaplinConfig {
 	t.Helper()
 	blocks, states, blobs := CaplinArchiveBlocksFlag, CaplinArchiveStatesFlag, CaplinArchiveBlobsFlag
 	fromSlot, noPruning, engineAPI := CaplinArchiveBlobsFromSlotFlag, CaplinDisableBlobPruningFlag, CaplinUseEngineApiFlag
-	immediate, snapgen, customConfig := CaplinImmediateBlobBackfillFlag, CaplinEnableSnapshotGeneration, CaplinCustomConfigFlag
+	immediate, snapgen := CaplinImmediateBlobBackfillFlag, CaplinEnableSnapshotGeneration
+	customConfig, customGenesis := CaplinCustomConfigFlag, CaplinCustomGenesisFlag
 	var cfg ethconfig.Config
 	app := &cli.Command{
-		Flags: []cli.Flag{&blocks, &states, &blobs, &fromSlot, &noPruning, &engineAPI, &immediate, &snapgen, &customConfig},
+		Flags: []cli.Flag{&blocks, &states, &blobs, &fromSlot, &noPruning, &engineAPI, &immediate, &snapgen, &customConfig, &customGenesis},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			if slices.Contains(args, configFileFromSlot) {
 				require.NoError(t, cmd.Set(fromSlot.Name, "9000000"))
@@ -75,7 +76,13 @@ func caplinRetentionReaders(beaconCfg *clparams.BeaconChainConfig, c clparams.Ca
 func caplinRetentionRow(t *testing.T, beaconCfg *clparams.BeaconChainConfig, args []string) string {
 	t.Helper()
 	if !slices.Contains(args, "--"+CaplinEnableSnapshotGeneration.Name) {
-		return caplinRetentionReaders(beaconCfg, parseCaplinFlags(t, args...))
+		cfg := parseCaplinFlags(t, args...)
+		if cfg.IsDevnet() {
+			var err error
+			beaconCfg, _, err = cfg.LoadDevnetConfig()
+			require.NoError(t, err)
+		}
+		return caplinRetentionReaders(beaconCfg, cfg)
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCaplinRetentionFlagReaders$")
 	cmd.Env = append(os.Environ(), caplinFlagsEnv+"="+strings.Join(args, " "))
@@ -150,7 +157,15 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 		engineAPI,
 	)
 	fromSlotOrFile := append(slices.Clip(fromSlot), configFileFromSlot)
-	flagSets = append(flagSets, product(fromSlotOrFile, engineAPI, set(CaplinImmediateBlobBackfillFlag.Name), set(CaplinCustomConfigFlag.Name, "config.yaml"))...)
+	dir := t.TempDir()
+	custom, genesis := caplinDevnetFlags(t, dir, `ALTAIR_FORK_EPOCH: 74240
+BELLATRIX_FORK_EPOCH: 144896
+CAPELLA_FORK_EPOCH: 194048
+DENEB_FORK_EPOCH: 269568
+`)
+	for _, args := range product(fromSlotOrFile, engineAPI, set(CaplinImmediateBlobBackfillFlag.Name)) {
+		flagSets = append(flagSets, args, append(slices.Clip(args), custom, genesis))
+	}
 	for _, args := range product(fromSlotOrFile, engineAPI) {
 		flagSets = append(flagSets, append(slices.Clip(args), "--"+CaplinEnableSnapshotGeneration.Name))
 	}
@@ -158,6 +173,7 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 	var rows []string
 	for _, args := range flagSets {
 		name := strings.ReplaceAll(strings.Join(args, " "), "--caplin.", "")
+		name = strings.ReplaceAll(name, dir+string(filepath.Separator), "")
 		rows = append(rows, fmt.Sprintf("[%s] %s", name, caplinRetentionRow(t, beaconCfg, args)))
 	}
 
