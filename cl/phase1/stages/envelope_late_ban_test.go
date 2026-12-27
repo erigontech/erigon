@@ -47,24 +47,6 @@ func withBadSignature(t *testing.T, cfg *clparams.BeaconChainConfig, graph *chai
 	return bad
 }
 
-func TestMergeFetchedEnvelopesKeepsFirstAttribution(t *testing.T) {
-	rootA, rootB, rootStored := common.Hash{1}, common.Hash{2}, common.Hash{3}
-	newEnvelope := func() *cltypes.SignedExecutionPayloadEnvelope { return &cltypes.SignedExecutionPayloadEnvelope{} }
-	storedEnvelope, envA, envA2, envB := newEnvelope(), newEnvelope(), newEnvelope(), newEnvelope()
-	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{rootStored: storedEnvelope}
-	servedBy := map[common.Hash]string{}
-
-	mergeFetchedEnvelopes(envelopes, servedBy, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{rootA: envA}, map[common.Hash]string{rootA: "p1"})
-	mergeFetchedEnvelopes(envelopes, servedBy,
-		map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{rootB: envB, rootA: envA2, rootStored: newEnvelope()},
-		map[common.Hash]string{rootB: "p2", rootA: "p2", rootStored: "p2"})
-
-	require.Same(t, envA, envelopes[rootA])
-	require.Same(t, envB, envelopes[rootB])
-	require.Same(t, storedEnvelope, envelopes[rootStored])
-	require.Equal(t, map[common.Hash]string{rootA: "p1", rootB: "p2"}, servedBy)
-}
-
 func TestWaitForSelectedHeadEnvelopeBansPeerServingBadSignature(t *testing.T) {
 	headRoot := common.HexToHash("0x1234")
 	signatureErr := fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)

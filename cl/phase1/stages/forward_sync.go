@@ -375,7 +375,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		if envelope == nil {
 			return true, nil
 		}
-		// The apply checks data availability before the signature, and may not check the signature at all.
+		// Validate before the apply, so that only a valid envelope counts as arrived.
 		err := cfg.forkChoice.ValidateExecutionPayloadEnvelopeForGossip(envelope)
 		if err == nil {
 			err = cltypes.ValidateExecutionPayloadEnvelopeBidCommitments(cfg.beaconCfg, tip, envelope)

@@ -620,7 +620,7 @@ Process:
 	var invalidEnvelopePeer string
 	defer func() {
 		if invalidEnvelopePeer != "" {
-			ban(ctx, invalidEnvelopePeer)
+			ban(f.ctx, invalidEnvelopePeer)
 		}
 	}()
 	f.mu.Lock()
@@ -635,6 +635,9 @@ Process:
 
 	previousHighestSlotProcessed := f.highestSlotProcessed
 	highestSlotProcessed, err := f.process(previousHighestSlotProcessed, processBlocks, envelopes)
+	if invalidEnvelope, ok := errors.AsType[*InvalidEnvelopeError](err); ok {
+		invalidEnvelopePeer = servedBy[invalidEnvelope.Root]
+	}
 	if err != nil && ctx.Err() != nil {
 		return
 	}
@@ -651,9 +654,6 @@ Process:
 		}
 		if processPeer != "" && shouldBanProcessPeer(processPeer, err) && f.banPeer != nil {
 			f.banPeer(processPeer)
-		}
-		if invalidEnvelope, ok := errors.AsType[*InvalidEnvelopeError](err); ok {
-			invalidEnvelopePeer = servedBy[invalidEnvelope.Root]
 		}
 		return
 	}
@@ -889,7 +889,7 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 	var invalidEnvelopePeer string
 	defer func() {
 		if invalidEnvelopePeer != "" {
-			ban(ctx, invalidEnvelopePeer)
+			ban(f.ctx, invalidEnvelopePeer)
 		}
 	}()
 	f.mu.Lock()

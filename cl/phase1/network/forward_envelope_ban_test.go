@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -75,7 +76,10 @@ func (s *envelopeBanSentinel) BanPeer(_ context.Context, peer *sentinelproto.Pee
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (s *envelopeBanSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *envelopeBanSentinel) BanPeerForInvalidData(ctx context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.banStarted != nil {
 		s.startOnce.Do(func() { close(s.banStarted) })
 	}
@@ -269,6 +273,72 @@ func TestImportHeldGloasTipHandlesImportResult(t *testing.T) {
 				require.Same(t, f.first, downloader.gloasLookahead)
 				require.Equal(t, uint64(12), downloader.gloasTipRetrySlot)
 			}
+		})
+	}
+}
+
+func TestForwardBeaconDownloaderBansEnvelopePeerWhenDeadlineExpiresDuringImport(t *testing.T) {
+	const requestBudget = 10 * time.Second
+	for _, tc := range []struct {
+		name         string
+		badSignature bool
+		wantDataBans []string
+	}{
+		{name: "bad signature", badSignature: true, wantDataBans: []string{"envelope-peer"}},
+		{name: "timeout only"},
+	} {
+		t.Run("batch/"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeBanFixture(t, false)
+				downloader := f.newBatchDownloader(t, "block-peer", nil)
+				ctx, cancel := context.WithTimeout(t.Context(), requestBudget)
+				defer cancel()
+				processed := false
+				downloader.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					require.Contains(t, envelopes, f.root)
+					processed = true
+					<-ctx.Done()
+					if tc.badSignature {
+						return highest, f.badSignatureProcessError()
+					}
+					return highest, ctx.Err()
+				})
+
+				downloader.RequestMore(ctx)
+
+				require.True(t, processed)
+				dataBans, blockBans := f.sentinel.bans()
+				require.Equal(t, tc.wantDataBans, dataBans)
+				require.Empty(t, blockBans)
+			})
+		})
+		t.Run("held tip/"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeBanFixture(t, false)
+				downloader := newHeldTipDownloader(t, f.cfg, f.client, f.first, "tip-peer")
+				downloader.SetCurrentSlotSampler(func() uint64 { return 11 })
+				downloader.SetProcessFunction(func(uint64, []*cltypes.SignedBeaconBlock, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					return 10, nil
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), requestBudget)
+				defer cancel()
+				processed := false
+
+				require.False(t, downloader.ImportHeldGloasTip(ctx, time.Second, func(_ *cltypes.SignedBeaconBlock, _ common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) (bool, error) {
+					require.NotNil(t, envelope)
+					processed = true
+					<-ctx.Done()
+					if tc.badSignature {
+						return false, fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
+					}
+					return false, ctx.Err()
+				}))
+
+				require.True(t, processed)
+				dataBans, blockBans := f.sentinel.bans()
+				require.Equal(t, tc.wantDataBans, dataBans)
+				require.Empty(t, blockBans)
+			})
 		})
 	}
 }

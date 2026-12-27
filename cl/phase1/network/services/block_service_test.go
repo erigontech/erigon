@@ -1344,7 +1344,6 @@ func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testin
 		{name: "bad signature with cancelled fetch context", applyErr: badSignature, cancelOnApply: true, wantBanCtxErr: []error{nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
 			var banCtxErrs []error
 			fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
@@ -1353,8 +1352,6 @@ func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testin
 					return nil, func(context.Context) {}, err
 				}
 				return envelope, func(ctx context.Context) {
-					mu.Lock()
-					defer mu.Unlock()
 					banCtxErrs = append(banCtxErrs, ctx.Err())
 				}, nil
 			}
@@ -1380,8 +1377,6 @@ func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testin
 				defer service.envelopeFetchMu.Unlock()
 				return len(service.envelopeFetches) == 0
 			}, 5*time.Second, time.Millisecond)
-			mu.Lock()
-			defer mu.Unlock()
 			require.Equal(t, tc.wantBanCtxErr, banCtxErrs)
 		})
 	}

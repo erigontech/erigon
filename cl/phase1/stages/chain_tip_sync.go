@@ -1055,25 +1055,10 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 		return
 	}
 	result, resultServedBy, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, ban)
-	mergeFetchedEnvelopes(envelopes, servedBy, result, resultServedBy)
+	maps.Copy(envelopes, result)
+	maps.Copy(servedBy, resultServedBy)
 	if missing := len(network.FilterReceived(remaining, envelopes)); missing > 0 {
 		log.Debug("[chainTipSync] some parent envelopes still missing", "missing", missing, "err", err)
-	}
-}
-
-// mergeFetchedEnvelopes adds the roots of result that envelopes lacks, with their serving peers.
-func mergeFetchedEnvelopes(
-	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-	servedBy map[common.Hash]string,
-	result map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-	resultServedBy map[common.Hash]string,
-) {
-	for root, envelope := range result {
-		if _, ok := envelopes[root]; ok {
-			continue
-		}
-		envelopes[root] = envelope
-		servedBy[root] = resultServedBy[root]
 	}
 }
 

@@ -58,7 +58,7 @@ func BanOnce(ban func(context.Context, string)) func(context.Context, string) {
 
 // RequestEnvelopesFrantically requests execution payload envelopes from the network for the given beacon block roots.
 // It first tries by-root, then falls back to by-range using the slot range of fullBlocks.
-// Envelopes that fail validation are dropped and requested again within the batch deadline.
+// Envelopes that fail validation, except with ErrEnvelopeBlockUnknown, are dropped and requested again within the batch deadline.
 // With banPeer, a peer is banned for a complete invalid response (rpc.ErrInvalidResponse, not incomplete), or for an envelope
 // that fails the validator with cltypes.ErrEnvelopeBidMismatch or eth2.ErrInvalidEnvelopeSignature. A payload hash mismatch does not ban.
 // EMPTY blocks will not have envelopes on the network, so timeout is non-fatal.
