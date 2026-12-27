@@ -75,7 +75,7 @@ type historyDownloader interface {
 	SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error)
 	SetSlotToDownload(uint64)
 	SetThrottle(time.Duration)
-	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool
+	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error)
 }
 
 type blobHistoryDownloader interface {
@@ -140,12 +140,14 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 		}
 	}
 	signature := envelope.SignatureBytes()
-	if !signatureVerifiable || len(signature) != solid.SignatureSize(block.Version()) {
+	if len(signature) != solid.SignatureSize(block.Version()) {
 		return nil
 	}
-	stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-	if err != nil || (found && len(stored) == len(signature)) {
-		return err
+	if !signatureVerifiable {
+		stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
+		if err != nil || (found && len(stored) == len(signature)) {
+			return err
+		}
 	}
 	return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot, signature)
 }
@@ -219,7 +221,10 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			if err := network.ValidateDownloadedGloasEnvelope(cfg.beaconCfg, blk, envelope); err != nil {
 				return false, fmt.Errorf("invalid downloaded Gloas envelope: %w", err)
 			}
-			signatureVerifiable = cfg.downloader.GloasEnvelopeSignatureVerifiable(blk, envelope)
+			signatureVerifiable, err = cfg.downloader.GloasEnvelopeSignatureVerifiable(blk, envelope)
+			if err != nil {
+				return false, fmt.Errorf("look up Gloas envelope signer: %w", err)
+			}
 		}
 		tx, err := cfg.indiciesDB.BeginRw(ctx)
 		if err != nil {

@@ -309,9 +309,9 @@ func (b *BackwardBeaconDownloader) SetGloasEnvelopeSignatureValidator(anchorStat
 	}
 }
 
-func (b *BackwardBeaconDownloader) GloasEnvelopeSignatureVerifiable(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+func (b *BackwardBeaconDownloader) GloasEnvelopeSignatureVerifiable(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
 	_, known, err := backfilledGloasEnvelopeSigningKey(b.gloasSignatureState, block, envelope)
-	return err == nil && known
+	return known, err
 }
 
 // SetOnInitialGloasBlock persists the trusted anchor without classifying its payload before traversing its ancestors.
