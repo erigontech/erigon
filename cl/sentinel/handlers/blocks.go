@@ -46,9 +46,11 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	if cost := requestCost(req.Count, 1, MaxRequestsBlocks); !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, requestCost(req.Count, 1, MaxRequestsBlocks))
+	if err != nil {
+		return err
 	}
+	start = start.Add(waited)
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
 	if err != nil {
@@ -62,7 +64,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
 	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
-	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); slot++ {
+	for slot := req.StartSlot; slot < endSlot && written < limit && !c.responseBudgetSpent(start, written); slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
@@ -113,9 +115,11 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	}
 
 	// Cap the charge at the response limit so peers retain credit for the remaining roots.
-	if cost := requestCost(uint64(req.Length()), 1, MaxRequestsBlocks); !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, requestCost(uint64(req.Length()), 1, MaxRequestsBlocks))
+	if err != nil {
+		return err
 	}
+	start = start.Add(waited)
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
 	if err != nil {
@@ -127,7 +131,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	// Only successfully written blocks count toward the response limit; missing or
 	// duplicate roots must not prevent later known blocks from being served.
 	written := 0
-	for i := 0; i < req.Length() && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); i++ {
+	for i := 0; i < req.Length() && written < limit && !c.responseBudgetSpent(start, written); i++ {
 		blockRoot := req.Get(i)
 		if _, ok := seen[blockRoot]; ok {
 			continue
