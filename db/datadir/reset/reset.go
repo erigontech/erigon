@@ -300,8 +300,15 @@ func (reset *Reset) Run() (err error) {
 			return mixed
 		}
 	}
+	marked, err := snaptype.HasPrivateMarker(reset.Dirs.Snap)
+	if err != nil {
+		return fmt.Errorf("resetting snapshots: %w", err)
+	}
+	if err = reset.doCaplin(caplinStores); err != nil {
+		return fmt.Errorf("removing Caplin data: %w", err)
+	}
 	logger.Info("Resetting snapshots directory", "path", reset.pathForLog(datadir.SnapDir))
-	err = reset.doSnapshots()
+	err = reset.doSnapshots(marked)
 	if err != nil {
 		err = fmt.Errorf("resetting snapshots: %w", err)
 		return
@@ -326,9 +333,6 @@ func (reset *Reset) Run() (err error) {
 		if err != nil {
 			return fmt.Errorf("removing extra dir %q: %w", extraDir, err)
 		}
-	}
-	if err = reset.doCaplin(caplinStores); err != nil {
-		return fmt.Errorf("removing Caplin data: %w", err)
 	}
 	logger.Info("Removing chaindata dir", "path", reset.pathForLog(dbcfg.ChainDB))
 	ra := reset.makeRemoveAll(slashName(dbcfg.ChainDB).MustLocalize())
@@ -468,11 +472,7 @@ type resetItemInfo struct {
 	inPreverified bool
 }
 
-func (reset *Reset) doSnapshots() (err error) {
-	marked, err := snaptype.HasPrivateMarker(reset.Dirs.Snap)
-	if err != nil {
-		return err
-	}
+func (reset *Reset) doSnapshots(marked bool) (err error) {
 	removePrivate := reset.RemoveUnknown && marked
 	snapDir := reset.dataDirOsPath().Join(datadir.SnapDir)
 	marker := snapDir.Join(snaptype.PrivateMarkerName)

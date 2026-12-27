@@ -529,7 +529,9 @@ func TestResetCaplinRefusesDanglingLinkInsideStore(t *testing.T) {
 	link := filepath.Join(dirs.CaplinLatest, "link")
 	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), link))
 
-	_, err := runTestResetErr(t, dirs, "--caplin")
+	_, err := runTestResetErr(t, dirs, "--caplin", "--dry-run")
+	require.ErrorContains(t, err, link)
+	_, err = runTestResetErr(t, dirs, "--caplin")
 
 	require.ErrorContains(t, err, link)
 	for _, file := range files {
