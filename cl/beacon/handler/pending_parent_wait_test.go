@@ -151,24 +151,26 @@ func pendingParentWaitFixture(t *testing.T, remaining time.Duration) (*ApiHandle
 // Columns that complete after the first retry: the wait retries at the pace fork choice sets and
 // ends as soon as the envelope is applied.
 func TestAwaitPendingParentPayloadRetriesUntilTheEnvelopeIsApplied(t *testing.T) {
-	handler, forkchoiceStore, postState, baseBlockRoot, applied := pendingParentWaitFixture(t, 5*time.Second)
-	var attempts atomic.Int32
-	forkchoiceStore.RetryPendingEnvelopeFunc = func(context.Context, common.Hash) time.Time {
-		if applied.Load() {
+	synctest.Test(t, func(t *testing.T) {
+		handler, forkchoiceStore, postState, baseBlockRoot, applied := pendingParentWaitFixture(t, 5*time.Second)
+		var attempts atomic.Int32
+		forkchoiceStore.RetryPendingEnvelopeFunc = func(context.Context, common.Hash) time.Time {
+			if applied.Load() {
+				return time.Time{}
+			}
+			if attempts.Add(1) == 1 {
+				return time.Now().Add(20 * time.Millisecond) // the columns are still missing
+			}
+			applied.Store(true)
 			return time.Time{}
 		}
-		if attempts.Add(1) == 1 {
-			return time.Now().Add(20 * time.Millisecond) // the columns are still missing
-		}
-		applied.Store(true)
-		return time.Time{}
-	}
 
-	start := time.Now()
-	require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
-	require.Less(t, time.Since(start), 2*time.Second)
-	require.True(t, applied.Load())
-	require.Equal(t, int32(2), attempts.Load())
+		start := time.Now()
+		require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
+		require.Less(t, time.Since(start), 2*time.Second)
+		require.True(t, applied.Load())
+		require.Equal(t, int32(2), attempts.Load())
+	})
 }
 
 // An apply that keeps failing is retried at its pace until the cutoff, and no longer after it.
@@ -194,41 +196,40 @@ func TestAwaitPendingParentPayloadRetriesAFailingApplyUntilTheCutoff(t *testing.
 
 // At or after the cutoff a proposal does not wait at all.
 func TestAwaitPendingParentPayloadDoesNotWaitPastTheCutoff(t *testing.T) {
-	handler, forkchoiceStore, postState, baseBlockRoot, _ := pendingParentWaitFixture(t, -time.Millisecond)
-	var retries atomic.Int32
-	forkchoiceStore.RetryPendingEnvelopeFunc = func(context.Context, common.Hash) time.Time {
-		retries.Add(1)
-		return time.Now().Add(time.Millisecond)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		handler, forkchoiceStore, postState, baseBlockRoot, _ := pendingParentWaitFixture(t, -time.Millisecond)
+		var retries atomic.Int32
+		forkchoiceStore.RetryPendingEnvelopeFunc = func(context.Context, common.Hash) time.Time {
+			retries.Add(1)
+			return time.Now().Add(time.Millisecond)
+		}
 
-	start := time.Now()
-	require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
-	require.Less(t, time.Since(start), 500*time.Millisecond)
-	require.Zero(t, retries.Load())
+		start := time.Now()
+		require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.Zero(t, retries.Load())
+	})
 }
 
 // An apply in flight at the cutoff is not cut short by the wait's return or by the request.
 func TestAwaitPendingParentPayloadLetsTheApplyOutliveTheWait(t *testing.T) {
-	handler, forkchoiceStore, postState, baseBlockRoot, _ := pendingParentWaitFixture(t, 50*time.Millisecond)
-	release := make(chan struct{})
-	applyCtxErr := make(chan error, 1)
-	forkchoiceStore.RetryPendingEnvelopeFunc = func(ctx context.Context, _ common.Hash) time.Time {
-		<-release
-		applyCtxErr <- ctx.Err()
-		return time.Time{}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		handler, forkchoiceStore, postState, baseBlockRoot, _ := pendingParentWaitFixture(t, 50*time.Millisecond)
+		release := make(chan struct{})
+		applyCtxErr := make(chan error, 1)
+		forkchoiceStore.RetryPendingEnvelopeFunc = func(ctx context.Context, _ common.Hash) time.Time {
+			<-release
+			applyCtxErr <- ctx.Err()
+			return time.Time{}
+		}
 
-	requestCtx, cancelRequest := context.WithCancel(t.Context())
-	require.NoError(t, handler.awaitPendingParentPayload(requestCtx, postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
-	cancelRequest()
-	close(release)
+		requestCtx, cancelRequest := context.WithCancel(t.Context())
+		require.NoError(t, handler.awaitPendingParentPayload(requestCtx, postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
+		cancelRequest()
+		close(release)
 
-	select {
-	case err := <-applyCtxErr:
-		require.NoError(t, err, "the wait's return must not cancel the apply")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the apply did not finish")
-	}
+		require.NoError(t, <-applyCtxErr, "the wait's return must not cancel the apply")
+	})
 }
 
 // An apply in flight when the wait starts can park the envelope later in the wait: the wait keeps
@@ -351,14 +352,16 @@ func TestAwaitHeadStateAfterChangeWaitsForTheNewHeadState(t *testing.T) {
 }
 
 func TestAwaitHeadStateAfterChangeGivesUpAtTheCutoff(t *testing.T) {
-	handler, forkchoiceStore, postState, staleRoot, _ := pendingParentWaitFixture(t, 50*time.Millisecond)
-	handler.syncedData = synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
-	require.NoError(t, handler.syncedData.OnHeadStateWithBlockRoot(postState, staleRoot))
-	forkchoiceStore.HeadVal = common.Hash{0x42} // its state is never published
+	synctest.Test(t, func(t *testing.T) {
+		handler, forkchoiceStore, postState, staleRoot, _ := pendingParentWaitFixture(t, 50*time.Millisecond)
+		handler.syncedData = synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
+		require.NoError(t, handler.syncedData.OnHeadStateWithBlockRoot(postState, staleRoot))
+		forkchoiceStore.HeadVal = common.Hash{0x42} // its state is never published
 
-	start := time.Now()
-	require.False(t, handler.awaitHeadStateAfterChange(t.Context(), postState.Slot()+1))
-	require.Less(t, time.Since(start), time.Second)
+		start := time.Now()
+		require.False(t, handler.awaitHeadStateAfterChange(t.Context(), postState.Slot()+1))
+		require.Less(t, time.Since(start), time.Second)
+	})
 }
 
 // A published state that is not the fork-choice head would fail the same way: the head moved from
