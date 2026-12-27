@@ -308,9 +308,14 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			versionedHashes = cltypes.VersionedHashesFromCommitments(block.Block.Body.BlobKzgCommitments)
 		}
 
+		columnsMissing := false
 		if checkDataAvaiability {
 			if err := f.checkPreGloasBlockDataAvailability(ctx, block, common.Hash(blockRoot), versionedHashes, columns); err != nil {
-				return err
+				canValidateEarly := newPayload && f.engine != nil && !isVerifiedExecutionPayload && errors.Is(err, ErrEIP7594ColumnDataNotAvailable)
+				if !canValidateEarly || !f.claimEarlyPayloadLocked(block.Block.Slot, blockRoot) {
+					return err
+				}
+				columnsMissing = true
 			}
 		}
 
@@ -366,6 +371,15 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					}
 				}
 			}
+			if columnsMissing {
+				joinImport := join
+				join = func() {
+					if joinImport != nil {
+						joinImport()
+					}
+					columns = f.readCustodyColumns(block)
+				}
+			}
 			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, func() error {
 				_, _, admissionErr = f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
 				return admissionErr
@@ -419,6 +433,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			switch payloadStatus {
 			case execution_client.PayloadStatusNone:
 				log.Debug("OnBlock: EL failed to process block", "block", common.Hash(blockRoot), "err", err)
+				if columnsMissing {
+					return ErrEIP7594ColumnDataNotAvailable
+				}
 				return fmt.Errorf("%w: %w", ErrNewPayloadNoStatus, err)
 			case execution_client.PayloadStatusNotValidated:
 				f.trackOptimisticPayloadLocked(blockRoot, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
@@ -448,6 +465,13 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					return nil
 				}
 				return recheckErr
+			}
+			if columnsMissing {
+				if err := f.checkPreGloasBlockDataAvailability(ctx, block, common.Hash(blockRoot), versionedHashes, columns); err != nil {
+					return err
+				}
+				// The block counts as received only once its data is available.
+				storeTimeMs = f.timeMs.Load()
 			}
 			recordGossipPayload = true
 		}
@@ -683,6 +707,16 @@ func (f *ForkChoiceStore) readCustodyColumns(block *cltypes.SignedBeaconBlock) c
 	cgc := f.peerDas.StateReader().GetAdvertisedCgc()
 	available, err := f.peerDas.IsDataAvailable(block.Block.Slot, blockRoot)
 	return custodyColumnRead{available: available, cgc: cgc, err: err}
+}
+
+// claimEarlyPayloadLocked reports whether the payload of a block that still waits for its columns can go to the EL now.
+// It allows one call per root, so the retries that wait for the columns do not repeat it.
+func (f *ForkChoiceStore) claimEarlyPayloadLocked(slot uint64, blockRoot common.Hash) bool {
+	if slot+1 < f.Slot() || f.syncedDataManager.Syncing() {
+		return false
+	}
+	claimed, _ := f.earlyPayloadRoots.ContainsOrAdd(blockRoot, struct{}{})
+	return !claimed
 }
 
 // checkPreGloasBlockDataAvailability checks that a pre-Gloas block's blob data is available before the block enters
