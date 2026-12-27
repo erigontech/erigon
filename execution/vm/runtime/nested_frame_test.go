@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -231,6 +232,25 @@ func TestHookPanicInCalleeEndLeavesEVMUsable(t *testing.T) {
 			} else {
 				require.Equal(t, []int{0, 1, 2, 3}, depths)
 			}
+		})
+	}
+}
+
+func TestEmptyInitCodeTracesNoOpcode(t *testing.T) {
+	for _, op := range []vm.OpCode{vm.CREATE, vm.CREATE2} {
+		t.Run(op.String(), func(t *testing.T) {
+			nested := 0
+			cfg := &Config{ChainConfig: chain.TestChainOsakaConfig, GasLimit: 1_000_000, EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, d int, _ error) {
+					if d > 1 {
+						nested++
+					}
+				},
+			}}}
+			_, st, err := Execute(program.New().Push(0).Push(0).Push(0).Push(0).Op(op, vm.STOP).Bytes(), nil, cfg)
+			require.NoError(t, err)
+			st.Close()
+			require.Zero(t, nested, "opcodes traced in the empty constructor")
 		})
 	}
 }

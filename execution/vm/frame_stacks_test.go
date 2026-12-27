@@ -5,6 +5,14 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 func TestFrameStacksKeepCallerItems(t *testing.T) {
@@ -48,4 +56,38 @@ func TestFrameStacksKeepCallerItems(t *testing.T) {
 			require.Nil(t, s.stack, "a finished frame is not kept alive")
 		}
 	}
+}
+
+// A held handle keeps its canon table entry alive, so a pooled frame stack must not keep one after the transaction.
+func TestPooledFramesHoldNoHandles(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	a := accounts.InternAddress(common.HexToAddress("0xc0ffee01"))
+	b := accounts.InternAddress(common.HexToAddress("0xc0ffee02"))
+	call := []byte{byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH4), 0xc0, 0xff, 0xee, 2, byte(GAS), byte(CALL), byte(STOP)}
+	for addr, code := range map[accounts.Address][]byte{a: call, b: {byte(STOP)}} {
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	}
+	var fs *frameStacks
+	var evm *EVM
+	hooks := &tracing.Hooks{OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+		if d == 1 {
+			fs = evm.frameStacks
+		}
+	}}
+	blockCtx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	evm = NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, a, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.NotNil(t, fs)
+	require.Empty(t, fs.frames)
+	f := fs.frames[:1][0]
+	require.True(t, f.caller.IsNil(), "caller handle kept")
+	require.True(t, f.addr.IsNil(), "callee handle kept")
 }

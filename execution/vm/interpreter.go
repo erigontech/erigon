@@ -932,7 +932,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		}
 		evm.returnData = ret
 	}
-	f.parent = nil
+	*f = callFrame{}
 	evm.frameStacks.frames = frames[:len(frames)-1]
 	return parent, parent.savedPC + 1
 }

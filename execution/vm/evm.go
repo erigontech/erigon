@@ -1024,7 +1024,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		return nil, address, gasRemaining, mdgas.MdGasUsage{}, nil
 	}
 
-	if flat {
+	if flat && len(contract.Code) > 0 {
 		entered = true
 		evm.enterLater(typ, caller, address, gas, snapshot, gasTracing, &contract, nil, false)
 		return nil, address, gasRemaining, gasUsed, errEnterFrame
