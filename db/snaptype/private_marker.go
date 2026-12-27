@@ -39,7 +39,7 @@ func PrivateNames(snapDir string) (func(name string) bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return func(name string) bool { return present && isPrivateName(name) }, nil
+	return func(name string) bool { return present && IsPrivateName(name) }, nil
 }
 
 func HasPrivateMarker(snapDir string) (bool, error) {
@@ -96,7 +96,7 @@ func WritePrivateMarker(snapDir string, firstSlot uint64) error {
 	return nil
 }
 
-func isPrivateName(name string) bool {
+func IsPrivateName(name string) bool {
 	name = path.Base(strings.ReplaceAll(strings.TrimSuffix(name, ".torrent"), `\`, "/"))
 	return name == PrivateMarkerName || isFileOfType(name, BeaconBlocks.Enum())
 }
