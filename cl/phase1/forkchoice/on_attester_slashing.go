@@ -87,14 +87,6 @@ func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		attesterSlashing.Attestation_2.AttestingIndices == nil {
 		return errors.New("invalid attester slashing")
 	}
-	if attesterSlashing.Attestation_1.Version() >= clparams.IzarVersion {
-		count1 := uint64(attesterSlashing.Attestation_1.AttestingIndices.Length())
-		count2 := uint64(attesterSlashing.Attestation_2.AttestingIndices.Length())
-		limit := f.beaconCfg.MaxAttesterSlashingSignaturesPerBlock
-		if count1 > limit || count2 > limit-count1 {
-			return fmt.Errorf("too many attester slashing signatures: %d > %d", count1+count2, limit)
-		}
-	}
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
 	if err != nil {
 		return err

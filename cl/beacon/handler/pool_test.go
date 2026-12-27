@@ -147,6 +147,51 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 	}
 }
 
+func TestPoolAttesterSlashingRejectsTooManySignatures(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxAttesterSlashingSignaturesPerBlock = 3
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+		second  int
+		status  int
+	}{
+		{name: "izar at the limit", version: clparams.IzarVersion, second: 1, status: http.StatusOK},
+		{name: "izar over the limit", version: clparams.IzarVersion, second: 2, status: http.StatusBadRequest},
+		{name: "heze has no limit", version: clparams.HezeVersion, second: 2, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slashing := cltypes.NewAttesterSlashing(tc.version)
+			for i, count := range []int{2, tc.second} {
+				for index := range count {
+					[]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2}[i].AttestingIndices.Append(uint64(index))
+				}
+			}
+			calls := 0
+			handler := &ApiHandler{
+				logger:         log.Root(),
+				beaconChainCfg: &cfg,
+				forkchoiceStore: &attesterSlashingStore{onAttesterSlashing: func(*cltypes.AttesterSlashing, bool) error {
+					calls++
+					return nil
+				}},
+			}
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/pool/attester_slashings", nil)
+
+			handler.submitAttesterSlashing(recorder, request, slashing)
+
+			require.Equal(t, tc.status, recorder.Code)
+			if tc.status == http.StatusBadRequest {
+				require.Zero(t, calls)
+				require.Contains(t, recorder.Body.String(), "too many attester slashing signatures")
+				return
+			}
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
 func TestPoolAttesterSlashingRetriesFailedPublication(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)

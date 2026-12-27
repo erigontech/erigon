@@ -511,6 +511,10 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
 		return
 	}
+	if err := state.ValidateAttesterSlashingSignatureCount(a.beaconChainCfg, req); err != nil {
+		poolSubmissionError(err).WriteTo(w)
+		return
+	}
 	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
 		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
 		if !ok {

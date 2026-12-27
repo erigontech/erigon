@@ -17,27 +17,45 @@
 package state
 
 import (
+	"fmt"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
+func attesterSlashingSignatureCount(slashing *cltypes.AttesterSlashing) uint64 {
+	if slashing == nil {
+		return 0
+	}
+	var count uint64
+	if slashing.Attestation_1 != nil && slashing.Attestation_1.AttestingIndices != nil {
+		count += uint64(slashing.Attestation_1.AttestingIndices.Length())
+	}
+	if slashing.Attestation_2 != nil && slashing.Attestation_2.AttestingIndices != nil {
+		count += uint64(slashing.Attestation_2.AttestingIndices.Length())
+	}
+	return count
+}
+
 func GetAttesterSlashingSignatureCount(body cltypes.GenericBeaconBody) uint64 {
 	var count uint64
 	body.GetAttesterSlashings().Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
-		if slashing == nil {
-			return true
-		}
-		if slashing.Attestation_1 != nil && slashing.Attestation_1.AttestingIndices != nil {
-			count += uint64(slashing.Attestation_1.AttestingIndices.Length())
-		}
-		if slashing.Attestation_2 != nil && slashing.Attestation_2.AttestingIndices != nil {
-			count += uint64(slashing.Attestation_2.AttestingIndices.Length())
-		}
+		count += attesterSlashingSignatureCount(slashing)
 		return true
 	})
 	return count
+}
+
+func ValidateAttesterSlashingSignatureCount(cfg *clparams.BeaconChainConfig, slashing *cltypes.AttesterSlashing) error {
+	if slashing.Attestation_1.Version() < clparams.IzarVersion {
+		return nil
+	}
+	if count := attesterSlashingSignatureCount(slashing); count > cfg.MaxAttesterSlashingSignaturesPerBlock {
+		return fmt.Errorf("too many attester slashing signatures: %d > %d", count, cfg.MaxAttesterSlashingSignaturesPerBlock)
+	}
+	return nil
 }
 
 func GetAttestationSignatureCount(body cltypes.GenericBeaconBody) uint64 {
