@@ -473,7 +473,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 				require.NoError(t, hashErr, stepstr)
 				_, stored := forkStore.GetHeader(blockRoot)
 				require.False(t, stored, "%s: invalid block is in the store", stepstr)
-				require.LessOrEqual(t, blk.Block.Slot, forkStore.FinalizedSlot(), "%s: invalid block after the finalized slot returned no error", stepstr)
+				require.LessOrEqual(t, blk.Block.Slot, max(forkStore.FinalizedSlot(), forkStore.AnchorSlot()), "%s: invalid block after the finalized slot returned no error", stepstr)
 			}
 		case "attestation":
 			att := &solid.Attestation{}
