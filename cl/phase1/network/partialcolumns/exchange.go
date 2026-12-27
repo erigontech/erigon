@@ -297,8 +297,8 @@ func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
 	return p
 }
 
-// onEmitGossip runs on the pubsub loop. Like full messages, only complete columns are announced to peers outside the
-// mesh. A peer that is not told now can be chosen again at a later heartbeat.
+// onEmitGossip runs on the pubsub loop when it chose new peers outside the mesh for gossip. Like full messages, only
+// complete columns are announced to them. A peer that is not told now can be chosen again at a later heartbeat.
 func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, peers peerStates) {
 	groupID, err := decodeGroupID(id)
 	column, ok := columnOfTopic(topic)
