@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/common"
 )
@@ -110,6 +112,8 @@ const maxConcurrentRequests = 2
 
 const maxStreamsPerProtocol = 2 * maxConcurrentRequests
 
+const maxRunningRequestsPerPeer = 5
+
 const maxRateLimitWait = 4 * time.Second
 
 // cleanupInterval is how often the background goroutine sweeps stale entries.
@@ -127,6 +131,8 @@ type peerRateLimiter struct {
 
 	concurrencyMu sync.Mutex
 	concurrency   map[peerProtocolKey]int // an idle peer has no entry
+
+	running sync.Map // map[string]*semaphore.Weighted
 
 	now func() time.Time
 }
@@ -232,6 +238,21 @@ func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, pro
 	}
 }
 
+func (rl *peerRateLimiter) startRequest(ctx context.Context, peerID string, deadline time.Time) (running *semaphore.Weighted, waited time.Duration) {
+	value, _ := rl.running.LoadOrStore(peerID, semaphore.NewWeighted(maxRunningRequestsPerPeer))
+	running = value.(*semaphore.Weighted)
+	if running.TryAcquire(1) {
+		return running, 0
+	}
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if running.Acquire(ctx, 1) != nil {
+		running = nil
+	}
+	return running, time.Since(start)
+}
+
 func (rl *peerRateLimiter) acquireConcurrency(peerID string, protocol string) bool {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
@@ -283,6 +304,14 @@ func (rl *peerRateLimiter) cleanup() {
 		bucket.mu.Unlock()
 		if idle {
 			rl.buckets.Delete(key)
+		}
+		return true
+	})
+
+	rl.running.Range(func(peerID, value any) bool {
+		if running := value.(*semaphore.Weighted); running.TryAcquire(maxRunningRequestsPerPeer) {
+			rl.running.Delete(peerID)
+			running.Release(maxRunningRequestsPerPeer)
 		}
 		return true
 	})

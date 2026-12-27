@@ -358,6 +358,23 @@ func TestRateLimiter_Cleanup(t *testing.T) {
 	})
 }
 
+func TestRateLimiter_CleanupKeepsPeersWithRunningRequests(t *testing.T) {
+	rl := newPeerRateLimiter()
+	running, waited := rl.startRequest(t.Context(), "peer", time.Now())
+	require.NotNil(t, running)
+	require.Zero(t, waited)
+
+	rl.cleanup()
+	_, ok := rl.running.Load("peer")
+	require.True(t, ok)
+
+	running.Release(1)
+	rl.cleanup()
+	_, ok = rl.running.Load("peer")
+	require.False(t, ok)
+	require.True(t, running.TryAcquire(maxRunningRequestsPerPeer), "a request that already has the entry must still get a slot")
+}
+
 func TestRateLimiter_ConcurrencyEntryFreedWithLastRelease(t *testing.T) {
 	rl := newPeerRateLimiter()
 	key := peerProtocolKey{peerID: "16Uiu2peer1", protocol: communication.PingProtocolV1}
