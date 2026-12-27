@@ -627,7 +627,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 				store.executionPayloadStatus = cache
 			case tc.justifiedInlineParent:
 				store.justifiedCheckpoint.Store(solid.Checkpoint{Root: parent})
-				store.trackOptimisticPayloadLocked(parent, graph.blocks[parent].Block.Body.ExecutionPayload, verifiedInline)
+				store.trackOptimisticPayloadLocked(parent, graph.blocks[parent].Block.Body.ExecutionPayload, hashCheckedInline)
 				require.True(t, store.ApplyGloasHeadVerdict(common.Hash{4}, false, execution_client.ErrInvalidEnvelope))
 				require.False(t, graph.IsBlockInvalid(parent))
 			default:

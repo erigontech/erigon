@@ -752,7 +752,7 @@ const (
 	envelopeAcceptedByEL
 	// The sources of forward-synced copies come last. Pruning does not follow the parent
 	// link of a payload that has only such copies.
-	verifiedInline
+	hashCheckedInline
 	// This copy does not produce its claimed hash, so it has no parent link and cannot become VALID.
 	mismatchedInline
 )
@@ -787,7 +787,7 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *clty
 		f.mismatchedInlineRoots[root] = true
 	}
 	if !validated {
-		source := verifiedInline
+		source := hashCheckedInline
 		if !hashMatches {
 			source = mismatchedInline
 		}
@@ -812,7 +812,7 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 	if source != mismatchedInline && link.parentHash == nil {
 		link.parentHash = new(payload.ParentHash)
 	}
-	if previous, tracked := link.roots[root]; !tracked || (source < verifiedInline && previous != envelopeAcceptedByEL) {
+	if previous, tracked := link.roots[root]; !tracked || (source < hashCheckedInline && previous != envelopeAcceptedByEL) {
 		link.roots[root] = source
 	}
 }
@@ -904,7 +904,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	}
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
-		if source >= verifiedInline {
+		if source >= hashCheckedInline {
 			// recordInvalidHashesLocked already applied INVALID and kept the justified chain.
 			if source == mismatchedInline || status != execution_client.PayloadStatusValidated {
 				continue
@@ -941,7 +941,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 
 func onlyForwardSynced(link *optimisticPayload) bool {
 	for _, source := range link.roots {
-		if source < verifiedInline {
+		if source < hashCheckedInline {
 			return false
 		}
 	}

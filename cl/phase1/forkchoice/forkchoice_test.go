@@ -2915,7 +2915,7 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 func TestForwardSyncImportChecksInlinePayloadHash(t *testing.T) {
 	v, validHash := newForkBoundaryTree(t)
 	for _, malformed := range []bool{false, true} {
-		root, want := common.Hash{1}, verifiedInline
+		root, want := common.Hash{1}, hashCheckedInline
 		if malformed {
 			root, want = common.Hash{2}, mismatchedInline
 		}
