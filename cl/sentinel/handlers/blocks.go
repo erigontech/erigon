@@ -123,8 +123,8 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if firstRoot == (common.Hash{}) {
-			_, headRoot, err := beacon_indicies.ReadCanonicalHead(tx)
-			if err != nil || headRoot != (common.Hash{}) {
+			_, headSlot, err := c.forkChoiceReader.GetHeadNode()
+			if err != nil || headSlot < nextSlot {
 				return err
 			}
 		} else if firstSlot >= endSlot {
