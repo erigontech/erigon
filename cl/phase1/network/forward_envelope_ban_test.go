@@ -106,6 +106,8 @@ type envelopeBanFixture struct {
 	second   *cltypes.SignedBeaconBlock
 	envelope *cltypes.SignedExecutionPayloadEnvelope
 	root     common.Hash
+
+	processed bool
 }
 
 // newEnvelopeBanFixture serves the valid envelope, preceded by a bid-mismatching duplicate when mixed.
@@ -157,10 +159,12 @@ func (f *envelopeBanFixture) newBatchDownloader(t *testing.T, blockPeer string, 
 	downloader.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 		return []*cltypes.SignedBeaconBlock{f.first, f.second}, blockPeer, nil
 	}
-	downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+	downloader.SetProcessFunction(func(highest uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
 		if len(blocks) == 0 {
 			return highest, nil
 		}
+		f.processed = true
+		require.Contains(t, envelopes, f.root)
 		return highest, processErr
 	})
 	return downloader
@@ -214,6 +218,7 @@ func TestForwardBeaconDownloaderBansPeerServingBadEnvelopeSignature(t *testing.T
 
 			downloader.RequestMore(t.Context())
 
+			require.True(t, f.processed)
 			dataBans, blockBans := f.sentinel.bans()
 			require.Equal(t, tc.wantDataBans, dataBans)
 			require.Empty(t, blockBans)
@@ -256,7 +261,8 @@ func TestImportHeldGloasTipHandlesImportResult(t *testing.T) {
 				return 10, nil
 			})
 
-			got := downloader.ImportHeldGloasTip(t.Context(), time.Second, func(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecutionPayloadEnvelope, time.Time) (bool, error) {
+			got := downloader.ImportHeldGloasTip(t.Context(), time.Second, func(_ *cltypes.SignedBeaconBlock, _ common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) (bool, error) {
+				require.NotNil(t, envelope)
 				return tc.imported, tc.importErr
 			})
 
