@@ -669,6 +669,26 @@ func TestOnAttesterSlashingIzarTakesTheGossipVerdictFromTheHeadState(t *testing.
 		require.True(t, store.isUnequivocating(0))
 	})
 
+	t.Run("slashed in the head state and no justified state", func(t *testing.T) {
+		store := newStore(t, headWithSlashed)
+		store.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: common.Hash{0x63}})
+		err := store.OnAttesterSlashing(newOrbitXMSSSlashing(t, justifiedState, 0, keys[0], false), false, false)
+		require.ErrorIs(t, err, ErrNoSlashableValidators)
+	})
+
+	t.Run("slashed in a new head state while the justified state loads", func(t *testing.T) {
+		store := newStore(t, headState)
+		store.forkGraph = &syncingReplayCheckForkGraph{
+			orbitTestForkGraph: store.forkGraph.(*orbitTestForkGraph),
+			onReplay: func() {
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(headWithSlashed, common.Hash{0x64}))
+			},
+		}
+		err := store.OnAttesterSlashing(newOrbitXMSSSlashing(t, justifiedState, 0, keys[0], false), false, false)
+		require.ErrorIs(t, err, ErrNoSlashableValidators)
+		require.Zero(t, pooled(store))
+	})
+
 	t.Run("block slashing of a validator that is slashed in the head state only", func(t *testing.T) {
 		store := newStore(t, headWithSlashed)
 		require.NoError(t, store.OnBlockAttesterSlashing(newOrbitXMSSSlashing(t, justifiedState, 0, keys[0], false)))

@@ -213,8 +213,16 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		anySlashable, err = anySlashableIndex(s, intersection)
 		return err
 	}
+	var headRoot common.Hash
+	checkHead := func() error {
+		return f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
+			headRoot = root
+			return check(s)
+		})
+	}
 	equivocating := intersection
-	if fromBlock || f.syncedDataManager.Syncing() {
+	useHead := !fromBlock && !f.syncedDataManager.Syncing()
+	if !useHead {
 		s, err := f.izarJustifiedState(slashing)
 		if err != nil {
 			return err
@@ -223,13 +231,14 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 			return err
 		}
 	} else {
-		if err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, _ common.Hash, _ uint64) error {
-			return check(s)
-		}); err != nil {
+		if err := checkHead(); err != nil {
 			return err
 		}
 		s, err := f.izarJustifiedState(slashing)
 		if err != nil {
+			if !anySlashable {
+				return ErrNoSlashableValidators
+			}
 			return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, err)
 		}
 		if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
@@ -238,6 +247,13 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		}
 	}
 	f.mu.Lock()
+	for useHead && f.syncedDataManager.HeadRoot() != headRoot {
+		f.mu.Unlock()
+		if err := checkHead(); err != nil {
+			return err
+		}
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if !validateKnown && f.attesterSlashingIsKnown(intersection, fromBlock) {
 		return ErrIgnore
