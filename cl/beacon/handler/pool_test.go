@@ -783,6 +783,19 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
 	})
 	require.NoError(t, err)
+	pqHeader := &cltypes.SignedBeaconBlockHeader{
+		Header:        &cltypes.BeaconBlockHeader{Slot: math.MaxUint64, ProposerIndex: math.MaxUint64},
+		XMSSSignature: pqXMSSSignature(),
+	}
+	pqSlashing, err := json.Marshal(&cltypes.ProposerSlashing{Header1: pqHeader, Header2: pqHeader})
+	require.NoError(t, err)
+	forkCfg := pqConfig()
+	forkCfg.IzarForkEpoch = 1
+	proposerSlashingsAt := func(epoch uint64) http.HandlerFunc {
+		h := &ApiHandler{beaconChainCfg: forkCfg, operationsPool: handler.operationsPool, proposerSlashingService: slashingService}
+		setDutiesClockEpoch(h, epoch)
+		return h.PostEthV1BeaconPoolProposerSlashings
+	}
 	emptyList := []byte("[]")
 
 	for _, tc := range []struct {
@@ -807,6 +820,14 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		{
 			name: "proposer slashing", post: handler.PostEthV1BeaconPoolProposerSlashings, body: slashing,
 			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes),
+		},
+		{
+			name: "proposer slashing before izar", post: proposerSlashingsAt(0), body: slashing,
+			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes),
+		},
+		{
+			name: "izar proposer slashing", post: proposerSlashingsAt(1), body: pqSlashing,
+			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes+4*clparams.XMSSSignatureSize),
 		},
 		{
 			name: "bls to execution changes", post: handler.PostEthV1BeaconPoolBlsToExecutionChanges, body: emptyList,
@@ -1220,7 +1241,8 @@ func TestPoolProposerSlashings(t *testing.T) {
 func TestPoolProposerSlashingRejectsNullHeadersDuringDecode(t *testing.T) {
 	signedHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}
 	nullMessage := &cltypes.SignedBeaconBlockHeader{}
-	handler := &ApiHandler{}
+	handler := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	setDutiesClockEpoch(handler, 0)
 
 	for _, tc := range []struct {
 		name    string
@@ -1266,11 +1288,13 @@ func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
 	opPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(otherProposer), otherProposer)
 	handler := &ApiHandler{
 		logger:                  log.Root(),
+		beaconChainCfg:          &clparams.MainnetBeaconConfig,
 		sentinel:                &nonNilSentinelClient{},
 		operationsPool:          opPool,
 		proposerSlashingService: service,
 		gossipManager:           gossipManager,
 	}
+	setDutiesClockEpoch(handler, 0)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(requestBody))
 
@@ -1314,11 +1338,13 @@ func TestPoolProposerSlashingRetryOfSameProposerRepublishesPooled(t *testing.T) 
 	}).AnyTimes()
 	handler := &ApiHandler{
 		logger:                  log.Root(),
+		beaconChainCfg:          &cfg,
 		sentinel:                &nonNilSentinelClient{},
 		operationsPool:          opPool,
 		proposerSlashingService: services.NewProposerSlashingService(opPool, syncedData, &cfg, nil, beaconevents.NewEventEmitter()),
 		gossipManager:           gossipManager,
 	}
+	setDutiesClockEpoch(handler, 0)
 	for _, tc := range []struct {
 		slashing *cltypes.ProposerSlashing
 		want     int
@@ -1354,9 +1380,10 @@ func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
 	})
 
 	t.Run("proposer slashing", func(t *testing.T) {
-		handler := &ApiHandler{proposerSlashingService: services.NewProposerSlashingService(
+		handler := &ApiHandler{beaconChainCfg: &cfg, proposerSlashingService: services.NewProposerSlashingService(
 			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil, nil,
 		)}
+		setDutiesClockEpoch(handler, 0)
 		body, err := json.Marshal(&cltypes.ProposerSlashing{
 			Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{1}}},
 			Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{2}}},
