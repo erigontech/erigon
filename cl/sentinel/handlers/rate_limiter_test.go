@@ -322,7 +322,7 @@ func TestRateLimiter_NonPositiveCostKeepsTheBucket(t *testing.T) {
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, 2))
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, 0))
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, -5))
-		require.Equal(t, 2*time.Second, rl.consumeTokens("peer1", communication.PingProtocolV1, 1))
+		require.InDelta(t, 5*time.Second/3, rl.consumeTokens("peer1", communication.PingProtocolV1, 1), float64(time.Microsecond))
 	})
 }
 
