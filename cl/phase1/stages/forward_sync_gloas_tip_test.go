@@ -441,27 +441,19 @@ func TestBlockCollectorVerdictStartsAtGloasFork(t *testing.T) {
 	f.cfg.beaconCfg = &beaconCfg
 	forkSlot := f.cfg.beaconCfg.GloasForkEpoch * f.cfg.beaconCfg.SlotsPerEpoch
 	production := newProductionStagesCfg(t, f)
+	defer func() { require.NoError(t, production.Close()) }()
 	hash := f.envelope.Message.Payload.BlockHash
-	flushAt := func(slot uint64) (applied bool, err error) {
+	for _, slot := range []uint64{forkSlot - 1, forkSlot} {
 		store.OnTick(slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
-		if err = production.blockCollector.AddGloasBlock(f.tip.Block, f.envelope); err == nil {
-			err = production.blockCollector.Flush(t.Context())
-		}
-		_, applied = store.GetRecentExecutionPayloadStatus(hash)
-		return applied, err
+		require.NoError(t, production.blockCollector.AddGloasBlock(f.tip.Block, f.envelope))
+		require.NoError(t, production.blockCollector.Flush(t.Context()))
+		_, applied := store.GetRecentExecutionPayloadStatus(hash)
+		require.Equal(t, slot == forkSlot, applied, "slot %d", slot)
 	}
-
-	appliedBefore, errBefore := flushAt(forkSlot - 1)
-	appliedAt, errAt := flushAt(forkSlot)
-	require.NoError(t, production.Close())
-	require.NoError(t, errBefore)
-	require.NoError(t, errAt)
-	require.False(t, appliedBefore)
-	require.True(t, appliedAt)
 	require.Equal(t, []common.Hash{hash, hash}, f.cfg.executionClient.(*testExecutionEngine).forkChoiceHeads)
 }
 
-// The block collector's FCU is the only EL verdict on a payload that ForwardSync inserts.
+// ForwardSync inserts payloads without newPayload, so the block collector's FCU gives the first EL verdict on them.
 func TestForwardSyncAppliesCollectorVerdict(t *testing.T) {
 	for name, valid := range map[string]bool{"valid": true, "invalid": false} {
 		t.Run(name, func(t *testing.T) {

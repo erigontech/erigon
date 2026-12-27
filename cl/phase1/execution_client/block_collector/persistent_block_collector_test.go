@@ -527,22 +527,17 @@ func TestFlushReportsEveryFCUVerdict(t *testing.T) {
 			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(0))
 			engine.EXPECT().CurrentHeader(gomock.Any()).Return(nil, nil).AnyTimes()
-			inserts, fcus := 0, 0
-			engine.EXPECT().InsertBlocks(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(context.Context, []*types.Block) error {
-					if inserts++; inserts == 2 {
-						return tc.insertErr
-					}
-					return nil
-				},
-			).AnyTimes()
-			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
-					reply := replies[fcus]
-					fcus++
-					return nil, reply.valid, reply.err
-				},
-			).AnyTimes()
+			var calls []any
+			for i := range tc.heads {
+				calls = append(calls,
+					engine.EXPECT().InsertBlocks(gomock.Any(), gomock.Any()).Return(nil),
+					engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+						Return(nil, replies[i].valid, replies[i].err))
+			}
+			if tc.insertErr != nil {
+				calls = append(calls, engine.EXPECT().InsertBlocks(gomock.Any(), gomock.Any()).Return(tc.insertErr))
+			}
+			gomock.InOrder(calls...)
 
 			var got []verdict
 			c := NewPersistentBlockCollector(log.New(), engine, &clparams.MainnetBeaconConfig, t.TempDir(),
