@@ -213,7 +213,7 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, cl
 	if err != nil {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
-	columnWindow := beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForDataColumnSidecarsRequests
+	columnWindow := beaconCfg.MinSlotsForDataColumnSidecarsRequests()
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
 	if !retention.Sidecars.Archive && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > columnWindow) {
 		retention.Sidecars.Distance = max(columns, caplinSidecarWindow(beaconCfg))

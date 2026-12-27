@@ -50,7 +50,7 @@ type CaplinConfig struct {
 	// Archive related config
 	Retention                 CaplinRetention
 	RetentionSet              bool            `json:"-" toml:"-" yaml:"-"`
-	LegacyArchiveSet          bool            `json:"-" toml:"-" yaml:"-"`
+	PruneFlagsSet             bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionPending          bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionAdvice           string          `json:"-" toml:"-" yaml:"-"`
@@ -530,11 +530,15 @@ func (b *BeaconChainConfig) MinSlotsForBlobsSidecarsRequest() uint64 {
 	return b.MinEpochsForBlobSidecarsRequests * b.SlotsPerEpoch
 }
 
+func (b *BeaconChainConfig) MinSlotsForDataColumnSidecarsRequests() uint64 {
+	return b.MinEpochsForDataColumnSidecarsRequests * b.SlotsPerEpoch
+}
+
 func (b *BeaconChainConfig) DefaultSidecarWindowSlots() uint64 {
 	if b == nil {
 		return 0
 	}
-	return min(b.MinSlotsForBlobsSidecarsRequest(), b.MinEpochsForDataColumnSidecarsRequests*b.SlotsPerEpoch)
+	return min(b.MinSlotsForBlobsSidecarsRequest(), b.MinSlotsForDataColumnSidecarsRequests())
 }
 
 // BlockServeRangeStartSlot returns the first slot in the mandatory block-serving range.

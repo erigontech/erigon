@@ -111,7 +111,7 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 			}
 			cfg, logs := parseCaplin(t, tc.network, strings.Fields(tc.args)...)
 			require.Equal(t, tc.args != "", cfg.RetentionSet)
-			require.False(t, cfg.LegacyArchiveSet)
+			require.Equal(t, tc.args != "", cfg.PruneFlagsSet)
 			require.Equal(t, tc.want, cfg.Retention)
 			flags := strings.Fields(cfg.Retention.Flags())
 			if cfg.CustomConfigPath != "" {
@@ -130,15 +130,16 @@ func TestCaplinLegacyRetentionSet(t *testing.T) {
 	} {
 		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
 		require.True(t, cfg.RetentionSet, arg)
-		require.True(t, cfg.LegacyArchiveSet, arg)
+		require.False(t, cfg.PruneFlagsSet, arg)
 	}
 	for _, arg := range []string{"--caplin.blocks-archive=false", "--caplin.states-archive=false", "--caplin.blobs-archive=false"} {
 		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
 		require.False(t, cfg.RetentionSet, arg)
-		require.False(t, cfg.LegacyArchiveSet, arg)
+		require.False(t, cfg.PruneFlagsSet, arg)
 	}
 	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.blobs-no-pruning", "--caplin.blobs-immediate-backfill", "--caplin.columns-keep-slots=1", "--caplin.snapgen")
 	require.False(t, cfg.RetentionSet)
+	require.False(t, cfg.PruneFlagsSet)
 }
 
 func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
@@ -193,6 +194,8 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 func TestCaplinPruneFlagsAllowDisablingBlobPruning(t *testing.T) {
 	got, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.prune.sidecars=131072", "--caplin.blobs-no-pruning")
 	require.True(t, got.BlobPruningDisabled)
+	require.True(t, got.PruneFlagsSet)
+	require.Empty(t, got.RetentionAdvice)
 	require.Equal(t, uint64(131_072), got.Retention.Sidecars.Distance)
 }
 
@@ -200,6 +203,7 @@ func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
 	got, logs := parseCaplin(t, chainspec.MainnetChainID, "--caplin.use-engine-api", "--caplin.prune.mode=tip", "--caplin.blocks-archive")
 	require.Equal(t, clparams.CaplinRetention{}, got.Retention)
 	require.False(t, got.RetentionSet)
+	require.False(t, got.PruneFlagsSet)
 	require.Contains(t, logs, "Caplin's prune flags are ignored when engine API is enabled")
 }
 

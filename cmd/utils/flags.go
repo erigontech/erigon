@@ -1950,12 +1950,10 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 
 	pruneSet := caplinPruneFlagsSet(ctx)
+	cfg.CaplinConfig.PruneFlagsSet = pruneSet && !cfg.CaplinConfig.EnableEngineAPI
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		cfg.CaplinConfig.LegacyArchiveSet = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) ||
-			ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-		cfg.CaplinConfig.RetentionSet = pruneSet || cfg.CaplinConfig.LegacyArchiveSet
 		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg)
 			if err != nil {
@@ -1965,6 +1963,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		} else {
 			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
+		cfg.CaplinConfig.RetentionSet = pruneSet || cfg.CaplinConfig.Retention != (clparams.CaplinRetention{})
 		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
 		if cfg.CaplinConfig.Retention.Sidecars.Slot > maxStart {
 			option := CaplinArchiveBlobsFromSlotFlag.Name
