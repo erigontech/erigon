@@ -577,7 +577,7 @@ func (a *ApiHandler) init() {
 			}
 
 			if a.routerCfg.Debug {
-				r.Get("/debug/fork_choice", a.GetEthV1DebugBeaconForkChoice)
+				r.Get("/debug/fork_choice", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconForkChoice))
 				r.Get("/debug/beacon/data_column_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconDataColumnSidecars))
 			}
 			if a.routerCfg.Config {
@@ -632,7 +632,7 @@ func (a *ApiHandler) init() {
 						r.Get("/bootstrap/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientBootstrap))
 						r.Get("/optimistic_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientOptimisticUpdate))
 						r.Get("/finality_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientFinalityUpdate))
-						r.Get("/updates", a.GetEthV1BeaconLightClientUpdates)
+						r.Get("/updates", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientUpdates))
 					})
 					r.Get("/blob_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobSidecars))
 					// [New in Gloas:EIP7732]
@@ -720,7 +720,7 @@ func (a *ApiHandler) init() {
 					r.Route("/pool", func(r chi.Router) {
 						r.Get("/attestations", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttestations))
 						r.Post("/attestations", a.PostEthV2BeaconPoolAttestations)
-						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconPoolAttesterSlashings)) // reuse
+						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttesterSlashings))
 						r.Post("/attester_slashings", a.PostEthV2BeaconPoolAttesterSlashings)
 					})
 					if a.builderRelayEnabled() {

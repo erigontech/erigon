@@ -35,9 +35,12 @@ import (
 
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/enr"
+	"github.com/erigontech/erigon/p2p/netutil"
 )
 
 var errMissingPrefix = errors.New("missing 'enr:' prefix for base64-encoded record")
+
+var ErrNetRestrict = errors.New("no address allowed by netrestrict")
 
 // Node represents a host on the network.
 type Node struct {
@@ -228,7 +231,7 @@ func (n *Node) Hostname() string {
 	return n.hostname
 }
 
-func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)) (*Node, error) {
+func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error), netRestrict *netutil.Netlist) (*Node, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -238,9 +241,14 @@ func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Cont
 	}
 
 	var ip4, ip6 netip.Addr
+	var restricted bool
 	for _, ip := range ips {
 		ip = ip.Unmap()
 		if ip.IsUnspecified() || ip.IsMulticast() {
+			continue
+		}
+		if netRestrict != nil && !netRestrict.ContainsAddr(ip) {
+			restricted = true
 			continue
 		}
 		if ip.Is4() && !ip4.IsValid() {
@@ -251,6 +259,9 @@ func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Cont
 		}
 	}
 	if !ip4.IsValid() && !ip6.IsValid() {
+		if restricted {
+			return nil, fmt.Errorf("%w: hostname %q has %v", ErrNetRestrict, n.hostname, ips)
+		}
 		return nil, fmt.Errorf("no IP addresses found for hostname %q", n.hostname)
 	}
 

@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"testing"
 	"testing/iotest"
@@ -302,48 +303,6 @@ func TestReadBlockHeaderForIntegrityWithShortReads(t *testing.T) {
 	require.Equal(t, header.Header.BodyRoot, bodyRoot)
 }
 
-// TestPreMergeBellatrixBlockSkipsExecutionLookup is a regression test for the
-// Caplin archive infinite retry loop at the Bellatrix transition.
-//
-// Pre-Merge Bellatrix blocks carry a default (all-zero) execution payload
-// header, including BlockNumber=0 and BlockHash=0x0000...0000. Before the fix,
-// ReadBlockFromSnapshot unconditionally tried to fetch EL transactions for any
-// post-Altair block, causing "transactions not found for block 0" errors that
-// looped forever during historical state reconstruction.
-//
-// The fix checks for a zero BlockHash (matching the consensus spec's
-// is_execution_enabled semantics) and skips the EL lookup entirely.
-func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
-	// Create a Bellatrix block with a default (all-zero) execution payload.
-	// This represents a pre-Merge Bellatrix block where execution is not yet enabled.
-	preMergeBlock := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
-	preMergeBlock.Block.Slot = 4636672 // First Bellatrix slot on mainnet
-	// ExecutionPayload fields are already zero-valued (BlockNumber=0, BlockHash=0x0)
-
-	// Write the block to snapshot format
-	var b bytes.Buffer
-	_, err := snapshot_format.WriteBlockForSnapshot(&b, preMergeBlock, nil)
-	require.NoError(t, err)
-
-	// Use a mock execution reader that panics if called.
-	// If the fix is correct, ReadBlockFromSnapshot should detect the zero BlockHash
-	// and skip the execution lookup entirely.
-	panicReader := &panicOnCallBlockReader{}
-
-	// Read it back — this must NOT attempt to fetch EL transactions
-	readBack, err := snapshot_format.ReadBlockFromSnapshot(&b, panicReader, &clparams.MainnetBeaconConfig)
-	require.NoError(t, err)
-	require.NotNil(t, readBack)
-
-	// The block should have the correct version and slot
-	require.Equal(t, clparams.BellatrixVersion, readBack.Version())
-	require.Equal(t, uint64(4636672), readBack.Block.Slot)
-
-	// Execution payload should preserve zero values
-	require.Equal(t, uint64(0), readBack.Block.Body.ExecutionPayload.BlockNumber)
-	require.Equal(t, common.Hash{}, readBack.Block.Body.ExecutionPayload.BlockHash)
-}
-
 func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -513,5 +472,84 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+}
+
+type failingBodyReader struct{ panicOnCallBlockReader }
+
+var errBodyUnavailable = errors.New("execution body unavailable")
+
+func (*failingBodyReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, errBodyUnavailable
+}
+
+func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for version := clparams.BellatrixVersion; version < clparams.GloasVersion; version++ {
+		for _, tc := range []struct {
+			name      string
+			blockHash common.Hash
+			reader    snapshot_format.ExecutionBlockReaderByNumber
+			wantJSON  string
+			wantErr   error
+		}{
+			{name: "zero hash", reader: &panicOnCallBlockReader{}, wantJSON: "[]"},
+			{name: "zero hash, no reader", wantJSON: "[]"},
+			{name: "unknown body, no reader", blockHash: common.Hash{1}, wantJSON: "null"},
+			{name: "unknown body, failing reader", blockHash: common.Hash{1}, reader: &failingBodyReader{}, wantErr: errBodyUnavailable},
+		} {
+			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
+				source := cltypes.NewSignedBeaconBlock(cfg, version)
+				source.Block.Body.ExecutionPayload.BlockHash = tc.blockHash
+				frame := writeBlockFrame(t, source)
+
+				block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), tc.reader, cfg)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				payload := block.Block.Body.ExecutionPayload
+
+				data, err := json.Marshal(payload)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &fields))
+				require.JSONEq(t, tc.wantJSON, string(fields["transactions"]))
+				if tc.blockHash != (common.Hash{}) {
+					require.Nil(t, payload.Transactions)
+					require.Nil(t, payload.Withdrawals)
+					return
+				}
+				require.NotNil(t, payload.Transactions)
+
+				if version >= clparams.CapellaVersion {
+					require.NotNil(t, payload.Withdrawals)
+					require.Zero(t, payload.Withdrawals.Len())
+				} else {
+					require.Nil(t, payload.Withdrawals)
+				}
+				wantBlinded, err := source.Blinded()
+				require.NoError(t, err)
+				gotBlinded, err := block.Blinded()
+				require.NoError(t, err)
+				wantBlindedSSZ, err := wantBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotBlindedSSZ, err := gotBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantBlindedSSZ, gotBlindedSSZ)
+
+				wantSSZ, err := source.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotSSZ, err := block.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantSSZ, gotSSZ)
+				wantRoot, err := source.HashSSZ()
+				require.NoError(t, err)
+				gotRoot, err := block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, wantRoot, gotRoot)
+			})
+		}
 	}
 }

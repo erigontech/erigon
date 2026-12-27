@@ -2387,7 +2387,8 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
 	var candidates []*cltypes.AttesterSlashing
-	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+	// A Gloas proposer must not include attester slashings, even before ATTESTER_SLASHINGS_DISABLED_EPOCH.
+	if targetVersion.Before(clparams.GloasVersion) && !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
 		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
 	}
 AttLoop:
@@ -2564,7 +2565,7 @@ func (a *ApiHandler) postBeaconBlocks(r *http.Request, apiVersion int) (*beaconh
 		}
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 // requestBlobBundles returns the blob bundles for every commitment of a published block, so that a
@@ -2830,7 +2831,6 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// todo: broadcast_validation
 
 	signedBlindedBlock := cltypes.NewSignedBlindedBeaconBlock(a.beaconChainCfg, version)
-	signedBlindedBlock.Block.SetVersion(version)
 	limit, err := a.publishedBlockBodyLimit(version, true)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2858,7 +2858,9 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if isJSON {
-		signedBlindedBlock.Block.SetVersion(version)
+		if err := signedBlindedBlock.Block.SetVersion(version); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		}
 	}
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
@@ -2870,7 +2872,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 
 	if signedBlindedBlock.Version().AfterOrEqual(clparams.FuluVersion) {
 		log.Info("Successfully submitted blinded block", "block_num", signedBlindedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
-		return newBeaconResponse(nil), nil
+		return beaconhttp.NewOKResponse(), nil
 	}
 	if err := validateBuilderPayload(blockPayload, executionRequests, version); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2952,7 +2954,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	}
 
 	log.Info("successfully publish blinded block", "block_num", signedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 func (a *ApiHandler) parseEthConsensusVersion(
@@ -3549,9 +3551,6 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	a.cacheExecutionBody(block.Block.Body.ExecutionPayload)
 
 	if err := a.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := beacon_indicies.WriteHighestFinalized(tx, a.forkchoiceStore.FinalizedSlot()); err != nil {
-			return err
-		}
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 	}); err != nil {
 		if knownBlock {

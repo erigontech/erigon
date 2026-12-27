@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -194,6 +195,29 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+	freezeCfg := ethconfig.Defaults.Snapshot
+	freezeCfg.ChainName = beaconConfig.ConfigName
+	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if err := csn.RemoveOwnTmpFiles(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
+	}
+	if hasDownloader {
+		complete, err := dir.FileExist(dirs.PreverifiedPath())
+		if err != nil {
+			logger.Warn("[CaplinSnapshots] could not check preverified.toml", "err", err)
+			return csn
+		}
+		if !complete {
+			return csn
+		}
+	}
+	if err := csn.OpenFolderOptimistically(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not open snapshot folder", "err", err)
+	}
+	return csn
+}
+
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
@@ -221,6 +245,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
+	var expectedGenesisValidatorsRoot common.Hash
 	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
@@ -246,6 +271,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
 			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
+		expectedGenesisValidatorsRoot = genesisState.GenesisValidatorsRoot()
 
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
@@ -260,12 +286,15 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 
-		// If genesis state is provided and is hardcoded, use it
-		if initial_state.IsGenesisStateSupported(config.NetworkId) && !isGenesisDBInitialized {
+		if !isGenesisDBInitialized {
 			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
 			if err != nil {
 				return err
 			}
+		}
+		expectedGenesisValidatorsRoot, err = initial_state.GetGenesisValidatorsRoot(config.NetworkId)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -292,14 +321,20 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisDb.Initialize(genesisState); err != nil {
 			return err
 		}
-	} else {
-		genesisState, err = genesisDb.ReadGenesisState()
-		if err != nil {
-			return err
-		}
+	}
+	genesisBytes, err := genesisDb.ReadGenesisStateBytes()
+	if err != nil {
+		return err
+	}
+	if err := raw.ValidateGenesisValidatorsRootSSZ(expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
+		return err
+	}
+	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
+	if err != nil {
+		return err
 	}
 
-	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
+	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisState)
 	if err != nil {
 		return err
 	}
@@ -313,6 +348,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		<-ctx.Done()
 		closeDBs()
 	}(ctx)
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		return fmt.Errorf("forget blob history: %w", err)
+	}
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
@@ -353,12 +391,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
-	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
-	if err := csn.RemoveOwnTmpFiles(); err != nil {
-		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
-	}
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
@@ -603,12 +636,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 
-	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.ArchiveStates, antiquary.StateHistoryEnabled(config.ArchiveStates, config.ArchiveBlocks, beaconConfig))
+	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.Retention.States, antiquary.StateHistoryEnabled(config.Retention.States, config.Retention.Blocks, beaconConfig))
 	if err != nil {
 		return err
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.ArchiveStates, config.ArchiveBlocks, config.ArchiveBlobs, config.SnapshotGenerationEnabled, snBuildSema)
+	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, snBuildSema)
 	// Create the antiquary
 	go func() {
 		keepGoing := true

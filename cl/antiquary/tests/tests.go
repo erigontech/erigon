@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
@@ -208,6 +209,37 @@ func LoadChain(blocks []*cltypes.SignedBeaconBlock, db kv.RwDB, t *testing.T) *M
 
 	require.NoError(t, tx.Commit())
 	return m
+}
+
+func PadReplayRows(tx kv.RwTx, blocks []*cltypes.SignedBeaconBlock, slots, slotsPerEpoch uint64, genesisStateRoot common.Hash) error {
+	head := blocks[len(blocks)-1].Block
+	headRoot, err := head.HashSSZ()
+	if err != nil {
+		return err
+	}
+	for slot := range slots {
+		pads := map[string]common.Hash{kv.BlockRoot: blocks[0].Block.ParentRoot, kv.StateRoot: genesisStateRoot}
+		if slot >= head.Slot {
+			pads[kv.BlockRoot], pads[kv.StateRoot] = headRoot, head.StateRoot
+		}
+		if slot%slotsPerEpoch == 0 {
+			pads[kv.RandaoMixes] = common.Hash{0xba, 0xdd, byte(slot), byte(slot >> 8)}
+		}
+		key := base_encoding.Encode64ToBytes4(slot)
+		for table, pad := range pads {
+			v, getErr := tx.GetOne(table, key)
+			if getErr != nil {
+				return getErr
+			}
+			if len(v) != 0 {
+				continue
+			}
+			if putErr := tx.Put(table, key, pad[:]); putErr != nil {
+				return putErr
+			}
+		}
+	}
+	return nil
 }
 
 var stateFixtureBytes sync.Map

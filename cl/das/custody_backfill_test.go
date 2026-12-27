@@ -122,7 +122,7 @@ func newBackfillFixture(t *testing.T, currentSlot uint64, blocks map[uint64]*clt
 	return &backfillFixture{d: &peerdas{
 		beaconConfig:  &cfg,
 		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		columnStorage: columnStorage,
 		blobStorage:   blobStorage,
 		indiciesDB:    db,
