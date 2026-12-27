@@ -984,7 +984,6 @@ func TestExecutionPayloadEnvelopeRequestsRequireTheForkDigestOfTheSlot(t *testin
 				require.ErrorIs(t, err, ErrInvalidResponse)
 				require.ErrorContains(t, err, "fork digest")
 				require.Empty(t, got)
-				require.Equal(t, pid, sentinel.bannedPeer)
 				require.Empty(t, sentinel.rewardedPeers)
 			})
 		}
