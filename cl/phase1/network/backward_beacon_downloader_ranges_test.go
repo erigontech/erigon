@@ -564,6 +564,9 @@ func TestBackwardBeaconDownloaderRequestsFullRangesAtIzar(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, int(slotsPerRange))
 	require.Equal(t, uint64(576), got[0].Block.Slot)
+	for _, r := range downloader.prefetched {
+		<-r.blocks
+	}
 }
 
 func TestBackwardBeaconDownloaderPrefetchAttemptHasDeadline(t *testing.T) {
