@@ -1810,7 +1810,7 @@ func existsInAnyVersion(path string) (bool, error) {
 		return exists, err
 	}
 	want, _, ok := snaptype.ParseFileName("", filepath.Base(path))
-	if !ok {
+	if !ok || want.Type == nil {
 		return false, nil
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
@@ -1825,7 +1825,7 @@ func existsInAnyVersion(path string) (bool, error) {
 		if !ok || file.Ext != ".seg" || file.Type == nil {
 			continue
 		}
-		if file.From <= want.From && file.To >= want.To && want.Type != nil && file.Type.Enum() == want.Type.Enum() {
+		if file.From <= want.From && file.To >= want.To && file.Type.Enum() == want.Type.Enum() {
 			return true, nil
 		}
 	}
@@ -2152,7 +2152,11 @@ func (d *Downloader) dropTorrent(name string) {
 func (d *Downloader) dropPrivateTorrentLocked(name string) {
 	t := d.torrentsByName[name]
 	if _, downloading := d.downloads[t]; downloading && !t.Complete().Bool() && len(d.rejections[t]) == 0 {
-		if exists, err := dir.FileExist(d.filePathForName(name)); err == nil && !exists {
+		held, err := dir.FileExist(d.filePathForName(name))
+		if err == nil && !held {
+			held, err = existsInAnyVersion(d.filePathForName(beaconSegmentName(name)))
+		}
+		if err == nil && !held {
 			return
 		}
 	}
