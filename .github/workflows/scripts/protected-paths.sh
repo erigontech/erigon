@@ -76,18 +76,20 @@ if [ "$state" != closed ]; then
     || { echo "::error::could not close pull request $PR"; failed=1; }
 fi
 if [ "$state" = open ]; then
-  gh pr comment "$PR" --repo "$REPO" --body \
-    "This pull request triggered the protected paths policy. Please submit a new pull request without changes to protected files, or ask a maintainer to review the change first." >/dev/null \
+  if [ "$file_count" -ge "$COMPARE_FILE_LIMIT" ]; then
+    comment="This pull request changes $COMPARE_FILE_LIMIT or more files, too many to check against the protected paths policy. Please split it into smaller pull requests, or ask a maintainer to review the change first."
+  else
+    comment="This pull request triggered the protected paths policy. Please submit a new pull request without changes to protected files, or ask a maintainer to review the change first."
+  fi
+  gh pr comment "$PR" --repo "$REPO" --body "$comment" >/dev/null \
     || echo "::warning::Could not explain the protected paths policy on pull request $PR"
 fi
 
 # Filenames are untrusted. Keep them out of workflow commands and notifications.
-{
-  echo '### Protected paths'
-  echo '<pre>'
-  jq -Rr '.[0:256] | @html | gsub("@"; "&#64;")' "$tmp/hits.txt"
-  echo '</pre>'
-} >>"$GITHUB_STEP_SUMMARY" || echo "::warning::Could not write protected paths summary"
+if ! paths=$(jq -Rr '.[0:256] | @html | gsub("@"; "&#64;")' "$tmp/hits.txt") ||
+  ! printf '### Protected paths\n<pre>\n%s\n</pre>\n' "$paths" >>"$GITHUB_STEP_SUMMARY"; then
+  echo "::warning::Could not write protected paths summary"
+fi
 
 # GitHub creates runs asynchronously, so runs of earlier events, such as this one
 # or a comment just before the lock, can appear a little later.

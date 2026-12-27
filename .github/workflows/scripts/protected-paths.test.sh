@@ -74,7 +74,14 @@ cat >"$work/bin/sleep" <<'EOF'
 #!/usr/bin/env bash
 echo "sleep $*" >>"$GH_LOG"
 EOF
-chmod +x "$work/bin/gh" "$work/bin/sleep"
+cat >"$work/bin/jq" <<'EOF'
+#!/usr/bin/env bash
+[[ -n "${FAKE_SUMMARY_FAIL:-}" && "$*" == *@html* ]] && exit 5
+exec "$REAL_JQ" "$@"
+EOF
+REAL_JQ=$(command -v jq)
+export REAL_JQ
+chmod +x "$work/bin/gh" "$work/bin/sleep" "$work/bin/jq"
 
 logfile() { printf '%s/%s.log' "$work" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
 ok() { printf 'ok   - %s\n' "$1"; pass=$((pass + 1)); }
@@ -126,7 +133,7 @@ expect_not "no protected path" '/lock'
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
 expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^notify=true$'
-expect "workflow change" 'pr comment'
+expect "workflow change" 'pr comment .*without changes to protected files'
 expect_not "author with write access" '^notify='
 expect_not "no protected path" '^notify='
 expect "workflow change" '^gh api -X PUT repos/erigontech/erigon/issues/7/lock -f lock_reason=resolved$'
@@ -151,6 +158,8 @@ run_case "rename out of a protected path" 0 1 "$closes" 'tools/x.yml\t.github/wo
 run_case "symlink named like a protected directory" 0 1 "$closes" '.vscode\neditor/settings.json\n'
 run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak\nfoo/CODEOWNERS.txt\ndocs/SECURITY.md\nsub/.gitmodules\n.githubx/y\n.vscode-old/a\n'
 run_case "300 files, the compare limit" 0 1 "$closes" "$(for i in $(seq 1 300); do printf 'cl/f%d.go\\n' "$i"; done)"
+expect "300 files, the compare limit" 'pr comment .*split it into smaller pull requests'
+expect_not "300 files, the compare limit" 'without changes to protected files'
 
 run_case "compare API failure" 1 0 "" '' FAKE_COMPARE_FAIL=1
 run_case "state API failure" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
@@ -159,6 +168,16 @@ expect "state API failure" '/issues/7/lock'
 run_case "comment failure" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
 expect "comment failure" 'pr comment'
 expect "comment failure" '^notify=true$'
+for failure in "GITHUB_STEP_SUMMARY=$work/missing/summary" FAKE_SUMMARY_FAIL=1; do
+  name="summary failure: ${failure%%=*}"
+  run_case "$name" 0 1 "$closes" '.github/workflows/probe.yml\n' "$failure"
+  expect "$name" '^notify=true$'
+  if grep -q '^::warning::Could not write protected paths summary$' "$(logfile "$name").stdout"; then
+    ok "$name: warns"
+  else
+    not_ok "$name: no warning"
+  fi
+done
 run_case "runs listing failure" 1 1 "" '.github/workflows/probe.yml\n' FAKE_RUNS_FAIL=1
 run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
 run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
@@ -184,15 +203,19 @@ awk '/- name: Send protected paths notification/{step=1; next}
      /^      - /{step=0}
      step && /run: \|/{body=1; next}
      step && body{sub(/^          /,""); print}' "$workflow" >"$work/notify.sh"
+# Like curl, the sender reports an HTTP error (exit 22) only when -f is set.
 cat >"$work/bin/curl" <<'EOF'
 #!/usr/bin/env bash
+fail_flag=
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --fail|--fail-with-body|-f*|-[!-]*f*) fail_flag=1 ;;
     -d) printf '%s' "$2" >"$WORK/payload"; shift ;;
     https://*) echo "$1" >"$WORK/url" ;;
   esac
   shift
 done
+[ "$CURL_EXIT" = 22 ] && [ -z "$fail_flag" ] && exit 0
 exit "$CURL_EXIT"
 EOF
 chmod +x "$work/bin/curl"
@@ -219,7 +242,24 @@ for status in success failure; do
   fi
 done
 if notify success "" 1 >/dev/null && [ ! -s "$work/url" ]; then ok "missing webhook"; else not_ok "missing webhook"; fi
-if notify success https://example.invalid/send 1 >/dev/null; then not_ok "send failure"; else ok "send failure"; fi
+for code in 7 22; do
+  if notify success https://example.invalid/send "$code" >/dev/null; then
+    not_ok "send failure: curl exit $code"
+  else
+    ok "send failure: curl exit $code"
+  fi
+done
+want_env='          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ job.status }}'
+got_env=$(sed -n '/- name: Send protected paths notification/,/run: |/p' "$workflow" \
+  | sed -n '/^        env:$/,/^        run:/p' | sed '1d;$d')
+if [ "$got_env" = "$want_env" ]; then
+  ok "workflow: notification inputs"
+else
+  not_ok "workflow: notification inputs are"$'\n'"$got_env"
+fi
 
 # The workflow must run with a base-branch token on each pull request event type
 # that can start runs of a closed pull request, and only for pull requests from forks.
