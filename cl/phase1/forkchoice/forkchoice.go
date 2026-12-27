@@ -675,15 +675,8 @@ func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash c
 // IsBlobDataAvailable returns the local node's assessment of blob data availability
 // for a given block. Used by the payload_attestation_data beacon API so PTC validators
 // can independently determine the blob_data_available flag.
-// Returns true when: (a) the envelope exists and the committed bid has zero blob
-// commitments (trivially available), or (b) PeerDAS confirms custody columns are present.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
-	// Envelope must exist locally
-	if !f.forkGraph.HasEnvelope(blockRoot) {
-		return false
-	}
-
 	// Get the block to inspect its committed bid's blob commitments
 	block, ok := f.forkGraph.GetBlock(blockRoot)
 	if !ok || block == nil {
