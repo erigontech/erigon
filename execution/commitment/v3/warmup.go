@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"runtime"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
 
@@ -62,7 +63,14 @@ func warmupStepV3(data, hashedKey []byte, depth int) (nextDepth int, stop bool) 
 	return nextDepth, false
 }
 
-func BranchPrefetchWorkers() int { return runtime.GOMAXPROCS(0) }
+var branchPrefetchWorkers = dbg.EnvInt("BRANCH_PREFETCH_WORKERS", 0)
+
+func BranchPrefetchWorkers() int {
+	if branchPrefetchWorkers > 0 {
+		return branchPrefetchWorkers
+	}
+	return runtime.GOMAXPROCS(0)
+}
 
 func PrefetchPath(read func(key []byte) []byte, addrHash, slotHash []byte) {
 	plane, hash := byte(tagAccountNode), addrHash
