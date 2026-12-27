@@ -111,13 +111,6 @@ type BeaconState struct {
 	attestingSets    *solid.AttestingSets
 	coreEntryBalance uint64
 
-	// Position of each validator in validatorPQRegistrations (-1 if absent); nil until the second
-	// removal, because the first one scans the list. Every change of the list other than
-	// RemoveValidatorPQRegistration must be followed by SetValidatorPQRegistrations, which drops
-	// the index.
-	validatorPQPositions []int32
-	validatorPQRemoved   bool // a removal has already scanned the list
-
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.
 	touchedLeaves []atomic.Uint32 // Maps each leaf to whether they were touched or not.

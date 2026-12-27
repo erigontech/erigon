@@ -116,6 +116,9 @@ func TestForkChoiceRunnerChecksRepeatedAttesterSlashing(t *testing.T) {
 				"steps.yaml":               {Data: []byte(steps)},
 			}
 			require.NoError(t, (&ForkChoice{}).Run(t, root, spectest.TestCase{ForkPhaseName: "phase0"}))
+
+			root["config.yaml"] = &fstest.MapFile{Data: []byte("ATTESTER_SLASHINGS_DISABLED_EPOCH: 0\n")}
+			require.NoError(t, (&ForkChoice{}).Run(t, root, spectest.TestCase{ForkPhaseName: "phase0"}))
 		})
 	}
 }

@@ -72,7 +72,11 @@ func TestBeaconStatesCollectorPQRegistrationsRoundTrip(t *testing.T) {
 		},
 		dump + 3: func() { st.GetValidatorPQRegistrations().Set(0, validatorReg(5, 2)) },
 		dump + 5: func() { st.GetValidatorPQRegistrations().Append(validatorReg(7, 3)) },
-		dump + 6: func() { st.RemoveValidatorPQRegistration(5) },
+		dump + 6: func() {
+			registrations := st.GetValidatorPQRegistrations()
+			registrations.Set(0, registrations.Get(1))
+			registrations.Truncate(1)
+		},
 	}
 	hasBlock := map[uint64]bool{}
 	for _, slot := range []uint64{dump, dump + 1, dump + 2, dump + 3, dump + 5, dump + 6, 2 * dump, 2*dump + 1} {
@@ -274,47 +278,6 @@ func TestBeaconStatesCollectorPQRegistrationsWritesSmallDiffs(t *testing.T) {
 	require.Less(t, len(diff)*100, len(full), "a one-entry diff must be far below 1% of the full row")
 	require.Empty(t, row(dump+2), "no row when the lists did not change")
 	require.Equal(t, base_encoding.PQRegistrationsRowFull, row(2 * dump)[0], "required slots always get a full row")
-}
-
-func TestBeaconStatesCollectorPQRegistrationsWritesDiffForSwapAndPopRemoval(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	collector := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
-	defer collector.close()
-
-	dump := uint64(clparams.SlotsPerDump)
-	st := state.New(cfg)
-	st.SetVersion(clparams.HezeVersion)
-	for i := range uint64(1000) {
-		require.NoError(t, st.AddValidator(solid.NewValidator(), 0))
-		r := &solid.ValidatorPQRegistration{ValidatorIndex: i}
-		copy(r.PQData[:], crypto.Keccak256(binary.BigEndian.AppendUint64(nil, i)))
-		st.GetValidatorPQRegistrations().Append(r)
-	}
-	require.NoError(t, collector.collectPQRegistrations(dump, st, true))
-	st.RemoveValidatorPQRegistration(500)
-	require.NoError(t, collector.collectPQRegistrations(dump+1, st, false))
-	wantValidators, err := st.GetValidatorPQRegistrations().HashSSZ()
-	require.NoError(t, err)
-
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	tx, err := db.BeginRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, collector.flush(context.Background(), tx))
-
-	full, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump))
-	require.NoError(t, err)
-	row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump+1))
-	require.NoError(t, err)
-	require.Equal(t, base_encoding.PQRegistrationsRowDiff, row[0])
-	require.Less(t, len(row)*100, len(full))
-
-	got := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	require.NoError(t, historical_states_reader.ReadPQRegistrations(state_accessors.GetValFnTxAndSnapshot(tx, nil), dump+1, got))
-	require.Equal(t, 999, got.Validators.Len())
-	gotValidators, err := got.Validators.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, wantValidators, gotValidators)
 }
 
 // unchangedPQRegistrationsFixture holds a Heze chain of two blocks, at slots 129 and 193, that leave one validator

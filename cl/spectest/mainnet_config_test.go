@@ -50,9 +50,8 @@ func testMainnetConfig(t *testing.T) {
 		t.Fatalf("marshal mainnet config reference: %v", err)
 	}
 
-	builtInBeacon := clparams.MainnetBeaconConfig
 	_, mainnetBeacon := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	builtInBeacon.GasLimitSchedule = mainnetBeacon.GasLimitSchedule
+	builtInBeacon := *mainnetBeacon
 	builtInNetwork := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	specBeacon := builtInBeacon
 	specNetwork := builtInNetwork

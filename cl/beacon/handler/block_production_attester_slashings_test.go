@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,19 +51,23 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		blockVersion         clparams.StateVersion
 		epoch                uint64
 		maxCommitteesPerSlot uint64
+		disabledEpoch        uint64
 		want                 int
 	}{
-		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 1},
-		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 1},
-		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 1},
-		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
-		{"Electra into Heze", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 0},
-		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 0},
+		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 3, 1},
+		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 3, 1},
+		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 3, 1},
+		{"Electra into Fulu the epoch before disabling", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Electra into Fulu from the disabled epoch", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 2, 0},
+		{"Electra into Gloas before the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 4, 0},
+		{"Electra into Gloas from the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 3, 0},
+		{"Electra into Heze before the disabled epoch", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 5, 0},
+		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := orderedForkScheduleConfig()
+			cfg.AttesterSlashingsDisabledEpoch = tc.disabledEpoch
 			if tc.maxCommitteesPerSlot != 0 {
 				cfg.MaxCommitteesPerSlot = tc.maxCommitteesPerSlot
 			}
@@ -122,6 +127,28 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			require.Equal(t, originalRoot, pooledRoot)
 			slashings.Get(0).Attestation_1.AttestingIndices.Set(0, 1)
 			require.Zero(t, submitted.Attestation_1.AttestingIndices.Get(0))
+		})
+	}
+}
+
+func TestGetBlockOperationsIncludesAttesterSlashingsInIzarBlocks(t *testing.T) {
+	for name, disabledEpoch := range map[string]uint64{"disabled from genesis": 0, "never disabled": math.MaxUint64} {
+		t.Run(name, func(t *testing.T) {
+			cfg := pqConfig()
+			cfg.AttesterSlashingsDisabledEpoch = disabledEpoch
+			s, _ := izarPackingStateWithConfig(t, cfg, 1, 0)
+			slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+			slashing.SetVersionWithConfig(clparams.IzarVersion, cfg)
+			for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+				att.AttestingIndices.Append(0)
+				att.XMSSSignatures.Append(new(solid.XMSSSignature))
+			}
+			opPool := pool.NewOperationsPool(cfg)
+			opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
+			handler := &ApiHandler{beaconChainCfg: cfg, operationsPool: opPool}
+
+			slashings, _, _, _ := handler.getBlockOperations(s, s.Slot())
+			require.Equal(t, 1, slashings.Len())
 		})
 	}
 }
