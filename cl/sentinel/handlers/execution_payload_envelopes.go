@@ -257,7 +257,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		if envelope == nil && err == nil && candidate.child != nil && c.envelopeRebuilder != nil && !c.forkChoiceReader.IsEnvelopeRejected(candidate.root) {
 			prepared, prepareErr := c.envelopeRebuilder.PrepareFromBlocks(tx, candidate.slot, candidate.root, candidate.block, candidate.childSlot, candidate.child)
 			err = prepareErr
-			if err == nil && prepared != nil {
+			if err == nil && prepared != nil && !c.responseBudgetSpent(start, served) {
 				envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 			}
 			if err != nil {
@@ -337,23 +337,25 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	}
 
 	count := 0
+	var writeErr error
 	writeEnvelope := func(envelope *cltypes.SignedExecutionPayloadEnvelope, epoch uint64) bool {
 		if c.forkChoiceReader.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot) {
 			return true
 		}
-		forkDigest, err := c.ethClock.ComputeForkDigest(epoch)
-		if err != nil {
-			log.Debug("failed to compute fork digest", "error", err)
+		var forkDigest common.Bytes4
+		forkDigest, writeErr = c.ethClock.ComputeForkDigest(epoch)
+		if writeErr != nil {
+			log.Debug("failed to compute fork digest", "error", writeErr)
 			return false
 		}
 
 		if c.responseBudgetSpent(start, count) {
 			return false
 		}
-		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+		if writeErr = c.writeChunkHeader(s, start, forkDigest); writeErr != nil {
 			return false
 		}
-		if err := ssz_snappy.EncodeAndWrite(s, envelope); err != nil {
+		if writeErr = ssz_snappy.EncodeAndWrite(s, envelope); writeErr != nil {
 			return false
 		}
 
@@ -417,7 +419,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	})
 
 	if stopped {
-		return nil
+		return writeErr
 	}
 
 	peerID := s.Conn().RemotePeer().String()
@@ -437,6 +439,9 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		if prepared == nil {
 			continue
 		}
+		if c.responseBudgetSpent(start, count) {
+			break
+		}
 		envelope, err := c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 		if err != nil {
 			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
@@ -447,7 +452,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		}
 	}
 
-	return nil
+	return writeErr
 }
 
 func (c *ConsensusHandlers) tryRebuildEnvelope(ctx context.Context, peerID string, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
