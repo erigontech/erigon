@@ -818,10 +818,6 @@ func TestPostPoolBodyLimits(t *testing.T) {
 			limit: poolBodyLimit(t, 1, voluntaryExitJSONBytes),
 		},
 		{
-			name: "proposer slashing", post: handler.PostEthV1BeaconPoolProposerSlashings, body: slashing,
-			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes),
-		},
-		{
 			name: "proposer slashing before izar", post: proposerSlashingsAt(0), body: slashing,
 			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes),
 		},
