@@ -75,20 +75,11 @@ func extensionRef(ext []byte, childHash []byte) [32]byte {
 
 func branchRef(refs *[16][]byte) ([32]byte, error) {
 	var scratch [refScratch]byte
-	encoded, err := appendHashedBranchRLP(scratch[:0], refs)
-	if err != nil {
-		return [32]byte{}, err
+	encoded := appendBranchRLP(scratch[:0], refs)
+	if len(encoded) < 32 {
+		return [32]byte{}, fmt.Errorf("%w: inlinable branch", errFoldNode)
 	}
 	return keccak.Sum256(encoded), nil
-}
-
-// appendHashedBranchRLP rejects a branch short enough to be embedded in its parent instead of hashed.
-func appendHashedBranchRLP(dst []byte, refs *[16][]byte) ([]byte, error) {
-	out := appendBranchRLP(dst, refs)
-	if len(out)-len(dst) < 32 {
-		return dst, fmt.Errorf("%w: inlinable branch", errFoldNode)
-	}
-	return out, nil
 }
 
 func appendBranchRLP(dst []byte, refs *[16][]byte) []byte {

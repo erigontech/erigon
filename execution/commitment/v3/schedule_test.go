@@ -115,7 +115,7 @@ func TestAccountFoldWorkerContexts(t *testing.T) {
 			root, got, calls := run(t, tc.workers, tc.feed)
 			require.Equal(t, want, root)
 			require.NotEmpty(t, deltas)
-			require.ElementsMatch(t, deltas, got)
+			require.Equal(t, deltas, got)
 			require.Positive(t, calls)
 			require.LessOrEqual(t, calls, int32(tc.workers*tc.passes))
 		})

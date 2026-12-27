@@ -25,7 +25,6 @@ import (
 	"slices"
 	"sync/atomic"
 
-	keccak "github.com/erigontech/fastkeccak"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -182,111 +181,50 @@ func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error,
 	return nil
 }
 
-type foldItem struct {
-	n, parent *node
-	nib       int // of n in parent
-	depth     int // edges between n and the top of the walk
-}
-
-// foldBatch is the most nodes of one level that materialize hashes together.
-const foldBatch = 16
-
-// materialize folds the subtree of n, deepest level first: nodes of one level do not depend on each other, so
-// their branches are hashed in one keccak.SumMany256 call. A node is linked to its parent only together with its
-// delta, so a walk that stopped on an error can be started again.
 func (g graph) materialize(runCtx context.Context, ctx brancher, n, root *node, acc *deltaParts) ([32]byte, error) {
-	var itemsBuf [32]foldItem
-	items := append(itemsBuf[:0], foldItem{n: n})
-	for i := 0; i < len(items); i++ {
-		it := items[i]
-		g.dropDead(it.n, it.n.dead, acc)
-		it.n.dead = nil
-		for m := it.n.childMask &^ it.n.leafMask; m != 0; m &= m - 1 {
-			nib := bits.TrailingZeros16(m)
-			if child := it.n.child(nib); child != nil {
-				items = append(items, foldItem{n: child, parent: it.n, nib: nib, depth: it.depth + 1})
-			} else if !it.n.hasChildHash(nib) {
+	g.dropDead(n, n.dead, acc)
+	n.dead = nil
+	for m := n.childMask &^ n.leafMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
+		child := n.child(nib)
+		if child == nil {
+			if !n.hasChildHash(nib) {
 				return [32]byte{}, errNodeRecord
 			}
+			continue
 		}
-	}
-	for end := len(items); end > 1; {
-		start := end - 1
-		for start > 1 && end-start < foldBatch && items[start-1].depth == items[end-1].depth {
-			start--
-		}
-		if err := g.foldLevel(runCtx, ctx, items[start:end], root, acc); err != nil {
+		childHash, err := g.materialize(runCtx, ctx, child, root, acc)
+		if err != nil {
 			return [32]byte{}, err
 		}
-		end = start
+		n.setStoredChild(nib, childHash[:], g.childExt(n, child, root))
 	}
-	depth := len(n.path)
+	path := n.path
+	depth := len(path)
 	if n == root {
+		path = nil
 		depth = 0
 	}
 	hash, err := fold(n, depth)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return hash, g.addRecord(runCtx, ctx, n, root, acc)
-}
-
-// foldLevel folds up to foldBatch nodes of one level and links their hashes to their parents.
-func (g graph) foldLevel(runCtx context.Context, ctx brancher, items []foldItem, root *node, acc *deltaParts) error {
-	var hashes [foldBatch][32]byte
-	if len(items) < 3 { // too few to fill the lanes
-		for i, it := range items {
-			hash, err := fold(it.n, len(it.n.path))
-			if err != nil {
-				return err
-			}
-			hashes[i] = hash
-		}
-	} else {
-		var encBuf [foldBatch * refScratch]byte
-		var msgs [foldBatch][]byte
-		enc := encBuf[:0]
-		for i, it := range items {
-			start := len(enc)
-			var err error
-			if enc, err = appendBranchNode(enc, it.n); err != nil {
-				return err
-			}
-			msgs[i] = enc[start:]
-		}
-		keccak.SumMany256(msgs[:len(items)], hashes[:])
-	}
-	for i, it := range items {
-		if err := g.addRecord(runCtx, ctx, it.n, root, acc); err != nil {
-			return err
-		}
-		it.parent.setStoredChild(it.nib, hashes[i][:], g.childExt(it.parent, it.n, root))
-	}
-	return nil
-}
-
-func (g graph) addRecord(runCtx context.Context, ctx brancher, n, root *node, acc *deltaParts) error {
-	path := n.path
-	if n == root {
-		path = nil
-	}
 	key := NodeKey(g.plane, g.addrHash, path, nil)
 	prev := n.raw
 	if !n.loaded {
 		if err := runCtx.Err(); err != nil {
-			return err
+			return [32]byte{}, err
 		}
-		var err error
 		if prev, _, err = branchOwned(ctx, key); err != nil {
-			return err
+			return [32]byte{}, err
 		}
 	}
-	data := encodeRecord(n, len(path), make([]byte, 0, len(prev)+encodeSlack))
+	data := encodeRecord(n, depth, make([]byte, 0, len(prev)+encodeSlack))
 	if prev == nil {
 		prev = []byte{}
 	}
 	acc.add(recordDelta{Key: key, Data: data, Prev: prev})
-	return nil
+	return hash, nil
 }
 
 func (g graph) dropDead(holder *node, dead []*node, acc *deltaParts) {

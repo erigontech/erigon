@@ -1042,7 +1042,7 @@ func requireFoldHoldingSlot(t *testing.T, tr *Trie, f *slotFactory, feed *commit
 	require.NoError(t, ctx.Err(), "fold waited for the caller's read slot")
 	require.NoError(t, err)
 	require.Equal(t, want, root)
-	require.ElementsMatch(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+	require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
 	require.Len(t, f.slots, 1)
 }
 
