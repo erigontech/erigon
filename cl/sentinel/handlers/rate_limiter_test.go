@@ -118,32 +118,34 @@ func TestRateLimiter_TwoFullRequestsInARowArePaidAtOnce(t *testing.T) {
 	}
 }
 
-func TestRateLimiter_LargestBatchIsPaidAfterTenSeconds(t *testing.T) {
-	for _, protocolName := range []string{
-		communication.BeaconBlocksByRangeProtocolV2,
-		communication.BeaconBlocksByRootProtocolV2,
-		communication.BeaconBlocksByHeadProtocolV1,
-		communication.BlobSidecarByRangeProtocolV1,
-		communication.BlobSidecarByRootProtocolV1,
-		communication.DataColumnSidecarsByRangeProtocolV1,
-		communication.DataColumnSidecarsByRootProtocolV1,
-		communication.LightClientUpdatesByRangeProtocolV1,
-		communication.ExecutionPayloadEnvelopesByRangeProtocolV1,
-		communication.ExecutionPayloadEnvelopesByRootProtocolV1,
+func TestRateLimiter_LargestResponseIsPaidWithinTenSeconds(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for protocolName, tc := range map[string]struct {
+		items int
+		want  time.Duration
+	}{
+		communication.BeaconBlocksByRangeProtocolV2:              {MaxRequestsBlocks, 7500 * time.Millisecond},
+		communication.BeaconBlocksByRootProtocolV2:               {MaxRequestsBlocks, 7500 * time.Millisecond},
+		communication.BeaconBlocksByHeadProtocolV1:               {int(cfg.MaxRequestBlocksDeneb), 10 * time.Second},
+		communication.BlobSidecarByRangeProtocolV1:               {maxBlobsThroughputPerRequest, 10 * time.Second},
+		communication.BlobSidecarByRootProtocolV1:                {maxBlobsThroughputPerRequest, 10 * time.Second},
+		communication.DataColumnSidecarsByRangeProtocolV1:        {int(cfg.MaxRequestDataColumnSidecars), 10 * time.Second},
+		communication.DataColumnSidecarsByRootProtocolV1:         {int(cfg.MaxRequestDataColumnSidecars), 10 * time.Second},
+		communication.LightClientUpdatesByRangeProtocolV1:        {maxLightClientsPerRequest, 7812500 * time.Microsecond},
+		communication.ExecutionPayloadEnvelopesByRangeProtocolV1: {int(cfg.MaxRequestPayloadsLimit()), 10 * time.Second},
+		communication.ExecutionPayloadEnvelopesByRootProtocolV1:  {int(cfg.MaxRequestPayloadsLimit()), 10 * time.Second},
 	} {
 		t.Run(protocolName, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rl := newPeerRateLimiter()
 				peerID := "16Uiu2peer1"
-				cfg := rl.protocolLimits[protocolName]
-				require.Zero(t, rl.consumeTokens(peerID, protocolName, int(cfg.maxTokens)))
+				require.Zero(t, rl.consumeTokens(peerID, protocolName, int(rl.protocolLimits[protocolName].maxTokens)))
 
 				start := time.Now()
-				for _, want := range []bool{false, false, true} {
-					_, paid := rl.waitForTokens(t.Context(), peerID, protocolName, int(10*cfg.refillRate), time.Now().Add(maxRateLimitWait))
-					require.Equal(t, want, paid)
+				for paid := false; !paid; {
+					_, paid = rl.waitForTokens(t.Context(), peerID, protocolName, tc.items, time.Now().Add(maxRateLimitWait))
 				}
-				require.InDelta(t, 10*time.Second, time.Since(start), float64(time.Microsecond))
+				require.InDelta(t, tc.want, time.Since(start), float64(time.Microsecond))
 			})
 		})
 	}
