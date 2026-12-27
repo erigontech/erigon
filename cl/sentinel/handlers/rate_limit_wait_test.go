@@ -442,6 +442,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
 				ping := f.start(t, &wg, slowLinkCase{"ping", communication.PingProtocolV1, &cltypes.Ping{}}, "peer", 0)
+				lightClient := f.start(t, &wg, slowLinkCase{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{Count: 1}}, "peer", 0)
 				wg.Wait()
 
 				require.Equal(t, tc.began, began)
@@ -460,6 +461,8 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				require.Zero(t, otherPeer.ended, "another peer must not wait")
 				require.Equal(t, byte(SuccessfulResponsePrefix), ping.response.Bytes()[0])
 				require.Zero(t, ping.ended, "a ping must not wait for a slot")
+				require.Zero(t, lightClient.ended, "light client updates are in memory, so they need no slot")
+				require.False(t, lightClient.reset)
 				require.Empty(t, f.handlers.rateLimiter.peers)
 			})
 		})
