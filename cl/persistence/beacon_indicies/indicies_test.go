@@ -914,13 +914,9 @@ func TestPruneBlocksLimitSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T)
 }
 
 func TestReadLastCanonicalBlockRootBefore(t *testing.T) {
-	db := setupTestDB(t)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := MarkRootCanonical(tx, 5, common.Hash{5}); err != nil {
-			return err
-		}
-		return MarkRootCanonical(tx, 7, common.Hash{7})
-	}))
+	_, tx := mdbxtest.NewTestTx(t)
+	require.NoError(t, MarkRootCanonical(tx, 5, common.Hash{5}))
+	require.NoError(t, MarkRootCanonical(tx, 7, common.Hash{7}))
 	for _, tc := range []struct {
 		slot uint64
 		want common.Hash
@@ -933,11 +929,9 @@ func TestReadLastCanonicalBlockRootBefore(t *testing.T) {
 		{slot: 1<<32 + 3, want: common.Hash{7}},
 	} {
 		t.Run(fmt.Sprint(tc.slot), func(t *testing.T) {
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				got, err := ReadLastCanonicalBlockRootBefore(tx, tc.slot)
-				require.Equal(t, tc.want, got)
-				return err
-			}))
+			got, err := ReadLastCanonicalBlockRootBefore(tx, tc.slot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }
