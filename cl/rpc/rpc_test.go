@@ -1125,7 +1125,7 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnError(
 	valid := gloasEnvelope(&cfg)
 	valid.Message.BeaconBlockRoot = common.HexToHash("0x01")
 	unsupported := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
-	configInvalid := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
+	configInvalid := gloasEnvelope(&cfg)
 	slotBeforeGloas := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
 	configInvalid.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
 	configInvalid.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
