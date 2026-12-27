@@ -2367,7 +2367,7 @@ func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock,
 	if now := time.Now(); now.After(start) {
 		start = now
 	}
-	firstAttempt, slotEnd := start.Add(d.custodyGrace(true)), d.ethClock.GetSlotTime(slot+1)
+	firstAttempt, slotEnd := start.Add(d.deferredColumnSyncDelay(block)), d.ethClock.GetSlotTime(slot+1)
 	if firstAttempt.Before(slotEnd) {
 		d.blocksToCheckSync.addUntil(blockRoot, block, firstAttempt, slotEnd)
 	}
@@ -2429,10 +2429,12 @@ func (q *deferredColumnSyncs) startBeforeEnvelope(root common.Hash) (*deferredCo
 	return e, e.expires
 }
 
-func (q *deferredColumnSyncs) release(e *deferredColumnSync) {
+func (q *deferredColumnSyncs) release(round []*deferredColumnSync) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	e.inFlight = false
+	for _, e := range round {
+		e.inFlight = false
+	}
 }
 
 func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]common.Hash, []cltypes.ColumnSyncableSignedBlock) {
@@ -2667,11 +2669,11 @@ func (d *peerdas) downloadDeferredColumns(ctx context.Context, blocks []cltypes.
 	}
 }
 
-func (d *peerdas) syncColumnDataUntil(ctx context.Context, e *deferredColumnSync, block cltypes.ColumnSyncableSignedBlock, expires time.Time) {
-	defer d.blocksToCheckSync.release(e)
+func (d *peerdas) syncColumnDataUntil(ctx context.Context, round []*deferredColumnSync, blocks []cltypes.ColumnSyncableSignedBlock, expires time.Time) {
+	defer d.blocksToCheckSync.release(round)
 	roundCtx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
-	d.downloadDeferredColumns(roundCtx, []cltypes.ColumnSyncableSignedBlock{block})
+	d.downloadDeferredColumns(roundCtx, blocks)
 }
 
 // syncColumnDataWorker fetches the custody columns gossip did not deliver. Download rounds run
@@ -2707,6 +2709,9 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		}
 		blocks := []cltypes.ColumnSyncableSignedBlock{}
 		roots := []common.Hash{}
+		var early []*deferredColumnSync
+		var earlyBlocks []cltypes.ColumnSyncableSignedBlock
+		var slotEnd time.Time
 		for i, root := range dueRoots {
 			block := due[i]
 			available, err := d.IsDataAvailable(block.GetSlot(), root)
@@ -2719,12 +2724,15 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 				d.blocksToCheckSync.forget(root)
 			default:
 				if e, expires := d.blocksToCheckSync.startBeforeEnvelope(root); e != nil {
-					go d.syncColumnDataUntil(ctx, e, block, expires)
+					early, earlyBlocks, slotEnd = append(early, e), append(earlyBlocks, block), expires
 					continue
 				}
 				blocks = append(blocks, block)
 				roots = append(roots, root)
 			}
+		}
+		if len(early) > 0 {
+			go d.syncColumnDataUntil(ctx, early, earlyBlocks, slotEnd)
 		}
 		if len(blocks) == 0 {
 			continue
