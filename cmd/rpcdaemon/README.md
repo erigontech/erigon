@@ -325,12 +325,12 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_getWork                                | Yes     |                                                       |
 | eth_submitWork                             | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_subscribe                              | Limited | Websock Only - newHeads,                              |
+| eth_subscribe                              | Limited | Websocket or IPC only - newHeads,                     |
 |                                            |         | newPendingTransactionsWithBody,                       |
 |                                            |         | newPendingTransactions,                               |
 |                                            |         | transactionReceipts, syncing,                         |
 |                                            |         | logs                                                  |
-| eth_unsubscribe                            | Yes     | Websock Only                                          |
+| eth_unsubscribe                            | Yes     | Websocket or IPC only                                 |
 |                                            |         |                                                       |
 | engine_exchangeCapabilities                | Yes     |                                                       |
 | engine_newPayloadV1                        | Yes     |                                                       |
@@ -379,6 +379,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
 | debug_executionWitness                     | Yes     | Needs commitment history or the witness cache         |
+|                                            |         | (cache only with the RPC inside Erigon)               |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
 | debug_setMemoryLimit                       | Yes     |                                                       |

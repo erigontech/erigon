@@ -59,30 +59,30 @@ A call object whose `chainId` is not the node's is rejected with `-32602` (`chai
 
 Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. The overrides use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`. The standard defines only the call object and the block for these three methods; the overrides are an extension that geth also has.
 
-`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which only Erigon has. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are already warm.
+`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which only Erigon has. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are normally already warm. Before Shanghai the fee recipient is not warm, but it is left out in the same way, so an access to it costs more gas.
 
 `eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. The block number and timestamp grow by one after each bundle. Its parameters are:
 
 1. bundles: `[{"transactions": [call objects], "blockOverride": block overrides}]`;
-2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state at the end of the block;
+2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state after the last transaction of the block, before the withdrawals and the other end-of-block changes;
 3. state overrides (optional), applied before the first bundle;
 4. timeout in milliseconds (optional). It can only lower the server limit `--rpc.evmtimeout`.
 
-It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert that returns data, or a string for any other failure, including a revert without data.
+It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert that returns data, or a string for any other failure, including a revert without data. Some failures have no entry and fail the whole request: return data over `--rpc.returndata.limit`, a request that uses all of `--rpc.gascap`, a timeout, or a transaction that cannot start, such as one whose sender has too little balance.
 
 ### eth\_callBundle
 
 `eth_callBundle` is not in the standard set. It runs transactions that are already in the chain again, one after the other, in a simulated block on top of the selected one. Its parameters are:
 
 1. an array of transaction hashes;
-2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object;
+2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block. For a block older than that, the state also includes the system calls that open the next block, such as the one that stores its beacon root;
 3. timeout in milliseconds (optional, default `5000`). It cannot raise the server limit `--rpc.evmtimeout`.
 
-It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
+It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. `value` always has 32 bytes: shorter data is padded with zeros on the left, so empty data looks like a zero word. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
 
 ### eth\_exist
 
-`eth_exist` is not in the standard set. It takes an address and a block number, tag, hash or EIP-1898 object, which is required, and returns whether the account exists in the state at the end of that block.
+`eth_exist` is not in the standard set. It takes an address and a block number, tag, hash or EIP-1898 object, which is required, and returns whether the account exists in the state at the end of that block. `pending` means the latest executed block.
 
 ### eth\_syncing and eth\_subscribe("syncing")
 
@@ -104,7 +104,7 @@ To enable historical proof support, activate commitment history storage at start
 **RAM requirement:** Historical `eth_getProof` requires at least **+32 GB RAM** to operate efficiently. Running without sufficient memory will severely degrade node performance.
 :::
 
-This enables faster retrieval of Merkle proofs for any executed block.
+This enables faster retrieval of Merkle proofs for any executed block within the retained state and commitment history. An older block returns a pruned-history error.
 
 A request can ask for at most 1024 storage keys; a larger one returns `-32602`.
 
@@ -167,9 +167,10 @@ without a full state database.
 
 **Returns**
 
-`DATA` — the serialized witness. On the normal path Erigon decodes the bytes it is about
-to return and checks that they rebuild the parent state root, so the witness is
-self-verified. Two early returns skip that check because they produce no witness to
+`DATA` — the serialized witness. Erigon checks that the root of the trie nodes it collected is
+the parent state root before it encodes them. Only with assertions on
+(`ERIGON_ASSERT=true`) does it also decode the bytes it is about to return and check
+their root. Two early returns skip these checks because they produce no witness to
 verify: the genesis block, and any block whose access set turns out to be empty. Both
 return the empty witness.
 
@@ -190,6 +191,10 @@ continues with a restart hint that names the
 above. If the requested block is older than the retained commitment history, the call
 fails with an error starting with `commitment history pruned`, followed by the retained
 range.
+
+A node that runs the head-capture witness cache (`--witness.cache.blocks` with
+`--witness.cache.head-capture`) reports `requested block is outside the head-capture
+witness cache window` instead, for every block above genesis.
 
 ### eth\_fillTransaction
 
@@ -258,12 +263,14 @@ Besides the fee-field rules above, a fill fails outright when:
   creation, but "to" field is missing`)
 * `authorizationList` is present but empty — `need at least one authorization for a
   set-code transaction`
+* an authorization has a `yParity` above 255 — `y parity in authorization does not fit in
+  8 bits`
 * `blobVersionedHashes` or `blobs` is present but empty (`need at least 1 blob for a blob
   transaction`), or has more than 6 entries (`too many blobs in transaction`)
 * a blob transaction is filled before Cancun — `blob transactions not supported before
   Cancun`
-* `maxFeePerBlobGas` is zero — `maxFeePerBlobGas, if specified, must be non-zero`. Without
-  blobs, a non-zero value is dropped
+* `maxFeePerBlobGas` is zero — `maxFeePerBlobGas, if specified, must be non-zero`. When
+  both `blobs` and `blobVersionedHashes` are absent, a non-zero value is dropped
 * `maxFeePerGas` is supplied without `maxPriorityFeePerGas` and is lower than the tip from
   the gas oracle — `suggested maxPriorityFeePerGas ... exceeds provided maxFeePerGas ...`
 * `gas` is absent and the gas estimate fails, for example because the call reverts
@@ -317,7 +324,8 @@ A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When
   sends, is not rejected: the commitments and proofs are recomputed as cell proofs.
 * `blobVersionedHashes` are derived from the commitments, or checked against them when
   supplied (`blob hash verification failed`).
-* The numbers of blobs, commitments, proofs and supplied hashes must match, and each item
+* The numbers of blobs, commitments and supplied hashes must match. The number of proofs
+  must be one per blob or, once Osaka is active, 128 per blob. Each item
   must have its exact length: 131072 bytes for a blob, 48 for a commitment or a proof.
 * Blobs together with `authorizationList` are rejected (`both blobs and authorizationList
   specified`); geth instead builds a set-code transaction and drops the sidecar.
