@@ -3172,9 +3172,10 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				// continues on them (early break) but they stay revertible until the
 				// in-order seal promotes them to Done. System and block-end txs are
 				// seal-exempt and final now.
+				// The next tx to seal skips Validated: the sweep below seals it at once.
 				if txVersion.TxIndex < 0 || be.tasks[tx].IsBlockEnd() {
 					be.blockState.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
-				} else {
+				} else if tx != be.validateTasks.maxComplete()+1 {
 					be.blockState.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
 				}
 				be.validateTasks.markComplete(tx)
