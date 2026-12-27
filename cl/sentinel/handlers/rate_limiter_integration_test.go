@@ -177,7 +177,7 @@ func TestSlowStreamsOnOneProtocolDoNotBlockAnotherProtocol(t *testing.T) {
 	for range 20 {
 		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.BeaconBlocksByRangeProtocolV2))
 		require.NoError(t, err)
-		defer func() { _ = stream.Reset() }()
+		t.Cleanup(func() { _ = stream.Reset() })
 		_, err = stream.Write([]byte{24})
 		require.NoError(t, err)
 		require.NoError(t, stream.SetReadDeadline(time.Now().Add(200*time.Millisecond)))

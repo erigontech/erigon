@@ -176,12 +176,24 @@ func TestRateLimitedColumnResponsesStartTheBudgetAfterTheWait(t *testing.T) {
 		wantDeadlines []time.Duration
 	}{
 		{
-			"by range", communication.DataColumnSidecarsByRangeProtocolV1, (*columnHandlerFixture).serveByRange, 2, 3, 10500 * time.Millisecond,
-			[]uint64{0, 1, 0, 1}, []time.Duration{10 * time.Second, 20500 * time.Millisecond, 31 * time.Second, 40 * time.Second},
+			name:          "by range",
+			protocol:      communication.DataColumnSidecarsByRangeProtocolV1,
+			serve:         (*columnHandlerFixture).serveByRange,
+			columns:       2,
+			cost:          3,
+			step:          10500 * time.Millisecond,
+			want:          []uint64{0, 1, 0, 1},
+			wantDeadlines: []time.Duration{10 * time.Second, 20500 * time.Millisecond, 31 * time.Second, 40 * time.Second},
 		},
 		{
-			"by root", communication.DataColumnSidecarsByRootProtocolV1, (*columnHandlerFixture).serveByRoot, 5, 4, 9 * time.Second,
-			[]uint64{0, 1, 2, 3}, []time.Duration{10 * time.Second, 19 * time.Second, 28 * time.Second, 37 * time.Second},
+			name:          "by root",
+			protocol:      communication.DataColumnSidecarsByRootProtocolV1,
+			serve:         (*columnHandlerFixture).serveByRoot,
+			columns:       5,
+			cost:          4,
+			step:          9 * time.Second,
+			want:          []uint64{0, 1, 2, 3},
+			wantDeadlines: []time.Duration{10 * time.Second, 19 * time.Second, 28 * time.Second, 37 * time.Second},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
