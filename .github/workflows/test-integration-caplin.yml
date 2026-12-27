@@ -34,12 +34,14 @@ jobs:
         with:
           cache-namespace: test-integration-caplin
 
-      - name: Cache cl_mainnet tarball
+      - name: Cache cl_mainnet and cl_minimal tarballs
         uses: actions/cache@v6
         with:
           # Only cache the .tar.gz; the extracted dir is recreated by
           # tools/test-fixtures.sh on each run from the cached tarball.
-          path: test-fixtures-cache/cl_mainnet.tar.gz
+          path: |
+            test-fixtures-cache/cl_mainnet.tar.gz
+            test-fixtures-cache/cl_minimal.tar.gz
           key: test-fixtures-cl-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
           restore-keys: |
             test-fixtures-cl-${{ runner.os }}-
@@ -51,14 +53,6 @@ jobs:
 
       - name: Check that mainnet rejects an empty run
         run: make -C cl/spectest check-mainnet-guard
-
-      - name: Cache cl_minimal tarball
-        uses: actions/cache@v6
-        with:
-          path: test-fixtures-cache/cl_minimal.tar.gz
-          key: test-fixtures-cl-minimal-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
-          restore-keys: |
-            test-fixtures-cl-minimal-${{ runner.os }}-
 
       - name: test-integration-caplin minimal izar
         run: |

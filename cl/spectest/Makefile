@@ -22,7 +22,7 @@ mainnet:
 
 minimal: export ERIGON_CL_SPECTEST_PRESET := minimal
 minimal:
-	set -o pipefail && $(call run-spec,Test/minimal/$(FORK),minimal $(FORK))
+	set -o pipefail && $(call run-spec,Test/minimal/$(FORK),$(strip minimal $(FORK)))
 
 check-mainnet-guard:
 	@$(call run-spec,^$$,mainnet); \
