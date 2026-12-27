@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -119,13 +120,17 @@ func TestRestoreStateRevertsCalleeWrites(t *testing.T) {
 	defer ts.Close()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	writer := accounts.InternAddress(common.HexToAddress("0x1001"))
-	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(CALL), byte(POP)}
+	call := []byte{byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(CALL), byte(POP)}
+	// calls the writer twice and returns what the second call returned
+	code := slices.Concat(call, call, []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)})
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetCode(writer, []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, tracing.CodeChangeUnspecified))
+	// returns slot 0 and increments it
+	require.NoError(t, ts.SetCode(writer, []byte{
+		byte(PUSH0), byte(SLOAD), byte(DUP1), byte(PUSH0), byte(MSTORE), byte(PUSH1), 1, byte(ADD), byte(PUSH0), byte(SSTORE),
+		byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
+	}, tracing.CodeChangeUnspecified))
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{RestoreState: true})
-	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
 	require.NoError(t, err)
-	v, err := ts.GetState(writer, accounts.InternKey(common.Hash{}))
-	require.NoError(t, err)
-	require.True(t, v.IsZero())
+	require.Equal(t, make([]byte, 32), ret)
 }
