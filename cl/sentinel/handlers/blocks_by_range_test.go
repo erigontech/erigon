@@ -350,66 +350,30 @@ func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, s
 }
 
 func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
+	slots := []uint64{100, 101, 103, 110}
 	for _, tc := range []struct {
 		name            string
+		blockSlots      []uint64
+		genesisIndexed  bool
 		missingBodies   []uint64
 		start           uint64
 		count           uint64
 		want            []uint64
 		wantUnavailable bool
 	}{
-		{name: "range below the first held block", start: 90, count: 5, wantUnavailable: true},
-		{name: "range crosses the first held block", start: 98, count: 6, wantUnavailable: true},
-		{name: "range starts at the first held block", start: 100, count: 5, want: []uint64{100, 101, 103}},
-		{name: "empty slot", start: 102, count: 1},
-		{name: "empty slots", start: 104, count: 6},
-		{name: "empty first slot", start: 102, count: 5, want: []uint64{103}},
-		{name: "after the head", start: 111, count: 10},
-		{name: "beyond the last slot key", start: 1 << 40, count: 10},
-		{name: "zero count below the first held block", start: 90, count: 0},
-		{name: "no body in the range", missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
-		{name: "no body for a block with a held parent", missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
-		{name: "no body for the first block", missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
-		{name: "no body after the first block", missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, db := setupStore(t)
-			store := tests.NewMockBlockReader()
-			writeLinkedBlocks(t, store, db, 100, 101, 103, 110)
-			for _, slot := range tc.missingBodies {
-				delete(store.U, slot)
-			}
-			cfg := clparams.MainnetBeaconConfig
-			c := &ConsensusHandlers{
-				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-				ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
-			}
-			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
-				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
-
-			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
-
-			if tc.wantUnavailable {
-				require.NotEmpty(t, stream.response.Bytes())
-				require.Equal(t, byte(ResourceUnavailablePrefix), stream.response.Bytes()[0])
-				return
-			}
-			stream.request = bytes.NewReader(stream.response.Bytes())
-			require.Equal(t, tc.want, readBlocksByRangeSlots(t, stream, c.ethClock))
-		})
-	}
-}
-
-func TestBeaconBlocksByRangeWithoutTheGenesisBlock(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		genesisIndexed  bool
-		blockSlots      []uint64
-		start           uint64
-		count           uint64
-		want            []uint64
-		wantUnavailable bool
-	}{
+		{name: "range below the first held block", blockSlots: slots, start: 90, count: 5, wantUnavailable: true},
+		{name: "range crosses the first held block", blockSlots: slots, start: 98, count: 6, wantUnavailable: true},
+		{name: "range starts at the first held block", blockSlots: slots, start: 100, count: 5, want: []uint64{100, 101, 103}},
+		{name: "empty slot", blockSlots: slots, start: 102, count: 1},
+		{name: "empty slots", blockSlots: slots, start: 104, count: 6},
+		{name: "empty first slot", blockSlots: slots, start: 102, count: 5, want: []uint64{103}},
+		{name: "after the head", blockSlots: slots, start: 111, count: 10},
+		{name: "beyond the last slot key", blockSlots: slots, start: 1 << 40, count: 10},
+		{name: "zero count below the first held block", blockSlots: slots, start: 90, count: 0},
+		{name: "no body in the range", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
+		{name: "no body for a block with a held parent", blockSlots: slots, missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
+		{name: "no body for the first block", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
+		{name: "no body after the first block", blockSlots: slots, missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
 		{name: "block at slot 1", blockSlots: []uint64{1, 3}, start: 0, count: 5, want: []uint64{1, 3}},
 		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
 		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
@@ -426,6 +390,9 @@ func TestBeaconBlocksByRangeWithoutTheGenesisBlock(t *testing.T) {
 					return beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0)
 				}))
 			}
+			for _, slot := range tc.missingBodies {
+				delete(store.U, slot)
+			}
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
@@ -436,12 +403,11 @@ func TestBeaconBlocksByRangeWithoutTheGenesisBlock(t *testing.T) {
 
 			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
 
+			stream.request = bytes.NewReader(stream.response.Bytes())
 			if tc.wantUnavailable {
-				require.NotEmpty(t, stream.response.Bytes())
-				require.Equal(t, byte(ResourceUnavailablePrefix), stream.response.Bytes()[0])
+				requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
 				return
 			}
-			stream.request = bytes.NewReader(stream.response.Bytes())
 			require.Equal(t, tc.want, readBlocksByRangeSlots(t, stream, c.ethClock))
 		})
 	}
