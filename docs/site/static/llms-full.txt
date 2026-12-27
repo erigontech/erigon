@@ -7171,7 +7171,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38013` | `trace_call`, `trace_callMany`: the gas limit is below the intrinsic gas. |
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
-| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at the base cost of an authorization. With `--rpc.gascap=0` neither check applies. |
+| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at 7,816 gas each, at every fork. For a frame transaction, the execution gas and the state gas are each compared with the cap, not their sum. With `--rpc.gascap=0` neither check applies. |
 | `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout; a known block that is not executed yet (`block N is not executed (last executed: M)`), except in `trace_filter`. |
 
 ## Configuration flags
@@ -7345,7 +7345,7 @@ For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame w
 
 `storage` maps 32-byte slot keys to changes of 32-byte words. A slot of an existing account uses `*`, also when the new value is zero; a slot written with its original value is not listed. A created account lists its nonzero slots with `+`. Slots never use `=`. A deleted account has empty `storage`. An existing empty account (zero balance and nonce, no code) that the execution touches is removed under EIP-161, so it appears as deleted.
 
-Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no fee at all. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
+Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no gas fee, but a blob call with a positive `maxFeePerBlobGas` still pays the blob fee. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
 
 System operations of a block (the EIP-4788 and EIP-2935 calls before the transactions, the EIP-7002 and EIP-7251 calls after them), withdrawals and rewards belong to no transaction's `stateDiff`, so concatenating the diffs of a block does not reproduce its post-state.
 
@@ -7391,7 +7391,7 @@ The call runs on the state at the end of the selected block, with the block envi
 Fees and gas follow `eth_call`:
 
 - With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
-- The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is validated against the block blob base fee and charged, and a call without blob fields sees the `BLOBBASEFEE` of the block.
+- The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is only a limit: it must not be below the blob base fee of the block, which is the price the sender pays, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 - A priced call is validated against the block base fee and charged for its gas.
 - Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
@@ -7447,7 +7447,7 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 
 Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
 
-All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes remain. An empty array returns `[]`.
+All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
 
 If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
