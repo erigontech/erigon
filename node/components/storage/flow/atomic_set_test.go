@@ -128,3 +128,54 @@ func (h *captureHandler) Log(r *log.Record) error {
 }
 
 func (h *captureHandler) Enabled(context.Context, log.Lvl) bool { return true }
+
+// A file re-advertised under a new manifest generation is one file, not a
+// coordinate spanning two. The pairing the warning exists to catch is between
+// two different members, so a claim may never be its own sibling.
+func TestWarnOnMixedGenerationIgnoresTheSameName(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logger := log.New()
+	logger.SetHandler(&captureHandler{onLog: func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, msg)
+	}})
+	o := &Orchestrator{
+		peerFiles: map[string]*peerFileClaim{},
+		log:       logger,
+	}
+
+	kv := &snapshot.FileEntry{Name: "domain/v2.2-commitment.334-335.kv"}
+	o.recordPeerClaimLocked(kv, "peer", "gen-a")
+	o.recordPeerClaimLocked(kv, "peer", "gen-b")
+
+	require.Empty(t, lines, "the same name under a revised manifest is not a mixed coordinate")
+}
+
+// A secondary accessor parses as a type of its own, so its own coordinate
+// never equals its primary's. The members of one set are SetKeyOf's answer.
+func TestWarnOnMixedGenerationPairsASecondaryAccessorWithItsSeg(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logger := log.New()
+	logger.SetHandler(&captureHandler{onLog: func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, msg)
+	}})
+	o := &Orchestrator{
+		peerFiles: map[string]*peerFileClaim{},
+		log:       logger,
+	}
+
+	seg := &snapshot.FileEntry{Name: "v1.1-004261-004262-transactions.seg"}
+	idx := &snapshot.FileEntry{Name: "v2.0-004261-004262-transactions-to-block.idx"}
+
+	o.recordPeerClaimLocked(seg, "peer", "gen-b")
+	require.Empty(t, lines, "a single generation is not a conflict")
+
+	o.recordPeerClaimLocked(idx, "peer", "gen-a")
+	require.Len(t, lines, 1,
+		"an index built from a different generation than the segment it indexes must be reported")
+}

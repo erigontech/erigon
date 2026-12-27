@@ -709,20 +709,25 @@ func (o *Orchestrator) warnOnMixedGeneration(entry *snapshot.FileEntry, generati
 	if o.log == nil || generation == "" {
 		return
 	}
-	coord, ok := snapshot.CoordinateOf(entry.Name)
+	set, ok := snapshot.SetKeyOf(entry.Name)
 	if !ok {
 		return
 	}
 	for name, claim := range o.peerFiles {
+		if name == entry.Name {
+			// A revised manifest re-advertises the same name; one file under
+			// two generations is not a coordinate spanning them.
+			continue
+		}
 		if claim == nil || claim.generation == "" || claim.generation == generation {
 			continue
 		}
-		other, ok := snapshot.CoordinateOf(name)
-		if !ok || other != coord {
+		other, ok := snapshot.SetKeyOf(name)
+		if !ok || other != set {
 			continue
 		}
 		o.log.Warn("[flow] coordinate spans manifest generations",
-			"coordinate", fmt.Sprintf("%s.%d-%d", coord.Type, coord.From, coord.To),
+			"coordinate", fmt.Sprintf("%s.%d-%d", set.Type, set.From, set.To),
 			"file", entry.Name, "generation", generation,
 			"sibling", name, "siblingGeneration", claim.generation)
 		return
