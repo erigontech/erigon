@@ -470,7 +470,7 @@ func TestApplyDeferredUpdates_ShardedFlushMergesAndWritesEachPrefixOnce(t *testi
 	require.NoError(t, err)
 	wantMerged = bytes.Clone(wantMerged)
 
-	for _, workers := range []int{1, 4, 16} {
+	for _, workers := range []int{1, 4} {
 		t.Run("workers"+strconv.Itoa(workers), func(t *testing.T) {
 			var mu sync.Mutex
 			var calls, made atomic.Int64

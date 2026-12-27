@@ -69,6 +69,28 @@ func TestHandleEndpoint_UsesSSZForPreferredWeightedAccept(t *testing.T) {
 	}
 }
 
+func TestHandleEndpoint_ReadsEveryAcceptLine(t *testing.T) {
+	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(testSSZResponse{}), nil
+	})
+
+	for _, tt := range []struct {
+		accept      []string
+		contentType string
+	}{
+		{[]string{"application/json;q=0.5", "application/octet-stream"}, "application/octet-stream"},
+		{[]string{"", ""}, "application/json"},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+		req.Header["Accept"] = tt.accept
+		rr := httptest.NewRecorder()
+		h(rr, req)
+
+		require.Equal(t, http.StatusOK, rr.Code, "%q", tt.accept)
+		require.Equal(t, tt.contentType, rr.Header().Get("Content-Type"), "%q", tt.accept)
+	}
+}
+
 func TestHandleEndpoint_UsesJSONForPreferredSSZAcceptWhenResponseDoesNotSupportSSZ(t *testing.T) {
 	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
 		return NewBeaconResponse(map[string]any{"ok": true}), nil
@@ -105,16 +127,16 @@ func TestHandleEndpoint_RejectsSSZOnlyAcceptWhenResponseDoesNotSupportSSZ(t *tes
 	rr := httptest.NewRecorder()
 	h(rr, req)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
+	if rr.Code != http.StatusNotAcceptable {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusNotAcceptable)
 	}
 
 	var body EndpointError
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("failed to decode response json: %v", err)
 	}
-	if body.Message != ErrorSszNotSupported.Error() {
-		t.Fatalf("error = %#v, want %q", body, ErrorSszNotSupported.Error())
+	if want := "content type must include application/json, got application/octet-stream"; body.Message != want {
+		t.Fatalf("error = %#v, want %q", body, want)
 	}
 }
 
@@ -133,6 +155,32 @@ func TestHandleEndpoint_UsesSSZWhenExactTypeBeatsWildcard(t *testing.T) {
 	}
 	if got := rr.Body.Bytes(); !bytes.Equal(got, []byte{1, 2, 3}) {
 		t.Fatalf("body = %v, want %v", got, []byte{1, 2, 3})
+	}
+}
+
+func TestHandleEndpoint_AddsAcceptToVary(t *testing.T) {
+	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(testSSZResponse{}), nil
+	})
+
+	for _, tt := range []struct {
+		accept string
+		status int
+	}{
+		{"application/json", http.StatusOK},
+		{"application/octet-stream", http.StatusOK},
+		{"text/plain", http.StatusNotAcceptable},
+	} {
+		t.Run(tt.accept, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+			req.Header.Set("Accept", tt.accept)
+			rr := httptest.NewRecorder()
+			rr.Header().Set("Vary", "Origin")
+			h(rr, req)
+
+			require.Equal(t, tt.status, rr.Code)
+			require.Equal(t, []string{"Origin", "Accept"}, rr.Result().Header.Values("Vary"))
+		})
 	}
 }
 
@@ -157,6 +205,18 @@ func TestWillEncodeSSZ(t *testing.T) {
 		{"application/octet-stream; q=1", true},
 		{"text/html, application/octet-stream", false},
 		{"application/octet-stream, */*", true},
+		{"application/*", false},
+		{"application/octet-stream, application/*", true},
+		{"application/octet-stream;q=0.5, application/*", false},
+		{"application/octet-stream, application/json;q=0", true},
+		{"application/octet-stream;q=0.5, application/json;q=0, */*", true},
+		{"application/json;q=0, application/*", true},
+		{"application/json;q=0, application/octet-stream;q=0, */*", false},
+		{"application/json;q=0.5, */*", true},
+		{"application/json;q=0.1, application/*;q=0.9", true},
+		{"application/json;q=0.1, application/octet-stream;q=0, */*", false},
+		{"application/json, */*", false},
+		{"text/html;q=0, */*", false},
 		{"application/octet-stream;q=5", true},
 	}
 	for _, tt := range tests {
@@ -562,28 +622,23 @@ func TestHandleEndpoint_JSONEdgePaths(t *testing.T) {
 		require.Equal(t, "{\"data\":\"ok\",\"version\":\"fulu\"}\n", rr.Body.String())
 	})
 
-	t.Run("event_stream_early_return", func(t *testing.T) {
-		h := HandleEndpointFunc(func(w http.ResponseWriter, _ *http.Request) (*BeaconResponse, error) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			return NewBeaconResponse("ignored"), nil
-		})
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-		rr := httptest.NewRecorder()
-		h(rr, req)
-
-		require.Equal(t, "text/event-stream", rr.Header().Get("Content-Type"))
-		require.Empty(t, rr.Body.Bytes())
-	})
-
 	t.Run("unsupported_accept", func(t *testing.T) {
-		h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
-			return NewBeaconResponse("ok"), nil
-		})
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-		req.Header.Set("Accept", "text/plain")
-		rr := httptest.NewRecorder()
-		h(rr, req)
+		for types, data := range map[string]any{
+			"application/json": "ok",
+			"application/json or application/octet-stream": testSSZResponse{},
+		} {
+			h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
+				return NewBeaconResponse(data), nil
+			})
+			for _, accept := range []string{"text/plain", "text/event-stream", "application/*;q=0, */*"} {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+				req.Header.Set("Accept", accept)
+				rr := httptest.NewRecorder()
+				h(rr, req)
 
-		require.Equal(t, http.StatusNotAcceptable, rr.Code)
+				require.Equal(t, http.StatusNotAcceptable, rr.Code, accept)
+				require.Contains(t, rr.Body.String(), "content type must include "+types+", got "+accept)
+			}
+		}
 	})
 }

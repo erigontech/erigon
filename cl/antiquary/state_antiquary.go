@@ -121,7 +121,7 @@ func (s *Antiquary) readHistoricalProcessingProgress(ctx context.Context) (progr
 	return
 }
 
-func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
+func FillStaticValidatorsTableIfNeeded(ctx context.Context, logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
 	if stateSn == nil || validatorsTable.Slot() != 0 {
 		return false, nil
 	}
@@ -140,6 +140,8 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 	start := time.Now()
 	for slot := uint64(0); slot <= throughSlot; slot++ {
 		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
 		case <-logTicker.C:
 			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, throughSlot))
 		default:
@@ -227,7 +229,7 @@ func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (u
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
-	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
+	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(ctx, s.logger, s.stateSn, s.validatorsTable)
 	if err != nil {
 		return err
 	}

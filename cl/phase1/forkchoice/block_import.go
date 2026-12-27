@@ -105,7 +105,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 func (f *ForkChoiceStore) applyExecutionHashLocked(block *cltypes.BeaconBlock, blockRoot common.Hash, blockVersion clparams.StateVersion) {
 	if payload := block.Body.ExecutionPayload; payload != nil {
 		f.eth2Roots.Add(blockRoot, payload.BlockHash)
-		if block.Version() >= clparams.BellatrixVersion && payload.BlockHash != (common.Hash{}) {
+		if payload.BlockHash != (common.Hash{}) {
 			f.trackInlinePayloadLocked(blockRoot, block)
 		}
 	} else if blockVersion >= clparams.GloasVersion {
@@ -190,9 +190,11 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
 		return false, err
 	}
-	if _, ok := f.proposerLookahead.Get(blockEpoch); !ok {
-		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
+	proposerLookahead := prepared.proposerLookahead
+	if parentLookahead, ok := f.proposerLookahead.Peek(block.ParentRoot); ok && bytes.Equal(parentLookahead.Bytes(), proposerLookahead.Bytes()) {
+		proposerLookahead = parentLookahead
 	}
+	f.proposerLookahead.Add(blockRoot, proposerLookahead)
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)

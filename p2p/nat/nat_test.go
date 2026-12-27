@@ -20,6 +20,7 @@
 package nat
 
 import (
+	"encoding/binary"
 	"errors"
 	"math/rand/v2"
 	"net"
@@ -84,14 +85,17 @@ type flakyDevice struct {
 	failing bool
 }
 
-func (d *flakyDevice) AddMapping(string, int, int, string, time.Duration) error {
+func (d *flakyDevice) AddMapping(string, int, int, string, time.Duration) (uint16, error) {
 	if d.failing {
-		return errors.New("timeout")
+		return 0, errors.New("timeout")
 	}
-	return nil
+	return 1, nil
 }
 
-func mapPort(ad Interface) error { return ad.AddMapping("udp", 1, 1, "test", time.Minute) }
+func mapPort(ad Interface) error {
+	_, err := ad.AddMapping("udp", 1, 1, "test", time.Minute)
+	return err
+}
 
 func TestAutoDiscReplacesFailingDevice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -104,7 +108,7 @@ func TestAutoDiscReplacesFailingDevice(t *testing.T) {
 		})
 
 		require.Error(t, mapPort(ad))
-		time.Sleep(mapTimeout)
+		time.Sleep(mapRefreshInterval)
 		require.NoError(t, mapPort(ad))
 	})
 }
@@ -176,7 +180,7 @@ func TestAutoDiscKeepsWorkingDevice(t *testing.T) {
 		device.failing = true
 		require.Error(t, mapPort(ad))
 		device.failing = false
-		time.Sleep(mapTimeout)
+		time.Sleep(mapRefreshInterval)
 		require.NoError(t, mapPort(ad), "a discovery that finds nothing must keep the known device")
 		require.Equal(t, 2, calls)
 	})
@@ -211,11 +215,11 @@ func TestAutoDiscQuietTimeResetsBackoff(t *testing.T) {
 
 type udpRefusingDevice struct{ ExtIP }
 
-func (udpRefusingDevice) AddMapping(protocol string, _, _ int, _ string, _ time.Duration) error {
+func (udpRefusingDevice) AddMapping(protocol string, _, _ int, _ string, _ time.Duration) (uint16, error) {
 	if protocol == "udp" {
-		return errors.New("ConflictInMappingEntry")
+		return 0, errors.New("ConflictInMappingEntry")
 	}
-	return nil
+	return 1, nil
 }
 
 func TestAutoDiscBacksOffWhenOneMappingWorks(t *testing.T) {
@@ -224,9 +228,11 @@ func TestAutoDiscBacksOffWhenOneMappingWorks(t *testing.T) {
 		ad := startautodisc("thing", func() Interface { calls++; return udpRefusingDevice{} })
 
 		for range 24 * 6 {
-			require.Error(t, ad.AddMapping("udp", 1, 1, "discovery", mapTimeout))
-			require.NoError(t, ad.AddMapping("tcp", 1, 1, "p2p", mapTimeout))
-			time.Sleep(mapTimeout)
+			_, err := ad.AddMapping("udp", 1, 1, "discovery", mapRefreshInterval)
+			require.Error(t, err)
+			_, err = ad.AddMapping("tcp", 1, 1, "p2p", mapRefreshInterval)
+			require.NoError(t, err)
+			time.Sleep(mapRefreshInterval)
 		}
 		require.Greater(t, calls, 10)
 		require.Less(t, calls, 35)
@@ -271,9 +277,8 @@ func TestAutoDiscDeleteMappingDoesNotDiscover(t *testing.T) {
 	})
 }
 
-func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
-	t.Parallel()
-
+func listenNATPMP(t *testing.T) (*net.UDPConn, net.IP) {
+	t.Helper()
 	const natPMPPort = 5351
 	loopback := net.IPv4(127, byte(1+rand.IntN(254)), byte(rand.IntN(256)), 1)
 	gateway, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: natPMPPort})
@@ -282,8 +287,14 @@ func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
 		gateway, err = net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: natPMPPort})
 	}
 	require.NoError(t, err)
-	defer gateway.Close()
+	t.Cleanup(func() { _ = gateway.Close() })
+	return gateway, loopback
+}
 
+func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
+	t.Parallel()
+
+	_, loopback := listenNATPMP(t)
 	m, err := Parse("pmp:" + loopback.String())
 	require.NoError(t, err)
 	failed := make(chan error, 1)
@@ -307,12 +318,12 @@ type lateGateway struct {
 
 func (g *lateGateway) SupportsMapping() bool { return true }
 
-func (g *lateGateway) AddMapping(string, int, int, string, time.Duration) error {
+func (g *lateGateway) AddMapping(_ string, extport, _ int, _ string, _ time.Duration) (uint16, error) {
 	g.attempts = append(g.attempts, time.Now())
 	if len(g.attempts) <= g.failures {
-		return errors.New("no answer")
+		return 0, errors.New("no answer")
 	}
-	return nil
+	return uint16(extport), nil
 }
 
 func TestMapRetriesSoonAfterFailure(t *testing.T) {
@@ -320,7 +331,7 @@ func TestMapRetriesSoonAfterFailure(t *testing.T) {
 		gateway := &lateGateway{failures: 2}
 		quit := make(chan struct{})
 		start := time.Now()
-		go Map(gateway, quit, "tcp", 30303, 30303, "test", log.New())
+		go Map(gateway, quit, "tcp", 30303, 30303, "test", log.New(), nil)
 		time.Sleep(12 * time.Minute)
 		close(quit)
 		synctest.Wait()
@@ -330,5 +341,79 @@ func TestMapRetriesSoonAfterFailure(t *testing.T) {
 			attempts = append(attempts, at.Sub(start))
 		}
 		require.Equal(t, []time.Duration{0, 30 * time.Second, 90 * time.Second, 11*time.Minute + 30*time.Second}, attempts)
+	})
+}
+
+func TestPMPReturnsAssignedPort(t *testing.T) {
+	addMapping := func(t *testing.T, assigned uint16) (uint16, error) {
+		gateway, loopback := listenNATPMP(t)
+		go func() {
+			request := make([]byte, 12)
+			if _, client, err := gateway.ReadFromUDP(request); err == nil {
+				response := make([]byte, 16)
+				response[1] = request[1] | 0x80
+				binary.BigEndian.PutUint16(response[10:], assigned)
+				_, _ = gateway.WriteToUDP(response, client)
+			}
+		}()
+		m, err := Parse("pmp:" + loopback.String())
+		require.NoError(t, err)
+		return m.AddMapping("tcp", 30303, 30303, "test", time.Minute)
+	}
+	t.Run("other port", func(t *testing.T) {
+		port, err := addMapping(t, 40000)
+		require.NoError(t, err)
+		require.EqualValues(t, 40000, port)
+	})
+	t.Run("port 0", func(t *testing.T) {
+		_, err := addMapping(t, 0)
+		require.ErrorContains(t, err, "external port 0")
+	})
+}
+
+type leasingRouter struct {
+	ExtIP
+	assigned uint16
+	failing  int
+	expires  time.Time
+	lapses   int
+	asked    []int
+	deleted  []int
+}
+
+func (r *leasingRouter) SupportsMapping() bool { return true }
+
+func (r *leasingRouter) AddMapping(_ string, extport, _ int, _ string, lifetime time.Duration) (uint16, error) {
+	time.Sleep(time.Second)
+	r.asked = append(r.asked, extport)
+	if len(r.asked) == r.failing {
+		return 0, errors.New("no answer")
+	}
+	if !r.expires.IsZero() && !time.Now().Before(r.expires) {
+		r.lapses++
+	}
+	r.expires = time.Now().Add(lifetime)
+	return r.assigned, nil
+}
+
+func (r *leasingRouter) DeleteMapping(_ string, extport, _ int) error {
+	r.deleted = append(r.deleted, extport)
+	return nil
+}
+
+func TestMapKeepsLeaseAndAssignedPort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		router := &leasingRouter{assigned: 40000, failing: 3}
+		var told []uint16
+		quit := make(chan struct{})
+		go Map(router, quit, "tcp", 30303, 30303, "test", log.New(), func(port uint16) { told = append(told, port) })
+		time.Sleep(45 * time.Minute)
+		close(quit)
+		synctest.Wait()
+
+		require.Zero(t, router.lapses, "the router dropped the mapping before it was renewed")
+		require.Equal(t, []uint16{40000}, told)
+		require.Equal(t, []int{30303, 40000, 40000, 40000, 40000, 40000}, router.asked)
+		require.Equal(t, []int{40000}, router.deleted)
 	})
 }

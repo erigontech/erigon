@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -128,5 +129,33 @@ func TestPayloadAttributesFieldsFollowVersion(t *testing.T) {
 			require.NoError(t, json.Unmarshal(encoded, &fields))
 			require.ElementsMatch(t, test.fields, slices.Collect(maps.Keys(fields)))
 		})
+	}
+}
+
+func TestLightClientEventHeadersUseExecutionKey(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.CapellaVersion, clparams.FuluVersion} {
+		update := cltypes.NewLightClientUpdate(version, &clparams.MainnetBeaconConfig)
+		for _, event := range []struct {
+			name    string
+			data    any
+			headers []string
+		}{
+			{"finality", &LightClientFinalityUpdateData{Data: cltypes.LightClientFinalityUpdate{AttestedHeader: update.AttestedHeader, FinalizedHeader: update.FinalizedHeader}}, []string{"attested_header", "finalized_header"}},
+			{"optimistic", &LightClientOptimisticUpdateData{Data: cltypes.LightClientOptimisticUpdate{AttestedHeader: update.AttestedHeader}}, []string{"attested_header"}},
+		} {
+			t.Run(version.String()+"/"+event.name, func(t *testing.T) {
+				encoded, err := json.Marshal(event.data)
+				require.NoError(t, err)
+				var fields struct {
+					Data map[string]json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(encoded, &fields))
+				for _, name := range event.headers {
+					var header map[string]any
+					require.NoError(t, json.Unmarshal(fields.Data[name], &header))
+					require.Equal(t, []string{"beacon", "execution", "execution_branch"}, slices.Sorted(maps.Keys(header)), name)
+				}
+			})
+		}
 	}
 }

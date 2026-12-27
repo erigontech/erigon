@@ -226,6 +226,11 @@ func New(
 	logger log.Logger,
 	opts ...Option,
 ) (*TxPool, error) {
+	// An empty sub-pool is already over a negative limit, so eviction would pop from an empty heap.
+	if cfg.PendingSubPoolLimit < 0 || cfg.BaseFeeSubPoolLimit < 0 || cfg.QueuedSubPoolLimit < 0 {
+		return nil, fmt.Errorf("txpool sub-pool limits must not be negative: --txpool.globalslots=%d --txpool.globalbasefeeslots=%d --txpool.globalqueue=%d",
+			cfg.PendingSubPoolLimit, cfg.BaseFeeSubPoolLimit, cfg.QueuedSubPoolLimit)
+	}
 	localsHistory, err := simplelru.NewLRU[string, struct{}](10_000, nil)
 	if err != nil {
 		return nil, err

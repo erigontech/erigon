@@ -732,6 +732,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
+		f.validateAncestorsLocked(root)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
 		f.invalidateGloasPayloadLocked(payload.BlockHash, new(payload.ParentHash), invalid)
@@ -777,15 +778,14 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *clty
 		return
 	}
 	validated := f.payloadValidatedLocked(root, payload.BlockHash)
-	if !validated {
-		if entry, ok := f.optimisticPayloads.Load(payload.BlockHash); ok {
-			if _, tracked := entry.(*optimisticPayload).roots[root]; tracked {
-				return
-			}
-		}
-	}
 	// Forward sync can skip newPayload, so check the claimed hash here.
 	hashMatches := verifyInlinePayloadHash(block, block.Body.GetExecutionRequestsList()) == nil
+	if !hashMatches {
+		if f.mismatchedInlineRoots == nil {
+			f.mismatchedInlineRoots = make(map[common.Hash]bool)
+		}
+		f.mismatchedInlineRoots[root] = true
+	}
 	if !validated {
 		source := verifiedInline
 		if !hashMatches {
@@ -914,12 +914,13 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
 		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
 		// applies after the block or its cached status is pruned.
-		if source != payloadInBeaconBlock || f.optimisticStore == nil {
+		if source != payloadInBeaconBlock {
 			continue
 		}
 		switch status {
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.ValidateChain(root)
+			f.unverifiedFinalized.Delete(root)
 		case execution_client.PayloadStatusInvalidated:
 			f.optimisticStore.InvalidateSubtree(root)
 		}
@@ -951,6 +952,11 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	for root := range f.mismatchedInlineRoots {
+		if _, retained := f.forkGraph.GetBlock(root); !retained {
+			delete(f.mismatchedInlineRoots, root)
+		}
+	}
 	linksToPrune := make(map[common.Hash]*optimisticPayload)
 	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
 	collect := func(key, entry any) bool {

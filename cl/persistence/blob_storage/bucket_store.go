@@ -64,9 +64,7 @@ type bucketStore struct {
 	pruneMutex sync.RWMutex
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
-	pruneFloor atomic.Uint64
-	// bucketLocks order a write into a bucket against pruneBelow removing that bucket. The
-	// slot stripe locks cannot: one bucket spans subdivisionSlot slots.
+	pruneFloor  atomic.Uint64
 	bucketLocks []sync.RWMutex
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows func(roots []common.Hash) error
@@ -243,23 +241,10 @@ func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uin
 // bucket holds a sidecar the first read error is returned, so an unreadable store is not
 // mistaken for an empty one.
 func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
-	entries, err := afero.ReadDir(b.fs, ".")
+	buckets, err := b.buckets()
 	if err != nil {
 		return 0, false, err
 	}
-	buckets := make([]uint64, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		bucket, err := strconv.ParseUint(name, 10, 64)
-		if err != nil || strconv.FormatUint(bucket, 10) != name {
-			continue
-		}
-		buckets = append(buckets, bucket)
-	}
-	slices.Sort(buckets)
 	var firstErr error
 	for _, bucket := range buckets {
 		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
@@ -277,19 +262,37 @@ func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, f
 	return 0, false, firstErr
 }
 
+func (b *bucketStore) buckets() ([]uint64, error) {
+	entries, err := afero.ReadDir(b.fs, ".")
+	if err != nil {
+		return nil, err
+	}
+	buckets := make([]uint64, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		bucket, err := strconv.ParseUint(name, 10, 64)
+		if err != nil || strconv.FormatUint(bucket, 10) != name {
+			continue
+		}
+		buckets = append(buckets, bucket)
+	}
+	slices.Sort(buckets)
+	return buckets, nil
+}
+
 func isStoredSidecar(f os.FileInfo) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
 
-// pruneBelow removes every bucket that ends before slot. It attempts all of them and
-// returns the first failure, so one bucket that cannot be removed — an open file blocks
-// its directory on Windows — does not stop the rest.
-func (b *bucketStore) pruneBelow(slot uint64) error {
+func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	if slot == 0 {
 		return nil
 	}
 	b.pruneMutex.Lock()
-	entries, err := afero.ReadDir(b.fs, ".")
+	buckets, err := b.buckets()
 	if err != nil {
 		b.pruneMutex.Unlock()
 		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
@@ -305,21 +308,11 @@ func (b *bucketStore) pruneBelow(slot uint64) error {
 		return nil
 	}
 	var firstErr error
-	for _, entry := range entries {
-		if !entry.IsDir() {
+	for _, bucket := range buckets {
+		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
-		name := entry.Name()
-		bucket, err := strconv.ParseUint(name, 10, 64)
-		// The blob index database is a sibling of the buckets in this directory, so only
-		// a name this store could itself have produced may be removed.
-		if err != nil || strconv.FormatUint(bucket, 10) != name {
-			continue
-		}
-		if bucket >= cutoff {
-			continue
-		}
-		if err := b.removeBucket(bucket, name); err != nil && firstErr == nil {
+		if err := b.removeBucket(bucket, strconv.FormatUint(bucket, 10)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -330,7 +323,6 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 	if b.dropRows != nil {
 		roots, err := b.bucketRoots(name)
 		if errors.Is(err, os.ErrNotExist) {
-			// An overlapping pruneBelow removed it first.
 			return nil
 		}
 		if err != nil {

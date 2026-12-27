@@ -697,7 +697,7 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 }
 
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
-const maxSimReplacedSlots = 100_000
+var maxSimReplacedSlots = 100_000
 
 func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
 	for addr, account := range *stateOverrides {

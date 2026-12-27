@@ -196,6 +196,28 @@ func TestNewForkChoiceStoreAnchorCheckpointEpoch(t *testing.T) {
 	}
 }
 
+func TestAnchorFinalityCheckpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	anchor := state.New(&cfg)
+	finalized, justified, previous := solid.Checkpoint{Epoch: 1, Root: common.Hash{1}}, solid.Checkpoint{Epoch: 3, Root: common.Hash{3}}, solid.Checkpoint{Epoch: 2, Root: common.Hash{2}}
+	anchor.SetFinalizedCheckpoint(finalized)
+	anchor.SetCurrentJustifiedCheckpoint(justified)
+	anchor.SetPreviousJustifiedCheckpoint(previous)
+	root, err := anchor.BlockRoot()
+	require.NoError(t, err)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+
+	gotFinalized, gotJustified, gotPrevious, ok := store.GetFinalityCheckpoints(root)
+	require.True(t, ok)
+	require.Equal(t, []solid.Checkpoint{finalized, justified, previous}, []solid.Checkpoint{gotFinalized, gotJustified, gotPrevious})
+
+	_, _, _, ok = store.GetFinalityCheckpoints(common.Hash{9})
+	require.False(t, ok)
+}
+
 func (g *embeddedPtcVoteForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, _ bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	root, err := block.Block.HashSSZ()
 	if err != nil {
@@ -1306,6 +1328,49 @@ func TestUpdateCheckpointsKeepsFinalizedLightClientUpdates(t *testing.T) {
 	store.updateCheckpoints(solid.Checkpoint{}, solid.Checkpoint{Epoch: 2, Root: finalizedRoot})
 
 	require.Equal(t, []common.Hash{finalizedRoot}, graph.keptLightClientRoots)
+}
+
+func TestHeadStaysWhenJustifiedAndFinalizedRootsAreEqual(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			store, graph := newHeadSnapshotTestStore()
+			cfg := store.beaconCfg
+			if version < clparams.GloasVersion {
+				cfg.GloasForkEpoch = cfg.FarFutureEpoch
+				cfg.InitializeForkSchedule()
+			}
+			addBlock := func(root, parent common.Hash, slot uint64) {
+				block := cltypes.NewSignedBeaconBlock(cfg, version)
+				block.Block.Slot = slot
+				block.Block.ParentRoot = parent
+				graph.headers[root] = block.SignedBeaconBlockHeader().Header
+				graph.blocks[root] = block
+				store.updateChildren(slot-1, parent, root)
+			}
+			old, finalized, late, head := common.Hash{0x1}, common.Hash{0x2}, common.Hash{0x3}, common.Hash{0x4}
+			finalizedSlot := cfg.SlotsPerEpoch
+			headSlot := 2*cfg.SlotsPerEpoch + 1
+			addBlock(finalized, old, finalizedSlot)
+			addBlock(head, finalized, headSlot)
+			addBlock(late, finalized, finalizedSlot+1)
+			justified := solid.Checkpoint{Epoch: 2, Root: finalized}
+			graph.currentJustified = justified
+			store.unrealizedJustifications.Store(head, justified)
+			store.checkpointStates.Store(justified, &checkpointState{beaconConfig: cfg})
+			store.setTimeWithSlotStartsRun(headSlot * cfg.SecondsPerSlot * 1000)
+			store.emitters = beaconevents.NewEventEmitter()
+
+			store.mu.Lock()
+			store.updateCheckpoints(justified, solid.Checkpoint{Epoch: 1, Root: finalized})
+			store.mu.Unlock()
+
+			got, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, head, got.Root)
+			require.Equal(t, headSlot, slot)
+			require.Empty(t, store.children(old))
+		})
+	}
 }
 
 // The updates are looked up on the selected head's chain, and only among settled updates without a selected head.
@@ -2482,6 +2547,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetPreviousParticipationIndicies(ui
 	panic("not used")
 }
 
+func (g *getFinalizedExecutionHashForkGraph) HasBeaconStateOnDisk(common.Hash) bool {
+	panic("not used")
+}
+
 func (g *getFinalizedExecutionHashForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingBeaconState, bool) error {
 	panic("not used")
 }
@@ -2671,6 +2740,8 @@ func newForkBoundaryTree(t *testing.T) (*viabilityTree, common.Hash) {
 	f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
 	require.NoError(t, err)
 	f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
+	require.NoError(t, err)
+	f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
 	require.NoError(t, err)
 	v.graph.noEnvelope = make(map[common.Hash]bool)
 	v.graph.acceptedPayloads = map[common.Hash]bool{v.justified.Root: true}
@@ -2864,6 +2935,179 @@ func TestForwardSyncImportChecksInlinePayloadHash(t *testing.T) {
 		v.store.trackInlinePayloadLocked(root, v.graph.blocks[root].Block)
 		require.Equal(t, payloadInBeaconBlock, link.roots[root], "a re-import keeps the newPayload source")
 	}
+}
+
+func TestPreMergeBlockIsNotTrackedAsOptimisticPayload(t *testing.T) {
+	v, _ := newForkBoundaryTree(t)
+	f := v.store
+	block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.BellatrixVersion).Block
+	payload := block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Extra = solid.NewExtraData()
+	require.Zero(t, payload.BlockHash)
+
+	f.applyExecutionHashLocked(block, common.Hash{2}, clparams.BellatrixVersion)
+
+	_, tracked := f.optimisticPayloads.Load(common.Hash{})
+	require.False(t, tracked)
+}
+
+func TestForwardSyncedCopyOfValidPayloadValidatesItsParent(t *testing.T) {
+	addParent := func(v *viabilityTree, validHash common.Hash) *cltypes.Eth1Block {
+		return v.addInlinePayload(t, common.Hash{2}, v.justified.Root, 40, validHash, false)
+	}
+	addChild := func(v *viabilityTree, parentHash common.Hash) *cltypes.Eth1Block {
+		return v.addInlinePayload(t, common.Hash{3}, common.Hash{2}, 41, parentHash, false)
+	}
+	other, validHash := newForkBoundaryTree(t)
+	childHash := addChild(other, addParent(other, validHash).BlockHash).BlockHash
+
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parent := addParent(v, validHash)
+	require.False(t, f.ApplyGloasHeadVerdict(childHash, true, nil))
+	require.True(t, f.IsRootOptimistic(common.Hash{2}))
+
+	require.Equal(t, childHash, addChild(v, parent.BlockHash).BlockHash)
+
+	require.False(t, f.IsRootOptimistic(common.Hash{2}))
+	requireCachedValidPayload(t, f, parent.BlockHash)
+}
+
+// A forward-synced copy that does not produce its claimed hash has no parent link. It must not replace the link
+// that the rejected payload with this hash already has.
+func TestMismatchedCopyKeepsTheParentLinkOfARejectedPayload(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parentRoot, rejectedRoot, mismatchedRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+	rejected := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+	otherParent := common.Hash{77}
+	v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 41, &cltypes.Eth1Block{BlockHash: rejected.BlockHash, ParentHash: otherParent})
+	v.addForkBoundaryBlock(rejectedRoot, parentRoot, 65, rejected)
+	f.RecordGloasPayloadResult(rejectedRoot, rejected, execution_client.PayloadStatusInvalidated, nil)
+	require.True(t, f.executionHashMarkedInvalid(rejected.BlockHash))
+	require.False(t, f.executionHashMarkedInvalid(parent.BlockHash))
+
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: rejected.BlockHash}
+	v.addForkBoundaryBlock(childRoot, rejectedRoot, 66, child)
+	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: validHash})
+
+	require.True(t, f.executionHashMarkedInvalid(parent.BlockHash))
+	require.False(t, f.executionHashMarkedInvalid(otherParent))
+}
+
+func TestValidHeadWithMismatchedPayloadKeepsItsNamedParentOptimistic(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parentRoot, headRoot, correctRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+	correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 41, validHash, false)
+	v.addForkBoundaryBlock(headRoot, parentRoot, 41, &cltypes.Eth1Block{BlockHash: correct.BlockHash, ParentHash: parent.BlockHash})
+
+	f.OnHeadPayloadValidated(headRoot, correct.BlockHash)
+
+	require.False(t, f.IsRootOptimistic(correctRoot))
+	require.True(t, f.IsRootOptimistic(parentRoot))
+	require.True(t, f.IsRootOptimistic(headRoot))
+}
+
+// The beacon chain is ancestor <- mismatched <- child, and another root holds the correct copy of the hash that
+// the mismatched block claims.
+func TestMismatchedCopyIsNeverValidated(t *testing.T) {
+	ancestorRoot, mismatchedRoot, correctRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	for _, tc := range []struct {
+		name string
+		run  func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block)
+	}{
+		{"the correct copy is validated first", func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block) {
+			child := importBranch()
+			f.ApplyGloasHeadVerdict(correctHash, true, nil)
+			f.OnHeadPayloadValidated(childRoot, child.BlockHash)
+		}},
+		{"imported after its hash is VALID", func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block) {
+			f.ApplyGloasHeadVerdict(correctHash, true, nil)
+			child := importBranch()
+			f.OnHeadPayloadValidated(childRoot, child.BlockHash)
+		}},
+		{"block import walks the hashes first", func(f *ForkChoiceStore, _ common.Hash, importBranch func() *cltypes.Eth1Block) {
+			child := importBranch()
+			f.validateOptimisticPayloadChainLocked(child)
+			f.validateAncestorsLocked(childRoot)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			v.addInlinePayload(t, ancestorRoot, v.justified.Root, 40, validHash, false)
+			correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 41, validHash, false)
+			importBranch := func() *cltypes.Eth1Block {
+				v.addForkBoundaryBlock(mismatchedRoot, ancestorRoot, 41, &cltypes.Eth1Block{BlockHash: correct.BlockHash})
+				return v.addInlinePayload(t, childRoot, mismatchedRoot, 42, correct.BlockHash, false)
+			}
+
+			tc.run(f, correct.BlockHash, importBranch)
+
+			require.False(t, f.IsRootOptimistic(correctRoot))
+			require.True(t, f.IsRootOptimistic(mismatchedRoot))
+			require.True(t, f.IsRootOptimistic(ancestorRoot))
+		})
+	}
+}
+
+// The beacon walk drops the execution parent links it passes, so the hash walk has to run before it.
+func TestHashWalkReachesTheCorrectCopyBehindAMismatchedBlock(t *testing.T) {
+	mismatchedRoot, verifiedRoot, correctRoot, tipRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block)
+	}{
+		{"forkchoiceUpdated for a Gloas head", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			v.addForkBoundaryBlock(tipRoot, verifiedRoot, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: verified.BlockHash})
+			v.store.OnHeadPayloadValidated(tipRoot, verified.BlockHash)
+			v.store.ApplyGloasHeadVerdict(verified.BlockHash, true, nil)
+		}},
+		{"newPayload for a Gloas envelope", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: verified.BlockHash}
+			v.addForkBoundaryBlock(tipRoot, verifiedRoot, 65, payload)
+			v.graph.noEnvelope[tipRoot] = false
+			_, retained := v.store.RecordGloasPayloadResult(tipRoot, payload, execution_client.PayloadStatusValidated, nil)
+			require.True(t, retained)
+		}},
+		{"forkchoiceUpdated for a pre-Gloas head", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			head := v.addInlinePayload(t, tipRoot, verifiedRoot, 42, verified.BlockHash, false)
+			v.store.OnHeadPayloadValidated(tipRoot, head.BlockHash)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 40, validHash, false)
+			v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 40, &cltypes.Eth1Block{BlockHash: correct.BlockHash, ParentHash: validHash})
+			verified := v.addInlinePayload(t, verifiedRoot, mismatchedRoot, 41, correct.BlockHash, false)
+
+			tc.run(t, v, verified)
+
+			require.False(t, f.IsRootOptimistic(correctRoot))
+			require.True(t, f.IsRootOptimistic(mismatchedRoot))
+		})
+	}
+}
+
+func TestPruneDropsMismatchRecordsOfPrunedBlocks(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	root := common.Hash{2}
+	v.addInlinePayload(t, root, v.justified.Root, 40, validHash, true)
+	require.Contains(t, f.mismatchedInlineRoots, root)
+	f.optimisticPayloads.Clear()
+
+	f.pruneOptimisticPayloads()
+	require.Contains(t, f.mismatchedInlineRoots, root)
+
+	delete(v.graph.blocks, root)
+	f.pruneOptimisticPayloads()
+	require.NotContains(t, f.mismatchedInlineRoots, root)
 }
 
 // An INVALID verdict does not mark a block of the justified chain. When a later checkpoint

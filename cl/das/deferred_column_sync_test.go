@@ -205,7 +205,7 @@ func TestDeferredColumnSyncDelay(t *testing.T) {
 	custody := &peerdas{beaconConfig: &cfg, caplinConfig: &clparams.CaplinConfig{}}
 	require.Equal(t, preGloasCustodyGrace(&cfg), custody.deferredColumnSyncDelay(fulu))
 	require.Equal(t, 1500*time.Millisecond, custody.deferredColumnSyncDelay(gloas))
-	archive := &peerdas{beaconConfig: &cfg, caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true}}
+	archive := &peerdas{beaconConfig: &cfg, caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention}}
 	require.Equal(t, 12*time.Second, archive.deferredColumnSyncDelay(gloas))
 }
 
@@ -299,7 +299,7 @@ func TestSyncColumnDataWorkerForgetsAnAvailableRoot(t *testing.T) {
 		d := &peerdas{
 			beaconConfig:  &cfg,
 			ethClock:      clock,
-			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 			columnStorage: columnStorage,
 			blobStorage:   blobStorage,
 		}
@@ -353,7 +353,7 @@ func TestSyncColumnDataWorkerSkipsTheAvailabilityScanWithoutPeers(t *testing.T) 
 		d := &peerdas{
 			beaconConfig:  &cfg,
 			ethClock:      clock,
-			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 			columnStorage: columnStorage,
 			blobStorage:   blobStorage,
 			rpc:           rpc.NewBeaconRpcP2P(t.Context(), sentinel, &cfg, clock),
@@ -396,7 +396,7 @@ func unservedRootWorker(t *testing.T, canonicalAtSlot func(root common.Hash) com
 	d := &peerdas{
 		beaconConfig:  &cfg,
 		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		columnStorage: columnStorage,
 		blobStorage:   blobStorage,
 		indiciesDB:    db,
@@ -464,7 +464,7 @@ func TestSyncColumnDataWorkerPicksADueRootUpWithinTheTick(t *testing.T) {
 		d := &peerdas{
 			beaconConfig:  &cfg,
 			ethClock:      clock,
-			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 			columnStorage: columnStorage,
 			blobStorage:   blobStorage,
 		}

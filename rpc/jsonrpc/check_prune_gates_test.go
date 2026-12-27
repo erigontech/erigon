@@ -1480,7 +1480,7 @@ func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	require.Equal(t, 1, slots.maxOpen, "erigon_blockNumber(\"earliest\") holds one read slot")
 	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(fees.OldestBlock))
 
 	var crit filters.FilterCriteria
 	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
@@ -3594,7 +3594,7 @@ func TestFeeHistoryTruncationTakesTheOldestBlockOfTheRange(t *testing.T) {
 
 	res, err = apis.eth.FeeHistory(ctx, retained, rpc.BlockNumber(head), []float64{50})
 	require.NoError(t, err)
-	require.Equal(t, oldest, res.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(res.OldestBlock))
 }
 
 // TestReceiptCacheServesBlocksWhoseHistoryIsRetired pins that a keep-all receipt retention

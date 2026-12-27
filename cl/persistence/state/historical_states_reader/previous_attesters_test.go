@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -116,4 +117,8 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 		require.Equal(t, wantFlags[i], matching.Get(i), "validator %d flags", i)
 	}
 	require.Equal(t, wantDelays, delays)
+
+	noIndices := mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: blockRoots})
+	_, _, err = reader.ReadPreviousMatchingAttesters(nil, noIndices, 40, validators)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 }

@@ -107,8 +107,11 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 		headerErr error
 		// The requested head is below the rejected block, which claims to be canonical.
 		aboveHead bool
+		// The rejected block is a stored sibling of block 1.
+		sibling bool
 	}{
 		{name: "rejected block on another branch", stageErr: other},
+		{name: "rejected block stored on another branch", sibling: true},
 		{name: "failed to check the rejected block", stageErr: other, readErr: errors.New("canonical lookup failed")},
 		{name: "failed to read the rejected ancestor", badHeader: true, headerErr: errors.New("header lookup failed")},
 		{name: "head did not advance"},
@@ -129,6 +132,10 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 				head = chain.Blocks[0]
 			}
 			requireBlocksInserted(t, m, chain.Blocks...)
+			sibling := siblingOf(chain.Blocks[0])
+			if tc.sibling {
+				requireBlocksInserted(t, m, sibling)
+			}
 			firstAttempt := true
 			m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 				if firstAttempt {
@@ -140,6 +147,9 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 					if tc.aboveHead {
 						reader.hash, reader.canonical = chain.Blocks[1].Hash(), true
 						return &stagedsync.RejectedBlockError{Number: 2, Hash: reader.hash, Err: rules.ErrInvalidBlock}
+					}
+					if tc.sibling {
+						return &stagedsync.RejectedBlockError{Number: 1, Hash: sibling.Hash(), Err: rules.ErrInvalidBlock}
 					}
 					return tc.stageErr
 				}
