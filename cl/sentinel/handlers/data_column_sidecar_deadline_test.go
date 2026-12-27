@@ -370,7 +370,7 @@ func TestDataColumnSidecarsByRootStopsWhenProbeSpendsBudget(t *testing.T) {
 	f := newColumnHandlerFixture(t, 0, 5)
 	f.store.onProbe = func(probe int) {
 		if probe == 2 {
-			f.clock.advance(columnByRootResponseBudget)
+			f.clock.advance(responseBudget)
 		}
 	}
 
@@ -408,7 +408,7 @@ func TestStreamHandlerClosesNormallyWithoutLookingUpRootsAfterColumnResponseBudg
 	lookups := &slotLookupDB{RwDB: f.db, failRoot: failingRoot, lookups: map[common.Hash]int{}}
 	f.handlers.indiciesDB = lookups
 	f.handlers.host = h
-	f.stream.beforeFirstRead = func() { f.clock.advance(columnByRootResponseBudget) }
+	f.stream.beforeFirstRead = func() { f.clock.advance(responseBudget) }
 	f.prepareByRoots(t, servedRoot, failingRoot)
 	var handlerErr error
 
@@ -438,7 +438,7 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	f.store.onWrite = func(write int) {
 		if write == 2 {
 			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")
-			f.clock.advance(columnChunkWriteDeadline)
+			f.clock.advance(chunkWriteDeadline)
 		}
 	}
 	var handlerErr error

@@ -29,6 +29,7 @@ import (
 )
 
 func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
+	start := c.now()
 	req := &cltypes.BeaconBlocksByHeadRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
 		return replyInvalidRequestOnDecodeErr(s, err)
@@ -50,7 +51,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	defer tx.Rollback()
 
 	currentRoot := req.BeaconRoot
-	for range count {
+	for sent := range count {
+		if c.responseBudgetSpent(start, int(sent)) {
+			break
+		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
 		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 			block, err = nil, nil
@@ -71,10 +75,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			return err
 		}
 
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
+		if c.responseBudgetSpent(start, int(sent)) {
+			break
 		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {

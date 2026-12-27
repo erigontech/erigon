@@ -105,7 +105,7 @@ func blockIndexBuild(t *testing.T, dirs datadir.Dirs, to uint64, merge bool) cap
 		return beacon_indicies.WriteHighestFinalized(tx, to+safetyMargin)
 	}))
 	sn := openTestCaplinSnapshots(t, cfg, dirs)
-	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, nil, sn, nil, nil, log.New(), false, true, false, true, nil)
+	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, nil, sn, nil, nil, log.New(), false, true, false, true, 0, nil, nil)
 	return caplinIndexBuild{
 		idxs: filepath.Join(dirs.Snap, "*-beaconblocks.idx"),
 		build: func() error {
@@ -159,7 +159,7 @@ func blobIndexBuild(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
 
-	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, log.New(), false, false, true, true, nil)
+	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, log.New(), false, false, true, true, 0, nil, nil)
 	return caplinIndexBuild{
 		idxs: filepath.Join(dirs.Snap, "*-blocksidecars.idx"),
 		build: func() error {
@@ -207,7 +207,7 @@ func stateIndexBuild(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 	sn := newTestCaplinSnapshots(cfg, dirs)
 	t.Cleanup(sn.Close)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, stateSn, sn, nil, nil, log.New(), true, true, false, true, nil)
+	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, stateSn, sn, nil, nil, log.New(), true, true, false, true, 0, nil, nil)
 	a.currentState = state.New(cfg)
 	require.NoError(t, a.currentState.SetSlot(safetyMargin+10*snaptype.CaplinMergeLimit))
 	return caplinIndexBuild{

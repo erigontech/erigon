@@ -168,14 +168,14 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38013` | `trace_call`, `trace_callMany`: the gas limit is below the intrinsic gas. |
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
-| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at 7,816 gas each, at every fork. For a frame transaction, the execution gas and the state gas are each compared with the cap, not their sum. With `--rpc.gascap=0` neither check applies. |
+| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at 7,816 gas each, at every fork. For a frame transaction, the execution gas and the state gas are each compared with the cap, not their sum. `trace_callMany`: the earlier calls of the request used all of `--rpc.gascap`. With `--rpc.gascap=0` none of these checks applies. |
 | `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout; a known block that is not executed yet (`block N is not executed (last executed: M)`), except in `trace_filter`. |
 
 ## Configuration flags
 
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
-| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
+| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. All calls of a `trace_callMany` request share it (see [trace\_callMany](#trace_callmany)). A `trace_rawTransaction` transaction above it is rejected (`-38026`). `0` means no cap: a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. |
 | `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
 | `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
@@ -392,7 +392,7 @@ Fees and gas follow `eth_call`:
 * With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
 * The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is only a limit: it must not be below the blob base fee of the block, which is the price the sender pays, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 * A priced call is validated against the block base fee and charged for its gas.
-* Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
+* Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With `--rpc.gascap=0` a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
 #### Returns
 
@@ -450,6 +450,8 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace\_call](#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
+
+All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, so a call left with less than its intrinsic gas returns `-38013`, and a call that finds the budget used up returns `-38026`. With `--rpc.gascap=0` there is no budget.
 
 If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
