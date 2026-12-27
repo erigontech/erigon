@@ -1172,6 +1172,11 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var addr accounts.Address
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
+		if suberr == errEnterFrame { //nolint:errorlint // sentinel from createPrepared
+			scope.entering = true
+			evm.frameStacks.frames[len(evm.frameStacks.frames)-1].chargeNewAccount = preparation.chargeNewAccount
+			return pc, nil, errEnterFrame
+		}
 	} else if forwarded {
 		traced := evm.callTracingEnabled()
 		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
@@ -1179,13 +1184,19 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
 		}
 	}
-	scope.Contract.selfBalanceCached = false
+	scope.createReturned(evm, res, addr, returnGas, childGasUsed, suberr, forwarded, preparation.chargeNewAccount)
+	return pc, evm.returnData, nil
+}
+
+// createReturned ends a CREATE or CREATE2 opcode after its constructor ran, in this loop or in Run.
+func (ctx *CallContext) createReturned(evm *EVM, res []byte, addr accounts.Address, returnGas mdgas.MdGas, childGasUsed mdgas.MdGasUsage, suberr error, forwarded, chargeNewAccount bool) {
+	ctx.Contract.selfBalanceCached = false
 	if forwarded {
-		scope.restoreChildGas(returnGas, evm.config.Tracer)
-		if suberr != nil && preparation.chargeNewAccount {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+		ctx.restoreChildGas(returnGas, evm.config.Tracer)
+		if suberr != nil && chargeNewAccount {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		} else if suberr == nil {
-			scope.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
+			ctx.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
 		}
 	}
 	// Push item on the stack based on the returned error. If the ruleset is
@@ -1202,13 +1213,12 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 		addrVal := addr.Value()
 		result.SetBytes(addrVal[:])
 	}
-	scope.Stack.push(result)
+	ctx.Stack.push(result)
 	if suberr == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
 		evm.returnData = res // set REVERT data to return data buffer
-		return pc, res, nil
+		return
 	}
 	evm.returnData = nil // clear dirty return data buffer
-	return pc, nil, nil
 }
 
 func stCreate2(_ uint64, scope *CallContext) string {

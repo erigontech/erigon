@@ -918,7 +918,11 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	evm.depth--
 	ret, gasRemaining, gasUsed, err = evm.endCall(f, ret, gasRemaining, gasUsed, err)
 	parent := f.parent
-	parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
+	if f.typ == CREATE || f.typ == CREATE2 {
+		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
+	} else {
+		parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
+	}
 	f.parent, f.child, f.input, f.contract.Code = nil, nil, nil, nil
 	evm.frameStacks.frames = frames[:len(frames)-1]
 	return parent, parent.savedPC + 1
