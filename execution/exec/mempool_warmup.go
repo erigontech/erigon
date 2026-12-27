@@ -95,10 +95,13 @@ func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAcce
 
 // warmSystemCalls skips system contracts without code: a system call to an address without code reads no storage.
 func (bra *BlockReadAheader) warmSystemCalls(ctx context.Context, db kv.TemporalRoDB, config *chain.Config, child *types.Header) error {
+	calls := systemCallWrites(config, child)
+	if len(calls) == 0 {
+		return nil
+	}
 	var writes types.BlockAccessList
 	err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		reader := state.NewReaderV3(readAheadGetter(tx, bra.stateCache, false))
-		calls := systemCallWrites(config, child)
 		for i := range calls {
 			data, err := reader.ReadAccountData(accounts.InternAddress(calls[i].Address))
 			if err != nil {
