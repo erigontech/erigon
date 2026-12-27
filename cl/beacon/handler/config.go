@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"bytes"
 	"cmp"
 	"net/http"
 	"slices"
@@ -92,10 +91,11 @@ func (a *ApiHandler) getForkSchedule(w http.ResponseWriter, r *http.Request) (*b
 			Epoch:          entry.Epoch,
 		})
 	}
+	schedule := a.beaconChainCfg.ForkVersionSchedule
 	// Sort the responses by epoch
 	slices.SortFunc(response, func(a, b cltypes.Fork) int {
 		if a.Epoch == b.Epoch {
-			return bytes.Compare(a.CurrentVersion[:], b.CurrentVersion[:])
+			return cmp.Compare(schedule[a.CurrentVersion].StateVersion, schedule[b.CurrentVersion].StateVersion)
 		}
 		return cmp.Compare(a.Epoch, b.Epoch)
 	})
