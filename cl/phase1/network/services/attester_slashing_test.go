@@ -99,10 +99,16 @@ func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
 		copy(att.Signature[:], key.Sign(signingRoot[:]).Bytes())
 	}
 
-	err = NewAttesterSlashingService(store, &cfg).ProcessMessage(t.Context(), nil, slashing)
+	service := NewAttesterSlashingService(store, &cfg)
+	err = service.ProcessMessage(t.Context(), nil, slashing)
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+
+	slashing.Attestation_2.Data.BeaconBlockRoot = slashing.Attestation_1.Data.BeaconBlockRoot
+	err = service.ProcessMessage(t.Context(), nil, slashing)
+
+	require.ErrorIs(t, err, ErrIgnore, "a disabled slashing is ignored before it is validated")
 }
 
 func TestAttesterSlashingServiceIzar(t *testing.T) {
