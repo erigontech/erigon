@@ -1453,9 +1453,13 @@ func (f *ForkChoiceStore) queuePendingEnvelope(signedEnvelope *cltypes.SignedExe
 }
 
 func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) (settled bool) {
-	root := signedEnvelope.Message.BeaconBlockRoot
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.parkEnvelopeLocked(signedEnvelope, receivedAt, replace)
+}
+
+func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) (settled bool) {
+	root := signedEnvelope.Message.BeaconBlockRoot
 	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
 		return true
 	}
@@ -1471,10 +1475,14 @@ func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPa
 	return !occupied
 }
 
-func (f *ForkChoiceStore) queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, receivedAt time.Time) {
-	f.mu.Unlock()
-	defer f.mu.Lock()
-	f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
+func (f *ForkChoiceStore) queuePendingEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, receivedAt time.Time) {
+	if missingMode != queueMissingEnvelope || f.parkEnvelopeLocked(signedEnvelope, receivedAt, false) {
+		return
+	}
+	_ = f.withForkChoiceLockYielded(func() error {
+		f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
+		return nil
+	})
 }
 
 func (f *ForkChoiceStore) verifyEnvelopeAgainstHeadState(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
@@ -1707,7 +1715,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 	}
 	if blockState == nil {
-		f.queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope, missingMode, receivedAt)
+		f.queuePendingEnvelopeLocked(signedEnvelope, missingMode, receivedAt)
 		log.Trace("OnExecutionPayload: block state not found", "beaconBlockRoot", common.Hash(beaconBlockRoot))
 		return false, fmt.Errorf("%w: block state not found for beacon_block_root %v", ErrExecutionPayloadEnvelopeStateUnavailable, common.Hash(beaconBlockRoot))
 	}
@@ -1715,7 +1723,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	// Get the block to verify it exists
 	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)
 	if !ok || block == nil {
-		f.queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope, missingMode, receivedAt)
+		f.queuePendingEnvelopeLocked(signedEnvelope, missingMode, receivedAt)
 		log.Trace("OnExecutionPayload: block not found in fork graph", "beaconBlockRoot", common.Hash(beaconBlockRoot))
 		return false, fmt.Errorf("%w: block not found in fork graph for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
 	}
@@ -1725,7 +1733,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 		block, err = f.refreshEnvelopeBlockLocked(beaconBlockRoot)
 		if err != nil {
-			f.queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope, missingMode, receivedAt)
+			f.queuePendingEnvelopeLocked(signedEnvelope, missingMode, receivedAt)
 			return false, fmt.Errorf("OnExecutionPayload: failed to refresh block after commitment validation: %w", err)
 		}
 		blockState, err = f.getStateLocked(beaconBlockRoot)
@@ -1733,7 +1741,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 			return false, fmt.Errorf("%w: OnExecutionPayload: failed to refresh block state: %w", errPendingEnvelopeAgeBounded, err)
 		}
 		if blockState == nil {
-			f.queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope, missingMode, receivedAt)
+			f.queuePendingEnvelopeLocked(signedEnvelope, missingMode, receivedAt)
 			return false, fmt.Errorf("%w: block state disappeared during commitment validation for beacon_block_root %v", ErrIgnore, beaconBlockRoot)
 		}
 	}
