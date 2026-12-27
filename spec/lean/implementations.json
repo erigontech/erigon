@@ -997,7 +997,7 @@
       "Coordinates.an_in_flight_range_does_not_lower_coverage",
       "Coordinates.retrieved"
     ],
-    "hash": "90cb320bed458a5a",
+    "hash": "1c5d331ab05ab36d",
     "evidence": "exercised"
   },
   {
@@ -1627,7 +1627,7 @@
     "rules": [
       "Reclamation.withholding_an_undeliverable_span_restores_honouring"
     ],
-    "hash": "a747480a3f5e4363",
+    "hash": "8449b7035f7e0af5",
     "evidence": "exercised"
   },
   {
@@ -2148,7 +2148,7 @@
     "rules": [
       "Ownership.no_reader_sees_a_part"
     ],
-    "hash": "e89636ac85af3b2a",
+    "hash": "06727b0b02ea2def",
     "evidence": "exercised"
   },
   {

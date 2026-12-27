@@ -84,14 +84,20 @@ func (d *Driver) reclaimUnusableMembers(logger log.Logger) {
 	view.Close()
 
 	var unusable []string
-	for _, m := range members {
-		if _, expected := primaries[m.coord]; expected {
-			continue
+	if len(members) > 0 {
+		// One reading of the snapshot directories for the whole pass: the
+		// question is asked of every member, and the schema-spelled name
+		// cannot answer it, since a file's version prefix is whatever wrote it.
+		onDisk := snapshot.NewAccessorIndex(d.SnapDir)
+		for _, m := range members {
+			if _, expected := primaries[m.coord]; expected {
+				continue
+			}
+			if onDisk.HasPrimary(m.name) {
+				continue
+			}
+			unusable = append(unusable, m.name)
 		}
-		if snapshot.PrimaryOnDisk(d.SnapDir, m.name) {
-			continue
-		}
-		unusable = append(unusable, m.name)
 	}
 	if len(unusable) == 0 {
 		return

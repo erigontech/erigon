@@ -203,3 +203,43 @@ func TestPrimaryOnDiskAnswersTrueWhenUnaskable(t *testing.T) {
 		t.Error("PrimaryOnDisk for an unresolvable name must not hold a member back")
 	}
 }
+
+// A primary's version prefix is whatever wrote it, which need not be the one
+// the schema writes now — a datadir keeps files from older builds and a peer
+// serves what it has. Spelling the question from the schema asks disk about a
+// file that was never written under that name and answers "absent" about one
+// sitting beside it, which holds a primary back from its own set for ever.
+func TestPrimaryOnDiskMatchesOnCoordinateNotSpelling(t *testing.T) {
+	snapDir := t.TempDir()
+	// The schema writes rcache values at a later version than this file carries.
+	const onDisk = "domain/v3.0-rcache.0-256.kv"
+	const accessor = "domain/v2.0-rcache.0-256.kvi"
+
+	schemaSpelling, ok := PrimaryOf(onDisk)
+	require.True(t, ok)
+	require.NotEqual(t, onDisk, schemaSpelling,
+		"this test is only meaningful while the schema spells this primary differently")
+
+	path := filepath.Join(snapDir, filepath.FromSlash(onDisk))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+
+	require.True(t, PrimaryOnDisk(snapDir, onDisk),
+		"a primary on disk is not absent because the schema would spell it differently")
+	require.True(t, PrimaryOnDisk(snapDir, accessor),
+		"the primary of this accessor's coordinate is on disk")
+}
+
+// Block accessors carry their own version too, independent of the .seg they
+// index.
+func TestPrimaryOnDiskMatchesABlockSegUnderAnotherVersion(t *testing.T) {
+	snapDir := t.TempDir()
+	const seg = "v1.1-004261-004262-headers.seg"
+	const idx = "v2.0-004261-004262-headers.idx"
+
+	require.False(t, PrimaryOnDisk(snapDir, idx), "nothing on disk yet")
+
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, seg), []byte("x"), 0o644))
+	require.True(t, PrimaryOnDisk(snapDir, idx),
+		"the .seg of this coordinate is on disk whatever version it carries")
+}

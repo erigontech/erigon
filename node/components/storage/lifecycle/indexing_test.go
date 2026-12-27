@@ -379,3 +379,35 @@ func TestBuildOnIndexing_AccessorWithoutItsPrimaryDoesNotAdvance(t *testing.T) {
 	require.Equal(t, snapshot.LifecycleDownloaded, state,
 		"an accessor whose primary is absent is a part; releasing it strands the coordinate")
 }
+
+// A primary carries whatever version wrote it, which need not be the one the
+// schema writes now: a preverified datadir holds files from older builds. Asked
+// by spelling, the hold-back names a file that was never written under that
+// version and keeps a primary from its own set, so its coordinate never reaches
+// Indexed, phase 1 never completes, and the storage gate shuts for good.
+func TestBuildOnIndexing_APrimaryAtAnOlderVersionIsNotHeldBack(t *testing.T) {
+	snapDir := t.TempDir()
+	inv := snapshot.NewInventory()
+	primary := &snapshot.FileEntry{
+		Name:     "domain/v3.0-rcache.0-256.kv",
+		Domain:   snapshot.DomainRCache,
+		FromStep: 0,
+		ToStep:   256,
+		Local:    true,
+	}
+	require.NoError(t, inv.AddFile(primary))
+	writeFile(t, snapDir, primary.Name)
+
+	schemaSpelling, ok := snapshot.PrimaryOf(primary.Name)
+	require.True(t, ok)
+	require.NotEqual(t, primary.Name, schemaSpelling,
+		"this test is only meaningful while the schema spells this primary differently")
+
+	builder := &countingNoopBuilder{}
+	require.NoError(t, BuildOnIndexing(builder, inv, snapDir, nil, nil)(context.Background(), primary))
+
+	// Its accessor is not on disk, so the handler goes on to build one rather
+	// than advancing. Reaching the builder at all is what the hold-back denies.
+	require.Positive(t, builder.calls,
+		"a primary on disk was held back waiting for itself under a name nothing wrote")
+}

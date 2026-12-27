@@ -2064,11 +2064,11 @@ var StateFilesItemIsRawTxN = Translation{
 //   - Coordinates.an_in_flight_range_does_not_lower_coverage, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.retrieved, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 90cb320bed458a5a; a test runs it.
+// Code hash 1c5d331ab05ab36d; a test runs it.
 var StateCalcVisibleFiles = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "calcVisibleFiles",
-	Hash:     "90cb320bed458a5a",
+	Hash:     "1c5d331ab05ab36d",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_an_in_flight_range_does_not_lower_coverage,
@@ -3328,11 +3328,11 @@ var FlowOfferedFrom = Translation{
 // Rules carried:
 //   - Reclamation.withholding_an_undeliverable_span_restores_honouring, in spec/lean/Archival/Reclamation.lean
 //
-// Code hash a747480a3f5e4363; a test runs it.
+// Code hash 8449b7035f7e0af5; a test runs it.
 var LifecycleDriverReclaimUnusableMembers = Translation{
 	File:     "node/components/storage/lifecycle/driver_orphans.go",
 	Decl:     "Driver.reclaimUnusableMembers",
-	Hash:     "a747480a3f5e4363",
+	Hash:     "8449b7035f7e0af5",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Reclamation_withholding_an_undeliverable_span_restores_honouring,
@@ -4368,11 +4368,11 @@ var SnapshotAccessorIndexHas = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.PrimaryOnDisk].
 //
-// Code hash e89636ac85af3b2a; a test runs it.
+// Code hash 06727b0b02ea2def; a test runs it.
 var SnapshotPrimaryOnDisk = Translation{
 	File:     "node/components/storage/snapshot/atomic_set.go",
 	Decl:     "PrimaryOnDisk",
-	Hash:     "e89636ac85af3b2a",
+	Hash:     "06727b0b02ea2def",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Ownership_no_reader_sees_a_part,

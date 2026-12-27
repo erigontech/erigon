@@ -81,7 +81,7 @@ func BuildOnIndexing(builder IndexBuilder, inv *snapshot.Inventory, snapDir stri
 		// declared member, so nothing may release it. Released, it is a
 		// member no reader can open and no arrival can complete, because a
 		// set that is not being established acquires nothing.
-		if !snapshot.PrimaryOnDisk(snapDir, e.Name) {
+		if !sweep.accessors().HasPrimary(e.Name) {
 			if logger != nil {
 				logger.Debug("[storage-lifecycle] held back: the primary of this member's set is not on disk",
 					"file", e.Name)

@@ -148,6 +148,12 @@ type Driver struct {
 	// Reclaim gives back names this node holds but can no longer use: the
 	// offer comes down and the bytes go. Asked once per sweep for the whole
 	// set. nil → nothing is reclaimed.
+	//
+	// Unwired in production. A member is unusable only when its primary is
+	// neither held nor coming, and the inventory answers only the first: a
+	// download in flight is the orchestrator's pending set, not an entry here,
+	// so a sweep asking the inventory alone deletes a member whose primary is
+	// still arriving.
 	Reclaim func(names []string)
 
 	// Internal state.

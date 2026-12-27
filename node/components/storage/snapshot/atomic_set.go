@@ -159,16 +159,14 @@ func snapDirCandidates(snapDir string) []string {
 // primary from the files that describe it, so a member whose primary is absent
 // describes nothing. Names the schema cannot resolve answer true — the question
 // was not askable, which is not the same as answered no.
+//
+// Answering for one member costs a reading of the snapshot directories; use
+// AccessorIndex.HasPrimary to answer for many from one.
 func PrimaryOnDisk(snapDir, member string) bool {
 	if snapDir == "" {
 		return true
 	}
-	primary, ok := PrimaryOf(member)
-	if !ok {
-		return true
-	}
-	_, err := os.Stat(ResolveExistingPath(snapDir, primary))
-	return err == nil
+	return NewAccessorIndex(snapDir).HasPrimary(member)
 }
 
 // AccessorIndex answers AccessorsOnDisk's question for many primaries from one
@@ -177,25 +175,60 @@ func PrimaryOnDisk(snapDir, member string) bool {
 // to be fresh.
 type AccessorIndex struct {
 	present map[Coordinate]map[string]bool
+	primary map[Coordinate]map[string]bool
+	// askable records that there was a directory to read. Without one the
+	// index holds no answer about a primary, which is not the same as an
+	// answer of no — see HasPrimary.
+	askable bool
 }
 
 func NewAccessorIndex(snapDir string) *AccessorIndex {
-	ix := &AccessorIndex{present: map[Coordinate]map[string]bool{}}
+	ix := &AccessorIndex{
+		present: map[Coordinate]map[string]bool{},
+		primary: map[Coordinate]map[string]bool{},
+		askable: snapDir != "",
+	}
 	for _, name := range snapDirCandidates(snapDir) {
 		ext := filepath.Ext(name)
+		into := ix.present
 		if !isAccessorExt(ext) {
-			continue
+			if _, isPrimary := accessorExtsByPrimary[ext]; !isPrimary {
+				continue
+			}
+			into = ix.primary
 		}
 		coord, ok := CoordinateOf(name)
 		if !ok {
 			continue
 		}
-		if ix.present[coord] == nil {
-			ix.present[coord] = map[string]bool{}
+		if into[coord] == nil {
+			into[coord] = map[string]bool{}
 		}
-		ix.present[coord][ext] = true
+		into[coord][ext] = true
 	}
 	return ix
+}
+
+// HasPrimary reports whether the primary of the member's set is on disk,
+// matched on coordinate. A file's version prefix is whatever wrote it and need
+// not be the one the schema writes now, so a name spelled from the schema asks
+// disk about a file that may never have been written under it — and answers
+// "absent" about one sitting beside it. Names the schema cannot resolve answer
+// true, as PrimaryOnDisk does, and so does an index with no directory behind
+// it: the question was never askable.
+func (ix *AccessorIndex) HasPrimary(member string) bool {
+	if !ix.askable {
+		return true
+	}
+	key, ok := SetKeyOf(member)
+	if !ok {
+		return true
+	}
+	coord, ok := CoordinateOf(member)
+	if !ok {
+		return true
+	}
+	return ix.primary[coord][key.Primary]
 }
 
 // Has reports whether every accessor the primary's set declares is on disk.
