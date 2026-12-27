@@ -73,7 +73,7 @@ func TestRateLimiter_EmptyBucketRefillsAtItsRate(t *testing.T) {
 				refill := time.Duration(float64(time.Second) / cfg.refillRate)
 
 				start := time.Now()
-				waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1)
+				waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1, start.Add(maxRateLimitWait))
 
 				require.Equal(t, time.Since(start), waited)
 				require.Equal(t, refill <= maxRateLimitWait, paid)
@@ -105,7 +105,7 @@ func TestRateLimiter_LargestBatchIsPaidAfterAFullRefill(t *testing.T) {
 
 				start := time.Now()
 				for _, want := range []bool{false, false, true} {
-					_, paid := rl.waitForTokens(t.Context(), peerID, protocolName, burst)
+					_, paid := rl.waitForTokens(t.Context(), peerID, protocolName, burst, time.Now().Add(maxRateLimitWait))
 					require.Equal(t, want, paid)
 				}
 				require.InDelta(t, 10*time.Second, time.Since(start), float64(time.Microsecond))
@@ -120,7 +120,7 @@ func TestRateLimiter_CostAboveTheCapacityIsPaidFromAFullBucket(t *testing.T) {
 		peerID := "16Uiu2peer1"
 		protocolName := communication.BeaconBlocksByHeadProtocolV1
 
-		waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 2*blockRateBurst)
+		waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 2*blockRateBurst, time.Now())
 
 		require.True(t, paid)
 		require.Zero(t, waited)
@@ -137,7 +137,7 @@ func TestRateLimiter_WaitEndsWithTheContext(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		_, paid := rl.waitForTokens(ctx, peerID, communication.PingProtocolV1, 1)
+		_, paid := rl.waitForTokens(ctx, peerID, communication.PingProtocolV1, 1, start.Add(maxRateLimitWait))
 
 		require.False(t, paid)
 		require.Equal(t, time.Second, time.Since(start))
@@ -237,7 +237,7 @@ func TestRateLimiter_Concurrency(t *testing.T) {
 	proto := communication.BeaconBlocksByRangeProtocolV2
 
 	// Acquire up to the limit.
-	for i := range maxConcurrentRequestsPerProtocol {
+	for i := range 2 {
 		require.True(t, rl.acquireConcurrency(peer, proto), "acquire %d should succeed", i)
 	}
 

@@ -49,20 +49,38 @@ type remotePeerConn struct {
 
 func (c *remotePeerConn) RemotePeer() peer.ID { return c.peerID }
 
-type deadlineFailingStream struct {
+type deadlineRecordingStream struct {
 	network.Stream
-	conn    network.Conn
-	err     error
-	reset   bool
-	closed  bool
-	written int
+	conn               network.Conn
+	err                error
+	onClose            func()
+	reset              bool
+	closed             bool
+	written            int
+	deadlineAfterBytes []int
 }
 
-func (s *deadlineFailingStream) Conn() network.Conn          { return s.conn }
-func (s *deadlineFailingStream) SetDeadline(time.Time) error { return s.err }
-func (s *deadlineFailingStream) Write(p []byte) (int, error) { s.written += len(p); return len(p), nil }
-func (s *deadlineFailingStream) Reset() error                { s.reset = true; return nil }
-func (s *deadlineFailingStream) Close() error                { s.closed = true; return nil }
+func (s *deadlineRecordingStream) Conn() network.Conn  { return s.conn }
+func (s *deadlineRecordingStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
+func (s *deadlineRecordingStream) Reset() error        { s.reset = true; return nil }
+
+func (s *deadlineRecordingStream) SetDeadline(time.Time) error {
+	s.deadlineAfterBytes = append(s.deadlineAfterBytes, s.written)
+	return s.err
+}
+
+func (s *deadlineRecordingStream) Write(p []byte) (int, error) {
+	s.written += len(p)
+	return len(p), nil
+}
+
+func (s *deadlineRecordingStream) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	s.closed = true
+	return nil
+}
 
 func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	h, err := libp2p.New(libp2p.NoListenAddrs)
@@ -73,7 +91,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	c := &ConsensusHandlers{host: h, rateLimiter: newPeerRateLimiter()}
 	key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
 	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
-	stream := &deadlineFailingStream{
+	stream := &deadlineRecordingStream{
 		conn: &remotePeerConn{peerID: peerID},
 		err:  errors.New("deadline unavailable"),
 	}
@@ -92,23 +110,11 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	require.Equal(t, maxConcurrentRequestsPerProtocol, c.rateLimiter.concurrency[key], "no slot may be acquired or released")
 }
 
-type deadlineRecordingStream struct {
-	deadlineFailingStream
-	deadlineAfterBytes []int
-}
-
-func (s *deadlineRecordingStream) SetDeadline(time.Time) error {
-	s.deadlineAfterBytes = append(s.deadlineAfterBytes, s.written)
-	return nil
-}
-
 func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	key := peerProtocolKey{peerID: peer.ID("rejected-peer").String(), protocol: communication.PingProtocolV1}
 	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
 	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
-	stream := &deadlineRecordingStream{
-		deadlineFailingStream: deadlineFailingStream{conn: &remotePeerConn{peerID: peer.ID("rejected-peer")}},
-	}
+	stream := &deadlineRecordingStream{conn: &remotePeerConn{peerID: peer.ID("rejected-peer")}}
 	handlerCalled := false
 
 	c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {

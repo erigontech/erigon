@@ -216,14 +216,14 @@ func (rl *peerRateLimiter) consumeTokens(peerID string, protocol string, cost in
 	return bucket.tryConsume(cost, now)
 }
 
-func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, protocol string, cost int) (waited time.Duration, paid bool) {
+func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, protocol string, cost int, deadline time.Time) (waited time.Duration, paid bool) {
 	for {
 		wait := rl.consumeTokens(peerID, protocol, cost)
 		if wait == 0 {
 			return waited, true
 		}
-		wait = min(wait, maxRateLimitWait-waited)
-		if wait == 0 || common.Sleep(ctx, wait) != nil {
+		wait = min(wait, time.Until(deadline))
+		if wait <= 0 || common.Sleep(ctx, wait) != nil {
 			return waited, false
 		}
 		waited += wait

@@ -92,6 +92,7 @@ func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
 }
 func (s *envelopeHandlerStream) Conn() network.Conn               { return s.conn }
 func (s *envelopeHandlerStream) Protocol() protocol.ID            { return s.protocol }
+func (s *envelopeHandlerStream) Stat() network.Stats              { return network.Stats{Opened: time.Now()} }
 func (s *envelopeHandlerStream) SetWriteDeadline(time.Time) error { return nil }
 func (s *envelopeHandlerStream) SetDeadline(time.Time) error      { return nil }
 

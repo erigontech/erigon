@@ -204,8 +204,7 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 
 		err = func() error {
 			defer c.rateLimiter.releaseConcurrency(peerID, name)
-			// Charge admission before decoding the request; see consumeRateLimit for batch charges.
-			if waited, _ := c.rateLimiter.waitForTokens(c.ctx, peerID, name, 1); waited > 0 {
+			if waited, _ := c.rateLimiter.waitForTokens(c.ctx, peerID, name, 1, s.Stat().Opened.Add(maxRateLimitWait)); waited > 0 {
 				if err := s.SetDeadline(time.Now().Add(StreamDeadline)); err != nil {
 					return err
 				}
@@ -249,9 +248,6 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 	return err
 }
 
-// consumeRateLimit consumes additional rate-limit tokens for a batch request.
-// Handlers estimate cost from the request before reading or building responses,
-// excluding the admission token already consumed by the stream wrapper.
 func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration) {
 	peerID := s.Conn().RemotePeer().String()
 	protocol := string(s.Protocol())
@@ -260,9 +256,9 @@ func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit 
 		_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 		return 0, 0
 	}
-	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost)
-	if waited > 0 {
-		_ = s.SetDeadline(time.Now().Add(StreamDeadline))
+	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, s.Stat().Opened.Add(maxRateLimitWait))
+	if waited > 0 && s.SetDeadline(time.Now().Add(StreamDeadline)) != nil {
+		return 0, waited
 	}
 	if !paid {
 		log.Debug("[pubsubhandler] rate limit exceeded (batch)", "protocol", protocol, "peer", peerID, "cost", cost)

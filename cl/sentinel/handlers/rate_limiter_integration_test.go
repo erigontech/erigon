@@ -20,11 +20,11 @@ import (
 	"bytes"
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
@@ -38,19 +38,22 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-func TestPingRateLimit(t *testing.T) {
-	ctx := t.Context()
-
+func connectedHosts(t *testing.T) (server, client host.Host) {
+	t.Helper()
 	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { server.Close() })
-
 	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { client.Close() })
+	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	return server, client
+}
 
-	err = client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()})
-	require.NoError(t, err)
+func TestPingRateLimit(t *testing.T) {
+	ctx := t.Context()
+
+	server, client := connectedHosts(t)
 
 	beaconDB, indiciesDB := setupStore(t)
 	ethClock := getEthClock(t)
@@ -61,8 +64,6 @@ func TestPingRateLimit(t *testing.T) {
 		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, ethClock,
 		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
-	var skipped atomic.Int64
-	c.rateLimiter.now = func() time.Time { return time.Now().Add(time.Duration(skipped.Load())) }
 	c.Start()
 
 	sendPing := func() byte {
@@ -74,8 +75,7 @@ func TestPingRateLimit(t *testing.T) {
 		}()
 		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
 
-		err = ssz_snappy.EncodeAndWrite(stream, &cltypes.Ping{Id: 1})
-		require.NoError(t, err)
+		require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.Ping{Id: 1}))
 		require.NoError(t, stream.CloseWrite())
 
 		firstByte := make([]byte, 1)
@@ -87,8 +87,8 @@ func TestPingRateLimit(t *testing.T) {
 	// Ping burst = 2. First 2 should succeed.
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 1 should succeed")
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 2 should succeed")
-	skipped.Store(int64(4800 * time.Millisecond))
 	start := time.Now()
+	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, start.Add(-4500*time.Millisecond))
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 3 should be served after a wait")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "ping 3 must wait for its token")
 }
@@ -96,16 +96,7 @@ func TestPingRateLimit(t *testing.T) {
 func TestBlocksByRangeRateLimit(t *testing.T) {
 	ctx := t.Context()
 
-	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { server.Close() })
-
-	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { client.Close() })
-
-	err = client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()})
-	require.NoError(t, err)
+	server, client := connectedHosts(t)
 
 	_, indiciesDB := setupStore(t)
 	store := tests.NewMockBlockReader()
@@ -124,19 +115,14 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 		&clparams.NetworkConfig{}, nil, beaconCfg, ethClock,
 		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
-	var skipped atomic.Int64
-	c.rateLimiter.now = func() time.Time { return time.Now().Add(time.Duration(skipped.Load())) }
 	c.Start()
 
 	requestAllBlocks := func() []byte {
-		var reqBuf bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: 96, Step: 1}))
 		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.BeaconBlocksByRangeProtocolV2))
 		require.NoError(t, err)
 		defer stream.Close()
 		require.NoError(t, stream.SetDeadline(time.Now().Add(20*time.Second)))
-		_, err = stream.Write(reqBuf.Bytes())
-		require.NoError(t, err)
+		require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: 96, Step: 1}))
 		require.NoError(t, stream.CloseWrite())
 		resp, err := io.ReadAll(stream)
 		require.NoError(t, err)
@@ -148,26 +134,20 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 	first := requestAllBlocks()
 	require.Len(t, responseChunkEnds(t, first), 96)
 
-	skipped.Store(int64(4800 * time.Millisecond))
 	start := time.Now()
+	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.BeaconBlocksByRangeProtocolV2}, start.Add(-4500*time.Millisecond))
 	require.True(t, bytes.Equal(first, requestAllBlocks()), "a valid request over the rate limit must be served in full")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "the response must wait for the missing tokens")
 }
 
 func TestSlowStreamsOnOneProtocolDoNotBlockAnotherProtocol(t *testing.T) {
 	ctx := t.Context()
-	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { server.Close() })
-	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { client.Close() })
-	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	server, client := connectedHosts(t)
 
-	_, indiciesDB := setupStore(t)
+	beaconDB, indiciesDB := setupStore(t)
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
 	c := NewConsensusHandlers(
-		ctx, tests.NewMockBlockReader(), indiciesDB, server,
+		ctx, beaconDB, indiciesDB, server,
 		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, getEthClock(t),
 		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
@@ -217,18 +197,12 @@ func TestByRangeRateLimitHugeCount(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-			require.NoError(t, err)
-			t.Cleanup(func() { server.Close() })
-			client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-			require.NoError(t, err)
-			t.Cleanup(func() { client.Close() })
-			require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+			server, client := connectedHosts(t)
 
-			_, indiciesDB := setupStore(t)
+			beaconDB, indiciesDB := setupStore(t)
 			_, beaconCfg := clparams.GetConfigsByNetwork(1)
 			c := NewConsensusHandlers(
-				ctx, tests.NewMockBlockReader(), indiciesDB, server,
+				ctx, beaconDB, indiciesDB, server,
 				&clparams.NetworkConfig{}, nil, beaconCfg, getEthClock(t),
 				nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 			)
@@ -236,22 +210,15 @@ func TestByRangeRateLimitHugeCount(t *testing.T) {
 			c.rateLimiter.now = func() time.Time { return now }
 			c.Start()
 
-			send := func() []byte {
-				var reqBuf bytes.Buffer
-				require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, tc.request))
-				stream, err := client.NewStream(ctx, server.ID(), protocol.ID(tc.protocol))
-				require.NoError(t, err)
-				defer stream.Close()
-				require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
-				_, err = stream.Write(reqBuf.Bytes())
-				require.NoError(t, err)
-				require.NoError(t, stream.CloseWrite())
-				resp, err := io.ReadAll(stream)
-				require.NoError(t, err)
-				return resp
-			}
-
-			require.Empty(t, send(), "nothing is stored, so the request returns nothing")
+			stream, err := client.NewStream(ctx, server.ID(), protocol.ID(tc.protocol))
+			require.NoError(t, err)
+			defer stream.Close()
+			require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+			require.NoError(t, ssz_snappy.EncodeAndWrite(stream, tc.request))
+			require.NoError(t, stream.CloseWrite())
+			resp, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Empty(t, resp, "nothing is stored, so the request returns nothing")
 
 			value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: client.ID().String(), protocol: tc.protocol})
 			require.True(t, ok)

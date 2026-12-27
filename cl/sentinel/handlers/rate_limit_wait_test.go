@@ -57,6 +57,7 @@ func newExpiringTestStream(t *testing.T, proto string, request ssz.EncodableSSZ)
 		envelopeHandlerStream: *newHandlerTestStream(t, proto, request),
 		start:                 time.Now(),
 		requestTime:           time.Second,
+		chunkTime:             time.Second,
 		deadline:              time.Now().Add(StreamDeadline),
 	}
 }
@@ -74,7 +75,7 @@ func (d beginHookDB) BeginRo(ctx context.Context) (kv.Tx, error) {
 func TestRateLimitedResponseStartsItsBudgetAfterTheWait(t *testing.T) {
 	const wait = 4 * time.Second
 	f := newSlowLinkFixture(t)
-	f.refill = (slowLinkChunks - 1) / wait.Seconds()
+	f.tokens, f.refill = 1, (slowLinkChunks-1)/wait.Seconds()
 	db := f.handlers.indiciesDB
 	for _, timing := range []struct {
 		name      string
@@ -109,23 +110,31 @@ func TestRateLimitedResponseStartsItsBudgetAfterTheWait(t *testing.T) {
 
 func TestRateLimitedResponseIsCutToOneItemAfterTheLongestWait(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	for _, tc := range f.cases() {
-		t.Run(tc.name, func(t *testing.T) {
-			f.refill = 0
-			full := &slowLinkStream{}
-			f.serve(t, tc, full)
-			ends := responseChunkEnds(t, full.response.Bytes())
-			require.Len(t, ends, slowLinkChunks)
-			f.refill = 1
-			stream := &slowLinkStream{}
+	for _, admission := range []struct {
+		name   string
+		tokens float64
+	}{
+		{"admitted at once", 1},
+		{"admitted after a wait", 0},
+	} {
+		for _, tc := range f.cases() {
+			t.Run(tc.name+"/"+admission.name, func(t *testing.T) {
+				f.refill = 0
+				full := &slowLinkStream{}
+				f.serve(t, tc, full)
+				ends := responseChunkEnds(t, full.response.Bytes())
+				require.Len(t, ends, slowLinkChunks)
+				f.tokens, f.refill = admission.tokens, 1
+				stream := &slowLinkStream{}
 
-			elapsed := f.serve(t, tc, stream)
+				elapsed := f.serve(t, tc, stream)
 
-			require.Equal(t, full.response.Bytes()[:ends[0]], stream.response.Bytes())
-			require.Equal(t, 4500*time.Millisecond, elapsed)
-			require.True(t, stream.closed)
-			require.False(t, stream.reset)
-		})
+				require.Equal(t, full.response.Bytes()[:ends[0]], stream.response.Bytes())
+				require.Equal(t, 4500*time.Millisecond, elapsed)
+				require.True(t, stream.closed)
+				require.False(t, stream.reset)
+			})
+		}
 	}
 }
 
@@ -144,9 +153,8 @@ func TestRateLimitedColumnResponseIsCutToTheFirstBlockAfterTheLongestWait(t *tes
 			synctest.Test(t, func(t *testing.T) {
 				cfg := f.handlers.beaconConfig
 				f.handlers.ctx = t.Context()
-				f.handlers.rateLimiter = newPeerRateLimiter()
 				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, cfg)
-				f.store.onProbe = func(int) { time.Sleep(time.Second) }
+				f.store.onProbe = func(int) { time.Sleep(100 * time.Millisecond) }
 				start := time.Now()
 				f.handlers.indiciesDB = beginHookDB{RoDB: f.db, onBegin: func() {
 					require.Equal(t, maxRateLimitWait, time.Since(start), "no read transaction may be open during the wait")
@@ -161,6 +169,56 @@ func TestRateLimitedColumnResponseIsCutToTheFirstBlockAfterTheLongestWait(t *tes
 			require.Equal(t, tc.want, columns)
 		})
 	}
+}
+
+func TestRateLimitedColumnScanTime(t *testing.T) {
+	const probeTime = 300 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		refill  float64
+		waited  time.Duration
+		scanned time.Duration
+	}{
+		{"paid", 255.0 / 2, 2 * time.Second, 5100 * time.Millisecond},
+		{"not paid", 0.1, 4500 * time.Millisecond, 600 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newColumnHandlerFixture(t, 0, 128)
+			f.store.stored = func(int64) bool { return false }
+			f.store.onProbe = func(int) { time.Sleep(probeTime) }
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				f.handlers.ctx = t.Context()
+				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(start.Add(-time.Hour).Unix()), common.Hash{}, f.handlers.beaconConfig)
+				f.stream.protocol = protocol.ID(communication.DataColumnSidecarsByRangeProtocolV1)
+				setTokens(f.handlers.rateLimiter, f.stream, 0, tc.refill)
+
+				require.ErrorIs(t, f.serveByRange(t), context.DeadlineExceeded)
+
+				require.Equal(t, tc.waited+tc.scanned, time.Since(start))
+			})
+			require.Zero(t, f.stream.response.Len())
+		})
+	}
+}
+
+func TestRateLimitedColumnResponseDoesNotLookUpRootsAfterTheLimit(t *testing.T) {
+	f := newColumnHandlerFixture(t, 0, 1)
+	servedRoot, failingRoot := common.Hash{0x42}, common.Hash{0x43}
+	lookups := &slotLookupDB{RwDB: f.db, failRoot: failingRoot, lookups: map[common.Hash]int{}}
+	f.handlers.indiciesDB = lookups
+	f.prepareByRoots(t, servedRoot, failingRoot)
+	synctest.Test(t, func(t *testing.T) {
+		f.handlers.ctx = t.Context()
+		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, f.handlers.beaconConfig)
+		setTokens(f.handlers.rateLimiter, f.stream, 0, 0.1)
+
+		require.NoError(t, f.handlers.dataColumnSidecarsByRootHandler(f.stream))
+	})
+
+	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes())
+	require.Equal(t, []uint64{0}, columns)
+	require.Equal(t, map[common.Hash]int{servedRoot: 1}, lookups.lookups)
 }
 
 func TestRateLimitedColumnResponsesStartTheBudgetAfterTheWait(t *testing.T) {
@@ -203,7 +261,6 @@ func TestRateLimitedColumnResponsesStartTheBudgetAfterTheWait(t *testing.T) {
 				start := time.Now()
 				f.handlers.ctx = t.Context()
 				f.handlers.now = func() time.Time { return f.clock.now().Add(time.Since(start)) }
-				f.handlers.rateLimiter = newPeerRateLimiter()
 				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(start.Add(-time.Hour).Unix()), common.Hash{}, f.handlers.beaconConfig)
 				f.stream.protocol = protocol.ID(tc.protocol)
 				setTokens(f.handlers.rateLimiter, f.stream, 0, tc.cost/wait.Seconds())
@@ -264,12 +321,12 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 				stream := newExpiringTestStream(t, tc.protocol, tc.request)
 				setTokens(c.rateLimiter, stream, 0, 0.1)
 				c.indiciesDB = beginHookDB{RoDB: db, onBegin: func() {
-					require.Equal(t, time.Second+maxRateLimitWait, time.Since(stream.start), "no read transaction may be open during the wait")
+					require.Equal(t, maxRateLimitWait, time.Since(stream.start), "no read transaction may be open during the wait")
 				}}
 
 				require.NoError(t, tc.handler(stream))
 
-				require.Equal(t, time.Second+maxRateLimitWait, time.Since(stream.start))
+				require.Equal(t, maxRateLimitWait+time.Duration(tc.cut)*stream.chunkTime, time.Since(stream.start))
 				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.cut)
 			})
 		})
@@ -300,19 +357,9 @@ func TestRateLimitedLightClientResponseIsCutToOneUpdateAfterTheLongestWait(t *te
 
 		require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
 
-		require.Equal(t, time.Second+maxRateLimitWait, time.Since(stream.start))
+		require.Equal(t, maxRateLimitWait+stream.chunkTime, time.Since(stream.start))
 		require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 1)
 	})
-}
-
-type closeHookStream struct {
-	deadlineRecordingStream
-	onClose func()
-}
-
-func (s *closeHookStream) Close() error {
-	s.onClose()
-	return s.deadlineRecordingStream.Close()
 }
 
 func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
@@ -324,8 +371,8 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &ConsensusHandlers{ctx: t.Context(), host: h, rateLimiter: newPeerRateLimiter()}
 		require.Zero(t, c.rateLimiter.consumeTokens(key.peerID, key.protocol, 2))
-		stream := &closeHookStream{
-			deadlineRecordingStream: deadlineRecordingStream{deadlineFailingStream: deadlineFailingStream{conn: &remotePeerConn{peerID: peerID}}},
+		stream := &deadlineRecordingStream{
+			conn: &remotePeerConn{peerID: peerID},
 			onClose: func() {
 				require.NotContains(t, c.rateLimiter.concurrency, key, "the slot must be free before the peer sees the end of the response")
 			},

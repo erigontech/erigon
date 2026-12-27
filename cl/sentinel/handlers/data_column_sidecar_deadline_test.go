@@ -80,9 +80,8 @@ func (s *columnResponseStream) Write(p []byte) (int, error) {
 	return s.envelopeHandlerStream.Write(p)
 }
 
-func (s *columnResponseStream) SetDeadline(time.Time) error { return nil }
-func (s *columnResponseStream) Reset() error                { s.reset = true; return nil }
-func (s *columnResponseStream) Close() error                { s.closed = true; return nil }
+func (s *columnResponseStream) Reset() error { s.reset = true; return nil }
+func (s *columnResponseStream) Close() error { s.closed = true; return nil }
 
 func (s *columnResponseStream) SetWriteDeadline(t time.Time) error {
 	s.writeDeadlines = append(s.writeDeadlines, t)

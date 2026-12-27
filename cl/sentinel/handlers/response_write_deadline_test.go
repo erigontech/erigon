@@ -92,8 +92,9 @@ func (s *slowLinkStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *slowLinkStream) Reset() error { s.reset = true; return nil }
-func (s *slowLinkStream) Close() error { s.closed = true; return nil }
+func (s *slowLinkStream) Stat() network.Stats { return network.Stats{Opened: s.start} }
+func (s *slowLinkStream) Reset() error        { s.reset = true; return nil }
+func (s *slowLinkStream) Close() error        { s.closed = true; return nil }
 
 type slowLinkFixture struct {
 	handlers  *ConsensusHandlers
@@ -101,6 +102,7 @@ type slowLinkFixture struct {
 	fc        *mock_services.ForkChoiceStorageMock
 	roots     []common.Hash
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	tokens    float64
 	refill    float64
 }
 
@@ -177,7 +179,7 @@ func (f *slowLinkFixture) serve(t *testing.T, tc slowLinkCase, stream *slowLinkS
 		f.handlers.ctx = t.Context()
 		f.handlers.rateLimiter = newPeerRateLimiter()
 		if f.refill > 0 {
-			setTokens(f.handlers.rateLimiter, stream, 1, f.refill)
+			setTokens(f.handlers.rateLimiter, stream, f.tokens, f.refill)
 		}
 		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
 		stream.start = time.Now()

@@ -74,12 +74,17 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 	}
 
 	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
-	limit, waited := c.consumeRateLimit(s, requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars))
+	cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars)
+	limit, waited := c.consumeRateLimit(s, cost)
 	if limit == 0 {
 		return nil
 	}
 	start = start.Add(waited)
-	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
+	scanTime := StreamDeadline
+	if limit <= cost {
+		scanTime -= maxRateLimitWait
+	}
+	requestCtx, cancel := context.WithTimeout(c.ctx, scanTime)
 	defer cancel()
 
 	curSlot := c.ethClock.GetCurrentSlot()
@@ -238,7 +243,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	}
 	var responseErr error
 	for i := 0; i < req.Len(); i++ {
-		if outOfBudget() {
+		if count >= limit || outOfBudget() {
 			break
 		}
 		id := req.Get(i)
