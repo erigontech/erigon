@@ -799,6 +799,8 @@ func setGloasClockAndRPC(t *testing.T, cfg *Cfg, currentSlot uint64) {
 	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GenesisTime().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).DoAndReturn(
+		func(slot uint64) time.Time { return time.Unix(int64(slot*cfg.beaconCfg.SecondsPerSlot), 0) }).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(currentSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(
@@ -958,8 +960,11 @@ func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
 		require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
 		engine.forkChoiceErr = verdict
 
+		rejected := headUpdateResult("error")
+		before := rejected.GetValue()
 		err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
 		require.ErrorIs(t, err, errHeadSuperseded)
+		require.Equal(t, before+1, rejected.GetValue())
 		next, _, err := store.GetHeadNode()
 		require.NoError(t, err)
 		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)
@@ -3062,7 +3067,14 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 				rpc:        rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, beaconCfg, clock),
 			}
 
+			result := "unconfirmed"
+			if headValid {
+				result = "valid"
+			}
+			counter := headUpdateResult(result)
+			before := counter.GetValue()
 			require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, forkchoice.ForkChoiceNode{Root: headRoot}, head.Block.Slot))
+			require.Equal(t, before+1, counter.GetValue())
 
 			require.Equal(t, !headValid, store.IsRootOptimistic(headRoot))
 		})
@@ -3070,6 +3082,6 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 }
 
 func notifyServicesOfHeadErr(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
-	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot, time.Now())
 	return err
 }

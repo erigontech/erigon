@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
 
@@ -72,6 +74,47 @@ func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
 		var zero T
 		return zero
 	}
+}
+
+func headUpdateResult(result string) metrics.Counter {
+	return metrics.GetOrCreateCounterVec("caplin_forkchoice_updates_total", []string{"result"}).WithLabelValues(result)
+}
+
+func headTiming(t *testing.T, name string) *dto.Histogram {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, metrics.GetOrCreateHistogram(name).Write(&m))
+	return m.GetHistogram()
+}
+
+func TestForkchoiceRoutineMeasuresHeadTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := &testExecutionEngine{forkChoiceFn: func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
+			time.Sleep(250 * time.Millisecond)
+			return nil, false, execution_client.ErrForkChoiceUpdateBusy
+		}}
+		fixture := newLockOrderFixtureWithConfig(t, 1, engine, common.Hash{0xee}, false, nil)
+		cfg := fixture.cfg
+		withForkchoiceRoutineDeps(t, cfg, fixture.syncedData)
+		cfg.safeUpdatePending = true
+		cfg.lastFailedForkChoice = headForkChoiceUpdate(cfg, forkchoice.ForkChoiceNode{Root: fixture.headRoot})
+		time.Sleep(2 * time.Second)
+		cfg.forkChoiceRetryAt = time.Now().Add(time.Second)
+
+		const age = "caplin_forkchoice_selected_head_age_seconds"
+		const dispatch = "caplin_forkchoice_dispatch_delay_seconds"
+		const call = "caplin_forkchoice_update_duration_seconds"
+		busy := headUpdateResult("busy")
+		beforeBusy := busy.GetValue()
+		beforeAge, beforeDispatch, beforeCall := headTiming(t, age), headTiming(t, dispatch), headTiming(t, call)
+
+		require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}))
+
+		require.Equal(t, beforeBusy+1, busy.GetValue())
+		require.InDelta(t, 2, headTiming(t, age).GetSampleSum()-beforeAge.GetSampleSum(), 1e-6)
+		require.InDelta(t, 1, headTiming(t, dispatch).GetSampleSum()-beforeDispatch.GetSampleSum(), 1e-6)
+		require.InDelta(t, 0.25, headTiming(t, call).GetSampleSum()-beforeCall.GetSampleSum(), 1e-6)
+	})
 }
 
 func TestForkchoiceRoutinePublishesValidatedHeadWhileExecutionAppliesIt(t *testing.T) {
@@ -441,9 +484,12 @@ func TestNotifyServicesOfHeadSendsNothingWhenTheGloasHeadChangedRoot(t *testing.
 	cfg, _, _, headBlock, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 	sampled := forkchoice.ForkChoiceNode{Root: headBlock.Block.ParentRoot, PayloadStatus: cltypes.PayloadStatusFull}
 
+	const dispatch = "caplin_forkchoice_dispatch_delay_seconds"
+	before := headTiming(t, dispatch).GetSampleCount()
 	err := notifyServicesOfHeadErr(t.Context(), log.New(), cfg, sampled, headBlock.Block.Slot)
 
 	require.ErrorIs(t, err, errHeadSuperseded)
+	require.Equal(t, before, headTiming(t, dispatch).GetSampleCount())
 	require.Empty(t, engine.forkChoiceHeads)
 	require.Equal(t, common.Hash{}, cfg.forkChoice.LastExecutionHead())
 }

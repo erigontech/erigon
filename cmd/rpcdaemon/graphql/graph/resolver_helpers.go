@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,9 @@ import (
 func (r *Resolver) resolveAccountAtBlock(ctx context.Context, address string, defaultBlock uint64, override *uint64) (*model.Account, error) {
 	blockNum := rpc.BlockNumber(defaultBlock)
 	if override != nil {
+		if *override > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid block number: %d", *override)
+		}
 		blockNum = rpc.BlockNumber(*override)
 	}
 	addr := common.HexToAddress(address)
@@ -60,24 +64,17 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 		return r.buildBlock(res, withTxs)
 	}
 
-	var blockNumber rpc.BlockNumber
-
+	blockNumber := rpc.LatestBlockNumber
 	if number != nil {
 		bNum, err := strconv.ParseUint(*number, 10, 64)
-		if err == nil {
-			blockNumber = rpc.BlockNumber(bNum)
-		} else {
-			bNum, err := hexutil.DecodeUint64(*number)
-			if err == nil {
-				blockNumber = rpc.BlockNumber(bNum)
-			} else {
-				return nil, fmt.Errorf("invalid block number: %s", *number)
-			}
+		if err != nil {
+			bNum, err = hexutil.DecodeUint64(*number)
 		}
-	} else {
-		blockNumber = rpc.LatestBlockNumber
+		if err != nil || bNum > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid block number: %s", *number)
+		}
+		blockNumber = rpc.BlockNumber(bNum)
 	}
-
 	res, err := r.GraphQLAPI.GetBlockDetails(ctx, blockNumber, &withTxs)
 	if err != nil {
 		return nil, err

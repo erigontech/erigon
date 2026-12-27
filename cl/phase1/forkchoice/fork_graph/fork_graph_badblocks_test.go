@@ -62,8 +62,6 @@ func TestForkGraphPrunesBelowAnchorBadBlocks(t *testing.T) {
 		"below-anchor bad blocks must not survive a prune past their slot")
 }
 
-// MarkHeaderAsInvalid takes the slot from the stored header. With no header it
-// falls back to slotUnknown, which no prune slot can pass.
 func TestForkGraphKeepsMarkedInvalidRootWithUnknownSlot(t *testing.T) {
 	anchorState := state.New(&clparams.MainnetBeaconConfig)
 	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
@@ -112,6 +110,7 @@ func TestForkGraphPrunesInvalidBlockBadBlocks(t *testing.T) {
 	require.True(t, graph.FailedStateTransition(rootC), "a verdict on the payload does not undo a failed state transition")
 	_, status, _ = graph.AddChainSegment(blockC, true)
 	require.Equal(t, InvalidBlock, status)
+	graph.MarkHeaderAsInvalid(rootC)
 
 	require.NoError(t, graph.Prune(blockC.Block.Slot))
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks),
