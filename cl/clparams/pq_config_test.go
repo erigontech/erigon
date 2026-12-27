@@ -154,10 +154,12 @@ func TestCustomConfigIzarSubnetCounts(t *testing.T) {
 }
 
 func TestCustomConfigIzarCommitteeSize(t *testing.T) {
-	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nPTC_SIZE: 128\nPTC_SIZE_IZAR: 16\n")
+	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nPTC_SIZE: 128\nPTC_SIZE_IZAR: 16\nCORE_SIZE: 512\nORBIT_SIZE: 64\n")
 	require.NoError(t, err)
 	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(IzarVersion))
+	require.Equal(t, uint64(512), cfg.CoreSize)
+	require.Equal(t, uint64(64), cfg.OrbitSize)
 }
 
 func TestCustomConfigAttestingSetLimit(t *testing.T) {
@@ -205,8 +207,18 @@ func loadConfigString(t *testing.T, content string) (BeaconChainConfig, error) {
 }
 
 func TestCustomConfigPQRequiresHeze(t *testing.T) {
-	_, err := loadConfigString(t, strings.TrimSuffix(allForksBeforeIzarAtGenesis, "HEZE_FORK_EPOCH: 0\n")+"IZAR_FORK_EPOCH: 5\n")
+	throughGloas := strings.TrimSuffix(allForksBeforeIzarAtGenesis, "HEZE_FORK_EPOCH: 0\n")
+	_, err := loadConfigString(t, throughGloas+"IZAR_FORK_EPOCH: 5\n")
 	require.ErrorContains(t, err, "IZAR_FORK_EPOCH requires HEZE_FORK_EPOCH")
+	_, err = loadConfigString(t, strings.TrimSuffix(throughGloas, "GLOAS_FORK_EPOCH: 0\n")+"IZAR_FORK_EPOCH: 5\n")
+	require.ErrorContains(t, err, "IZAR_FORK_EPOCH requires GLOAS_FORK_EPOCH")
+}
+
+func TestCustomConfigOmittedIzarEpochIsUnscheduled(t *testing.T) {
+	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
+	require.Equal(t, HezeVersion, cfg.GetCurrentStateVersion(math.MaxUint64-1))
 }
 
 func TestCustomConfigZeroEpochLength(t *testing.T) {
