@@ -65,6 +65,7 @@ const (
 
 var (
 	errUnknownGroupVersion = errors.New("unknown group ID version")
+	errNoBlobs             = errors.New("block has no blobs")
 
 	receivedCellsCounter   = metrics.GetOrCreateCounter("caplin_partial_columns_received_cells_total")
 	usefulCellsCounter     = metrics.GetOrCreateCounter("caplin_partial_columns_useful_cells_total")
@@ -105,9 +106,11 @@ type exchange struct {
 	received chan cellMessage
 	wake     chan struct{} // there is something in dirty or feedback
 
-	mu             sync.Mutex // not held during calls to pubsub, the assembler or the functions of the config
-	blocks         map[common.Hash]*exchangedBlock
-	dirty          map[columnRef]struct{} // columns to publish
+	// mu is not held during calls to pubsub or the functions of the config. Of the assembler, only addBlock is called
+	// with it.
+	mu             sync.Mutex
+	blocks         map[common.Hash]*exchangedBlock // all of them are under assembly
+	dirty          map[columnRef]struct{}          // columns to publish
 	feedback       []feedback
 	queuedBytes    int // in received
 	queuedMessages map[peer.ID]int
@@ -118,10 +121,9 @@ type exchange struct {
 }
 
 type exchangedBlock struct {
-	slot     uint64
-	version  clparams.StateVersion
-	needed   []uint64
-	complete map[uint64]struct{}
+	slot    uint64
+	version clparams.StateVersion
+	needed  []uint64
 }
 
 type columnRef struct {
@@ -192,12 +194,14 @@ func (x *exchange) start(ps *pubsub.PubSub) {
 
 // addBlock starts to request the columns of a block from the peers. It returns an error if the block is not imported.
 func (x *exchange) addBlock(root common.Hash) error {
-	_, err := x.exchangedBlock(root)
-	return err
+	if _, err := x.exchangedBlock(root); !errors.Is(err, errNoBlobs) {
+		return err
+	}
+	return nil
 }
 
 // addColumn takes a full column that the node validated and stored in another way, so that peers can request its cells.
-// It returns an error if the block is not imported.
+// It returns an error if the block is not imported or has no blobs.
 func (x *exchange) addColumn(sidecar *cltypes.DataColumnSidecar) error {
 	if !x.isRecent(sidecar.Slot) {
 		return nil
@@ -218,16 +222,21 @@ func (x *exchange) exchangedBlock(root common.Hash) (*exchangedBlock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !x.isRecent(info.slot) || !x.assembler.addBlock(info) {
+	if info.commitments.Len() == 0 {
+		return nil, errNoBlobs
+	}
+	if !x.isRecent(info.slot) {
 		return nil, nil
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	b, ok := x.blocks[root]
+	dropped, ok := x.assembler.addBlock(info)
 	if !ok {
-		b = &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed, complete: make(map[uint64]struct{})}
-		x.blocks[root] = b
+		return nil, nil
 	}
+	delete(x.blocks, dropped)
+	b := &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed}
+	x.blocks[root] = b
 	x.markBlock(root, b)
 	return b, nil
 }
@@ -289,25 +298,16 @@ func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
 // mesh. A peer that is not told now can be chosen again at a later heartbeat.
 func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, peers peerStates) {
 	groupID, err := decodeGroupID(id)
-	column, ok := columnOfTopic(topic)
-	if err == nil && ok && x.isComplete(columnRef{root: groupID.BeaconBlockRoot, column: column}) {
-		x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
-		return
+	index, ok := columnOfTopic(topic)
+	if err == nil && ok {
+		if column, ok := x.assembler.snapshot(groupID.BeaconBlockRoot, index); ok && column.missing == 0 {
+			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: index})
+			return
+		}
 	}
 	for _, id := range gossipPeers {
 		delete(peers, id)
 	}
-}
-
-func (x *exchange) isComplete(ref columnRef) bool {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	b, ok := x.blocks[ref.root]
-	if !ok {
-		return false
-	}
-	_, ok = b.complete[ref.column]
-	return ok
 }
 
 // enqueue returns false if the message is too large or the queue is full.
@@ -486,15 +486,11 @@ func (x *exchange) refresh() {
 func (x *exchange) publish(ref columnRef) error {
 	column, ok := x.assembler.snapshot(ref.root, ref.column)
 	if !ok {
-		x.forget(ref.root)
-		return nil
+		return nil // the block was dropped in the meantime
 	}
 	topic, ok := x.config.topic(column.slot, column.index)
 	if !ok {
 		return nil
-	}
-	if column.missing == 0 {
-		x.setComplete(ref)
 	}
 	have := column.have()
 	metadata, err := encodeMetadata(column.version, have)
@@ -503,7 +499,6 @@ func (x *exchange) publish(ref columnRef) error {
 	}
 	return x.publishPartial(topic, encodeGroupID(column.root, column.slot), func(peers peerStates, requestsPartial func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
 		return func(yield func(peer.ID, partialmessages.PublishAction) bool) {
-			now := time.Now()
 			encoded := make(map[string][]byte)
 			for id := range peers {
 				p := x.peerState(peers, id)
@@ -524,7 +519,7 @@ func (x *exchange) publish(ref columnRef) error {
 						encoded[string(cells)] = message
 					}
 					action.EncodedPartialMessage = message
-				case !p.needsMetadata(column, have, now):
+				case !p.needsMetadata(column, have, time.Now()):
 					continue
 				}
 				x.queued = false
@@ -532,26 +527,12 @@ func (x *exchange) publish(ref columnRef) error {
 					return
 				}
 				if x.queued { // otherwise the outbound queue was full, and the next refresh tries again
-					p.delivered(have, cells, now)
+					p.delivered(have, cells, time.Now())
 					sentCellsCounter.AddInt(int(cells.Count()))
 				}
 			}
 		}
 	})
-}
-
-func (x *exchange) forget(root common.Hash) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	delete(x.blocks, root)
-}
-
-func (x *exchange) setComplete(ref columnRef) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if b, ok := x.blocks[ref.root]; ok {
-		b.complete[ref.column] = struct{}{}
-	}
 }
 
 func encodeGroupID(root common.Hash, slot uint64) []byte {

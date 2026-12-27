@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -548,8 +549,9 @@ func TestExchangeGossipsCompleteColumns(t *testing.T) {
 		for _, column := range []uint64{1, 2} {
 			a.run(func() { a.ext.EmitGossip(testTopic(column), []peer.ID{"b"}) })
 		}
+		synctest.Wait()
+		require.Equal(t, bits(3, 0, 1, 2), a.state(1, "b").told, "without waiting for a refresh")
 		wait(refreshInterval)
-		require.Equal(t, bits(3, 0, 1, 2), a.state(1, "b").told)
 		require.Nil(t, a.state(2, "b"), "an incomplete column is not announced")
 	})
 }
@@ -682,17 +684,42 @@ func TestExchangeForgetsOldBlocks(t *testing.T) {
 	})
 }
 
-func TestExchangeForgetsBlocksOfAssembler(t *testing.T) {
+func TestExchangeTracksBlocksOfAssembler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1, 2)
+		roots := []common.Hash{testRoot}
+		for i := range byte(maxBlocks) {
+			roots = append(roots, common.Hash{i + 2})
+			a.imported[roots[i+1]] = testBlock(roots[i+1], testSlot, testBlobs, 1, 2)
+		}
+		// Blocks are dropped and added again while the publisher handles their columns.
+		for range 50 {
+			var adding sync.WaitGroup
+			for i := range roots {
+				adding.Go(func() {
+					for j := range 20 {
+						if err := a.addBlock(roots[(i+j)%len(roots)]); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+			adding.Wait()
+			synctest.Wait()
+			require.Len(t, a.blocks, maxBlocks)
+			require.ElementsMatch(t, slices.Collect(maps.Keys(a.assembler.blocks)), slices.Collect(maps.Keys(a.blocks)))
+		}
+	})
+}
+
+func TestExchangeWithoutBlobs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1)
+		a.imported[testRoot] = testBlock(testRoot, testSlot, 0, 1)
 		require.NoError(t, a.addBlock(testRoot))
-		for i := range byte(maxBlocks) {
-			root := common.Hash{i + 2}
-			a.imported[root] = testBlock(root, testSlot, testBlobs, 1)
-			require.NoError(t, a.addBlock(root))
-		}
-		wait(refreshInterval)
-		require.Len(t, a.blocks, maxBlocks)
+		require.ErrorIs(t, a.addColumn(testColumn(1)), errNoBlobs)
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, testCell(1, 0))))
+		require.Equal(t, []string{"b 1 invalid"}, a.feedback)
 	})
 }
 

@@ -186,16 +186,17 @@ func maxVerifyCalls(cores int) int {
 }
 
 // addBlock starts the assembly of the block's columns. If there are too many blocks, it drops the oldest one, which can
-// be the new block itself. It returns false if the block is not under assembly afterwards.
-func (a *assembler) addBlock(info blockInfo) bool {
+// be the new block itself. It returns the root of another block that it dropped, and false if the new block is not under
+// assembly afterwards.
+func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	blobs := info.commitments.Len()
 	if blobs == 0 || len(info.needed) == 0 {
-		return false
+		return common.Hash{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, ok := a.blocks[info.root]; ok {
-		return true
+		return common.Hash{}, true
 	}
 	if len(a.blocks) >= maxBlocks {
 		var oldest *block
@@ -205,11 +206,12 @@ func (a *assembler) addBlock(info blockInfo) bool {
 			}
 		}
 		if info.slot < oldest.slot {
-			return false
+			return common.Hash{}, false
 		}
 		oldest.drop()
 		oldest.clearQueue()
 		delete(a.blocks, oldest.root)
+		dropped = oldest.root
 	}
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
@@ -229,7 +231,7 @@ func (a *assembler) addBlock(info blockInfo) bool {
 		}
 	}
 	a.blocks[info.root] = b
-	return true
+	return dropped, true
 }
 
 // snapshot returns false if the column is not under assembly.
