@@ -92,15 +92,15 @@ func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		return err
 	}
 	if !validateKnown {
-		if f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
+		if !fromBlock && f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
 			return ErrIgnore
 		}
 		// This IGNORE needs no signature check, so a peer can trigger it with any number of slashings: check it under the
 		// read lock. The write-locked path below checks it again.
 		f.mu.RLock()
-		allSeen := f.allAttesterSlashingIndicesSeen(intersection)
+		known := f.attesterSlashingIsKnown(intersection, fromBlock)
 		f.mu.RUnlock()
-		if allSeen {
+		if known {
 			return ErrIgnore
 		}
 	}
@@ -147,11 +147,11 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	// The seen set needs the read lock. The key copy and the domain lookups only read
 	// the head state, so they run after it is released.
 	f.mu.RLock()
-	allSeen := f.allAttesterSlashingIndicesSeen(intersection)
+	known := f.attesterSlashingIsKnown(intersection, fromBlock)
 	f.mu.RUnlock()
 	// An API submission is validated in full even when it is known, so only the gossip
 	// paths ignore a seen slashing before the signature and slashability checks.
-	if allSeen && !validateKnown {
+	if known && !validateKnown {
 		return nil, false, ErrIgnore
 	}
 	if slashing.Attestation_1.Version() >= clparams.IzarVersion {
@@ -187,8 +187,22 @@ func (f *ForkChoiceStore) advanceJustifiedStateForIzar(s *state.CachingBeaconSta
 	return s, nil
 }
 
-// processIzarAttesterSlashing validates against the justified checkpoint state without holding f.mu,
-// advancing justified states to max(cp.Epoch, IzarForkEpoch) before checking XMSS signatures.
+func (f *ForkChoiceStore) izarJustifiedState(slashing *cltypes.AttesterSlashing) (*state.CachingBeaconState, error) {
+	cp := f.justifiedCheckpoint.Load().(solid.Checkpoint)
+	s, err := f.GetOwnedStateAtBlockRoot(cp.Root, nil)
+	if err != nil {
+		if f.syncedDataManager.Syncing() {
+			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
+			return nil, validateAttesterSlashingData(nil, slashing)
+		}
+		return nil, err
+	}
+	if s == nil {
+		return nil, validateAttesterSlashingData(nil, slashing)
+	}
+	return f.advanceJustifiedStateForIzar(s, cp, slashing)
+}
+
 func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) error {
 	var anySlashable bool
 	check := func(s *state.CachingBeaconState) error {
@@ -199,37 +213,55 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		anySlashable, err = anySlashableIndex(s, intersection)
 		return err
 	}
-	if f.forkGraph != nil {
-		cp := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-		s, err := f.GetOwnedStateAtBlockRoot(cp.Root, nil)
-		if err != nil {
-			if f.syncedDataManager.Syncing() {
-				log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
-				return validateAttesterSlashingData(nil, slashing)
-			}
-			return err
-		}
-		if s == nil {
-			return validateAttesterSlashingData(nil, slashing)
-		}
-		s, err = f.advanceJustifiedStateForIzar(s, cp, slashing)
+	var headRoot common.Hash
+	checkHead := func() error {
+		return f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
+			headRoot = root
+			return check(s)
+		})
+	}
+	equivocating := intersection
+	var justifiedErr error
+	useHead := !fromBlock && !f.syncedDataManager.Syncing()
+	if !useHead {
+		s, err := f.izarJustifiedState(slashing)
 		if err != nil {
 			return err
 		}
 		if err := check(s); err != nil {
 			return err
 		}
-	} else if err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, _ common.Hash, _ uint64) error {
-		return check(s)
-	}); err != nil {
-		return err
+	} else {
+		if err := checkHead(); err != nil {
+			return err
+		}
+		s, err := f.izarJustifiedState(slashing)
+		if err != nil {
+			justifiedErr = err
+		} else if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
+			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", err)
+			equivocating = nil
+		}
 	}
 	f.mu.Lock()
+	for useHead && f.syncedDataManager.HeadRoot() != headRoot {
+		f.mu.Unlock()
+		if err := checkHead(); err != nil {
+			return err
+		}
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
-	if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
+	if justifiedErr != nil {
+		if !anySlashable {
+			return ErrNoSlashableValidators
+		}
+		return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, justifiedErr)
+	}
+	if !validateKnown && f.attesterSlashingIsKnown(intersection, fromBlock) {
 		return ErrIgnore
 	}
-	return f.recordAttesterSlashingLocked(slashing, intersection, anySlashable, fromBlock)
+	return f.recordAttesterSlashingLocked(slashing, intersection, equivocating, anySlashable, fromBlock)
 }
 
 // prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or
@@ -393,7 +425,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	if err != nil {
 		return err
 	}
-	return f.recordAttesterSlashingLocked(attesterSlashing, intersection, anySlashable, fromBlock)
+	return f.recordAttesterSlashingLocked(attesterSlashing, intersection, intersection, anySlashable, fromBlock)
 }
 
 func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, error) {
@@ -409,13 +441,13 @@ func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, err
 	return false, nil
 }
 
-func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
+func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection, equivocating []uint64, anySlashed, fromBlock bool) error {
 	// The wall clock can cross the EIP-8560 cutoff during signature verification.
 	if !fromBlock && f.RejectsStandaloneAttesterSlashings() {
 		return ErrAttesterSlashingsDisabled
 	}
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
-	for _, index := range intersection {
+	for _, index := range equivocating {
 		if !f.isUnequivocating(index) {
 			f.setUnequivocating(index)
 		}
@@ -473,6 +505,11 @@ func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool 
 		}
 	}
 	return true
+}
+
+func (f *ForkChoiceStore) attesterSlashingIsKnown(indices []uint64, fromBlock bool) bool {
+	return f.allAttesterSlashingIndicesSeen(indices) &&
+		(!fromBlock || !slices.ContainsFunc(indices, func(index uint64) bool { return !f.isUnequivocating(index) }))
 }
 
 func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {
