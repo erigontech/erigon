@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"math/big"
 	goruntime "runtime"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -67,12 +69,18 @@ func newNestedFrameEnv(tb testing.TB, depth uint16, held int, body ...vm.OpCode)
 }
 
 func (e *nestedFrameEnv) run(tb testing.TB) {
-	snap := e.cfg.State.PushSnapshot()
-	if _, _, _, err := e.env.Call(e.cfg.Origin, e.entry, e.input, mdgas.MdGas{Execution: e.cfg.GasLimit, State: 1 << 20}, e.cfg.Value, false); err != nil {
+	if err := e.call(); err != nil {
 		tb.Fatal(err)
 	}
+}
+
+// call is run for goroutines other than the test's, which must not call tb.Fatal.
+func (e *nestedFrameEnv) call() error {
+	snap := e.cfg.State.PushSnapshot()
+	_, _, _, err := e.env.Call(e.cfg.Origin, e.entry, e.input, mdgas.MdGas{Execution: e.cfg.GasLimit, State: 1 << 20}, e.cfg.Value, false)
 	e.cfg.State.RevertToSnapshot(snap, nil)
 	e.cfg.State.PopSnapshot(snap)
+	return err
 }
 
 func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
@@ -164,4 +172,135 @@ func TestCallerStackItemsSurviveCallee(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
+	for _, tc := range []struct {
+		hook   string
+		create bool
+		static bool
+	}{{"exit", false, false}, {"exit", true, false}, {"gas", true, false}, {"opcode", false, false}, {"opcode", true, false}, {"opcode", false, true}} {
+		t.Run(fmt.Sprintf("%s/create=%v/static=%v", tc.hook, tc.create, tc.static), func(t *testing.T) {
+			armed, lastDepth := true, 0
+			var depths []int
+			boom := func(d, at int) {
+				if armed && d == at {
+					armed = false
+					panic("boom")
+				}
+			}
+			tracer := &tracing.Hooks{
+				OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+					depths, lastDepth = append(depths, d), d
+				},
+			}
+			switch tc.hook {
+			case "exit":
+				tracer.OnExit = func(d int, _ []byte, _ uint64, _ error, _ bool) { boom(d, 2) }
+			case "gas":
+				tracer.OnGasChange = func(_, _ uint64, reason tracing.GasChangeReason) {
+					if reason == tracing.GasChangeCallLeftOverRefunded {
+						boom(lastDepth, 2)
+					}
+				}
+			default:
+				tracer.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, d int, _ error) { boom(d, 3) }
+			}
+			cfg := &Config{EVMConfig: vm.Config{Tracer: tracer}, GasLimit: 5_000_000}
+			setDefaults(cfg)
+			cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+			cfg.State.SetNoConflictDetection()
+			t.Cleanup(cfg.State.Close)
+			addr := func(i int) accounts.Address {
+				return accounts.InternAddress(common.BigToAddress(big.NewInt(int64(0xc000 + i))))
+			}
+			for i := range 4 {
+				p := program.New()
+				switch {
+				case i == 3:
+					p.Op(vm.STOP)
+				case i == 1 && tc.create:
+					p.Push(1).Push(0).Push(0).Op(vm.CREATE, vm.POP, vm.STOP)
+				case i == 1 && tc.static:
+					p.Push(0).Push(0).Push(0).Push(0).Push(addr(i+1).Value()).Op(vm.GAS, vm.STATICCALL, vm.POP, vm.STOP)
+				case i == 0:
+					// The SSTORE fails if the EVM stays read-only after an unwound static call.
+					p.Push(0).Push(0).Push(0).Push(0).Push(0).Push(addr(1).Value()).Op(vm.GAS, vm.CALL, vm.POP).Push(1).Push(1).Op(vm.SSTORE, vm.STOP)
+				default:
+					p.Push(0).Push(0).Push(0).Push(0).Push(0).Push(addr(i+1).Value()).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP)
+				}
+				require.NoError(t, cfg.State.CreateAccount(addr(i), true))
+				require.NoError(t, cfg.State.SetCode(addr(i), p.Bytes(), tracing.CodeChangeUnspecified))
+			}
+			env := NewEnv(cfg)
+			call := func() (rec any) {
+				defer func() { rec = recover() }()
+				_, _, _, err := env.Call(cfg.Origin, addr(0), nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
+				require.NoError(t, err)
+				return nil
+			}
+			snapshot := cfg.State.PushSnapshot()
+			cfg.State.PopSnapshot(snapshot)
+			require.Equal(t, "boom", call(), "the hook's panic reaches the caller")
+			require.Equal(t, snapshot, cfg.State.PushSnapshot(), "the unwound frames popped their snapshots")
+			cfg.State.PopSnapshot(snapshot)
+			depths = nil
+			require.Nil(t, call(), "the EVM runs after a recovered panic")
+			if tc.create {
+				require.Equal(t, []int{0, 1, 2}, depths)
+			} else {
+				require.Equal(t, []int{0, 1, 2, 3}, depths)
+			}
+		})
+	}
+}
+
+func TestEmptyInitCodeTracesNoOpcode(t *testing.T) {
+	for _, op := range []vm.OpCode{vm.CREATE, vm.CREATE2} {
+		t.Run(op.String(), func(t *testing.T) {
+			nested := 0
+			cfg := &Config{ChainConfig: chain.TestChainOsakaConfig, GasLimit: 1_000_000, EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, d int, _ error) {
+					if d > 1 {
+						nested++
+					}
+				},
+			}}}
+			_, st, err := Execute(program.New().Push(0).Push(0).Push(0).Push(0).Op(op, vm.STOP).Bytes(), nil, cfg)
+			require.NoError(t, err)
+			st.Close()
+			require.Zero(t, nested, "opcodes traced in the empty constructor")
+		})
+	}
+}
+
+func TestPanicInExitHookTracesNoFault(t *testing.T) {
+	var faults []string
+	hooks := &tracing.Hooks{
+		OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {},
+		OnFault: func(pc uint64, op byte, _, _ uint64, _ tracing.OpContext, d int, err error) {
+			faults = append(faults, fmt.Sprintf("pc=%d op=%s depth=%d err=%v", pc, vm.OpCode(op), d, err))
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+			if d == 1 {
+				panic("boom")
+			}
+		},
+	}
+	cfg := &Config{EVMConfig: vm.Config{Tracer: hooks}, GasLimit: 1_000_000}
+	setDefaults(cfg)
+	cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+	cfg.State.SetNoConflictDetection()
+	t.Cleanup(cfg.State.Close)
+	callee := accounts.InternAddress(common.HexToAddress("0xc001"))
+	caller := accounts.InternAddress(common.HexToAddress("0xc000"))
+	call := program.New().Push(0).Push(0).Push(0).Push(0).Push(0).Push(callee.Value()).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP).Bytes()
+	for addr, code := range map[accounts.Address][]byte{caller: call, callee: {byte(vm.STOP)}} {
+		require.NoError(t, cfg.State.CreateAccount(addr, true))
+		require.NoError(t, cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	}
+	require.Panics(t, func() {
+		_, _, _, _ = NewEnv(cfg).Call(cfg.Origin, caller, nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
+	})
+	require.Empty(t, faults)
 }
