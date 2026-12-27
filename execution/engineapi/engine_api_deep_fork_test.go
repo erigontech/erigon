@@ -37,6 +37,9 @@ import (
 // A payload whose fork point is below the oldest unwindable block cannot be
 // validated, so newPayload answers ACCEPTED and leaves the canonical chain as is.
 func TestNewPayloadOnForkBelowUnwindableBlock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	ctx := t.Context()
 	genesis, key, err := engineapitester.DefaultEngineApiTesterGenesis()
 	require.NoError(t, err)

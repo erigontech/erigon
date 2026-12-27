@@ -730,18 +730,17 @@ func TestValidateChainUnwindFailureIsError(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[1:]))
+	m.ExecModule.WaitIdle(ctx)
 	insertStatus, err := m.InsertBlocks(ctx, side.Blocks)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
 
-	// The unwind to block 1 waits for read-ahead to stop, which this test holds.
-	resume, err := m.ReadAheader.SuspendWarmup(ctx)
-	require.NoError(t, err)
-	defer resume()
-	validateCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	_, err = m.ValidateChain(validateCtx, side.Blocks[0])
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	tip := chainPack.Blocks[1]
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Delete(kv.ChangeSets3, dbutils.BlockBodyKey(tip.NumberU64(), tip.Hash()))
+	}))
+	_, err = m.ValidateChain(ctx, side.Blocks[0])
+	require.ErrorContains(t, err, fmt.Sprintf("missing diffset for executed block %d", tip.NumberU64()))
 }
 
 // A re-sent side block that already passed validation is answered from the

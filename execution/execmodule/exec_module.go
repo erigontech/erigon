@@ -745,6 +745,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	if err := e.unwindToCommonCanonical(doms, tx, header, ensureReadAheadSuspended); err != nil {
 		doms.Close()
 		if errors.Is(err, stagedsync.ErrTooDeepUnwind) {
+			e.logger.Warn("ethereumExecutionModule.ValidateChain: cannot unwind to the fork point, block not validated", "hash", blockHash, "number", blockNumber, "err", err)
 			return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
 		}
 		return ValidationResult{}, err
