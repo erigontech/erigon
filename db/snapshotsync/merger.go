@@ -110,7 +110,9 @@ func (v *View) missingBodiesForTxIndex(snapDir string, r Range, files map[snapty
 	if !requested || len(bodies) != 0 || len(txs) == 0 || v.s.IndexBuilder(snaptype2.Transactions) != nil {
 		return false
 	}
-	return len(txs) > 1 || txs[0].FilePath() != snaptype2.Transactions.FileInfo(snapDir, r.From(), r.To()).Path
+	path := snaptype2.Transactions.FileInfo(snapDir, r.From(), r.To()).Path
+	return (len(txs) > 1 || txs[0].FilePath() != path) &&
+		v.s.indexedDirtyFilePaths(snaptype2.Enums.Transactions, path, snapDir) == nil
 }
 
 func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range, snapDir string) (out []Range) {
