@@ -36,7 +36,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/spf13/afero"
 )
 
@@ -101,7 +103,7 @@ func TestBlobArchiveStoreCheckReadsTheCountUnderTheCanonicalRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Zero(t, mismatched, "a slot complete under its canonical root must not be reported as a gap")
 }
@@ -121,7 +123,7 @@ func TestBlobArchiveStoreCheckDoesNotDeleteUnlessAsked(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched, "the short slot must still be reported")
 }
@@ -149,7 +151,7 @@ func TestBlobArchiveStoreCheckFailsWhenASlotHasNoCanonicalRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.Error(t, err, "an unresolvable slot must not let the audit report success")
 	require.Equal(t, uint64(1), unresolved, "the slot must be counted as unchecked")
 	require.Zero(t, mismatched, "an unchecked slot is not a mismatch")
@@ -174,7 +176,7 @@ func TestBlobArchiveStoreCheckFailsWhenAGloasPayloadIsUnresolved(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.Error(t, err)
 	require.Zero(t, mismatched)
 	require.Equal(t, uint64(1), unresolved)
@@ -242,7 +244,7 @@ func TestBlobArchiveStoreCheckFlagsCountEqualSlotsWithNoFiles(t *testing.T) {
 	defer tx.Rollback()
 
 	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader,
-		blob_storage.NewBlobStore(db, fs), slot, slot, false)
+		blob_storage.NewBlobStore(db, fs), blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Zero(t, unresolved)
 	require.Equal(t, uint64(1), mismatched, "a count-equal slot with no files must not pass the audit")
@@ -262,7 +264,7 @@ func TestBlobArchiveStoreCheckDeletesWhenAsked(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, true)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched)
 }
@@ -282,7 +284,7 @@ func TestBlobArchiveStoreCheckPropagatesDeleteFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	_, _, err = checkBlobStore(t.Context(), tx, reader, storage, slot, slot, true)
+	_, _, err = checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, true)
 	require.ErrorIs(t, err, wantErr, "a failed delete must not be swallowed")
 }
 
@@ -315,17 +317,51 @@ func TestBlobArchiveStoreCheckScansEverySlotOfTheRange(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			reader := &slotRecorder{}
-			_, _, err := checkBlobStore(t.Context(), tx, reader, nil, tc.from, tc.floor, false)
+			_, _, err := checkBlobStore(t.Context(), tx, reader, nil, blobSlotRanges{{tc.floor, tc.from}}, false)
 			require.NoError(t, err)
 			require.Equal(t, tc.read, reader.read)
 		})
 	}
 }
 
-// Below the frozen blob frontier the store holds nothing by design, so the scan stops there.
+func TestBlobArchiveStoreCheckRemovesOnlyTheMismatchBeforeTheFirstSegment(t *testing.T) {
+	f, hot, frozen := newStoreBoundary(t)
+	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.TruncateCanonicalChain(tx, f.to)
+	}))
+	db.Close()
+	fill := BlobArchiveStoreFill{}
+	store, closeStore, err := fill.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	for _, root := range []common.Hash{hot, frozen} {
+		require.NoError(t, store.WriteBlobSidecars(t.Context(), root, f.sidecars[root][:1]))
+	}
+	closeStore()
+
+	cmd := BlobArchiveStoreCheck{
+		chainCfg:         chainCfg{Chain: networkname.Mainnet},
+		outputFolder:     outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:         f.to,
+		RemoveMismatched: true,
+	}
+	require.ErrorContains(t, cmd.Run(t.Context()), "1 slots could not be checked")
+	store, closeStore, err = fill.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	defer closeStore()
+	count, err := store.KzgCommitmentsCount(t.Context(), hot)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	count, err = store.KzgCommitmentsCount(t.Context(), frozen)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+}
+
 func TestStoreCheckFloorIsTheFrozenBlobFrontier(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	deneb := cfg.DenebForkEpoch * cfg.SlotsPerEpoch
-	require.Equal(t, deneb, storeCheckFloor(cfg, 0))
-	require.Equal(t, deneb+1000, storeCheckFloor(cfg, deneb+1000))
+	segments := []*snapshotsync.VisibleSegment{{Range: snapshotsync.NewRange(deneb, deneb+1000)}}
+	require.Equal(t, deneb, storeCheckRanges(cfg, nil, deneb+1000)[0].first)
+	require.Equal(t, deneb+1000, storeCheckRanges(cfg, segments, deneb+1000)[0].first)
 }

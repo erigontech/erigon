@@ -620,9 +620,6 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	var scanning bool
 	for currentSlot >= targetSlot {
 		b.warnBackfillIncomplete()
-		if currentSlot, scanning = b.skipBlobSegments(currentSlot, targetSlot); !scanning {
-			break
-		}
 		if !b.syncedChecker.Synced() {
 			if err := common.Sleep(b.ctx, 5*time.Second); err != nil {
 				return nil
@@ -637,9 +634,9 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 				return nil
 			}
 			retryPending = false
-			if currentSlot, scanning = b.skipBlobSegments(currentSlot, targetSlot); !scanning {
-				break
-			}
+		}
+		if currentSlot, scanning = b.skipBlobSegments(currentSlot, targetSlot); !scanning {
+			break
 		}
 		// Admit a lagging head into the loop so retries can advance, but do not
 		// recreate non-archive work that has already left the blob-serving range.

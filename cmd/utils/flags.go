@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -1930,11 +1932,16 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
 		archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+		archiveFromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
+		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
+		if archiveFromSlot > maxStart {
+			Fatalf("Option --%s must be at most %d to fit a full blob segment", CaplinArchiveBlobsFromSlotFlag.Name, maxStart)
+		}
 		archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
 		cfg.CaplinConfig.Retention = clparams.CaplinRetention{
 			Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
 			States:   archiveStates,
-			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: archiveFromSlot},
 		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {

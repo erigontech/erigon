@@ -631,11 +631,13 @@ func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig
 	// Both frontiers are exclusive segment ends: BlocksAvailable is the last frozen slot and
 	// would hold every blob segment back by one block segment.
 	frozenBlobs, frozenBlocks := sn.FrozenBlobs(), sn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum())
-	minimumBlobsProgress := ((cfg.DenebForkEpoch * cfg.SlotsPerEpoch) / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-	from = max(frozenBlobs, minimumBlobsProgress)
+	deneb := cfg.DenebForkEpoch * cfg.SlotsPerEpoch
+	from = max(frozenBlobs, deneb/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
 	checkFrom = from
 	if frozenBlobs == 0 && archiveFromSlot > 0 {
-		from = max(from, snaptype.RoundUpToCaplinMergeLimit(archiveFromSlot))
+		if archiveFromSlot > deneb {
+			from = snaptype.RoundUpToCaplinMergeLimit(archiveFromSlot)
+		}
 		checkFrom = floor
 	}
 	if frozenBlocks < from+snaptype.CaplinMergeLimit {

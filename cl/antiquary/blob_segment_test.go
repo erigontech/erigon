@@ -127,6 +127,23 @@ func TestNextBlobSegment(t *testing.T) {
 	}
 }
 
+func TestNextBlobSegmentKeepsTheDenebSegment(t *testing.T) {
+	cfg := &clparams.BeaconChainConfig{DenebForkEpoch: 412, SlotsPerEpoch: 32}
+	for _, tc := range []struct{ start, from, check uint64 }{
+		{0, 10_000, 10_000},
+		{10_005, 10_000, 13_184},
+		{13_184, 10_000, 13_184},
+		{13_185, 20_000, 13_184},
+	} {
+		t.Run(fmt.Sprint(tc.start), func(t *testing.T) {
+			from, check, _, _, ok := nextBlobSegment(frozenSegments{blocksTo: 30_000}, cfg, tc.start, 13_184)
+			require.True(t, ok)
+			require.Equal(t, tc.from, from)
+			require.Equal(t, tc.check, check)
+		})
+	}
+}
+
 // Compression parallelism must follow the backlog, not the one segment dumped from it: a
 // single segment on its own reads as tip retirement and would compress a catch-up on one worker.
 func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
