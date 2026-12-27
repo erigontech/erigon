@@ -80,6 +80,7 @@ type BeaconSnapshotReader interface {
 	ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error)
 
 	FrozenSlots() uint64
+	IsFrozen(slot uint64) bool
 	// CacheBlockBody caches a recently produced block's execution body so it can
 	// be returned immediately before the EL commits to its database.
 	CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal)
@@ -98,6 +99,13 @@ func NewBeaconSnapshotReader(snapshots *CaplinSnapshots, eth1Getter snapshot_for
 
 func (r *beaconSnapshotReader) FrozenSlots() uint64 {
 	return r.sn.BlocksAvailable()
+}
+
+func (r *beaconSnapshotReader) IsFrozen(slot uint64) bool {
+	view := r.sn.View()
+	defer view.Close()
+	_, frozen := view.BeaconBlocksSegment(slot)
+	return frozen
 }
 
 // BlocksAvailable is the last frozen slot, so 0 is also its value with no snapshots at all,

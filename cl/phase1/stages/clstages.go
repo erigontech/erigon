@@ -639,13 +639,7 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 		log.Warn("Genesis body root mismatch — skipping genesis block write",
 			"computed", fmt.Sprintf("%x", bodyRoot),
 			"expected", fmt.Sprintf("%x", header.BodyRoot))
-		genesisRoot, err := cfg.state.BlockRoot()
-		if err != nil {
-			return fmt.Errorf("failed to compute genesis block root: %w", err)
-		}
-		return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-			return beacon_indicies.WriteHeaderSlot(tx, genesisRoot, header.Slot)
-		})
+		return nil
 	}
 
 	return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {

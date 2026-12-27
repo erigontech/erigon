@@ -81,6 +81,9 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if block == nil {
+			if slot == nextSlot && c.beaconDB.IsFrozen(slot) {
+				nextSlot++
+			}
 			continue
 		}
 		if slot > nextSlot {
@@ -129,6 +132,9 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 }
 
 func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (bool, error) {
+	if startSlot >= endSlot {
+		return true, nil
+	}
 	head, _, err := c.forkChoiceReader.GetHeadNode()
 	if err != nil {
 		return false, err

@@ -1524,6 +1524,21 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 	}))
 }
 
+func TestIsFrozenCoversTheSlotsOfTheVisibleSegments(t *testing.T) {
+	const from = snaptype.CaplinMergeLimit
+	reader, _ := readerWithBeaconSegment(t, from)
+
+	for slot, want := range map[uint64]bool{
+		0:                                    false,
+		from - 1:                             false,
+		from:                                 true,
+		from + snaptype.CaplinMergeLimit - 1: true,
+		from + snaptype.CaplinMergeLimit:     false,
+	} {
+		require.Equal(t, want, reader.IsFrozen(slot), "slot %d", slot)
+	}
+}
+
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())

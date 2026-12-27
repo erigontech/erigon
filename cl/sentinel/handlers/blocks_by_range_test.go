@@ -360,6 +360,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		name            string
 		blockSlots      []uint64
 		anchorSlot      *uint64
+		frozenFrom      uint64
+		frozenTo        uint64
+		notIndexed      bool
 		headChainSlots  []uint64
 		missingBodies   []uint64
 		start           uint64
@@ -395,6 +398,13 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
 		{name: "empty range after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 1},
 		{name: "range crosses an anchor that is not held", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "empty slot after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
+		{name: "range starts after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, start: 102, count: 2, wantUnavailable: true},
+		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
+		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
+		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, notIndexed: true, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
+		{name: "empty slots across the last snapshot", frozenTo: 106, blockSlots: slots, start: 104, count: 7, want: []uint64{110}},
+		{name: "range after the last snapshot that is not indexed", frozenTo: 106, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
 		{name: "after a genesis head", headChainSlots: []uint64{0}, start: 1, count: 5},
@@ -403,6 +413,12 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			_, db := setupStore(t)
 			store := tests.NewMockBlockReader()
 			roots := writeLinkedBlocks(t, store, db, tc.blockSlots...)
+			store.FrozenFrom, store.FrozenTo = tc.frozenFrom, tc.frozenTo
+			if tc.notIndexed {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.TruncateCanonicalChain(tx, 0)
+				}))
+			}
 			if tc.anchorSlot != nil {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 					return beacon_indicies.MarkRootCanonical(tx, *tc.anchorSlot, common.Hash{0x99})
