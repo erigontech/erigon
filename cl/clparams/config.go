@@ -1422,6 +1422,12 @@ func mainnetConfig() BeaconChainConfig {
 	return cfg
 }
 
+const (
+	maxSecondsPerSlot  = 3600
+	maxEpochsPerTimer  = 100
+	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / maxEpochsPerTimer
+)
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
 	b, err := os.ReadFile(configFile) // just pass the file name
@@ -1432,13 +1438,17 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	// Detect PRESET_BASE to use the correct base config.
 	// The minimal preset has different SSZ vector sizes, committee sizes, etc.
 	var presetProbe struct {
-		PresetBase string `yaml:"PRESET_BASE"`
+		PresetBase     string  `yaml:"PRESET_BASE"`
+		SlotDurationMs *uint64 `yaml:"SLOT_DURATION_MS"`
 	}
 	if err := yaml.Unmarshal(b, &presetProbe); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	if presetProbe.PresetBase == "minimal" {
 		ApplyMinimalPreset(beaconCfg)
+	}
+	if presetProbe.SlotDurationMs != nil {
+		beaconCfg.SecondsPerSlot = *presetProbe.SlotDurationMs / 1000
 	}
 
 	// setup beacon chain config
@@ -1456,6 +1466,12 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	var rawCfg map[string]any
 	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS"} {
+		value, ok := rawCfg[key]
+		if _, isFloat := value.(float64); isFloat || ok && value == nil {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
+		}
 	}
 	forkEpochs := []struct {
 		key     string
@@ -1475,6 +1491,12 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	if beaconCfg.SlotsPerEpoch == 0 {
 		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
+	}
+	if maxSeconds := min(maxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("a slot has %d seconds, want 1 to %d", beaconCfg.SecondsPerSlot, maxSeconds)
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, but a slot has %d whole seconds", *ms, beaconCfg.SecondsPerSlot)
 	}
 	type versionUse struct {
 		key   string

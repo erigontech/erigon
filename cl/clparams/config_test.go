@@ -96,6 +96,47 @@ func TestAttestationDueMs(t *testing.T) {
 	}
 }
 
+func TestCustomConfigReadsSlotDuration(t *testing.T) {
+	for _, test := range []struct {
+		name, yaml string
+		want       uint64
+		wantErr    string
+	}{
+		{name: "mainnet default", yaml: "PRESET_BASE: mainnet\n", want: 12},
+		{name: "minimal default", yaml: "PRESET_BASE: minimal\n", want: 6},
+		{name: "mainnet milliseconds", yaml: "PRESET_BASE: mainnet\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "minimal milliseconds", yaml: "PRESET_BASE: minimal\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "seconds", yaml: "SECONDS_PER_SLOT: 4\n", want: 4},
+		{name: "equal keys", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "different keys", yaml: "SECONDS_PER_SLOT: 12\nSLOT_DURATION_MS: 4000\n", wantErr: "SLOT_DURATION_MS is 4000, but a slot has 12 whole seconds"},
+		{name: "part of a second", yaml: "SLOT_DURATION_MS: 4500\n", wantErr: "SLOT_DURATION_MS is 4500, but a slot has 4 whole seconds"},
+		{name: "zero milliseconds", yaml: "SLOT_DURATION_MS: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600"},
+		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600"},
+		{name: "fraction of a millisecond", yaml: "SLOT_DURATION_MS: 4000.5\n", wantErr: "SLOT_DURATION_MS must be an integer"},
+		{name: "fraction below the float precision", yaml: "SLOT_DURATION_MS: 4000.0000000000001\n", wantErr: "SLOT_DURATION_MS must be an integer"},
+		{name: "fraction of a second", yaml: "SECONDS_PER_SLOT: 4.5\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
+		{name: "fraction of a second with equal milliseconds", yaml: "SECONDS_PER_SLOT: 4.5\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
+		{name: "blank milliseconds", yaml: "SLOT_DURATION_MS:\n", wantErr: "SLOT_DURATION_MS must be an integer"},
+		{name: "null milliseconds", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: null\n", wantErr: "SLOT_DURATION_MS must be an integer"},
+		{name: "blank seconds", yaml: "SECONDS_PER_SLOT:\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
+		{name: "longest slot", yaml: "SLOT_DURATION_MS: 3600000\n", want: 3600},
+		{name: "too many milliseconds", yaml: "SLOT_DURATION_MS: 3601000\n", wantErr: "a slot has 3601 seconds, want 1 to 3600"},
+		{name: "too many seconds", yaml: "SECONDS_PER_SLOT: 3601\n", wantErr: "a slot has 3601 seconds, want 1 to 3600"},
+		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814"},
+		{name: "seconds that wrap to the milliseconds", yaml: "SECONDS_PER_SLOT: 2305843009213693956\nSLOT_DURATION_MS: 4000\n", wantErr: "a slot has 2305843009213693956 seconds, want 1 to 3600"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, err := loadConfigString(t, test.yaml)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, cfg.SecondsPerSlot)
+		})
+	}
+}
+
 func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte("MAX_PAYLOAD_SIZE: 20971520\n"), 0o644))
