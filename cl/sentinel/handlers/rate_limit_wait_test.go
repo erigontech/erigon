@@ -73,7 +73,7 @@ func (d beginHookDB) BeginRo(ctx context.Context) (kv.Tx, error) {
 }
 
 func TestRateLimitedResponseStartsItsBudgetAfterTheWait(t *testing.T) {
-	const wait = 4 * time.Second
+	const wait = 3 * time.Second
 	f := newSlowLinkFixture(t)
 	f.tokens, f.refill = 1, (slowLinkChunks-1)/wait.Seconds()
 	db := f.handlers.indiciesDB
@@ -130,7 +130,7 @@ func TestRateLimitedResponseIsCutToOneItemAfterTheLongestWait(t *testing.T) {
 				elapsed := f.serve(t, tc, stream)
 
 				require.Equal(t, full.response.Bytes()[:ends[0]], stream.response.Bytes())
-				require.Equal(t, 4500*time.Millisecond, elapsed)
+				require.Equal(t, 4*time.Second, elapsed)
 				require.True(t, stream.closed)
 				require.False(t, stream.reset)
 			})
@@ -180,7 +180,7 @@ func TestRateLimitedColumnScanTime(t *testing.T) {
 		scanned time.Duration
 	}{
 		{"paid", 255.0 / 2, 2 * time.Second, 5100 * time.Millisecond},
-		{"not paid", 0.1, 4500 * time.Millisecond, 600 * time.Millisecond},
+		{"not paid", 0.1, 4 * time.Second, 1200 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newColumnHandlerFixture(t, 0, 128)
@@ -222,7 +222,7 @@ func TestRateLimitedColumnResponseDoesNotLookUpRootsAfterTheLimit(t *testing.T) 
 }
 
 func TestRateLimitedColumnResponsesStartTheBudgetAfterTheWait(t *testing.T) {
-	const wait = 4 * time.Second
+	const wait = 3 * time.Second
 	for _, tc := range []struct {
 		name          string
 		protocol      string
@@ -386,7 +386,7 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 			return nil
 		})(stream)
 
-		require.Equal(t, 4500*time.Millisecond, servedAfter)
+		require.Equal(t, 4*time.Second, servedAfter)
 		require.Equal(t, []int{0, 0}, stream.deadlineAfterBytes, "the stream deadline must be renewed after the wait")
 		require.Zero(t, stream.written)
 		require.True(t, stream.closed)

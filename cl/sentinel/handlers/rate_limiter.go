@@ -108,7 +108,7 @@ type protocolRateConfig struct {
 
 const maxConcurrentRequestsPerProtocol = 2
 
-const maxRateLimitWait = 4500 * time.Millisecond
+const maxRateLimitWait = 4 * time.Second
 
 // cleanupInterval is how often the background goroutine sweeps stale entries.
 const cleanupInterval = 5 * time.Minute
