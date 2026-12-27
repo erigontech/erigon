@@ -372,13 +372,14 @@ func TestRebuiltEnvelopeResponses(t *testing.T) {
 		prepareTime time.Duration
 		rebuildTime time.Duration
 		chunkTime   time.Duration
+		prepared    int
 		rebuilt     int
 		served      int
 	}{
-		{"outlive the stream deadline", 0, 0, 3 * time.Second, slowLinkChunks, slowLinkChunks},
-		{"start no rebuild once the budget is spent", 0, 0, 9 * time.Second, 4, 4},
-		{"start no rebuild after a preparation spends the budget", 800 * time.Millisecond, 0, 9 * time.Second, 3, 3},
-		{"start no chunk after a rebuild spends the budget", 0, 800 * time.Millisecond, 9 * time.Second, 4, 3},
+		{"outlive the stream deadline", 0, 0, 3 * time.Second, slowLinkChunks, slowLinkChunks, slowLinkChunks},
+		{"start no preparation once the budget is spent", 0, 0, 9 * time.Second, 4, 4, 4},
+		{"start no rebuild after a preparation spends the budget", 800 * time.Millisecond, 0, 9 * time.Second, 4, 3, 3},
+		{"start no chunk after a rebuild spends the budget", 0, 800 * time.Millisecond, 9 * time.Second, 4, 4, 3},
 	} {
 		for _, tc := range f.envelopeCases() {
 			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
@@ -392,6 +393,7 @@ func TestRebuiltEnvelopeResponses(t *testing.T) {
 
 				f.serve(t, tc, stream)
 
+				require.Len(t, rebuilder.prepared, timing.prepared)
 				require.Len(t, rebuilder.called, timing.rebuilt)
 				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), timing.served)
 				require.Len(t, stream.renewals, timing.served)
