@@ -1107,6 +1107,8 @@ func TestLargeModExpPrefersBigInt(t *testing.T) {
 		{"power-of-two modulus", full(512, 0xff), pow2, false},
 		{"511-byte modulus", full(16, 0x9b), full(511, 0xc5), false},
 		{"15-byte exponent", full(15, 0x9b), full(512, 0xc5), false},
+		{"padded 504-byte modulus", full(16, 0x9b), append(full(8, 0), full(504, 0xc5)...), false},
+		{"padded 15-byte exponent", append([]byte{0}, full(15, 0x9b)...), full(512, 0xc5), false},
 	} {
 		require.Equal(t, tc.want, largeModExpPrefersBigInt(tc.exp, tc.mod), tc.name)
 	}

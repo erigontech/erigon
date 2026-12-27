@@ -803,10 +803,11 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 }
 
 // math/big is faster than evmone on amd64 for large odd moduli with exponents of 16 bytes and more,
-// where its 4-bit window pays off. On arm64 evmone stays faster, and for an even modulus evmone
-// reduces the exponent first, which math/big does not do.
+// where its 4-bit window pays off. On arm64 evmone stays faster. It is also faster for a power-of-two
+// modulus, so even moduli keep evmone.
 func largeModExpPrefersBigInt(exp, mod []byte) bool {
-	return runtime.GOARCH == "amd64" && mod[len(mod)-1]&1 == 1 && len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16
+	return runtime.GOARCH == "amd64" && len(mod) >= 512 && len(exp) >= 16 && mod[len(mod)-1]&1 == 1 &&
+		len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16
 }
 
 func (c *bigModExp) Name() string {
