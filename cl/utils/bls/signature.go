@@ -111,19 +111,24 @@ func (s Signature) Verify(msg []byte, pk PublicKey) bool {
 func decodePublicKeys(publicKeys []PublicKey, encoded [][]byte, indices []int) {
 	// A few workers instead of one goroutine per key: handing out every key from here is slower than no parallelism
 	// when the CPU is busy, because this goroutine then waits for its turn at each key.
-	var decoding sync.WaitGroup
 	workerCount := min(cap(publicKeyDecodeSlots), len(indices))
-	for worker := range workerCount {
-		decoding.Go(func() {
-			for n := worker; n < len(indices); n += workerCount {
-				i := indices[n]
-				publicKeyDecodeSlots <- struct{}{}
-				publicKeys[i], _ = NewPublicKeyFromBytes(encoded[i])
-				<-publicKeyDecodeSlots
-			}
-		})
+	decodeKeys := func(worker int) {
+		for n := worker; n < len(indices); n += workerCount {
+			i := indices[n]
+			publicKeyDecodeSlots <- struct{}{}
+			publicKeys[i], _ = NewPublicKeyFromBytes(encoded[i])
+			<-publicKeyDecodeSlots
+		}
 	}
-	decoding.Wait()
+	if workerCount == 1 {
+		decodeKeys(0)
+	} else {
+		var workers sync.WaitGroup
+		for worker := range workerCount {
+			workers.Go(func() { decodeKeys(worker) })
+		}
+		workers.Wait()
+	}
 }
 
 // VerifyAggregate verify signature against many public keys.
