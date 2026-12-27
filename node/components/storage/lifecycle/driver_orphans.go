@@ -61,36 +61,35 @@ func (d *Driver) reclaimUnusableMembers(logger log.Logger) {
 		return
 	}
 	type member struct {
-		name  string
-		coord snapshot.Coordinate
+		name string
+		set  snapshot.SetKey
 	}
-	primaries := make(map[snapshot.Coordinate]struct{})
+	primaries := make(map[snapshot.SetKey]struct{})
 	var members []member
 
 	view := d.Inv.View()
 	eachEntry(view, func(e *snapshot.FileEntry) {
-		coord, ok := snapshot.CoordinateOf(e.Name)
+		key, ok := snapshot.SetKeyOf(e.Name)
 		if !ok {
 			return
 		}
 		if snapshot.HasAccessors(e.Name) {
-			primaries[coord] = struct{}{}
+			primaries[key] = struct{}{}
 			return
 		}
 		if e.Local {
-			members = append(members, member{name: e.Name, coord: coord})
+			members = append(members, member{name: e.Name, set: key})
 		}
 	})
 	view.Close()
 
 	var unusable []string
 	if len(members) > 0 {
-		// One reading of the snapshot directories for the whole pass: the
-		// question is asked of every member, and the schema-spelled name
-		// cannot answer it, since a file's version prefix is whatever wrote it.
+		// One reading of the snapshot directories for the whole pass, since
+		// the question is asked of every member.
 		onDisk := snapshot.NewAccessorIndex(d.SnapDir)
 		for _, m := range members {
-			if _, expected := primaries[m.coord]; expected {
+			if _, expected := primaries[m.set]; expected {
 				continue
 			}
 			if onDisk.HasPrimary(m.name) {

@@ -327,3 +327,28 @@ func TestSweep_LeavesAMemberWhosePrimaryIsStillExpected(t *testing.T) {
 	require.Empty(t, reclaimed,
 		"the primary of this member's coordinate is declared: the fetch has to complete")
 }
+
+// A secondary accessor names a different thing from the file it indexes, so
+// the member's own coordinate never matches the primary's. The set the member
+// belongs to is SetKeyOf's answer, not CoordinateOf's.
+func TestSweep_LeavesASecondaryAccessorWhosePrimaryIsStillExpected(t *testing.T) {
+	dir := t.TempDir()
+	idx := "v2.0-004261-004262-transactions-to-block.idx"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, idx), []byte{}, 0o644))
+
+	inv := snapshot.NewInventory()
+	_ = inv.AddFile(&snapshot.FileEntry{Name: idx, Local: true})
+	_ = inv.AddFile(&snapshot.FileEntry{
+		Name:  "v1.1-004261-004262-transactions.seg",
+		Local: false,
+	})
+
+	var reclaimed []string
+	d := &Driver{Inv: inv, SnapDir: dir, Reclaim: func(names []string) {
+		reclaimed = append(reclaimed, names...)
+	}}
+	d.Sweep(context.Background(), nil)
+
+	require.Empty(t, reclaimed,
+		"the .seg this index is built from is declared: the fetch has to complete")
+}
