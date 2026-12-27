@@ -349,6 +349,19 @@ func TestPrunedBlockAfterVerifiedFinalizedBlockIsOptimistic(t *testing.T) {
 	requireOptimistic(t, store, true, roots[4])
 }
 
+func TestStoredBlockOutsideForkGraphIsOptimistic(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	storedRoot := common.Hash{0xaf}
+	writeBlockSlots(t, store, map[common.Hash]uint64{storedRoot: anchor.Slot() + 1})
+	requireOptimistic(t, store, true, storedRoot)
+
+	roots := importUnverifiedBlocks(t, store, blocks[:40])
+	store.OnHeadPayloadValidated(roots[39], blocks[39].Block.Body.ExecutionPayload.BlockHash)
+	finalizeAndPrune(t, store, roots[39], roots[39])
+	requireOptimistic(t, store, false, storedRoot)
+}
+
 func TestPrunedBlocksWhenDatabaseHasNoFreeReader(t *testing.T) {
 	for _, verified := range []bool{false, true} {
 		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {

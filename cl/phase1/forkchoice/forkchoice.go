@@ -1905,7 +1905,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if ok && block != nil {
 		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
 	}
-	if root == f.forkGraph.AnchorRoot() || f.forkGraph.LowestAvailableSlot() <= verifiedSlot {
+	if f.db == nil || root == f.forkGraph.AnchorRoot() {
 		return false
 	}
 	var slot *uint64
@@ -1918,7 +1918,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 		return err
 	})
 	if err != nil {
-		return true
+		return f.forkGraph.LowestAvailableSlot() > verifiedSlot
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }
