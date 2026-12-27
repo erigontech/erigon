@@ -12,11 +12,17 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1242,6 +1248,144 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	f.setUnequivocating(16)
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
+}
+
+type izarWeakHeadFixture struct {
+	store                                     *ForkChoiceStore
+	justifiedState                            *checkpointState
+	head, sibling, boosted                    common.Hash
+	headSlotCommittee, justifiedSlotCommittee []uint32
+}
+
+func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture {
+	t.Helper()
+	const validators, balance = 16, uint64(32e9)
+	cfg := newOrbitIzarConfig(1)
+	cfg.SlotsPerEpoch = 4
+	anchorState := state.New(cfg)
+	anchorState.SetVersion(clparams.HezeVersion)
+	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
+	for i := range validators {
+		v := solid.NewValidator()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetEffectiveBalance(balance)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, anchorState.AddValidator(v, balance))
+		registrations.Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i), TargetIndex: uint64(i), SweepThreshold: 8192})
+	}
+	anchorState.SetValidatorPQRegistrations(registrations)
+	anchorState.SetPreviousEpochParticipation(solid.NewParticipationBitList(validators, int(cfg.ValidatorRegistryLimit)))
+	anchorState.SetCurrentEpochParticipation(solid.NewParticipationBitList(validators, int(cfg.ValidatorRegistryLimit)))
+	anchorState.SetInactivityScores(make([]uint64, validators))
+	anchorState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
+	require.NoError(t, anchorState.InitializePtcWindow())
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(anchorState, cfg.SlotsPerEpoch))
+	require.Equal(t, clparams.IzarVersion, anchorState.Version())
+	anchorRoot, err := anchorState.BlockRoot()
+	require.NoError(t, err)
+	justified := solid.Checkpoint{Epoch: 1, Root: anchorRoot}
+	anchorState.SetPreviousJustifiedCheckpoint(justified)
+	anchorState.SetCurrentJustifiedCheckpoint(justified)
+
+	stateAt := func(slot uint64) *state.CachingBeaconState {
+		s, err := anchorState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, transition.DefaultMachine.ProcessSlots(s, slot))
+		return s
+	}
+	slotCommittee := func(s *state.CachingBeaconState, slot uint64) (members []uint32) {
+		for index := range s.CommitteeCount(slot / cfg.SlotsPerEpoch) {
+			committee, err := s.GetBeaconCommitee(slot, index)
+			require.NoError(t, err)
+			members = append(members, committee...)
+		}
+		return members
+	}
+
+	graph := &orbitTestForkGraph{
+		anchorRoot: anchorRoot,
+		anchorSlot: cfg.SlotsPerEpoch,
+		headers:    map[common.Hash]*cltypes.BeaconBlockHeader{anchorRoot: {Slot: cfg.SlotsPerEpoch}},
+		blocks:     map[common.Hash]*cltypes.SignedBeaconBlock{},
+		states:     map[common.Hash]*state.CachingBeaconState{anchorRoot: anchorState},
+		justified:  map[common.Hash]solid.Checkpoint{},
+	}
+	store, err := NewForkChoiceStore(nil, anchorState, nil, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(),
+		synced_data.NewSyncedDataManager(cfg, true), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, justified, store.JustifiedCheckpoint())
+
+	importBlock := func(root, parent, headBefore common.Hash, slot uint64) {
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+		block.Block.Slot, block.Block.ParentRoot, block.Block.ProposerIndex = slot, parent, slot
+		block.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{
+			Message: &cltypes.ExecutionPayloadBid{ParentBlockHash: common.Hash{0xee}, BlockHash: root},
+		}
+		graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: slot, ParentRoot: parent, ProposerIndex: slot}
+		graph.blocks[root], graph.justified[root] = block, justified
+		postState := stateAt(slot)
+		prepared := preparePostState(postState, block.Block)
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		_, err := store.applyBlockImportLocked(block.Block, root, headBefore, store.timeMs.Load(), postState, prepared)
+		require.NoError(t, err)
+	}
+	fixture := &izarWeakHeadFixture{
+		store: store, head: common.Hash{0x0a}, sibling: common.Hash{0x0b}, boosted: common.Hash{0x0c},
+		headSlotCommittee:      slotCommittee(stateAt(headSlot), headSlot),
+		justifiedSlotCommittee: slotCommittee(anchorState, cfg.SlotsPerEpoch+headSlot%cfg.SlotsPerEpoch),
+	}
+	store.OnTick(slotStartTimeMs(store, headSlot) + 1)
+	importBlock(fixture.head, anchorRoot, anchorRoot, headSlot)
+	importBlock(fixture.sibling, anchorRoot, anchorRoot, headSlot)
+	voter := fixture.headSlotCommittee[0]
+	store.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+		Slot: headSlot, BeaconBlockRoot: fixture.sibling, Target: solid.Checkpoint{Epoch: headSlot / cfg.SlotsPerEpoch, Root: anchorRoot},
+	}}, []uint64{uint64(voter)})
+	store.OnTick(slotStartTimeMs(store, headSlot+1) + 1)
+	importBlock(fixture.boosted, fixture.head, fixture.head, headSlot+1)
+	importBlock(common.Hash{0x0d}, anchorRoot, fixture.boosted, headSlot+1)
+	require.Equal(t, fixture.boosted, store.ProposerBoostRoot())
+	fixture.justifiedState, err = store.getCheckpointState(justified)
+	require.NoError(t, err)
+	return fixture
+}
+
+func (x *izarWeakHeadFixture) equivocatorOnlyIn(t *testing.T, committee, other []uint32) uint64 {
+	t.Helper()
+	for _, index := range committee {
+		if index != x.headSlotCommittee[0] && !slices.Contains(other, index) {
+			return uint64(index)
+		}
+	}
+	t.Fatal("the shufflings of the two epochs give the same committee")
+	return 0
+}
+
+func TestIzarProposerBoostUsesTheHeadStateCommittee(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		headSlot uint64
+	}{
+		{name: "head and boosted block in one epoch", headSlot: 9},
+		{name: "boosted block starts the next epoch", headSlot: 11},
+	} {
+		t.Run(test.name+", equivocator in the head slot committee", func(t *testing.T) {
+			x := newIzarWeakHeadFixture(t, test.headSlot)
+			x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.headSlotCommittee, x.justifiedSlotCommittee))
+			head, _, err := x.store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, x.boosted, head, "the head is not weak, so its child keeps the boost")
+		})
+		t.Run(test.name+", equivocator in the committee of the justified epoch only", func(t *testing.T) {
+			x := newIzarWeakHeadFixture(t, test.headSlot)
+			x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
+			head, _, err := x.store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, x.sibling, head, "the head is weak and its proposer equivocated, so its child gets no boost")
+		})
+	}
 }
 
 // runSlotStart runs the slot-start work of currentSlot without advancing the time.
