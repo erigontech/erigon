@@ -311,6 +311,9 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 		return nil, PreValidated, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
+		if s.err == nil && s.transitionErr == nil {
+			f.clearFailedTransition(s.blockRoot, block.Slot)
+		}
 		f.markBelowAnchor(s.blockRoot, block.Slot)
 		return nil, BelowAnchor, nil
 	}

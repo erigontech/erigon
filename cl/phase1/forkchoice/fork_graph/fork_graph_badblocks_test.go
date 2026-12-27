@@ -17,6 +17,7 @@
 package fork_graph
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
@@ -238,36 +239,43 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 }
 
 func TestForkGraphBelowAnchorKeepsOldMarks(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		add  func(*testing.T, *forkGraphDisk, *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
-	}{
-		{"at the anchor slot", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
-			g.anchorSlot = block.Block.Slot
-			return g.AddChainSegment(block, true)
-		}},
-		{"below the pruned boundary", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
-			g.lowestAvailableBlock.Store(block.Block.Slot + 2)
-			return g.AddChainSegment(block, true)
-		}},
-		{"pruned during the transition", func(t *testing.T, g *forkGraphDisk, block *cltypes.SignedBeaconBlock) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
-			seg := beginStartedSegment(t, g, block)
-			seg.Transition()
-			g.lowestAvailableBlock.Store(block.Block.Slot + 2)
-			return g.CommitChainSegment(seg)
-		}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			g, blocks := newLightClientGraph(t)
-			root := common.Hash(mustBlockRoot(t, blocks[0]))
-			g.badBlocks.Store(root, badBlock{slot: slotUnknown, failedTransition: true, payloadInvalidated: true})
+	for _, reason := range []string{"at the anchor slot", "below the pruned boundary", "pruned during a transition", "pruned during a failed transition"} {
+		for _, old := range []badBlock{{slot: slotUnknown, failedTransition: true}, {slot: slotUnknown, payloadInvalidated: true}} {
+			t.Run(fmt.Sprintf("%s, failed %v", reason, old.failedTransition), func(t *testing.T) {
+				g, blocks := newLightClientGraph(t)
+				block := blocks[0]
+				slot := block.Block.Slot
+				if reason == "pruned during a failed transition" {
+					block.Block.ProposerIndex = unknownProposerIndex
+				}
+				root := common.Hash(mustBlockRoot(t, block))
+				g.badBlocks.Store(root, old)
+				want := badBlock{slot: slot, failedTransition: old.failedTransition, payloadInvalidated: old.payloadInvalidated}
 
-			_, result, err := tt.add(t, g, blocks[0])
-			require.NoError(t, err)
-			require.Equal(t, BelowAnchor, result)
-			bad, _ := g.badBlocks.Load(root)
-			require.Equal(t, badBlock{slot: blocks[0].Block.Slot, failedTransition: true, payloadInvalidated: true}, bad)
-		})
+				var result ChainSegmentInsertionResult
+				var err error
+				switch reason {
+				case "at the anchor slot":
+					g.anchorSlot = slot
+					_, result, err = g.AddChainSegment(block, true)
+				case "below the pruned boundary":
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.AddChainSegment(block, true)
+				default:
+					seg := beginStartedSegment(t, g, block)
+					seg.Transition()
+					failed := reason == "pruned during a failed transition"
+					require.Equal(t, failed, seg.transitionErr != nil)
+					want.failedTransition = failed && old.failedTransition
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.CommitChainSegment(seg)
+				}
+				require.NoError(t, err)
+				require.Equal(t, BelowAnchor, result)
+				bad, _ := g.badBlocks.Load(root)
+				require.Equal(t, want, bad)
+			})
+		}
 	}
 }
 
