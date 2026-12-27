@@ -245,6 +245,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"--caplin.columns-keep-slots" + singular,
 			"use --caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000" + columnsCost,
 		},
+		{"--caplin.columns-keep-slots=131072", "--caplin.columns-keep-slots" + singular, "use no new flag"},
 		{"--caplin.columns-keep-slots=1000", "--caplin.columns-keep-slots" + singular, "use no new flag"},
 		{
 			"--caplin.blobs-archive --caplin.columns-keep-slots=200000",
@@ -252,6 +253,11 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"use " + sidecarsAll + columnsBeyondWindow,
 		},
 		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular, "use --caplin.prune.sidecars=131072"},
+		{
+			"--caplin.blobs-immediate-backfill --caplin.custom-config=" + filepath.Join(t.TempDir(), "missing.yaml"),
+			"--caplin.blobs-immediate-backfill" + singular,
+			"use --caplin.prune.sidecars=131072",
+		},
 		{"--caplin.blobs-immediate-backfill=false", "--caplin.blobs-immediate-backfill" + singular + "; use no new flag", ""},
 		{"--caplin.blobs-no-pruning=false", "--caplin.blobs-no-pruning" + singular + "; use no new flag", ""},
 		{"--caplin.columns-keep-slots=0", "--caplin.columns-keep-slots" + singular + "; use no new flag", ""},
@@ -265,6 +271,11 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		{"--caplin.prune.mode=archive --caplin.blobs-no-pruning", withPruneFlags, ""},
 		{"--caplin.prune.sidecars=131072 --caplin.blobs-no-pruning", withPruneFlags + pruningEffect, ""},
 		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + plural, "use " + sidecarsAll},
+		{
+			"--caplin.blobs-archive-from-slot=9000000 --caplin.blobs-no-pruning",
+			"--caplin.blobs-archive-from-slot, --caplin.blobs-no-pruning" + plural,
+			blocksForm + " --caplin.prune.sidecars=from:9000000" + noPruningHasNoForm,
+		},
 		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + "; " + engineAPINoForm, ""},
 		{"--caplin.use-engine-api --caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "; " + engineAPINoForm, engineAPINoForm},
 		{"--caplin.use-engine-api --caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular + "; " + engineAPINoForm, engineAPINoForm},
@@ -317,6 +328,10 @@ func TestCaplinImmediateBackfillWarningUsesTheWindowOfTheChain(t *testing.T) {
 	cfg, _ := parseCaplin(t, chainspec.GnosisChainID, "--caplin.blobs-immediate-backfill")
 	require.Contains(t, cfg.RetentionAdvice, "--caplin.prune.sidecars=262144")
 	require.Equal(t, uint64(262_144), cfg.AdvisedRetention.Sidecars.Distance)
+
+	cfg, _ = parseCaplin(t, 99_999, "--caplin.blobs-immediate-backfill")
+	require.Contains(t, cfg.RetentionAdvice, "--caplin.prune.sidecars=131072")
+	require.Equal(t, uint64(131_072), cfg.AdvisedRetention.Sidecars.Distance)
 }
 
 func TestCaplinColumnWarningWithShorterColumnWindow(t *testing.T) {
