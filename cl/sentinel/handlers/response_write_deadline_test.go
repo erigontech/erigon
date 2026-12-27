@@ -293,35 +293,54 @@ func TestBlockAndEnvelopeResponsesStopBeforeAChunkWhoseDeadlineRenewalFails(t *t
 	}
 }
 
-type slowBlockReader struct {
+type hookedBlockReader struct {
 	*tests.MockBlockReader
-	readTime time.Duration
+	onRead func()
 }
 
-func (r slowBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
-	time.Sleep(r.readTime)
+func (r hookedBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.onRead()
 	return r.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
 }
 
-func (r slowBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	time.Sleep(r.readTime)
+func (r hookedBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	r.onRead()
 	return r.MockBlockReader.ReadBlockByRoot(ctx, tx, root)
 }
 
-func TestBlockResponsesStartNoChunkAfterAReadSpendsTheBudget(t *testing.T) {
+func TestBlockAndEnvelopeResponsesCheckTheBudgetAroundEachRead(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	f.handlers.beaconDB = slowBlockReader{MockBlockReader: f.blocks, readTime: 800 * time.Millisecond}
-	for _, tc := range f.blockCases() {
-		t.Run(tc.name, func(t *testing.T) {
-			stream := &slowLinkStream{chunkTime: 9 * time.Second}
+	for _, timing := range []struct {
+		name     string
+		readTime time.Duration
+		served   int
+	}{
+		{"start no read once the budget is spent", 0, 4},
+		{"start no chunk after a read spends the budget", 800 * time.Millisecond, 3},
+	} {
+		for _, tc := range f.cases() {
+			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
+				reads := 0
+				onRead := func() {
+					reads++
+					time.Sleep(timing.readTime)
+				}
+				f.handlers.beaconDB = hookedBlockReader{MockBlockReader: f.blocks, onRead: onRead}
+				f.fc.ReadEnvelopeFromDiskFunc = func(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+					onRead()
+					return f.envelopes[root], nil
+				}
+				stream := &slowLinkStream{chunkTime: 9 * time.Second}
 
-			f.serve(t, tc, stream)
+				f.serve(t, tc, stream)
 
-			require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 3)
-			require.Len(t, stream.renewals, 3)
-			require.True(t, stream.closed)
-			require.False(t, stream.reset)
-		})
+				require.Equal(t, 4, reads)
+				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), timing.served)
+				require.Len(t, stream.renewals, timing.served)
+				require.True(t, stream.closed)
+				require.False(t, stream.reset)
+			})
+		}
 	}
 }
 

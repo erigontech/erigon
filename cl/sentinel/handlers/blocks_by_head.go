@@ -52,6 +52,9 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 
 	currentRoot := req.BeaconRoot
 	for sent := range count {
+		if c.responseBudgetSpent(start, int(sent)) {
+			break
+		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
 		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 			block, err = nil, nil
