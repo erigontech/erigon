@@ -246,27 +246,12 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	return p.stateGeneration, p.stateBlockHash
 }
 
-// frameVariantPooled requires the pool lock. A transaction with the same
+// frameVariantPooled requires the pool lock. A pooled transaction with the same
 // transaction hash and other proofs makes the arrival a duplicate, whatever its
-// own proofs are, once that transaction is pooled or has passed simulation.
+// own proofs are.
 func (p *TxPool) frameVariantPooled(txn *TxnSlot) bool {
-	txnHash := txn.Txn.Hash()
-	if pooled := p.framesByTxnHash[txnHash]; pooled != nil {
-		return pooled.TxnSlot.IDHash != txn.IDHash
-	}
-	admitted, ok := p.frameAdmissions[txnHash]
-	return ok && admitted != txn.IDHash
-}
-
-// finishFrameAdmissions forgets the simulated frames of a batch that has ended.
-func (p *TxPool) finishFrameAdmissions(txns []txnAdmission) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	for i := range txns {
-		if txn := txns[i].txn; txn.TxType() == FrameTxnType && p.frameAdmissions[txn.Txn.Hash()] == txn.IDHash {
-			delete(p.frameAdmissions, txn.Txn.Hash())
-		}
-	}
+	pooled := p.framesByTxnHash[txn.Txn.Hash()]
+	return pooled != nil && pooled.TxnSlot.IDHash != txn.IDHash
 }
 
 // precheckFrame requires the pool lock.
@@ -402,10 +387,6 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		p.lock.Unlock()
 		return frameValidationResult{}, errFrameStateChanged
 	}
-	if p.frameVariantPooled(txn) {
-		p.lock.Unlock()
-		return frameValidationResult{reason: txpoolcfg.DuplicateHash}, nil
-	}
 	rejection, rejected := p.frameRejections.Get(hash)
 	rejected = rejected && rejection.applies(p, generation)
 	p.lock.Unlock()
@@ -476,12 +457,6 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Paymaster:   signer.Paymaster,
 		}
 	}
-	// Recorded before the gate opens, so that a waiting variant is not simulated.
-	p.lock.Lock()
-	if p.byHash[hash] == nil {
-		p.frameAdmissions[txn.Txn.Hash()] = txn.IDHash
-	}
-	p.lock.Unlock()
 	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
 }
 

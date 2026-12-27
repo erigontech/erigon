@@ -24,6 +24,7 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -275,34 +276,41 @@ func TestFramePoolMovesAStoredRowToItsIDHash(t *testing.T) {
 	}))
 }
 
-func TestFramePoolKeepsAStoredRowItCannotRestore(t *testing.T) {
-	ctx, pool, sender, _ := framePoolVariantEnv(t)
-	frame := framePoolVariant(t, sender, validFrameProof)
-	pool.chainID = *frame.Txn.GetChainID()
-	oldKey := common.Hash{0xde, 0xad}
-	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
-		return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
-	}))
-	writeTestSenderState(t, ctx, pool._chainDB.(kv.TemporalRwDB), log.New(), sender, []byte{0, 0, 0}, 2)
-
-	pool.auths[AuthAndNonce{sender, frame.Nonce}] = map[*metaTxn]struct{}{{}: {}}
+func TestFramePoolKeepsStoredRowsItCannotRestore(t *testing.T) {
+	ctx, pool, _, _ := framePoolVariantEnv(t)
+	var err error
+	pool.discardReasonsLRU, err = simplelru.NewLRU[string, txpoolcfg.DiscardReason](1, nil)
+	require.NoError(t, err)
+	oldKeys := []common.Hash{{0xde, 0xad}, {0xbe, 0xef}}
+	for i, oldKey := range oldKeys {
+		sender := common.Address{byte(i + 1)}
+		frame := framePoolVariant(t, sender, validFrameProof)
+		pool.chainID = *frame.Txn.GetChainID()
+		require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+			return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
+		}))
+		writeTestSenderState(t, ctx, pool._chainDB.(kv.TemporalRwDB), log.New(), sender, []byte{0, 0, 0}, uint64(i+2))
+		pool.auths[AuthAndNonce{sender, frame.Nonce}] = map[*metaTxn]struct{}{{}: {}}
+	}
 
 	require.NoError(t, pool.fromDB(ctx))
 	require.Empty(t, pool.byHash)
-	_, err := pool.flush(ctx)
+	_, err = pool.flush(ctx)
 	require.NoError(t, err)
 
 	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
-		require.NoError(t, err)
-		require.NotNil(t, row)
+		for _, oldKey := range oldKeys {
+			row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
+			require.NoError(t, err)
+			require.NotNil(t, row)
+		}
 		return nil
 	}))
 }
 
 // Both variants pass the first duplicate check before either is pooled.
 func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
-	ctx, pool, sender, simulations := framePoolVariantEnv(t)
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
 	simulate := pool.ethBackend.(*frameValidationFuncBackend).validate
 	variantReason := make(chan txpoolcfg.DiscardReason, 1)
 	variant := framePoolVariant(t, sender, otherValidFrameProof)
@@ -325,18 +333,27 @@ func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
 
 	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
 	require.Equal(t, txpoolcfg.DuplicateHash, <-variantReason)
-	require.Equal(t, 1, *simulations)
-	require.Empty(t, pool.frameAdmissions)
 }
 
-func TestFramePoolDropsAVariantInTheSameBatch(t *testing.T) {
-	ctx, pool, sender, simulations := framePoolVariantEnv(t)
-	var txns TxnSlots
-	txns.Append(framePoolVariant(t, sender, validFrameProof), sender[:], true)
-	txns.Append(framePoolVariant(t, sender, otherValidFrameProof), sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
+func TestFramePoolDeletesAStoredRowItRejects(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	frame := framePoolVariant(t, sender, validFrameProof)
+	pool.chainID = *frame.Txn.GetChainID()
+	pool.blockGasLimit.Store(1)
+	oldKey := common.Hash{0xde, 0xad}
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
+	}))
+
+	require.NoError(t, pool.fromDB(ctx))
+	require.Empty(t, pool.byHash)
+	_, err := pool.flush(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.DuplicateHash}, reasons)
-	require.Equal(t, 1, *simulations)
-	require.Empty(t, pool.frameAdmissions)
+
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
+		require.NoError(t, err)
+		require.Nil(t, row)
+		return nil
+	}))
 }

@@ -147,7 +147,6 @@ type TxPool struct {
 	unprocessedRemoteAuths  int
 	byHash                  map[string]*metaTxn                             // All pooled transactions by IDHash, including parked frames
 	framesByTxnHash         map[common.Hash]*metaTxn                        // Pooled frame transactions by transaction hash, which JSON-RPC uses
-	frameAdmissions         map[common.Hash]common.Hash                     // transaction hash => IDHash of a simulated frame that its batch has not inserted yet
 	discardReasonsLRU       *simplelru.LRU[string, txpoolcfg.DiscardReason] // txn_hash => discard_reason : non-persisted
 	pending                 *PendingPool
 	baseFee                 *SubPool
@@ -267,7 +266,6 @@ func New(
 	res := &TxPool{
 		byHash:                  map[string]*metaTxn{},
 		framesByTxnHash:         map[common.Hash]*metaTxn{},
-		frameAdmissions:         map[common.Hash]common.Hash{},
 		isLocalLRU:              localsHistory,
 		discardReasonsLRU:       discardHistory,
 		all:                     byNonce,
@@ -2426,7 +2424,6 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		var cancel context.CancelFunc
 		simulationCtx, cancel = context.WithTimeout(ctx, frameValidationTimeout)
 		defer cancel()
-		defer p.finishFrameAdmissions(batch.txns)
 	}
 	var frameGeneration uint64
 	needFrameSimulation := batch.hasFrames
@@ -3920,10 +3917,17 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
+	rejected := len(p.deletedTxns)
 	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
+	// A moved row is deleted once its transaction is rejected or pooled. A row
+	// whose restoration is retried at the next start stays where it is.
+	for _, mt := range p.deletedTxns[rejected:] {
+		if key, ok := movedRows[mt.TxnSlot.IDHash]; ok {
+			mt.TxnSlot.IDHash = key
+		}
+	}
 	for idHash, key := range movedRows {
-		// A row whose restoration is retried at the next start stays where it is.
-		if reason, _ := p.discardReasonsLRU.Get(string(idHash[:])); reason != txpoolcfg.ErrGetSenderInfo {
+		if p.byHash[string(idHash[:])] != nil {
 			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: key}, false, 0))
 		}
 	}
