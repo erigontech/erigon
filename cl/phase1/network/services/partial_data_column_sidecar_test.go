@@ -17,6 +17,7 @@
 package services
 
 import (
+	"errors"
 	"math"
 	"sync"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -35,21 +37,21 @@ import (
 
 // partialVerifiers stubs the KZG and signature checks of a partial sidecar and records the calls.
 type partialVerifiers struct {
-	kzgValid   bool
+	kzgErr     error
 	kzgColumns []uint64
 	blsCalls   int
 }
 
 func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
-	v := &partialVerifiers{kzgValid: true}
-	inclusionProof, kzgProofs := verifyPartialDataColumnHeaderInclusionProof, verifyPartialDataColumnSidecarKZGProofs
+	v := &partialVerifiers{}
+	inclusionProof, kzgProofs := verifyPartialDataColumnHeaderInclusionProof, verifyPartialCells
 	t.T().Cleanup(func() {
-		verifyPartialDataColumnHeaderInclusionProof, verifyPartialDataColumnSidecarKZGProofs = inclusionProof, kzgProofs
+		verifyPartialDataColumnHeaderInclusionProof, verifyPartialCells = inclusionProof, kzgProofs
 	})
 	verifyPartialDataColumnHeaderInclusionProof = func(*cltypes.PartialDataColumnHeader) bool { return true }
-	verifyPartialDataColumnSidecarKZGProofs = func(_ *cltypes.PartialDataColumnSidecar, _ *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
-		v.kzgColumns = append(v.kzgColumns, columnIndex)
-		return v.kzgValid
+	verifyPartialCells = func(cells []das.PartialCell, _ *solid.ListSSZ[*cltypes.KZGCommitment]) error {
+		v.kzgColumns = append(v.kzgColumns, cells[0].Column)
+		return v.kzgErr
 	}
 	blsVerify = func(_, _, _ []byte) (bool, error) {
 		v.blsCalls++
@@ -150,12 +152,12 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluKeepsValidHeaderOfR
 
 	t.ErrorIs(validate(0, cells), ErrIgnore)
 
-	verifiers.kzgValid = false
+	verifiers.kzgErr = errors.New("proof verification failed")
 	err := validate(0, withHeader)
 	t.ErrorContains(err, "invalid kzg proofs")
 	t.NotErrorIs(err, ErrIgnore)
 
-	verifiers.kzgValid = true
+	verifiers.kzgErr = nil
 	t.NoError(validate(1, cells))
 	t.ErrorIs(validate(2, createMockPartialSidecar(clparams.ElectraVersion)), ErrIgnore, "the schema of another fork")
 	t.Equal([]uint64{0, 1}, verifiers.kzgColumns)
@@ -214,9 +216,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluHeaderOnlyIgnoresBi
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluConcurrentHeaders() {
 	t.stubPartialVerifiers()
 	blsVerify = func(_, _, _ []byte) (bool, error) { return true, nil }
-	verifyPartialDataColumnSidecarKZGProofs = func(*cltypes.PartialDataColumnSidecar, *solid.ListSSZ[*cltypes.KZGCommitment], uint64) bool {
-		return true
-	}
+	verifyPartialCells = func([]das.PartialCell, *solid.ListSSZ[*cltypes.KZGCommitment]) error { return nil }
 
 	var wg sync.WaitGroup
 	for column := range uint64(8) {
@@ -295,4 +295,37 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluDoesNotKeepHeaderOf
 	err := t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, sidecar)
 	t.ErrorContains(err, "does not match expected proposer")
 	t.NotErrorIs(err, ErrIgnore)
+}
+
+func (t *dataColumnSidecarTestSuite) TestPreparePartial_SparseCells() {
+	t.stubPartialVerifiers()
+	t.activateGloas()
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	bid := t.mockForkChoice.Blocks[testBlockRoot].Block.Body.SignedExecutionPayloadBid.Message
+	bid.BlobKzgCommitments = *solid.NewStaticListSSZ[*cltypes.KZGCommitment](16, 48)
+	for i := range 10 {
+		bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{byte(i)})
+	}
+	sidecar := cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion)
+	sidecar.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b10000100, 0b110}, 10)
+	for i := range 3 {
+		sidecar.PartialColumn.Append(&cltypes.Cell{byte(i)})
+		sidecar.KzgProofs.Append(&cltypes.KZGProof{byte(i)})
+	}
+
+	group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: testBlockRoot, Slot: testSlot}
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	cells, commitments, err := service.preparePartial(t.T().Context(), 7, group, sidecar)
+
+	t.Require().NoError(err)
+	t.Same(&bid.BlobKzgCommitments, commitments)
+	t.Require().Len(cells, 3)
+	for i, blob := range []int{2, 7, 9} {
+		t.Equal(das.PartialCell{
+			Column: 7,
+			Blob:   blob,
+			Cell:   &cltypes.Cell{byte(i)},
+			Proof:  &cltypes.KZGProof{byte(i)},
+		}, cells[i])
+	}
 }
