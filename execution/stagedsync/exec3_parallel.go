@@ -11,6 +11,7 @@ import (
 	"runtime/pprof"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -2489,6 +2490,8 @@ type blockExecutor struct {
 	earlyHeavyDone bool
 	earlyHeavyCnt  int
 	crit           map[int]*critStat
+	rr             map[string]*rrStat
+	rrReason       [8]int
 
 	// coinbase is the block's fee recipient, cached from the first tx result so
 	// dependency-ordered validation can gate coinbase readers.
@@ -2953,6 +2956,9 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
 		be.pool.pe.reruns[rerunInvalid].Add(1)
+		if logNpPhases && pt.result != nil {
+			be.noteRerun(rerunInvalid, tx, target, pt.result.Duration)
+		}
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pool.push(pt)
 		}
@@ -3742,6 +3748,43 @@ func (be *blockExecutor) noteRun(txIndex int, d time.Duration) {
 	be.critMu.Unlock()
 }
 
+type rrStat struct {
+	n  int
+	ns int64
+}
+
+func (be *blockExecutor) toOf(taskIdx int) string {
+	if taskIdx < 0 || taskIdx >= len(be.tasks) {
+		return "none"
+	}
+	tx := be.tasks[taskIdx].Tx()
+	if tx == nil {
+		return "sys"
+	}
+	if to := tx.GetTo(); to != nil {
+		return fmt.Sprintf("%x", to[:4])
+	}
+	return "create"
+}
+
+// noteRerun attributes a void run of task reader to the writer task that voided it.
+func (be *blockExecutor) noteRerun(reason int, reader, writer int, d time.Duration) {
+	k := "w:" + be.toOf(writer) + ">r:" + be.toOf(reader)
+	be.critMu.Lock()
+	if be.rr == nil {
+		be.rr = map[string]*rrStat{}
+	}
+	st := be.rr[k]
+	if st == nil {
+		st = &rrStat{}
+		be.rr[k] = st
+	}
+	st.n++
+	st.ns += d.Nanoseconds()
+	be.rrReason[reason]++
+	be.critMu.Unlock()
+}
+
 func (be *blockExecutor) logCrit(logger log.Logger, blockNum uint64) {
 	be.critMu.Lock()
 	defer be.critMu.Unlock()
@@ -3769,5 +3812,18 @@ func (be *blockExecutor) logCrit(logger log.Logger, blockNum uint64) {
 		"topTx", topIdx, "topRuns", top.runs, "topMs", ms(top.ns), "topLastMs", ms(top.lastNs), "topEndMs", ms(top.lastEnd.Sub(be.execStarted).Nanoseconds()),
 		"lateTx", lateIdx, "lateRuns", late.runs, "lateEndMs", ms(late.lastEnd.Sub(be.execStarted).Nanoseconds()),
 		"rerunTxs", reruns, "rerunMs", ms(rerunNs), "early", be.earlyHeavyCnt)
-	be.crit = nil
+	keys := make([]string, 0, len(be.rr))
+	for k := range be.rr {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return int(be.rr[b].ns - be.rr[a].ns) })
+	var sb strings.Builder
+	for i, k := range keys {
+		if i == 6 {
+			break
+		}
+		fmt.Fprintf(&sb, "%s=%d/%s,", k, be.rr[k].n, ms(be.rr[k].ns))
+	}
+	logger.Info("[np-phase] rr", "blk", blockNum, "abort", be.rrReason[rerunAbort], "sender", be.rrReason[rerunSender], "err", be.rrReason[rerunError], "inv", be.rrReason[rerunPoolInvalid], "applyInv", be.rrReason[rerunInvalid], "top", sb.String())
+	be.crit, be.rr, be.rrReason = nil, nil, [8]int{}
 }

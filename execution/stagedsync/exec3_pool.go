@@ -235,6 +235,9 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
 				p.pe.reruns[rerunPoolInvalid].Add(1)
+				if logNpPhases {
+					be.noteRerun(rerunPoolInvalid, tv.Index, blocker, pt.result.Duration)
+				}
 				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
@@ -297,11 +300,17 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
 		p.pe.reruns[rerunAbort].Add(1)
+		if logNpPhases {
+			be.noteRerun(rerunAbort, tv.Index, be.taskIndexOf(result.Dep), result.Duration)
+		}
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		if logNpPhases {
+			be.noteRerun(rerunSender, tv.Index, tv.Index-1, result.Duration)
+		}
 		if result.Err == nil {
 			return pt.rerunAfter(-1)
 		}
@@ -313,6 +322,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
+		if logNpPhases {
+			be.noteRerun(rerunError, tv.Index, tv.Index-1, result.Duration)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
@@ -322,6 +334,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
+		if logNpPhases {
+			be.noteRerun(rerunPoolInvalid, tv.Index, blocker, result.Duration)
+		}
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target, committed)
