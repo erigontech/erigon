@@ -837,21 +837,29 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	return nil
 }
 
+// jsonPresence is true when the field is in the JSON, even as null. It does not copy the value.
+type jsonPresence bool
+
+func (p *jsonPresence) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
 // rejectFieldsOfOtherBodies rejects the fields of another fork, and the payload field of the other body kind.
 // It checks presence, because a null value would leave a typed field unchanged.
 func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinded bool) error {
 	var body struct {
-		Eth1Data                  json.RawMessage `json:"eth1_data"`
-		Deposits                  json.RawMessage `json:"deposits"`
-		SyncAggregate             json.RawMessage `json:"sync_aggregate"`
-		ExecutionPayload          json.RawMessage `json:"execution_payload"`
-		ExecutionPayloadHeader    json.RawMessage `json:"execution_payload_header"`
-		ExecutionChanges          json.RawMessage `json:"bls_to_execution_changes"`
-		BlobKzgCommitments        json.RawMessage `json:"blob_kzg_commitments"`
-		ExecutionRequests         json.RawMessage `json:"execution_requests"`
-		SignedExecutionPayloadBid json.RawMessage `json:"signed_execution_payload_bid"`
-		PayloadAttestations       json.RawMessage `json:"payload_attestations"`
-		ParentExecutionRequests   json.RawMessage `json:"parent_execution_requests"`
+		Eth1Data                  jsonPresence `json:"eth1_data"`
+		Deposits                  jsonPresence `json:"deposits"`
+		SyncAggregate             jsonPresence `json:"sync_aggregate"`
+		ExecutionPayload          jsonPresence `json:"execution_payload"`
+		ExecutionPayloadHeader    jsonPresence `json:"execution_payload_header"`
+		ExecutionChanges          jsonPresence `json:"bls_to_execution_changes"`
+		BlobKzgCommitments        jsonPresence `json:"blob_kzg_commitments"`
+		ExecutionRequests         jsonPresence `json:"execution_requests"`
+		SignedExecutionPayloadBid jsonPresence `json:"signed_execution_payload_bid"`
+		PayloadAttestations       jsonPresence `json:"payload_attestations"`
+		ParentExecutionRequests   jsonPresence `json:"parent_execution_requests"`
 	}
 	if err := json.Unmarshal(buf, &body); err != nil {
 		return err
@@ -859,9 +867,9 @@ func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinde
 	isHeze, isGloas := version.IsHezeLineage(), version >= clparams.GloasVersion
 	hasPayload := version >= clparams.BellatrixVersion && !isGloas
 	for _, field := range []struct {
-		name   string
-		value  json.RawMessage
-		inBody bool
+		name    string
+		present jsonPresence
+		inBody  bool
 	}{
 		{"eth1_data", body.Eth1Data, !isHeze},
 		{"deposits", body.Deposits, !isHeze},
@@ -875,7 +883,7 @@ func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinde
 		{"payload_attestations", body.PayloadAttestations, isGloas},
 		{"parent_execution_requests", body.ParentExecutionRequests, isGloas},
 	} {
-		if field.value != nil && !field.inBody {
+		if bool(field.present) && !field.inBody {
 			kind := "beacon body"
 			if blinded {
 				kind = "blinded beacon body"
@@ -979,12 +987,16 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	isHeze := b.Version.IsHezeLineage()
-	decoder := json.NewDecoder(bytes.NewReader(buf))
-	if b.Version >= clparams.GloasVersion {
+	var err error
+	if b.Version < clparams.GloasVersion {
+		err = json.Unmarshal(buf, &tmp)
+	} else {
 		// DisallowUnknownFields on the calling decoder has no effect in this method.
+		decoder := json.NewDecoder(bytes.NewReader(buf))
 		decoder.DisallowUnknownFields()
+		err = decoder.Decode(&tmp)
 	}
-	if err := decoder.Decode(&tmp); err != nil {
+	if err != nil {
 		return err
 	}
 	if err := rejectNullBodyFields("beacon body",

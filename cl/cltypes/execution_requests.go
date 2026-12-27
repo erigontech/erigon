@@ -433,13 +433,13 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if !e.isHeze() {
 		// Heze always sends these fields, so an empty or null one also means requests of another fork.
 		var pq struct {
-			Validator json.RawMessage `json:"validator_pq_registrations"`
-			Builder   json.RawMessage `json:"builder_pq_registrations"`
+			Validator jsonPresence `json:"validator_pq_registrations"`
+			Builder   jsonPresence `json:"builder_pq_registrations"`
 		}
 		if err := json.Unmarshal(b, &pq); err != nil {
 			return err
 		}
-		if pq.Validator != nil || pq.Builder != nil {
+		if pq.Validator || pq.Builder {
 			return errors.New("pq registration execution requests before heze")
 		}
 	}
