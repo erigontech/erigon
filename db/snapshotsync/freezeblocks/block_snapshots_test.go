@@ -114,19 +114,28 @@ func createTestBodiesAndTransactions(t *testing.T, d string, start, end uint64, 
 }
 
 func TestMergeHeadersWhenTransactionsAlreadyHaveTheOutputPath(t *testing.T) {
+	mergeHeadersWithMergedTransactions(t, 165_000)
+}
+
+func TestMergeTriesSmallerRangesWhenTheTransactionIndexNeedsBodies(t *testing.T) {
+	mergeHeadersWithMergedTransactions(t, 200_000)
+}
+
+func mergeHeadersWithMergedTransactions(t *testing.T, bodiesTo uint64) {
+	t.Helper()
 	logger := log.New()
 	d := t.TempDir()
 	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
-	createTestSegmentFile(t, 0, 165_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, bodiesTo, snaptype2.Enums.Bodies, d, version.V1_0, logger)
 	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
 	for from := uint64(100_000); from < 200_000; from += 1_000 {
 		createTestHeaderSegment(t, from, from+1_000, d, version.V1_0, logger)
-		if from < 110_000 || from >= 120_000 && from < 165_000 {
+		if from < 110_000 || from >= 120_000 && from < bodiesTo {
 			createTestSegmentFile(t, from, from+1_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
 		}
 	}
 	createTestSegmentFile(t, 110_000, 120_000, snaptype2.Enums.Transactions, d, snaptype2.Transactions.Versions().Current, logger)
-	createTestBodiesAndTransactions(t, d, 165_000, 200_000, logger)
+	createTestBodiesAndTransactions(t, d, bodiesTo, 200_000, logger)
 	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
 	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
 	defer s.Close()
@@ -144,6 +153,44 @@ func TestMergeHeadersWhenTransactionsAlreadyHaveTheOutputPath(t *testing.T) {
 	after, err := os.Stat(path)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(before, after))
+}
+
+func TestMergeIndexesTransactionsWithACoveredBodiesFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 20_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 20_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	txns := signTxns(t, 20)
+	counts := make(map[uint64]uint32)
+	for from := uint64(10_000); from < 20_000; from += 1_000 {
+		base := (from - 10_000) / 1_000 * 2
+		createTestTxnSegment(t, from, from+1_000, d, version.V1_0, base, txns[base:base+2], logger)
+		counts[from] = 2
+	}
+	createTestBodySegment(t, 10_000, 20_000, d, version.V1_0, 0, counts, logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	v := s.View()
+	require.Len(t, v.Bodies(), 1)
+	require.Equal(t, snapshotsync.NewRange(0, 20_000), v.Bodies()[0].Range)
+	v.Close()
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []snapshotsync.Range{snapshotsync.NewRange(10_000, 20_000)}, ranges)
+
+	require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 10_000, 20_000).Path)
+	for _, name := range snaptype2.Transactions.IdxFileNames(10_000, 20_000) {
+		require.FileExists(t, filepath.Join(d, name))
+	}
+	v = s.View()
+	defer v.Close()
+	require.Len(t, v.Txs(), 2)
+	require.True(t, v.Txs()[1].IsIndexed())
 }
 
 func TestMergeContinuesAfterARangeWithoutBodiesForTheTransactionIndex(t *testing.T) {
