@@ -115,10 +115,12 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 	}{{0, 0}, {1, 0}, {3, 2}, {96, 95}, {128, 95}} {
 		t.Run(fmt.Sprint(tc.count), func(t *testing.T) {
 			_, db := setupStore(t)
+			store := tests.NewMockBlockReader()
+			writeLinkedBlocks(t, store, db, 99)
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), rateLimiter: newPeerRateLimiter(), now: time.Now,
+				beaconDB: store, rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: tc.count, Step: 1})
