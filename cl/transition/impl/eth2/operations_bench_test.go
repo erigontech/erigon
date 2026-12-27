@@ -17,6 +17,7 @@
 package eth2
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -197,5 +198,45 @@ func BenchmarkVerifyAttestations(b *testing.B) {
 		valid, err := verifyAttestations(s, list, attestingIndices)
 		require.NoError(b, err)
 		require.True(b, valid)
+	}
+}
+
+// One aggregate that covers every committee of a slot, with a mainnet-sized registry.
+func BenchmarkProcessAttestationAllCommittees(b *testing.B) {
+	cfg := clparams.MainnetBeaconConfig
+	vals := make([]solid.Validator, 1<<20)
+	for i := range vals {
+		vals[i] = solid.NewValidatorFromParameters([48]byte{byte(i), byte(i >> 8), byte(i >> 16)}, common.Hash{}, 32_000_000_000, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	}
+	base := electraStateWith(b, &cfg, vals...)
+	slot := base.Slot() - 1
+	epoch := slot / cfg.SlotsPerEpoch
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	attesters := 0
+	for i := range base.CommitteeCount(epoch) {
+		committee, err := base.GetBeaconCommitee(slot, i)
+		require.NoError(b, err)
+		require.NoError(b, committeeBits.SetBitAt(int(i), true))
+		attesters += len(committee)
+	}
+	aggregationBits := solid.NewBitList(0, attesters+1)
+	bits := bytes.Repeat([]byte{0xff}, attesters/8+1)
+	bits[attesters/8] = 1<<(attesters%8+1) - 1
+	require.NoError(b, aggregationBits.DecodeSSZ(bits, 0))
+	att := &solid.Attestation{
+		AggregationBits: aggregationBits,
+		CommitteeBits:   committeeBits,
+		Data:            &solid.AttestationData{Slot: slot, Target: solid.Checkpoint{Epoch: epoch}},
+	}
+	rewardPerIncrement := base.BaseRewardPerIncrement()
+
+	for b.Loop() {
+		b.StopTimer()
+		s, err := base.Copy()
+		require.NoError(b, err)
+		b.StartTimer()
+		indices, err := (&impl{}).processAttestation(s, att, rewardPerIncrement, slot)
+		require.NoError(b, err)
+		require.Len(b, indices, attesters)
 	}
 }
