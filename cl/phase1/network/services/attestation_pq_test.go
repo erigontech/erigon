@@ -185,8 +185,8 @@ func (g *importedBlocksForkGraph) GetCurrentJustifiedCheckpoint(common.Hash) (so
 }
 
 func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
-	for _, fastConfirmation := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fast confirmation %t", fastConfirmation), func(t *testing.T) {
+	for _, tc := range []struct{ fastConfirmation, inItsSlot bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		t.Run(fmt.Sprintf("fast confirmation %t, arrives in its slot %t", tc.fastConfirmation, tc.inItsSlot), func(t *testing.T) {
 			f := newPQGossipFixture(t)
 			anchor, err := f.headState.Copy()
 			require.NoError(t, err)
@@ -200,11 +200,12 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 			store, err := forkchoice.NewForkChoiceStore(f.clock, anchor, nil, pool.NewOperationsPool(f.cfg), graph, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 			require.NoError(t, err)
 			store.SetSynced(true)
-			if fastConfirmation {
+			if tc.fastConfirmation {
 				store.EnableFastConfirmation(store.FinalizedCheckpoint())
 			}
 
-			store.OnTick(f.cfg.SecondsPerSlot * 1000)
+			nextSlot := 2 * f.cfg.SecondsPerSlot * 1000
+			store.OnTick(nextSlot - 1)
 			var branches []common.Hash
 			for i := range 2 {
 				block := cltypes.NewSignedBeaconBlock(f.cfg, clparams.IzarVersion)
@@ -226,19 +227,27 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 			attester := f.committee[1]
 			sig := f.sign(t, attester, f.signingRoot(t, &data, f.cfg.DomainBeaconAttester))
 			service, _ := f.attestationServiceWith(t, store)
-			service.enableFastConfirmation = fastConfirmation
+			service.enableFastConfirmation = tc.fastConfirmation
 			subnet := uint64(0)
 
-			store.OnTick(2 * f.cfg.SecondsPerSlot * 1000)
-			head, _, err := store.GetHead(nil)
-			require.NoError(t, err)
-			require.Equal(t, winsTie, head)
+			requireHead := func(want common.Hash) {
+				t.Helper()
+				head, _, err := store.GetHead(nil)
+				require.NoError(t, err)
+				require.Equal(t, want, head)
+			}
+			if !tc.inItsSlot {
+				store.OnTick(nextSlot)
+			}
+			requireHead(winsTie)
 			require.NoError(t, service.ProcessMessage(t.Context(), &subnet, &AttestationForGossip{
 				SingleAttestation: &solid.SingleAttestation{AttesterIndex: attester, Data: &data, XMSSSignature: sig[:]}, ImmediateProcess: true,
 			}))
-			head, _, err = store.GetHead(nil)
-			require.NoError(t, err)
-			require.Equal(t, voted, head)
+			if tc.inItsSlot {
+				requireHead(winsTie)
+				store.OnTick(nextSlot)
+			}
+			requireHead(voted)
 		})
 	}
 }
