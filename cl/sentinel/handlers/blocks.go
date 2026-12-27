@@ -25,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -33,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/order"
 )
 
 const (
@@ -116,10 +114,10 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		nextSlot = slot + 1
 	}
 
-	if written > 0 || endSlot == req.StartSlot {
+	if written > 0 || req.Count == 0 {
 		return nil
 	}
-	if !blockNotHeld {
+	if !blockNotHeld && req.StartSlot > 0 {
 		if empty, err := c.rangeIsEmpty(tx, nextSlot, endSlot); err != nil || empty {
 			return err
 		}
@@ -134,9 +132,12 @@ func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (b
 	if startSlot >= endSlot {
 		return true, nil
 	}
-	head, _, err := c.forkChoiceReader.GetHeadNode()
+	head, headSlot, err := c.forkChoiceReader.GetHeadNode()
 	if err != nil {
 		return false, err
+	}
+	if headSlot < startSlot {
+		return true, nil
 	}
 	if last, ok := c.forkChoiceReader.GetHeader(c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root); ok {
 		return last.Slot < startSlot, nil
@@ -157,16 +158,8 @@ func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (b
 }
 
 func isLastRootBefore(tx kv.Tx, blockRoot common.Hash, slot uint64) (bool, error) {
-	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot-1), nil, order.Desc, 1)
-	if err != nil {
-		return false, err
-	}
-	defer roots.Close()
-	if !roots.HasNext() {
-		return false, nil
-	}
-	_, lastRoot, err := roots.Next()
-	return common.BytesToHash(lastRoot) == blockRoot, err
+	lastRoot, err := beacon_indicies.ReadLastCanonicalBlockRootBefore(tx, slot)
+	return lastRoot != (common.Hash{}) && lastRoot == blockRoot, err
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
