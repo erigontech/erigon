@@ -1151,12 +1151,12 @@ func TestMaxRequestPayloadsFallback(t *testing.T) {
 	require.ErrorContains(t, err, "17")
 }
 
-func pqBlockClient(t *testing.T) *BeaconRpcP2P {
+func blockForksClient(t *testing.T) *BeaconRpcP2P {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
-	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 1, 5
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch = 1, 5
 	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: 6, MaxBlobsPerBlock: 15}}
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{1}, &cfg)
@@ -1164,9 +1164,9 @@ func pqBlockClient(t *testing.T) *BeaconRpcP2P {
 }
 
 func TestBeaconBlocksRejectWrongSlotDigest(t *testing.T) {
-	client := pqBlockClient(t)
+	client := blockForksClient(t)
 	cfg := client.beaconConfig
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion)
 	block.Block.Slot = 6 * cfg.SlotsPerEpoch
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -1202,7 +1202,7 @@ func TestBeaconBlocksRejectWrongSlotDigest(t *testing.T) {
 }
 
 func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
-	client := pqBlockClient(t)
+	client := blockForksClient(t)
 	cfg := client.beaconConfig
 	chunkFor := func(version clparams.StateVersion) ([32]byte, []byte) {
 		epoch := cfg.GetForkEpochByVersion(version)
@@ -1214,20 +1214,20 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 		require.NoError(t, err)
 		return root, encodeChunk(t, digest, block)
 	}
-	gloasRoot, gloas := chunkFor(clparams.GloasVersion)
-	_, heze := chunkFor(clparams.HezeVersion)
-	pqRoot, pq := chunkFor(clparams.IzarVersion)
-	roots := [][32]byte{gloasRoot, pqRoot, {1}}
+	fuluRoot, fulu := chunkFor(clparams.FuluVersion)
+	_, unasked := chunkFor(clparams.GloasVersion)
+	hezeRoot, heze := chunkFor(clparams.HezeVersion)
+	roots := [][32]byte{fuluRoot, hezeRoot, {1}}
 	for _, tc := range []struct {
 		name  string
 		ask   [][32]byte
 		reply [][]byte
 		valid bool
 	}{
-		{"partial unordered", roots, [][]byte{pq, gloas}, true},
-		{"requested twice", [][32]byte{pqRoot, pqRoot}, [][]byte{pq, pq}, true},
-		{"unrequested", roots, [][]byte{gloas, heze}, false},
-		{"repeated", roots, [][]byte{pq, pq}, false},
+		{"partial unordered", roots, [][]byte{heze, fulu}, true},
+		{"requested twice", [][32]byte{hezeRoot, hezeRoot}, [][]byte{heze, heze}, true},
+		{"unrequested", roots, [][]byte{fulu, unasked}, false},
+		{"repeated", roots, [][]byte{heze, heze}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := &blockResponseSentinel{response: bytes.Join(tc.reply, []byte{0})}
@@ -1236,7 +1236,7 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 			if tc.valid {
 				require.NoError(t, err)
 				require.Len(t, blocks, 2)
-				require.Equal(t, clparams.IzarVersion, blocks[0].Version())
+				require.Equal(t, clparams.HezeVersion, blocks[0].Version())
 				second, err := blocks[1].Block.HashSSZ()
 				require.NoError(t, err)
 				require.Equal(t, tc.ask[0], second)
