@@ -127,7 +127,7 @@ var errBlockHashNotFound = errors.New("block not found")
 // told; elsewhere a missing body is what it says it is, and answering with an empty log
 // array would hide it.
 func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash common.Hash) (uint64, error) {
-	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api.logReader())
+	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api.viewReader())
 	if err != nil {
 		return 0, err
 	}
@@ -276,7 +276,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (_
 // keyed by its canonical hash: the logs of a block hash never change, and clients polling the head
 // repeat queries on it.
 func (api *APIImpl) headLogsResult(ctx context.Context, tx kv.TemporalTx, blockNum uint64, crit filters.FilterCriteria) (LogsResult, error) {
-	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, blockNum)
+	hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, blockNum)
 	if err != nil {
 		return LogsResult{}, err
 	}
@@ -311,7 +311,7 @@ func (api *APIImpl) loadHeadLogs(ctx context.Context, blockNum uint64, hash comm
 			return nil, err
 		}
 		defer tx.Rollback()
-		if canonical, ok, err := api.logReader().CanonicalHash(ctx, tx, blockNum); err != nil || !ok || canonical != hash {
+		if canonical, ok, err := api.viewReader().CanonicalHash(ctx, tx, blockNum); err != nil || !ok || canonical != hash {
 			return nil, err
 		}
 		logs, err := api.getLogsV3(ctx, tx, blockNum, blockNum, filters.FilterCriteria{}, 0, api.BaseAPI.getLogsMaxResults)
@@ -384,7 +384,7 @@ func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, 
 func (api *BaseAPI) logHeader(ctx context.Context, tx kv.TemporalTx, number uint64) (header *types.Header, block *types.Block, err error) {
 	if !api.remoteBlocks {
 		header, err = api._blockReader.HeaderByNumber(ctx, tx, number)
-	} else if hash, ok, lookupErr := api.logReader().CanonicalHash(ctx, tx, number); lookupErr != nil {
+	} else if hash, ok, lookupErr := api.viewReader().CanonicalHash(ctx, tx, number); lookupErr != nil {
 		return nil, nil, lookupErr
 	} else if ok {
 		block, _, err = api._blockReader.BlockWithSenders(ctx, tx, hash, number)
