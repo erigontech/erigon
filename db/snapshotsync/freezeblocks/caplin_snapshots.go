@@ -448,6 +448,9 @@ func PayloadSkipped(ctx context.Context, tx kv.Tx, sn *CaplinSnapshots, r Beacon
 		}
 		return child.Block.ParentRoot == root && child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, nil
 	}
+	if finalized == 0 {
+		return false, errors.New("the finalized slot is not known yet; run the node until fork choice stores one")
+	}
 	return false, nil
 }
 

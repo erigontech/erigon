@@ -537,38 +537,40 @@ func TestChainTipSyncReportsTimeoutWhenFetchEndsFirst(t *testing.T) {
 }
 
 func TestChainTipSyncRecoversExecutionWhileSafeUpdatePending(t *testing.T) {
-	cfg, graph, headRoot, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	headBlock := graph.parents[headRoot]
-	delete(graph.parents, headRoot)
-	graph.insertOnAdd = true
-	require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, headRoot, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+		headBlock := graph.parents[headRoot]
+		delete(graph.parents, headRoot)
+		graph.insertOnAdd = true
+		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
 
-	selectedRoot, _, err := cfg.forkChoice.GetHead(nil)
-	require.NoError(t, err)
-	require.Equal(t, headRoot, selectedRoot)
-	require.True(t, cfg.forkChoice.HasEnvelope(headRoot))
-	_, found := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(headRoot)
-	require.False(t, found)
+		selectedRoot, _, err := cfg.forkChoice.GetHead(nil)
+		require.NoError(t, err)
+		require.Equal(t, headRoot, selectedRoot)
+		require.True(t, cfg.forkChoice.HasEnvelope(headRoot))
+		_, found := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(headRoot)
+		require.False(t, found)
 
-	cfg.safeUpdatePending = true
-	cfg.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
-	cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &chainTipBatchEnvelopeSentinel{}, cfg.beaconCfg, cfg.ethClock)
-	engine.supportInsertion = true
-	collector := &gloasCollectorTest{}
-	cfg.blockCollector = collector
-	args := Args{seenSlot: headBlock.Block.Slot, targetSlot: headBlock.Block.Slot + 1}
-	for i, status := range []execution_client.PayloadStatus{execution_client.PayloadStatusNone, execution_client.PayloadStatusValidated} {
-		engine.payloadStatus = status
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		err := chainTipSync(ctx, log.Root(), cfg, args)
-		cancel()
+		cfg.safeUpdatePending = true
+		cfg.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
+		cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &chainTipBatchEnvelopeSentinel{}, cfg.beaconCfg, cfg.ethClock)
+		engine.supportInsertion = true
+		collector := &gloasCollectorTest{}
+		cfg.blockCollector = collector
+		args := Args{seenSlot: headBlock.Block.Slot, targetSlot: headBlock.Block.Slot + 1}
+		for i, status := range []execution_client.PayloadStatus{execution_client.PayloadStatusNone, execution_client.PayloadStatusValidated} {
+			engine.payloadStatus = status
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			err := chainTipSync(ctx, log.Root(), cfg, args)
+			cancel()
 
-		require.NoError(t, err, "retry publication without waiting for another block")
-		require.Equal(t, i+1, engine.newPayloadCalls)
-		require.Equal(t, i+1, collector.flushCalls)
-		require.True(t, cfg.safeUpdatePending, "only an accepted fork-choice update clears the pending wake")
-		require.Equal(t, status == execution_client.PayloadStatusValidated, cfg.forkChoice.IsPayloadVerified(headRoot))
-	}
+			require.NoError(t, err, "retry publication without waiting for another block")
+			require.Equal(t, i+1, engine.newPayloadCalls)
+			require.Equal(t, i+1, collector.flushCalls)
+			require.True(t, cfg.safeUpdatePending, "only an accepted fork-choice update clears the pending wake")
+			require.Equal(t, status == execution_client.PayloadStatusValidated, cfg.forkChoice.IsPayloadVerified(headRoot))
+		}
+	})
 }
 
 func TestForwardSyncReplayMakesGloasPayloadAvailableForHeadSelection(t *testing.T) {
@@ -884,34 +886,36 @@ func TestVerifyUnverifiedGloasPayloadsChecksDirectExtensionWithEmptyCursor(t *te
 }
 
 func TestChainTipSyncReverifiesHeadEnvelopeReceivedAtTarget(t *testing.T) {
-	cfg, graph, headRoot, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	headBlock := graph.parents[headRoot]
-	envelope := graph.envelopes[headRoot]
-	delete(graph.parents, headRoot)
-	graph.insertOnAdd = true
-	require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
-	delete(graph.envelopes, headRoot)
-	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
-	cfg.rpc = peerRPC
-	engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-		if engine.newPayloadCalls == 1 {
-			return execution_client.PayloadStatusNone, errors.New("engine unavailable")
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, headRoot, _, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+		headBlock := graph.parents[headRoot]
+		envelope := graph.envelopes[headRoot]
+		delete(graph.parents, headRoot)
+		graph.insertOnAdd = true
+		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), headBlock, false, false, false))
+		delete(graph.envelopes, headRoot)
+		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+		cfg.rpc = peerRPC
+		engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+			if engine.newPayloadCalls == 1 {
+				return execution_client.PayloadStatusNone, errors.New("engine unavailable")
+			}
+			return execution_client.PayloadStatusValidated, nil
 		}
-		return execution_client.PayloadStatusValidated, nil
-	}
 
-	selectedRoot, _, err := cfg.forkChoice.GetHead(nil)
-	require.NoError(t, err)
-	require.Equal(t, headRoot, selectedRoot)
-	require.False(t, cfg.forkChoice.HasEnvelope(headRoot))
+		selectedRoot, _, err := cfg.forkChoice.GetHead(nil)
+		require.NoError(t, err)
+		require.Equal(t, headRoot, selectedRoot)
+		require.False(t, cfg.forkChoice.HasEnvelope(headRoot))
 
-	targetSlot := headBlock.Block.Slot
-	err = chainTipSync(t.Context(), log.Root(), cfg, Args{seenSlot: targetSlot, targetSlot: targetSlot})
+		targetSlot := headBlock.Block.Slot
+		err = chainTipSync(t.Context(), log.Root(), cfg, Args{seenSlot: targetSlot, targetSlot: targetSlot})
 
-	require.NoError(t, err)
-	require.Equal(t, 1, sentinel.calls)
-	require.Equal(t, 2, engine.newPayloadCalls)
-	require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
+		require.NoError(t, err)
+		require.Equal(t, 1, sentinel.calls)
+		require.Equal(t, 2, engine.newPayloadCalls)
+		require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
+	})
 }
 
 func TestSelectedHeadAndFetchAndApplyBanBidMismatch(t *testing.T) {
@@ -1155,41 +1159,45 @@ func mismatchedEnvelope(t *testing.T, cfg *clparams.BeaconChainConfig, envelope 
 
 func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 	t.Run("known block", func(t *testing.T) {
-		cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
-		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot]))
-		cfg.rpc = peerRPC
-		delete(graph.envelopes, parentRoot)
-		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+			peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot]))
+			cfg.rpc = peerRPC
+			delete(graph.envelopes, parentRoot)
+			fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
 
-		processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+			processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
 
-		sentinel.requireBans(t, "envelope-peer")
+			sentinel.requireBans(t, "envelope-peer")
+		})
 	})
 
 	t.Run("unknown block", func(t *testing.T) {
-		cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
-		unknownRoot := common.Hash{0xde, 0xad}
-		orphan := mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot])
-		orphan.Message.BeaconBlockRoot = unknownRoot
-		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, orphan)
-		cfg.rpc = peerRPC
-		_, known := cfg.forkChoice.GetBlock(unknownRoot)
-		require.False(t, known)
-		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+			unknownRoot := common.Hash{0xde, 0xad}
+			orphan := mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot])
+			orphan.Message.BeaconBlockRoot = unknownRoot
+			peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, orphan)
+			cfg.rpc = peerRPC
+			_, known := cfg.forkChoice.GetBlock(unknownRoot)
+			require.False(t, known)
+			fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
 
-		validateBlock := network2.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
-		var validationErr error
-		fetched := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
-		fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
-			validationErr = validateBlock(envelope)
-			return validationErr
+			validateBlock := network2.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
+			var validationErr error
+			fetched := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+			fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+				validationErr = validateBlock(envelope)
+				return validationErr
+			})
+
+			require.Error(t, validationErr)
+			require.NotContains(t, fetched, unknownRoot)
+			sentinel.requireNoBans(t)
 		})
-
-		require.Error(t, validationErr)
-		require.NotContains(t, fetched, unknownRoot)
-		sentinel.requireNoBans(t)
 	})
 }
 
@@ -1576,38 +1584,40 @@ func TestStoredParentPayloadReplaySharesBudgetAndCachesResult(t *testing.T) {
 }
 
 func TestStoredParentPayloadReplayReservesBudgetForLaterRoots(t *testing.T) {
-	firstRoot := common.Hash{1}
-	secondRoot := common.Hash{2}
-	firstPayload := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
-	firstPayload.BlockHash = common.Hash{3}
-	secondPayload := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
-	secondPayload.BlockHash = common.Hash{4}
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-	firstStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
-	secondStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
-	validator := &orderedPayloadValidator{slow: firstPayload.BlockHash}
-	// The slow first replay waits out its half of the budget; the second needs the
-	// other half to survive scheduler delays on a loaded runner.
-	replay := storedParentPayloadReplay{
-		deadline:  time.Now().Add(time.Second),
-		remaining: 2,
-		results:   make(map[common.Hash]error),
-	}
-	cfg := &Cfg{
-		beaconCfg:             &clparams.MainnetBeaconConfig,
-		executionClient:       &testExecutionEngine{},
-		gloasPayloadValidator: validator,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		firstRoot := common.Hash{1}
+		secondRoot := common.Hash{2}
+		firstPayload := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+		firstPayload.BlockHash = common.Hash{3}
+		secondPayload := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+		secondPayload.BlockHash = common.Hash{4}
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+		firstStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
+		secondStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
+		validator := &orderedPayloadValidator{slow: firstPayload.BlockHash}
+		// The slow first replay waits out its half of the budget; the second needs the
+		// other half to survive scheduler delays on a loaded runner.
+		replay := storedParentPayloadReplay{
+			deadline:  time.Now().Add(time.Second),
+			remaining: 2,
+			results:   make(map[common.Hash]error),
+		}
+		cfg := &Cfg{
+			beaconCfg:             &clparams.MainnetBeaconConfig,
+			executionClient:       &testExecutionEngine{},
+			gloasPayloadValidator: validator,
+		}
 
-	require.Error(t, replay.rejection(t.Context(), cfg, firstStore, firstRoot, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
-		BeaconBlockRoot: firstRoot,
-		Payload:         firstPayload,
-	}}, nil))
-	require.NoError(t, replay.rejection(t.Context(), cfg, secondStore, secondRoot, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
-		BeaconBlockRoot: secondRoot,
-		Payload:         secondPayload,
-	}}, nil))
-	require.Equal(t, []common.Hash{firstPayload.BlockHash, secondPayload.BlockHash}, validator.calls)
+		require.Error(t, replay.rejection(t.Context(), cfg, firstStore, firstRoot, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
+			BeaconBlockRoot: firstRoot,
+			Payload:         firstPayload,
+		}}, nil))
+		require.NoError(t, replay.rejection(t.Context(), cfg, secondStore, secondRoot, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
+			BeaconBlockRoot: secondRoot,
+			Payload:         secondPayload,
+		}}, nil))
+		require.Equal(t, []common.Hash{firstPayload.BlockHash, secondPayload.BlockHash}, validator.calls)
+	})
 }
 
 func TestStoredParentPayloadReplayRejectsApplyFailure(t *testing.T) {
@@ -1821,23 +1831,25 @@ func TestChainTipBatchImportsChildOfBatchParentWithPeerEnvelope(t *testing.T) {
 // A parent envelope that no peer serves stalls the batch until its deadline; the child is reported
 // under the missing envelope, not under the deadline that ended its processing.
 func TestChainTipBatchReportsAParentEnvelopeNoPeerServes(t *testing.T) {
-	cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
-	fullRoot, err := fullChild.Block.HashSSZ()
-	require.NoError(t, err)
-	delete(graph.envelopes, parentRoot)
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
-	cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &chainTipBatchEnvelopeSentinel{}, cfg.beaconCfg, clock)
-	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
-	cfg.chainTipRejections.lastLog = time.Now()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	rejected := make(map[common.Hash]error)
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+		fullRoot, err := fullChild.Block.HashSSZ()
+		require.NoError(t, err)
+		delete(graph.envelopes, parentRoot)
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
+		cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &chainTipBatchEnvelopeSentinel{}, cfg.beaconCfg, clock)
+		cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
+		cfg.chainTipRejections.lastLog = time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		rejected := make(map[common.Hash]error)
 
-	processChainTipBatch(ctx, ctx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), rejected)
+		processChainTipBatch(ctx, ctx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), rejected)
 
-	require.ErrorIs(t, rejected[common.Hash(fullRoot)], errParentEnvelopeUnavailable)
-	require.Contains(t, cfg.chainTipRejections.reasons, errParentEnvelopeUnavailable.Error())
-	require.NotContains(t, cfg.chainTipRejections.reasons, "process block failed")
+		require.ErrorIs(t, rejected[common.Hash(fullRoot)], errParentEnvelopeUnavailable)
+		require.Contains(t, cfg.chainTipRejections.reasons, errParentEnvelopeUnavailable.Error())
+		require.NotContains(t, cfg.chainTipRejections.reasons, "process block failed")
+	})
 }
 
 func TestChainTipSyncFlushesCollectorWithStageContext(t *testing.T) {
@@ -2531,38 +2543,40 @@ func TestChainTipAncestorLookupWaitsASlotAfterAFailure(t *testing.T) {
 // The poll that delivers an orphan runs mid-slot, so a peer that stalls must not hold the caller
 // beyond half a slot, however long the stage context lasts.
 func TestChainTipAncestorLookupEndsWithinHalfASlot(t *testing.T) {
-	f := newAncestorLookupFixture(t)
-	shortSlots := *f.cfg.beaconCfg
-	shortSlots.SecondsPerSlot = 1
-	f.cfg.beaconCfg = &shortSlots
-	const (
-		halfSlot     = time.Second / 2
-		stageTimeout = 10 * time.Second
-	)
-	missing, _ := f.child(f.parent, 65)
-	tip, _ := f.child(missing, 66)
-	f.pinCurrentSlot(&tip.Block.Slot)
-	var requestedAt, deadline time.Time
-	var hasDeadline bool
-	f.sentinel.onRequest = func(ctx context.Context) {
-		requestedAt = time.Now()
-		deadline, hasDeadline = ctx.Deadline()
-		<-ctx.Done()
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), stageTimeout)
-	defer cancel()
-	batch := &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{tip}, Peer: ancestorPeer}
+	synctest.Test(t, func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		shortSlots := *f.cfg.beaconCfg
+		shortSlots.SecondsPerSlot = 1
+		f.cfg.beaconCfg = &shortSlots
+		const (
+			halfSlot     = time.Second / 2
+			stageTimeout = 10 * time.Second
+		)
+		missing, _ := f.child(f.parent, 65)
+		tip, _ := f.child(missing, 66)
+		f.pinCurrentSlot(&tip.Block.Slot)
+		var requestedAt, deadline time.Time
+		var hasDeadline bool
+		f.sentinel.onRequest = func(ctx context.Context) {
+			requestedAt = time.Now()
+			deadline, hasDeadline = ctx.Deadline()
+			<-ctx.Done()
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), stageTimeout)
+		defer cancel()
+		batch := &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{tip}, Peer: ancestorPeer}
 
-	started := time.Now()
-	blocks := withMissingAncestors(ctx, f.cfg, batch, make(map[common.Hash]error))
+		started := time.Now()
+		blocks := withMissingAncestors(ctx, f.cfg, batch, make(map[common.Hash]error))
 
-	require.Equal(t, []*cltypes.SignedBeaconBlock{tip}, blocks)
-	require.Len(t, f.sentinel.requests, 1)
-	require.False(t, requestedAt.IsZero())
-	require.True(t, hasDeadline)
-	require.LessOrEqual(t, deadline.Sub(requestedAt), halfSlot)
-	require.Less(t, time.Since(started), stageTimeout/2, "a stalled lookup outlived its half-slot deadline")
-	require.Equal(t, f.cfg.ethClock.GetCurrentSlot(), f.cfg.ancestorLookupFailedSlot)
+		require.Equal(t, []*cltypes.SignedBeaconBlock{tip}, blocks)
+		require.Len(t, f.sentinel.requests, 1)
+		require.False(t, requestedAt.IsZero())
+		require.True(t, hasDeadline)
+		require.LessOrEqual(t, deadline.Sub(requestedAt), halfSlot)
+		require.Less(t, time.Since(started), stageTimeout/2, "a stalled lookup outlived its half-slot deadline")
+		require.Equal(t, f.cfg.ethClock.GetCurrentSlot(), f.cfg.ancestorLookupFailedSlot)
+	})
 }
 
 // A lookup that fails after the clock moved on throttles the slot it ended in.
@@ -2746,21 +2760,23 @@ func (s *pollSentinel) SendRequest(context.Context, *sentinelproto.RequestData, 
 func TestChainTipPollBatchCarriesThePeerThatServedIt(t *testing.T) {
 	for name, failures := range map[string]int{"first attempt": 0, "retry after a failed attempt": 1} {
 		t.Run(name, func(t *testing.T) {
-			f := newAncestorLookupFixture(t)
-			block, _ := f.child(f.parent, 65)
-			digest, err := f.sentinel.clock.ComputeForkDigest(block.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
-			require.NoError(t, err)
-			var response bytes.Buffer
-			require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
-			sentinel := &pollSentinel{chainTipAncestorSentinel: f.sentinel, failures: failures}
-			sentinel.response = response.Bytes()
-			f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg.beaconCfg, f.sentinel.clock)
+			synctest.Test(t, func(t *testing.T) {
+				f := newAncestorLookupFixture(t)
+				block, _ := f.child(f.parent, 65)
+				digest, err := f.sentinel.clock.ComputeForkDigest(block.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
+				require.NoError(t, err)
+				var response bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+				sentinel := &pollSentinel{chainTipAncestorSentinel: f.sentinel, failures: failures}
+				sentinel.response = response.Bytes()
+				f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg.beaconCfg, f.sentinel.clock)
 
-			batch, err := fetchBlocksFromReqResp(t.Context(), f.cfg, block.Block.Slot, 1)
+				batch, err := fetchBlocksFromReqResp(t.Context(), f.cfg, block.Block.Slot, 1)
 
-			require.NoError(t, err)
-			require.Len(t, batch.Data, 1)
-			require.Equal(t, pollPeer, batch.Peer)
+				require.NoError(t, err)
+				require.Len(t, batch.Data, 1)
+				require.Equal(t, pollPeer, batch.Peer)
+			})
 		})
 	}
 }
@@ -3481,86 +3497,88 @@ func (f *ancestorLookupFixture) writeIndices(blocks ...*cltypes.SignedBeaconBloc
 // The other branch forks more than maxReorgRange slots below the highest seen slot, after more skipped slots than a
 // range request covers.
 func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
-	f := newAncestorLookupFixture(t)
-	var statusMu sync.Mutex
-	var statuses []*sentinelproto.Status
-	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), forwardSyncAncestorSentinel{f.sentinel, &statusMu, &statuses}, f.cfg.beaconCfg, f.sentinel.clock)
-	f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
-	f.cfg.blobDownloader = &network2.BlobHistoryDownloader{}
-	f.cfg.attestationDataProducer = noOpAttestationDataProducer{}
-	f.cfg.dirs = datadir.New(t.TempDir())
-	const tipSlot = 501
-	clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
-	clock.slot.Store(tipSlot)
-	f.cfg.ethClock = clock
-	f.tickTo(tipSlot)
-	own, ownRoot := f.child(f.parent, tipSlot-1)
-	require.NoError(t, f.cfg.forkChoice.OnBlock(t.Context(), own, false, false, false))
-	require.EqualValues(t, tipSlot-1, f.cfg.forkChoice.HighestSeen())
+	synctest.Test(t, func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		var statusMu sync.Mutex
+		var statuses []*sentinelproto.Status
+		f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), forwardSyncAncestorSentinel{f.sentinel, &statusMu, &statuses}, f.cfg.beaconCfg, f.sentinel.clock)
+		f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
+		f.cfg.blobDownloader = &network2.BlobHistoryDownloader{}
+		f.cfg.attestationDataProducer = noOpAttestationDataProducer{}
+		f.cfg.dirs = datadir.New(t.TempDir())
+		const tipSlot = 501
+		clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
+		clock.slot.Store(tipSlot)
+		f.cfg.ethClock = clock
+		f.tickTo(tipSlot)
+		own, ownRoot := f.child(f.parent, tipSlot-1)
+		require.NoError(t, f.cfg.forkChoice.OnBlock(t.Context(), own, false, false, false))
+		require.EqualValues(t, tipSlot-1, f.cfg.forkChoice.HighestSeen())
 
-	branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot, f.cfg.beaconCfg.SlotsPerEpoch)
-	slots := map[common.Hash]uint64{ownRoot: own.Block.Slot}
-	for _, block := range branch {
-		slots[rootOf(t, block)] = block.Block.Slot
-	}
-	fork, tip := branch[0], branch[len(branch)-1]
-	require.Less(t, fork.Block.Slot+maxReorgRange, f.cfg.forkChoice.HighestSeen(), "the fork point is below the reorg range")
-	f.sentinel.serve = servingChain(0, branch...)
-	f.process(tipSlot, make(map[common.Hash]error), tip)
-	require.NotNil(t, f.cfg.chainTipGap)
-	f.writeIndices(f.parent, own)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	var moved atomic.Bool
-	f.sentinel.onRequest = func(context.Context) {
-		if moved.CompareAndSwap(false, true) {
-			clock.slot.Add(2)
+		branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot, f.cfg.beaconCfg.SlotsPerEpoch)
+		slots := map[common.Hash]uint64{ownRoot: own.Block.Slot}
+		for _, block := range branch {
+			slots[rootOf(t, block)] = block.Block.Slot
 		}
-	}
-	var downloadStatuses []*sentinelproto.Status
-	parts := 0
-	for ; f.cfg.chainTipGap != nil; parts++ {
-		require.Less(t, parts, 3)
-		require.NoError(t, doForkchoiceRoutine(ctx, log.Root(), f.cfg, Args{}))
-		require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, Args{hasDownloaded: true}, nil))
-		requests := len(f.sentinel.requests)
-		moved.Store(false)
-		statusMu.Lock()
-		statuses = nil
-		statusMu.Unlock()
-		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
-		if parts == 1 {
-			require.Equal(t, fork.Block.Slot, f.sentinel.requests[requests].start, "the first range starts at the fork block")
+		fork, tip := branch[0], branch[len(branch)-1]
+		require.Less(t, fork.Block.Slot+maxReorgRange, f.cfg.forkChoice.HighestSeen(), "the fork point is below the reorg range")
+		f.sentinel.serve = servingChain(0, branch...)
+		f.process(tipSlot, make(map[common.Hash]error), tip)
+		require.NotNil(t, f.cfg.chainTipGap)
+		f.writeIndices(f.parent, own)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		var moved atomic.Bool
+		f.sentinel.onRequest = func(context.Context) {
+			if moved.CompareAndSwap(false, true) {
+				clock.slot.Add(2)
+			}
+		}
+		var downloadStatuses []*sentinelproto.Status
+		parts := 0
+		for ; f.cfg.chainTipGap != nil; parts++ {
+			require.Less(t, parts, 3)
+			require.NoError(t, doForkchoiceRoutine(ctx, log.Root(), f.cfg, Args{}))
+			require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, Args{hasDownloaded: true}, nil))
+			requests := len(f.sentinel.requests)
+			moved.Store(false)
 			statusMu.Lock()
-			downloadStatuses = slices.Clone(statuses)
+			statuses = nil
 			statusMu.Unlock()
+			require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+			if parts == 1 {
+				require.Equal(t, fork.Block.Slot, f.sentinel.requests[requests].start, "the first range starts at the fork block")
+				statusMu.Lock()
+				downloadStatuses = slices.Clone(statuses)
+				statusMu.Unlock()
+			}
+			if f.cfg.chainTipGap != nil {
+				require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, Args{}, nil))
+			}
 		}
-		if f.cfg.chainTipGap != nil {
-			require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, Args{}, nil))
-		}
-	}
-	require.Equal(t, 2, parts)
-	require.NoError(t, doForkchoiceRoutine(ctx, log.Root(), f.cfg, Args{}))
+		require.Equal(t, 2, parts)
+		require.NoError(t, doForkchoiceRoutine(ctx, log.Root(), f.cfg, Args{}))
 
-	for _, block := range branch {
-		root, err := block.Block.HashSSZ()
+		for _, block := range branch {
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			_, known := f.cfg.forkChoice.GetHeader(root)
+			require.True(t, known, "slot %d", block.Block.Slot)
+		}
+		tipRoot, err := tip.Block.HashSSZ()
 		require.NoError(t, err)
-		_, known := f.cfg.forkChoice.GetHeader(root)
-		require.True(t, known, "slot %d", block.Block.Slot)
-	}
-	tipRoot, err := tip.Block.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, common.Hash(tipRoot), f.cfg.committedRoot, "ForkChoice publishes the imported branch")
-	require.EqualValues(t, tipSlot+4, clock.slot.Load(), "the clock moves during each part")
-	require.Equal(t, clock.slot.Load()+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+		require.Equal(t, common.Hash(tipRoot), f.cfg.committedRoot, "ForkChoice publishes the imported branch")
+		require.EqualValues(t, tipSlot+4, clock.slot.Load(), "the clock moves during each part")
+		require.Equal(t, clock.slot.Load()+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 
-	require.NotEmpty(t, downloadStatuses, "the download updates the status")
-	for _, status := range downloadStatuses {
-		slot, ok := slots[gointerfaces.ConvertH256ToHash(status.HeadRoot)]
-		require.True(t, ok, "the head root is a known block")
-		require.Equal(t, slot, status.HeadSlot, "the head slot is the slot of the head root")
-	}
+		require.NotEmpty(t, downloadStatuses, "the download updates the status")
+		for _, status := range downloadStatuses {
+			slot, ok := slots[gointerfaces.ConvertH256ToHash(status.HeadRoot)]
+			require.True(t, ok, "the head root is a known block")
+			require.Equal(t, slot, status.HeadSlot, "the head slot is the slot of the head root")
+		}
+	})
 }
 
 // A peer that answers slowly with one block at a time advances the search within a page, which counts as progress, and

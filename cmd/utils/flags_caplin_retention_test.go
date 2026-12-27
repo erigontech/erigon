@@ -31,10 +31,8 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/das"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
-	"github.com/erigontech/erigon/p2p/enode"
 )
 
 var updateCaplinRetentionGolden = flag.Bool("update-caplin-retention-golden", false, "rewrite the Caplin retention golden file")
@@ -70,9 +68,8 @@ func caplinRetentionReaders(beaconCfg *clparams.BeaconChainConfig, c clparams.Ca
 	for _, head := range []uint64{8_700_000, 9_050_000, 14_000_000} {
 		blobFloors = append(blobFloors, c.BlobRetentionFloor(beaconCfg, head))
 	}
-	archived := das.NewPeerDas(nil, beaconCfg, &c, nil, nil, nil, enode.ID{}, nil, nil, nil, nil, nil).IsArchivedMode()
 	return fmt.Sprintf("blocks=%t states=%t blobs=%t from=%d download-from=%d archived-mode=%t blob-floor=%v",
-		c.Retention.Blocks, c.Retention.States, c.Retention.Sidecars.Archive, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), archived, blobFloors)
+		c.Retention.Blocks, c.Retention.States, c.Retention.Sidecars.Archive, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), c.IsArchivedMode(), blobFloors)
 }
 
 func caplinRetentionRow(t *testing.T, beaconCfg *clparams.BeaconChainConfig, args []string) string {

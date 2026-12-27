@@ -8,6 +8,7 @@ package graph
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -193,32 +194,30 @@ func (r *queryResolver) Block(ctx context.Context, number *string, hash *string)
 
 // Blocks is the resolver for the blocks field.
 func (r *queryResolver) Blocks(ctx context.Context, from uint64, to *uint64) ([]*model.Block, error) {
-	fromBlockNumber := from
+	if from > math.MaxInt64 {
+		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
+	}
 
-	var toBlockNumber uint64
+	var end uint64
 	if to != nil {
-		toBlockNumber = *to
+		end = *to
 	} else {
 		latest, err := r.GraphQLAPI.GetLatestBlockNumber(ctx)
 		if err != nil {
 			return nil, err
 		}
-		toBlockNumber = latest
-	}
-
-	if toBlockNumber < fromBlockNumber {
-		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
+		end = latest
 	}
 
 	const maxBlocks = 25
-	if toBlockNumber-fromBlockNumber >= maxBlocks {
+	if end < from || end > math.MaxInt64 || end-from >= maxBlocks {
 		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
 	}
 
 	withTxs := blockTxsRequested(ctx)
-	blocks := make([]*model.Block, 0, toBlockNumber-fromBlockNumber+1)
-	for i := fromBlockNumber; i <= toBlockNumber; i++ {
-		blockNumberStr := strconv.FormatUint(i, 10)
+	blocks := make([]*model.Block, end-from+1)
+	for i := range blocks {
+		blockNumberStr := strconv.FormatUint(from+uint64(i), 10)
 		block, err := r.block(ctx, &blockNumberStr, nil, withTxs)
 		if err != nil {
 			return nil, err
@@ -226,7 +225,7 @@ func (r *queryResolver) Blocks(ctx context.Context, from uint64, to *uint64) ([]
 		if block == nil {
 			return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
 		}
-		blocks = append(blocks, block)
+		blocks[i] = block
 	}
 
 	return blocks, ctx.Err()
