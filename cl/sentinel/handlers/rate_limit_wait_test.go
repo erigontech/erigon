@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -393,4 +394,85 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 		require.True(t, stream.closed)
 		require.False(t, stream.reset)
 	})
+}
+
+func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	db := f.handlers.indiciesDB
+	for _, tc := range []struct {
+		name            string
+		firstChunkTime  time.Duration
+		began           []time.Duration
+		laterChunks     int
+		laterReset      bool
+		everythingEnded time.Duration
+	}{
+		{
+			name:            "later requests wait for a free slot",
+			firstChunkTime:  500 * time.Millisecond,
+			began:           []time.Duration{0, 0, 0, 0, 0, 0, 3 * time.Second, 3 * time.Second, 3 * time.Second, 3 * time.Second, 3 * time.Second},
+			laterChunks:     4,
+			everythingEnded: 39 * time.Second,
+		},
+		{
+			name:            "later requests end after the longest wait",
+			firstChunkTime:  3 * time.Second,
+			began:           []time.Duration{0, 0, 0, 0, 0, 0},
+			laterReset:      true,
+			everythingEnded: 18 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				cfg := f.handlers.beaconConfig
+				f.handlers.ctx = t.Context()
+				f.handlers.rateLimiter = newPeerRateLimiter()
+				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(start.Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
+				var mu sync.Mutex
+				var began []time.Duration
+				f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() {
+					mu.Lock()
+					defer mu.Unlock()
+					began = append(began, time.Since(start))
+				}}
+				var wg sync.WaitGroup
+				open := func(chunkTime time.Duration) (streams []*slowLinkStream) {
+					for _, request := range f.cases() {
+						stream := &slowLinkStream{envelopeHandlerStream: *newHandlerTestStream(t, request.protocol, request.request), start: start, chunkTime: chunkTime}
+						streams = append(streams, stream)
+						wg.Go(func() { f.handlers.handlers[stream.Protocol()](stream) })
+					}
+					synctest.Wait()
+					return streams
+				}
+
+				first := open(tc.firstChunkTime)
+				later := open(9 * time.Second)
+				otherPeer := &slowLinkStream{envelopeHandlerStream: *newHandlerTestStream(t, f.cases()[0].protocol, f.cases()[0].request), start: start}
+				otherPeer.conn = &remotePeerConn{peerID: "other-peer"}
+				f.handlers.handlers[otherPeer.Protocol()](otherPeer)
+				pinged := false
+				f.handlers.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
+					pinged = true
+					return nil
+				})(newExpiringTestStream(t, communication.PingProtocolV1, &cltypes.Ping{}))
+				require.True(t, pinged)
+				require.Len(t, responseChunkEnds(t, otherPeer.response.Bytes()), slowLinkChunks)
+				require.Zero(t, time.Since(start), "a ping and another peer must not wait")
+				wg.Wait()
+
+				require.Equal(t, tc.began, began)
+				require.Equal(t, tc.everythingEnded, time.Since(start))
+				for _, stream := range first {
+					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), slowLinkChunks)
+				}
+				for _, stream := range later {
+					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
+					require.Equal(t, tc.laterReset, stream.reset)
+					require.True(t, stream.closed)
+				}
+			})
+		})
+	}
 }
