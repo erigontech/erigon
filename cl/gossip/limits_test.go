@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/golang/snappy"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -90,6 +91,87 @@ func TestMaxUncompressedSizePQ(t *testing.T) {
 
 	require.Equal(t, net.GossipMaxSize, gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &mainnet, &net))
 	require.Equal(t, net.GossipMaxSize, gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &minimal, &net))
+}
+
+func TestMaxUncompressedSizePQSignedMessages(t *testing.T) {
+	net := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	mainnet := clparams.MainnetBeaconConfig
+	mainnet.IzarForkEpoch = 0
+	minimal := mainnet
+	clparams.ApplyMinimalPreset(&minimal)
+
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.IzarVersion} {
+		attestation := &cltypes.PayloadAttestationMessage{Data: &cltypes.PayloadAttestationData{}, XMSSSignature: make([]byte, clparams.XMSSSignatureSize)}
+		attestation.SetVersion(version)
+		preferences := &cltypes.SignedProposerPreferences{Message: &cltypes.ProposerPreferences{}, XMSSSignature: make([]byte, clparams.XMSSSignatureSize)}
+		preferences.SetVersion(version)
+
+		for topic, message := range map[string]interface{ EncodeSSZ([]byte) ([]byte, error) }{
+			gossip.TopicNamePayloadAttestation:  attestation,
+			gossip.TopicNameProposerPreferences: preferences,
+		} {
+			encoded, err := message.EncodeSSZ(nil)
+			require.NoError(t, err)
+			for _, cfg := range []*clparams.BeaconChainConfig{&mainnet, &minimal} {
+				if version == clparams.IzarVersion {
+					assert.Equal(t, uint64(len(encoded)), gossip.MaxUncompressedSize(topic, cfg, &net), topic)
+				} else {
+					assert.Less(t, uint64(len(encoded)), gossip.MaxUncompressedSize(topic, cfg, &net), topic)
+				}
+			}
+		}
+	}
+}
+
+func TestMaxUncompressedSizePQDataColumnSidecar(t *testing.T) {
+	net := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	encodedSize := func(sidecar *cltypes.DataColumnSidecar, blobs uint64) uint64 {
+		for range blobs {
+			sidecar.Column.Append(&cltypes.Cell{})
+			sidecar.KzgProofs.Append(&cltypes.KZGProof{})
+			if sidecar.KzgCommitments != nil {
+				sidecar.KzgCommitments.Append(&cltypes.KZGCommitment{})
+			}
+		}
+		encoded, err := sidecar.EncodeSSZ(nil)
+		require.NoError(t, err)
+		return uint64(len(encoded))
+	}
+	fuluSidecar := func() *cltypes.DataColumnSidecar {
+		return &cltypes.DataColumnSidecar{
+			Column:                       solid.NewStaticListSSZ[*cltypes.Cell](cltypes.MaxBlobsCommittmentsPerBlock, cltypes.BytesPerCell),
+			KzgProofs:                    solid.NewStaticListSSZ[*cltypes.KZGProof](cltypes.MaxBlobsCommittmentsPerBlock, 48),
+			KzgCommitments:               solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
+			SignedBlockHeader:            &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
+			KzgCommitmentsInclusionProof: solid.NewHashVector(cltypes.KzgCommitmentsInclusionProofDepth),
+		}
+	}
+
+	mainnet := clparams.MainnetBeaconConfig
+	minimal := mainnet
+	clparams.ApplyMinimalPreset(&minimal)
+	peakInTheMiddle := mainnet
+	peakInTheMiddle.BlobSchedule = []clparams.BlobParameters{{Epoch: 1, MaxBlobsPerBlock: 30}, {Epoch: 2, MaxBlobsPerBlock: 12}}
+	noSchedule := mainnet
+	noSchedule.BlobSchedule = nil
+
+	for _, test := range []struct {
+		cfg   clparams.BeaconChainConfig
+		blobs uint64
+	}{{mainnet, 21}, {minimal, 21}, {peakInTheMiddle, 30}, {noSchedule, 9}} {
+		topic := gossip.TopicNameDataColumnSidecar(127)
+		gloas := encodedSize(cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion), test.blobs)
+
+		fromGloas := test.cfg
+		fromGloas.FuluForkEpoch, fromGloas.GloasForkEpoch, fromGloas.HezeForkEpoch, fromGloas.IzarForkEpoch = 0, 0, 0, 0
+		require.Equal(t, gloas, gossip.MaxUncompressedSize(topic, &fromGloas, &net), test.blobs)
+
+		fromFulu := test.cfg
+		fromFulu.FuluForkEpoch, fromFulu.GloasForkEpoch, fromFulu.HezeForkEpoch, fromFulu.IzarForkEpoch = 0, 1, 2, 3
+		bound := gossip.MaxUncompressedSize(topic, &fromFulu, &net)
+		require.Equal(t, encodedSize(fuluSidecar(), test.blobs), bound, test.blobs)
+		require.Less(t, gloas, bound, test.blobs)
+	}
 }
 
 func TestMaxUncompressedSizeIsCappedByNetworkLimit(t *testing.T) {

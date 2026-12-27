@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/utils"
 )
 
@@ -20,6 +21,9 @@ const (
 	syncCommitteeMessageSize = 8 + 32 + 8 + blsSignatureSize
 	executionPayloadBidSize  = 4*32 + 20 + 5*8 + 32 + sszOffsetSize
 	kzgCommitmentSize        = 48
+	kzgProofSize             = 48
+	payloadAttDataSize       = 32 + 8 + 2
+	proposerPreferencesSize  = 32 + 2*8 + 20 + 8
 )
 
 var errCompressedTooLarge = errors.New("gossip: compressed data exceeds max_compressed_len")
@@ -80,8 +84,6 @@ func MaxSSZSize(topicName string, beacon *clparams.BeaconChainConfig) uint64 {
 	}
 }
 
-// maxSSZSizePQ gives the bounds of the PQ types with XMSS signatures. Each is at least the
-// bound of the type it replaces, so a network that schedules PQ can use it for every fork digest.
 func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64, bool) {
 	switch {
 	case IsTopicBeaconAttestation(topicName):
@@ -92,6 +94,17 @@ func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64,
 		return sszOffsetSize + clparams.XMSSSignatureSize + executionPayloadBidSize + beacon.MaxBlobCommittmentsPerBlock*kzgCommitmentSize, true
 	case topicName == TopicNameAttesterSlashing:
 		return math.MaxUint64, true
+	case topicName == TopicNamePayloadAttestation:
+		return 8 + payloadAttDataSize + clparams.XMSSSignatureSize, true
+	case topicName == TopicNameProposerPreferences:
+		return proposerPreferencesSize + clparams.XMSSSignatureSize, true
+	case IsTopicDataColumnSidecar(topicName):
+		blobs := beacon.MaxBlobsPerBlockUpperBound()
+		if beacon.FuluForkEpoch < beacon.GloasForkEpoch {
+			return 8 + 3*sszOffsetSize + beaconBlockHeaderSize + blsSignatureSize + cltypes.KzgCommitmentsInclusionProofDepth*32 +
+				blobs*(cltypes.BytesPerCell+kzgCommitmentSize+kzgProofSize), true
+		}
+		return 8 + 2*sszOffsetSize + 8 + 32 + blobs*(cltypes.BytesPerCell+kzgProofSize), true
 	default:
 		return 0, false
 	}
