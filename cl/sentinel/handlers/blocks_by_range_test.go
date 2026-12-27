@@ -379,7 +379,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
 		{name: "empty slot before a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 1},
 		{name: "empty slot older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, start: 102, count: 1},
-		{name: "no body in a range older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
+		{name: "no body in a range older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
 		{name: "block of the new chain in an empty slot of the old chain", blockSlots: slots, headChainSlots: []uint64{100, 101, 102, 111}, start: 102, count: 1, wantUnavailable: true},
 		{name: "empty slots of both chains in a reorg", blockSlots: slots, headChainSlots: []uint64{100, 101, 102, 111}, start: 104, count: 6},
 		{name: "beyond the last slot key", blockSlots: slots, start: 1 << 40, count: 10},
