@@ -17,7 +17,6 @@
 package protocol
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -210,9 +209,8 @@ func TestSenderAsProofVerifierWithUnexecutedSetSelfDelegate(t *testing.T) {
 	code := program.New().Op(vm.CALLDATASIZE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).
 		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETSELFDELEGATE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
-	claimKey, claimMsg := common.Hash{1}, common.Hash{}
 	tx.Frames = []types.Frame{
-		types.NewFrameClaim(tx.SenderAddress, claimKey[:], claimMsg[:]).ProofFrame(nil, 5_000),
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
 	}
 	_, err := ValidateFrameTransaction(evm, tx)
@@ -227,9 +225,8 @@ func TestECDSADisabledSenderCannotVerifyItsOwnProof(t *testing.T) {
 	sender := accounts.InternAddress(tx.SenderAddress)
 	wallet := accounts.InternAddress(common.HexToAddress("0x4545"))
 	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
-	claimKey, claimMsg := common.Hash{1}, common.Hash{}
 	tx.Frames = []types.Frame{
-		types.NewFrameClaim(tx.SenderAddress, claimKey[:], claimMsg[:]).ProofFrame(nil, 10_000),
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 10_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
 	}
 	_, err := ValidateFrameTransaction(evm, tx)
@@ -285,18 +282,18 @@ func TestFrameValidationSignerShares(t *testing.T) {
 		gas                                             uint64
 		code                                            []byte
 	}{
-		{name: "other digest", gas: 6100},
-		{name: "canonical digest", canonical: true, gas: 6100},
-		{name: "paymaster other digest", paymaster: true, gas: 6100},
-		{name: "paymaster canonical digest", paymaster: true, canonical: true, gas: 6100},
-		{name: "sender excluded", sender: true, gas: 6100},
-		{name: "deployment canonical", deploy: true, canonical: true, gas: 6100},
-		{name: "reverted helper", revert: true, gas: 6100},
-		{name: "rejected code", rejected: true, gas: 6100, code: []byte{byte(vm.STOP)}},
-		{name: "delegation", gas: 6100, code: types.AddressToDelegation(accounts.ZeroAddress)},
-		{name: "ECDSA-disabled delegation", rejected: true, gas: 6100, code: ecdsaDisabledDelegation},
-		{name: "unpaid read", gas: 6099},
-		{name: "invalid recovery", invalid: true, gas: 6100},
+		{name: "other digest", gas: 5900},
+		{name: "canonical digest", canonical: true, gas: 5900},
+		{name: "paymaster other digest", paymaster: true, gas: 5900},
+		{name: "paymaster canonical digest", paymaster: true, canonical: true, gas: 5900},
+		{name: "sender excluded", sender: true, gas: 5900},
+		{name: "deployment canonical", deploy: true, canonical: true, gas: 5900},
+		{name: "reverted helper", revert: true, gas: 5900},
+		{name: "rejected code", rejected: true, gas: 5900, code: []byte{byte(vm.STOP)}},
+		{name: "delegation", gas: 5900, code: types.AddressToDelegation(accounts.ZeroAddress)},
+		{name: "ECDSA-disabled delegation", rejected: true, gas: 5900, code: ecdsaDisabledDelegation},
+		{name: "unpaid read", gas: 5899},
+		{name: "invalid recovery", invalid: true, gas: 5900},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var evm *vm.EVM
@@ -356,7 +353,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			}
 			result, err := ValidateFrameTransaction(evm, tx)
 			require.NoError(t, err)
-			if tc.sender || tc.invalid || tc.gas < 6100 {
+			if tc.sender || tc.invalid || tc.gas < 5900 {
 				require.Empty(t, result.Signers)
 				return
 			}
@@ -374,8 +371,7 @@ func TestFrameValidationZeroDeadline(t *testing.T) {
 	require.NoError(t, ts.SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
-	claimKey, claimMsg := common.Hash{1}, common.Hash{}
-	proof := types.NewFrameClaim(common.Address{1}, claimKey[:], claimMsg[:]).ProofFrame(nil, 5000)
+	proof := (types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame(nil, 5000)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "expired")
@@ -584,39 +580,35 @@ func TestFrameValidationAllowsECDSADisabledSenderAndFixedHelper(t *testing.T) {
 	require.ErrorContains(t, err, "delegated validation target")
 }
 
-func TestFrameValidationKeyedAccount(t *testing.T) {
-	verifier := common.HexToAddress("0x9999")
-	key := bytes.Repeat([]byte{7}, 44)
-	proof := types.NewFrameClaim(verifier, key, make([]byte, types.FrameWideSigHashSize)).ProofFrame(nil, 10_000)
-	env := func(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
-		evm, tx := frameTestEnv(t)
-		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-		return evm, tx
+func TestFrameValidationAllowsSetSelfDelegateDeployingSender(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	factory := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x4000"))
+	// The sender's initcode installs an ECDSA-disabled delegation to the wallet.
+	initcode := program.New().Push(wallet.Value()).Op(vm.SETSELFDELEGATE).Bytes()
+	tx.SenderAddress = types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initcode)))
+	from := accounts.InternAddress(factory)
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(tx.SenderAddress), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(from, 1, tracing.NonceChangeUnspecified))
+	// Once deployed, the sender follows its delegation to the wallet, which approves.
+	require.NoError(t, ts.SetCode(wallet, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+	factoryCode := program.New().Mstore(initcode, 0).Push0().Push(len(initcode)).Push0().Push0().Op(vm.CREATE2, vm.POP, vm.STOP)
+	require.NoError(t, ts.SetCode(from, factoryCode.Bytes(), tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameDefault, Target: &factory, Limits: mdgas.MdGas{Execution: 80_000, State: 400_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}},
 	}
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, tx.SenderAddress, result.Payer)
+}
 
-	t.Run("sender", func(t *testing.T) {
-		evm, tx := env(t)
-		setKeyedAccount(t, evm.TransactionState(), accounts.InternAddress(tx.SenderAddress), verifier, key)
-		tx.Frames = []types.Frame{proof, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
-		result, err := ValidateFrameTransaction(evm, tx)
-		require.NoError(t, err)
-		require.NotContains(t, result.Dependencies, types.FrameDefaultAccount)
-	})
-
-	// Only the sender may have delegated code during validation.
-	t.Run("payer", func(t *testing.T) {
-		evm, tx := env(t)
-		ts := evm.TransactionState()
-		payer := common.HexToAddress("0x2000")
-		setKeyedAccount(t, ts, accounts.InternAddress(payer), verifier, key)
-		approveExecution := program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes()
-		require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approveExecution, tracing.CodeChangeUnspecified))
-		tx.Frames = []types.Frame{
-			proof,
-			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 10_000}},
-			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 10_000}},
-		}
-		_, err := ValidateFrameTransaction(evm, tx)
-		require.ErrorContains(t, err, "delegated validation target")
-	})
+func TestFrameValidationRejectsSetSelfDelegateDeployingNonSender(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	// The deploy frame runs SETSELFDELEGATE with the factory, not tx.sender, as the
+	// execution-context address, so the deploy-frame exception does not apply.
+	prependCode(t, evm.TransactionState(), common.HexToAddress("0x2000"), program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes())
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
 }

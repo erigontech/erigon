@@ -300,32 +300,6 @@ func TestAccountRead(t *testing.T) {
 	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
 }
 
-func TestStorageAccess(t *testing.T) {
-	tracer, err := newJsTracer(`{
-		access: null,
-		storageAccess: function(addr, slot, db, ctx) {
-			this.access = {address: toHex(addr), slot: toHex(slot), value: toHex(db.getState(addr, slot)), from: toHex(ctx.from)};
-		},
-		fault: function() {},
-		result: function() { return this.access; }
-	}`, nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tracer.OnStorageAccess)
-	ts := state.New(state.NewNoopReader())
-	t.Cleanup(ts.Close)
-	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
-	from := accounts.InternAddress(common.HexToAddress("0x2000"))
-	slot := accounts.InternKey(common.Hash{31: 7})
-	require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(42)))
-	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
-	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
-	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
-	tracer.OnStorageAccess(addr, slot)
-	result, err := tracer.GetResult()
-	require.NoError(t, err)
-	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","slot":"0x0000000000000000000000000000000000000000000000000000000000000007","value":"0x000000000000000000000000000000000000000000000000000000000000002a","from":"0x0000000000000000000000000000000000002000"}`, string(result))
-}
-
 func TestAccountReadError(t *testing.T) {
 	tracer, err := newJsTracer(`{
 		reads: 0,
@@ -810,22 +784,4 @@ func TestTopLevelPrimitiveResults(t *testing.T) {
 	require.Error(t, nestedErr)
 	_, err = run(`42n`)
 	require.EqualError(t, err, nestedErr.Error(), "a top-level BigInt fails as a nested one does")
-}
-
-func TestCodeChangeBufferDoesNotAliasPrevCode(t *testing.T) {
-	tracer, err := newJsTracer(`{
-		codeChange: function(addr, prevCode, db, ctx) { prevCode[0] = 0xfe; },
-		fault: function() {},
-		result: function() { return null; }
-	}`, nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tracer.OnCodeChangeV2)
-	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
-	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
-	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), addr)
-	prevCode := []byte{byte(vm.STOP)}
-	tracer.OnCodeChangeV2(addr, accounts.EmptyCodeHash, prevCode, accounts.EmptyCodeHash, nil, tracing.CodeChangeUnspecified)
-	_, err = tracer.GetResult()
-	require.NoError(t, err)
-	require.Equal(t, []byte{byte(vm.STOP)}, prevCode)
 }

@@ -250,6 +250,20 @@ func TestJournalRevert_FrameTransient(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, &key), "revert restores transient storage after a frame reset")
 }
 
+func TestJournalRevert_VouchStorage(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x08})
+	key := TransientKey(*uint256.NewInt(1))
+	ts := revertIBS(&emptyReader{})
+
+	snap := ts.PushSnapshot()
+	ts.SetVouch(addr, &key, uint256.NewInt(99))
+	require.Equal(t, *uint256.NewInt(99), ts.GetVouch(addr, &key), "SetVouch set the slot")
+
+	ts.RevertToSnapshot(snap, nil)
+	require.Equal(t, uint256.Int{}, ts.GetVouch(addr, &key), "revert clears the vouch slot")
+}
+
 // A storage charge records the frame that owns the refund. Reverting the owner
 // change has two branches: a freshly installed owner (no prior owner) is removed,
 // and an owner that overwrote an earlier frame's is restored to that earlier frame
@@ -514,6 +528,7 @@ var journalKindRevertCoverage = map[entryKind]string{
 	kindFrameStateGas:        "TestJournalRevert_FrameStateGas",
 	kindFrameTransient:       "TestJournalRevert_FrameTransient",
 	kindFrameStorageOwner:    "TestJournalRevert_FrameStorageOwner",
+	kindVouchStorage:         "TestJournalRevert_VouchStorage",
 }
 
 func TestJournalRevertCoverageComplete(t *testing.T) {

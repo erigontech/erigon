@@ -905,25 +905,6 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
 }
 
-func TestFrameSstoreChargesItsOwnSlotInAFreshCallContext(t *testing.T) {
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	account := accounts.InternAddress(common.Address{19: 0x20})
-	slot := types.FrameKeySlot(0)
-	require.NoError(t, ts.SetState(account, slot, *uint256.NewInt(1)))
-	ts.AddSlotToAccessList(account, slot)
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-	evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{}}}, uint256.Int{})
-	// A context that the pool has just allocated was never reset by putCallContext.
-	evm.spareFrame = &CallContext{}
-	gas := uint64(10_000)
-	require.NoError(t, evm.frameSstore(account, slot, *uint256.NewInt(2), &gas))
-	require.Equal(t, 10_000-params.WarmStorageReadCostEIP2929, gas, "a write to a warm slot changed in this transaction pays the warm access only")
-	stored, err := ts.GetState(account, slot)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), stored.Uint64())
-}
-
 func TestSelfDelegationBeforeActivation(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = nil
