@@ -387,15 +387,10 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 // the necessary steps to create accounts and reverses the state in case of an
 // execution error or failed value transfer.
 func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	ret, gasRemaining, gasUsed, err = evm.call(caller, addr, input, gas, value, bailout, nil)
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
-		return evm.runFrames()
-	}
-	return ret, gasRemaining, gasUsed, err
+	return evm.call(caller, addr, input, gas, value, bailout, nil)
 }
 
-// call starts a CALL: it returns errEnterFrame when it pushed a frame for the callee's code, and opCall
-// passes its frame's memo of the last callee.
+// call is Call for opCall, which passes its frame's memo of the last callee.
 func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
@@ -525,7 +520,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
 		evm.pushFrame(CALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		return nil, gasRemaining, gasUsed, errEnterFrame
+		return evm.runCallee(depth)
 	}
 	if err == nil && depth == 0 {
 		err = evm.commitPendingDelegations()
@@ -547,15 +542,6 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	ret, gasRemaining, gasUsed, err = evm.callCode(caller, addr, input, gas, value)
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
-		return evm.runFrames()
-	}
-	return ret, gasRemaining, gasUsed, err
-}
-
-// callCode starts a CALLCODE: it returns errEnterFrame when it pushed a frame for the callee's code.
-func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -624,7 +610,7 @@ func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input [
 		contract := Contract{caller: caller, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
 		evm.pushFrame(CALLCODE, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		return nil, gasRemaining, gasUsed, errEnterFrame
+		return evm.runCallee(depth)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -638,15 +624,6 @@ func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input [
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	ret, gasRemaining, gasUsed, err = evm.delegateCall(caller, callerAddress, addr, input, value, gas)
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
-		return evm.runFrames()
-	}
-	return ret, gasRemaining, gasUsed, err
-}
-
-// delegateCall starts a DELEGATECALL: it returns errEnterFrame when it pushed a frame for the callee's code.
-func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -706,7 +683,7 @@ func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Add
 		contract := Contract{caller: callerAddress, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
 		evm.pushFrame(DELEGATECALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		return nil, gasRemaining, gasUsed, errEnterFrame
+		return evm.runCallee(depth)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -719,15 +696,6 @@ func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Add
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	ret, gasRemaining, gasUsed, err = evm.staticCall(caller, addr, input, gas)
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
-		return evm.runFrames()
-	}
-	return ret, gasRemaining, gasUsed, err
-}
-
-// staticCall starts a STATICCALL: it returns errEnterFrame when it pushed a frame for the callee's code.
-func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -801,7 +769,7 @@ func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input
 		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
 		evm.pushFrame(STATICCALL, caller, addr, gas, snapshot, gasTracing, &contract, input, true)
-		return nil, gasRemaining, gasUsed, errEnterFrame
+		return evm.runCallee(depth)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -818,7 +786,6 @@ type callFrame struct {
 	snapshot        int
 	gasTracing      bool
 	restoreReadonly bool
-	entered         bool // the loop runs child
 	child           *CallContext
 	retOffset       uint64
 	retSize         uint64
@@ -826,14 +793,30 @@ type callFrame struct {
 	chargeNewAccount bool
 }
 
-// pushFrame records a call or create whose code the loop runs, and builds the context for that code.
+// pushFrame records a call or create whose code the loop runs, builds the context for that code and enters it.
 func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
 	child := evm.getCallContext(contract, input, gas)
 	evm.startFrame(child)
+	restoreReadonly := readOnly && !evm.readOnly
 	evm.callStack.frames = append(evm.callStack.frames, callFrame{
 		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot, gasTracing: gasTracing,
-		restoreReadonly: readOnly && !evm.readOnly, child: child,
+		restoreReadonly: restoreReadonly, child: child,
 	})
+	// Every returning call sets new return data, so the old buffer need not be kept.
+	evm.returnData = nil
+	if restoreReadonly {
+		evm.readOnly = true
+	}
+	evm.depth++
+}
+
+// runCallee runs the frame a call or create at depth pushed: the outermost one runs its loop here,
+// and a call opcode's loop switches to it on errEnterFrame.
+func (evm *EVM) runCallee(depth int) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	if depth == 0 {
+		return evm.runFrames()
+	}
+	return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, errEnterFrame
 }
 
 type codeAndHash struct {
@@ -921,11 +904,7 @@ func (evm *EVM) hasCreateCollision(address accounts.Address) (bool, error) {
 
 // create creates a new contract using code as deployment code.
 func (evm *EVM) create(caller accounts.Address, codeAndHash *codeAndHash, gas mdgas.MdGas, value uint256.Int, address accounts.Address, typ OpCode, incrementNonce bool, bailout bool) ([]byte, accounts.Address, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	ret, address, gasRemaining, gasUsed, err := evm.createWithPreparation(caller, codeAndHash, gas, value, address, typ, incrementNonce, bailout, nil)
-	if err == errEnterFrame { //nolint:errorlint // sentinel from createWithPreparation
-		ret, gasRemaining, gasUsed, err = evm.runFrames()
-	}
-	return ret, address, gasRemaining, gasUsed, err
+	return evm.createWithPreparation(caller, codeAndHash, gas, value, address, typ, incrementNonce, bailout, nil)
 }
 
 func (evm *EVM) createPrepared(caller accounts.Address, codeAndHash *codeAndHash, gas mdgas.MdGas, value uint256.Int, address accounts.Address, typ OpCode, preparation createPreparation) ([]byte, accounts.Address, mdgas.MdGas, mdgas.MdGasUsage, error) {
@@ -1039,7 +1018,8 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 	entered = true
 	evm.pushFrame(typ, caller, address, gas, snapshot, gasTracing, &contract, nil, false)
-	return nil, address, gasRemaining, gasUsed, errEnterFrame
+	ret, gasRemaining, gasUsed, err = evm.runCallee(depth)
+	return ret, address, gasRemaining, gasUsed, err
 }
 
 // depositCode stores the code a constructor returned and charges for it, or reverts the creation when it failed.

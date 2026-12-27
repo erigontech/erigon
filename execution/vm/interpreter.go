@@ -588,7 +588,7 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 
 // runFrames runs the top frame, and the frames its calls push, in one loop until the top frame ends.
 func (evm *EVM) runFrames() (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	if evm.depth == 0 {
+	if len(evm.callStack.frames) == 1 {
 		defer func() { evm.txOutput = nil }()
 	}
 	tracer := evm.config.Tracer
@@ -630,7 +630,7 @@ func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 	}()
 	var (
 		op          OpCode // current opcode
-		callContext = evm.enterTop()
+		callContext = evm.topContext()
 		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
@@ -829,24 +829,15 @@ func (evm *EVM) startFrame(ctx *CallContext) {
 
 var errEnterFrame = &loopSignal{"enter call frame"}
 
-// enterTop starts the code of the top frame in the loop.
-func (evm *EVM) enterTop() *CallContext {
-	f := &evm.callStack.frames[len(evm.callStack.frames)-1]
-	f.entered = true
-	// Every returning call sets new return data, so the old buffer need not be kept.
-	evm.returnData = nil
-	if f.restoreReadonly {
-		evm.readOnly = true
-	}
-	evm.depth++
-	return f.child
+func (evm *EVM) topContext() *CallContext {
+	return evm.callStack.frames[len(evm.callStack.frames)-1].child
 }
 
 // switchFrame moves the loop into the frame a call opcode pushed, on errEnterFrame, or else
 // back to the caller after the code of the top frame stopped with ret and err.
 func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-		child := evm.enterTop()
+		child := evm.topContext()
 		child.nested = true
 		return child, 0
 	}
@@ -928,12 +919,10 @@ func (evm *EVM) unwindCallFrames(base int) {
 			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}
 		evm.putCallContext(f.child)
-		if f.entered {
-			if f.restoreReadonly {
-				evm.readOnly = false
-			}
-			evm.depth--
+		if f.restoreReadonly {
+			evm.readOnly = false
 		}
+		evm.depth--
 	}
 }
 

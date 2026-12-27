@@ -1357,7 +1357,7 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value)
+	ret, returnGas, childGasUsage, err := evm.CallCode(scope.Contract.Address(), toAddr, args, gas, *value)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		evm.setReturnArea(retOffset, retSize)
 		return pc, nil, errEnterFrame
@@ -1381,7 +1381,7 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas)
+	ret, returnGas, childGasUsage, err := evm.DelegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		evm.setReturnArea(retOffset, retSize)
 		return pc, nil, errEnterFrame
@@ -1415,7 +1415,7 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas)
+	ret, returnGas, childGasUsage, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, gas)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		evm.setReturnArea(retOffset, retSize)
 		return pc, nil, errEnterFrame

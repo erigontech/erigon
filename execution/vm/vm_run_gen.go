@@ -22,7 +22,7 @@ func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, ga
 	}()
 	var (
 		op          OpCode // current opcode
-		callContext = evm.enterTop()
+		callContext = evm.topContext()
 		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
