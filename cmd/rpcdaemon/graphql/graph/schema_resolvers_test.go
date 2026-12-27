@@ -407,6 +407,15 @@ func (m *mockGraphQLAPI) GetPendingTransactions(_ context.Context) ([]types.Tran
 	return m.pendingTxns, m.pendingErr
 }
 
+func (m *mockGraphQLAPI) GetPoolTransaction(_ context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	for _, txn := range m.pendingTxns {
+		if txn.Hash() == hash {
+			return txn, true, nil
+		}
+	}
+	return nil, false, m.pendingErr
+}
+
 func TestBlockResolver_Logs(t *testing.T) {
 	blockHash := "0x" + strings.Repeat("aa", 32)
 	addr := "0x1234567890123456789012345678901234567890"
@@ -793,6 +802,13 @@ func TestQueryResolver_Transaction_InvalidHash(t *testing.T) {
 	}
 }
 
+func TestQueryResolver_TransactionPoolError(t *testing.T) {
+	mock := &mockGraphQLAPI{pendingErr: errors.New("pool error")}
+	r := &queryResolver{&Resolver{GraphQLAPI: mock}}
+	_, err := r.Transaction(t.Context(), common.Hash{0x01}.Hex())
+	require.ErrorIs(t, err, mock.pendingErr)
+}
+
 func TestQueryResolver_Pending(t *testing.T) {
 	requesting := func(field string) context.Context {
 		ctx := graphql.WithOperationContext(t.Context(), &graphql.OperationContext{})
@@ -888,12 +904,19 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 	v, r, s := blobTxn.RawSignatureValues()
 	pooledBlobTxn := blobTxn.WithSidecar(&types.BlobTxWrapper{WrapperVersion: 1})
 	creation := sign(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 53000}, GasPrice: *uint256.NewInt(60)}, *types.MakeFrontierSigner())
+	setCode := sign(&types.SetCodeTransaction{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{GasLimit: 60000, To: &to},
+			ChainID:  *uint256.NewInt(1337), TipCap: *uint256.NewInt(2), FeeCap: *uint256.NewInt(100),
+		},
+		Authorizations: []types.Authorization{{ChainID: *uint256.NewInt(1337), Address: to}},
+	}, signer)
 
-	query := func(txn types.Transaction, fields string) (string, *mockGraphQLAPI) {
+	post := func(txn types.Transaction, query string) (string, *mockGraphQLAPI) {
 		mock := &mockGraphQLAPI{accountBalance: "0x1", accountCode: "0x", pendingTxns: []types.Transaction{txn}}
 		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
 		srv.AddTransport(transport.POST{})
-		body, err := json.Marshal(map[string]string{"query": "{pending{transactions{" + fields + "}}}"})
+		body, err := json.Marshal(map[string]string{"query": query})
 		require.NoError(t, err)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -902,6 +925,15 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		return rec.Body.String(), mock
 	}
 	want := func(txn string) string { return `{"data":{"pending":{"transactions":[` + txn + `]}}}` }
+	// query also looks the transaction up by hash: both queries must give the same fields.
+	query := func(txn types.Transaction, fields string) (string, *mockGraphQLAPI) {
+		pending, mock := post(txn, "{pending{transactions{"+fields+"}}}")
+		byHash, byHashMock := post(txn, `{transaction(hash:"`+txn.Hash().Hex()+`"){`+fields+`}}`)
+		byHash = strings.TrimSuffix(strings.TrimPrefix(byHash, `{"data":{"transaction":`), `}}`)
+		require.JSONEq(t, pending, want(byHash))
+		require.Equal(t, mock.accountInfoBlockNum, byHashMock.accountInfoBlockNum)
+		return pending, mock
+	}
 
 	got, _ := query(pooledBlobTxn, `hash nonce gas type value gasPrice maxFeePerGas maxPriorityFeePerGas maxFeePerBlobGas inputData v r s accessList{address storageKeys}`)
 	require.JSONEq(t, want(`{"hash":"`+blobTxn.Hash().Hex()+`","nonce":"0x3","gas":"0x5208","type":"0x3","value":"0x5",
@@ -925,6 +957,10 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 	require.JSONEq(t, want(`{"from":{"address":"`+sender+`"},"to":null,"value":"0x0","gasPrice":"0x3c","maxFeePerGas":null,
 		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
+
+	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas from{address} accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2",
+		"from":{"address":"`+sender+`"},"accessList":[]}`), got)
 
 	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
 	frame.SetSender(accounts.InternAddress(frame.SenderAddress))
