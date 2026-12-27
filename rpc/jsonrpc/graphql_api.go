@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm"
-	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -61,6 +60,9 @@ type GraphQLReceipt struct {
 	MaxPriorityFeePerGas *uint256.Int     `json:"maxPriorityFeePerGas,omitempty"`
 	MaxFeePerBlobGas     *hexutil.U256    `json:"maxFeePerBlobGas,omitempty"`
 	AccessList           types.AccessList `json:"accessList"`
+	V                    *hexutil.U256    `json:"v"`
+	R                    *hexutil.U256    `json:"r"`
+	S                    *hexutil.U256    `json:"s"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -69,6 +71,7 @@ func (r GraphQLReceipt) MarshalFastJSONTo(s *jsonstream.Stream) error {
 }
 
 func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfig *chain.Config, header *types.Header) *GraphQLReceipt {
+	v, r, s := txn.RawSignatureValues()
 	transaction := &GraphQLReceipt{
 		RPCReceipt: ethutils.MarshalReceipt(receipt, txn, chainConfig, header, true),
 		Nonce:      txn.GetNonce(),
@@ -76,6 +79,9 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 		Data:       txn.GetData(),
 		Gas:        txn.GetGasLimit(),
 		AccessList: txn.GetAccessList(),
+		V:          (*hexutil.U256)(v),
+		R:          (*hexutil.U256)(r),
+		S:          (*hexutil.U256)(s),
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil
@@ -495,7 +501,11 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		if decErr != nil {
 			return nil, fmt.Errorf("decoding pending transaction: %w", decErr)
 		}
-		txn.SetSender(accounts.InternAddress(gointerfaces.ConvertH160toAddress(txInfo.Sender)))
+		sender, err := poolTxnSender(txInfo.Sender)
+		if err != nil {
+			return nil, fmt.Errorf("pending transaction %x: %w", txn.Hash(), err)
+		}
+		txn.SetSender(accounts.InternAddress(sender))
 		result = append(result, txn)
 	}
 	return result, nil

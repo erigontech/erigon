@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -254,7 +255,7 @@ func TestCheckCaplinStateReplayPassesGoodSegments(t *testing.T) {
 	records, err := f.replay(t.Context(), t, 1, 1, false, f.blocks)
 	require.NoError(t, err)
 	require.Empty(t, reportedStateRootErrors(records))
-	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records))
+	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0)}, comparedStates(records))
 }
 
 func TestCheckCaplinStateReplayFailsOnChangedWord(t *testing.T) {
@@ -363,6 +364,18 @@ func TestCheckCaplinStateReplayRunsWithoutAFinalizedState(t *testing.T) {
 	records, err = f.replay(t.Context(), t, 1, 1, false, f.blocks)
 	require.NoError(t, err)
 	require.NotEmpty(t, loggedContext(records, "[integrity] CaplinStateReplay: no local finalized state loaded"))
+
+	_, _, foreign := tests.GetBellatrixRandom()
+	foreignRoot := foreign.GenesisValidatorsRoot()
+	foreignRoot[0] ^= 1
+	foreign.SetGenesisValidatorsRoot(foreignRoot)
+	f.writeFinalizedState(t, foreign)
+	records, err = f.replay(t.Context(), t, 1, 1, false, f.blocks)
+	require.NoError(t, err)
+	require.Empty(t, loggedContext(records, "[integrity] CaplinStateReplay: loaded local finalized state"))
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, loggedContext(records, "[integrity] CaplinStateReplay: no local finalized state loaded")[3].(error), &mismatch)
+	require.Equal(t, f.genesis.GenesisValidatorsRoot(), mismatch.Expected)
 }
 
 func TestCheckCaplinStateReplayNamesTheFinalizedStateThatLacksHistory(t *testing.T) {
@@ -389,7 +402,7 @@ func TestCheckCaplinStateReplayDoesNotFailSlotsThatNeedAMissingFinalizedState(t 
 		records, err := f.replay(t.Context(), t, 1, 1, true, f.blocks)
 		require.NoError(t, err)
 		require.Empty(t, reportedStateRootErrors(records))
-		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - f.cfg.SlotsPerEpoch, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", f.cfg.SlotsPerEpoch, "withoutBody", uint64(0)}, comparedStates(records))
+		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - f.cfg.SlotsPerEpoch, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", f.cfg.SlotsPerEpoch}, comparedStates(records))
 		warning := fmt.Sprint(loggedContext(records, "[integrity] CaplinStateReplay: states that need history were not checked")...)
 		require.Contains(t, warning, fmt.Sprint("states", f.cfg.SlotsPerEpoch))
 		require.Contains(t, warning, f.finalizedStatePath())
@@ -441,13 +454,13 @@ func (f *caplinStateReplayFixture) prunedBlocks(t *testing.T, prunedBelow uint64
 func TestCheckCaplinStateReplayDoesNotFailSlotsWithoutAnExecutionBody(t *testing.T) {
 	f := newCaplinStateReplayFixture(t)
 
-	t.Run("newer states are compared", func(t *testing.T) {
-		blocks, _ := f.prunedBlocks(t, replayCorruptSlot)
+	t.Run("states with pruned bodies are compared", func(t *testing.T) {
+		blocks, bodies := f.prunedBlocks(t, replayCorruptSlot)
 		records, err := f.replay(t.Context(), t, 1, 1, true, blocks)
 		require.NoError(t, err)
 		require.Empty(t, reportedStateRootErrors(records))
-		pruned := replayCorruptSlot - replayFirstBlockSlot
-		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - pruned, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", pruned, "firstWithoutBody", replayFirstBlockSlot}, comparedStates(records))
+		require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0)}, comparedStates(records))
+		require.Zero(t, bodies.reads)
 	})
 
 	t.Run("the draw has only pruned states", func(t *testing.T) {
@@ -465,19 +478,17 @@ func TestCheckCaplinStateReplayDoesNotFailSlotsWithoutAnExecutionBody(t *testing
 
 	t.Run("no state has a body", func(t *testing.T) {
 		for _, tc := range []struct {
-			ratio float64
-			first uint64
-			reads int
+			ratio  float64
+			states int
 		}{
-			{ratio: 1, first: replayFirstBlockSlot, reads: len(f.blockStates) + 1},
-			{ratio: 1e-12, first: replayLastBlockSlot, reads: 1},
+			{ratio: 1, states: len(f.blockStates)},
+			{ratio: 1e-12, states: 1},
 		} {
 			blocks, bodies := f.prunedBlocks(t, replayLastBlockSlot+1)
-			_, err := f.replay(t.Context(), t, tc.ratio, 1, true, blocks)
-			require.ErrorIs(t, err, ErrSkipped)
-			require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
-			require.ErrorContains(t, err, fmt.Sprintf("slot %d:", tc.first))
-			require.Equal(t, tc.reads, bodies.reads)
+			records, err := f.replay(t.Context(), t, tc.ratio, 1, true, blocks)
+			require.NoError(t, err)
+			require.Equal(t, []any{"states", uint64(tc.states)}, comparedStates(records)[:2])
+			require.Zero(t, bodies.reads)
 		}
 	})
 }
@@ -582,7 +593,7 @@ func TestCheckCaplinStateReplayCountsOnlyComparedStates(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("slot %d: rebuild state: failed to read historical root at index 0", replayCorruptSlot))
 	notRebuilt := len(reportedStateRootErrors(records))
 	require.Equal(t, int(f.cfg.SlotsPerEpoch), notRebuilt)
-	require.Equal(t, []any{"states", uint64(len(f.blockStates) - notRebuilt), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records))
+	require.Equal(t, []any{"states", uint64(len(f.blockStates) - notRebuilt), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0)}, comparedStates(records))
 }
 
 func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
@@ -643,7 +654,7 @@ func TestCheckCaplinStateReplayComparesOneSlotWhenTheDrawHasNoBlock(t *testing.T
 		records, err := f.replay(t.Context(), t, ratio, draw.seed, false, f.blocks)
 		require.NoError(t, err, draw.name)
 		sampled := slices.Collect((SamplerCfg{Seed: draw.seed, SampleRatio: ratio}).NewSampler().BlockNums(0, replayFixtureSlots))
-		require.Equal(t, []any{"states", uint64(1), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", uint64(len(sampled)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records), draw.name)
+		require.Equal(t, []any{"states", uint64(1), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", uint64(len(sampled)), "withoutHistory", uint64(0)}, comparedStates(records), draw.name)
 	}
 
 	f.corruptStateWord(t, snaptype.ValidatorBalance, replayLastBlockSlot, addOneGweiToFirstBalance(t))
