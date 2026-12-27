@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"time"
 
@@ -42,10 +43,13 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/threading"
 )
 
 const (
 	FullExitRequestAmount = 0
+
+	effectiveBalancesPerWorker = 1024
 )
 
 func invalidExecutionPayloadBid(format string, args ...any) error {
@@ -1246,12 +1250,18 @@ func (imp *impl) processAttestationPostAltair(
 		}
 	}
 
-	for _, attesterIndex := range attestingIndicies {
-		val, err := s.ValidatorEffectiveBalance(int(attesterIndex))
-		if err != nil {
-			return nil, err
-		}
+	// Each balance read is a likely cache miss, and an attestation can cover every validator of a slot.
+	effectiveBalances := make([]uint64, len(attestingIndicies))
+	workers := min(runtime.GOMAXPROCS(0), len(attestingIndicies)/effectiveBalancesPerWorker+1)
+	if err := threading.ParallellForLoop(workers, 0, len(attestingIndicies), func(i int) (err error) {
+		effectiveBalances[i], err = s.ValidatorEffectiveBalance(int(attestingIndicies[i]))
+		return err
+	}); err != nil {
+		return nil, err
+	}
 
+	for i, attesterIndex := range attestingIndicies {
+		val := effectiveBalances[i]
 		baseReward := (val / beaconConfig.EffectiveBalanceIncrement) * baseRewardPerIncrement
 		hadNoParticipation := s.EpochParticipationForValidatorIndex(isCurrentEpoch, int(attesterIndex)) == 0
 		willSetNewFlag := false // [New in Gloas:EIP7732]
