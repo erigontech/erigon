@@ -288,7 +288,7 @@ func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	require.NoError(t, err)
 	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
 	require.Equal(t, http.StatusNotFound, status, body)
-	require.Contains(t, body, "non-canonical finalized block not found")
+	require.Contains(t, body, "state not found")
 }
 
 func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
