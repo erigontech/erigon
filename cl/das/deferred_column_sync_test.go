@@ -357,7 +357,7 @@ func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testin
 
 			require.Equal(t, deferredColumnSync{block: block, nextAttempt: tc.first, inFlight: tc.inFlight}, *queue.entries[root])
 			require.True(t, queue.holdable(root))
-			queue.release(queue.entries[root])
+			queue.release([]*deferredColumnSync{queue.entries[root]})
 			require.True(t, isDue(queue, root, expires), "the root left the queue with its slot")
 		})
 	}
@@ -407,7 +407,7 @@ func TestDeferredColumnSyncQueueRoundThatOutlivesItsSlotKeepsTheNextRoundInFligh
 	queue.add(root, block, slotEnd)
 	queue.start([]common.Hash{root})
 
-	queue.release(round)
+	queue.release([]*deferredColumnSync{round})
 
 	require.True(t, queue.entries[root].inFlight)
 }
