@@ -342,6 +342,15 @@ func (b *BeaconRpcP2P) decodeExecutionPayloadEnvelopes(ctx context.Context, requ
 		if err := envelope.ValidateForConfig(b.beaconConfig); err != nil {
 			return envelopes, fmt.Errorf("%w: execution payload envelope %s validation: %w", ErrInvalidResponse, requestKind, err)
 		}
+		slot := envelope.Message.Payload.SlotNumber
+		expectedForkDigest, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
+		if err != nil {
+			return envelopes, err
+		}
+		if data.forkDigest != expectedForkDigest {
+			b.BanPeerForInvalidData(ctx, pid)
+			return envelopes, fmt.Errorf("%w: execution payload envelope %s fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, requestKind, data.forkDigest, slot, expectedForkDigest)
+		}
 		envelopes = append(envelopes, envelope)
 	}
 	if responseErr == nil {
