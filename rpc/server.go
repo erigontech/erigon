@@ -189,23 +189,16 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
 		tooLarge, isTooLarge := errors.AsType[*batchTooLargeError](err)
 		if err == nil || isTooLarge {
-			// Refused and empty batches get an answer too, so they count as one call.
-			calls := int64(max(len(msgs), 1))
-			err = queue.add(&queuedRequest{
-				calls:   calls,
-				bytes:   int64(codec.messageSize()) + calls*queuedCallOverhead,
-				release: codec.takeRelease(),
-				start: func(done func()) {
-					switch {
-					case isTooLarge:
-						h.handleBatchTooLarge(tooLarge, done)
-					case batch:
-						h.handleBatch(msgs, done)
-					default:
-						h.handleMsg(msgs[0], nil, done)
-					}
-				},
-			})
+			err = queue.add(newQueuedRequest(codec, len(msgs), s.batchConcurrency, func(done func()) {
+				switch {
+				case isTooLarge:
+					h.handleBatchTooLarge(tooLarge, done)
+				case batch:
+					h.handleBatch(msgs, done)
+				default:
+					h.handleMsg(msgs[0], nil, done)
+				}
+			}))
 		}
 		if err != nil {
 			queue.close()
@@ -213,9 +206,14 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 			// are still being served on it. Cancel them before waiting for them.
 			h.cancelRoot()
 			if errors.Is(err, errCallQueueFull) {
+				callQueueRejected.Inc()
 				h.log().Debug("Closing RPC connection", "err", err)
 				// The client may not read, and a call blocked on its answer ends only with the connection.
-				codec.Close()
+				if ws, ok := codec.(*websocketCodec); ok {
+					ws.refuse(err.Error())
+				} else {
+					codec.Close()
+				}
 			}
 			h.close(err, nil)
 			return

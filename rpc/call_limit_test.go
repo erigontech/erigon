@@ -45,6 +45,11 @@ func (s *workService) begin() func() {
 
 func (s *workService) Quick() { s.begin()() }
 
+func (s *workService) Nap() {
+	defer s.begin()()
+	time.Sleep(50 * time.Millisecond)
+}
+
 func (s *workService) Second() {
 	defer s.begin()()
 	time.Sleep(time.Second)
@@ -73,6 +78,7 @@ func serveWorkOn(t *testing.T, callLimit, queueLimit int64) (*workService, *Serv
 	server := newTestServer(logger)
 	server.callLimit = callLimit
 	server.queueLimit = queueLimit
+	server.batchConcurrency = 3
 	server.SetBatchLimit(testBatchLimit)
 	service := new(workService)
 	require.NoError(t, server.RegisterName("work", service))
@@ -170,9 +176,9 @@ func TestCallLimitCountsBatchCalls(t *testing.T) {
 		sizes   [2]int
 		started int
 	}{
-		"both fit":              {sizes: [2]int{2, 2}, started: 4},
-		"second must wait":      {sizes: [2]int{3, 3}, started: 3},
-		"larger than the limit": {sizes: [2]int{10, 1}, started: 10},
+		"both fit":                    {sizes: [2]int{2, 2}, started: 4},
+		"second must wait":            {sizes: [2]int{3, 3}, started: 3},
+		"counts what it runs at once": {sizes: [2]int{10, 1}, started: 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -232,7 +238,8 @@ func TestCallQueueFullClosesConnection(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				waiting := 2 * (int64(len(workCall(1, method))) + queuedCallOverhead)
+				// Room for two calls, whose buffers may be up to twice their size.
+				waiting := 2 * int64(2*len(workCall(1, method))+queuedCallOverhead)
 				service, server, conn := serveWorkOn(t, 1, waiting)
 				start := time.Now()
 				sendAll(conn, workCall(1, method), workCall(2, method), workCall(3, method))

@@ -259,7 +259,7 @@ type jsonCodec struct {
 	// frame holds nothing.
 	readFrame    func() ([]byte, func(), error)
 	release      func()            // releases the last frame read, until taken
-	lastSize     int               // size of the last message read
+	lastSize     int               // memory held by the last message read
 	encMu        sync.Mutex        // guards the encoder
 	encode       func(v any) error // encoder to allow multiple transports
 	conn         deadlineCloser
@@ -349,7 +349,7 @@ func (c *jsonCodec) ReadBatch(batchLimit int) (messages []*jsonrpcMessage, batch
 	if err != nil {
 		return nil, false, err
 	}
-	c.lastSize = len(rawmsg)
+	c.lastSize = cap(rawmsg)
 	messages, batch, err = parseMessage(rawmsg, batchLimit)
 	if err != nil {
 		// A batch over the limit keeps its frame until its error, which holds the frame's

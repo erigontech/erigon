@@ -17,18 +17,20 @@
 package rpc
 
 import (
+	"container/list"
 	"errors"
 	"sync"
 )
 
 const (
 	// maxCallsInFlight bounds the calls of one connection that run or wait to write their answer.
-	// A batch counts as many calls as it has, and one with more calls than the limit runs alone.
+	// A batch counts as the calls it can run at once, but its answers wait in memory for the last one.
 	maxCallsInFlight = 1024
-	// maxQueuedBytes bounds the requests of one connection that wait for the calls in flight.
-	maxQueuedBytes = 16 << 20
-	// queuedCallOverhead is about what a parsed call holds besides its bytes.
-	queuedCallOverhead = 256
+	// maxQueuedBytes bounds the requests of one connection that wait for the calls in flight. It is
+	// the largest buffer that one message can take: the buffer doubles while the message is read.
+	maxQueuedBytes = 2 * MaxRequestContentLength
+	// queuedCallOverhead is about what a parsed call holds besides the buffer of its message.
+	queuedCallOverhead = 320
 )
 
 var errCallQueueFull = errors.New("too many requests are waiting on this connection")
@@ -43,10 +45,9 @@ type callQueue struct {
 
 	mu       sync.Mutex
 	inFlight int64
-	bytes    int64 // held by the waiting requests
-	first    *queuedRequest
-	last     *queuedRequest
-	starting bool // a goroutine is in startReady, which serves the others too
+	bytes    int64     // held by the waiting requests
+	waiting  list.List // of *queuedRequest
+	starting bool      // a goroutine is in startReady, which serves the others too
 	closed   bool
 }
 
@@ -56,7 +57,18 @@ type queuedRequest struct {
 	bytes   int64
 	start   func(done func()) // done is called once the answer is written
 	release func()            // frees the request, may be nil
-	next    *queuedRequest
+}
+
+// newQueuedRequest wraps the last message read from codec, which holds the given number of calls.
+func newQueuedRequest(codec ServerCodec, calls int, batchConcurrency uint, start func(done func())) *queuedRequest {
+	// Refused and empty batches get an answer too, so they count as one call.
+	calls = max(calls, 1)
+	return &queuedRequest{
+		calls:   int64(min(uint(calls), batchConcurrency)),
+		bytes:   int64(codec.messageSize()) + int64(calls)*queuedCallOverhead,
+		release: codec.takeRelease(),
+		start:   start,
+	}
 }
 
 // add starts the request, or queues it behind the calls in flight. It fails when the queue is
@@ -64,17 +76,12 @@ type queuedRequest struct {
 func (q *callQueue) add(r *queuedRequest) error {
 	r.calls = min(r.calls, q.maxInFlight)
 	q.mu.Lock()
-	if q.first != nil && q.bytes+r.bytes > q.maxBytes {
+	if q.waiting.Len() > 0 && q.bytes+r.bytes > q.maxBytes {
 		q.mu.Unlock()
 		r.free()
 		return errCallQueueFull
 	}
-	if q.first == nil {
-		q.first = r
-	} else {
-		q.last.next = r
-	}
-	q.last = r
+	q.waiting.PushBack(r)
 	q.bytes += r.bytes
 	q.mu.Unlock()
 	q.startReady()
@@ -90,9 +97,13 @@ func (q *callQueue) startReady() {
 	}
 	q.starting = true
 	defer func() { q.starting = false }()
-	for q.first != nil && !q.isClosed() && q.inFlight+q.first.calls <= q.maxInFlight {
-		r := q.first
-		q.first = r.next
+	for q.waiting.Len() > 0 && !q.isClosed() {
+		first := q.waiting.Front()
+		r := first.Value.(*queuedRequest)
+		if q.inFlight+r.calls > q.maxInFlight {
+			return
+		}
+		q.waiting.Remove(first)
 		q.bytes -= r.bytes
 		q.inFlight += r.calls
 		q.mu.Unlock()
@@ -121,13 +132,13 @@ func (q *callQueue) isClosed() bool {
 // close drops the waiting requests.
 func (q *callQueue) close() {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.closed = true
-	r := q.first
-	q.first, q.bytes = nil, 0
-	q.mu.Unlock()
-	for ; r != nil; r = r.next {
-		r.free()
+	for e := q.waiting.Front(); e != nil; e = e.Next() {
+		e.Value.(*queuedRequest).free()
 	}
+	q.waiting.Init()
+	q.bytes = 0
 }
 
 func (r *queuedRequest) free() {
