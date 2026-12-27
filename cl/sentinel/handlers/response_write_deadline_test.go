@@ -21,15 +21,11 @@ import (
 	"context"
 	"io"
 	"os"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -44,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/snappypool"
 	"github.com/erigontech/erigon/common/ssz"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 const (
@@ -100,7 +97,7 @@ func (s *slowLinkStream) Close() error { s.closed = true; return nil }
 
 type slowLinkFixture struct {
 	handlers  *ConsensusHandlers
-	cfg       *clparams.BeaconChainConfig
+	blocks    *tests.MockBlockReader
 	fc        *mock_services.ForkChoiceStorageMock
 	roots     []common.Hash
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
@@ -131,7 +128,7 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
 	return &slowLinkFixture{
 		handlers:  NewConsensusHandlers(t.Context(), store, indiciesDB, h, &clparams.NetworkConfig{}, nil, cfg, nil, nil, fc, nil, nil, nil, true, nil),
-		cfg:       cfg,
+		blocks:    store,
 		fc:        fc,
 		roots:     roots,
 		envelopes: envelopes,
@@ -141,65 +138,46 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 type slowLinkCase struct {
 	name     string
 	protocol string
-	handler  func(*ConsensusHandlers, network.Stream) error
-	request  func(*slowLinkFixture) ssz.EncodableSSZ
+	request  ssz.EncodableSSZ
 }
 
-func requestedRoots(f *slowLinkFixture, limit uint64) ssz.EncodableSSZ {
-	roots := solid.NewHashList(int(limit))
+func (f *slowLinkFixture) requestedRoots() ssz.EncodableSSZ {
+	roots := solid.NewHashList(slowLinkChunks)
 	for _, root := range f.roots[:slowLinkChunks] {
 		roots.Append(root)
 	}
 	return roots
 }
 
-var slowLinkBlockCases = []slowLinkCase{
-	{
-		"blocks by range", communication.BeaconBlocksByRangeProtocolV2, (*ConsensusHandlers).beaconBlocksByRangeHandler,
-		func(*slowLinkFixture) ssz.EncodableSSZ {
-			return &cltypes.BeaconBlocksByRangeRequest{StartSlot: slowLinkStartSlot, Count: slowLinkChunks, Step: 1}
-		},
-	},
-	{
-		"blocks by root", communication.BeaconBlocksByRootProtocolV2, (*ConsensusHandlers).beaconBlocksByRootHandler,
-		func(f *slowLinkFixture) ssz.EncodableSSZ { return requestedRoots(f, f.cfg.MaxRequestBlocksDeneb) },
-	},
-	{
-		"blocks by head", communication.BeaconBlocksByHeadProtocolV1, (*ConsensusHandlers).beaconBlocksByHeadHandler,
-		func(f *slowLinkFixture) ssz.EncodableSSZ {
-			return &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: f.roots[slowLinkChunks-1], Count: slowLinkChunks}
-		},
-	},
+func (f *slowLinkFixture) blockCases() []slowLinkCase {
+	return []slowLinkCase{
+		{"blocks by range", communication.BeaconBlocksByRangeProtocolV2, &cltypes.BeaconBlocksByRangeRequest{StartSlot: slowLinkStartSlot, Count: slowLinkChunks, Step: 1}},
+		{"blocks by root", communication.BeaconBlocksByRootProtocolV2, f.requestedRoots()},
+		{"blocks by head", communication.BeaconBlocksByHeadProtocolV1, &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: f.roots[slowLinkChunks-1], Count: slowLinkChunks}},
+	}
 }
 
-var slowLinkEnvelopeCases = []slowLinkCase{
-	{
-		"envelopes by range", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, (*ConsensusHandlers).executionPayloadEnvelopesByRangeHandler,
-		func(*slowLinkFixture) ssz.EncodableSSZ {
-			return &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: slowLinkChunks}
-		},
-	},
-	{
-		"envelopes by root", communication.ExecutionPayloadEnvelopesByRootProtocolV1, (*ConsensusHandlers).executionPayloadEnvelopesByRootHandler,
-		func(f *slowLinkFixture) ssz.EncodableSSZ { return requestedRoots(f, f.cfg.MaxRequestPayloads) },
-	},
+func (f *slowLinkFixture) envelopeCases() []slowLinkCase {
+	return []slowLinkCase{
+		{"envelopes by range", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: slowLinkChunks}},
+		{"envelopes by root", communication.ExecutionPayloadEnvelopesByRootProtocolV1, f.requestedRoots()},
+	}
 }
 
-var slowLinkCases = slices.Concat(slowLinkBlockCases, slowLinkEnvelopeCases)
+func (f *slowLinkFixture) cases() []slowLinkCase {
+	return append(f.blockCases(), f.envelopeCases()...)
+}
 
 func (f *slowLinkFixture) serve(t *testing.T, tc slowLinkCase, stream *slowLinkStream) (elapsed time.Duration) {
 	t.Helper()
-	var request bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, tc.request(f)))
-	stream.request = bytes.NewReader(request.Bytes())
-	stream.conn = &remotePeerConn{peerID: peer.ID("slow-link-peer")}
-	stream.protocol = protocol.ID(tc.protocol)
+	stream.envelopeHandlerStream = *newHandlerTestStream(t, tc.protocol, tc.request)
 	synctest.Test(t, func(t *testing.T) {
+		cfg := f.handlers.beaconConfig
 		f.handlers.ctx = t.Context()
 		f.handlers.rateLimiter = newPeerRateLimiter()
-		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*f.cfg.SecondsPerSlot, common.Hash{}, f.cfg)
+		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
 		stream.start = time.Now()
-		f.handlers.wrapStreamHandler(tc.protocol, func(s network.Stream) error { return tc.handler(f.handlers, s) })(stream)
+		f.handlers.handlers[stream.Protocol()](stream)
 		elapsed = time.Since(stream.start)
 	})
 	return elapsed
@@ -227,7 +205,7 @@ func responseChunkEnds(t *testing.T, response []byte) (ends []int) {
 
 func TestBlockAndEnvelopeResponsesRenewTheWriteDeadlineBeforeEveryChunk(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	for _, tc := range slowLinkCases {
+	for _, tc := range f.cases() {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &slowLinkStream{chunkTime: 3 * time.Second}
 
@@ -261,7 +239,7 @@ func TestBlockAndEnvelopeResponsesStopBetweenChunksOnceTheBudgetIsSpent(t *testi
 		{"spent before the first chunk still serves one", 30 * time.Second, 0, 1},
 		{"just below the budget before the first chunk serves all", 30*time.Second - time.Nanosecond, 0, slowLinkChunks},
 	} {
-		for _, tc := range slowLinkCases {
+		for _, tc := range f.cases() {
 			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
 				stream := &slowLinkStream{requestTime: timing.requestTime, chunkTime: timing.chunkTime}
 
@@ -287,7 +265,7 @@ func TestBlockAndEnvelopeResponsesAreCutAtTheHardStop(t *testing.T) {
 		{"a chunk that leaves before the hard stop is sent", 4 * time.Second, 1},
 		{"a chunk still unsent at the hard stop is cut", 5 * time.Second, 0},
 	} {
-		for _, tc := range slowLinkCases {
+		for _, tc := range f.cases() {
 			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
 				stream := &slowLinkStream{requestTime: 35 * time.Second, chunkTime: timing.chunkTime}
 
@@ -303,7 +281,7 @@ func TestBlockAndEnvelopeResponsesAreCutAtTheHardStop(t *testing.T) {
 
 func TestBlockAndEnvelopeResponsesStopBeforeAChunkWhoseDeadlineRenewalFails(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	for _, tc := range slowLinkCases {
+	for _, tc := range f.cases() {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &slowLinkStream{failRenewalAt: 2}
 
@@ -315,66 +293,89 @@ func TestBlockAndEnvelopeResponsesStopBeforeAChunkWhoseDeadlineRenewalFails(t *t
 	}
 }
 
-type contextRebuilder struct {
-	*testEnvelopeRebuilder
-	hang bool
+type slowBlockReader struct {
+	*tests.MockBlockReader
+	readTime time.Duration
 }
 
-func (r contextRebuilder) TryRebuild(ctx context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	if r.hang {
-		<-ctx.Done()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return r.testEnvelopeRebuilder.TryRebuild(ctx, prepared)
+func (r slowBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	time.Sleep(r.readTime)
+	return r.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
 }
 
-func (f *slowLinkFixture) rebuildAllEnvelopes(hang bool) {
-	for _, root := range f.roots {
-		f.fc.DeleteEnvelope(root)
-	}
-	f.handlers.envelopeRebuilder = contextRebuilder{testEnvelopeRebuilder: &testEnvelopeRebuilder{envelopes: f.envelopes}, hang: hang}
+func (r slowBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	time.Sleep(r.readTime)
+	return r.MockBlockReader.ReadBlockByRoot(ctx, tx, root)
 }
 
-func TestRebuiltEnvelopeResponsesOutliveTheStreamDeadline(t *testing.T) {
+func TestBlockResponsesStartNoChunkAfterAReadSpendsTheBudget(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	f.rebuildAllEnvelopes(false)
-	for _, tc := range slowLinkEnvelopeCases {
-		t.Run(tc.name, func(t *testing.T) {
-			stream := &slowLinkStream{chunkTime: 3 * time.Second}
-
-			f.serve(t, tc, stream)
-
-			require.Len(t, responseChunkEnds(t, stream.response.Bytes()), slowLinkChunks)
-			require.True(t, stream.closed)
-			require.False(t, stream.reset)
-		})
-	}
-}
-
-func TestRebuiltEnvelopeResponsesStopBetweenChunksOnceTheBudgetIsSpent(t *testing.T) {
-	f := newSlowLinkFixture(t)
-	f.rebuildAllEnvelopes(false)
-	for _, tc := range slowLinkEnvelopeCases {
+	f.handlers.beaconDB = slowBlockReader{MockBlockReader: f.blocks, readTime: 800 * time.Millisecond}
+	for _, tc := range f.blockCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &slowLinkStream{chunkTime: 9 * time.Second}
 
 			f.serve(t, tc, stream)
 
-			require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 4)
-			require.Len(t, stream.renewals, 4)
+			require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 3)
+			require.Len(t, stream.renewals, 3)
 			require.True(t, stream.closed)
 			require.False(t, stream.reset)
 		})
 	}
 }
 
+type hungRebuilder struct{ *testEnvelopeRebuilder }
+
+func (hungRebuilder) TryRebuild(ctx context.Context, _ *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (f *slowLinkFixture) deleteEnvelopes() {
+	for _, root := range f.roots {
+		f.fc.DeleteEnvelope(root)
+	}
+}
+
+func TestRebuiltEnvelopeResponses(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.deleteEnvelopes()
+	for _, timing := range []struct {
+		name        string
+		rebuildTime time.Duration
+		chunkTime   time.Duration
+		rebuilt     int
+		served      int
+	}{
+		{"outlive the stream deadline", 0, 3 * time.Second, slowLinkChunks, slowLinkChunks},
+		{"start no rebuild once the budget is spent", 0, 9 * time.Second, 4, 4},
+		{"start no chunk after a rebuild spends the budget", 800 * time.Millisecond, 9 * time.Second, 4, 3},
+	} {
+		for _, tc := range f.envelopeCases() {
+			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
+				rebuilder := &testEnvelopeRebuilder{envelopes: f.envelopes, onRebuild: func() { time.Sleep(timing.rebuildTime) }}
+				f.handlers.envelopeRebuilder = rebuilder
+				stream := &slowLinkStream{chunkTime: timing.chunkTime}
+
+				f.serve(t, tc, stream)
+
+				require.Len(t, rebuilder.called, timing.rebuilt)
+				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), timing.served)
+				require.Len(t, stream.renewals, timing.served)
+				require.True(t, stream.closed)
+				require.False(t, stream.reset)
+			})
+		}
+	}
+}
+
 func TestHungEnvelopeRebuildIsGivenUpAfterTheStreamDeadline(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	f.rebuildAllEnvelopes(true)
+	f.deleteEnvelopes()
+	f.handlers.envelopeRebuilder = hungRebuilder{&testEnvelopeRebuilder{}}
 	for i, want := range [][]byte{{ResourceUnavailablePrefix}, nil} {
-		tc := slowLinkEnvelopeCases[i]
+		tc := f.envelopeCases()[i]
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &slowLinkStream{}
 

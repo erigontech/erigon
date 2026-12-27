@@ -63,9 +63,6 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks; slot++ {
-		if written > 0 && c.now().Sub(start) >= responseBudget {
-			break
-		}
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
@@ -83,13 +80,10 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 
-		if err := c.renewChunkWriteDeadline(s, start); err != nil {
-			return err
+		if c.responseBudgetSpent(start, written) {
+			break
 		}
-		if _, err := s.Write([]byte{0}); err != nil {
-			return err
-		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		// obtain block and write
@@ -134,9 +128,6 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	// duplicate roots must not prevent later known blocks from being served.
 	written := 0
 	for i := 0; i < req.Length() && written < MaxRequestsBlocks; i++ {
-		if written > 0 && c.now().Sub(start) >= responseBudget {
-			break
-		}
 		blockRoot := req.Get(i)
 		if _, ok := seen[blockRoot]; ok {
 			continue
@@ -164,14 +155,10 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 			return err
 		}
 
-		if err := c.renewChunkWriteDeadline(s, start); err != nil {
-			return err
+		if c.responseBudgetSpent(start, written) {
+			break
 		}
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
-		}
-
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
