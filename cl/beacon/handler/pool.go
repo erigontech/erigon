@@ -18,6 +18,7 @@ package handler
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -170,6 +171,29 @@ func (a *ApiHandler) GetEthV1BeaconPoolBLSExecutionChanges(w http.ResponseWriter
 	return newBeaconResponse(a.operationsPool.BLSToExecutionChangesPool.Raw()), nil
 }
 
+func (a *ApiHandler) izarPoolAttestations(slot, committeeIndex *uint64) ([]*solid.SingleAttestation, clparams.StateVersion) {
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
+	}
+	version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+	if version < clparams.IzarVersion {
+		return nil, version
+	}
+	singles := a.operationsPool.PQAttestations.Singles()
+	matching := make([]*solid.SingleAttestation, 0, len(singles))
+	for _, single := range singles {
+		if slot != nil && single.Data.Slot != *slot || committeeIndex != nil && single.CommitteeIndex != *committeeIndex {
+			continue
+		}
+		matching = append(matching, single)
+	}
+	slices.SortFunc(matching, func(x, y *solid.SingleAttestation) int {
+		return cmp.Or(cmp.Compare(x.Data.Slot, y.Data.Slot), cmp.Compare(x.AttesterIndex, y.AttesterIndex))
+	})
+	return matching, version
+}
+
 func (a *ApiHandler) GetEthV1BeaconPoolAttestations(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	slot, err := beaconhttp.Uint64FromQueryParams(r, "slot")
 	if err != nil {
@@ -178,6 +202,9 @@ func (a *ApiHandler) GetEthV1BeaconPoolAttestations(w http.ResponseWriter, r *ht
 	committeeIndex, err := beaconhttp.Uint64FromQueryParams(r, "committee_index")
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if singles, version := a.izarPoolAttestations(slot, committeeIndex); version >= clparams.IzarVersion {
+		return newBeaconResponse(singles), nil
 	}
 	atts := a.operationsPool.AttestationsPool.Raw()
 	if slot == nil && committeeIndex == nil {
@@ -206,6 +233,9 @@ func (a *ApiHandler) GetEthV2BeaconPoolAttestations(w http.ResponseWriter, r *ht
 	committeeIndex, err := beaconhttp.Uint64FromQueryParams(r, "committee_index")
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if singles, version := a.izarPoolAttestations(slot, committeeIndex); version >= clparams.IzarVersion {
+		return newBeaconResponse(singles).WithVersion(version), nil
 	}
 	atts := a.operationsPool.AttestationsPool.Raw()
 	if slot == nil && committeeIndex == nil {

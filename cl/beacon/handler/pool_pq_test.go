@@ -19,15 +19,18 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -137,20 +140,114 @@ func TestAggregationEndpointsDisabledAtIzar(t *testing.T) {
 	})
 }
 
-func TestGetPoolAttestationsEmptyAtIzar(t *testing.T) {
+func getPoolAttestations(t *testing.T, h *ApiHandler, version int, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	handle := h.GetEthV1BeaconPoolAttestations
+	if version == 2 {
+		handle = h.GetEthV2BeaconPoolAttestations
+	}
+	recorder := httptest.NewRecorder()
+	beaconhttp.HandleEndpointFunc(handle)(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v%d/beacon/pool/attestations%s", version, query), nil))
+	return recorder
+}
+
+func pqVote(cfg *clparams.BeaconChainConfig, slot, committeeIndex, attesterIndex uint64) *solid.SingleAttestation {
+	data := pqAttestationData()
+	data.Slot, data.Target.Epoch = slot, slot/cfg.SlotsPerEpoch
+	vote := &solid.SingleAttestation{CommitteeIndex: committeeIndex, AttesterIndex: attesterIndex, Data: data, XMSSSignature: pqXMSSSignature()}
+	vote.SetVersion(clparams.IzarVersion)
+	return vote
+}
+
+func poolAttesters(t *testing.T, recorder *httptest.ResponseRecorder) []string {
+	t.Helper()
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data []struct {
+			AttesterIndex string `json:"attester_index"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	attesters := []string{}
+	for _, att := range response.Data {
+		attesters = append(attesters, att.AttesterIndex)
+	}
+	return attesters
+}
+
+func TestGetPoolAttestationsAtIzar(t *testing.T) {
 	cfg := pqConfig()
 	h := &ApiHandler{
 		logger:         log.Root(),
 		beaconChainCfg: cfg,
+		ethClock:       eth_clock.NewEthereumClock(0, common.Hash{}, cfg),
 		operationsPool: pool.NewOperationsPool(cfg),
 	}
-	req1 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/pool/attestations?slot=3&committee_index=0", nil)
-	resp1, err := h.GetEthV1BeaconPoolAttestations(httptest.NewRecorder(), req1)
-	require.NoError(t, err)
-	require.Empty(t, resp1.Data)
 
-	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/beacon/pool/attestations?slot=3&committee_index=0", nil)
-	resp2, err := h.GetEthV2BeaconPoolAttestations(httptest.NewRecorder(), req2)
+	require.True(t, h.operationsPool.PQAttestations.AddSingle(pqVote(cfg, 3, 1, 8)))
+	entry := fmt.Sprintf(`{"committee_index":"1","attester_index":"8","data":%s,"signature":%q}`,
+		pqAttestationDataJSON, hexutil.Encode(pqXMSSSignature()))
+	require.JSONEq(t, `{"data":[`+entry+`]}`, getPoolAttestations(t, h, 1, "").Body.String())
+	require.JSONEq(t, `{"data":[`+entry+`],"version":"izar"}`, getPoolAttestations(t, h, 2, "").Body.String())
+
+	h.operationsPool = pool.NewOperationsPool(cfg)
+	for _, query := range []string{"", "?slot=3&committee_index=0"} {
+		v1 := getPoolAttestations(t, h, 1, query)
+		require.JSONEq(t, `{"data":[]}`, v1.Body.String())
+		v2 := getPoolAttestations(t, h, 2, query)
+		require.JSONEq(t, `{"data":[],"version":"izar"}`, v2.Body.String())
+		require.Equal(t, "izar", v2.Header().Get("Eth-Consensus-Version"))
+	}
+
+	for _, vote := range []*solid.SingleAttestation{
+		pqVote(cfg, 3, 1, 9), pqVote(cfg, 3, 0, 5), pqVote(cfg, 4, 0, 1), pqVote(cfg, 3, 1, 2), pqVote(cfg, cfg.SlotsPerEpoch, 1, 0),
+	} {
+		require.True(t, h.operationsPool.PQAttestations.AddSingle(vote))
+	}
+	for _, version := range []int{1, 2} {
+		for query, want := range map[string][]string{
+			"":                          {"2", "5", "9", "1", "0"},
+			"?slot=3":                   {"2", "5", "9"},
+			"?committee_index=1":        {"2", "9", "0"},
+			"?slot=3&committee_index=0": {"5"},
+			"?slot=5":                   {},
+			"?committee_index=7":        {},
+		} {
+			require.Equal(t, want, poolAttesters(t, getPoolAttestations(t, h, version, query)), "v%d %s", version, query)
+		}
+		for _, query := range []string{"?slot=x", "?committee_index=x"} {
+			require.Equal(t, http.StatusBadRequest, getPoolAttestations(t, h, version, query).Code, "v%d %s", version, query)
+		}
+	}
+}
+
+func TestGetPoolAttestationsBeforeIzar(t *testing.T) {
+	cfg := pqConfig()
+	cfg.IzarForkEpoch = 5
+	cfg.InitializeForkSchedule()
+	firstIzarSlot := cfg.IzarForkEpoch * cfg.SlotsPerEpoch
+	h := &ApiHandler{
+		logger:         log.Root(),
+		beaconChainCfg: cfg,
+		ethClock:       eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg),
+		operationsPool: pool.NewOperationsPool(cfg),
+	}
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	require.NoError(t, committeeBits.SetBitAt(1, true))
+	old := &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{3}, 2048), Data: pqAttestationData(), CommitteeBits: committeeBits}
+	h.operationsPool.AttestationsPool.Insert(common.Bytes96{1}, old)
+	require.True(t, h.operationsPool.PQAttestations.AddSingle(pqVote(cfg, firstIzarSlot, 1, 8)))
+	oldJSON, err := json.Marshal(old)
 	require.NoError(t, err)
-	require.Empty(t, resp2.Data)
+
+	for _, version := range []int{1, 2} {
+		for _, query := range []string{"", "?slot=3"} {
+			recorder := getPoolAttestations(t, h, version, query)
+			require.JSONEq(t, fmt.Sprintf(`{"data":[%s]}`, oldJSON), recorder.Body.String(), "v%d %s", version, query)
+			require.Empty(t, recorder.Header().Get("Eth-Consensus-Version"), "v%d %s", version, query)
+		}
+		izar := getPoolAttestations(t, h, version, fmt.Sprintf("?slot=%d", firstIzarSlot))
+		require.Equal(t, []string{"8"}, poolAttesters(t, izar), "v%d", version)
+	}
 }
