@@ -128,8 +128,8 @@ func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signe
 	return msg, txContext, nil
 }
 
-// TraceTx writes the transaction trace to stream and returns its gas usage. gp is the gas pool the
-// transaction shares with its block; with nil it gets a pool of its own gas.
+// TraceTx writes the transaction trace to stream and returns its execution result. gp is the gas pool
+// the transaction shares with its block; with nil it gets a pool of its own gas.
 func TraceTx(
 	ctx context.Context,
 	engine rules.EngineReader,
@@ -147,10 +147,10 @@ func TraceTx(
 	callTimeout time.Duration,
 	precompiles vm.PrecompiledContracts,
 	gp *protocol.GasPool,
-) (txnGasUsage mdgas.TxnGasUsage, err error) {
+) (execResult *evmtypes.ExecutionResult, err error) {
 	tracer, streaming, traceCtx, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
 	if err != nil {
-		return mdgas.TxnGasUsage{}, err
+		return nil, err
 	}
 	defer cancel()
 	execCb := func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
@@ -170,11 +170,11 @@ func TraceTx(
 		if tracer != nil && tracer.HasTxEndHook() {
 			tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
 		}
-		txnGasUsage = result.TxnGasUsage
+		execResult = result
 		return result, err
 	}
 	err = ExecuteTraceTx(traceCtx, blockCtx, txCtx, ts, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
-	return txnGasUsage, err
+	return execResult, err
 }
 
 // traceTimeout lets a client lower the server timeout, never raise it.

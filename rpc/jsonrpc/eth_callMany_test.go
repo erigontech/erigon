@@ -226,6 +226,31 @@ func TestCallManyWithoutAGasCapRunsTheCalls(t *testing.T) {
 	require.NotContains(t, results[0][0], "error")
 }
 
+// All transactions of a debug_traceCallMany request share one --rpc.gascap budget, as in eth_callMany.
+func TestDebugTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	_, debugApi := newCallManyApisForTest(m)
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	burner := common.HexToAddress("0x00000000000000000000000000000000000000ac")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}}
+	gas := hexutil.Uint64(100_000)
+	bundles := []Bundle{{Transactions: []ethapi.CallArgs{{To: &burner, Gas: &gas}, {To: &burner, Gas: &gas}, {To: &burner, Gas: &gas}}}}
+
+	t.Run("budget used up", func(t *testing.T) {
+		// The second transaction gets the 50,000 left, so the third finds the budget used up.
+		debugApi.GasCap = 150_000
+		err := debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard))
+		require.ErrorContains(t, err, "--rpc.gascap")
+		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+	})
+	t.Run("no gas cap", func(t *testing.T) {
+		debugApi.GasCap = 0
+		require.NoError(t, debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard)))
+	})
+}
+
 func TestCallManyEmptyBundles(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api, debugApi := newCallManyApisForTest(m)
