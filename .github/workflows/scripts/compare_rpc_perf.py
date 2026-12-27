@@ -241,7 +241,8 @@ def render_classes(results, patterns):
                     rows = {c: a.get(f"{measure} {cls}") for c, a in apis.items()}
                     per_receipt = {c for c, r in rows.items() if r and is_per_receipt(steps[c], measure)}
                     rpc_success = {c: 1 - r["errors"] / max(r["requests"], 1) for c, r in rows.items() if r}
-                    best_rpc = max(rpc_success.values(), default=1)
+                    best_rpc = max((ok for c, ok in rpc_success.items() if c not in per_receipt),
+                                   default=max(rpc_success.values(), default=1))
                     erred = {c for c, ok in rpc_success.items() if ok < best_rpc - RPC_TOLERANCE}
                     best = min((r["p50"] for c, r in rows.items() if r and c not in per_receipt | erred),
                                default=None)
@@ -287,8 +288,12 @@ def erigon_status(erigon, next_best, best_rpc, percentile):
     """
     if erigon is None or is_failed(erigon) or not all_succeeded(erigon, best_rpc):
         return "-", "❌"
+    if erigon.get("per_receipt"):
+        return "-", "-"
     if next_best is None:
         return "-", "🟢"
+    if next_best == 0:
+        return "-", "🔴🔴" if erigon[percentile] else "⚪"
     diff = round((erigon[percentile] / next_best - 1) * 100)
     if diff <= -STATUS_GAP:
         status = "🟢🟢"
@@ -329,7 +334,8 @@ def render_overview(results, percentile):
             steps = {c: results[label][c].get(qps) for c in clients if c in results[label]}
             marked = marked or any(s and s.get("per_receipt") for s in steps.values())
             alive = {c: s for c, s in steps.items() if s and not is_failed(s)}
-            best_rpc = max((s["rpc_success"] for s in alive.values()), default=1)
+            best_rpc = max((s["rpc_success"] for s in alive.values() if not s.get("per_receipt")),
+                           default=max((s["rpc_success"] for s in alive.values()), default=1))
             ok = {c: s[percentile] for c, s in alive.items()
                   if all_succeeded(s, best_rpc) and not s.get("per_receipt")}
             best = min(ok.values()) if ok else None
@@ -345,8 +351,9 @@ def render_overview(results, percentile):
              "excluded left out at a barrier, lost no results from the client's job.",
              f"diff the {percentile} latency of Erigon against vs, the fastest other client without errors, - not compared.",
              f"Erigon status on {percentile}, at the end of the row, from the diff:",
-             f"🟢🟢 faster by >= {STATUS_GAP}%, 🟢 faster by > {STATUS_PARITY}%, ⚪ within +-{STATUS_PARITY}%,",
-             f"🔴 slower by > {STATUS_PARITY}%, 🔴🔴 slower by >= {STATUS_GAP}%, ❌ errors or no Erigon result.",
+             f"🟢🟢 faster by >= {STATUS_GAP}%, 🟢 faster by > {STATUS_PARITY}% or no other client to compare,",
+             f"⚪ within +-{STATUS_PARITY}%, 🔴 slower by > {STATUS_PARITY}%, 🔴🔴 slower by >= {STATUS_GAP}%,",
+             "❌ errors or no Erigon result.",
              *([PER_RECEIPT_MARK] if marked else []),
              ""]
     lines += table_lines(clients, rows)
@@ -375,10 +382,10 @@ def resource_rows(results, clients, key, fmt):
         qps = max((q for steps in results[label].values() for q in steps), key=float, default=None)
         steps = {c: results[label][c].get(qps) for c in results[label]}
         alive = {c: s for c, s in steps.items() if s and not is_failed(s)}
-        if not any(s.get(key) for s in alive.values()):
+        if not any(key in s for s in alive.values()):
             continue
         best_rpc = max(s["rpc_success"] for s in alive.values())
-        ok = {c: s[key] for c, s in alive.items() if s.get(key) and all_succeeded(s, best_rpc)}
+        ok = {c: s[key] for c, s in alive.items() if key in s and all_succeeded(s, best_rpc)}
         lowest = min(ok, key=ok.get, default=None)
         others = {c: v for c, v in ok.items() if c != "erigon"}
         vs = min(others, key=others.get, default=None)
@@ -431,7 +438,7 @@ def render_memory(results):
                         ([s[key] for steps in results.values() for s in steps.get(c, {}).values() if key in s]
                          for c in clients)]
               for name, key in (("RSS", "rss"), ("anonymous", "anon"), ("mapped files", "file"))]
-    if all(v == "-" for v in totals[0][1:]):
+    if all(v == "-" for total in totals for v in total[1:]):
         return None
     lines = ["```"]
     if rows:
@@ -439,7 +446,7 @@ def render_memory(results):
                   "Anonymous RSS: heap, stacks and the caches the client allocates, not the mapped files.",
                   "The client is not restarted between the tests: a test can keep memory of the previous ones."]
         lines += resource_legend("memory") + table_lines(clients, rows) + [""]
-    lines.append("Max of the run in GiB, each on its own, not compared:")
+    lines.append("Max of the run in GiB, failed steps included, each on its own, not compared:")
     for cells in [[""] + clients] + totals:
         lines.append(" ".join([cells[0].ljust(12)] + [v.rjust(max(len(c), 6)) for v, c in zip(cells[1:], clients)]))
     return "\n".join(lines + ["```", ""])

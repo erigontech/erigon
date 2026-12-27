@@ -173,8 +173,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("legend says a missing Erigon result is a cross", "❌ errors or no Erigon result" in md, md)
     check("legend explains the diff", "diff the p95 latency of Erigon against vs, the fastest other client without errors" in md, md)
     check("legend has the symmetric statuses",
-          "🟢🟢 faster by >= 30%, 🟢 faster by > 5%, ⚪ within +-5%," in md
-          and "🔴 slower by > 5%, 🔴🔴 slower by >= 30%," in md, md)
+          "🟢🟢 faster by >= 30%, 🟢 faster by > 5% or no other client to compare," in md
+          and "⚪ within +-5%, 🔴 slower by > 5%, 🔴🔴 slower by >= 30%," in md, md)
     check("legend has no yellow status", "🟡" not in md, md)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -214,23 +214,23 @@ with tempfile.TemporaryDirectory() as tmp:
         {"qps": "2", "testRepetitions": [rep(1, 1.0, 3)]},
         {"qps": "3", "testRepetitions": [rep(1, 1.0, 3)]},
     ])
-    write_result(tmp, "geth", "eth_call", [
+    write_result(tmp, "reth", "eth_call", [
         {"qps": "1", "testRepetitions": [rep(1, 1.3, 3)]},
         {"qps": "2", "testRepetitions": [rep(1, 1.2, 3)]},
         {"qps": "3", "testRepetitions": [rep(1, 1.0, 3)]},
     ])
-    write_result(tmp, "reth", "eth_call", [
+    write_result(tmp, "geth", "eth_call", [
         {"qps": "1", "testRepetitions": [rep(1, 5.0, 3)]},
         {"qps": "2", "testRepetitions": [rep(1, 5.0, 3)]},
         {"qps": "3", "testRepetitions": [rep(1, 5.0, 3)]},
     ])
     text = mod.render_overview(mod.load_results(tmp), "p95")
     row = overview_row(text, "eth_call", "1")
-    check("erigon 1.3x faster than the next client is 23% faster, green", row[-3:] == ["-23%", "geth", "🟢"], row)
+    check("erigon 1.3x faster than the next client is 23% faster, green", row[-3:] == ["-23%", "reth", "🟢"], row)
     row = overview_row(text, "eth_call", "2")
-    check("erigon faster than the next client by more than 5% is green", row[-3:] == ["-17%", "geth", "🟢"], row)
+    check("erigon faster than the next client by more than 5% is green", row[-3:] == ["-17%", "reth", "🟢"], row)
     row = overview_row(text, "eth_call", "3")
-    check("erigon tied with another client is white", row[-3:] == ["+0%", "geth", "⚪"], row)
+    check("erigon tied with another client is white", row[-3:] == ["+0%", "reth", "⚪"], row)
 
 with tempfile.TemporaryDirectory() as tmp:
     # The diff and the status at each threshold, on both sides: erigon against geth at 1.00 ms.
@@ -245,7 +245,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for i, (ms, diff, status) in enumerate(cases):
         row = overview_row(text, "eth_call", str(i))
         check(f"erigon at {ms} ms against 1.00 ms is {diff} {status}", row[-3:] == [diff, "geth", status], row)
-    check("the diff is the status as shown: +5.4% is +5% and white, not red", "+5% 🔴" not in text, text)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]},
+                                             {"qps": "2", "testRepetitions": [rep(0, 2, 3)]}])
+    write_result(tmp, "geth", "eth_call", [{"qps": "1", "testRepetitions": [rep(0, 2, 3)]},
+                                           {"qps": "2", "testRepetitions": [rep(0, 2, 3)]}])
+    text = mod.render_overview(mod.load_results(tmp), "p50")
+    row = overview_row(text, "eth_call", "1")
+    check("a diff from 0 has no percentage and is double red", row == ["eth_call", "1", "1.00", "0.00*", "-", "-", "🔴🔴"], row)
+    row = overview_row(text, "eth_call", "2")
+    check("two clients at 0 are even", row == ["eth_call", "2", "0.00*", "0.00*", "-", "-", "⚪"], row)
 
 # --- dead: a level that rpc_perf recorded with an error -------------------------
 
@@ -573,6 +583,32 @@ with tempfile.TemporaryDirectory() as tmp:
 
 with tempfile.TemporaryDirectory() as tmp:
     write_result(tmp, "erigon", "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
+        "transactionReceipts fan-out indexer": api(0.5, 2, 3, 10),
+        "transactionReceipts per receipt indexer": api(5, 9, 12, 10)})]}])
+    write_result(tmp, "geth", "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
+        "transactionReceipts fan-out indexer": api(1, 2, 3, 10)})]}])
+    md = mod.render_overview(mod.overview_results(mod.load_results(tmp)), "p50")
+    row = fanout_row(md, "eth_subscribe_classes transactionReceipts fan-out indexer", "500")
+    check("erigon has no diff and no status when it sends one notification per receipt",
+          row == ["500", "(0.50)!", "1.00*", "-", "-", "-"], md)
+
+with tempfile.TemporaryDirectory() as tmp:
+    for client, p50 in (("erigon", 1), ("geth", 2)):
+        write_result(tmp, client, "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
+            "transactionReceipts fan-out indexer": api(p50, 4, 5, 10, 1)})]}])
+    write_result(tmp, "nethermind", "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
+        "transactionReceipts fan-out indexer": api(3, 4, 5, 10),
+        "transactionReceipts per receipt indexer": api(5, 9, 12, 10)})]}])
+    md = mod.render_overview(mod.overview_results(mod.load_results(tmp)), "p50")
+    row = fanout_row(md, "eth_subscribe_classes transactionReceipts fan-out indexer", "500")
+    check("the errors are not counted against a client that is not compared",
+          row == ["500", "1.00*", "2.00", "(3.00)!", "-50%", "geth", "🟢🟢"], md)
+    md = mod.render_classes(mod.load_results(tmp), {"eth_subscribe_classes": CLASSES})
+    check("the same in the class table",
+          "| indexer | transactionReceipts fan-out | 1.00* / 4.00 | 2.00 / 4.00 | (3.00)! / (4.00) |" in md, md)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "erigon", "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
         "transactionReceipts fan-out indexer": api(0.63, 2, 3, 10),
         "transactionReceipts vs first newHeads indexer": api(4, 8, 9, 10)})]}])
     write_result(tmp, "nethermind", "eth_subscribe_classes", [{"qps": "500", "testRepetitions": [rep_apis({
@@ -633,10 +669,11 @@ with tempfile.TemporaryDirectory() as tmp:
 # --- CPU and RSS of the client process -----------------------------------------
 
 
-def rep_node(cpu_percent, rss_gib=1.0, anon_gib=0.5, **kwargs):
+def rep_node(cpu_percent, rss_gib=1.0, anon_gib=0.5, file_gib=None, **kwargs):
+    file_gib = rss_gib - anon_gib if file_gib is None else file_gib
     return {**rep(1, 2, 3, **kwargs),
             "node": {"seconds": 20.0, "cpuSeconds": cpu_percent / 5, "rssMaxBytes": int(rss_gib * 2**30),
-                     "rssAnonMaxBytes": int(anon_gib * 2**30), "rssFileMaxBytes": int((rss_gib - anon_gib) * 2**30)}}
+                     "rssAnonMaxBytes": int(anon_gib * 2**30), "rssFileMaxBytes": int(file_gib * 2**30)}}
 
 
 def rep_node_total_rss(cpu_percent, rss_gib):
@@ -710,7 +747,7 @@ with tempfile.TemporaryDirectory() as tmp:
     write_cpu(tmp, "erigon", "eth_call", {"100": [rep_node(1, 30, 20)],
                                           "1000": [rep_node(1, 34, 9), rep_node(1, 33, 12), rep_node(1, 32, 8)]})
     write_cpu(tmp, "geth", "eth_call", {"100": [rep_node(1, 40, 1)], "1000": [rep_node(1, 50, 30)]})
-    write_cpu(tmp, "reth", "eth_call", {"100": [rep_node(1, 55, 1)], "1000": [rep_node(1, 56, 10)]})
+    write_cpu(tmp, "reth", "eth_call", {"100": [rep_node(1, 55, 1, 50)], "1000": [rep_node(1, 56, 10)]})
     write_cpu(tmp, "erigon", "erigon_first", {"1": [rep_node(1, 30, 5)]})
     write_cpu(tmp, "geth", "erigon_first", {"1": [rep_node(1, 30, 1, success=0.5)]})
     write_cpu(tmp, "reth", "erigon_first", {"1": [rep_node(1, 30, 10)]})
@@ -733,7 +770,9 @@ with tempfile.TemporaryDirectory() as tmp:
               if line.startswith(("RSS ", "anonymous ", "mapped files "))}
     check("the max of the run is over all the tests, eth_subscribe and a dead step included",
           totals == {"RSS": ["35.0", "60.0", "56.0"], "anonymous": ["20.0", "45.0", "10.0"],
-                     "mapped files": ["29.0", "39.0", "54.0"]}, totals)
+                     "mapped files": ["29.0", "39.0", "50.0"]}, totals)
+    check("the legend says that the max of the run counts the failed steps",
+          "Max of the run in GiB, failed steps included, each on its own, not compared:" in md, md)
     code, out = run_main(["--results-dir", tmp])
     check("main prints the memory table after the CPU table and before the details",
           code == 0 and out.find("CPU of the client") < out.find("Memory of the client") < out.find("<details>"), out)
@@ -760,6 +799,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check("each max is over the repetitions that have it",
           "RSS             5.0    6.0    7.0" in md and "anonymous       1.0      -    2.0" in md
           and "mapped files    3.0      -    5.0" in md, md)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_cpu(tmp, "erigon", "eth_call", {"1": [rep_node(0, 1, 0)]})
+    write_cpu(tmp, "geth", "eth_call", {"1": [rep_node(10, 2, 1)]})
+    res = mod.load_results(tmp)
+    row = overview_row(mod.render_memory(res), "eth_call", "1")
+    check("a memory of 0 is a value, not a missing one",
+          row == ["eth_call", "1", "0.0*", "1.0", "-100%", "geth", "🟢🟢"], row)
+    row = overview_row(mod.render_cpu(res), "eth_call", "1")
+    check("a CPU of 0 is a value, not a missing one", row == ["eth_call", "1", "0%*", "10%", "-100%", "geth", "🟢🟢"], row)
+
+with tempfile.TemporaryDirectory() as tmp:
+    r = rep_node(50, 4, 1)
+    del r["node"]["rssMaxBytes"]
+    write_cpu(tmp, "erigon", "eth_call", {"1": [r]})
+    md = mod.render_memory(mod.load_results(tmp)) or ""
+    check("the memory is shown without the total RSS",
+          overview_row(md, "eth_call", "1") == ["eth_call", "1", "1.0*", "-", "-", "🟢"]
+          and "RSS               -" in md and "anonymous       1.0" in md, md)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
