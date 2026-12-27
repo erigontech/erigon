@@ -238,6 +238,7 @@ func (st stackView) len() int {
 type frameStacks struct {
 	chunks []*stackChunk
 	spans  []stackSpan
+	frames []callFrame // calls whose callees run in their callers' loops
 }
 
 const stackChunkLen = 2 * stackLimit

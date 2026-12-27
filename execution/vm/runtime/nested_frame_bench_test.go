@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"fmt"
+	"math"
 	goruntime "runtime"
 	"sync"
 	"testing"
@@ -31,4 +33,44 @@ func BenchmarkNestedFrameParallelColdPool(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkNestedFrameFreshGoroutine runs a call chain on a new goroutine per iteration, as an exec worker
+// does per block, so stack growth is paid each time. stack-B is the goroutine's stack after the chain returned.
+func BenchmarkNestedFrameFreshGoroutine(b *testing.B) {
+	for _, depth := range []uint16{8, 64, 256, 1000} {
+		b.Run(fmt.Sprintf("depth-%d", depth), func(b *testing.B) {
+			e := newNestedFrameEnv(b, depth, 3, vm.GAS, vm.POP)
+			// The leaf gets about 200k gas after 63/64 of the gas went down each level.
+			e.cfg.GasLimit = uint64(200_000 * math.Pow(64.0/63.0, float64(depth)))
+			e.run(b)
+			stack := stackAfter(func() { e.run(b) })
+			done := make(chan struct{})
+			for b.Loop() {
+				go func() {
+					e.run(b)
+					done <- struct{}{}
+				}()
+				<-done
+			}
+			b.ReportMetric(float64(stack), "stack-B")
+		})
+	}
+}
+
+// stackAfter runs f on a new goroutine and returns how much the goroutine stacks grew while it is parked after f.
+func stackAfter(f func()) uint64 {
+	var ms goruntime.MemStats
+	goruntime.GC()
+	idle, ran, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() { idle <- struct{}{}; <-release }()
+	<-idle
+	goruntime.ReadMemStats(&ms)
+	base := ms.StackInuse
+	go func() { f(); ran <- struct{}{}; <-release }()
+	<-ran
+	goruntime.ReadMemStats(&ms)
+	grown := ms.StackInuse - base
+	close(release)
+	return grown
 }
