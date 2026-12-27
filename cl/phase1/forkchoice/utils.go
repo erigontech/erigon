@@ -217,9 +217,6 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		}
 		return true
 	})
-	if header, ok := f.forkGraph.GetHeader(newFinalized.Root); ok {
-		f.finalizedBlockSlot.Store(header.Slot)
-	}
 	f.advanceVerifiedFinalizedSlotLocked()
 	// No block is imported on top of a fork that conflicts with finality, so a verdict for its blocks may never come.
 	if f.optimisticStore != nil {

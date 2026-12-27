@@ -323,6 +323,32 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	requireOptimistic(t, store, false, roots...)
 }
 
+func finalizeAndPrune(t *testing.T, store *ForkChoiceStore, finalizedRoot, headRoot common.Hash) {
+	t.Helper()
+	headState, err := store.GetStateAtBlockRoot(headRoot)
+	require.NoError(t, err)
+	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(headRoot, headState, true))
+	store.mu.Lock()
+	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: finalizedRoot})
+	store.mu.Unlock()
+	store.drainQueuedWork()
+	store.payloadStatusByRoot.Purge()
+}
+
+func TestPrunedBlockAfterVerifiedFinalizedBlockIsOptimistic(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	roots := importUnverifiedBlocks(t, store, blocks[:40])
+	writeBlockSlots(t, store, map[common.Hash]uint64{roots[3]: blocks[3].Block.Slot, roots[4]: blocks[4].Block.Slot})
+	store.OnHeadPayloadValidated(roots[3], blocks[3].Block.Body.ExecutionPayload.BlockHash)
+	finalizeAndPrune(t, store, roots[3], roots[39])
+	_, retained := store.forkGraph.GetHeader(roots[4])
+	require.False(t, retained)
+
+	requireOptimistic(t, store, false, roots[3])
+	requireOptimistic(t, store, true, roots[4])
+}
+
 func TestPrunedBlocksWhenDatabaseHasNoFreeReader(t *testing.T) {
 	for _, verified := range []bool{false, true} {
 		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
@@ -333,19 +359,11 @@ func TestPrunedBlocksWhenDatabaseHasNoFreeReader(t *testing.T) {
 			belowAnchorRoot := common.Hash{0xbe}
 			writeBlockSlots(t, store, map[common.Hash]uint64{belowAnchorRoot: anchor.Slot() - 1})
 			roots := importUnverifiedBlocks(t, store, blocks[:40])
-			head, finalizedRoot := roots[39], roots[3]
-			headState, err := store.GetStateAtBlockRoot(head)
-			require.NoError(t, err)
-			require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
 			if verified {
-				store.OnHeadPayloadValidated(finalizedRoot, blocks[3].Block.Body.ExecutionPayload.BlockHash)
+				store.OnHeadPayloadValidated(roots[39], blocks[39].Block.Body.ExecutionPayload.BlockHash)
 			}
-			store.mu.Lock()
-			store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: finalizedRoot})
-			store.mu.Unlock()
-			store.drainQueuedWork()
-			store.payloadStatusByRoot.Purge()
-			_, retained := store.forkGraph.GetHeader(finalizedRoot)
+			finalizeAndPrune(t, store, roots[39], roots[39])
+			_, retained := store.forkGraph.GetHeader(roots[3])
 			require.False(t, retained)
 			requireOptimistic(t, store, false, belowAnchorRoot)
 

@@ -223,7 +223,6 @@ type ForkChoiceStore struct {
 	eth2Roots             *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
 	validatedHead         common.Hash
 	verifiedFinalizedSlot atomic.Uint64
-	finalizedBlockSlot    atomic.Uint64
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
@@ -1906,7 +1905,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if ok && block != nil {
 		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
 	}
-	if root == f.forkGraph.AnchorRoot() || f.finalizedBlockSlot.Load() <= verifiedSlot {
+	if root == f.forkGraph.AnchorRoot() || f.forkGraph.LowestAvailableSlot() <= verifiedSlot {
 		return false
 	}
 	var slot *uint64
