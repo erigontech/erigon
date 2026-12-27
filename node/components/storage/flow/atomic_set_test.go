@@ -110,9 +110,11 @@ func TestWarnOnMixedGeneration(t *testing.T) {
 	kvi := &snapshot.FileEntry{Name: "domain/v2.1-commitment.332-333.kvi"}
 
 	o.recordPeerClaimLocked(kv, "peer", "gen-b")
+	o.warnOnMixedGenerationLocked()
 	require.Empty(t, lines, "a single generation is not a conflict")
 
 	o.recordPeerClaimLocked(kvi, "peer", "gen-a")
+	o.warnOnMixedGenerationLocked()
 	require.Len(t, lines, 1,
 		"the accessor arriving from a different generation than its primary must be reported")
 	require.Contains(t, lines[0], "coordinate spans manifest generations")
@@ -149,6 +151,7 @@ func TestWarnOnMixedGenerationIgnoresTheSameName(t *testing.T) {
 	kv := &snapshot.FileEntry{Name: "domain/v2.2-commitment.334-335.kv"}
 	o.recordPeerClaimLocked(kv, "peer", "gen-a")
 	o.recordPeerClaimLocked(kv, "peer", "gen-b")
+	o.warnOnMixedGenerationLocked()
 
 	require.Empty(t, lines, "the same name under a revised manifest is not a mixed coordinate")
 }
@@ -173,9 +176,39 @@ func TestWarnOnMixedGenerationPairsASecondaryAccessorWithItsSeg(t *testing.T) {
 	idx := &snapshot.FileEntry{Name: "v2.0-004261-004262-transactions-to-block.idx"}
 
 	o.recordPeerClaimLocked(seg, "peer", "gen-b")
+	o.warnOnMixedGenerationLocked()
 	require.Empty(t, lines, "a single generation is not a conflict")
 
 	o.recordPeerClaimLocked(idx, "peer", "gen-a")
+	o.warnOnMixedGenerationLocked()
 	require.Len(t, lines, 1,
 		"an index built from a different generation than the segment it indexes must be reported")
+}
+
+// A manifest is applied one entry at a time, so while it is being recorded a
+// set holds new members beside members the same pass is about to replace.
+// That is not a mixture; asking before the pass ends reports one.
+func TestWarnOnMixedGenerationIgnoresAPartlyAppliedManifest(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logger := log.New()
+	logger.SetHandler(&captureHandler{onLog: func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, msg)
+	}})
+	o := &Orchestrator{
+		peerFiles: map[string]*peerFileClaim{},
+		log:       logger,
+	}
+
+	kv := &snapshot.FileEntry{Name: "domain/v2.2-commitment.336-337.kv"}
+	kvi := &snapshot.FileEntry{Name: "domain/v2.1-commitment.336-337.kvi"}
+
+	for _, gen := range []string{"gen-a", "gen-b"} {
+		o.recordPeerClaimLocked(kv, "peer", gen)
+		o.recordPeerClaimLocked(kvi, "peer", gen)
+		o.warnOnMixedGenerationLocked()
+		require.Emptyf(t, lines, "every member of the set came from %s", gen)
+	}
 }

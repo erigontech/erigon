@@ -701,36 +701,45 @@ type peerFileClaim struct {
 	generation string
 }
 
-// warnOnMixedGeneration reports a coordinate whose members are claimed from
+// warnOnMixedGenerationLocked reports every set whose members are claimed from
 // more than one manifest generation. The pairing only breaks later, when a
-// reader follows the accessor into the primary, so name it here where both
-// sources are still known.
-func (o *Orchestrator) warnOnMixedGeneration(entry *snapshot.FileEntry, generation string) {
-	if o.log == nil || generation == "" {
+// reader follows an accessor into a primary built from different bytes, so
+// name it here where both sources are still known.
+//
+// Ask only once a manifest has been applied in full: it is recorded entry by
+// entry, so mid-pass a set holds new members beside ones the same pass is
+// about to replace.
+func (o *Orchestrator) warnOnMixedGenerationLocked() {
+	if o.log == nil {
 		return
 	}
-	set, ok := snapshot.SetKeyOf(entry.Name)
-	if !ok {
-		return
-	}
+	namesByGeneration := map[snapshot.SetKey]map[string]string{}
 	for name, claim := range o.peerFiles {
-		if name == entry.Name {
-			// A revised manifest re-advertises the same name; one file under
-			// two generations is not a coordinate spanning them.
+		if claim == nil || claim.generation == "" {
 			continue
 		}
-		if claim == nil || claim.generation == "" || claim.generation == generation {
+		set, ok := snapshot.SetKeyOf(name)
+		if !ok {
 			continue
 		}
-		other, ok := snapshot.SetKeyOf(name)
-		if !ok || other != set {
+		if namesByGeneration[set] == nil {
+			namesByGeneration[set] = map[string]string{}
+		}
+		namesByGeneration[set][claim.generation] = name
+	}
+	for set, names := range namesByGeneration {
+		if len(names) < 2 {
 			continue
 		}
+		generations := make([]string, 0, len(names))
+		for generation := range names {
+			generations = append(generations, generation)
+		}
+		slices.Sort(generations)
 		o.log.Warn("[flow] coordinate spans manifest generations",
 			"coordinate", fmt.Sprintf("%s.%d-%d", set.Type, set.From, set.To),
-			"file", entry.Name, "generation", generation,
-			"sibling", name, "siblingGeneration", claim.generation)
-		return
+			"file", names[generations[0]], "generation", generations[0],
+			"sibling", names[generations[1]], "siblingGeneration", generations[1])
 	}
 }
 
@@ -1013,6 +1022,10 @@ func (o *Orchestrator) onPeerManifestReceived(e PeerManifestReceived) {
 	o.requestSimpleGaps(e.Meta, e.PeerID, e.Generation, true /* phase1 */)
 	o.requestSimpleGaps(e.Salt, e.PeerID, e.Generation, true /* phase1 */)
 	o.requestSimpleGaps(e.Caplin, e.PeerID, e.Generation, false /* phase1 */)
+
+	o.peerMu.Lock()
+	o.warnOnMixedGenerationLocked()
+	o.peerMu.Unlock()
 
 	// Clear awaitingBootstrap when the bootstrap-from-preverified
 	// synthetic manifest finishes processing — by this point
@@ -1855,15 +1868,13 @@ func (o *Orchestrator) PeerFilesCount() int {
 func (o *Orchestrator) recordPeerClaimLocked(entry *snapshot.FileEntry, peerID, generation string) {
 	claim, ok := o.peerFiles[entry.Name]
 	if !ok {
-		o.warnOnMixedGeneration(entry, generation)
 		claim = &peerFileClaim{entry: entry, peers: map[string]struct{}{}, generation: generation}
 		o.peerFiles[entry.Name] = claim
 	} else if claim.entry.TorrentHash != entry.TorrentHash &&
 		!o.isCanonicalForDownloadLocked(claim.entry) && o.isCanonicalForDownloadLocked(entry) {
 		claim.entry = entry
 	}
-	if generation != "" && claim.generation != generation {
-		o.warnOnMixedGeneration(entry, generation)
+	if generation != "" {
 		claim.generation = generation
 	}
 	if peerID != "" {
