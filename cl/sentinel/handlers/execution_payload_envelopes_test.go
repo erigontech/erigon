@@ -116,11 +116,14 @@ func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_histor
 	return prepared, nil
 }
 
-func (r *testEnvelopeRebuilder) TryRebuild(_ context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+func (r *testEnvelopeRebuilder) TryRebuild(ctx context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	blockRoot := r.prepared[prepared]
 	r.called = append(r.called, blockRoot)
 	if r.onRebuild != nil {
 		r.onRebuild()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return r.envelopes[blockRoot], r.err
 }

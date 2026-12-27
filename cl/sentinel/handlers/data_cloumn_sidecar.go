@@ -156,15 +156,8 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			return err
 		}
 		for _, columnIndex := range columns {
-			if err := c.renewChunkWriteDeadline(s, start); err != nil {
-				return err
-			}
-			if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-				log.Debug("failed to write success byte", "error", err)
-				return err
-			}
-			if _, err := s.Write(forkDigest[:]); err != nil {
-				log.Debug("failed to write fork digest", "error", err)
+			if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+				log.Debug("failed to write chunk header", "error", err)
 				return err
 			}
 			if err := c.dataColumnStorage.WriteStream(s, slot, blockRoot, columnIndex); err != nil {
@@ -298,18 +291,8 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				responseErr = err
 				return false
 			}
-			if err := c.renewChunkWriteDeadline(s, start); err != nil {
-				responseErr = err
-				return false
-			}
-			if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-				log.Debug("failed to write success byte", "error", err)
-				responseErr = err
-				return false
-			}
-
-			if _, err := s.Write(forkDigest[:]); err != nil {
-				log.Debug("failed to write fork digest", "error", err)
+			if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+				log.Debug("failed to write chunk header", "error", err)
 				responseErr = err
 				return false
 			}
