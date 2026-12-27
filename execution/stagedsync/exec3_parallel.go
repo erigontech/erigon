@@ -2533,7 +2533,7 @@ type blockExecutor struct {
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
 	selfLoopDispatched map[int]bool
-	heavyDispatched bool
+	heavyDispatched    bool
 }
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
