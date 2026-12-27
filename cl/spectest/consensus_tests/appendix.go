@@ -79,6 +79,17 @@ func init() {
 		With("filter_node_tree_variants", &ForkChoice{}).
 		With("withholding", &ForkChoice{}).
 		With("deposit_with_reorg", &ForkChoice{})
+	TestFormats.Add("fast_confirmation").
+		With("basic", &ForkChoice{}).
+		With("current_epoch", &ForkChoice{}).
+		With("empty_slots", &ForkChoice{}).
+		With("ffg", &ForkChoice{}).
+		With("is_one_confirmed", &ForkChoice{}).
+		With("previous_epoch", &ForkChoice{}).
+		With("reconfirmation", &ForkChoice{}).
+		With("restart_gu", &ForkChoice{}).
+		With("revert_finality", &ForkChoice{}).
+		With("variables", &ForkChoice{})
 	TestFormats.Add("fork").
 		With("fork", ForksFork)
 	TestFormats.Add("genesis").

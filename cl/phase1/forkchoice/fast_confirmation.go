@@ -100,6 +100,32 @@ func (f *ForkChoiceStore) FastConfirmationChanged() <-chan struct{} {
 	return f.fastConfirmation.changed
 }
 
+type FastConfirmationVariables struct {
+	PreviousEpochObservedJustifiedCheckpoint  solid.Checkpoint
+	CurrentEpochObservedJustifiedCheckpoint   solid.Checkpoint
+	PreviousEpochGreatestUnrealizedCheckpoint solid.Checkpoint
+	PreviousSlotHead                          common.Hash
+	CurrentSlotHead                           common.Hash
+	ConfirmedRoot                             common.Hash
+}
+
+func (f *ForkChoiceStore) FastConfirmationVariablesForSpecTest() (FastConfirmationVariables, bool) {
+	tracker := f.fastConfirmation
+	if tracker == nil {
+		return FastConfirmationVariables{}, false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return FastConfirmationVariables{
+		PreviousEpochObservedJustifiedCheckpoint:  tracker.rule.previousObserved,
+		CurrentEpochObservedJustifiedCheckpoint:   tracker.rule.currentObserved,
+		PreviousEpochGreatestUnrealizedCheckpoint: tracker.rule.greatestUnrealized,
+		PreviousSlotHead: tracker.rule.previousSlotHead,
+		CurrentSlotHead:  tracker.rule.currentSlotHead,
+		ConfirmedRoot:    tracker.rule.confirmedRoot,
+	}, true
+}
+
 func (f *ForkChoiceStore) OnFastConfirmation(ctx context.Context, nowMs uint64, applyPending func(context.Context) error) (err error) {
 	tracker := f.fastConfirmation
 	if tracker == nil {

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"regexp"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -300,6 +301,18 @@ type ForkChoiceChecks struct {
 		Weight        uint64                `yaml:"weight"`
 		PayloadStatus cltypes.PayloadStatus `yaml:"payload_status"`
 	} `yaml:"viable_for_head_roots_and_weights,omitempty"`
+
+	FastConfirmation FastConfirmationChecks `yaml:",inline"`
+}
+
+type FastConfirmationChecks struct {
+	PreviousEpochObservedJustifiedCheckpoint  *solid.Checkpoint `yaml:"previous_epoch_observed_justified_checkpoint,omitempty"`
+	CurrentEpochObservedJustifiedCheckpoint   *solid.Checkpoint `yaml:"current_epoch_observed_justified_checkpoint,omitempty"`
+	PreviousEpochGreatestUnrealizedCheckpoint *solid.Checkpoint `yaml:"previous_epoch_greatest_unrealized_checkpoint,omitempty"`
+	PreviousSlotHead                          *common.Hash      `yaml:"previous_slot_head,omitempty"`
+	CurrentSlotHead                           *common.Hash      `yaml:"current_slot_head,omitempty"`
+	ConfirmedRoot                             *common.Hash      `yaml:"confirmed_root,omitempty"`
+	SafeExecutionBlockHash                    *common.Hash      `yaml:"safe_execution_block_hash,omitempty"`
 }
 
 type ForkChoicePTCVotes struct {
@@ -344,6 +357,14 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 	// TODO: what to do with anchor block ?
 	_ = anchorBlock
 
+	var meta struct {
+		BlsSetting int `yaml:"bls_setting"`
+	}
+	if err := spectest.ReadMeta(root, "meta.yaml", &meta); !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	blsDisabled := meta.BlsSetting == 2
+
 	anchorState, err := spectest.ReadBeaconState(root, c.Version(), "anchor_state.ssz_snappy")
 	require.NoError(t, err)
 
@@ -374,12 +395,16 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 	require.NoError(t, err)
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
+	if c.RunnerName == "fast_confirmation" {
+		forkStore.EnableFastConfirmation(anchorState.CurrentJustifiedCheckpoint())
+	}
 
 	steps, err := readForkChoiceSteps(root)
 	require.NoError(t, err)
 
 	for stepIdx, step := range steps {
 		stepstr := fmt.Sprintf("step %d: %s", stepIdx, step.StepType())
+		require.True(t, step.GetValid() || !blsDisabled, "%s: an invalid step with bls_setting 2 is not supported by the runner", stepstr)
 		switch step.StepType() {
 		case "on_payload_info":
 			require.NotNil(t, step.BlockHash, stepstr)
@@ -391,7 +416,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttesterSlashing(data, false, true)
+			err = forkStore.OnAttesterSlashing(data, blsDisabled, true)
 			if errors.Is(err, forkchoice.ErrAttesterSlashingsDisabled) {
 				err = forkStore.OnBlockAttesterSlashing(data)
 			}
@@ -458,9 +483,18 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 				}
 			}
 
-			err = forkStore.OnBlock(ctx, blk, true, true, true)
+			err = forkStore.OnBlock(ctx, blk, true, !blsDisabled, true)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
+				if blsDisabled {
+					blockRoot, err := blk.Block.HashSSZ()
+					require.NoError(t, err, stepstr)
+					postState, err := forkStore.GetStateAtBlockRoot(blockRoot)
+					require.NoError(t, err, stepstr)
+					stateRoot, err := postState.HashSSZ()
+					require.NoError(t, err, stepstr)
+					require.Equal(t, blk.Block.StateRoot, common.Hash(stateRoot), "%s: state root", stepstr)
+				}
 				// An on_block step also delivers the attester slashings of the block.
 				blk.Block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
 					if err := forkStore.OnBlockAttesterSlashing(slashing); !errors.Is(err, forkchoice.ErrIgnore) {
@@ -479,7 +513,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			att := &solid.Attestation{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttestation()+".ssz_snappy", att)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttestation(att, false, false)
+			err = forkStore.OnAttestation(att, blsDisabled && c.Version() < clparams.IzarVersion, false)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -491,7 +525,11 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			}
 			err := spectest.ReadSsz(root, c.Version(), step.GetExecutionPayload()+".ssz_snappy", envelope)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnExecutionPayload(ctx, envelope, false, true)
+			if blsDisabled {
+				err = applyStubSignedEnvelope(ctx, forkStore, envelope)
+			} else {
+				err = forkStore.OnExecutionPayload(ctx, envelope, false, true)
+			}
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -512,6 +550,9 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			forkStore.OnTick(uint64(step.GetTick()) * 1000)
 		case "checks":
 			chk := step.GetChecks()
+			if chk.FastConfirmation != (FastConfirmationChecks{}) {
+				require.NoError(t, forkStore.OnFastConfirmation(ctx, forkStore.Time()*1000, nil), stepstr)
+			}
 			doCheck(t, stepstr, forkStore, chk)
 		default:
 			t.Fatalf("%s: unsupported fork choice step", stepstr)
@@ -519,6 +560,16 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 	}
 
 	return nil
+}
+
+var stubSignatureError = regexp.MustCompile(`invalid builder signature: (invalid XMSS signature|signature verification error|invalid signature)`)
+
+func applyStubSignedEnvelope(ctx context.Context, store *forkchoice.ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	err := store.ValidateExecutionPayloadEnvelope(ctx, envelope)
+	if err != nil && !stubSignatureError.MatchString(err.Error()) {
+		return err
+	}
+	return store.ApplyLocalSelfBuildEnvelope(ctx, envelope)
 }
 
 func readForkChoiceSteps(root fs.FS) ([]ForkChoiceStep, error) {
@@ -595,6 +646,32 @@ func doCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e 
 		viable, err := store.ViableForHeadForSpecTest()
 		require.NoError(t, err, stepstr)
 		assert.Equal(t, expected, viable, stepstr)
+	}
+	if e.FastConfirmation != (FastConfirmationChecks{}) {
+		doFastConfirmationCheck(t, stepstr, store, e.FastConfirmation)
+	}
+}
+
+func doFastConfirmationCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e FastConfirmationChecks) {
+	got, ok := store.FastConfirmationVariablesForSpecTest()
+	require.True(t, ok, "fast confirmation is not enabled: %s", stepstr)
+	assertExpected(t, stepstr, "previous_epoch_observed_justified_checkpoint", e.PreviousEpochObservedJustifiedCheckpoint, got.PreviousEpochObservedJustifiedCheckpoint)
+	assertExpected(t, stepstr, "current_epoch_observed_justified_checkpoint", e.CurrentEpochObservedJustifiedCheckpoint, got.CurrentEpochObservedJustifiedCheckpoint)
+	assertExpected(t, stepstr, "previous_epoch_greatest_unrealized_checkpoint", e.PreviousEpochGreatestUnrealizedCheckpoint, got.PreviousEpochGreatestUnrealizedCheckpoint)
+	assertExpected(t, stepstr, "previous_slot_head", e.PreviousSlotHead, got.PreviousSlotHead)
+	assertExpected(t, stepstr, "current_slot_head", e.CurrentSlotHead, got.CurrentSlotHead)
+	assertExpected(t, stepstr, "confirmed_root", e.ConfirmedRoot, got.ConfirmedRoot)
+	if e.SafeExecutionBlockHash != nil {
+		head, _, err := store.GetHeadNode()
+		require.NoError(t, err, stepstr)
+		_, safe := store.GetExecutionFinalityHashes(head.Root, common.Hash{}, common.Hash{})
+		assertExpected(t, stepstr, "safe_execution_block_hash", e.SafeExecutionBlockHash, safe)
+	}
+}
+
+func assertExpected[T any](t *testing.T, stepstr, check string, expected *T, actual T) {
+	if expected != nil {
+		assert.Equal(t, *expected, actual, "%s: %s", stepstr, check)
 	}
 }
 
