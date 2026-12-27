@@ -25,9 +25,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
@@ -75,4 +84,42 @@ func TestGraphQLReadTxLimitIsServiceUnavailable(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+}
+
+func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithTxPool())
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	var encoded bytes.Buffer
+	require.NoError(t, txn.MarshalBinary(&encoded))
+	chain, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i == 1 {
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain.Slice(0, 1))) // starts the txpool
+
+	h := CreateHandler(jsonrpc.APIList(m.DB, nil, direct.NewTxPoolClient(m.TxPoolGrpcServer), nil, nil, m.StateCache, m.BlockReader,
+		&httpcfg.HttpCfg{GraphQLEnabled: true, Dirs: m.Dirs}, m.Engine, m.Log, nil, nil))
+	send := func(query string) string {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(`{"query":"`+strings.ReplaceAll(query, `"`, `\"`)+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+
+	hash := txn.Hash().Hex()
+	query := `{transaction(hash:"` + hash + `"){hash value from{address} block{number} index status}}`
+	want := func(minedFields string) string {
+		return `{"data":{"transaction":{"hash":"` + hash + `","value":"0x4d2","from":{"address":"` + hexutil.Encode(m.Address[:]) + `"},` + minedFields + `}}}`
+	}
+
+	require.JSONEq(t, `{"data":{"transaction":null}}`, send(query))
+	require.JSONEq(t, `{"data":{"sendRawTransaction":"`+hash+`"}}`, send(`mutation{sendRawTransaction(data:"`+hexutil.Encode(encoded.Bytes())+`")}`))
+	require.JSONEq(t, want(`"block":null,"index":null,"status":null`), send(query))
+
+	require.NoError(t, m.InsertChain(chain.Slice(1, 2)))
+	require.JSONEq(t, want(`"block":{"number":"0x2"},"index":"0x0","status":"0x1"`), send(query))
 }
