@@ -21,7 +21,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
@@ -135,20 +134,6 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoo
 		return
 	}
 	f.proposerBoostRoot.Store(blockRoot)
-}
-
-func (f *ForkChoiceStore) keepBoostParentCommittee(block *cltypes.BeaconBlock, postState *state.CachingBeaconState) error {
-	parent, ok := f.forkGraph.GetHeader(block.ParentRoot)
-	if !ok || parent.Slot+1 != block.Slot {
-		return nil
-	}
-	indices := postState.GetActiveValidatorsIndices(f.computeEpochAtSlot(parent.Slot))
-	committee, err := postState.ComputeCommittee(indices, parent.Slot, f.computeSlotsSinceEpochStart(parent.Slot), f.beaconCfg.SlotsPerEpoch)
-	if err != nil {
-		return err
-	}
-	f.boostParentRoot, f.boostParentCommittee = block.ParentRoot, committee
-	return nil
 }
 
 // shouldApplyProposerBoostGloas implements the GLOAS spec's should_apply_proposer_boost logic.
