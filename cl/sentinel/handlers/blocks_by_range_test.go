@@ -398,6 +398,8 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
 		{name: "empty range after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 1},
 		{name: "range crosses an anchor that is not held", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "empty slot after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
+		{name: "range starts after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, start: 102, count: 2, wantUnavailable: true},
 		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
 		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
 		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, notIndexed: true, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
