@@ -355,6 +355,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		name            string
 		blockSlots      []uint64
 		genesisIndexed  bool
+		anchorSlot      uint64
 		missingBodies   []uint64
 		start           uint64
 		count           uint64
@@ -379,6 +380,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
 		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
 		{name: "no block before the first one from genesis", genesisIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
+		{name: "empty slot after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
+		{name: "empty range after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 1},
+		{name: "range crosses an anchor that is not held", anchorSlot: 64, blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", start: 1, count: 5, wantUnavailable: true},
 	} {
@@ -394,13 +398,20 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 					return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{0x99})
 				}))
 			}
+			forkChoice := mock_services.NewForkChoiceStorageMock(t)
+			if tc.anchorSlot != 0 {
+				forkChoice.Headers[common.Hash{0x99}] = &cltypes.BeaconBlockHeader{Slot: tc.anchorSlot}
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.MarkRootCanonical(tx, tc.anchorSlot, common.Hash{0x99})
+				}))
+			}
 			for _, slot := range tc.missingBodies {
 				delete(store.U, slot)
 			}
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-				ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
+				forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
