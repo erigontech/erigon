@@ -23,9 +23,11 @@ import (
 	"maps"
 	"math/big"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -398,4 +400,29 @@ func TestExecModuleTesterCloseReleasesRetainedFork(t *testing.T) {
 	m.Close()
 	_, _, sd = m.ForkValidator.ExtendingFork()
 	require.Nil(t, sd)
+}
+
+func TestBtU256UnmarshalJSON(t *testing.T) {
+	max := "0x" + strings.Repeat("f", 64)
+	for in, want := range map[string]string{
+		`"0x00ff"`:               "0xff",
+		`"0x0"`:                  "0x0",
+		`"0x"`:                   "0x0",
+		`"255"`:                  "0xff",
+		`"0X10"`:                 "0x10",
+		`"` + max + `"`:          max,
+		`"0x000` + max[2:] + `"`: max,
+		`"0x1` + max[2:] + `"`:   "",
+		`"115792089237316195423570985008687907853269984665640564039457584007913129639936"`: "",
+	} {
+		var u btU256
+		err := json.Unmarshal([]byte(in), &u)
+		if want == "" {
+			require.Error(t, err, in)
+			continue
+		}
+		require.NoError(t, err, in)
+		v := uint256.Int(u)
+		require.Equal(t, want, v.Hex(), in)
+	}
 }
