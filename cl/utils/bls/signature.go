@@ -107,6 +107,25 @@ func (s Signature) Verify(msg []byte, pk PublicKey) bool {
 	return s.affine.Verify(false, pk, false, msg, eth2Curve)
 }
 
+// decodePublicKeys decodes encoded[i] into publicKeys[i] for each i in indices, and leaves nil for a bad key.
+func decodePublicKeys(publicKeys []PublicKey, encoded [][]byte, indices []int) {
+	// A few workers instead of one goroutine per key: handing out every key from here is slower than no parallelism
+	// when the CPU is busy, because this goroutine then waits for its turn at each key.
+	var decoding sync.WaitGroup
+	workerCount := min(cap(publicKeyDecodeSlots), len(indices))
+	for worker := range workerCount {
+		decoding.Go(func() {
+			for n := worker; n < len(indices); n += workerCount {
+				i := indices[n]
+				publicKeyDecodeSlots <- struct{}{}
+				publicKeys[i], _ = NewPublicKeyFromBytes(encoded[i])
+				<-publicKeyDecodeSlots
+			}
+		})
+	}
+	decoding.Wait()
+}
+
 // VerifyAggregate verify signature against many public keys.
 func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bool, error) {
 	if len(publicKeysBytes) == 0 && bytes.Equal(InfiniteSignature[:], signature) {
@@ -118,12 +137,20 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
+	var uncached []int
 	for i, publicKey := range publicKeysBytes {
-		key, err := NewPublicKeyFromBytes(publicKey)
-		if err != nil {
-			return false, err
+		if cached, ok := cachedPublicKey(publicKey); ok {
+			publicKeys[i] = cached
+		} else {
+			uncached = append(uncached, i)
 		}
-		publicKeys[i] = key
+	}
+	if len(uncached) > 0 {
+		decodePublicKeys(publicKeys, publicKeysBytes, uncached)
+	}
+	if i := slices.Index(publicKeys, nil); i >= 0 {
+		_, err := NewPublicKeyFromBytes(publicKeysBytes[i])
+		return false, err
 	}
 
 	return sig.VerifyAggregate(msg, publicKeys), nil
