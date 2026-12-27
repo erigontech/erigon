@@ -406,6 +406,7 @@ func TestColumnSidecarsRequestRejectsUnknownForkDigest(t *testing.T) {
 	require.Nil(t, sidecars)
 	require.Equal(t, "unknown-digest-peer", pid)
 	require.Equal(t, 1, snapshot.Len())
+	require.Empty(t, sentinel.rewardedPeers)
 }
 
 func TestColumnSidecarsSparseMultiRootCapPreservesFilteredOrderAndWrapper(t *testing.T) {
@@ -1111,6 +1112,60 @@ func pqBlockClient(t *testing.T) *BeaconRpcP2P {
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{1}, &cfg)
 	return &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock}
+}
+
+func TestBlockAndEnvelopeRequestsRejectUnscheduledForkDigest(t *testing.T) {
+	client := pqBlockClient(t)
+	digest, err := client.ethClock.ComputeForkDigest(5)
+	require.NoError(t, err)
+	version, err := client.ethClock.StateVersionByForkDigest(digest)
+	require.NoError(t, err)
+	require.Equal(t, clparams.IzarVersion, version)
+
+	unscheduled := *client.beaconConfig
+	unscheduled.IzarForkEpoch = math.MaxUint64
+	unscheduled.InitializeForkSchedule()
+	client.beaconConfig = &unscheduled
+	client.ethClock = eth_clock.NewEthereumClock(0, common.Hash{1}, &unscheduled)
+
+	slot := 5 * unscheduled.SlotsPerEpoch
+	response := encodeChunk(t, digest, rawSSZBytes{0})
+	for _, tc := range []struct {
+		name    string
+		request func() error
+	}{
+		{"blocks by range", func() error {
+			_, _, err := client.SendBeaconBlocksByRangeReq(t.Context(), slot, 1)
+			return err
+		}},
+		{"blocks by range from one peer", func() error {
+			_, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot, 1)
+			return err
+		}},
+		{"blocks by root", func() error {
+			_, _, err := client.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{{1}})
+			return err
+		}},
+		{"envelopes by range", func() error {
+			_, _, err := client.SendExecutionPayloadEnvelopesByRangeReq(t.Context(), slot, 1)
+			return err
+		}},
+		{"envelopes by root", func() error {
+			_, _, err := client.SendExecutionPayloadEnvelopesByRootReq(t.Context(), [][32]byte{{1}})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &blockResponseSentinel{response: response}
+			client.sentinel = sentinel
+			err := tc.request()
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.ErrorContains(t, err, "unknown fork digest")
+			require.Equal(t, 1, sentinel.calls)
+			require.Empty(t, sentinel.rewardedPeers)
+			require.Empty(t, sentinel.bannedPeer)
+		})
+	}
 }
 
 func TestBeaconBlocksRejectWrongSlotDigest(t *testing.T) {
