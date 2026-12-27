@@ -327,22 +327,25 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 }
 
 func TestPrunedBlockIsOptimisticWhenDatabaseHasNoFreeReader(t *testing.T) {
-	store := newGloasPayloadTestStore(t)
-	store.anchorExecutionPayloadBid, store.beaconCfg.GloasForkEpoch = nil, 1
-	newOptimisticTestGraph(store)
+	_, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	cfg := *store.beaconCfg
+	cfg.GloasForkEpoch = state.Epoch(anchor) + 1
+	store.beaconCfg = &cfg
 	store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
 	t.Cleanup(store.db.Close)
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: common.Hash{3}})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: cfg.GloasForkEpoch, Root: common.Hash{3}})
 	unknownRoot := common.Hash{9}
-	requireOptimistic(t, store, false, unknownRoot)
+	requireOptimistic(t, store, false, unknownRoot, store.AnchorRoot())
 
 	tx, err := store.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
 	requireOptimistic(t, store, true, unknownRoot)
+	requireOptimistic(t, store, false, store.AnchorRoot())
 
 	store.verifiedFinalizedSlot.Store(store.FinalizedSlot())
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: common.Hash{4}})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: cfg.GloasForkEpoch + 1, Root: common.Hash{4}})
 	requireOptimistic(t, store, false, unknownRoot)
 }
 
@@ -351,7 +354,7 @@ func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {
 	for _, pruneDuringWalk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prune during the walk=%t", pruneDuringWalk), func(t *testing.T) {
 			store := newGloasPayloadTestStore(t)
-			store.anchorExecutionPayloadBid, store.beaconCfg.GloasForkEpoch = nil, 1
+			store.beaconCfg.GloasForkEpoch = 1
 			graph := newOptimisticTestGraph(store)
 			notValidated, unverified, retained := newInvalidAncestorsBlock(store.beaconCfg, 2), newInvalidAncestorsBlock(store.beaconCfg, 3), newInvalidAncestorsBlock(store.beaconCfg, 35)
 			addNotValidatedBlock(t, store, graph, notValidatedRoot, notValidated)
@@ -417,7 +420,7 @@ func TestSideForkBlockKeepsFlagWhenPruned(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newGloasPayloadTestStore(t)
-			store.anchorExecutionPayloadBid, store.beaconCfg.GloasForkEpoch = nil, 1
+			store.beaconCfg.GloasForkEpoch = 1
 			graph := newOptimisticTestGraph(store)
 			for n := byte(1); n <= 3; n++ {
 				graph.blocks[common.Hash{n}] = newInvalidAncestorsBlock(store.beaconCfg, n)

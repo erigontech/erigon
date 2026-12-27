@@ -1909,7 +1909,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if ok && block != nil {
 		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
 	}
-	if f.db == nil || f.finalizedInlinePayloadSlot() <= verifiedSlot {
+	if f.db == nil || f.finalizedInlinePayloadSlot() <= verifiedSlot || root == f.forkGraph.AnchorRoot() {
 		return false
 	}
 	var slot *uint64
