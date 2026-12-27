@@ -2152,7 +2152,9 @@ func (d *Downloader) dropTorrent(name string) {
 func (d *Downloader) dropPrivateTorrentLocked(name string) {
 	t := d.torrentsByName[name]
 	if _, downloading := d.downloads[t]; downloading && !t.Complete().Bool() && len(d.rejections[t]) == 0 {
-		return
+		if exists, err := dir.FileExist(d.filePathForName(name)); err == nil && !exists {
+			return
+		}
 	}
 	d.dropTorrentLocked(name)
 }
