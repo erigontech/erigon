@@ -1874,6 +1874,27 @@ func TestRunDownloadDoesNotPublishOnAnArchiveNode(t *testing.T) {
 	})
 }
 
+func TestRunDownloadPublishesLiveRootWithBackfill(t *testing.T) {
+	for _, liveFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := publishTestConfig()
+			block := fuluFetchedBlock(t, &cfg, 40)
+			r := newByRootRound(t, &cfg, 40, newPublishTestStore(&cfg), []fetchedBlock{block}, block.columns[0], block.columns[1])
+			live := &columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}
+			q := &r.d.blocksToCheckSync
+			if liveFirst {
+				q.add(block.root, live, time.Time{})
+			}
+			q.add(block.root, &backfillColumnBlock{*live}, time.Time{})
+			if !liveFirst {
+				q.add(block.root, live, time.Time{})
+			}
+			published := r.run(t)
+			require.Equal(t, map[common.Hash][]uint64{block.root: {0, 1}}, r.byRoot(t, published))
+		})
+	}
+}
+
 func TestRunDownloadDoesNotPublishABackfilledRoot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := publishTestConfig()

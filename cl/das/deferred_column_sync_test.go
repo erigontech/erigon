@@ -883,7 +883,69 @@ func TestFinalizedEmptySnapshotKeepsBackfill(t *testing.T) {
 			go d.syncColumnDataWorker(t.Context())
 			time.Sleep(2 * d.deferredColumnSyncTick())
 			synctest.Wait()
-			require.True(t, d.blocksToCheckSync.isBackfill(root))
+			require.True(t, queued(&d.blocksToCheckSync, root))
+			require.False(t, d.blocksToCheckSync.isBackfill(root), "mixed roots retain the live publication policy")
+		})
+	}
+}
+
+func TestBackfillKeepsLiveRound(t *testing.T) {
+	d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
+	q := &d.blocksToCheckSync
+	now := time.Now()
+	q.failed(root, now, time.Second, 1)
+	q.start([]common.Hash{root})
+	block := q.entries[root].block
+	q.add(root, &backfillColumnBlock{*block.(*columnSyncBlock)}, now)
+	entry := q.entries[root]
+	require.True(t, entry.inFlight)
+	require.Equal(t, 1, entry.attempts)
+	require.Equal(t, now.Add(time.Second), entry.nextAttempt)
+	require.True(t, entry.atMaxBackoff)
+	require.False(t, q.isBackfill(root))
+	require.False(t, q.forgetBackfillAtCap(root))
+	d.columnSyncRoundFailed(t.Context(), root, block.GetSlot(), now)
+	require.True(t, queued(q, root))
+}
+
+func TestColumnAvailabilitySnapshotKeepsNewCustody(t *testing.T) {
+	for _, afterDownload := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
+			q := &d.blocksToCheckSync
+			block := q.entries[root].block.(*columnSyncBlock)
+			backfill := &backfillColumnBlock{*block}
+			columns := make([]uint64, d.beaconConfig.NumberOfColumns)
+			for i := range columns {
+				columns[i] = uint64(i)
+			}
+			storage := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
+			d.columnStorage = storage
+			scanned := make(chan struct{}, 1)
+			storage.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(1), root).DoAndReturn(func(context.Context, uint64, common.Hash) ([]uint64, error) {
+				if afterDownload {
+					afterDownload = false
+					return nil, nil
+				}
+				q.add(root, backfill, time.Now())
+				select {
+				case scanned <- struct{}{}:
+				default:
+				}
+				return columns, nil
+			}).AnyTimes()
+			go d.syncColumnDataWorker(t.Context())
+			select {
+			case <-scanned:
+			case <-time.After(8 * time.Second):
+				t.Fatal("no availability check")
+			}
+			synctest.Wait()
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			require.Contains(t, q.entries, root)
+			require.Same(t, backfill, q.entries[root].block)
+			require.False(t, q.entries[root].inFlight)
 		})
 	}
 }

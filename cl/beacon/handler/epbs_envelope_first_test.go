@@ -2010,30 +2010,65 @@ func TestStoredDuplicateNeedsCustodyBeforePublication(t *testing.T) {
 				return forkchoice.ErrIgnore
 			})
 			f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) { return f.signedEnvelope, nil }
-			var response *httptest.ResponseRecorder
-			if route == "legacy" {
-				response = f.postLegacy(t.Context())
-			} else {
-				response = f.postAllBlobs(true, "?broadcast_validation=gossip")
+			post := func() *httptest.ResponseRecorder {
+				if route == "legacy" {
+					return f.postLegacy(t.Context())
+				}
+				return f.postAllBlobs(true, "?broadcast_validation=gossip")
 			}
+			response := post()
 			require.Equal(t, http.StatusServiceUnavailable, response.Code)
 			require.Empty(t, f.eventsOf(eventEnvelopePublish))
 			f.requireClaimReleased()
+			f.markSeenThroughGossip()
+			f.storeCustodyColumns()
+			if route == "late block" {
+				delete(f.forkchoice.Blocks, f.root)
+			}
+			response = post()
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 		})
 	}
 }
 
 func TestConsensusPostKeepsOriginalArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
-	var validation, arrival time.Time
-	f.duringConsensusValidation = func() { validation = time.Now() }
+	var gossipEntry, arrival time.Time
+	f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+		gossipEntry = time.Now()
+		return nil
+	}
 	f.forkchoice.OnExecutionPayloadAtFn = func(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, check, validate bool, receivedAt time.Time) error {
 		arrival = receivedAt
 		return f.forkchoice.OnExecutionPayload(ctx, env, check, validate)
 	}
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
 	require.Equal(t, http.StatusOK, response.Code)
-	require.NotZero(t, validation)
+	require.NotZero(t, gossipEntry)
 	require.NotZero(t, arrival)
-	require.False(t, arrival.After(validation))
+	require.False(t, arrival.After(gossipEntry))
+}
+
+func TestConsensusPostEarlierThanStoredDuplicate(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		f := newEnvelopeContentsFixture(t, 0, 0)
+		var deadline time.Time
+		f.duringConsensusValidation = func() {
+			deadline = time.Now().Add(time.Millisecond)
+			f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, deadline.Add(time.Second))
+		}
+		f.failImport(forkchoice.ErrIgnore)
+		f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+			if !same {
+				return f.differentEnvelope(), nil
+			}
+			return f.signedEnvelope, nil
+		}
+		response := f.postAllBlobs(true, "?broadcast_validation=consensus")
+		require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+		require.Empty(t, f.eventsOf(eventEnvelopePublish))
+		require.NotZero(t, deadline)
+		require.Equal(t, same, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+	}
 }

@@ -648,7 +648,7 @@ func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.H
 	if f.ExecutionPayloadReceivedAt == nil {
 		f.ExecutionPayloadReceivedAt = make(map[common.Hash]time.Time)
 	}
-	if _, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok {
+	if first, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok || receivedAt.Before(first) {
 		f.ExecutionPayloadReceivedAt[blockRoot] = receivedAt
 	}
 }

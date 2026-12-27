@@ -1042,7 +1042,7 @@ func TestProcessDownloadedGloasEnvelopeCollectorReconciliation(t *testing.T) {
 	t.Run("busy admission gives the batch back to sync", func(t *testing.T) {
 		store := &envelopeReadTestStore{onErr: fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)}
 		collector := &gloasCollectorTest{}
-		err := processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, true, true, false)
+		err := processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, false, true, false)
 		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
 		require.Equal(t, 1, store.calls)
 		require.Zero(t, collector.calls)

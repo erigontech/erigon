@@ -2416,10 +2416,13 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 
 // deferredColumnSync is a block queued for the column sync worker, with its retry state.
 type deferredColumnSync struct {
-	block       cltypes.ColumnSyncableSignedBlock
-	attempts    int
-	nextAttempt time.Time
-	inFlight    bool
+	// A stored payload can require backfill while its live round is still
+	// active. Only roots requested exclusively for backfill skip publication.
+	backfillOnly bool
+	block        cltypes.ColumnSyncableSignedBlock
+	attempts     int
+	nextAttempt  time.Time
+	inFlight     bool
 	// atMaxBackoff marks a root retried once per maximum backoff, which may never complete.
 	atMaxBackoff bool
 	// storageRetry marks a root deferred by retryLater, which keeps it out of the recovery hold.
@@ -2443,15 +2446,18 @@ func (q *deferredColumnSyncs) add(root common.Hash, block cltypes.ColumnSyncable
 	if q.entries == nil {
 		q.entries = map[common.Hash]*deferredColumnSync{}
 	}
+	_, backfill := block.(*backfillColumnBlock)
 	if e := q.entries[root]; e != nil {
 		// The stored payload requires backfill even if fork choice finalized EMPTY.
 		// Preserve the active round and retry schedule.
-		if _, backfill := block.(*backfillColumnBlock); backfill {
+		if backfill {
 			e.block = block
+		} else {
+			e.backfillOnly = false
 		}
 		return
 	}
-	q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
+	q.entries[root] = &deferredColumnSync{block: block, backfillOnly: backfill, nextAttempt: firstAttempt}
 }
 
 // due drops the roots below serveRangeStart and returns the roots that are not in a round and
@@ -2522,7 +2528,7 @@ func (e *deferredColumnSync) holdable() (hold bool, blobs int) {
 	if e == nil || e.prioritised || e.storageRetry || e.attempts > 0 {
 		return false, 0
 	}
-	if _, backfilled := e.block.(*backfillColumnBlock); backfilled {
+	if e.backfillOnly {
 		return false, 0
 	}
 	blobs = e.block.GetBlobKzgCommitments().Len()
@@ -2574,24 +2580,38 @@ func (q *deferredColumnSyncs) activeLen() int {
 	return n
 }
 
-// isBackfill reports whether root was queued by the custody backfill.
+// isBackfill reports whether only custody backfill requested the root.
 func (q *deferredColumnSyncs) isBackfill(root common.Hash) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	if e == nil {
-		return false
+	return e != nil && e.backfillOnly
+}
+
+// A live request may join a backfill after the round fails. Check the
+// policy and remove the entry under the same lock.
+func (q *deferredColumnSyncs) forgetBackfillAtCap(root common.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if e := q.entries[root]; e != nil && e.backfillOnly && e.atMaxBackoff {
+		delete(q.entries, root)
+		return true
 	}
-	_, ok := e.block.(*backfillColumnBlock)
-	return ok
+	return false
 }
 
 // A backfill can replace the entry after due returns its snapshot.
 func (q *deferredColumnSyncs) forgetIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if e := q.entries[root]; e != nil && e.block == block {
-		delete(q.entries, root)
+	if e := q.entries[root]; e != nil {
+		if e.block == block {
+			delete(q.entries, root)
+		} else {
+			// The completed round scanned the previous custody set. Let the
+			// worker check the replacement on its next pass.
+			e.inFlight = false
+		}
 	}
 }
 
@@ -2676,9 +2696,8 @@ func (d *peerdas) columnSyncRoundFailed(ctx context.Context, root common.Hash, s
 		return
 	}
 	switch {
-	case d.blocksToCheckSync.isBackfill(root):
+	case d.blocksToCheckSync.forgetBackfillAtCap(root):
 		log.Warn("[custodyBackfill] peers did not serve the custody columns, giving up the block", "slot", slot, "blockRoot", root)
-		d.blocksToCheckSync.forget(root)
 	case !d.stillCanonical(ctx, slot, root):
 		log.Debug("[syncColumnDataWorker] column data still missing for a non-canonical block, removing from sync queue", "slot", slot, "blockRoot", root)
 		d.blocksToCheckSync.forget(root)
@@ -2739,7 +2758,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 				d.blocksToCheckSync.retryLater(root, now, d.slotDuration())
 			case available:
 				log.Trace("[syncColumnDataWorker] column data is already available, removing from sync queue", "slot", block.GetSlot(), "blockRoot", root)
-				d.blocksToCheckSync.forget(root)
+				d.blocksToCheckSync.forgetIfCurrent(root, block)
 			default:
 				blocks = append(blocks, block)
 				roots = append(roots, root)
@@ -2774,7 +2793,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 					d.columnSyncRoundFailed(ctx, root, blocks[i].GetSlot(), time.Now())
 					continue
 				}
-				d.blocksToCheckSync.forget(root)
+				d.blocksToCheckSync.forgetIfCurrent(root, blocks[i])
 				log.Debug("[syncColumnDataWorker] column data is synced, removing from sync queue", "slot", blocks[i].GetSlot(), "blockRoot", root)
 			}
 		}()

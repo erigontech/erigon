@@ -904,6 +904,7 @@ func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
 	root := common.Hash{1}
 	first := time.Unix(1_700_000_000, 0)
 
+	f.RecordExecutionPayloadArrival(root, 10, first.Add(2*time.Second))
 	f.RecordExecutionPayloadArrival(root, 10, first)
 	f.RecordExecutionPayloadArrival(root, 10, first.Add(time.Second))
 
@@ -3455,7 +3456,7 @@ func TestValidatePayloadWithEL_NoEngine(t *testing.T) {
 		},
 	}
 
-	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{})
+	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, nil)
 	require.NoError(t, err)
 }
 
@@ -3526,7 +3527,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			go func() {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot)
+				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, nil)
 				done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 			}()
 
@@ -3594,7 +3595,7 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 	go func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot)
+		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, nil)
 		done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 	}()
 	<-engineStarted
@@ -3869,7 +3870,7 @@ func TestValidatePayloadWithELDoesNotWaitForUnrelatedForkChoiceWriter(t *testing
 		defer f.mu.Unlock()
 		close(validationLocked)
 		<-startValidation
-		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"))
+		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), nil)
 		close(done)
 	}()
 	<-validationLocked
@@ -3911,7 +3912,7 @@ func TestValidatePayloadWithELReportsAdmissionCancellation(t *testing.T) {
 	cancel()
 
 	f.mu.Lock()
-	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil)
+	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, nil)
 	f.mu.Unlock()
 
 	require.EqualValues(t, execution_client.PayloadStatusNone, status)

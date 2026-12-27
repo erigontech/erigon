@@ -1369,7 +1369,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		case canonical && validation != BlockPublishingValidationGossip &&
-			!(errors.Is(err, forkchoice.ErrIgnore) && (retrying || contentsRequired)):
+			!errors.Is(err, forkchoice.ErrIgnore):
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1378,7 +1378,17 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			gossipValidated = true
 		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
-			if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
+			sameEnvelope := signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope)
+			// Sync may have stored this exact envelope while the POST was in validation.
+			// Keep the earlier receipt even when a fresh consensus claim is rejected.
+			if sameEnvelope {
+				a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
+			}
+			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				return
+			}
+			if !sameEnvelope {
 				if canonical && !envelopeFirst {
 					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 					return
@@ -1418,6 +1428,13 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				block, _ = a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
 			}
 			if (block != nil || errors.Is(err, forkchoice.ErrIgnore)) && !a.envelopeCustodyAvailable(block, gossipKey.BeaconBlockRoot) {
+				// A stored duplicate will fail normal admission on the retry. Allow
+				// only the matching signed envelope to resume its missing publication.
+				if errors.Is(err, forkchoice.ErrIgnore) {
+					if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
+						a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{EnvelopeRoot: envelopeRoot, GossipRequired: true})
+					}
+				}
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("custody columns unavailable")).WriteTo(w)
 				return
 			}

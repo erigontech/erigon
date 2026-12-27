@@ -1008,12 +1008,21 @@ func (f *ForkChoiceStore) addPendingLocalEnvelope(root common.Hash, envelope *cl
 
 // A retry can finish after a replacement was parked for the same root.
 func (f *ForkChoiceStore) removePendingEnvelope(root common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope, local bool) {
-	f.pendingEnvelopeMu.Lock()
-	defer f.pendingEnvelopeMu.Unlock()
 	queue := f.pendingEnvelopes
 	if local {
 		queue = f.pendingLocalSelfBuildEnvelopes
 	}
+	f.removeIfPending(queue, root, pending)
+}
+
+type pendingEnvelopeQueue interface {
+	Peek(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
+	Remove(common.Hash) bool
+}
+
+func (f *ForkChoiceStore) removeIfPending(queue pendingEnvelopeQueue, root common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope) {
+	f.pendingEnvelopeMu.Lock()
+	defer f.pendingEnvelopeMu.Unlock()
 	if current, ok := queue.Peek(root); ok && current == pending {
 		queue.Remove(root)
 	}

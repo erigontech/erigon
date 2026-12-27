@@ -832,6 +832,17 @@ func TestRetryPendingExecutionPayloadEnvelopeSlowProbesDoNotStarveTheAttempt(t *
 	})
 }
 
+type observedPendingQueue struct {
+	pendingEnvelopeQueue
+	onPeek func()
+}
+
+func (q observedPendingQueue) Peek(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
+	current, ok := q.pendingEnvelopeQueue.Peek(root)
+	q.onPeek()
+	return current, ok
+}
+
 func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 	f, _ := newRetryPendingStore(t, nil)
 	root := common.Hash{1}
@@ -858,6 +869,17 @@ func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 		add(common.Hash{2}, old)
 		add(root, old)
 		require.Equal(t, 1, evictions)
+		// Attempt replacement exactly between the read and comparison. If
+		// the lock starts only at Remove, the new envelope will be lost.
+		observed := observedPendingQueue{queue, func() {
+			if f.pendingEnvelopeMu.TryLock() {
+				defer f.pendingEnvelopeMu.Unlock()
+				t.Error("replacement lock did not cover Peek")
+				queue.Add(root, replacement)
+			}
+		}}
+		f.removeIfPending(observed, root, old)
+		require.Equal(t, 2, evictions)
 		add(root, replacement)
 		f.removePendingEnvelope(root, old, local)
 		current, fromLocal, ok := f.parkedEnvelope(root)
@@ -865,7 +887,7 @@ func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 		require.Equal(t, local, fromLocal)
 		require.Same(t, replacement, current)
 		f.removePendingEnvelope(root, replacement, local)
-		require.Equal(t, 2, evictions)
+		require.Equal(t, 3, evictions)
 	}
 }
 
@@ -884,6 +906,28 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 		synctest.Wait()
 		f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
 		f.envelopeApplyAdmissions.Finish(holder, false)
+		require.ErrorContains(t, <-done, "before finalized slot")
+	})
+}
+
+func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		f, _ := newRetryPendingStore(t, nil)
+		f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		f.engine = engine
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		f.payloadValidationOnce.Do(func() { f.payloadValidationAdmission = make(chan struct{}, 1) })
+		f.payloadValidationAdmission <- struct{}{}
+		done := make(chan error, 1)
+		go func() {
+			defer close(done)
+			done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
+		}()
+		synctest.Wait()
+		f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+		<-f.payloadValidationAdmission
 		require.ErrorContains(t, <-done, "before finalized slot")
 	})
 }

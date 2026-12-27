@@ -370,6 +370,7 @@ func (f *ForkChoiceStore) validatePayloadWithEL(
 	envelope *cltypes.ExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
 	beaconBlockRoot common.Hash,
+	beforeSend func() error,
 ) (execution_client.PayloadStatus, error) {
 	if f.engine == nil {
 		return execution_client.PayloadStatusNone, nil
@@ -391,7 +392,7 @@ func (f *ForkChoiceStore) validatePayloadWithEL(
 
 	// Call NewPayload to validate execution payload with EL
 	parentBlockRoot := block.Block.ParentRoot
-	payloadStatus, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, envelope.Payload, &parentBlockRoot, versionedHashes, executionRequestsList)
+	payloadStatus, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, envelope.Payload, &parentBlockRoot, versionedHashes, executionRequestsList, beforeSend)
 	log.Trace("[validatePayloadWithEL] NewPayload", "status", payloadStatus, "beaconBlockRoot", beaconBlockRoot)
 	return payloadStatus, err
 }
@@ -410,10 +411,17 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	parentBlockRoot *common.Hash,
 	versionedHashes []common.Hash,
 	executionRequestsList []hexutil.Bytes,
+	beforeSend func() error,
 ) (execution_client.PayloadStatus, error) {
 	f.mu.Unlock()
 	defer f.mu.Lock()
 	return f.withPayloadValidationAdmission(ctx, func() (execution_client.PayloadStatus, error) {
+		// Consensus POST validation may have waited behind another payload.
+		if beforeSend != nil {
+			if err := beforeSend(); err != nil {
+				return execution_client.PayloadStatusNone, err
+			}
+		}
 		return f.engine.NewPayload(ctx, payload, parentBlockRoot, versionedHashes, executionRequestsList)
 	})
 }
@@ -1602,7 +1610,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 			return err
 		}
 	}
-	payloadStatus, err := f.validatePayloadWithEL(ctx, signedEnvelope.Message, block, root)
+	payloadStatus, err := f.validatePayloadWithEL(ctx, signedEnvelope.Message, block, root, checkFinality)
 	if err != nil {
 		return fmt.Errorf("execution payload envelope EL validation failed: %w", err)
 	}
@@ -1804,7 +1812,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 
 	// Validate payload with EL
 	if validatePayload && f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot))
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), nil)
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
 			missingMode, f.addPendingEnvelope, "OnExecutionPayload",
@@ -1894,7 +1902,7 @@ func (f *ForkChoiceStore) recordExecutionPayloadArrival(blockRoot common.Hash, s
 	if f.executionPayloadFirstSeen == nil {
 		f.executionPayloadFirstSeen = make(map[common.Hash]executionPayloadArrival)
 	}
-	if _, ok := f.executionPayloadFirstSeen[blockRoot]; !ok {
+	if first, ok := f.executionPayloadFirstSeen[blockRoot]; !ok || receivedAt.Before(first.receivedAt) {
 		f.executionPayloadFirstSeen[blockRoot] = executionPayloadArrival{receivedAt: receivedAt, slot: slot}
 	}
 }
@@ -2462,7 +2470,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 
 	// Validate payload with EL (NewPayload).
 	if f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot))
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), nil)
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
 			missingMode, f.addPendingLocalEnvelope, "applyLocalSelfBuildEnvelopeCoordinated",
