@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/common/snappypool"
 	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 type interruptedRangeStream struct {
@@ -354,6 +355,17 @@ func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, s
 	return roots
 }
 
+type segmentOpensAfterReadReader struct {
+	*tests.MockBlockReader
+	frozenTo uint64
+}
+
+func (r *segmentOpensAfterReadReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	block, err := r.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
+	r.FrozenTo = r.frozenTo
+	return block, err
+}
+
 func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 	slots := []uint64{100, 101, 103, 110}
 	for _, tc := range []struct {
@@ -362,6 +374,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		anchorSlot      *uint64
 		frozenFrom      uint64
 		frozenTo        uint64
+		opensDuringRead bool
 		notIndexed      bool
 		headChainSlots  []uint64
 		missingBodies   []uint64
@@ -402,6 +415,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "range starts after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, start: 102, count: 2, wantUnavailable: true},
 		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
 		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
+		{name: "snapshot opens after the read of a slot", frozenTo: 1000, opensDuringRead: true, headChainSlots: []uint64{2000}, start: 102, count: 1, wantUnavailable: true},
 		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, notIndexed: true, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
 		{name: "empty slots across the last snapshot", frozenTo: 106, blockSlots: slots, start: 104, count: 7, want: []uint64{110}},
 		{name: "range after the last snapshot that is not indexed", frozenTo: 106, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6, wantUnavailable: true},
@@ -413,7 +427,13 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			_, db := setupStore(t)
 			store := tests.NewMockBlockReader()
 			roots := writeLinkedBlocks(t, store, db, tc.blockSlots...)
-			store.FrozenFrom, store.FrozenTo = tc.frozenFrom, tc.frozenTo
+			var reader freezeblocks.BeaconSnapshotReader = store
+			store.FrozenFrom = tc.frozenFrom
+			if tc.opensDuringRead {
+				reader = &segmentOpensAfterReadReader{MockBlockReader: store, frozenTo: tc.frozenTo}
+			} else {
+				store.FrozenTo = tc.frozenTo
+			}
 			if tc.notIndexed {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 					return beacon_indicies.TruncateCanonicalChain(tx, 0)
@@ -453,7 +473,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			}
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
-				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+				ctx: t.Context(), beaconDB: reader, indiciesDB: db, beaconConfig: &cfg,
 				forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,

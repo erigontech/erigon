@@ -70,6 +70,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	nextSlot := max(req.StartSlot, 1)
 	blockNotHeld := false
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); slot++ {
+		frozen := c.beaconDB.IsFrozen(slot)
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
@@ -79,7 +80,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if block == nil {
-			if slot == nextSlot && c.beaconDB.IsFrozen(slot) {
+			if frozen && slot == nextSlot {
 				nextSlot++
 			}
 			continue

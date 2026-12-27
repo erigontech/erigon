@@ -50,6 +50,8 @@ func (r *unavailableBlocksReader) ReadBlockBySlot(_ context.Context, _ kv.Tx, sl
 	return r.blocksBySlot[slot], nil
 }
 
+func (r *unavailableBlocksReader) IsFrozen(uint64) bool { return false }
+
 func (r *unavailableBlocksReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	return nil, snapshot_format.ErrExecutionBodyNotFound
 }
