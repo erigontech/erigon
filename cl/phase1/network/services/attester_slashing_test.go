@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -104,12 +107,20 @@ func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
 
 func TestAttesterSlashingServiceIzar(t *testing.T) {
 	f := newPQGossipFixture(t)
-	newStore := func(t *testing.T) (*forkchoice.ForkChoiceStore, pool.OperationsPool) {
+	newStoreAt := func(t *testing.T, justified *state.CachingBeaconState) (*forkchoice.ForkChoiceStore, pool.OperationsPool) {
 		t.Helper()
 		opPool := pool.NewOperationsPool(f.cfg)
-		store, err := forkchoice.NewForkChoiceStore(f.clock, f.headState, nil, opPool, nil, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+		anchor, err := justified.Copy()
+		require.NoError(t, err)
+		graph, err := fork_graph.NewForkGraphDisk(anchor, f.syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+		require.NoError(t, err)
+		store, err := forkchoice.NewForkChoiceStore(f.clock, anchor, nil, opPool, graph, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 		require.NoError(t, err)
 		return store, opPool
+	}
+	newStore := func(t *testing.T) (*forkchoice.ForkChoiceStore, pool.OperationsPool) {
+		t.Helper()
+		return newStoreAt(t, f.headState)
 	}
 	newSlashing := func(signer uint64) *cltypes.AttesterSlashing {
 		slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
@@ -128,6 +139,29 @@ func TestAttesterSlashingServiceIzar(t *testing.T) {
 		store, opPool := newStore(t)
 		require.NoError(t, NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
 		require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
+	})
+
+	t.Run("validator active in the head state only is accepted", func(t *testing.T) {
+		justified, err := f.headState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, justified.SetActivationEpochForValidatorAtIndex(int(f.committee[0]), f.cfg.FarFutureEpoch))
+		store, opPool := newStoreAt(t, justified)
+		require.NoError(t, NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
+		require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
+	})
+
+	t.Run("validator slashed in the head state only is rejected", func(t *testing.T) {
+		store, opPool := newStore(t)
+		head, err := f.headState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, head.SetValidatorSlashed(int(f.committee[0]), true))
+		require.NoError(t, f.syncedData.OnHeadState(head))
+		t.Cleanup(func() { require.NoError(t, f.syncedData.OnHeadState(f.headState)) })
+
+		err = NewAttesterSlashingService(store, f.cfg).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0]))
+		require.ErrorIs(t, err, forkchoice.ErrNoSlashableValidators)
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 	})
 
 	t.Run("invalid xmss signature rejected", func(t *testing.T) {

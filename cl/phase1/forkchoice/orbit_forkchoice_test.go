@@ -551,12 +551,15 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 
 	// Corrupt signature must be rejected.
 	store := newStore()
-	require.ErrorIs(t, store.OnAttesterSlashing(makeSlashing(true), false, false), pq.ErrInvalidSignature)
+	require.ErrorIs(t, store.OnBlockAttesterSlashing(makeSlashing(true)), pq.ErrInvalidSignature)
 
 	// Valid signature against justified checkpoint state must succeed even though head state has a different pubkey.
 	store = newStore()
-	require.NoError(t, store.OnAttesterSlashing(makeSlashing(false), false, false))
+	require.NoError(t, store.OnBlockAttesterSlashing(makeSlashing(false)))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+
+	store = newStore()
+	require.ErrorIs(t, store.OnAttesterSlashing(makeSlashing(false), false, false), pq.ErrInvalidSignature)
 
 	store = newStore()
 	require.NoError(t, store.OnAttesterSlashing(makeSlashing(true), true, false), "signature checks are off")
@@ -566,8 +569,134 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 		att.AttestingIndices.Set(0, 2)
 	}
 	store = newStore()
-	require.EqualError(t, store.OnAttesterSlashing(onlyInHead, true, false), "isValidIndexedAttestation: attesting index 2 is out of range",
-		"validator 2 is not in the justified checkpoint state")
+	require.NoError(t, store.OnAttesterSlashing(onlyInHead, true, false))
+	require.False(t, store.isUnequivocating(2), "validator 2 is not in the justified checkpoint state")
+}
+
+func TestOnAttesterSlashingIzarTakesTheGossipVerdictFromTheHeadState(t *testing.T) {
+	cfg := newOrbitIzarConfig(1)
+	cfg.SlotsPerEpoch = 4
+	var keys [3]*leanpq.XmssSecretKey
+	var pubs [3]common.Bytes48
+	for i := range keys {
+		keys[i], pubs[i] = newOrbitTestKey(t, byte(i+1))
+	}
+
+	justifiedState := newOrbitIzarState(t, cfg, 1, []uint64{32e9, 32e9}, []uint64{0, 1}, nil)
+	for i := range 2 {
+		current, err := justifiedState.ValidatorForValidatorIndex(i)
+		require.NoError(t, err)
+		v := current.Clone()
+		v.SetPublicKey(pubs[i])
+		if i == 1 {
+			v.SetActivationEpoch(cfg.FarFutureEpoch)
+		}
+		justifiedState.SetValidatorAtIndex(i, v)
+	}
+
+	headState, err := justifiedState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, headState.SetSlot(2*cfg.SlotsPerEpoch))
+	require.NoError(t, headState.SetActivationEpochForValidatorAtIndex(1, 1))
+	first, err := justifiedState.ValidatorForValidatorIndex(0)
+	require.NoError(t, err)
+	newValidator := first.Clone()
+	newValidator.SetPublicKey(pubs[2])
+	require.NoError(t, headState.AddValidator(newValidator, 32e9))
+
+	headWithSlashed, err := headState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, headWithSlashed.SetValidatorSlashed(0, true))
+
+	justifiedRoot := common.Hash{0x61}
+	headRoot := common.Hash{0x62}
+	newStore := func(t *testing.T, head *state.CachingBeaconState) *ForkChoiceStore {
+		t.Helper()
+		sdm := synced_data.NewSyncedDataManager(cfg, true)
+		require.NoError(t, sdm.OnHeadStateWithBlockRoot(head, headRoot))
+		s := &ForkChoiceStore{
+			beaconCfg: cfg,
+			forkGraph: &orbitTestForkGraph{
+				headers: map[common.Hash]*cltypes.BeaconBlockHeader{
+					justifiedRoot: {Slot: 4},
+					headRoot:      {Slot: 8, ParentRoot: justifiedRoot},
+				},
+				states: map[common.Hash]*state.CachingBeaconState{justifiedRoot: justifiedState, headRoot: head},
+			},
+			operationsPool:    pool.NewOperationsPool(cfg),
+			emitters:          beaconevents.NewEventEmitter(),
+			syncedDataManager: sdm,
+		}
+		setTestWallClockMs(s, 8*cfg.SecondsPerSlot*1000)
+		s.timeMs.Store(8 * cfg.SecondsPerSlot * 1000)
+		s.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: justifiedRoot})
+		return s
+	}
+
+	makeSlashing := func(t *testing.T, index uint64) *cltypes.AttesterSlashing {
+		t.Helper()
+		slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+		for i, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			att.AttestingIndices.Append(index)
+			att.Data.Target.Epoch = 1
+			att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+			domain, err := justifiedState.GetDomain(cfg.DomainBeaconAttester, 1)
+			require.NoError(t, err)
+			sr, err := fork.ComputeSigningRoot(att.Data, domain)
+			require.NoError(t, err)
+			rawSig, err := keys[index].Sign(pq.SigningMessage(sr), 0)
+			require.NoError(t, err)
+			var sig solid.XMSSSignature
+			copy(sig[:], rawSig[:])
+			att.XMSSSignatures.Append(&sig)
+		}
+		return slashing
+	}
+	pooled := func(s *ForkChoiceStore) int { return len(s.operationsPool.AttesterSlashingsPool.Raw()) }
+
+	t.Run("active in the head state only", func(t *testing.T) {
+		store := newStore(t, headState)
+		require.NoError(t, store.OnAttesterSlashing(makeSlashing(t, 1), false, false))
+		require.Equal(t, 1, pooled(store))
+		require.True(t, store.isUnequivocating(1))
+	})
+
+	t.Run("not in the justified state", func(t *testing.T) {
+		store := newStore(t, headState)
+		require.NoError(t, store.OnAttesterSlashing(makeSlashing(t, 2), false, false))
+		require.Equal(t, 1, pooled(store))
+		require.False(t, store.isUnequivocating(2))
+	})
+
+	t.Run("slashed in the head state only", func(t *testing.T) {
+		store := newStore(t, headWithSlashed)
+		err := store.OnAttesterSlashing(makeSlashing(t, 0), false, false)
+		require.ErrorIs(t, err, ErrNoSlashableValidators)
+		require.Zero(t, pooled(store))
+		require.True(t, store.isUnequivocating(0))
+	})
+
+	t.Run("block slashing of a validator that is slashed in the head state only", func(t *testing.T) {
+		store := newStore(t, headWithSlashed)
+		require.NoError(t, store.OnBlockAttesterSlashing(makeSlashing(t, 0)))
+		require.True(t, store.isUnequivocating(0))
+	})
+
+	t.Run("block slashing of a validator that is not in the justified state", func(t *testing.T) {
+		store := newStore(t, headState)
+		require.EqualError(t, store.OnBlockAttesterSlashing(makeSlashing(t, 2)), "isValidIndexedAttestation: attesting index 2 is out of range")
+		require.False(t, store.isUnequivocating(2))
+		require.Zero(t, pooled(store))
+	})
+
+	t.Run("a block adds the equivocation that gossip could not", func(t *testing.T) {
+		store := newStore(t, headState)
+		slashing := makeSlashing(t, 2)
+		require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
+		store.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: headRoot})
+		require.ErrorIs(t, store.OnBlockAttesterSlashing(slashing), ErrIgnore)
+		require.True(t, store.isUnequivocating(2))
+	})
 }
 
 func TestOnAttesterSlashingIzarPreIzarJustifiedCheckpoint(t *testing.T) {

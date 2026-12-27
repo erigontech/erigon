@@ -330,7 +330,11 @@ func TestXMSSProposerSlashingOfAPreIzarSlotUsesTheUpgradedHeadState(t *testing.T
 func newIzarForkChoiceStore(t *testing.T, f *izarForkHead) (*forkchoice.ForkChoiceStore, pool.OperationsPool) {
 	t.Helper()
 	opPool := pool.NewOperationsPool(f.cfg)
-	store, err := forkchoice.NewForkChoiceStore(eth_clock.NewEthereumClock(f.head.GenesisTime(), common.Hash{}, f.cfg), f.head, nil, opPool, nil, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	anchor, err := f.head.Copy()
+	require.NoError(t, err)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, f.syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := forkchoice.NewForkChoiceStore(eth_clock.NewEthereumClock(f.head.GenesisTime(), common.Hash{}, f.cfg), anchor, nil, opPool, graph, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
 	return store, opPool
 }
