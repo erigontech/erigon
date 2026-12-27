@@ -641,6 +641,9 @@ will wait. Increase it - if your 'hot data' is small or have much RAM or see "re
 ./build/bin/erigon --private.api.addr=localhost:9090 --private.api.ratelimit=1024
 ```
 
+On one WebSocket or IPC connection at most 1024 calls are in flight, and later requests wait. A client that needs more
+can open more connections.
+
 ### Server load too high
 
 Reduce `--private.api.ratelimit`

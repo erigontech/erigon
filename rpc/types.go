@@ -69,6 +69,8 @@ type ServerCodec interface {
 	// takeRelease hands over what releases the last frame read, nil when nothing holds it.
 	// The caller runs it once the frame's messages are no longer needed.
 	takeRelease() func()
+	// messageSize is the size in bytes of the last message read.
+	messageSize() int
 	Close()
 
 	jsonWriter

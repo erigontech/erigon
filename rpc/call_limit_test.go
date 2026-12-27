@@ -21,13 +21,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -48,6 +50,11 @@ func (s *workService) Second() {
 	time.Sleep(time.Second)
 }
 
+func (s *workService) Minute() {
+	defer s.begin()()
+	time.Sleep(time.Minute)
+}
+
 func (s *workService) Block(ctx context.Context) {
 	defer s.begin()()
 	<-ctx.Done()
@@ -56,15 +63,16 @@ func (s *workService) Block(ctx context.Context) {
 const testBatchLimit = 10
 
 func serveWork(t *testing.T, callLimit int64) (*workService, net.Conn) {
-	service, _, conn := serveWorkOn(t, callLimit)
+	service, _, conn := serveWorkOn(t, callLimit, maxQueuedBytes)
 	return service, conn
 }
 
-func serveWorkOn(t *testing.T, callLimit int64) (*workService, *Server, net.Conn) {
+func serveWorkOn(t *testing.T, callLimit, queueLimit int64) (*workService, *Server, net.Conn) {
 	logger := log.New()
 	logger.SetHandler(log.DiscardHandler())
 	server := newTestServer(logger)
 	server.callLimit = callLimit
+	server.queueLimit = queueLimit
 	server.SetBatchLimit(testBatchLimit)
 	service := new(workService)
 	require.NoError(t, server.RegisterName("work", service))
@@ -81,7 +89,7 @@ func serveWorkOn(t *testing.T, callLimit int64) (*workService, *Server, net.Conn
 	return service, server, clientConn
 }
 
-// sendAll writes the requests from a goroutine, since a server at its limit stops reading.
+// sendAll writes the requests from a goroutine, since a write to a pipe waits for its reader.
 func sendAll(conn net.Conn, requests ...string) {
 	go func() {
 		for _, request := range requests {
@@ -104,7 +112,6 @@ func workBatch(size int, method string) string {
 	return "[" + strings.Join(calls, ",") + "]"
 }
 
-// A burst past the limit is served in full, only never more than the limit at once.
 func TestCallLimitDelaysBurst(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -131,8 +138,6 @@ func TestCallLimitDelaysBurst(t *testing.T) {
 	})
 }
 
-// A request counts until its answer is written, even one that is refused, so a client that
-// does not read cannot pile up answers.
 func TestCallLimitCountsUnreadAnswers(t *testing.T) {
 	t.Parallel()
 	for name, first := range map[string]string{
@@ -159,64 +164,150 @@ func TestCallLimitCountsUnreadAnswers(t *testing.T) {
 	}
 }
 
-// A batch counts as many calls as it has; one larger than the limit runs alone.
 func TestCallLimitCountsBatchCalls(t *testing.T) {
 	t.Parallel()
-	for name, sizes := range map[string][2]int{"within the limit": {3, 3}, "larger than the limit": {10, 1}} {
+	for name, test := range map[string]struct {
+		sizes   [2]int
+		started int
+	}{
+		"both fit":              {sizes: [2]int{2, 2}, started: 4},
+		"second must wait":      {sizes: [2]int{3, 3}, started: 3},
+		"larger than the limit": {sizes: [2]int{10, 1}, started: 10},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				service, conn := serveWork(t, 4)
-				sendAll(conn, workBatch(sizes[0], "second"), workBatch(sizes[1], "second"))
+				sendAll(conn, workBatch(test.sizes[0], "second"), workBatch(test.sizes[1], "second"))
 				synctest.Wait()
-				require.EqualValues(t, sizes[0], service.started.Load())
+				require.EqualValues(t, test.started, service.started.Load())
 
 				in := json.NewDecoder(conn)
-				for _, size := range sizes {
+				var got []int
+				for range test.sizes {
 					var answers []jsonrpcMessage
 					require.NoError(t, in.Decode(&answers))
-					require.Len(t, answers, size)
+					got = append(got, len(answers))
 				}
+				require.ElementsMatch(t, test.sizes[:], got)
 			})
 		})
 	}
 }
 
-// A connection stays open at its limit. It is closed, and its calls canceled, when one more
-// call waits too long: the server does not read then, so it cannot see that the client left.
-func TestCallLimitClosesStuckConnection(t *testing.T) {
+func TestCallLimitKeepsSlowConnection(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		service, conn := serveWork(t, 2)
-		sendAll(conn, workCall(1, "block"), workCall(2, "block"))
-		time.Sleep(time.Hour)
-		synctest.Wait()
-		require.EqualValues(t, 2, service.running.Load())
-
-		sendAll(conn, workCall(3, "block"))
+		_, conn := serveWork(t, 1)
+		sendAll(conn, workCall(1, "minute"), workCall(2, "minute"), workBatch(3, "minute"))
 		in := json.NewDecoder(conn)
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Hour)))
-		var err error
-		for err == nil {
+		for id := range 2 {
 			var msg jsonrpcMessage
-			err = in.Decode(&msg)
+			require.NoError(t, in.Decode(&msg))
+			require.Equal(t, strconv.Itoa(id+1), string(msg.ID))
 		}
-		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
-		synctest.Wait()
-		require.EqualValues(t, 2, service.started.Load())
-		require.Zero(t, service.running.Load())
+		var answers []jsonrpcMessage
+		require.NoError(t, in.Decode(&answers))
+		require.Len(t, answers, 3)
 	})
 }
 
-func TestServerStopEndsWaitForCallSlot(t *testing.T) {
+func TestCallLimitSeesClientLeave(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		service, server, conn := serveWorkOn(t, 1)
+		service, conn := serveWork(t, 1)
 		sendAll(conn, workCall(1, "block"), workCall(2, "block"))
 		synctest.Wait()
-		server.Stop()
+		require.EqualValues(t, 1, service.running.Load())
+		conn.Close()
 		synctest.Wait()
-		require.EqualValues(t, 1, service.started.Load())
 		require.Zero(t, service.running.Load())
+		require.EqualValues(t, 1, service.started.Load())
 	})
+}
+
+func TestCallQueueFullClosesConnection(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"quick", "block"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				waiting := 2 * (int64(len(workCall(1, method))) + queuedCallOverhead)
+				service, server, conn := serveWorkOn(t, 1, waiting)
+				start := time.Now()
+				sendAll(conn, workCall(1, method), workCall(2, method), workCall(3, method))
+				synctest.Wait()
+				require.Equal(t, 1, server.codecs.Cardinality())
+
+				sendAll(conn, workCall(4, method))
+				synctest.Wait()
+				require.Zero(t, server.codecs.Cardinality())
+				require.Zero(t, service.running.Load())
+				require.EqualValues(t, 1, service.started.Load())
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestServerStopDropsQueuedCalls(t *testing.T) {
+	t.Parallel()
+	for _, first := range []string{"quick", "block"} {
+		t.Run(first, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				service, server, conn := serveWorkOn(t, 1, maxQueuedBytes)
+				sendAll(conn, workCall(1, first), workCall(2, "block"))
+				synctest.Wait()
+				server.Stop()
+				synctest.Wait()
+				require.EqualValues(t, 1, service.started.Load())
+				require.Zero(t, service.running.Load())
+			})
+		})
+	}
+}
+
+func TestCallLimitAnswersPing(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(log.New())
+	server.callLimit = 1
+	service := new(workService)
+	require.NoError(t, server.RegisterName("work", service))
+	httpServer := httptest.NewServer(server.WebsocketHandler([]string{"*"}, nil, false, log.New()))
+	defer httpServer.Close()
+	defer server.Stop()
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil)
+	require.NoError(t, err)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	defer func() { _ = conn.CloseNow() }()
+	conn.CloseRead(t.Context())
+	for id := range 3 {
+		require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(workCall(id, "block"))))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, conn.Ping(ctx))
+	require.Eventually(t, func() bool { return service.running.Load() == 1 }, 10*time.Second, time.Millisecond)
+}
+
+// A finishing call and an arriving one must not both leave the arriving one in the queue.
+func TestCallQueueStartsEveryCall(t *testing.T) {
+	t.Parallel()
+	const total = 20_000
+	service, conn := serveWork(t, 2)
+	requests := make([]string, total)
+	for i := range requests {
+		requests[i] = workCall(i, "quick")
+	}
+	sendAll(conn, requests...)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Minute)))
+	in := json.NewDecoder(conn)
+	for range total {
+		var msg jsonrpcMessage
+		require.NoError(t, in.Decode(&msg))
+	}
+	require.EqualValues(t, total, service.started.Load())
 }
