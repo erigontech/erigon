@@ -44,6 +44,13 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+// IsPurePrecompile reports whether addr is an active precompile that reads no state.
+func (evm *EVM) IsPurePrecompile(addr accounts.Address) bool {
+	p, active := evm.precompile(addr)
+	_, stateful := p.(StatefulPrecompiledContract)
+	return active && !stateful
+}
+
 // IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
 func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
