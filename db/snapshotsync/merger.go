@@ -18,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -106,18 +107,25 @@ func tilesRange(files []*DirtySegment, r Range) bool {
 	return end == r.To()
 }
 
-func (v *View) missingBodiesForTxIndex(snapDir string, r Range, files map[snaptype.Enum][]*DirtySegment) bool {
-	bodies, requested := files[snaptype2.Enums.Bodies]
+func (v *View) missingBodiesForTxIndex(r Range, files map[snaptype.Enum][]*DirtySegment) bool {
 	txs := files[snaptype2.Enums.Transactions]
-	if !requested || len(bodies) != 0 || len(txs) == 0 || v.s.IndexBuilder(snaptype2.Transactions) != nil {
+	if len(txs) == 0 || len(files[snaptype2.Enums.Bodies]) != 0 {
 		return false
 	}
+	snapDir := v.s.Dir()
 	path := snaptype2.Transactions.FileInfo(snapDir, r.From(), r.To()).Path
-	return (len(txs) > 1 || txs[0].FilePath() != path) &&
-		v.s.indexedDirtyFilePaths(snaptype2.Enums.Transactions, path, snapDir) == nil
+	if len(txs) == 1 && txs[0].FilePath() == path {
+		return false
+	}
+	if v.s.indexedDirtyFilePaths(snaptype2.Enums.Transactions, path, snapDir) != nil {
+		return false
+	}
+	mask := snaptype.SegmentFileMask(r.From(), r.To(), snaptype2.Enums.Bodies)
+	_, _, found, err := version.FindFilesWithVersionsByPattern(filepath.Join(snapDir, mask))
+	return err == nil && !found
 }
 
-func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range, snapDir string) (out []Range) {
+func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range) (out []Range) {
 	i := slices.IndexFunc(snaptype.MergeSteps, func(step uint64) bool { return step < r.To()-r.From() })
 	if i < 0 {
 		return nil
@@ -135,9 +143,9 @@ func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range, snap
 			unmerged = unmerged || len(files) > 1
 		}
 		switch {
-		case !tiled:
-			out = append(out, m.smallerRanges(v, snapTypes, sub, snapDir)...)
-		case unmerged && !v.missingBodiesForTxIndex(snapDir, sub, toMerge):
+		case !tiled || unmerged && v.missingBodiesForTxIndex(sub, toMerge):
+			out = append(out, m.smallerRanges(v, snapTypes, sub)...)
+		case unmerged:
 			out = append(out, sub)
 		}
 	}
@@ -306,18 +314,19 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 		if hasBase && len(toMerge[base.Enum()]) == 0 {
 			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())
 		}
-		if i := slices.IndexFunc(snapTypes, func(t snaptype.Type) bool {
+		i := slices.IndexFunc(snapTypes, func(t snaptype.Type) bool {
 			files := toMerge[t.Enum()]
 			return len(files) > 0 && !tilesRange(files, r)
-		}); i >= 0 {
-			m.logger.Log(m.lvl, "[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
-			if err := m.mergeInView(ctx, v, snapTypes, m.smallerRanges(v, snapTypes, r, snapDir), snapDir, doIndex, onMerge, onDelete); err != nil {
+		})
+		if i >= 0 || doIndex && v.missingBodiesForTxIndex(r, toMerge) {
+			if i >= 0 {
+				m.logger.Log(m.lvl, "[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
+			} else {
+				m.logger.Log(m.lvl, "[snapshots] Merge skipped, transaction index needs bodies", "from", r.From(), "to", r.To())
+			}
+			if err := m.mergeInView(ctx, v, snapTypes, m.smallerRanges(v, snapTypes, r), snapDir, doIndex, onMerge, onDelete); err != nil {
 				return err
 			}
-			continue
-		}
-		if doIndex && v.missingBodiesForTxIndex(snapDir, r, toMerge) {
-			m.logger.Log(m.lvl, "[snapshots] Merge skipped, transaction index needs bodies", "from", r.From(), "to", r.To())
 			continue
 		}
 		for snapType, t := range toMerge {

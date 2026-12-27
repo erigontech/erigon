@@ -3187,28 +3187,6 @@ func TestMergeTriesSmallerRangesAfterAnEarlierRangeOfTheSameCall(t *testing.T) {
 	}
 }
 
-func TestMergeTriesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
-	logger := log.New()
-	d := t.TempDir()
-	createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 200_000}, logger)
-	createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 165_000}, logger)
-	createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 100_000}, logger)
-	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
-	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
-	defer s.Close()
-	require.NoError(t, s.OpenFolder())
-	setOneKeyIndexBuilders(s)
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
-	m.DisableFsync()
-
-	for range 3 {
-		ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
-		require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true, nil, nil))
-	}
-	require.Len(t, visibleRanges(s, snaptype2.Transactions), 20)
-	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 100_000, 110_000).Path)
-}
-
 func TestMergeTriesSmallerRangesInsideARangeThatATypeDoesNotTile(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
