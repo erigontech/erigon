@@ -87,10 +87,11 @@ func TestAttesterSlashingServiceRejectsSlashingOfSlashedValidators(t *testing.T)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }
 
-func TestAttesterSlashingServiceIgnoresSlashingFromGloas(t *testing.T) {
+func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, cfg.FarFutureEpoch
+	cfg.AttesterSlashingsDisabledEpoch = 0
 	cfg.InitializeForkSchedule()
 	key, err := bls.GenerateKey()
 	require.NoError(t, err)

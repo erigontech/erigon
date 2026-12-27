@@ -55,9 +55,40 @@ func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
 
 			_, err := s.ComputeNextSyncCommittee()
 			require.ErrorIs(t, err, state.ErrNoActiveValidators)
+			require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
 			require.ErrorContains(t, err, "cannot compute next sync committee")
 		})
 	}
+}
+
+func TestGetBeaconProposerIndex_ZeroActiveValidators(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, s.AddValidator(solid.NewValidator(), 0))
+	require.NoError(t, s.SetSlot(64))
+
+	for range 2 {
+		_, err := s.GetBeaconProposerIndex()
+		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+	}
+	_, err := s.GetBeaconProposerIndexForSlot(65)
+	require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+}
+
+func TestGetBeaconProposerIndex_ZeroActiveValidatorsCopiedIntoUsedState(t *testing.T) {
+	empty := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, empty.AddValidator(solid.NewValidator(), 0))
+
+	used := state.New(&clparams.MainnetBeaconConfig)
+	v := solid.NewValidator()
+	v.SetExitEpoch(clparams.MainnetBeaconConfig.FarFutureEpoch)
+	v.SetEffectiveBalance(32000000000)
+	require.NoError(t, used.AddValidator(v, 32000000000))
+	_, err := used.GetBeaconProposerIndex()
+	require.NoError(t, err)
+
+	require.NoError(t, empty.CopyInto(used))
+	_, err = used.GetBeaconProposerIndex()
+	require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
 }
 
 func TestProposerIndexFromLookahead(t *testing.T) {

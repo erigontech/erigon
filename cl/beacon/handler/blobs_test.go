@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
@@ -73,6 +74,23 @@ func TestGetBlobsFromFrozenSnapshots(t *testing.T) {
 
 	require.Len(t, out.Data, 1)
 	require.True(t, strings.HasPrefix(out.Data[0], "0x02"))
+}
+
+func TestGetBlobsMissingExecutionBody(t *testing.T) {
+	f := setupBlobsTest(t)
+	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
+		frozenBlobsExclusive: f.slot + 1,
+		sidecars: []*cltypes.BlobSidecar{
+			{Index: 0, Blob: cltypes.Blob{1}},
+			{Index: 1, Blob: cltypes.Blob{2}},
+		},
+	}
+	query := "versioned_hashes=" + f.versionedHashes[1].Hex()
+	want := getBeaconBlobs(t, f, query)
+	require.Len(t, want.Data, 1)
+
+	f.handler.blockReader = noFullReadReader{f.handler.blockReader, t}
+	require.Equal(t, want.Data, getBeaconBlobs(t, f, query).Data)
 }
 
 func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
@@ -381,6 +399,30 @@ func TestBlobSidecarsResponseEnvelope(t *testing.T) {
 	require.Equal(t, "electra", *envelope.Version)
 	require.True(t, *envelope.ExecutionOptimistic, "execution_optimistic must be true")
 	require.False(t, *envelope.Finalized, "finalized must be false")
+}
+
+func TestBlobSidecarsServesKeptHistoryBelowThePruneFloor(t *testing.T) {
+	f := setupBlobsTest(t)
+	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, []*cltypes.BlobSidecar{
+		cltypes.NewBlobSidecar(0, &cltypes.Blob{1}, common.Bytes48{69}, common.Bytes48{},
+			&cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: f.slot}},
+			solid.NewHashVector(cltypes.CommitmentBranchSize)),
+	}))
+	floor := (f.slot/clparams.SubDivisionFolderSize + 2) * clparams.SubDivisionFolderSize
+	end, err := f.handler.blobStoage.KeepHistory(t.Context(), floor, 0)
+	require.NoError(t, err)
+	require.Positive(t, end)
+	require.NoError(t, f.handler.blobStoage.PruneBelow(floor))
+
+	resp := requestBlobEndpoint(t, f, "blob_sidecars", "")
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var envelope struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
+	require.Len(t, envelope.Data, 1)
 }
 
 // TestBlobSidecarsEmptyResponseEnvelope verifies that even when no blobs are found,
