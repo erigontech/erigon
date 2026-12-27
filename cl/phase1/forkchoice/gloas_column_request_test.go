@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/kzg"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -126,7 +127,7 @@ func playGloasSlot(t *testing.T, syncing bool, play func(t *testing.T, n *gloasC
 	}
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	nodeDB, err := enode.OpenDB("")
+	nodeDB, err := enode.OpenDBEx(t.Context(), "", t.TempDir(), log.Root())
 	require.NoError(t, err)
 	t.Cleanup(nodeDB.Close)
 	localNode := enode.NewLocalNode(nodeDB, key)
