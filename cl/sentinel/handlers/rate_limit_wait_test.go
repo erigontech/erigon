@@ -469,10 +469,28 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 	}
 }
 
+func (f *slowLinkFixture) serveWithoutFreeSlot(t *testing.T, tc slowLinkCase) (stream *slowLinkStream) {
+	t.Helper()
+	db := f.handlers.indiciesDB
+	defer func() { f.handlers.indiciesDB = db }()
+	began := false
+	f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() { began = true }}
+	synctest.Test(t, func(t *testing.T) {
+		f.reset(t)
+		rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
+		require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
+		running, _ := rl.startRequest(t.Context(), peerID, time.Now())
+		require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+		var wg sync.WaitGroup
+		stream = f.start(t, &wg, tc, "peer", 0)
+		wg.Wait()
+	})
+	require.False(t, began, "no read transaction without a slot")
+	return stream
+}
+
 func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	began := false
-	f.handlers.indiciesDB = beginHookDB{RoDB: f.handlers.indiciesDB, onBegin: func() { began = true }}
 	blobs := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
 	blobs.Append(&cltypes.BlobIdentifier{BlockRoot: f.roots[0]})
 	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
@@ -485,22 +503,35 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 		slowLinkCase{"columns by root", communication.DataColumnSidecarsByRootProtocolV1, columnRoots},
 	) {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f.reset(t)
-				rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
-				require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
-				running, _ := rl.startRequest(t.Context(), peerID, time.Now())
-				require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
-				var wg sync.WaitGroup
+			stream := f.serveWithoutFreeSlot(t, tc)
 
-				stream := f.start(t, &wg, tc, "peer", 0)
-				wg.Wait()
+			require.Equal(t, maxRateLimitWait, stream.ended)
+			require.True(t, stream.reset)
+			require.Zero(t, stream.response.Len())
+		})
+	}
+}
 
-				require.Equal(t, maxRateLimitWait, stream.ended)
-				require.True(t, stream.reset)
-				require.Zero(t, stream.response.Len())
-				require.False(t, began, "no read transaction without a slot")
-			})
+func TestStreamHandlersAnswerARangeWithoutBlocksAtOnce(t *testing.T) {
+	const lowestAvailable, future = slowLinkStartSlot, 5000
+	f := newSlowLinkFixture(t)
+	f.fc.LowestAvailableSlotVal = new(uint64)
+	*f.fc.LowestAvailableSlotVal = lowestAvailable
+	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
+	for _, tc := range []struct {
+		slowLinkCase
+		response []byte
+	}{
+		{slowLinkCase{"future columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}}, nil},
+		{slowLinkCase{"future envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}}, nil},
+		{slowLinkCase{"pruned envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: lowestAvailable - 1, Count: 1}}, []byte{ResourceUnavailablePrefix}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := f.serveWithoutFreeSlot(t, tc.slowLinkCase)
+
+			require.Zero(t, stream.ended)
+			require.False(t, stream.reset)
+			require.Equal(t, tc.response, stream.response.Next(1))
 		})
 	}
 }
