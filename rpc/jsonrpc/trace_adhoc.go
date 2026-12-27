@@ -878,39 +878,45 @@ func (ot *OeTracer) Stop(err error) {}
 
 // Implements execution/state/StateWriter to provide state diffs
 type StateDiff struct {
-	sdMap map[accounts.Address]*StateDiffAccount
+	sdMap  map[accounts.Address]*StateDiffAccount
+	before *state.IntraBlockState
+}
+
+func (sd *StateDiff) touch(address accounts.Address) error {
+	if sd.sdMap[address] != nil {
+		return nil
+	}
+	// CachedWriter calls us before updating the cache. GetCode loads both
+	// the account and its code into the per-transaction comparison state.
+	if sd.before != nil {
+		if _, err := sd.before.GetCode(address); err != nil {
+			return err
+		}
+	}
+	sd.sdMap[address] = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
+	return nil
 }
 
 func (sd *StateDiff) UpdateAccountData(address accounts.Address, original, account *accounts.Account) error {
-	if _, ok := sd.sdMap[address]; !ok {
-		sd.sdMap[address] = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
-	}
-	return nil
+	return sd.touch(address)
 }
 
 func (sd *StateDiff) UpdateAccountCode(address accounts.Address, incarnation uint64, codeHash accounts.CodeHash, code []byte) error {
-	if _, ok := sd.sdMap[address]; !ok {
-		sd.sdMap[address] = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
-	}
-	return nil
+	return sd.touch(address)
 }
 
 func (sd *StateDiff) DeleteAccount(address accounts.Address, original *accounts.Account) error {
-	if _, ok := sd.sdMap[address]; !ok {
-		sd.sdMap[address] = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
-	}
-	return nil
+	return sd.touch(address)
 }
 
 func (sd *StateDiff) WriteAccountStorage(address accounts.Address, incarnation uint64, key accounts.StorageKey, original, value uint256.Int) error {
 	if original == value {
 		return nil
 	}
-	accountDiff := sd.sdMap[address]
-	if accountDiff == nil {
-		accountDiff = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
-		sd.sdMap[address] = accountDiff
+	if err := sd.touch(address); err != nil {
+		return err
 	}
+	accountDiff := sd.sdMap[address]
 	m := make(map[string]any)
 	m["*"] = &StateDiffStorage{From: common.BytesToHash(original.Bytes()), To: common.BytesToHash(value.Bytes())}
 	accountDiff.Storage[key.Value()] = m
@@ -918,10 +924,7 @@ func (sd *StateDiff) WriteAccountStorage(address accounts.Address, incarnation u
 }
 
 func (sd *StateDiff) CreateContract(address accounts.Address) error {
-	if _, ok := sd.sdMap[address]; !ok {
-		sd.sdMap[address] = &StateDiffAccount{Storage: make(map[common.Hash]map[string]any)}
-	}
-	return nil
+	return sd.touch(address)
 }
 
 // CompareStates uses the addresses accumulated in the sdMap and compares balances, nonces, and codes of the accounts, and fills the rest of the sdMap
@@ -1640,8 +1643,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if precompiles, err = applyStateOverrides(ibs, overrides, rules); err != nil {
 			return nil, nil, err
 		}
-		// Committed to the cache because a stateDiff call resets ibs. The reset
-		// here drops the fake storage, whose committed value tracks every write.
+		// Reset once to drop fake storage after caching the overrides for the first diff.
 		if err := ibs.CommitOverrideDirtyAccounts(rules, cachedWriter, ibs.ExtractAndClearDirty()); err != nil {
 			return nil, nil, err
 		}
@@ -1685,20 +1687,6 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			tracer = ot.Tracer()
 		}
 
-		// Reset and clone only needed when stateDiff is requested:
-		// stateDiff requires per-tx isolation to compute before/after state.
-		// For trace/vmTrace only, skip Reset to match whole-block replay semantics (issue #12607).
-		var cloneReader state.StateReader
-		var sd *StateDiff
-		if traceTypeStateDiff {
-			ibs.Reset()
-			cloneCache := stateCache.Clone()
-			cloneReader = state.NewCachedReader(stateReader, cloneCache)
-			sdMap := make(map[accounts.Address]*StateDiffAccount)
-			traceResult.StateDiff = sdMap
-			sd = &StateDiff{sdMap: sdMap}
-		}
-
 		ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
 		if tracer != nil {
 			ibs.SetHooks(tracer.Hooks)
@@ -1731,34 +1719,22 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
+		// Keep ibs across transactions. Resetting it loses the storage wipe
+		// when a contract is destroyed and re-created at the same address.
 		if traceTypeStateDiff {
-			// Closure so the per-tx state is closed on every exit path.
-			if err := func() error {
-				initialIbs := state.New(cloneReader)
-				defer initialIbs.Close()
-				if err := ibs.FinalizeTx(chainRules, sd); err != nil {
-					return err
-				}
-				if sd != nil {
-					return sd.CompareStates(initialIbs, ibs)
-				}
-				return nil
-			}(); err != nil {
+			traceResult.StateDiff = make(map[accounts.Address]*StateDiffAccount)
+			before := state.New(state.NewCachedReader(stateReader, stateCache))
+			sd := &StateDiff{sdMap: traceResult.StateDiff, before: before}
+			err := ibs.FinalizeTx(chainRules, state.NewCachedWriter(sd, stateCache))
+			if err == nil {
+				err = sd.CompareStates(before, ibs)
+			}
+			before.Close()
+			if err != nil {
 				return nil, nil, err
 			}
-		} else {
-			// Write into stateCache even when no stateDiff is requested: a later
-			// stateDiff call resets ibs and rebuilds its state from the cache.
-			if err := ibs.FinalizeTx(chainRules, cachedWriter); err != nil {
-				return nil, nil, err
-			}
-		}
-		if traceTypeStateDiff {
-			// CommitBlock after each tx to flush ibs changes into stateCache,
-			// so the next tx's cloneReader captures the correct "before" state
-			if err := ibs.CommitBlock(chainRules, cachedWriter); err != nil {
-				return nil, nil, err
-			}
+		} else if err := ibs.FinalizeTx(chainRules, cachedWriter); err != nil {
+			return nil, nil, err
 		}
 		if !traceTypeTrace {
 			traceResult.Trace = []*ParityTrace{}
