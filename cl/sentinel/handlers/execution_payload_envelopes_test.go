@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -91,7 +92,9 @@ func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
 }
 func (s *envelopeHandlerStream) Conn() network.Conn               { return s.conn }
 func (s *envelopeHandlerStream) Protocol() protocol.ID            { return s.protocol }
+func (s *envelopeHandlerStream) Stat() network.Stats              { return network.Stats{Opened: time.Now()} }
 func (s *envelopeHandlerStream) SetWriteDeadline(time.Time) error { return nil }
+func (s *envelopeHandlerStream) SetDeadline(time.Time) error      { return nil }
 
 func (r *testEnvelopeRebuilder) Prepare(_ context.Context, _ kv.Tx, _ uint64, blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
 	return r.prepare(blockRoot)
@@ -116,11 +119,14 @@ func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_histor
 	return prepared, nil
 }
 
-func (r *testEnvelopeRebuilder) TryRebuild(_ context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+func (r *testEnvelopeRebuilder) TryRebuild(ctx context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	blockRoot := r.prepared[prepared]
 	r.called = append(r.called, blockRoot)
 	if r.onRebuild != nil {
 		r.onRebuild()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return r.envelopes[blockRoot], r.err
 }
@@ -431,6 +437,8 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 		ethClock,
 		nil, fcMock, nil, nil, nil, true, nil,
 	)
+	now := time.Now()
+	c.rateLimiter.now = func() time.Time { return now }
 	c.Start()
 
 	// Encode the request
@@ -524,15 +532,12 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 	_, err = stream.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF, "stream should be empty after all envelopes")
 	if tc.verifyRateLimit {
-		stream, err = host1.NewStream(ctx, host.ID(), protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1))
-		require.NoError(t, err)
-		_, err = stream.Write(reqBuf.Bytes())
-		require.NoError(t, err)
-		require.NoError(t, stream.CloseWrite())
-		firstByte := make([]byte, 1)
-		_, err = io.ReadFull(stream, firstByte)
-		require.NoError(t, err)
-		require.Equal(t, byte(InvalidRequestPrefix), firstByte[0])
+		value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: host1.ID().String(), protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1})
+		require.True(t, ok)
+		bucket := value.(*tokenBucket)
+		bucket.mu.Lock()
+		defer bucket.mu.Unlock()
+		require.Equal(t, bucket.maxTokens-128, bucket.tokens, "the request must pay for 128 envelopes")
 	}
 }
 
@@ -1715,43 +1720,28 @@ func TestExecutionPayloadEnvelopesByRootRetryAfterRebuildLimit(t *testing.T) {
 	})
 }
 
-// testRetryAfterRebuildLimit expects a retry for the envelopes that the
-// rebuild credit cut short to be refused without punishment until the item
-// quota refills, and served after that.
 func testRetryAfterRebuildLimit(t *testing.T, c *ConsensusHandlers, cfg *clparams.BeaconChainConfig, rebuilder *testEnvelopeRebuilder, protocolName string, run func(skip, count int) []byte) {
 	t.Helper()
-	now := time.Now()
-	c.rateLimiter.now = func() time.Time { return now }
-	rebuilder.onRebuild = func() { now = now.Add(250 * time.Millisecond) }
-	key := peerProtocolKey{peerID: peer.ID("history-peer").String(), protocol: protocolName}
-	advance := func(d time.Duration) {
-		now = now.Add(d)
-		bucketI, ok := c.rateLimiter.buckets.Load(key)
-		require.True(t, ok)
-		bucket := bucketI.(*tokenBucket)
-		bucket.mu.Lock()
-		bucket.lastRefill = bucket.lastRefill.Add(-d)
-		bucket.mu.Unlock()
-	}
-	request := func(skip, count int) []byte {
-		t.Helper()
-		require.True(t, c.rateLimiter.allowRequest(key.peerID, protocolName, 1))
-		data := run(skip, count)
-		_, punished := c.rateLimiter.punished.Load(key)
-		require.False(t, punished, "retry for the unserved envelopes punished the peer")
-		return data
-	}
+	currentSlot := c.ethClock.GetCurrentSlot()
+	synctest.Test(t, func(t *testing.T) {
+		c.ctx = t.Context()
+		c.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-currentSlot*cfg.SecondsPerSlot, common.Hash{}, cfg)
+		rebuilder.onRebuild = func() { time.Sleep(250 * time.Millisecond) }
+		request := func(skip, count int) []uint64 {
+			t.Helper()
+			require.Zero(t, c.rateLimiter.consumeTokens(peer.ID("history-peer").String(), protocolName, 1))
+			return readEnvelopeBuilderIndices(t, run(skip, count), cfg)
+		}
+		requestCount := int(cfg.MaxRequestPayloads)
+		require.Zero(t, c.rateLimiter.consumeTokens(peer.ID("history-peer").String(), protocolName, requestCount))
 
-	requestCount := int(cfg.MaxRequestPayloads)
-	require.Equal(t, []uint64{0, 1, 2, 3, 4}, readEnvelopeBuilderIndices(t, request(0, requestCount), cfg))
-
-	advance(time.Second)
-	data := request(5, requestCount-5)
-	require.Equal(t, []byte{InvalidRequestPrefix}, data[:1])
-	require.Len(t, rebuilder.called, 5)
-
-	advance(10 * time.Second)
-	require.Equal(t, []uint64{5, 6, 7, 8, 9}, readEnvelopeBuilderIndices(t, request(5, requestCount-5), cfg))
+		require.Equal(t, []uint64{0, 1, 2, 3, 4}, request(0, requestCount))
+		require.Equal(t, []uint64{5}, request(5, requestCount-5), "a retry over the rate limit gets one envelope after the longest wait")
+		time.Sleep(3 * time.Second)
+		start := time.Now()
+		require.Equal(t, []uint64{6, 7, 8, 9, 10}, request(6, requestCount-6))
+		require.Greater(t, time.Since(start), 5*250*time.Millisecond, "the retry must wait for the missing tokens")
+	})
 }
 
 type errorReader struct {
