@@ -2484,9 +2484,11 @@ type blockExecutor struct {
 
 	// execCpuNanos sums exec CPU across ALL incarnations (NEWPAYLOAD_PHASES only)
 	// for worker-occupancy attribution vs the npWait/npProc wall.
-	execCpuNanos atomic.Int64
-	critMu       sync.Mutex
-	crit         map[int]*critStat
+	execCpuNanos   atomic.Int64
+	critMu         sync.Mutex
+	earlyHeavyDone bool
+	earlyHeavyCnt  int
+	crit           map[int]*critStat
 
 	// coinbase is the block's fee recipient, cached from the first tx result so
 	// dependency-ordered validation can gate coinbase readers.
@@ -3642,6 +3644,37 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 	}
 
 	dispatch()
+	if earlyHeavyGas > 0 && !be.earlyHeavyDone {
+		be.earlyHeavyDone = true
+		be.dispatchHeavyEarly(pe)
+	}
+}
+
+var earlyHeavyGas = dbg.EnvUint("EARLY_HEAVY_GAS", 0)
+
+// dispatchHeavyEarly starts each pending task past the dispatch window whose gas limit is at least
+// EARLY_HEAVY_GAS, so a long transaction does not wait for the frontier to reach it.
+func (be *blockExecutor) dispatchHeavyEarly(pe *parallelExecutor) {
+	for i := be.dispatchLimit(pe.workerCount) + 1; i < len(be.tasks); i++ {
+		t := be.tasks[i]
+		if t.TxIndex < 0 || t.IsBlockEnd() || be.selfLoopDispatched[i] {
+			continue
+		}
+		tx := t.Tx()
+		if tx == nil || tx.GetGasLimit() < earlyHeavyGas {
+			continue
+		}
+		if _, found := slices.BinarySearch(be.execTasks.pending, i); !found {
+			continue
+		}
+		be.execTasks.clearPending(i)
+		be.execTasks.setInProgress(i)
+		be.selfLoopDispatched[i] = true
+		pe.dispatchPoolTask(be, t)
+		be.cntSpecExec++
+		be.cntExec++
+		be.earlyHeavyCnt++
+	}
 }
 
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
@@ -3735,6 +3768,6 @@ func (be *blockExecutor) logCrit(logger log.Logger, blockNum uint64) {
 	logger.Info("[np-phase] crit", "blk", blockNum,
 		"topTx", topIdx, "topRuns", top.runs, "topMs", ms(top.ns), "topLastMs", ms(top.lastNs), "topEndMs", ms(top.lastEnd.Sub(be.execStarted).Nanoseconds()),
 		"lateTx", lateIdx, "lateRuns", late.runs, "lateEndMs", ms(late.lastEnd.Sub(be.execStarted).Nanoseconds()),
-		"rerunTxs", reruns, "rerunMs", ms(rerunNs))
+		"rerunTxs", reruns, "rerunMs", ms(rerunNs), "early", be.earlyHeavyCnt)
 	be.crit = nil
 }
