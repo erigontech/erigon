@@ -151,7 +151,6 @@ func (f *pqGossipFixture) attestationServiceWith(t *testing.T, store forkchoice.
 	return service.(*attestationService), pqPool
 }
 
-// importedBlocksForkGraph accepts every block without a state transition.
 type importedBlocksForkGraph struct {
 	fork_graph.ForkGraph
 	postState *state.CachingBeaconState
