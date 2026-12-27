@@ -412,10 +412,11 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 		began          []time.Duration
 		laterChunks    int
 		laterEnd       time.Duration
+		laterDeadline  time.Duration
 	}{
-		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime},
-		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
-		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
+		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime, later + StreamDeadline},
+		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
+		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -451,6 +452,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				for _, stream := range second {
 					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
 					require.Equal(t, tc.laterEnd, stream.ended)
+					require.Equal(t, tc.laterDeadline, stream.streamEnd)
 					require.Equal(t, tc.laterChunks == 0, stream.reset)
 					require.True(t, stream.closed)
 				}
