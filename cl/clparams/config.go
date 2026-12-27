@@ -1439,7 +1439,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
-	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS"} {
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS", "SLOTS_PER_EPOCH"} {
 		value, ok := rawCfg[key]
 		if _, isFloat := value.(float64); isFloat || ok && value == nil {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
