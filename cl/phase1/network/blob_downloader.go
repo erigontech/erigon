@@ -730,7 +730,7 @@ func (b *BlobHistoryDownloader) skipBlobSegments(slot, floor uint64) (uint64, bo
 }
 
 func (b *BlobHistoryDownloader) unfrozenFrom(floor uint64) uint64 {
-	if b.blobSegmentHolds(floor) {
+	if b.blobSegmentHolds(max(floor, b.denebStartSlot)) {
 		return max(floor, b.sn.FrozenBlobs())
 	}
 	return floor

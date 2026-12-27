@@ -1261,3 +1261,17 @@ func TestBlobHistoryDownloaderScansAndRetriesBelowTheFirstBlobSegment(t *testing
 	}
 	require.Less(t, window.heldLookups, 10, "the scan must jump over a segment, not walk its slots")
 }
+
+func TestFullBlobArchiveClearsFrozenRetriesInOnePass(t *testing.T) {
+	const deneb = uint64(12_000)
+	downloader := newBoundaryDownloader(t, 20_001, 0, deneb, &boundaryBlockReader{})
+	downloader.sn = &boundaryWindowSnapshot{first: 10_000, frozen: 20_000}
+	for i := range blobRetryBatchSize + 1 {
+		downloader.addRetrySlot(deneb + i)
+	}
+
+	require.NoError(t, downloader.downloadOnce(false))
+
+	require.Emptyf(t, downloader.retryRanges, "backfill complete = %t", downloader.backfillCompleted.Load())
+	require.True(t, downloader.backfillCompleted.Load())
+}
