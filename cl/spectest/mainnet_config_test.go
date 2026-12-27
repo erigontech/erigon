@@ -171,14 +171,6 @@ func readConfigReference(root fs.FS, preset string) (map[string]*yaml.Node, erro
 		if entry.IsDir() || entry.Name() != "config.yaml" {
 			return nil
 		}
-		parts := strings.Split(name, "/")
-		if len(parts) < 3 {
-			return nil
-		}
-		version, err := clparams.StringToClVersion(parts[1])
-		if err != nil || version > clparams.GloasVersion {
-			return nil
-		}
 
 		contents, err := fs.ReadFile(root, name)
 		if err != nil {
