@@ -51,6 +51,7 @@ type PeerTracker struct {
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
 	previousProgress        map[PeerId]*peerSyncProgress
+	progressLimit           int
 	peerKnownBlockAnnounces map[PeerId]simplelru.LRUCache[common.Hash, struct{}]
 	peerShuffle             PeerShuffle
 }
@@ -163,7 +164,7 @@ func (psp *peerSyncProgress) hasMissingRange() bool {
 func (pt *PeerTracker) resetPeers() {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	limit := max(len(pt.peerSyncProgresses), len(pt.previousProgress))
+	pt.progressLimit = max(pt.progressLimit, len(pt.peerSyncProgresses))
 	// A newly replayed peer with no progress must not displace a missing range.
 	for id, progress := range pt.peerSyncProgresses {
 		if !progress.hasMissingRange() {
@@ -171,7 +172,7 @@ func (pt *PeerTracker) resetPeers() {
 		}
 	}
 	for id, progress := range pt.previousProgress {
-		if len(pt.peerSyncProgresses) >= limit {
+		if len(pt.peerSyncProgresses) >= pt.progressLimit {
 			break
 		}
 		if _, live := pt.peerSyncProgresses[id]; !live && progress.hasMissingRange() {
@@ -229,9 +230,13 @@ func (pt *PeerTracker) updatePeerSyncProgress(peerId *PeerId, update func(psp *p
 
 	peerSyncProgress, ok := pt.peerSyncProgresses[*peerId]
 	if !ok {
-		return
+		// A response can arrive before the peer is replayed. Update its saved
+		// range without making it eligible for new requests.
+		peerSyncProgress = pt.previousProgress[*peerId]
+		if peerSyncProgress == nil {
+			return
+		}
 	}
-
 	update(peerSyncProgress)
 }
 

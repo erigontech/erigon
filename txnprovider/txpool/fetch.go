@@ -104,28 +104,30 @@ type fetchRequest struct {
 	initialBatch *fetchBatch
 }
 
-// Confirmed connections share an owner. During replay each batch has a private owner.
-// Revocation only visits hashes repeated by that owner.
-type requestOwner struct {
-	requests int
-	// A repeat may belong to a replacement connection whose peer events are still in transit.
-	repeats map[[32]byte]struct{}
-}
+// Batches share an owner until the next connection boundary, even before
+// the first Connect. Only peers explicitly awaiting replay use a private owner.
+type requestOwner struct{ requests int }
 
-// Index only the peers waiting for this request so eviction releases both quotas.
-type pendingReplay struct {
-	peers map[fetchPeer]struct{}
-	first time.Time
-}
+// Each peer gets one grace period per request. A duplicate refreshes the
+// announcement's freshness, never the deadline for the timeout sweep.
+type pendingReplay struct{ peers map[fetchPeer]time.Time }
 
 func (r *fetchRequest) awaitingReplay() bool {
 	return r.replay != nil && len(r.replay.peers) > 0
 }
 
-// A hash may already have waited for retry room longer than two timeouts.
-// Allow one timeout from the first buffered announcement, never from a duplicate.
-func (r *fetchRequest) waitingForConnect(now time.Time) bool {
-	return r.awaitingReplay() && (now.Sub(r.at) < 2*txFetchTimeout || now.Sub(r.replay.first) < txFetchTimeout)
+func (f *Fetch) waitingForConnect(r *fetchRequest, now time.Time) bool {
+	if !r.awaitingReplay() {
+		return false
+	}
+	for peer, first := range r.replay.peers {
+		// Only a known disconnect merits an extra sweep for stream replay.
+		_, gone := f.disconnected[peer]
+		if now.Sub(first) < txFetchTimeout || (gone && now.Sub(r.at) < 2*txFetchTimeout) {
+			return true
+		}
+	}
+	return false
 }
 
 type replayAnnouncement struct {
@@ -136,9 +138,6 @@ type replayAnnouncement struct {
 type disconnectedPeer struct {
 	at       time.Time
 	inferred bool // an empty send result can precede the corresponding Disconnect
-	// Message and peer events travel on separate streams. Hold announcements
-	// for current requests until Connect confirms the peer.
-	replay map[[32]byte]replayAnnouncement
 }
 
 type pendingFetch struct {
@@ -192,10 +191,13 @@ type Fetch struct {
 	owners                   map[fetchPeer]*requestOwner
 	alternatesOf             map[fetchPeer]int              // hashes each peer waits on as an alternate
 	disconnected             map[fetchPeer]disconnectedPeer // suppress alternates, not requests for new hashes
-	replayAnnouncements      int                            // total across all interrupted streams
-	now                      func() time.Time
-	newBlocks                atomic.Uint64
-	logger                   log.Logger
+	// Repeats can precede Disconnect on the independent message stream.
+	// Keep them with the request across owner changes until Connect or eviction.
+	replays             map[fetchPeer]map[[32]byte]replayAnnouncement
+	replayAnnouncements int
+	now                 func() time.Time
+	newBlocks           atomic.Uint64
+	logger              log.Logger
 }
 
 type StateChangesClient interface {
@@ -236,6 +238,7 @@ func NewFetch(
 		lastRetryID:          initialRequestID,
 		connected:            make(map[fetchPeer]struct{}),
 		owners:               make(map[fetchPeer]*requestOwner),
+		replays:              make(map[fetchPeer]map[[32]byte]replayAnnouncement),
 		alternatesOf:         map[fetchPeer]int{},
 		disconnected:         map[fetchPeer]disconnectedPeer{},
 		now:                  time.Now,
@@ -319,7 +322,7 @@ func (f *Fetch) skipRecentlyRequested(hashes Hashes, sentryClient sentryproto.Se
 			batch = &fetchBatch{at: now}
 		}
 		if ok {
-			f.releaseOwner(r, h)
+			f.releaseOwner(r)
 			r.at, r.peer, r.requestID, r.unsent = now, peer, initialRequestID, true
 			r.initialBatch = batch
 		} else {
@@ -432,7 +435,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 		}
 		// Avoid looking up the same parked hashes on every sweep.
 		if f.replayAnnouncements > 0 {
-			if r, ok := f.requested.Peek(p.hash[:]); ok && r.waitingForConnect(now) && len(r.alternates) == 0 {
+			if r, ok := f.requested.Peek(p.hash[:]); ok && f.waitingForConnect(r, now) && len(r.alternates) == 0 {
 				continue
 			}
 		}
@@ -499,7 +502,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 			continue
 		}
 		if len(r.alternates) == 0 {
-			if r.waitingForConnect(now) {
+			if f.waitingForConnect(r, now) {
 				deferred = append(deferred, p)
 				continue
 			}
@@ -520,7 +523,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 			waiting = append(waiting, p)
 			continue
 		}
-		f.releaseOwner(r, p.hash[:])
+		f.releaseOwner(r)
 		r.at, r.peer = sent, f.removeAlternate(r, picked)
 		r.requestID, r.unsent, r.initialBatch = retryID, true, nil
 		f.pending = append(f.pending, pendingFetch{p.hash, sent})
@@ -573,11 +576,11 @@ func (f *Fetch) retryRevoked(peer fetchPeer, id uint64) bool {
 
 // Caller holds requestedLock. An old request must not release the owner
 // of a newer connection with the same peer ID.
-func (f *Fetch) releaseOwner(r *fetchRequest, hash []byte) {
+func (f *Fetch) releaseOwner(r *fetchRequest) {
 	if r.owner == nil {
 		return
 	}
-	delete(r.owner.repeats, [32]byte(hash))
+
 	r.owner.requests--
 	if r.owner.requests == 0 && f.owners[r.peer] == r.owner {
 		delete(f.owners, r.peer)
@@ -640,7 +643,7 @@ func (f *Fetch) releaseRequested(peer fetchPeer, hashes Hashes, batch *fetchBatc
 			f.forget(hash, r)
 			continue
 		}
-		f.releaseOwner(r, hash)
+		f.releaseOwner(r)
 		r.peer, r.initialBatch = fetchPeer{}, nil
 	}
 }
@@ -668,7 +671,7 @@ func (f *Fetch) finishRetry(peer fetchPeer, id uint64, hashes Hashes, err error)
 			}
 		case !released:
 			// A stale failure cannot restore an old connection or penalize its replacement.
-			f.releaseOwner(r, hashes[i:i+32])
+			f.releaseOwner(r)
 			r.peer = fetchPeer{}
 		default:
 			// Restore the alternate even at its quota. It held that slot before the send.
@@ -704,41 +707,36 @@ func (f *Fetch) keepAnnouncersOfTracked(hashes, unknown Hashes, sentryClient sen
 }
 
 func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) {
-	d, gone := f.disconnected[peer]
-	if !gone {
-		// A same-owner repeat is only useful after a connection boundary.
-		if r.peer == peer && r.owner != nil && r.owner == f.owners[peer] && !f.retryRevoked(peer, r.requestID) {
-			if r.owner.repeats == nil {
-				r.owner.repeats = make(map[[32]byte]struct{})
-			}
-			if len(r.owner.repeats) < maxAlternatesPerPeer {
-				r.owner.repeats[[32]byte(hash)] = struct{}{}
-			}
+	if _, gone := f.disconnected[peer]; !gone {
+		sameOwner := r.peer == peer && r.owner != nil && r.owner == f.owners[peer] && !f.retryRevoked(peer, r.requestID)
+		if !sameOwner && !slices.Contains(r.alternates, peer) {
+			f.addAlternate(r, peer)
 			return
 		}
-		f.addAlternate(r, peer)
-		return
 	}
 	key := [32]byte(hash)
-	prev, exists := d.replay[key]
+	entries := f.replays[peer]
+	prev, exists := entries[key]
 	if !exists {
-		if len(d.replay) >= maxAlternatesPerPeer || f.replayAnnouncements >= maxFetchRequests {
+		if len(entries) >= maxAlternatesPerPeer || f.replayAnnouncements >= maxFetchRequests {
 			return
 		}
-		if d.replay == nil {
-			d.replay = make(map[[32]byte]replayAnnouncement)
-			f.disconnected[peer] = d
+		if entries == nil {
+			entries = make(map[[32]byte]replayAnnouncement)
+			f.replays[peer] = entries
 		}
 		f.replayAnnouncements++
 	} else if prev.request != r.replay {
 		delete(prev.request.peers, peer)
 	}
 	now := f.now()
-	if !r.awaitingReplay() {
-		r.replay = &pendingReplay{peers: make(map[fetchPeer]struct{}), first: now}
+	if r.replay == nil {
+		r.replay = &pendingReplay{peers: make(map[fetchPeer]time.Time)}
 	}
-	r.replay.peers[peer] = struct{}{}
-	d.replay[key] = replayAnnouncement{request: r.replay, at: now}
+	if !exists || prev.request != r.replay {
+		r.replay.peers[peer] = now
+	}
+	entries[key] = replayAnnouncement{request: r.replay, at: now}
 }
 
 // addAlternate keeps an announcer to ask after the requested peer.
@@ -769,10 +767,13 @@ func (f *Fetch) removeAlternate(r *fetchRequest, i int) fetchPeer {
 
 // forget drops a request and its alternates.
 func (f *Fetch) forget(hash []byte, r *fetchRequest) {
-	f.releaseOwner(r, hash)
+	f.releaseOwner(r)
 	if r.replay != nil {
 		for peer := range r.replay.peers {
-			delete(f.disconnected[peer].replay, [32]byte(hash))
+			delete(f.replays[peer], [32]byte(hash))
+			if len(f.replays[peer]) == 0 {
+				delete(f.replays, peer)
+			}
 			f.replayAnnouncements--
 		}
 		r.replay = nil
@@ -1596,7 +1597,7 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 		peer := fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}
 		if _, live := f.connected[peer]; !live {
 			// The first Connect may follow sends made during a stream outage.
-			f.revokeOwner(peer)
+			f.revokeConnection(peer)
 		}
 		f.connected[peer] = struct{}{}
 		f.finishReplay(peer, true)
@@ -1611,11 +1612,12 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 // Caller holds requestedLock. Release each reservation once, also when a
 // second disconnect discards it without a Connect.
 func (f *Fetch) finishReplay(peer fetchPeer, connected bool) {
-	d := f.disconnected[peer]
+	entries := f.replays[peer]
+	delete(f.replays, peer)
 	delete(f.disconnected, peer)
-	f.replayAnnouncements -= len(d.replay)
+	f.replayAnnouncements -= len(entries)
 	now := f.now()
-	for hash, replay := range d.replay {
+	for hash, replay := range entries {
 		delete(replay.request.peers, peer)
 		if connected && now.Sub(replay.at) < disconnectedPeerMemory {
 			if r, live := f.requested.Peek(hash[:]); live && r.replay == replay.request {
@@ -1625,19 +1627,15 @@ func (f *Fetch) finishReplay(peer fetchPeer, connected bool) {
 	}
 }
 
-// Only revisit repeated announcements, never every request on disconnect.
-func (f *Fetch) revokeOwner(peer fetchPeer) {
-	owner := f.owners[peer]
-	if owner == nil {
-		return
-	}
+// Outstanding sends on the old connection cannot revoke the new one.
+func (f *Fetch) revokeConnection(peer fetchPeer) {
 	delete(f.owners, peer)
-	for hash := range owner.repeats {
-		if r, ok := f.requested.Peek(hash[:]); ok && r.owner == owner {
-			f.rememberAnnouncer(r, peer, hash[:])
+	if len(f.retriesOutstanding[peer]) > 0 {
+		delete(f.retriesOutstanding, peer)
+		if len(f.waiting) > 0 {
+			f.waitingReady = true
 		}
 	}
-	owner.repeats = nil
 }
 
 // dropAlternate removes a disconnected peer from the hashes it waits on as an alternate: fresh peer IDs would
@@ -1656,11 +1654,12 @@ func (f *Fetch) dropAlternateLocked(peer fetchPeer, inferred bool) {
 		f.disconnected[peer] = d
 		return
 	}
-	f.finishReplay(peer, false)
+	if _, alreadyGone := f.disconnected[peer]; alreadyGone {
+		f.finishReplay(peer, false)
+	}
 	f.disconnected[peer] = disconnectedPeer{at: now, inferred: inferred}
 	delete(f.connected, peer)
-	f.revokeOwner(peer)
-	delete(f.retriesOutstanding, peer)
+	f.revokeConnection(peer)
 	count := f.alternatesOf[peer]
 	delete(f.alternatesOf, peer)
 	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer })
@@ -1685,16 +1684,21 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 			delete(f.connected, peer)
 		}
 	}
+	for peer := range f.replays {
+		if peer.sentry == sentry {
+			awaitReplay(peer)
+		}
+	}
 	for peer := range f.owners {
 		if peer.sentry == sentry {
 			awaitReplay(peer)
-			f.revokeOwner(peer)
+			f.revokeConnection(peer)
 		}
 	}
 	for peer := range f.retriesOutstanding {
 		if peer.sentry == sentry {
 			awaitReplay(peer)
-			delete(f.retriesOutstanding, peer)
+			f.revokeConnection(peer)
 		}
 	}
 	count := 0
@@ -1718,16 +1722,17 @@ func (f *Fetch) pruneDisconnected() time.Time {
 		// A fresh announcement near expiry must not inherit the age of
 		// the disconnect. Schedule the next sweep from the oldest survivor.
 		d.at = now
-		for hash, a := range d.replay {
+		for hash, a := range f.replays[p] {
 			if now.Sub(a.at) >= disconnectedPeerMemory {
-				delete(d.replay, hash)
+				delete(f.replays[p], hash)
 				delete(a.request.peers, p)
 				f.replayAnnouncements--
 			} else if a.at.Before(d.at) {
 				d.at = a.at
 			}
 		}
-		if len(d.replay) == 0 {
+		if len(f.replays[p]) == 0 {
+			delete(f.replays, p)
 			delete(f.disconnected, p)
 		} else {
 			f.disconnected[p] = d

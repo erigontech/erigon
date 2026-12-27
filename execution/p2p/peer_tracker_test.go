@@ -414,3 +414,24 @@ func TestPeerTrackerProgressAcrossDisjointReplays(t *testing.T) {
 		require.Contains(t, pt.previousProgress, *peer)
 	}
 }
+
+func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
+	pt.PeerConnected(old)
+	pt.PeerConnected(fresh)
+	pt.BlockNumMissing(old, 50)
+	pt.resetPeers()
+	pt.PeerConnected(fresh)
+	pt.BALNumMissing(fresh, 100)
+	pt.resetPeers()
+	pt.PeerConnected(old)
+	pt.PeerConnected(fresh)
+	require.False(t, pt.PeerMayHaveBALNum(fresh, 100))
+	require.Equal(t, []*PeerId{fresh}, pt.ListPeersMayHaveBlockNum(100))
+	pt.resetPeers()
+	pt.BlockNumPresent(old, 100)
+	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
+	pt.PeerConnected(old)
+	require.Equal(t, []*PeerId{old}, pt.ListPeersMayHaveBlockNum(100))
+}
