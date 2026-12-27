@@ -1108,7 +1108,7 @@ frames:
 		break
 	}
 
-	if errors.Is(err, errStopToken) {
+	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil // clear stop token error
 	}
 

@@ -1323,33 +1323,6 @@ func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
 	f.retOffset, f.retSize = retOffset, retSize
 }
 
-// callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode whose callee ran in the caller's loop.
-func (ctx *CallContext) callReturned(evm *EVM, f *callFrame, ret []byte, returnGas mdgas.MdGas, stateSpill uint64, err error) {
-	res := ctx.Stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
-	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		ctx.Memory.Set(f.retOffset, f.retSize, ret)
-	}
-
-	ctx.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam {
-		if err == nil {
-			ctx.mergeChildStateGas(stateSpill, evm.config.Tracer)
-		} else if f.typ == CALL && ctx.newAccountCharged {
-			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
-		}
-	}
-	// APPROVE can debit the payer even inside a static call.
-	if f.typ != STATICCALL || evm.FrameContext != nil {
-		ctx.Contract.selfBalanceCached = false
-	}
-	evm.returnData = ret
-}
-
 func stCall(_ uint64, scope *CallContext) string {
 	stack := &scope.Stack
 	addr, _, inOffset, inSize := stack.data[stack.top-2], stack.data[stack.top-3], stack.data[stack.top-4], stack.data[stack.top-5]

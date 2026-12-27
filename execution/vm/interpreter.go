@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -850,7 +851,7 @@ frames:
 		break
 	}
 
-	if errors.Is(err, errStopToken) {
+	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil // clear stop token error
 	}
 
@@ -862,12 +863,7 @@ func (evm *EVM) startFrame(ctx *CallContext) {
 	ctx.slots.misses = 0
 }
 
-// enterFrame is a concrete pointer type, so err == errEnterFrame compiles to two word compares, not a runtime.ifaceeq call.
-type enterFrame struct{ _ byte }
-
-func (*enterFrame) Error() string { return "enter call frame" }
-
-var errEnterFrame = &enterFrame{}
+var errEnterFrame = &loopSignal{"enter call frame"}
 
 // switchFrame moves the loop into the callee of the top frame on errEnterFrame, as Run would
 // start it, or else back to the caller after the callee stopped with ret and err.
@@ -913,7 +909,28 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	if isCreate {
 		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
 	} else {
-		parent.callReturned(evm, f, ret, gasRemaining, gasUsed.StateSpill, err)
+		res := parent.Stack.pushRef()
+		if err != nil {
+			res.Clear()
+		} else {
+			res.SetOne()
+		}
+		if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
+			parent.Memory.Set(f.retOffset, f.retSize, ret)
+		}
+		parent.restoreChildGas(gasRemaining, evm.config.Tracer)
+		if evm.chainRules.IsAmsterdam {
+			if err == nil {
+				parent.mergeChildStateGas(gasUsed.StateSpill, evm.config.Tracer)
+			} else if f.typ == CALL && parent.newAccountCharged {
+				parent.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+			}
+		}
+		// APPROVE can debit the payer even inside a static call.
+		if f.typ != STATICCALL || evm.FrameContext != nil {
+			parent.Contract.selfBalanceCached = false
+		}
+		evm.returnData = ret
 	}
 	f.parent = nil
 	evm.frameStacks.frames = frames[:len(frames)-1]
