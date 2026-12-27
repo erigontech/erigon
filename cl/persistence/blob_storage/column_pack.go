@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"slices"
@@ -439,12 +440,12 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-	loose := map[string]struct{}{}
-	err = s.eachEntry(bucket, func(f os.FileInfo) {
-		if !isStoredSidecar(f) {
+
+	err = s.eachEntry(bucket, func(f fs.DirEntry) {
+		if f.IsDir() || strings.HasSuffix(f.Name(), tmpSuffix) {
 			return
 		}
-		loose[f.Name()] = struct{}{}
+
 		root, _, _ := strings.Cut(f.Name(), "_")
 		if _, done := peeked[root]; done {
 			return
@@ -463,7 +464,7 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		noteOpenErr(err)
 	}
 	packs := bucket + "/packs"
-	err = s.eachEntry(packs, func(f os.FileInfo) {
+	err = s.eachEntry(packs, func(f fs.DirEntry) {
 		root, ok := packNameRoot(f.Name())
 		if !ok {
 			return
@@ -483,7 +484,15 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		defer pk.Close()
 		for idx, fr := range pk.frames {
 			// A loose file of the same column is read instead of its frame.
-			if _, shadowed := loose[root.String()+"_"+strconv.Itoa(idx)]; shadowed || fr.n == 0 {
+			if fr.n == 0 {
+				continue
+			}
+			shadowed, err := s.exists(bucketNum*subdivisionSlot, root, uint64(idx))
+			if err != nil {
+				noteOpenErr(err)
+				continue
+			}
+			if shadowed {
 				continue
 			}
 			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
@@ -507,8 +516,8 @@ func isDecodeError(err error) bool {
 }
 
 // eachEntry calls fn on every entry of dir; a missing dir has none.
-func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) error {
-	f, err := s.fs.Open(dir)
+func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(fs.DirEntry)) error {
+	f, err := afero.NewIOFS(s.fs).Open(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -517,7 +526,10 @@ func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) erro
 	}
 	defer f.Close()
 	for {
-		files, err := f.Readdir(listBatch)
+		if s.stopped != nil && s.stopped() != nil {
+			return s.stopped()
+		}
+		files, err := f.(fs.ReadDirFile).ReadDir(listBatch)
 		for _, file := range files {
 			fn(file)
 		}

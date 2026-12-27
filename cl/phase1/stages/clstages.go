@@ -51,6 +51,7 @@ import (
 )
 
 type Cfg struct {
+	sidecarWake                  chan struct{}
 	rpc                          *rpc.BeaconRpcP2P
 	ethClock                     eth_clock.EthereumClock
 	beaconCfg                    *clparams.BeaconChainConfig
