@@ -370,3 +370,54 @@ func BenchmarkHashFeed(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkV3Block folds one block-sized change set, 700 accounts with one or two slots each, into a trie of 200k accounts.
+func BenchmarkV3Block(b *testing.B) {
+	const contracts, touched = 200_000, 700
+	seed := make([]commitmenttest.Op, 0, contracts*2)
+	for i := range contracts {
+		addr := benchAddr(i)
+		seed = append(seed, parityAccount(addr, i), commitmenttest.StorageAt(append(bytes.Clone(addr), benchSlot(i)...), i+1))
+		if i < 20 {
+			for j := range 5_000 {
+				seed = append(seed, commitmenttest.StorageAt(append(bytes.Clone(addr), benchSlot(contracts+i*5_000+j)...), j+1))
+			}
+		}
+	}
+	var next []commitmenttest.Op
+	for i := range touched {
+		addr := benchAddr(i * (contracts / touched))
+		next = append(next, parityAccount(addr, i+1), commitmenttest.StorageAt(append(bytes.Clone(addr), benchSlot(i*(contracts/touched))...), i+7))
+	}
+	for i := range 20 {
+		for j := range 30 {
+			next = append(next, commitmenttest.StorageAt(append(bytes.Clone(benchAddr(i)), benchSlot(contracts+i*5_000+j*100)...), j+9))
+		}
+	}
+	base := newShardedContext()
+	tr := newFactoryTrie(0, base, base.factory)
+	if _, err := tr.Process(context.Background(), benchUpdatesIn(b.TempDir(), commitment.ModeCollect, seed, updatesOf(seed)), "", nil, commitment.WarmupConfig{}); err != nil {
+		b.Fatal(err)
+	}
+	tr.Release()
+
+	dir := b.TempDir()
+	nextUpdates := updatesOf(next)
+	for _, workers := range []int{1, 0} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			b.ReportAllocs()
+			timedProcess(b, func() (func() error, func()) {
+				c := newShardedContext()
+				for s := range base.shards {
+					c.shards[s].branches = maps.Clone(base.shards[s].branches)
+				}
+				tr := newFactoryTrie(workers, c, c.factory)
+				u := benchUpdatesIn(dir, commitment.ModeCollect, next, nextUpdates)
+				return func() error {
+					_, err := tr.Process(context.Background(), u, "", nil, commitment.WarmupConfig{})
+					return err
+				}, tr.Release
+			})
+		})
+	}
+}

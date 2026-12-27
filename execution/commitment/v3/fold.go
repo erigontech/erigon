@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"math/bits"
 
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -38,11 +40,8 @@ func fold(n *node, depth int) ([32]byte, error) {
 	if n.childMask == 0 {
 		return empty.RootHash, nil
 	}
-	if n.plane != PlaneAccount && n.plane != PlaneStorage {
-		return [32]byte{}, fmt.Errorf("%w: 0x%02x", errFoldPlane, n.plane)
-	}
-	if len(n.path) > 63 {
-		return [32]byte{}, fmt.Errorf("%w: path %d", errFoldNode, len(n.path))
+	if err := checkFoldNode(n); err != nil {
+		return [32]byte{}, err
 	}
 
 	if depth == 0 && n.isLeafRoot() {
@@ -63,19 +62,39 @@ func fold(n *node, depth int) ([32]byte, error) {
 		return extensionRef(n.path, childHash), nil
 	}
 
-	var refStore [16][32]byte
-	refs, err := branchRefs(n, &refStore)
+	var scratch [refScratch]byte
+	encoded, err := appendBranchNode(scratch[:0], n)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	branchHash, err := branchRef(&refs)
-	if err != nil {
-		return [32]byte{}, err
-	}
+	branchHash := keccak.Sum256(encoded)
 	if depth == 0 && len(n.path) != 0 {
 		return extensionRef(n.path, branchHash[:]), nil
 	}
 	return branchHash, nil
+}
+
+func checkFoldNode(n *node) error {
+	if n.plane != PlaneAccount && n.plane != PlaneStorage {
+		return fmt.Errorf("%w: 0x%02x", errFoldPlane, n.plane)
+	}
+	if len(n.path) > 63 {
+		return fmt.Errorf("%w: path %d", errFoldNode, len(n.path))
+	}
+	return nil
+}
+
+// appendBranchNode appends the RLP of n's branch, whose hash is the reference to n.
+func appendBranchNode(dst []byte, n *node) ([]byte, error) {
+	if err := checkFoldNode(n); err != nil {
+		return dst, err
+	}
+	var refStore [16][32]byte
+	refs, err := branchRefs(n, &refStore)
+	if err != nil {
+		return dst, err
+	}
+	return appendHashedBranchRLP(dst, &refs)
 }
 
 func foldLeaf(n *node, nib int, includeNib bool, out []byte) ([]byte, error) {
