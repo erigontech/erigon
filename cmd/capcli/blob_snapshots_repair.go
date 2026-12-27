@@ -141,7 +141,7 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 			}
 			defer closeStore()
 			fill.FromSlot, fill.ToSlot = start, end-1
-			if err := fill.fill(ctx, db, blocks, store, 0); err != nil {
+			if err := fill.fill(ctx, db, blocks, store, nil); err != nil {
 				return err
 			}
 			if err := dumpBlobSegment(ctx, db, store, start, 0, staging, count); err != nil {

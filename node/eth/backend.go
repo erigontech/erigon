@@ -305,9 +305,6 @@ func New(
 			return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
 				caplinConfig.Retention.Flags())
 		}
-		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.Slot > 0 {
-			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
-		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		if caplinConfig.RetentionAdvice != "" {
 			switch {

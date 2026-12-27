@@ -235,7 +235,7 @@ func TestIncrementBeaconStateRemovesOverlapsWithSnapgenOff(t *testing.T) {
 	ctx := context.Background()
 
 	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, dirs, d, db,
-		stateSn, nil, reader, sd, log.New(), true, true, true, false /* snapgen off */, nil)
+		stateSn, nil, reader, sd, log.New(), true, true, true, false /* snapgen off */, 0, nil, nil)
 
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 

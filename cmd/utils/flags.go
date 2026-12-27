@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -1121,12 +1123,12 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "sets whether backfilling is enabled for caplin; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not fetch dropped history: backfill stops at FrozenBlobs and SyncSnapshots is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable",
+		Usage: "Enable blob backfill. Switching from a bounded archive to a full blob archive requires a reset. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "Keep blob sidecars from this beacon slot and all beacon blocks. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
+		Usage: "Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1963,6 +1965,14 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		} else {
 			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
+		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
+		if cfg.CaplinConfig.Retention.Sidecars.Slot > maxStart {
+			option := CaplinArchiveBlobsFromSlotFlag.Name
+			if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
+				option = CaplinPruneSidecarsFlag.Name
+			}
+			Fatalf("Option --%s must be at most %d to fit a full blob segment", option, maxStart)
+		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
 		if pruneSet {
@@ -1993,13 +2003,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 	cfg.CaplinConfig.BlobsBackfillEndpointWorkers = ctx.Int(CaplinBlobsBackfillEndpointWorkersFlag.Name)
 	cfg.CaplinConfig.SnapshotGenerationEnabled = ctx.Bool(CaplinEnableSnapshotGeneration.Name)
-	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.Retention.Sidecars.Slot > 0 {
-		option := CaplinArchiveBlobsFromSlotFlag.Name
-		if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
-			option = CaplinPruneSidecarsFlag.Name
-		}
-		Fatalf("Option %s cannot be combined with %s: blob snapshots are built contiguously from Deneb", option, CaplinEnableSnapshotGeneration.Name)
-	}
 	cfg.CaplinConfig.DisabledCheckpointSync = ctx.Bool(CaplinDisableCheckpointSyncFlag.Name)
 	cfg.CaplinConfig.ResumeMaxStalenessEpochs = ctx.Uint64(CaplinResumeMaxStalenessEpochsFlag.Name)
 	cfg.CaplinConfig.ColumnKeepSlots = ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)

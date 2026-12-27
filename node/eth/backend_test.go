@@ -180,7 +180,6 @@ func TestNewCaplinRetention(t *testing.T) {
 		want          clparams.CaplinRetention
 		engineAPI     bool
 		snapgen       bool
-		refuseSnapgen bool
 		refused       bool
 		chain         string
 	}{
@@ -191,7 +190,7 @@ func TestNewCaplinRetention(t *testing.T) {
 		{name: "engine API with stored archive", engineAPI: true, stored: &archive, want: archive},
 		{name: "no flags", stored: &archive, want: archive},
 		{name: "stored full archive with snapgen", stored: &archive, want: archive, snapgen: true},
-		{name: "stored bounded archive with snapgen", stored: &bounded, want: bounded, snapgen: true, refuseSnapgen: true},
+		{name: "stored bounded archive with snapgen", stored: &bounded, want: bounded, snapgen: true},
 		{name: "stored bounded archive without snapgen", stored: &bounded, want: bounded},
 		{name: "same flags", stored: &archive, asked: &archive, want: archive},
 		{name: "keep less", stored: &archive, asked: &minimal, want: minimal},
@@ -227,10 +226,6 @@ func TestNewCaplinRetention(t *testing.T) {
 			switch {
 			case tc.engineAPI && tc.want != minimal:
 				require.ErrorContains(t, err, "--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores "+archiveFlag)
-			case tc.refuseSnapgen:
-				require.ErrorContains(t, err, "--caplin.snapgen")
-				require.ErrorContains(t, err, "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:100")
-				require.ErrorContains(t, err, "blob snapshots are built contiguously from Deneb")
 			case tc.refused:
 				require.ErrorContains(t, err, "stored "+minimalFlag)
 				require.ErrorContains(t, err, "requested "+archiveFlag)
