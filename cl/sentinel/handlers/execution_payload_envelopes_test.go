@@ -1733,6 +1733,7 @@ func testRetryAfterRebuildLimit(t *testing.T, c *ConsensusHandlers, cfg *clparam
 			return readEnvelopeBuilderIndices(t, run(skip, count), cfg)
 		}
 		requestCount := int(cfg.MaxRequestPayloads)
+		require.Zero(t, c.rateLimiter.consumeTokens(peer.ID("history-peer").String(), protocolName, requestCount))
 
 		require.Equal(t, []uint64{0, 1, 2, 3, 4}, request(0, requestCount))
 		require.Equal(t, []uint64{5}, request(5, requestCount-5), "a retry over the rate limit gets one envelope after the longest wait")
