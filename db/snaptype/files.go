@@ -311,6 +311,13 @@ func RoundUpToCaplinMergeLimit(slot uint64) uint64 {
 	return (slot + CaplinMergeLimit - 1) / CaplinMergeLimit * CaplinMergeLimit
 }
 
+func FirstBlobSegmentStart(denebSlot, archiveFromSlot uint64) uint64 {
+	if archiveFromSlot > denebSlot {
+		return RoundUpToCaplinMergeLimit(archiveFromSlot)
+	}
+	return denebSlot / CaplinMergeLimit * CaplinMergeLimit
+}
+
 // FileInfo - parsed file metadata
 type FileInfo struct {
 	Version         Version

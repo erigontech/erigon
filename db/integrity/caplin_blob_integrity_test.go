@@ -231,10 +231,12 @@ func TestCheckCaplinBlobSidecarsAcceptsBlobSnapshotsFromArchiveSlot(t *testing.T
 func TestCheckCaplinBlobSidecarsRoundsTheArchiveStartUpToASegment(t *testing.T) {
 	const limit = uint64(snaptype.CaplinMergeLimit)
 	for _, tc := range []struct {
-		name      string
-		start     uint64
-		blobsFrom []uint64
-		wantErr   string
+		name       string
+		denebEpoch uint64
+		start      uint64
+		beaconTo   uint64
+		blobsFrom  []uint64
+		wantErr    string
 	}{
 		{name: "first segment at the boundary above the start", start: limit / 2, blobsFrom: []uint64{limit}},
 		{name: "first segment one file above a start on a boundary", start: limit, blobsFrom: []uint64{2 * limit}, wantErr: "missing blob snapshot coverage 10000-20000"},
@@ -242,10 +244,14 @@ func TestCheckCaplinBlobSidecarsRoundsTheArchiveStartUpToASegment(t *testing.T) 
 		{name: "start 0 needs every segment", blobsFrom: []uint64{limit}, wantErr: "missing blob snapshot coverage 0-10000"},
 		{name: "a segment that holds the start", start: limit + limit/2, blobsFrom: []uint64{limit}},
 		{name: "no segment is due below the boundary", start: limit + limit/2},
+		{name: "start below Deneb in its segment", denebEpoch: 412, start: 10_005, beaconTo: 40_000, blobsFrom: []uint64{20_000}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "start at Deneb", denebEpoch: 412, start: 13_184, beaconTo: 40_000, blobsFrom: []uint64{20_000}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "start above Deneb", denebEpoch: 412, start: 25_000, beaconTo: 50_000, blobsFrom: []uint64{30_000}},
+		{name: "missing first segment above Deneb", denebEpoch: 412, start: 25_000, beaconTo: 50_000, wantErr: "missing blob snapshot coverage 30000-40000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
-			for from := uint64(0); from < 3*limit; from += limit {
+			for from := uint64(0); from < max(3*limit, tc.beaconTo); from += limit {
 				writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, from, from+limit, func(uint64) []byte { return nil })
 			}
 			for _, from := range tc.blobsFrom {
@@ -254,7 +260,7 @@ func TestCheckCaplinBlobSidecarsRoundsTheArchiveStartUpToASegment(t *testing.T) 
 
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			cfg := clparams.MainnetBeaconConfig
-			cfg.DenebForkEpoch = 0
+			cfg.DenebForkEpoch = tc.denebEpoch
 			snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 			err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, tc.start, true, nil, log.New())

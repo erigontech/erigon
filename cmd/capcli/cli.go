@@ -1164,6 +1164,7 @@ type BlobArchiveStoreCheck struct {
 	chainCfg
 	outputFolder
 	FromSlot uint64
+	MinSlot  uint64
 }
 
 type blobSlotRange struct{ first, last uint64 }
@@ -1200,8 +1201,8 @@ func (ranges blobSlotRanges) backward(yield func(uint64) bool) {
 	}
 }
 
-func storeCheckRanges(cfg *clparams.BeaconChainConfig, segments []*snapshotsync.VisibleSegment, fromSlot uint64) blobSlotRanges {
-	return hotBlobRanges(segments, cfg.DenebForkEpoch*cfg.SlotsPerEpoch, fromSlot)
+func (b *BlobArchiveStoreCheck) storeCheckRanges(cfg *clparams.BeaconChainConfig, segments []*snapshotsync.VisibleSegment) blobSlotRanges {
+	return hotBlobRanges(segments, max(cfg.DenebForkEpoch*cfg.SlotsPerEpoch, b.MinSlot), b.FromSlot)
 }
 
 func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
@@ -1235,7 +1236,7 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 
 	view := csn.View()
 	defer view.Close()
-	ranges := storeCheckRanges(beaconConfig, view.BlobSidecars(), b.FromSlot)
+	ranges := b.storeCheckRanges(beaconConfig, view.BlobSidecars())
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
@@ -1295,10 +1296,6 @@ func checkBlobStore(ctx context.Context, tx kv.Tx, snr freezeblocks.BeaconSnapsh
 		if wantBlobs == 0 && haveBlobs > 0 {
 			wantBlobs = blobfetch.BlobCount(blk)
 		}
-		// A count row does not prove its sidecar files are on disk, so a matching count is not
-		// evidence the store can still serve the slot. Stat each expected file rather than reading
-		// it back: the scan runs to the Deneb fork, so decoding every blob is not affordable, and
-		// an absent file is the failure this has to catch.
 		missingIndex := -1
 		if haveBlobs == uint32(wantBlobs) {
 			for idx := range wantBlobs {

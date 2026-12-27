@@ -358,10 +358,38 @@ func TestBlobArchiveStoreCheckRemovesOnlyTheMismatchBeforeTheFirstSegment(t *tes
 	require.EqualValues(t, 1, count)
 }
 
+func TestBlobArchiveStoreCheckSkipsPrunedSlotsBelowTheMinimum(t *testing.T) {
+	const minSlot = 8_649_998
+	f := newFillFixture(t)
+	f.addBlock(8_630_100, 1)
+	f.storeValid(f.addBlock(minSlot, 1))
+	f.addBlock(minSlot+1, 1)
+	f.addBlock(8_650_000, 1)
+
+	b := &BlobArchiveStoreCheck{}
+	cmd := b.command()
+	cmd.Action = func(_ context.Context, c *cli.Command) error { return b.fromCmd(c) }
+	require.NoError(t, cmd.Run(t.Context(), []string{"capcli", "--datadir", t.TempDir(), "--from-slot", "8650000", "--min-slot", "8649998"}))
+	segments := []*snapshotsync.VisibleSegment{{Range: snapshotsync.NewRange(8_650_000, 8_660_000)}}
+	ranges := b.storeCheckRanges(&clparams.MainnetBeaconConfig, segments)
+
+	tx, err := f.db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, ranges, false)
+	require.NoError(t, err)
+	require.Zero(t, unresolved)
+	require.EqualValues(t, 1, mismatched)
+	require.Equal(t, blobSlotRanges{{minSlot, minSlot + 1}}, ranges)
+}
+
 func TestStoreCheckFloorIsTheFrozenBlobFrontier(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	deneb := cfg.DenebForkEpoch * cfg.SlotsPerEpoch
 	segments := []*snapshotsync.VisibleSegment{{Range: snapshotsync.NewRange(deneb, deneb+1000)}}
-	require.Equal(t, deneb, storeCheckRanges(cfg, nil, deneb+1000)[0].first)
-	require.Equal(t, deneb+1000, storeCheckRanges(cfg, segments, deneb+1000)[0].first)
+	b := BlobArchiveStoreCheck{FromSlot: deneb + 1000}
+	require.Equal(t, deneb, b.storeCheckRanges(cfg, nil)[0].first)
+	require.Equal(t, deneb+1000, b.storeCheckRanges(cfg, segments)[0].first)
+	b.MinSlot = deneb - 1
+	require.Equal(t, deneb, b.storeCheckRanges(cfg, nil)[0].first)
 }

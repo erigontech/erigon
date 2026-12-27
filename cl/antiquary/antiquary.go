@@ -635,9 +635,7 @@ func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig
 	from = max(frozenBlobs, deneb/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
 	checkFrom = from
 	if frozenBlobs == 0 && archiveFromSlot > 0 {
-		if archiveFromSlot > deneb {
-			from = snaptype.RoundUpToCaplinMergeLimit(archiveFromSlot)
-		}
+		from = snaptype.FirstBlobSegmentStart(deneb, archiveFromSlot)
 		checkFrom = floor
 	}
 	if frozenBlocks < from+snaptype.CaplinMergeLimit {
