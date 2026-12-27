@@ -36,6 +36,7 @@ const (
 )
 
 func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
+	start := c.now()
 	req := &cltypes.BeaconBlocksByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
 		return replyInvalidRequestOnDecodeErr(s, err)
@@ -61,7 +62,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
 	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
-	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks; slot++ {
+	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
@@ -79,10 +80,10 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 
-		if _, err := s.Write([]byte{0}); err != nil {
-			return err
+		if c.responseBudgetSpent(start, written) {
+			break
 		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		// obtain block and write
@@ -96,6 +97,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
+	start := c.now()
 	// BeaconBlocksByRoot v2 keeps the original request limit until Deneb activates.
 	maxRoots := c.beaconConfig.MaxRequestBlocks
 	if c.ethClock.GetCurrentEpoch() >= c.beaconConfig.DenebForkEpoch {
@@ -125,7 +127,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	// Only successfully written blocks count toward the response limit; missing or
 	// duplicate roots must not prevent later known blocks from being served.
 	written := 0
-	for i := 0; i < req.Length() && written < MaxRequestsBlocks; i++ {
+	for i := 0; i < req.Length() && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); i++ {
 		blockRoot := req.Get(i)
 		if _, ok := seen[blockRoot]; ok {
 			continue
@@ -153,11 +155,10 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 			return err
 		}
 
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
+		if c.responseBudgetSpent(start, written) {
+			break
 		}
-
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {

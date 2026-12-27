@@ -44,6 +44,7 @@ type testEnvelopeRebuilder struct {
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	prepared  map[*envelope_history.PreparedRebuild]common.Hash
 	rejected  map[common.Hash]struct{}
+	onPrepare func()
 	onRebuild func()
 	err       error
 	called    []common.Hash
@@ -88,8 +89,9 @@ func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
 	}
 	return s.response.Write(p)
 }
-func (s *envelopeHandlerStream) Conn() network.Conn    { return s.conn }
-func (s *envelopeHandlerStream) Protocol() protocol.ID { return s.protocol }
+func (s *envelopeHandlerStream) Conn() network.Conn               { return s.conn }
+func (s *envelopeHandlerStream) Protocol() protocol.ID            { return s.protocol }
+func (s *envelopeHandlerStream) SetWriteDeadline(time.Time) error { return nil }
 
 func (r *testEnvelopeRebuilder) Prepare(_ context.Context, _ kv.Tx, _ uint64, blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
 	return r.prepare(blockRoot)
@@ -100,6 +102,9 @@ func (r *testEnvelopeRebuilder) PrepareFromBlocks(_ kv.Tx, _ uint64, blockRoot c
 }
 
 func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
+	if r.onPrepare != nil {
+		r.onPrepare()
+	}
 	if _, rejected := r.rejected[blockRoot]; rejected {
 		return nil, nil
 	}

@@ -305,10 +305,7 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
 
 	// Check blob data availability independently via PeerDAS.
-	// blob_data_available is true when the envelope exists AND either:
-	// (a) the block has no blob commitments (trivially available), or
-	// (b) all local custody columns are present per PeerDAS.
-	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(slot, headRoot)
+	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(headRoot)
 
 	return newBeaconResponse(&cltypes.PayloadAttestationData{
 		BeaconBlockRoot:   headRoot,

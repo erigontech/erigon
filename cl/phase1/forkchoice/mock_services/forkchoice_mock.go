@@ -930,7 +930,7 @@ func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cl
 	return f.Envelopes[blockRoot], nil
 }
 
-func (f *ForkChoiceStorageMock) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
+func (f *ForkChoiceStorageMock) IsBlobDataAvailable(blockRoot common.Hash) bool {
 	return true
 }
 
