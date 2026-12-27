@@ -88,8 +88,9 @@ func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
 	}
 	return s.response.Write(p)
 }
-func (s *envelopeHandlerStream) Conn() network.Conn    { return s.conn }
-func (s *envelopeHandlerStream) Protocol() protocol.ID { return s.protocol }
+func (s *envelopeHandlerStream) Conn() network.Conn               { return s.conn }
+func (s *envelopeHandlerStream) Protocol() protocol.ID            { return s.protocol }
+func (s *envelopeHandlerStream) SetWriteDeadline(time.Time) error { return nil }
 
 func (r *testEnvelopeRebuilder) Prepare(_ context.Context, _ kv.Tx, _ uint64, blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
 	return r.prepare(blockRoot)
