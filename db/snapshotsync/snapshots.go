@@ -1920,6 +1920,11 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 
 	v := s.View()
 	defer v.Close()
+	return v.RetireFilesBelow(typ, blockTo, nil, onDelete)
+}
+
+func (v *View) RetireFilesBelow(typ snaptype.Type, blockTo uint64, published *snapcfg.Preverified, onDelete func([]string) error) (bool, error) {
+	s := v.s
 	segs := v.Segments(typ)
 
 	wouldRetireEveryFile := len(segs) > 0 && blockTo > segs[len(segs)-1].To()
@@ -1928,12 +1933,20 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	}
 
 	var names, paths []string
+	kept := 0
 	for _, sn := range segs {
 		if sn.To() >= blockTo {
 			continue
 		}
+		if published != nil && (kept > 0 || !published.Items.Contains(sn.src.FileName())) {
+			kept++
+			continue
+		}
 		names = append(names, sn.src.FileName())
 		paths = append(paths, sn.src.FilePaths(s.dir)...)
+	}
+	if kept > 0 {
+		s.logger.Debug("Keeping snapshots from the first unpublished segment", "kept", kept, "type", typ.Name())
 	}
 	if len(names) == 0 {
 		return false, nil

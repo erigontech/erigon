@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -399,6 +400,10 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 	const end = uint64(4 * limit)
 	beaconCfg := clparams.MainnetBeaconConfig
 	beaconCfg.DenebForkEpoch = 0
+	freeze := ethconfig.BlocksFreezing{ChainName: "mainnet"}
+	previous := append([]byte{}, snapcfg.GetToml(freeze.ChainName)...)
+	original, _ := snapcfg.KnownCfg(freeze.ChainName)
+	t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(freeze.ChainName, previous, original.Local)) })
 	for _, tc := range []struct {
 		name      string
 		head      uint64
@@ -406,14 +411,22 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		sidecars  clparams.CaplinFloor
 		disabled  bool
 		unopened  bool
+		published []uint64
 		wantFloor uint64
 		wantFirst uint64
+		wantKept  int
 	}{
-		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantFirst: 2 * limit},
-		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantFirst: 2 * limit},
+		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantKept: 2},
+		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantKept: 2},
+		{name: "minimal with no published segments", head: 166_080, stored: true, wantFloor: 35_008, wantKept: 3},
+		{name: "minimal with two published segments", head: 166_080, stored: true, published: []uint64{0, limit}, wantFloor: 35_008, wantFirst: 2 * limit, wantKept: 1},
+		{name: "minimal with only the second segment published", head: 166_080, stored: true, published: []uint64{limit}, wantFloor: 35_008, wantKept: 3},
+		{name: "minimal on restart with published segments", head: 160_000, stored: true, unopened: true, published: []uint64{0, limit}, wantFloor: 28_928, wantFirst: 2 * limit},
 		{name: "minimal without a stored regime", head: 160_000, wantFloor: 28_928},
-		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantFirst: limit},
-		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantFirst: 3 * limit},
+		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantKept: 1},
+		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantKept: 3},
+		{name: "distance at a published segment end", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, published: []uint64{0}, wantFloor: 10_000, wantFirst: limit},
+		{name: "distance past published tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, published: []uint64{0, limit, 2 * limit, 3 * limit}, wantFloor: 700_000, wantFirst: 3 * limit},
 		{name: "distance without a stored regime", head: 1_000_000, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000},
 		{name: "keep-all", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true}},
 		{name: "blobs-no-pruning", head: 160_000, stored: true, disabled: true},
@@ -426,8 +439,17 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 			for from := uint64(0); from < end; from += limit {
 				writePruningBlobSegment(t, dirs, snaptype.BlobSidecars.FileInfo(dirs.Snap, from, from+limit), blobSlot)
 			}
-			freeze := ethconfig.BlocksFreezing{ChainName: "mainnet"}
-			sn := freezeblocks.NewCaplinSnapshots(freeze, &beaconCfg, dirs, log.New())
+			var toml string
+			for _, from := range tc.published {
+				toml += strconv.Quote(snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+limit)) + " = \"aa\"\n"
+			}
+			require.NoError(t, snapcfg.SetToml(freeze.ChainName, []byte(toml), false))
+			published, _ := snapcfg.KnownCfg(freeze.ChainName)
+			require.Len(t, published.Preverified.Items, len(tc.published))
+			handler := &pruningLogHandler{}
+			logger := log.New()
+			logger.SetHandler(handler)
+			sn := freezeblocks.NewCaplinSnapshots(freeze, &beaconCfg, dirs, logger)
 			t.Cleanup(sn.Close)
 			if !tc.unopened {
 				require.NoError(t, sn.OpenFolder())
@@ -466,6 +488,16 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 					require.FileExists(t, idx)
 				}
 			}
+			logged := false
+			for _, record := range handler.records {
+				if record.Msg == "Keeping snapshots from the first unpublished segment" {
+					require.False(t, logged)
+					require.Equal(t, log.LvlDebug, record.Lvl)
+					require.Equal(t, []any{"kept", tc.wantKept, "type", snaptype.BlobSidecars.Name()}, record.Ctx)
+					logged = true
+				}
+			}
+			require.Equal(t, tc.wantKept > 0, logged)
 			require.Equal(t, end, sn.FrozenBlobs())
 			sn.Close()
 

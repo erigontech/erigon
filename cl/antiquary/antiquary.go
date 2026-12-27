@@ -570,7 +570,7 @@ const blobSnapshotsOpenRetryInterval = 10 * time.Minute
 
 // RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor
 // and stops seeding them.
-func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
+func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64, publishedOnly bool) error {
 	if s == nil || s.sn == nil {
 		return nil
 	}
@@ -588,7 +588,7 @@ func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
 	if s.downloader != nil {
 		onDelete = func(paths []string) error { return s.downloader.Delete(s.ctx, paths) }
 	}
-	_, err := s.sn.RetireBlobsBelow(floor, onDelete)
+	_, err := s.sn.RetireBlobsBelow(floor, publishedOnly, onDelete)
 	return err
 }
 
