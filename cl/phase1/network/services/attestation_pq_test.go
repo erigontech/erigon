@@ -226,6 +226,7 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 			attester := f.committee[1]
 			sig := f.sign(t, attester, f.signingRoot(t, &data, f.cfg.DomainBeaconAttester))
 			service, _ := f.attestationServiceWith(t, store)
+			service.enableFastConfirmation = fastConfirmation
 			subnet := uint64(0)
 
 			store.OnTick(2 * f.cfg.SecondsPerSlot * 1000)
