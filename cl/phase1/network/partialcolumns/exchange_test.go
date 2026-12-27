@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -148,12 +147,7 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 		}
 		return nil
 	}
-	node.ext = &partialmessages.PartialMessagesExtension[*peerState]{
-		Logger:             slog.New(slog.DiscardHandler),
-		OnIncomingRPC:      node.onIncomingRPC,
-		OnEmitGossip:       node.onEmitGossip,
-		GroupTTLByHeatbeat: 34,
-	}
+	node.ext = node.extension()
 	require.NoError(n.t, node.ext.Init(node))
 	node.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) (err error) {
 		if !node.run(func() { err = node.ext.PublishPartial(topic, groupID, actions) }) {
@@ -241,6 +235,7 @@ func (n *testNode) SendRPC(to peer.ID, rpc *pb.PartialMessagesExtension, _ bool)
 	tracer := sendTracer{n.exchange}
 	traced := &pubsub.RPC{RPC: pb.RPC{Partial: rpc}}
 	if n.full {
+		tracer.SendRPC(&pubsub.RPC{}, to) // the control messages of the RPC still fit
 		tracer.DropRPC(traced, to)
 		return
 	}
@@ -525,6 +520,42 @@ func TestExchangeKeepsRequestFromBeforeStreamOpens(t *testing.T) {
 	})
 }
 
+func TestExchangeSendsCellsAgainAfterPeerDroppedBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a, b := n.add("a", 1), n.add("b", 1)
+		n.connect(a, b)
+		require.NoError(t, a.addBlock(testRoot))
+		require.NoError(t, b.addBlock(testRoot))
+		require.NoError(t, b.assembler.addCells("x", testRoot, []das.PartialCell{testCell(1, 0)}))
+		synctest.Wait()
+		require.Equal(t, []string{"b>a 1:[0]"}, n.sent)
+		// Other blocks took its place.
+		delete(b.blocks, testRoot)
+		delete(b.assembler.blocks, testRoot)
+		require.NoError(t, b.addBlock(testRoot))
+		require.NoError(t, a.addColumn(testColumn(1)))
+		wait(resendAfter)
+		require.Equal(t, []uint64{1}, b.completed)
+	})
+}
+
+func TestExchangeKeepsRequestUntilImport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a := n.add("a", 1)
+		a.openStream("b")
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3), bits(3, 0, 1, 2)), nil))
+		slot := time.Duration(a.config.beacon.SecondsPerSlot) * time.Second
+		for range 2 * slot / a.config.heartbeatInterval {
+			a.run(a.ext.Heartbeat)
+		}
+		require.NoError(t, a.addColumn(testColumn(1)))
+		synctest.Wait()
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
+	})
+}
+
 func TestExchangeTellsNewMeshPeers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
@@ -622,6 +653,15 @@ func TestExchangeIgnoresCellsWhenServiceDoes(t *testing.T) {
 	})
 }
 
+func TestExchangeRejectsCopyThatDiffersOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1)
+		require.NoError(t, a.addColumn(testColumn(1)))
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, badCell(1, 0))))
+		require.Equal(t, []string{"b 1 invalid"}, a.feedback)
+	})
+}
+
 func TestExchangeTakesUnrequestedCells(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1)
@@ -662,6 +702,11 @@ func TestExchangeLimitsQueue(t *testing.T) {
 		require.Zero(t, x.queuedBytes)
 		require.Empty(t, x.queuedMessages)
 		require.Empty(t, x.received)
+
+		for range maxQueuedFeedback + 1 {
+			x.addFeedback("", "a", pubsub.PeerFeedbackInvalidMessage)
+		}
+		require.Len(t, x.feedback, maxQueuedFeedback)
 	})
 }
 
@@ -672,7 +717,10 @@ func TestExchangeForgetsOldBlocks(t *testing.T) {
 		require.NoError(t, a.addColumn(testColumn(1)))
 		wait(2 * refreshInterval)
 		require.Len(t, a.blocks, 1)
-		n.slot.Add(2)
+		n.slot.Add(1)
+		wait(refreshInterval)
+		require.Len(t, a.blocks, 1, "peers still request columns of the previous slot")
+		n.slot.Add(1)
 		wait(refreshInterval)
 		require.Empty(t, a.blocks)
 		require.Empty(t, a.dirty)
@@ -750,10 +798,8 @@ func TestPeerStateUpdate(t *testing.T) {
 	p := &peerState{}
 	p.update(bits(3, 0), bits(3, 1, 2), now)
 	p.update(bits(3, 1), bits(3, 2), now)
-	require.Equal(t, bits(3, 0, 1), p.available, "cells stay available")
-	require.Equal(t, bits(3, 2), p.requests, "a request can be withdrawn")
-	p.update(bits(4, 3), bits(4), now)
-	require.Equal(t, bits(4, 3), p.available, "another length replaces the metadata")
+	require.Equal(t, bits(3, 1), p.available)
+	require.Equal(t, bits(3, 2), p.requests)
 }
 
 func TestPeerStateResends(t *testing.T) {
@@ -783,7 +829,7 @@ func TestPeerStateResends(t *testing.T) {
 		p.delivered(have, bits(3, 0), now)
 		require.Zero(t, p.wantedCells(column).Count(), "only after the peer requests it again")
 		now = now.Add(resendAfter)
-		p.update(bits(3, 2), all, now)
+		p.update(bits(3, 1, 2), all, now)
 	}
 	require.Zero(t, p.wantedCells(column).Count())
 }
@@ -847,8 +893,10 @@ func TestMaxSizes(t *testing.T) {
 		metadata, err := encodeMetadata(clparams.GloasVersion, column.have())
 		require.NoError(t, err)
 		require.Len(t, metadata, maxMetadataSize(blobs))
-		_, _, err = decodeMetadata(metadata, uint64(blobs))
+		available, requests, err := decodeMetadata(metadata, uint64(blobs))
 		require.NoError(t, err)
+		require.Equal(t, column.have(), available)
+		require.EqualValues(t, blobs, requests.Count(), "Lighthouse expects that a request is never withdrawn")
 		_, _, err = decodeMetadata(append(metadata, 0), uint64(blobs))
 		require.ErrorContains(t, err, "at most")
 	}

@@ -56,8 +56,9 @@ type sentCell struct {
 type peerState struct {
 	stream *outboundStream // nil while the node cannot send to the peer
 
-	available   bitfield.Bitlist // the cells that the peer said it has
-	requests    bitfield.Bitlist // from its last message
+	// From its last metadata.
+	available   bitfield.Bitlist
+	requests    bitfield.Bitlist
 	requestedAt time.Time
 
 	sent []sentCell // one for each blob, or nil before the first cell
@@ -67,12 +68,9 @@ type peerState struct {
 	repeats int
 }
 
-// update takes new metadata of the peer. A peer keeps its available cells, unless the number of blobs changes: then
-// one of the two messages was wrong.
+// update takes new metadata of the peer. It replaces the old one, because a peer that dropped the block and added it again
+// needs its old cells too.
 func (p *peerState) update(available, requests bitfield.Bitlist, now time.Time) {
-	if p.available.Len() == available.Len() {
-		available, _ = available.Or(p.available)
-	}
 	p.available, p.requests, p.requestedAt = available, requests, now
 }
 

@@ -171,15 +171,16 @@ func maxSidecarSize(blobs int) int {
 
 // pubsubOptions returns the options that the pubsub given to start must have.
 func (x *exchange) pubsubOptions() []pubsub.Option {
+	return []pubsub.Option{pubsub.WithRawTracer(sendTracer{x}), pubsub.WithPartialMessagesExtension(x.extension())}
+}
+
+func (x *exchange) extension() *partialmessages.PartialMessagesExtension[*peerState] {
 	slot := time.Duration(x.config.beacon.SecondsPerSlot) * time.Second
-	return []pubsub.Option{
-		pubsub.WithRawTracer(sendTracer{x}),
-		pubsub.WithPartialMessagesExtension(&partialmessages.PartialMessagesExtension[*peerState]{
-			Logger:             slog.New(slog.DiscardHandler),
-			OnIncomingRPC:      x.onIncomingRPC,
-			OnEmitGossip:       x.onEmitGossip,
-			GroupTTLByHeatbeat: int(2 * slot / x.config.heartbeatInterval),
-		}),
+	return &partialmessages.PartialMessagesExtension[*peerState]{
+		Logger:             slog.New(slog.DiscardHandler),
+		OnIncomingRPC:      x.onIncomingRPC,
+		OnEmitGossip:       x.onEmitGossip,
+		GroupTTLByHeatbeat: int(2 * slot / x.config.heartbeatInterval),
 	}
 }
 
@@ -414,7 +415,7 @@ func (x *exchange) addFeedback(topic string, from peer.ID, kind pubsub.PeerFeedb
 func (x *exchange) markColumn(ref columnRef) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if b, ok := x.blocks[ref.root]; ok && slices.Contains(b.needed, ref.column) {
+	if _, ok := x.blocks[ref.root]; ok {
 		x.dirty[ref] = struct{}{}
 		x.wakePublisher()
 	}
@@ -516,8 +517,9 @@ func (x *exchange) publish(ref columnRef) error {
 					// Always with the metadata: Lighthouse can drop cells of a peer whose metadata it does not know.
 					message, ok := encoded[string(cells)]
 					if !ok {
-						message, action.Err = column.encodeCells(cells)
-						encoded[string(cells)] = message
+						if message, action.Err = column.encodeCells(cells); action.Err == nil {
+							encoded[string(cells)] = message
+						}
 					}
 					action.EncodedPartialMessage = message
 				case !p.needsMetadata(column, have, time.Now()):
