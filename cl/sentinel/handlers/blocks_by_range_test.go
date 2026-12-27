@@ -378,6 +378,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
 		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
 		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
+		{name: "no block before the first one from genesis", genesisIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", start: 1, count: 5, wantUnavailable: true},
 	} {
@@ -387,7 +388,10 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			writeLinkedBlocks(t, store, db, tc.blockSlots...)
 			if tc.genesisIndexed {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0)
+					if err := beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0); err != nil {
+						return err
+					}
+					return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{0x99})
 				}))
 			}
 			for _, slot := range tc.missingBodies {
