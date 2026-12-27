@@ -241,7 +241,7 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	disk := &forkGraphDisk{}
 	root := common.Hash{1}
 	markFailed := func() { disk.markFailedTransition(root, 1) }
-	clearFailed := func() { disk.clearFailedTransition(root) }
+	clearFailed := func() { disk.clearFailedTransition(root, 1) }
 	withVerdict := func(update func()) {
 		var wg sync.WaitGroup
 		wg.Go(update)

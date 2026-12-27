@@ -666,23 +666,14 @@ func (f *forkGraphDisk) markFailedTransition(blockRoot common.Hash, slot uint64)
 	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true, payloadInvalidated: f.payloadInvalidated(blockRoot)})
 }
 
-func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash) {
+func (f *forkGraphDisk) clearFailedTransition(blockRoot common.Hash, slot uint64) {
 	f.badBlocksMu.Lock()
 	defer f.badBlocksMu.Unlock()
-	value, ok := f.badBlocks.Load(blockRoot)
-	if !ok {
-		return
-	}
-	bad := value.(badBlock)
-	if !bad.failedTransition {
-		return
-	}
-	if !bad.payloadInvalidated {
+	if f.payloadInvalidated(blockRoot) {
+		f.badBlocks.Store(blockRoot, badBlock{slot: slot, payloadInvalidated: true})
+	} else {
 		f.badBlocks.Delete(blockRoot)
-		return
 	}
-	bad.failedTransition = false
-	f.badBlocks.Store(blockRoot, bad)
 }
 
 func (f *forkGraphDisk) payloadInvalidated(blockRoot common.Hash) bool {
