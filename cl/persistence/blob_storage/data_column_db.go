@@ -3,7 +3,6 @@ package blob_storage
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +48,8 @@ type DataColumnStorage interface {
 
 type dataColumnStorageImpl struct {
 	bucketStore
-	slotLocks
+	rootsMu            sync.Mutex
+	roots              map[common.Hash]*columnRootLock
 	beaconChainConfig  *clparams.BeaconChainConfig
 	emitters           *beaconevents.EventEmitter
 	bitmaps            *columnBitmaps
@@ -64,15 +64,39 @@ func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConf
 		bitmaps:           newColumnBitmaps(maxColumnBitmaps),
 	}
 	impl.bucketStore.init(fs)
-	impl.slotLocks.initLocks()
+	impl.roots = make(map[common.Hash]*columnRootLock)
 	return impl
 }
 
-// forRoot stripes by block root, not slot: a root's files are named by its bucket and root
-// alone, so callers passing different slots of one bucket must still serialize, or a scan
-// could seed a bitmap around a write or remove of the same root.
-func (s *dataColumnStorageImpl) forRoot(root common.Hash) *sync.RWMutex {
-	return &s.locks[binary.LittleEndian.Uint64(root[:8])%rwLocksCount]
+// Keep one lock per active block root. Callers can use different slots for
+// the same files, and unrelated roots must not wait behind pack I/O.
+type columnRootLock struct {
+	mu   sync.RWMutex
+	refs int
+}
+
+// Count waiters before they block. Hold rootsMu only for the lookup and
+// bookkeeping, never while waiting for the root lock.
+func (s *dataColumnStorageImpl) retainRoot(root common.Hash) *sync.RWMutex {
+	s.rootsMu.Lock()
+	defer s.rootsMu.Unlock()
+	l := s.roots[root]
+	if l == nil {
+		l = new(columnRootLock)
+		s.roots[root] = l
+	}
+	l.refs++
+	return &l.mu
+}
+
+func (s *dataColumnStorageImpl) releaseRoot(root common.Hash) {
+	s.rootsMu.Lock()
+	defer s.rootsMu.Unlock()
+	l := s.roots[root]
+	l.refs--
+	if l.refs == 0 {
+		delete(s.roots, root)
+	}
 }
 
 func (s *dataColumnStorageImpl) columnKey(slot uint64, root common.Hash) columnKey {
@@ -135,7 +159,8 @@ func (s *dataColumnStorageImpl) WriteColumnSidecarsBatch(ctx context.Context, bl
 
 func (s *dataColumnStorageImpl) writeColumns(blockRoot common.Hash, slot uint64, entries []batchEntry, sidecars []*cltypes.DataColumnSidecar, sendEvent bool) error {
 	created, err := func() ([]int, error) {
-		lock := s.forRoot(blockRoot)
+		lock := s.retainRoot(blockRoot)
+		defer s.releaseRoot(blockRoot)
 		lock.Lock()
 		defer lock.Unlock()
 		if !s.startWrite(slot) {
@@ -351,7 +376,8 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 	if len(columnIndices) == 0 {
 		return nil
 	}
-	lock := s.forRoot(blockRoot)
+	lock := s.retainRoot(blockRoot)
+	defer s.releaseRoot(blockRoot)
 	lock.Lock()
 	defer lock.Unlock()
 	deleted := false
@@ -436,7 +462,8 @@ func (s *dataColumnStorageImpl) WriteStream(w io.Writer, slot uint64, blockRoot 
 
 // GetSavedColumnIndex returns the list of saved column indices for the given slot and block root.
 func (s *dataColumnStorageImpl) GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error) {
-	lock := s.forRoot(blockRoot)
+	lock := s.retainRoot(blockRoot)
+	defer s.releaseRoot(blockRoot)
 	lock.RLock()
 	defer lock.RUnlock()
 	key := s.columnKey(slot, blockRoot)

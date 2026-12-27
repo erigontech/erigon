@@ -284,3 +284,36 @@ func TestEarliestStoredSlotDuringCompaction(t *testing.T) {
 	requireAllReadable(t, s, slot, root, 0, 1)
 	requireEarliest(t, s, slot)
 }
+
+// The two roots collide in the old 64-stripe lock table. An unrelated
+// block must still make progress while a finalized pack is syncing.
+func TestCompactionDoesNotBlockAnotherRoot(t *testing.T) {
+	const slot = 35123
+	root, live := common.Hash{2}, common.Hash{66}
+	fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(slot, root))
+	s := implOf(newBatchHarness(t, fs))
+	ctx := t.Context()
+	writeLoose(t, s, root, slot)
+	require.NoError(t, s.WriteColumnSidecars(ctx, root, 1, createTestDataColumnSidecar(slot, 1)))
+	writeLoose(t, s, live, slot+96)
+
+	fs.armed.Store(true)
+	defer fs.let()
+	packed := make(chan error, 1)
+	go func() { packed <- s.compactColumns(ctx, slot, root) }()
+	fs.waitForRename(t)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.GetSavedColumnIndex(ctx, slot+96, live)
+		if err == nil {
+			err = s.WriteColumnSidecars(ctx, live, 1, createTestDataColumnSidecar(slot+96, 1))
+		}
+		done <- err
+	}()
+	require.NoError(t, waitForResult(t, done))
+	requireAllReadable(t, s, slot+96, live, 0, 1)
+	fs.let()
+	require.NoError(t, waitForResult(t, packed))
+	requireAllReadable(t, s, slot, root, 0, 1)
+}
