@@ -260,3 +260,23 @@ func TestSweep_SurfacesMembersWhosePrimaryIsGone(t *testing.T) {
 		d.OrphanedSetMembers(),
 		"accessors left without their primary were not reported")
 }
+
+// The sweep reports that a file is gone; it is not a producer and promises no
+// rebuild. Claiming the name here leaves it owned by a producer that never
+// runs, and nothing fetches a peer's copy of a name a producer owns.
+func TestSweep_DroppingAGoneFileClaimsNoRebuild(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.seg")
+	require.NoError(t, os.WriteFile(path, []byte{}, 0o644))
+
+	inv := snapshot.NewInventory()
+	d := &Driver{Inv: inv, SnapDir: dir}
+	d.Sweep(context.Background(), nil)
+	require.False(t, inv.IsProducing("a.seg"), "a file on disk is not in flux")
+
+	require.NoError(t, dirutil.RemoveFile(path))
+	d.Sweep(context.Background(), nil)
+
+	require.False(t, inv.IsProducing("a.seg"),
+		"a sweep that notices an absence is not a producer: it must not claim the name")
+}

@@ -70,7 +70,7 @@ func (d *Driver) withdrawUnretained(logger log.Logger) {
 
 	withdrawn := d.Unretained(declared)
 	for _, name := range withdrawn {
-		d.Inv.RemoveFile(name)
+		d.Inv.ForgetFile(name)
 	}
 	if len(withdrawn) > 0 {
 		logger.Info("[storage-lifecycle] withdrew declared entries — retention no longer reaches their range",

@@ -370,16 +370,37 @@ func (inv *Inventory) AbandonRebuild(name string) bool {
 // scan leaves the remains alone for as long as they survive on disk. A primary
 // retires with the set built from it.
 func (inv *Inventory) RetireFile(name string) {
+	// A name the inventory never held names no set a merge consolidated, and
+	// the retirement it would start is one nothing can end: the sweep ends one
+	// through the members it rediscovers, and nothing rediscovers a file that
+	// was never there.
+	if !inv.everHeldSetOf(name) {
+		return
+	}
 	gone := inv.RemoveFile(name)
 	inv.mu.Lock()
 	for _, n := range gone {
-		s, known := inv.sets[fluxKeyOf(n)]
-		if !known || (s.state == SetAbsent && len(s.inFlux) == 0) {
-			continue
+		if s, known := inv.sets[fluxKeyOf(n)]; known {
+			s.state = SetRetiring
 		}
-		s.state = SetRetiring
 	}
 	inv.mu.Unlock()
+}
+
+// everHeldSetOf reports whether this node ever had any member of the name's
+// set. Membership is written in two places — the file entries a scan or a
+// download puts in, and the set record the atomic verbs keep — and either
+// counts. A record left behind by a set that ended holds neither.
+func (inv *Inventory) everHeldSetOf(name string) bool {
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	for _, n := range setOf(name) {
+		if inv.findByNameLocked(n) != nil {
+			return true
+		}
+	}
+	s, known := inv.sets[fluxKeyOf(name)]
+	return known && (len(s.present) > 0 || len(s.inFlux) > 0 || s.state != SetAbsent)
 }
 
 // IsRetired reports whether this file's set was consolidated away by a merge.
@@ -500,8 +521,12 @@ func (inv *Inventory) AddFile(entry *FileEntry) error {
 	return nil
 }
 
-// RemoveFile removes a file entry by name. Scans every category since the
-// caller doesn't supply a kind hint.
+// RemoveFile removes a file entry by name and claims it for a local producer:
+// the caller promises to put it back. The claim stops a peer's copy landing
+// over bytes a rebuild is writing, and somebody has to keep it — a rebuild
+// that never runs leaves the name owned by nobody and fetchable by nobody.
+// Use ForgetFile to report a file gone without promising anything. Scans every
+// category since the caller doesn't supply a kind hint.
 //
 // If a held view still references this file (refcount > 0), the entry
 // goes into pendingDeletes — held views continue to see their captured
@@ -510,9 +535,32 @@ func (inv *Inventory) AddFile(entry *FileEntry) error {
 // It returns the names that were removed.
 func (inv *Inventory) RemoveFile(name string) []string {
 	gone := setOf(name)
+	asked := fileKey(name)
 	inv.mu.Lock()
 	for _, n := range gone {
-		inv.removeOneLocked(n)
+		// The asked-for name is claimed whether or not the entry was still
+		// there, so whichever sweep noticed the absence first does not decide
+		// whether the rebuild is promised. A member that was never held stays
+		// out of a flux nothing would clear.
+		if inv.forgetOneLocked(n) || fileKey(n) == asked {
+			inv.markInFluxLocked(n)
+		}
+	}
+	inv.mu.Unlock()
+	inv.notify(ChangeSet{Files: gone})
+	return gone
+}
+
+// ForgetFile removes a file entry without claiming it. The caller is reporting
+// that the file is gone, not promising to put it back: a sweep that finds an
+// absence, a withdrawal of a range this node no longer wants, a quarantine of
+// bytes nothing may read. An existing claim is left alone, so a producer
+// part-way through a set keeps it.
+func (inv *Inventory) ForgetFile(name string) []string {
+	gone := setOf(name)
+	inv.mu.Lock()
+	for _, n := range gone {
+		inv.forgetOneLocked(n)
 	}
 	inv.mu.Unlock()
 	inv.notify(ChangeSet{Files: gone})
@@ -554,7 +602,9 @@ func (inv *Inventory) deferOrDropLocked(name string, e *FileEntry) {
 	delete(inv.timings, key)
 }
 
-func (inv *Inventory) removeOneLocked(name string) {
+// forgetOneLocked drops one entry and reports whether it was there, leaving
+// the set's flux alone: the claim is the caller's to make.
+func (inv *Inventory) forgetOneLocked(name string) bool {
 	e := inv.findByNameLocked(name)
 	present := e != nil
 	inv.deferOrDropLocked(name, e)
@@ -565,14 +615,7 @@ func (inv *Inventory) removeOneLocked(name string) {
 	for domain, entries := range inv.domains {
 		inv.domains[domain] = removeByName(entries, name)
 	}
-	// Record that the local node has removed this file with intent to
-	// rebuild. AddFile clears the mark once the file is back in the
-	// authoritative set. A name the inventory never held was not removed
-	// with intent to rebuild, so it leaves the set's flux alone and stays
-	// fetchable from a peer. See IsProducing for the read side.
-	if present {
-		inv.markInFluxLocked(name)
-	}
+	return present
 }
 
 // Drain clears every file entry from the inventory while preserving

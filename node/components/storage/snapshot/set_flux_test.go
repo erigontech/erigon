@@ -206,3 +206,52 @@ func TestInventory_AbandonRebuildIsRefusedForARetiredSet(t *testing.T) {
 		t.Errorf("AbandonRebuild(%q) = true for a set a merge consolidated away", acctKV)
 	}
 }
+
+// A removal promises a rebuild whatever the inventory happened to be holding
+// at the time. A sweep that notices the absence first drops the entry without
+// claiming it, and the removal that follows still owes the rebuild — otherwise
+// the order of the two decides whether the name is protected.
+func TestInventory_RemoveFileClaimsEvenAfterASweepDroppedTheEntry(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor)...)
+
+	inv.ForgetFile(acctKV)
+	inv.RemoveFile(acctKV)
+
+	if !inv.IsProducing(acctKV) {
+		t.Errorf("IsProducing(%q) = false; a removal claims the name whether or not the entry was still there", acctKV)
+	}
+}
+
+// Forgetting is how a caller reports a file gone without promising to put it
+// back: the entry goes, the name stays fetchable from a peer.
+func TestInventory_ForgetFileDropsTheEntryWithoutClaimingIt(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	inv.ForgetFile(acctKV)
+
+	for _, name := range members {
+		if _, ok := inv.GetByName(name); ok {
+			t.Errorf("%s survived being forgotten", name)
+		}
+		if inv.IsProducing(name) {
+			t.Errorf("IsProducing(%q) = true; forgetting a file promises no rebuild", name)
+		}
+	}
+}
+
+// A producer part-way through the set owns it. A sweep reporting one member
+// missing is seeing work in progress, and must not cancel the claim.
+func TestInventory_ForgetFileLeavesAStandingClaimAlone(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor)...)
+
+	inv.RemoveFile(acctKV)
+	inv.ForgetFile(acctKV)
+
+	if !inv.IsProducing(acctKV) {
+		t.Errorf("IsProducing(%q) = false; forgetting a file must not retract another caller's claim", acctKV)
+	}
+}

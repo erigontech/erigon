@@ -658,7 +658,7 @@ func (p *Provider) Initialize(deps Deps) error {
 					switch action {
 					case seedForget:
 						p.logger.Debug("[snapshots] inventory entry missing on disk; removing", "name", e.Name)
-						inv.RemoveFile(e.Name)
+						inv.ForgetFile(e.Name)
 					case seedQueue:
 						if e.State == snapshot.LifecycleAdvertisable {
 							p.logger.Warn("[snapshots] advertised file has no metainfo; re-seeding", "name", relPath)

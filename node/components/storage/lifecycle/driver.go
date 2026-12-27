@@ -543,7 +543,7 @@ func (d *Driver) removeGoneFiles(logger log.Logger) {
 	d.mu.Unlock()
 
 	for _, name := range gone {
-		d.Inv.RemoveFile(name)
+		d.Inv.ForgetFile(name)
 	}
 	if len(gone) > 0 {
 		logger.Info("[storage-lifecycle] dropped inventory entries — files gone from disk (merge-retired)",

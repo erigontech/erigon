@@ -649,11 +649,11 @@ func quarantineCorruptStateFileFamily(snapDir, primaryName, reason string, inv *
 	}
 
 	// The bytes are untrustworthy, so a replacement has to come from
-	// elsewhere. Removing the entry would otherwise claim the name for a local
-	// producer this path never starts, and nothing fetches a peer's copy of a
-	// name a producer owns.
+	// elsewhere: drop the entry without claiming the name, and retract any
+	// claim an earlier removal made, since nothing local rebuilds these bytes
+	// and nothing fetches a peer's copy of a name a producer owns.
 	if inv != nil {
-		inv.RemoveFile(primaryName)
+		inv.ForgetFile(primaryName)
 		inv.AbandonRebuild(primaryName)
 	}
 }

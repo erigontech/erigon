@@ -431,10 +431,11 @@ func TestProvider_FinalizeUnwind_RetractsAClaimAnotherSweepRecorded(t *testing.T
 	}))
 
 	// The sweeper gets there first: the file is gone from disk, so it drops the
-	// entry and the claim is recorded against its set.
+	// entry, promising nothing. The claim is the cut's to make, and the cut
+	// must settle it whether or not the entry was still there to remove.
 	require.NoError(t, dir.RemoveFile(path))
-	inv.RemoveFile(name)
-	require.True(t, inv.IsProducing(name), "the sweep's removal claims the name")
+	inv.ForgetFile(name)
+	require.False(t, inv.IsProducing(name), "a sweep that notices an absence claims nothing")
 
 	p := &Provider{snapDir: tmpDir, Inventory: inv}
 	p.pendingTrim = &pendingTrimState{names: []string{name}, paths: []string{path}}
@@ -442,7 +443,7 @@ func TestProvider_FinalizeUnwind_RetractsAClaimAnotherSweepRecorded(t *testing.T
 	require.NoError(t, p.FinalizeUnwind())
 
 	require.False(t, inv.IsProducing(name),
-		"the cut settles the claim on a name it trimmed, whichever sweep recorded it")
+		"the cut settles the claim it made on a name it trimmed, entry still there or not")
 }
 
 // An entirely-past-boundary removal whose file a sweep already deleted still

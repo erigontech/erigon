@@ -3386,11 +3386,11 @@ var LifecycleAdvertise = Translation{
 //   - Lookup.retains, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_admitting_answer_does_not_keep_a_range, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 46bc5001858168b6; a test runs it.
+// Code hash 8912a40d723b008b; a test runs it.
 var LifecycleDriverWithdrawUnretained = Translation{
 	File:     "node/components/storage/lifecycle/withdraw.go",
 	Decl:     "Driver.withdrawUnretained",
-	Hash:     "46bc5001858168b6",
+	Hash:     "8912a40d723b008b",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_retains,
