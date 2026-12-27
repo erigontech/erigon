@@ -442,14 +442,16 @@ func TestTransientHashSpreadsOneWordKeys(t *testing.T) {
 	t.Parallel()
 	const n, buckets = 512, 1024
 	for word := range 4 {
-		seen := map[uint64]struct{}{}
-		for i := range n {
-			var k TransientKey
-			k[word] = uint64(i)
-			seen[transientHash(&k)%buckets] = struct{}{}
-		}
-		if len(seen) < n/2 {
-			t.Fatalf("keys differing in word %d fill %d of %d buckets", word, len(seen), buckets)
+		for _, shift := range []int{0, 32, 55} {
+			seen := map[uint64]struct{}{}
+			for i := range n {
+				var k TransientKey
+				k[word] = uint64(i) << shift
+				seen[transientHash(&k)%buckets] = struct{}{}
+			}
+			if len(seen) < n/2 {
+				t.Fatalf("keys differing in bits %d.. of word %d fill %d of %d buckets", shift, word, len(seen), buckets)
+			}
 		}
 	}
 }
@@ -485,6 +487,15 @@ func TestTransientStorageManySlots(t *testing.T) {
 		}
 	}
 	check(n)
+	index := state.transientStorage[addr].index
+	cells := 0
+	for _, v := range index {
+		if v != 0 {
+			cells++
+		}
+	}
+	require.Equal(t, n, cells, "the index has a cell for each slot")
+	require.LessOrEqual(t, 2*n, len(index), "the index is at most half full")
 	state.RevertToSnapshot(snap, nil)
 	check(transientScanLimit / 2)
 }
