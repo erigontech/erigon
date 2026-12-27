@@ -37,9 +37,9 @@ require (
 	github.com/dop251/goja v0.0.0-20261125210501-5e92a7e24d0c
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/elastic/go-freelru v0.16.0
-	github.com/erigontech/evmone_precompiles v0.26.0
+	github.com/erigontech/evmone_precompiles v0.26.1-0.20261224073016-642be0b66d9e
 	github.com/erigontech/fastkeccak v1.2.0
-	github.com/erigontech/mdbx-go v0.43.2
+	github.com/erigontech/mdbx-go v0.43.4
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
@@ -312,3 +312,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	mvdan.cc/gofumpt
 )
+
+replace github.com/holiman/uint256 => github.com/AskAlexSharov/uint256 v0.0.0-20261225091409-fad42c1fb9bc

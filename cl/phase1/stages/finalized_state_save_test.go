@@ -53,7 +53,7 @@ func TestWriteFinalizedStateFile_RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rootFiles)
 
-	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig)
+	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, st.GenesisValidatorsRoot())
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
@@ -73,7 +73,7 @@ func TestWriteFinalizedStateFile_RestoresGloasStateRoot(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 
 	require.NoError(t, writeFinalizedStateFile(dirs, st))
-	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 	require.NoError(t, err)
 	require.Equal(t, authoritativeRoot, got.PeekPreviousStateRoot())
 	gotBlockRoot, err := got.BlockRoot()
@@ -107,7 +107,7 @@ func TestReadFinalizedGloasStateRejectsCorruptRootRecord(t *testing.T) {
 	record[0] ^= 1
 	require.NoError(t, os.WriteFile(rootPath, record, 0o644))
 
-	_, err = checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+	_, err = checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 	require.ErrorContains(t, err, "invalid finalized state root checksum")
 }
 
@@ -130,7 +130,7 @@ func TestReadFinalizedStateRejectsRootRecordFromDifferentState(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dirsA.CaplinLatest, checkpoint_sync.FinalizedStateRootFileName(encodedA)), recordB, 0o644))
 
-	_, err = checkpoint_sync.ReadLocalFinalizedState(dirsA, beaconCfg)
+	_, err = checkpoint_sync.ReadLocalFinalizedState(dirsA, beaconCfg, stateA.GenesisValidatorsRoot())
 	require.ErrorContains(t, err, "invalid finalized state root checksum")
 }
 
@@ -165,7 +165,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 
 		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 
-		got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+		got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 		require.NoError(t, err)
 		wantRoot, err := st.HashSSZ()
 		require.NoError(t, err)
@@ -184,7 +184,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		onCadence := beaconCfg.SlotsPerEpoch * 5
 		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, onCadence, &savedRoot)
 
-		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 		require.NoError(t, err)
 	})
 
@@ -198,7 +198,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 		offCadence := beaconCfg.SlotsPerEpoch*5 + 1
 		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, offCadence, &savedRoot)
 
-		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 		require.Error(t, err)
 	})
 
@@ -210,7 +210,7 @@ func TestSaveFinalizedStateOnDisk(t *testing.T) {
 
 		saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 
-		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+		_, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, st.GenesisValidatorsRoot())
 		require.Error(t, err)
 	})
 }
@@ -219,9 +219,9 @@ func finalizedStateFilePath(dirs datadir.Dirs) string {
 	return filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 }
 
-func savedFinalizedStateSlot(t *testing.T, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig) uint64 {
+func savedFinalizedStateSlot(t *testing.T, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, genesisValidatorsRoot common.Hash) uint64 {
 	t.Helper()
-	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+	got, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, genesisValidatorsRoot)
 	require.NoError(t, err)
 	return got.Slot()
 }
@@ -293,12 +293,12 @@ func TestSaveFinalizedStateSavesWhenFinalizedRootChanges(t *testing.T) {
 
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3, Root: root1}
 	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
-	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, first.GenesisValidatorsRoot()))
 	require.NoError(t, dir.RemoveFile(finalizedStateFilePath(dirs)))
 
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 4, Root: root2}
 	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
-	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, second.GenesisValidatorsRoot()))
 }
 
 func TestSaveFinalizedStateRetriesAfterWriteError(t *testing.T) {
@@ -318,7 +318,7 @@ func TestSaveFinalizedStateRetriesAfterWriteError(t *testing.T) {
 
 	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
 	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
-	require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+	require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, st.GenesisValidatorsRoot()))
 	require.Equal(t, finalizedRoot, savedRoot)
 }
 
@@ -349,7 +349,7 @@ func TestSaveFinalizedStateRetriesAfterFailedLookup(t *testing.T) {
 			fc.GetStateAtBlockRootFn = nil
 			fc.StateAtBlockRootVal[finalizedRoot] = st
 			saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
-			require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+			require.Equal(t, st.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, st.GenesisValidatorsRoot()))
 		})
 	}
 }
@@ -367,12 +367,12 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 
 	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, 1, fc.reads)
-	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+	require.Equal(t, first.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, first.GenesisValidatorsRoot()))
 	require.Equal(t, root1, savedRoot)
 
 	saveFinalizedStateOnDiskIfNeeded(fc, beaconCfg, dirs, 0, &savedRoot)
 	require.Equal(t, 2, fc.reads)
-	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
+	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg, second.GenesisValidatorsRoot()))
 	require.Equal(t, root2, savedRoot)
 }
 

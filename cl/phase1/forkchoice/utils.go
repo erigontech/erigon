@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -164,7 +165,7 @@ func (f *ForkChoiceStore) updateCheckpoints(justifiedCheckpoint, finalizedCheckp
 			Block:               finalizedCheckpoint.Root,
 			Epoch:               finalizedCheckpoint.Epoch,
 			State:               blockHeader.Root,
-			ExecutionOptimistic: false,
+			ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 		}
 		f.queueEmit(func() { f.emitters.State().SendFinalizedCheckpoint(data) })
 	}
@@ -216,6 +217,30 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		}
 		return true
 	})
+	// No block is imported on top of a fork that conflicts with finality, so a verdict for its blocks may never come.
+	if f.optimisticStore != nil {
+		ancestors := map[common.Hash]struct{}{}
+		lowestSlot := uint64(math.MaxUint64)
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			ancestors[root], lowestSlot = struct{}{}, header.Slot
+			if f.hasUnverifiedInlinePayload(root) {
+				f.unverifiedFinalized.Store(root, struct{}{})
+			}
+			root = header.ParentRoot
+		}
+		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has || header.Slot < lowestSlot || header.Slot > finalizedSlot {
+				return false
+			}
+			_, isAncestor := ancestors[root]
+			return !isAncestor
+		})
+	}
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}

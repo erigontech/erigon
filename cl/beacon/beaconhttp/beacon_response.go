@@ -47,6 +47,10 @@ func NewNoContentResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true}
 }
 
+func NewOKResponse() *BeaconResponse {
+	return &BeaconResponse{noContent: true, statusCode: http.StatusOK}
+}
+
 func NewAcceptedResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true, statusCode: http.StatusAccepted}
 }

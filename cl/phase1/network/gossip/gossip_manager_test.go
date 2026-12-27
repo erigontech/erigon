@@ -2120,6 +2120,9 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0
 	}, 5*time.Second, 10*time.Millisecond, "gossip topic never became known to all hosts")
+	require.Eventually(t, func() bool {
+		return hostA.ConnManager().IsProtected(hostC.ID(), "pubsub:"+topic)
+	}, 5*time.Second, 10*time.Millisecond, "A never grafted C into its mesh")
 
 	// B may publish before gossipsub has grafted A into its mesh, so retry
 	// with fresh payloads until A's validator has seen one.

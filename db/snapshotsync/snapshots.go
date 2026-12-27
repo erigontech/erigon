@@ -1690,8 +1690,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	}
 	idxList = slices.DeleteFunc(idxList, notOwned)
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
-	_, accessorsToRemove := findOverlaps(slices.DeleteFunc(idxList, hidden))
-	accessorsToRemove = append(accessorsToRemove, supersededIdx...)
+	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
+	accessorsToRemove := slices.Concat(coveredIdx, supersededIdx)
 
 	// Notify the seeder before deletion. Includes idx overlaps whose .seg is already gone
 	// (kill between deletes): those have no DirtySegment, so reclamation can't reach them.
@@ -1725,13 +1725,27 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
-	s.removeOrphanedIdx(supersededIdx)
-
 	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
 	// be reported as a failed merge.
 	if err := s.RemoveOwnTmpFiles(); err != nil {
 		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
 	}
+
+	entries, err := dir.ReadDir(s.dir)
+	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for covered indexes", "err", err)
+	}
+	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
+		if err != nil || idx.To < idx.From {
+			return true
+		}
+		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
+		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			matched, _ := filepath.Match(mask, e.Name())
+			return matched && filepath.Ext(e.Name()) != ".torrent"
+		})
+	})
+	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
 	return nil
 }
 
