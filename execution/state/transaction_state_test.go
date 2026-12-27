@@ -472,6 +472,9 @@ func TestTransientStorageManySlots(t *testing.T) {
 		}
 		k := key(i)
 		state.SetTransientState(addr, &k, uint256.NewInt(uint64(i+1)))
+		if index := state.transientStorage[addr].index; index != nil {
+			require.LessOrEqual(t, 2*(i+1), len(index), "the index is at most half full after %d slots", i+1)
+		}
 	}
 	check := func(set int) {
 		t.Helper()
@@ -495,7 +498,6 @@ func TestTransientStorageManySlots(t *testing.T) {
 		}
 	}
 	require.Equal(t, n, cells, "the index has a cell for each slot")
-	require.LessOrEqual(t, 2*n, len(index), "the index is at most half full")
 	state.RevertToSnapshot(snap, nil)
 	check(transientScanLimit / 2)
 }
