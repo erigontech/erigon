@@ -87,16 +87,11 @@ func addNotValidatedBlock(t *testing.T, store *ForkChoiceStore, graph *optimisti
 
 func writeBlockSlots(t *testing.T, store *ForkChoiceStore, slots map[common.Hash]uint64) {
 	t.Helper()
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	store.db = db
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+	store.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, store.db.Update(t.Context(), func(tx kv.RwTx) error {
 		for root, slot := range slots {
-			if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
-				return err
-			}
-			if err := beacon_indicies.WriteExecutionBlockHash(tx, root, common.Hash{0xe}); err != nil {
-				return err
-			}
+			require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, root, slot))
+			require.NoError(t, beacon_indicies.WriteExecutionBlockHash(tx, root, common.Hash{0xe}))
 		}
 		return nil
 	}))
@@ -294,12 +289,13 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	validate := func(block *cltypes.SignedBeaconBlock) {
 		store.OnHeadPayloadValidated(mustRoot(t, block), block.Block.Body.ExecutionPayload.BlockHash)
 	}
-	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot()}
+	belowAnchorRoot := common.Hash{0xbe}
+	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot(), belowAnchorRoot: anchor.Slot() - 1}
 	for _, block := range blocks {
 		slots[mustRoot(t, block)] = block.Block.Slot
 	}
 	writeBlockSlots(t, store, slots)
-	requireOptimistic(t, store, false, store.AnchorRoot())
+	requireOptimistic(t, store, false, store.AnchorRoot(), belowAnchorRoot)
 	verifiedRoots := importUnverifiedBlocks(t, store, blocks[:1])
 	validate(blocks[0])
 	roots := importUnverifiedBlocks(t, store, blocks[1:])
