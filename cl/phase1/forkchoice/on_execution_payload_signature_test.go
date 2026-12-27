@@ -669,6 +669,7 @@ func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
 				cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
 				cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 				cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+				cfg.GloasForkEpoch = 1
 				if selfBuild {
 					configureSelfBuildEnvelope(t, cfg, blockState, block, signed, admissionSigningKey)
 				}
@@ -840,6 +841,7 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 			require.Equal(t, 1, verified)
 			parked, _ := store.pendingEnvelopes.Peek(root)
 			require.Same(t, signed, parked)
+			require.False(t, store.pendingEnvelopeReceivedAt(signed, time.Time{}).IsZero(), "the arrival time of the signed copy is lost")
 		})
 	}
 }
@@ -890,4 +892,39 @@ func TestEnvelopeIsVerifiedOnlyToReplaceParkedCopy(t *testing.T) {
 	require.NoError(t, store.forkGraph.DumpEnvelopeOnDisk(root, signed))
 	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
 	require.Zero(t, verified, "the envelope is already persisted")
+}
+
+func TestEnvelopeStoredDuringSignatureCheckIsNotParked(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	store.pendingEnvelopes.Add(root, forged)
+	original := blsVerify
+	t.Cleanup(func() { blsVerify = original })
+	blsVerify = func([]byte, []byte, []byte) (bool, error) {
+		return true, store.forkGraph.DumpEnvelopeOnDisk(root, signed)
+	}
+
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+
+	require.True(t, store.forkGraph.HasEnvelope(root))
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, forged, parked)
+}
+
+func TestImportParksEnvelopeBeforeForkChoiceLockIsReleased(t *testing.T) {
+	store, signed, _ := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	released := false
+	store.forkGraph.(*replayingEnvelopeForkGraph).hasEnvelopeValue = func(int32) bool {
+		released = store.mu.TryRLock()
+		if released {
+			store.mu.RUnlock()
+		}
+		return false
+	}
+
+	require.ErrorIs(t, store.OnExecutionPayload(t.Context(), signed, false, false), ErrExecutionPayloadEnvelopeStateUnavailable)
+
+	require.True(t, store.pendingEnvelopes.Contains(root))
+	require.False(t, released, "a block import can take the lock before the envelope is parked")
 }
