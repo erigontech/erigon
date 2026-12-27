@@ -57,6 +57,7 @@ const (
 	kindAccessListAddSlot
 	kindTransientStorage
 	kindVouchStorage
+	kindTransientSlotsAdded
 	kindFrameApproval
 	kindFrameStateGas
 	kindFrameStorageOwner
@@ -104,6 +105,7 @@ type journal struct {
 	dirties map[accounts.Address]int // Dirty accounts and the number of changes
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
+	cuts    uint64                   // Moves on every revert and reset, which can reuse an entry index
 
 	// slotEpoch moves on every snapshot, revert and reset. A storage or transient slot already
 	// journalled in the current epoch has an entry newer than the latest snapshot, so it needs no
@@ -126,6 +128,7 @@ func (j *journal) release() {
 
 func (j *journal) Reset() {
 	j.epoch++
+	j.cuts++
 	j.slotEpoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
@@ -134,7 +137,7 @@ func (j *journal) Reset() {
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by
-// about 1.25x, so a long journal (a TSTORE loop) would copy its entries several times over.
+// about 1.25x, so a long journal (an SSTORE loop over distinct slots) would copy its entries several times over.
 // make + copy rather than slices.Grow: it doubles exactly and keeps push cheap enough that
 // the entry constructors still inline.
 func (j *journal) push(e journalEntry) {
@@ -167,6 +170,7 @@ func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	clear(j.entries[snapshot:])
 	j.entries = j.entries[:snapshot]
 	j.epoch++
+	j.cuts++
 	j.slotEpoch++
 }
 
@@ -295,13 +299,18 @@ func (j *journal) vouchStorageChange(account accounts.Address, slot int, prevalu
 	j.push(journalEntry{kind: kindVouchStorage, account: account, value: prevalue, aux: uint64(slot)})
 }
 
+// transientSlotsAdded journals the slots [aux, value[0]) of account as added; Set grows value[0].
+func (j *journal) transientSlotsAdded(account accounts.Address, firstSlot int) {
+	j.push(journalEntry{kind: kindTransientSlotsAdded, account: account, value: uint256.Int{uint64(firstSlot + 1)}, aux: uint64(firstSlot)})
+}
+
 // dirtied returns the address modified by this entry, or (NilAddress, false) for
 // entries that don't imply a dirty account. kindCreateObject and kindResetObject
 // must both stay dirty: they place a stateObject at the same address, and
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindPendingDelegation, kindTransientStorage, kindVouchStorage, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindVouchStorage, kindTransientSlotsAdded, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -433,6 +442,9 @@ func (je *journalEntry) revert(s *TransactionState) error {
 
 	case kindVouchStorage:
 		s.vouchStore.restore(je.account, int(je.aux), je.value)
+		return nil
+	case kindTransientSlotsAdded:
+		s.transientStorage.clearRange(je.account, int(je.aux), int(je.value[0]))
 		return nil
 
 	case kindRefund:

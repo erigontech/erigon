@@ -230,6 +230,7 @@ func TestTxPoolContentIncludesBlobTxs(t *testing.T) {
 	require.NotNil(blobTxn)
 	require.Equal(hexutil.Uint64(types.BlobTxType), blobTxn.Type)
 	require.Len(blobTxn.BlobVersionedHashes, 2)
+	require.Equal(sender, blobTxn.From, "the sender comes from the pool, not from the signature")
 
 	contentFrom, err := api.ContentFrom(context.Background(), sender)
 	require.NoError(err)

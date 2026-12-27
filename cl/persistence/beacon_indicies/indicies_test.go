@@ -338,6 +338,34 @@ func TestReadParentBlockRoot(t *testing.T) {
 	require.Equal(t, mockParentRoot, retrieveParentRoot)
 }
 
+func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	tx, err := db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	slots := []uint64{5, 6, 8, 10}
+	for _, slot := range slots {
+		require.NoError(t, MarkRootCanonical(tx, slot, common.Hash{byte(slot)}))
+	}
+	remaining := func() []uint64 {
+		var got []uint64
+		for _, slot := range slots {
+			root, err := ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			if root != (common.Hash{}) {
+				got = append(got, slot)
+			}
+		}
+		return got
+	}
+
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 6))
+	require.Equal(t, slots, remaining(), "adjacent slots leave no gap")
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 10))
+	require.Equal(t, []uint64{5, 10}, remaining())
+}
+
 func TestTruncateCanonicalChain(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
