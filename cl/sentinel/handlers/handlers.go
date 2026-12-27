@@ -212,7 +212,6 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			if _, _, err := c.consumeRateLimit(s, 1); err != nil {
 				return err
 			}
-			accepted.admitted = true
 			defer accepted.finish()
 			return fn(s)
 		}()
@@ -256,7 +255,6 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 type acceptedStream struct {
 	network.Stream
 	accepted time.Time
-	admitted bool
 	running  *semaphore.Weighted
 }
 
@@ -275,16 +273,7 @@ func (s *acceptedStream) Stat() network.Stats {
 func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
 	peerID := s.Conn().RemotePeer().String()
 	protocol := string(s.Protocol())
-	deadline := s.Stat().Opened.Add(maxRateLimitWait)
-	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, deadline)
-	if accepted, ok := s.(*acceptedStream); ok && accepted.admitted {
-		running, slotWait := c.rateLimiter.startRequest(c.ctx, peerID, deadline)
-		waited += slotWait
-		if running == nil {
-			return 0, waited, errTooManyRunningRequests
-		}
-		accepted.running = running
-	}
+	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, s.Stat().Opened.Add(maxRateLimitWait))
 	if waited > 0 {
 		if err := s.SetDeadline(time.Now().Add(StreamDeadline)); err != nil {
 			return 0, waited, err
@@ -295,6 +284,23 @@ func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit 
 		return 1, waited, nil
 	}
 	return cost + 1, waited, nil
+}
+
+func (c *ConsensusHandlers) startDBRequest(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
+	limit, waited, err = c.consumeRateLimit(s, cost)
+	accepted, ok := s.(*acceptedStream)
+	if err != nil || !ok {
+		return limit, waited, err
+	}
+	running, slotWait := c.rateLimiter.startRequest(c.ctx, s.Conn().RemotePeer().String(), s.Stat().Opened.Add(maxRateLimitWait))
+	if running == nil {
+		return 0, waited, errTooManyRunningRequests
+	}
+	accepted.running = running
+	if slotWait > 0 {
+		err = s.SetDeadline(time.Now().Add(StreamDeadline))
+	}
+	return limit, waited + slotWait, err
 }
 
 func (c *ConsensusHandlers) responseBudgetSpent(start time.Time, served int) bool {

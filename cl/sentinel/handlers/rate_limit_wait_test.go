@@ -469,6 +469,42 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 	}
 }
 
+func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	began := false
+	f.handlers.indiciesDB = beginHookDB{RoDB: f.handlers.indiciesDB, onBegin: func() { began = true }}
+	blobs := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	blobs.Append(&cltypes.BlobIdentifier{BlockRoot: f.roots[0]})
+	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
+	columnRoots := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](1)
+	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: columns})
+	for _, tc := range append(f.cases(),
+		slowLinkCase{"blobs by range", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
+		slowLinkCase{"blobs by root", communication.BlobSidecarByRootProtocolV1, blobs},
+		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		slowLinkCase{"columns by root", communication.DataColumnSidecarsByRootProtocolV1, columnRoots},
+	) {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f.reset(t)
+				rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
+				require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
+				running, _ := rl.startRequest(t.Context(), peerID, time.Now())
+				require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+				var wg sync.WaitGroup
+
+				stream := f.start(t, &wg, tc, "peer", 0)
+				wg.Wait()
+
+				require.Equal(t, maxRateLimitWait, stream.ended)
+				require.True(t, stream.reset)
+				require.Zero(t, stream.response.Len())
+				require.False(t, began, "no read transaction without a slot")
+			})
+		})
+	}
+}
+
 func TestStreamHandlersWaitForTokensWithoutASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	synctest.Test(t, func(t *testing.T) {
