@@ -137,6 +137,8 @@ type ForkChoiceStore struct {
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
+	boostParentRoot                common.Hash
+	boostParentCommittee           []uint32
 	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
 	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
