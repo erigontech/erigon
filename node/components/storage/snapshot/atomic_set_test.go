@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/db/snaptype"
 	snaptype2 "github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -275,14 +276,17 @@ func TestPrimaryOnDiskMatchesASecondaryAccessorToItsSeg(t *testing.T) {
 // schema no longer writes, and a secondary accessor that parses as its own
 // type — so check the whole declaration rather than the case that bit.
 func TestPrimaryOnDiskAnswersForEveryDeclaredMember(t *testing.T) {
-	primaries := make([]string, 0, len(AllDomains)+len(snaptype2.BlockSnapshotTypes))
+	primaries := make([]string, 0, len(AllDomains)+2*len(snaptype2.BlockSnapshotTypes))
 	for _, d := range AllDomains {
 		p, ok := PrimaryOf(fmt.Sprintf("domain/v1.0-%s.0-1.kv", d))
 		require.Truef(t, ok, "no primary for domain %s", d)
 		primaries = append(primaries, p)
 	}
 	for _, bt := range snaptype2.BlockSnapshotTypes {
-		primaries = append(primaries, bt.Enum().FileName(0, 1000))
+		aligned := bt.Enum().FileName(0, 1000)
+		info, _, _ := snaptype.ParseFileName("", aligned)
+		primaries = append(primaries, aligned,
+			fmt.Sprintf("%s-4100000-4152462-%s.seg", info.Version.String(), bt.Name()))
 	}
 
 	for _, primary := range primaries {
@@ -307,4 +311,19 @@ func TestPrimaryOnDiskAnswersForEveryDeclaredMember(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The block convention names thousands of blocks, so spelling a primary back
+// from the schema loses the end of a range that is not a multiple of a
+// thousand. A coordinate is read off the member, never re-spelled.
+func TestPrimaryOnDiskMatchesABlockSegAtAJaggedBoundary(t *testing.T) {
+	snapDir := t.TempDir()
+	const seg = "v1.1-4100000-4152462-headers.seg"
+	const idx = "v2.0-4100000-4152462-headers.idx"
+
+	require.False(t, PrimaryOnDisk(snapDir, idx), "nothing on disk yet")
+
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, seg), []byte("x"), 0o644))
+	require.True(t, PrimaryOnDisk(snapDir, idx),
+		"the .seg of this coordinate is on disk whatever spelling the schema would choose")
 }

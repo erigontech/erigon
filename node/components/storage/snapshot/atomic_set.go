@@ -209,14 +209,11 @@ func NewAccessorIndex(snapDir string) *AccessorIndex {
 	return ix
 }
 
-// HasPrimary reports whether the primary of the member's set is on disk. Both
-// halves of the question come from PrimaryOf and neither from the member: a
-// member names a different thing from the file it describes, so its own
-// coordinate can land in a bucket no primary fills — transactions-to-block.idx
-// parses as a type of its own — and the version prefix it carries is whatever
-// wrote it, so the spelled name asks disk about a file that may never have
-// existed. PrimaryOf names the right type and extension; the coordinate it
-// yields finds the file whatever version wrote it.
+// HasPrimary reports whether the primary of the member's set is on disk. The
+// coordinate is SetKeyOf's, read off the member and never spelled back from
+// the schema: a spelled name carries a version prefix nothing need have
+// written, and the block convention names thousands of blocks, so re-spelling
+// a range that is not a multiple of a thousand loses its end.
 //
 // Names the schema cannot resolve answer true, as PrimaryOnDisk does, and so
 // does an index with no directory behind it: the question was never askable.
@@ -224,15 +221,11 @@ func (ix *AccessorIndex) HasPrimary(member string) bool {
 	if !ix.askable {
 		return true
 	}
-	primary, ok := PrimaryOf(member)
+	key, ok := SetKeyOf(member)
 	if !ok {
 		return true
 	}
-	coord, ok := CoordinateOf(primary)
-	if !ok {
-		return true
-	}
-	return ix.primary[coord][filepath.Ext(primary)]
+	return ix.primary[key.Coordinate][key.Primary]
 }
 
 // Has reports whether every accessor the primary's set declares is on disk.
