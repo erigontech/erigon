@@ -371,7 +371,8 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &ConsensusHandlers{ctx: t.Context(), host: h, rateLimiter: newPeerRateLimiter()}
 		stream := &deadlineRecordingStream{
-			conn: &remotePeerConn{peerID: peerID},
+			conn:   &remotePeerConn{peerID: peerID},
+			opened: time.Now().Add(-maxRateLimitWait),
 			onClose: func() {
 				require.NotContains(t, c.rateLimiter.concurrency, key, "the slot must be free before the peer sees the end of the response")
 			},
@@ -386,7 +387,7 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 			return nil
 		})(stream)
 
-		require.Equal(t, 4*time.Second, servedAfter)
+		require.Equal(t, 4*time.Second, servedAfter, "the wait must start when the stream takes its slot")
 		require.Equal(t, []int{0, 0}, stream.deadlineAfterBytes, "the stream deadline must be renewed after the wait")
 		require.Zero(t, stream.written)
 		require.True(t, stream.closed)

@@ -94,7 +94,7 @@ func TestPingRateLimit(t *testing.T) {
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 1 should succeed")
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 2 should succeed")
 	start := time.Now()
-	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, start.Add(-1500*time.Millisecond))
+	setBucketTokens(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, 0.9)
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 3 should be served after a wait")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "ping 3 must wait for its token")
 }
@@ -114,19 +114,25 @@ func TestResetStreamsLeaveRoomForTheNextRequests(t *testing.T) {
 		require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server))
 	}
 
-	streams := []network.Stream{openPing(t, client, server), openPing(t, client, server)}
-	require.Eventually(t, func() bool {
-		c.rateLimiter.concurrencyMu.Lock()
-		defer c.rateLimiter.concurrencyMu.Unlock()
-		return c.rateLimiter.concurrency[key] == len(streams)
-	}, time.Second, time.Millisecond, "the streams must wait for their tokens")
-	for _, stream := range streams {
+	setBucketTokens(t, c.rateLimiter, key, 0)
+	openTwoPings := func(wantOpen int) []network.Stream {
+		streams := []network.Stream{openPing(t, client, server), openPing(t, client, server)}
+		require.Eventually(t, func() bool {
+			c.rateLimiter.concurrencyMu.Lock()
+			defer c.rateLimiter.concurrencyMu.Unlock()
+			return c.rateLimiter.concurrency[key] == wantOpen
+		}, time.Second, time.Millisecond, "%d streams must wait for their tokens", wantOpen)
+		return streams
+	}
+	for _, stream := range openTwoPings(2) {
 		require.NoError(t, stream.Reset())
 	}
 
-	setRateLimiterLastRefill(t, c.rateLimiter, key, time.Now().Add(-time.Minute))
-	for range 2 {
-		require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server))
+	for _, stream := range openTwoPings(4) {
+		code := make([]byte, 1)
+		_, err := io.ReadFull(stream, code)
+		require.NoError(t, err)
+		require.Equal(t, byte(SuccessfulResponsePrefix), code[0])
 	}
 }
 
@@ -173,7 +179,7 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 	require.True(t, bytes.Equal(first, requestAllBlocks()), "a second full request right after the first must be served in full")
 
 	start := time.Now()
-	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.BeaconBlocksByRangeProtocolV2}, start.Add(-2*time.Second))
+	setBucketTokens(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.BeaconBlocksByRangeProtocolV2}, 90)
 	require.True(t, bytes.Equal(first, requestAllBlocks()), "a valid request over the rate limit must be served in full")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "the response must wait for the missing tokens")
 }

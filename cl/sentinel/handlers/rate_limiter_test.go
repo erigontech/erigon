@@ -37,6 +37,17 @@ func setRateLimiterLastRefill(t *testing.T, rl *peerRateLimiter, key peerProtoco
 	bucket.mu.Unlock()
 }
 
+func setBucketTokens(t *testing.T, rl *peerRateLimiter, key peerProtocolKey, tokens float64) {
+	t.Helper()
+	bucketI, ok := rl.buckets.Load(key)
+	require.True(t, ok)
+	bucket := bucketI.(*tokenBucket)
+	bucket.mu.Lock()
+	bucket.tokens = tokens
+	bucket.lastRefill = rl.now()
+	bucket.mu.Unlock()
+}
+
 func TestRateLimiter_BurstPerPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rl := newPeerRateLimiter()
@@ -64,7 +75,7 @@ func TestRateLimiter_PingLimit(t *testing.T) {
 	})
 }
 
-func TestRateLimiter_EmptyBucketAdmitsEveryStreamWithinTheWait(t *testing.T) {
+func TestRateLimiter_EmptyBucketPaysConcurrentRequestsWithinTheWait(t *testing.T) {
 	for protocolName, cfg := range newPeerRateLimiter().protocolLimits {
 		t.Run(protocolName, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -118,22 +129,22 @@ func TestRateLimiter_TwoFullRequestsInARowArePaidAtOnce(t *testing.T) {
 	}
 }
 
-func TestRateLimiter_LargestResponseIsPaidWithinTenSeconds(t *testing.T) {
+func TestRateLimiter_RetriesPayTheLargestResponse(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	for protocolName, tc := range map[string]struct {
 		items int
 		want  time.Duration
 	}{
-		communication.BeaconBlocksByRangeProtocolV2:              {MaxRequestsBlocks, 7500 * time.Millisecond},
-		communication.BeaconBlocksByRootProtocolV2:               {MaxRequestsBlocks, 7500 * time.Millisecond},
-		communication.BeaconBlocksByHeadProtocolV1:               {int(cfg.MaxRequestBlocksDeneb), 10 * time.Second},
-		communication.BlobSidecarByRangeProtocolV1:               {maxBlobsThroughputPerRequest, 10 * time.Second},
-		communication.BlobSidecarByRootProtocolV1:                {maxBlobsThroughputPerRequest, 10 * time.Second},
-		communication.DataColumnSidecarsByRangeProtocolV1:        {int(cfg.MaxRequestDataColumnSidecars), 10 * time.Second},
-		communication.DataColumnSidecarsByRootProtocolV1:         {int(cfg.MaxRequestDataColumnSidecars), 10 * time.Second},
-		communication.LightClientUpdatesByRangeProtocolV1:        {maxLightClientsPerRequest, 7812500 * time.Microsecond},
-		communication.ExecutionPayloadEnvelopesByRangeProtocolV1: {int(cfg.MaxRequestPayloadsLimit()), 10 * time.Second},
-		communication.ExecutionPayloadEnvelopesByRootProtocolV1:  {int(cfg.MaxRequestPayloadsLimit()), 10 * time.Second},
+		communication.BeaconBlocksByRangeProtocolV2:              {MaxRequestsBlocks, 7578125 * time.Microsecond},
+		communication.BeaconBlocksByRootProtocolV2:               {MaxRequestsBlocks, 7578125 * time.Microsecond},
+		communication.BeaconBlocksByHeadProtocolV1:               {int(cfg.MaxRequestBlocksDeneb), 10156250 * time.Microsecond},
+		communication.BlobSidecarByRangeProtocolV1:               {maxBlobsThroughputPerRequest, 10277778 * time.Microsecond},
+		communication.BlobSidecarByRootProtocolV1:                {maxBlobsThroughputPerRequest, 10277778 * time.Microsecond},
+		communication.DataColumnSidecarsByRangeProtocolV1:        {int(cfg.MaxRequestDataColumnSidecars), 10001221 * time.Microsecond},
+		communication.DataColumnSidecarsByRootProtocolV1:         {int(cfg.MaxRequestDataColumnSidecars), 10001221 * time.Microsecond},
+		communication.LightClientUpdatesByRangeProtocolV1:        {maxLightClientsPerRequest, 7890625 * time.Microsecond},
+		communication.ExecutionPayloadEnvelopesByRangeProtocolV1: {int(cfg.MaxRequestPayloadsLimit()), 10156250 * time.Microsecond},
+		communication.ExecutionPayloadEnvelopesByRootProtocolV1:  {int(cfg.MaxRequestPayloadsLimit()), 10156250 * time.Microsecond},
 	} {
 		t.Run(protocolName, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -143,7 +154,10 @@ func TestRateLimiter_LargestResponseIsPaidWithinTenSeconds(t *testing.T) {
 
 				start := time.Now()
 				for paid := false; !paid; {
-					_, paid = rl.waitForTokens(t.Context(), peerID, protocolName, tc.items, time.Now().Add(maxRateLimitWait))
+					deadline := time.Now().Add(maxRateLimitWait)
+					_, admitted := rl.waitForTokens(t.Context(), peerID, protocolName, 1, deadline)
+					require.True(t, admitted)
+					_, paid = rl.waitForTokens(t.Context(), peerID, protocolName, tc.items-1, deadline)
 				}
 				require.InDelta(t, tc.want, time.Since(start), float64(time.Microsecond))
 			})

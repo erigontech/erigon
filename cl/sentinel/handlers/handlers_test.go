@@ -47,8 +47,9 @@ func TestConsumeRateLimitReturnsTheDeadlineErrorAfterAWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &ConsensusHandlers{ctx: t.Context(), rateLimiter: newPeerRateLimiter()}
 		stream := &deadlineRecordingStream{
-			conn: &remotePeerConn{peerID: peer.ID("deadline-failure-peer")},
-			err:  errors.New("deadline unavailable"),
+			conn:   &remotePeerConn{peerID: peer.ID("deadline-failure-peer")},
+			opened: time.Now(),
+			err:    errors.New("deadline unavailable"),
 		}
 		setTokens(c.rateLimiter, stream, 0, 1)
 
@@ -70,6 +71,7 @@ func (c *remotePeerConn) RemotePeer() peer.ID { return c.peerID }
 type deadlineRecordingStream struct {
 	network.Stream
 	conn               network.Conn
+	opened             time.Time
 	err                error
 	onClose            func()
 	reset              bool
@@ -79,7 +81,7 @@ type deadlineRecordingStream struct {
 }
 
 func (s *deadlineRecordingStream) Conn() network.Conn  { return s.conn }
-func (s *deadlineRecordingStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
+func (s *deadlineRecordingStream) Stat() network.Stats { return network.Stats{Opened: s.opened} }
 func (s *deadlineRecordingStream) Reset() error        { s.reset = true; return nil }
 func (s *deadlineRecordingStream) Protocol() protocol.ID {
 	return protocol.ID(communication.PingProtocolV1)
