@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/erigontech/erigon/cl/utils"
 )
@@ -90,8 +91,6 @@ func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
-	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
-	require.Equal(t, uint64(32), cfg.PtcSizeIzar)
 	require.Equal(t, []uint64{15, 26, 15}, cfg.ParticipationWeightsForVersion(IzarVersion))
 	require.Equal(t, []uint64{14, 26, 14}, cfg.ParticipationWeightsForVersion(HezeVersion))
 	require.Equal(t, cfg.WeightDenominator, uint64(15+26+15)+cfg.ProposerWeight)
@@ -99,13 +98,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
 	require.Equal(t, uint64(7168), cfg.CoreSize)
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
-	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
-	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
-	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
-	require.Equal(t, uint64(1024), cfg.MaxAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(128), cfg.MaxAttesterSlashingSignaturesPerBlock)
-	require.Equal(t, uint64(128), cfg.MaxOrbitAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingsIzar)
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
 	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
@@ -116,13 +108,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
 	require.Equal(t, uint64(7168), cfg.CoreSize)
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
-	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
-	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
-	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
-	require.Equal(t, uint64(128), cfg.MaxAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingSignaturesPerBlock)
-	require.Equal(t, uint64(16), cfg.MaxOrbitAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(32), cfg.MaxAttesterSlashingsIzar)
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
 	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
@@ -131,6 +116,24 @@ func TestPQPresetDefaults(t *testing.T) {
 		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountIzar, "network %v", netID)
 		require.Equal(t, netCfg.AttestationSubnetCount, netCfg.AttestationSubnetCountForVersion(HezeVersion), "network %v", netID)
 		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountForVersion(IzarVersion), "network %v", netID)
+	}
+}
+
+func TestIzarPresetFiles(t *testing.T) {
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			cfg, err := loadConfigString(t, "PRESET_BASE: "+preset+"\n")
+			require.NoError(t, err)
+			file, err := os.Open(filepath.Join("testdata", "presets", preset, "izar.yaml"))
+			require.NoError(t, err)
+			defer file.Close()
+
+			want := cfg
+			decoder := yaml.NewDecoder(file)
+			decoder.KnownFields(true)
+			require.NoError(t, decoder.Decode(&want))
+			require.Equal(t, want, cfg)
+		})
 	}
 }
 
