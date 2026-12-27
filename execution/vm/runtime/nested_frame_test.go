@@ -193,15 +193,16 @@ func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 					depths, lastDepth = append(depths, d), d
 				},
 			}
-			if tc.hook == "exit" {
+			switch tc.hook {
+			case "exit":
 				tracer.OnExit = func(d int, _ []byte, _ uint64, _ error, _ bool) { boom(d, 2) }
-			} else if tc.hook == "gas" {
+			case "gas":
 				tracer.OnGasChange = func(_, _ uint64, reason tracing.GasChangeReason) {
 					if reason == tracing.GasChangeCallLeftOverRefunded {
 						boom(lastDepth, 2)
 					}
 				}
-			} else {
+			default:
 				tracer.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, d int, _ error) { boom(d, 3) }
 			}
 			cfg := &Config{EVMConfig: vm.Config{Tracer: tracer}, GasLimit: 5_000_000}
