@@ -365,7 +365,7 @@ func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T
 		beaconCfg:    &beaconCfg,
 		blobStore:    blobStore,
 		peerDas:      peerDas,
-		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, 0, nil, nil),
 		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}},
 	}
 
@@ -473,7 +473,7 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 				beaconCfg:    &beaconCfg,
 				blobStore:    blobStore,
 				peerDas:      peerDas,
-				antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, retention.Blocks, tc.sidecars.Archive, false, nil),
+				antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, retention.Blocks, tc.sidecars.Archive, false, tc.sidecars.Slot, clock.GetCurrentSlot, nil),
 				caplinConfig: clparams.CaplinConfig{Retention: retention, RetentionStored: tc.stored, BlobPruningDisabled: tc.disabled},
 			}
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
@@ -541,7 +541,7 @@ func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T
 		beaconCfg:    &beaconCfg,
 		blobStore:    blobStore,
 		peerDas:      peerDas,
-		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, 0, nil, nil),
 		caplinConfig: clparams.CaplinConfig{RetentionStored: true},
 	}
 

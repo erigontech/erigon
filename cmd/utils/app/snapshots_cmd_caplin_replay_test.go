@@ -80,7 +80,7 @@ func caplinStateReplayDatadir(t *testing.T, corruptStateEvents bool) datadir.Dir
 	require.NoError(t, syncedData.OnHeadState(postState))
 	states := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(db, cfg), log.New())
 	defer states.Close()
-	a := antiquary.NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), cfg, dirs, nil, db, states, nil, reader, syncedData, log.New(), true, true, true, false, nil)
+	a := antiquary.NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), cfg, dirs, nil, db, states, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(t.Context(), lastSlot+33))
 
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {

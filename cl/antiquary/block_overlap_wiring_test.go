@@ -71,7 +71,7 @@ func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	d := &recordingDownloader{}
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, false, 0, nil, nil)
 	a.NotifyBackfilled()
 
 	done := make(chan error, 1)
@@ -131,7 +131,7 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 	require.NoError(t, sn.OpenFolder())
 
 	d := &recordingDownloader{}
-	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, true, nil)
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, true, 0, nil, nil)
 	require.NoError(t, a.antiquate())
 	require.NoError(t, a.mergeBlocks())
 
@@ -175,7 +175,7 @@ func antiquaryWithBlockSegments(t *testing.T, from, to uint64) (*Antiquary, *rec
 	require.NoError(t, sn.OpenFolder())
 
 	d := &recordingDownloader{}
-	return NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, true, nil), d
+	return NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, d, db, nil, sn, nil, nil, logger, false, true, false, true, 0, nil, nil), d
 }
 
 func blockSegmentFiles(from, to uint64) []string {
@@ -318,7 +318,7 @@ func TestAntiquateFillsAHoleWithoutRewritingTheSegmentAboveIt(t *testing.T) {
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 
-	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, nil)
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, 0, nil, nil)
 	require.NoError(t, a.antiquate())
 
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(dirs.Snap, limit, 2*limit).Path)
@@ -364,7 +364,7 @@ func TestAntiquateWaitsUntilForkChoiceMarksTheRangeTail(t *testing.T) {
 			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 			t.Cleanup(sn.Close)
 			require.NoError(t, sn.OpenFolder())
-			a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, nil)
+			a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, 0, nil, nil)
 
 			require.NoError(t, a.antiquate())
 			require.Zero(t, sn.BlocksAvailable(), "a range must not freeze before fork choice marks its tail canonical")
@@ -430,7 +430,7 @@ func TestAntiquateReportsTheCanonicalHeadOnlyWhenItHoldsBackASegment(t *testing.
 		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 		t.Cleanup(sn.Close)
 		require.NoError(t, sn.OpenFolder())
-		a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, nil)
+		a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, 0, nil, nil)
 
 		require.NoError(t, a.antiquate())
 		require.Zero(t, strings.Count(logs.String(), "canonicalHead="), "no complete segment fits below the next indexed segment")

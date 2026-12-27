@@ -98,6 +98,13 @@ func (s *CaplinSnapshots) Close() {
 	s.BaseRoSnapshots.Close()
 }
 
+func (s *CaplinSnapshots) RemoveOverlaps(onDelete func(l []string) error) error {
+	if s == nil {
+		return nil
+	}
+	return s.BaseRoSnapshots.RemoveOverlaps(onDelete)
+}
+
 func (s *CaplinSnapshots) SegmentsMax() uint64 { return s.IndicesMax() }
 
 func (s *CaplinSnapshots) LogStat(str string) {
