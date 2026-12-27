@@ -13,10 +13,10 @@ import (
 
 // run is runTraced without the tracing code and with the fast path.
 func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	base := len(evm.frameStacks.frames) - 1
+	base := len(evm.callStack.frames) - 1
 	defer func() {
 		// The root frame's end returns the frame stack to its pool.
-		if fs := evm.frameStacks; fs != nil && len(fs.frames) > base {
+		if fs := evm.callStack; fs != nil && len(fs.frames) > base {
 			evm.unwindCallFrames(base)
 		}
 	}()

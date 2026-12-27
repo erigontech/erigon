@@ -191,8 +191,8 @@ type EVM struct {
 	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
-	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
+	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	callStack  *callStack   // active call frames and their operand stacks, from callStackPool
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
@@ -830,7 +830,7 @@ type callFrame struct {
 func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
 	child := evm.getCallContext(contract, input, gas)
 	evm.startFrame(child)
-	evm.frameStacks.frames = append(evm.frameStacks.frames, callFrame{
+	evm.callStack.frames = append(evm.callStack.frames, callFrame{
 		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot, gasTracing: gasTracing,
 		restoreReadonly: readOnly && !evm.readOnly, child: child,
 	})

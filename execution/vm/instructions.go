@@ -1201,7 +1201,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
 		if suberr == errEnterFrame { //nolint:errorlint // sentinel from createPrepared
-			evm.frameStacks.frames[len(evm.frameStacks.frames)-1].chargeNewAccount = preparation.chargeNewAccount
+			evm.callStack.frames[len(evm.callStack.frames)-1].chargeNewAccount = preparation.chargeNewAccount
 			return pc, nil, errEnterFrame
 		}
 	} else if forwarded {
@@ -1298,7 +1298,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 // setReturnArea records where the top frame's callee leaves its return data in the caller's memory.
 func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
-	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	f := &evm.callStack.frames[len(evm.callStack.frames)-1]
 	f.retOffset, f.retSize = retOffset, retSize
 }
 

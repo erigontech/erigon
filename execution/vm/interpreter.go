@@ -238,10 +238,10 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
 		ctx.Memory.store, ctx.Memory.zeroed, o.lent = o.lent, 0, nil
 	}
-	if evm.frameStacks == nil {
-		evm.frameStacks = frameStacksPool.Get().(*frameStacks)
+	if evm.callStack == nil {
+		evm.callStack = callStackPool.Get().(*callStack)
 	}
-	evm.frameStacks.push(&ctx.Stack)
+	evm.callStack.push(&ctx.Stack)
 	ctx.gas = gas.Execution
 	ctx.stateGas = gas.State
 	ctx.stateGasSpill = 0
@@ -263,9 +263,9 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.frameContext = nil
 	ctx.Memory.reset()
-	if evm.frameStacks.pop() {
-		frameStacksPool.Put(evm.frameStacks)
-		evm.frameStacks = nil
+	if evm.callStack.pop() {
+		callStackPool.Put(evm.callStack)
+		evm.callStack = nil
 	}
 	ctx.Stack.Reset()
 	ctx.cacheGen = 0
@@ -621,10 +621,10 @@ const fastPath = false
 // run in vm_run_gen.go from it, with anyTrace false and the fast-path switch,
 // and runHooked in vm_run_hooked_gen.go, with the switch and the tracing code.
 func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	base := len(evm.frameStacks.frames) - 1
+	base := len(evm.callStack.frames) - 1
 	defer func() {
 		// The root frame's end returns the frame stack to its pool.
-		if fs := evm.frameStacks; fs != nil && len(fs.frames) > base {
+		if fs := evm.callStack; fs != nil && len(fs.frames) > base {
 			evm.unwindCallFrames(base)
 		}
 	}()
@@ -831,7 +831,7 @@ var errEnterFrame = &loopSignal{"enter call frame"}
 
 // enterTop starts the code of the top frame in the loop.
 func (evm *EVM) enterTop() *CallContext {
-	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	f := &evm.callStack.frames[len(evm.callStack.frames)-1]
 	f.entered = true
 	// Every returning call sets new return data, so the old buffer need not be kept.
 	evm.returnData = nil
@@ -850,7 +850,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		child.nested = true
 		return child, 0
 	}
-	frames := evm.frameStacks.frames
+	frames := evm.callStack.frames
 	f := &frames[len(frames)-1]
 	ret, gasRemaining, gasUsed, err := evm.endFrame(f, ctx, ret, err)
 	parent := frames[len(frames)-2].child
@@ -865,7 +865,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 
 // endRoot ends the frame runFrames started, after its code stopped with ret and err.
 func (evm *EVM) endRoot(ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	ret, gasRemaining, gasUsed, err := evm.endFrame(&evm.frameStacks.frames[len(evm.frameStacks.frames)-1], ctx, ret, err)
+	ret, gasRemaining, gasUsed, err := evm.endFrame(&evm.callStack.frames[len(evm.callStack.frames)-1], ctx, ret, err)
 	evm.popFrame(ctx)
 	return ret, gasRemaining, gasUsed, err
 }
@@ -905,10 +905,10 @@ func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) 
 
 // popFrame removes the top frame and releases ctx, its code's context.
 func (evm *EVM) popFrame(ctx *CallContext) {
-	n := len(evm.frameStacks.frames) - 1
-	restoreReadonly := evm.frameStacks.frames[n].restoreReadonly
-	evm.frameStacks.frames[n] = callFrame{}
-	evm.frameStacks.frames = evm.frameStacks.frames[:n]
+	n := len(evm.callStack.frames) - 1
+	restoreReadonly := evm.callStack.frames[n].restoreReadonly
+	evm.callStack.frames[n] = callFrame{}
+	evm.callStack.frames = evm.callStack.frames[:n]
 	evm.putCallContext(ctx)
 	if restoreReadonly {
 		evm.readOnly = false
@@ -920,10 +920,10 @@ func (evm *EVM) popFrame(ctx *CallContext) {
 // as the deferred end of a recursive call does. A snapshot that endFrame already popped is no
 // longer on top, so popping it again does nothing.
 func (evm *EVM) unwindCallFrames(base int) {
-	for n := len(evm.frameStacks.frames) - 1; n >= base; n-- {
-		f := evm.frameStacks.frames[n]
-		evm.frameStacks.frames[n] = callFrame{}
-		evm.frameStacks.frames = evm.frameStacks.frames[:n]
+	for n := len(evm.callStack.frames) - 1; n >= base; n-- {
+		f := evm.callStack.frames[n]
+		evm.callStack.frames[n] = callFrame{}
+		evm.callStack.frames = evm.callStack.frames[:n]
 		if f.typ != STOP {
 			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}

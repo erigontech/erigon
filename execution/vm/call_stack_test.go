@@ -15,7 +15,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-func TestFrameStacksKeepCallerItems(t *testing.T) {
+func TestCallStackKeepsCallerItems(t *testing.T) {
 	for _, tc := range []struct {
 		tops   []int
 		chunks int
@@ -27,7 +27,7 @@ func TestFrameStacksKeepCallerItems(t *testing.T) {
 		{[]int{stackLimit, 1}, 2},  // the callee needs a new chunk
 		{[]int{stackLimit - 1}, 1}, // one slot short of the end
 	} {
-		var f frameStacks
+		var f callStack
 		callers := make([]Stack, len(tc.tops))
 		for d, top := range tc.tops {
 			f.push(&callers[d])
@@ -69,11 +69,11 @@ func TestPooledFramesHoldNoHandles(t *testing.T) {
 		require.NoError(t, ts.CreateAccount(addr, true))
 		require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
 	}
-	var fs *frameStacks
+	var fs *callStack
 	var evm *EVM
 	hooks := &tracing.Hooks{OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
 		if d == 1 {
-			fs = evm.frameStacks
+			fs = evm.callStack
 		}
 	}}
 	blockCtx := evmtypes.BlockContext{
