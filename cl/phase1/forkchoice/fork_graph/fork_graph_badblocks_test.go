@@ -233,7 +233,8 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	}
 	for range 10_000 {
 		withVerdict(markFailed)
-		require.True(t, disk.payloadInvalidated(root))
+		bad, _ := disk.badBlocks.Load(root)
+		require.Equal(t, badBlock{slot: 1, payloadInvalidated: true}, bad)
 		disk.badBlocks.Delete(root)
 
 		markFailed()
