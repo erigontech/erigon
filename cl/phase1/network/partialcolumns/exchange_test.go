@@ -520,7 +520,7 @@ func TestExchangeKeepsRequestFromBeforeStreamOpens(t *testing.T) {
 	})
 }
 
-func TestExchangeSendsCellsAgainAfterPeerDroppedBlock(t *testing.T) {
+func TestExchangeSendsAllCellsAfterPeerDroppedBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		a, b := n.add("a", 1), n.add("b", 1)
@@ -535,7 +535,7 @@ func TestExchangeSendsCellsAgainAfterPeerDroppedBlock(t *testing.T) {
 		delete(b.assembler.blocks, testRoot)
 		require.NoError(t, b.addBlock(testRoot))
 		require.NoError(t, a.addColumn(testColumn(1)))
-		wait(resendAfter)
+		synctest.Wait()
 		require.Equal(t, []uint64{1}, b.completed)
 	})
 }
@@ -828,6 +828,9 @@ func TestPeerStateResends(t *testing.T) {
 		require.Equal(t, bits(3, 0), p.wantedCells(column))
 		p.delivered(have, bits(3, 0), now)
 		require.Zero(t, p.wantedCells(column).Count(), "only after the peer requests it again")
+		p.update(all, all, now)
+		p.update(bits(3, 1, 2), all, now)
+		require.Zero(t, p.wantedCells(column).Count(), "a peer that lost the cell has to wait too")
 		now = now.Add(resendAfter)
 		p.update(bits(3, 1, 2), all, now)
 	}

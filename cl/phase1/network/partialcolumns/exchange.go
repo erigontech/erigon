@@ -488,7 +488,7 @@ func (x *exchange) refresh() {
 func (x *exchange) publish(ref columnRef) error {
 	column, ok := x.assembler.snapshot(ref.root, ref.column)
 	if !ok {
-		return nil // the block was dropped in the meantime
+		return nil // the block was dropped, or the column is not needed
 	}
 	topic, ok := x.config.topic(column.slot, column.index)
 	if !ok {
