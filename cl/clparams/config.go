@@ -1410,13 +1410,17 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	// Detect PRESET_BASE to use the correct base config.
 	// The minimal preset has different SSZ vector sizes, committee sizes, etc.
 	var presetProbe struct {
-		PresetBase string `yaml:"PRESET_BASE"`
+		PresetBase     string  `yaml:"PRESET_BASE"`
+		SlotDurationMs *uint64 `yaml:"SLOT_DURATION_MS"`
 	}
 	if err := yaml.Unmarshal(b, &presetProbe); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	if presetProbe.PresetBase == "minimal" {
 		ApplyMinimalPreset(beaconCfg)
+	}
+	if presetProbe.SlotDurationMs != nil {
+		beaconCfg.SecondsPerSlot = *presetProbe.SlotDurationMs / 1000
 	}
 
 	// setup beacon chain config
@@ -1426,6 +1430,12 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	if beaconCfg.SlotsPerEpoch == 0 {
 		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, but a slot has %d whole seconds", *ms, beaconCfg.SecondsPerSlot)
+	}
+	if beaconCfg.SecondsPerSlot == 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, errors.New("slot duration must be positive")
 	}
 	if beaconCfg.GasLimitSchedule == nil {
 		beaconCfg.GasLimitSchedule = []GasLimitScheduleEntry{}
