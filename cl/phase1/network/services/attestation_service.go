@@ -341,6 +341,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
+	// [REJECT] The block being voted for passes validation.
+	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
+		return fmt.Errorf("block %v failed validation", root)
+	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}

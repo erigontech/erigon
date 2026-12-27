@@ -20,7 +20,7 @@
 // Package leansphincs verifies leanSPHINCS signatures as specified in
 // [ethereum/lean-sphincs]. The two key profiles use the same verifier.
 //
-// [ethereum/lean-sphincs]: https://github.com/ethereum/lean-sphincs/blob/e03316dff00781c6e11a9ddaba15d3f6b63a87d5/formal/Scheme/Spec.lean
+// [ethereum/lean-sphincs]: https://github.com/ethereum/lean-sphincs/blob/27c690a43fef4df2077002ab50bbbd0fd5c79f49/formal/Scheme/Spec.lean
 package leansphincs
 
 import (
@@ -29,16 +29,16 @@ import (
 )
 
 const (
-	MessageSize   = 36
+	MessageSize   = 40
 	PublicKeySize = 2 * n // PK.seed || PK.root
-	SignatureSize = n + forsSigSize + layers*wotsSigSize + (5+5+18)*n
+	SignatureSize = n + forsSigSize + layers*wotsSigSize + (5+5+20)*n
 
 	layers  = 3
-	context = "leanSPHINCS:n18:h5.5.18:k16a10w16v36T340"
+	context = "leanSPHINCS:160-v1"
 )
 
 // layerHeights are the heights of the hypertree layers, bottom first.
-var layerHeights = [layers]uint32{5, 5, 18}
+var layerHeights = [layers]uint32{5, 5, 20}
 
 // frame is FIPS 205's framing of a message under the context:
 // 0x00 || len(context) || context.
@@ -54,8 +54,9 @@ func position(index uint32, layer int) (tree uint64, leaf uint32) {
 }
 
 // digest is FIPS 205's H_msg, Keccak-256(R || P || root || frame || m): the
-// first 160 bits are the FORS indices, 10 bits each. The low 23 bits of the
-// next three bytes select the tree, and the low 5 bits of byte 23 select its leaf.
+// first 176 bits hold the 17 FORS indices, 10 bits each, most significant
+// first. The low 25 bits of the next four bytes select the tree, and the low
+// 5 bits of byte 26 select its leaf.
 func (h *hasher) digest(r, pub, msg []byte) (index uint32, indices [forsTrees]uint32) {
 	h.kh.Reset()
 	_, _ = h.kh.Write(r)
@@ -69,8 +70,8 @@ func (h *hasher) digest(r, pub, msg []byte) (index uint32, indices [forsTrees]ui
 		w := binary.BigEndian.Uint32(d[bit/8:])
 		indices[c] = w >> (32 - forsHeight - bit%8) & (1<<forsHeight - 1)
 	}
-	tree := binary.BigEndian.Uint32(d[20:24]) >> 8 & (1<<23 - 1)
-	leaf := uint32(d[23]) & (1<<5 - 1)
+	tree := binary.BigEndian.Uint32(d[22:26]) & (1<<25 - 1)
+	leaf := uint32(d[26]) & (1<<5 - 1)
 	return tree<<5 | leaf, indices
 }
 

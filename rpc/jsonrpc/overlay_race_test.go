@@ -760,6 +760,17 @@ func TestGetRawBlock_PinsOverlayView(t *testing.T) {
 	require.NotNil(t, block)
 }
 
+func TestGetRawTransactions_PinsOverlayView(t *testing.T) {
+	t.Parallel()
+	base, m, overlayHeader := newOverlayUnpublishTestAPI(t)
+	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	txs, err := api.GetRawTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(overlayHeader.Number.Uint64())))
+	require.NoError(t, err)
+	require.Len(t, txs, 1)
+	require.Equal(t, marshalOverlayRaceTestTx(t, signOverlayRaceTestTx(t, m, 1)), []byte(txs[0]))
+}
+
 func TestGetRawReceipts_PinsOverlayView(t *testing.T) {
 	t.Parallel()
 	base, m, overlayHeader, events := newOverlayAheadTestAPIWithEvents(t)
@@ -820,8 +831,9 @@ func TestRawHeaderAndBlockReturnNullForPublishedPendingBlock(t *testing.T) {
 	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
 
 	tests := map[string]func() (any, error){
-		"header": func() (any, error) { return api.GetRawHeader(m.Ctx, pending) },
-		"block":  func() (any, error) { return api.GetRawBlock(m.Ctx, pending) },
+		"header":       func() (any, error) { return api.GetRawHeader(m.Ctx, pending) },
+		"block":        func() (any, error) { return api.GetRawBlock(m.Ctx, pending) },
+		"transactions": func() (any, error) { return api.GetRawTransactions(m.Ctx, pending) },
 	}
 	for name, call := range tests {
 		t.Run(name, func(t *testing.T) {

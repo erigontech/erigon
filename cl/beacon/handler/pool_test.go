@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -3103,35 +3104,37 @@ func TestPoolAttestationsFailWhenBlockDoesNotArrive(t *testing.T) {
 	blockNotSeen := fmt.Errorf("%w: %w: %v", services.ErrIgnore, services.ErrBlockNotSeen, common.Hash{})
 	for _, tt := range poolAttestationRequests(t, 3) {
 		t.Run(tt.name, func(t *testing.T) {
-			_, _, _, s, _, handler, _, sd, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-			require.NoError(t, sd.OnHeadState(s))
-			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
-			handler.netConfig = &netCfg
-			cfg := *handler.beaconChainCfg
-			cfg.SecondsPerSlot = 1
-			handler.beaconChainCfg = &cfg
-			handler.forkchoiceStore = &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
+			synctest.Test(t, func(t *testing.T) {
+				_, _, _, s, _, handler, _, sd, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+				require.NoError(t, sd.OnHeadState(s))
+				netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+				handler.netConfig = &netCfg
+				cfg := *handler.beaconChainCfg
+				cfg.SecondsPerSlot = 1
+				handler.beaconChainCfg = &cfg
+				handler.forkchoiceStore = &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
 
-			ctrl := gomock.NewController(t)
-			attestationService := services_mock.NewMockAttestationService(ctrl)
-			attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(blockNotSeen).Times(3)
-			handler.attestationService = attestationService
-			mockGossip := gossip_mock.NewMockGossip(ctrl)
-			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-			handler.gossipManager = mockGossip
+				ctrl := gomock.NewController(t)
+				attestationService := services_mock.NewMockAttestationService(ctrl)
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(blockNotSeen).Times(3)
+				handler.attestationService = attestationService
+				mockGossip := gossip_mock.NewMockGossip(ctrl)
+				mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				handler.gossipManager = mockGossip
 
-			start := time.Now()
-			recorder := servePoolAttestations(t, handler, tt)
-			elapsed := time.Since(start)
-			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-			require.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
-			require.Less(t, elapsed, 1900*time.Millisecond)
-			var response poolingError
-			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-			require.Len(t, response.Failures, 3)
-			for i, failure := range response.Failures {
-				require.Equal(t, poolingFailure{Index: i, Message: blockNotSeen.Error()}, failure)
-			}
+				start := time.Now()
+				recorder := servePoolAttestations(t, handler, tt)
+				elapsed := time.Since(start)
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				require.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+				require.Less(t, elapsed, 1900*time.Millisecond)
+				var response poolingError
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+				require.Len(t, response.Failures, 3)
+				for i, failure := range response.Failures {
+					require.Equal(t, poolingFailure{Index: i, Message: blockNotSeen.Error()}, failure)
+				}
+			})
 		})
 	}
 }

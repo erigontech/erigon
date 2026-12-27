@@ -8,9 +8,12 @@ package graph
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
+
+	"github.com/99designs/gqlgen/graphql"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
@@ -191,32 +194,30 @@ func (r *queryResolver) Block(ctx context.Context, number *string, hash *string)
 
 // Blocks is the resolver for the blocks field.
 func (r *queryResolver) Blocks(ctx context.Context, from uint64, to *uint64) ([]*model.Block, error) {
-	fromBlockNumber := from
+	if from > math.MaxInt64 {
+		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
+	}
 
-	var toBlockNumber uint64
+	var end uint64
 	if to != nil {
-		toBlockNumber = *to
+		end = *to
 	} else {
 		latest, err := r.GraphQLAPI.GetLatestBlockNumber(ctx)
 		if err != nil {
 			return nil, err
 		}
-		toBlockNumber = latest
-	}
-
-	if toBlockNumber < fromBlockNumber {
-		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
+		end = latest
 	}
 
 	const maxBlocks = 25
-	if toBlockNumber-fromBlockNumber >= maxBlocks {
+	if end < from || end > math.MaxInt64 || end-from >= maxBlocks {
 		return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
 	}
 
 	withTxs := blockTxsRequested(ctx)
-	blocks := make([]*model.Block, 0, toBlockNumber-fromBlockNumber+1)
-	for i := fromBlockNumber; i <= toBlockNumber; i++ {
-		blockNumberStr := strconv.FormatUint(i, 10)
+	blocks := make([]*model.Block, end-from+1)
+	for i := range blocks {
+		blockNumberStr := strconv.FormatUint(from+uint64(i), 10)
 		block, err := r.block(ctx, &blockNumberStr, nil, withTxs)
 		if err != nil {
 			return nil, err
@@ -224,7 +225,7 @@ func (r *queryResolver) Blocks(ctx context.Context, from uint64, to *uint64) ([]
 		if block == nil {
 			return nil, &rpc.InvalidParamsError{Message: "Invalid params"}
 		}
-		blocks = append(blocks, block)
+		blocks[i] = block
 	}
 
 	return blocks, ctx.Err()
@@ -236,18 +237,14 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 	if err != nil {
 		return nil, err
 	}
-	transactions := make([]*model.Transaction, 0, len(txns))
-	for _, txn := range txns {
-		transactions = append(transactions, &model.Transaction{
-			Nonce: hexutil.EncodeUint64(txn.GetNonce()),
-			Gas:   txn.GetGasLimit(),
-			Hash:  txn.Hash().Hex(),
-		})
+	pending := &model.Pending{TransactionCount: uint64(len(txns))}
+	if graphql.AnyFieldRequested(ctx, "transactions") {
+		pending.Transactions = make([]*model.Transaction, 0, len(txns))
+		for _, txn := range txns {
+			pending.Transactions = append(pending.Transactions, buildPendingTransaction(txn))
+		}
 	}
-	return &model.Pending{
-		TransactionCount: uint64(len(txns)),
-		Transactions:     transactions,
-	}, nil
+	return pending, nil
 }
 
 // Transaction is the resolver for the transaction field.
@@ -338,7 +335,7 @@ func (r *transactionResolver) From(ctx context.Context, obj *model.Transaction, 
 	if obj.From == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.From.BlockNum, block)
 }
 
 // To is the resolver for the to field.
@@ -346,7 +343,7 @@ func (r *transactionResolver) To(ctx context.Context, obj *model.Transaction, bl
 	if obj.To == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.To.BlockNum, block)
 }
 
 // CreatedContract is the resolver for the createdContract field.
@@ -354,7 +351,7 @@ func (r *transactionResolver) CreatedContract(ctx context.Context, obj *model.Tr
 	if obj.CreatedContract == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.CreatedContract.BlockNum, block)
 }
 
 // Account returns AccountResolver implementation.
