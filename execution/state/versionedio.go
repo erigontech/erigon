@@ -1219,6 +1219,16 @@ func (ws *WriteSet) SetStorage(addr accounts.Address, key accounts.StorageKey, v
 	inner[key] = vw
 }
 
+// ReserveStorage gives addr's storage map room for n slots if it has none yet.
+func (ws *WriteSet) ReserveStorage(addr accounts.Address, n int) {
+	if ws.storage == nil {
+		ws.storage = wsGetStorageOuter()
+	}
+	if ws.storage[addr] == nil {
+		ws.storage[addr] = make(map[accounts.StorageKey]*VersionedWrite[uint256.Int], n)
+	}
+}
+
 func (ws *WriteSet) IsEmpty() bool {
 	if ws == nil {
 		return true
@@ -1376,6 +1386,7 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			out.SetIncarnation(addr, cloneVW(vw))
 		}
 		if inner, ok := ws.storage[addr]; ok {
+			out.ReserveStorage(addr, len(inner))
 			for k, vw := range inner {
 				out.SetStorage(addr, k, cloneVW(vw))
 			}
@@ -2838,6 +2849,9 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		}
 		account := ac[addr]
 		before := account.slotCount()
+		if account != nil && account.storageReadValues == nil {
+			account.storageReadValues = make(map[accounts.StorageKey]uint256.Int, len(inner))
+		}
 		for key, tr := range inner {
 			if tr.internal {
 				continue
