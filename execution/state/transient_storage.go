@@ -40,9 +40,13 @@ const transientScanLimit = 32
 type transientSlots struct {
 	values    []uint256.Int
 	journaled []uint64             // journal.slotEpoch of each slot's latest entry
-	addEpoch  uint64               // journal.slotEpoch of the latest entry for slots added
 	keys      []TransientKey       // scanned while small; nil once index is built
 	index     map[TransientKey]int // nil until len(values) > transientScanLimit
+
+	// addEntry is 1 + the journal index of the entry for the latest slots added, 0 for none.
+	// New slots join it while journal.epoch is still addEpoch and no open snapshot is newer.
+	addEntry int
+	addEpoch uint64
 }
 
 // newTransientStorage creates a new instance of a transientStorage.
@@ -51,16 +55,19 @@ func newTransientStorage() transientStorage {
 }
 
 // Set sets the transient-storage `value` for `key` at the given `addr` and journals the previous value.
-func (t transientStorage) Set(j *journal, addr accounts.Address, key *TransientKey, value *uint256.Int) {
+// snapshot is the journal index of the newest open snapshot.
+func (t transientStorage) Set(j *journal, snapshot int, addr accounts.Address, key *TransientKey, value *uint256.Int) {
 	s, i := t.find(addr, key)
 	if i < 0 {
 		if value.IsZero() {
 			return
 		}
 		s, i = t.add(addr, key)
-		if s.addEpoch != j.slotEpoch {
+		if s.addEntry > snapshot && s.addEpoch == j.epoch {
+			j.entries[s.addEntry-1].value[0] = uint64(i + 1)
+		} else {
 			j.transientSlotsAdded(addr, i)
-			s.addEpoch = j.slotEpoch
+			s.addEntry, s.addEpoch = len(j.entries), j.epoch
 		}
 		s.journaled[i] = j.slotEpoch
 	}
@@ -81,10 +88,10 @@ func (t transientStorage) restore(addr accounts.Address, slot int, value uint256
 	}
 }
 
-// clearFrom zeroes the slots from index slot on, which a revert treats as never added.
-func (t transientStorage) clearFrom(addr accounts.Address, slot int) {
-	if s := t[addr]; s != nil && slot < len(s.values) {
-		clear(s.values[slot:])
+// clearRange zeroes the slots [from, to), which a revert treats as never added.
+func (t transientStorage) clearRange(addr accounts.Address, from, to int) {
+	if s := t[addr]; s != nil && from < len(s.values) {
+		clear(s.values[from:min(to, len(s.values))])
 	}
 }
 

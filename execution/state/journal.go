@@ -291,8 +291,9 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 	j.push(journalEntry{kind: kindTransientStorage, account: account, value: prevalue, aux: uint64(slot)})
 }
 
+// transientSlotsAdded journals the slots [aux, value[0]) of account as added; Set grows value[0].
 func (j *journal) transientSlotsAdded(account accounts.Address, firstSlot int) {
-	j.push(journalEntry{kind: kindTransientSlotsAdded, account: account, aux: uint64(firstSlot)})
+	j.push(journalEntry{kind: kindTransientSlotsAdded, account: account, value: uint256.Int{uint64(firstSlot + 1)}, aux: uint64(firstSlot)})
 }
 
 // dirtied returns the address modified by this entry, or (NilAddress, false) for
@@ -432,7 +433,7 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		return nil
 
 	case kindTransientSlotsAdded:
-		s.transientStorage.clearFrom(je.account, int(je.aux))
+		s.transientStorage.clearRange(je.account, int(je.aux), int(je.value[0]))
 		return nil
 
 	case kindRefund:
