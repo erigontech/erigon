@@ -358,21 +358,24 @@ func TestRateLimiter_Cleanup(t *testing.T) {
 	})
 }
 
-func TestRateLimiter_CleanupKeepsPeersWithRunningRequests(t *testing.T) {
+func TestRateLimiter_PeerKeepsItsSlotsWhileAStreamIsOpen(t *testing.T) {
 	rl := newPeerRateLimiter()
-	running, waited := rl.startRequest(t.Context(), "peer", time.Now())
-	require.NotNil(t, running)
-	require.Zero(t, waited)
+	const peer = "16Uiu2peer1"
+	require.True(t, rl.acquireConcurrency(peer, communication.BeaconBlocksByRangeProtocolV2))
+	for range maxRunningRequestsPerPeer {
+		running, waited := rl.startRequest(t.Context(), peer, time.Now())
+		require.NotNil(t, running)
+		require.Zero(t, waited)
+	}
 
+	require.True(t, rl.acquireConcurrency(peer, communication.BeaconBlocksByRootProtocolV2))
+	rl.releaseConcurrency(peer, communication.BeaconBlocksByRootProtocolV2)
 	rl.cleanup()
-	_, ok := rl.running.Load("peer")
-	require.True(t, ok)
+	running, _ := rl.startRequest(t.Context(), peer, time.Now())
+	require.Nil(t, running, "all slots of the peer are in use")
 
-	running.Release(1)
-	rl.cleanup()
-	_, ok = rl.running.Load("peer")
-	require.False(t, ok)
-	require.True(t, running.TryAcquire(maxRunningRequestsPerPeer), "a request that already has the entry must still get a slot")
+	rl.releaseConcurrency(peer, communication.BeaconBlocksByRangeProtocolV2)
+	require.Empty(t, rl.peers)
 }
 
 func TestRateLimiter_ConcurrencyEntryFreedWithLastRelease(t *testing.T) {
