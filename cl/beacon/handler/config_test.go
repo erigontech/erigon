@@ -18,6 +18,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +27,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/utils"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -136,6 +139,26 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"DOMAIN_BUILDER_DEPOSIT":                `"0x0e000000"`,
 		"DOMAIN_PROPOSER_PREFERENCES":           `"0x0d000000"`,
 		"DOMAIN_PTC_ATTESTER":                   `"0x0c000000"`,
+
+		"IZAR_FORK_VERSION":             `"0x09000000"`,
+		"IZAR_FORK_EPOCH":               `"18446744073709551615"`,
+		"CORE_SIZE":                     `"7168"`,
+		"ORBIT_SIZE":                    `"1024"`,
+		"ATTESTATION_SUBNET_COUNT_IZAR": `"1"`,
+		"SUBNETS_PER_NODE_IZAR":         `"1"`,
+		"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY": `"16384"`,
+		"PTC_SIZE_IZAR":                              `"32"`,
+		"ATTESTING_SET_EPOCHS":                       `"3"`,
+		"ATTESTING_SET_LIMIT":                        `"16384"`,
+		"MAX_EFFECTIVE_BALANCE_IZAR":                 `"8192000000000"`,
+		"MAX_ATTESTATIONS_IZAR":                      `"16"`,
+		"MAX_ATTESTATION_SIGNATURES_PER_BLOCK":       `"1024"`,
+		"MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK": `"128"`,
+		"MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK": `"128"`,
+		"MAX_ATTESTER_SLASHINGS_IZAR":                `"64"`,
+		"TIMELY_SOURCE_WEIGHT_IZAR":                  `"15"`,
+		"TIMELY_HEAD_WEIGHT_IZAR":                    `"15"`,
+		"DOMAIN_ORBIT":                               `"0x12000000"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
@@ -288,5 +311,41 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 		"MAX_ATTESTER_SLASHING_SIZE", "MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE", "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE", "UPDATE_TIMEOUT",
 	} {
 		require.JSONEq(t, string(mainnetSpec[key]), string(spec[key]), key)
+	}
+}
+
+func TestGetForkScheduleOrdersOneEpochByLineage(t *testing.T) {
+	const allForksAtGenesis = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\n" +
+		"DENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n" +
+		"GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 0\nIZAR_FORK_EPOCH: 0\n"
+	for _, test := range []struct {
+		name  string
+		gloas uint32
+		heze  uint32
+		izar  uint32
+	}{
+		{name: "versions rise with the lineage", gloas: 0x07000000, heze: 0x08000000, izar: 0x09000000},
+		{name: "versions fall with the lineage", gloas: 0x90000000, heze: 0x80000000, izar: 0x70000000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			content := allForksAtGenesis + fmt.Sprintf("GLOAS_FORK_VERSION: 0x%08x\nHEZE_FORK_VERSION: 0x%08x\nIZAR_FORK_VERSION: 0x%08x\n", test.gloas, test.heze, test.izar)
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(content), 0o644))
+			config, _, err := clparams.CustomConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, clparams.IzarVersion, config.GetCurrentStateVersion(0))
+
+			response, err := (&ApiHandler{beaconChainCfg: &config}).getForkSchedule(nil, nil)
+			require.NoError(t, err)
+			forks := response.Data.([]cltypes.Fork)
+
+			fulu := utils.Uint32ToBytes4(uint32(config.FuluForkVersion))
+			gloas, heze, izar := utils.Uint32ToBytes4(test.gloas), utils.Uint32ToBytes4(test.heze), utils.Uint32ToBytes4(test.izar)
+			require.Equal(t, []cltypes.Fork{
+				{PreviousVersion: fulu, CurrentVersion: gloas},
+				{PreviousVersion: gloas, CurrentVersion: heze},
+				{PreviousVersion: heze, CurrentVersion: izar},
+			}, forks[len(forks)-3:])
+		})
 	}
 }

@@ -20,12 +20,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/erigontech/erigon/cl/utils"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestIzarVersionFollowsHeze(t *testing.T) {
@@ -90,8 +93,6 @@ func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
-	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
-	require.Equal(t, uint64(32), cfg.PtcSizeIzar)
 	require.Equal(t, []uint64{15, 26, 15}, cfg.ParticipationWeightsForVersion(IzarVersion))
 	require.Equal(t, []uint64{14, 26, 14}, cfg.ParticipationWeightsForVersion(HezeVersion))
 	require.Equal(t, cfg.WeightDenominator, uint64(15+26+15)+cfg.ProposerWeight)
@@ -99,13 +100,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
 	require.Equal(t, uint64(7168), cfg.CoreSize)
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
-	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
-	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
-	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
-	require.Equal(t, uint64(1024), cfg.MaxAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(128), cfg.MaxAttesterSlashingSignaturesPerBlock)
-	require.Equal(t, uint64(128), cfg.MaxOrbitAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingsIzar)
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
 	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
@@ -116,13 +110,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
 	require.Equal(t, uint64(7168), cfg.CoreSize)
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
-	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
-	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
-	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
-	require.Equal(t, uint64(128), cfg.MaxAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingSignaturesPerBlock)
-	require.Equal(t, uint64(16), cfg.MaxOrbitAttestationSignaturesPerBlock)
-	require.Equal(t, uint64(32), cfg.MaxAttesterSlashingsIzar)
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
 	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
 	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
@@ -131,6 +118,35 @@ func TestPQPresetDefaults(t *testing.T) {
 		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountIzar, "network %v", netID)
 		require.Equal(t, netCfg.AttestationSubnetCount, netCfg.AttestationSubnetCountForVersion(HezeVersion), "network %v", netID)
 		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountForVersion(IzarVersion), "network %v", netID)
+	}
+}
+
+func TestBeaconConfigJSONNamesMatchYAML(t *testing.T) {
+	for field := range reflect.TypeFor[BeaconChainConfig]().Fields() {
+		yamlName, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if yamlName == "" || yamlName == "-" {
+			continue
+		}
+		jsonName, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		require.Equal(t, yamlName, jsonName, field.Name)
+	}
+}
+
+func TestIzarPresetFiles(t *testing.T) {
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			cfg, err := loadConfigString(t, "PRESET_BASE: "+preset+"\n")
+			require.NoError(t, err)
+			file, err := os.Open(filepath.Join("testdata", "presets", preset, "izar.yaml"))
+			require.NoError(t, err)
+			defer file.Close()
+
+			want := cfg
+			decoder := yaml.NewDecoder(file)
+			decoder.KnownFields(true)
+			require.NoError(t, decoder.Decode(&want))
+			require.Equal(t, want, cfg)
+		})
 	}
 }
 
@@ -202,8 +218,24 @@ func loadConfigString(t *testing.T, content string) (BeaconChainConfig, error) {
 }
 
 func TestCustomConfigPQRequiresHeze(t *testing.T) {
-	_, err := loadConfigString(t, strings.TrimSuffix(allForksBeforeIzarAtGenesis, "HEZE_FORK_EPOCH: 0\n")+"IZAR_FORK_EPOCH: 5\n")
+	throughGloas := strings.TrimSuffix(allForksBeforeIzarAtGenesis, "HEZE_FORK_EPOCH: 0\n")
+	_, err := loadConfigString(t, throughGloas+"IZAR_FORK_EPOCH: 5\n")
 	require.ErrorContains(t, err, "IZAR_FORK_EPOCH requires HEZE_FORK_EPOCH")
+	_, err = loadConfigString(t, strings.TrimSuffix(throughGloas, "GLOAS_FORK_EPOCH: 0\n")+"IZAR_FORK_EPOCH: 5\n")
+	require.ErrorContains(t, err, "IZAR_FORK_EPOCH requires GLOAS_FORK_EPOCH")
+}
+
+func TestCustomConfigOmittedIzarEpochIsUnscheduled(t *testing.T) {
+	mainnet := BeaconConfigs[chainspec.MainnetChainID]
+	t.Cleanup(func() { BeaconConfigs[chainspec.MainnetChainID] = mainnet })
+	scheduled := mainnet
+	scheduled.IzarForkEpoch = 10
+	BeaconConfigs[chainspec.MainnetChainID] = scheduled
+
+	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
+	require.Equal(t, HezeVersion, cfg.GetCurrentStateVersion(math.MaxUint64-1))
 }
 
 func TestCustomConfigZeroEpochLength(t *testing.T) {

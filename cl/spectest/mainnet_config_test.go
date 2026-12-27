@@ -159,6 +159,24 @@ func TestReadMainnetConfigReference(t *testing.T) {
 			t.Fatalf("unexpected payload due BPS: got %d, want %d", got, want)
 		}
 	})
+
+	t.Run("reads every fork", func(t *testing.T) {
+		root := fstest.MapFS{
+			"mainnet/phase0/x/y/case/config.yaml": {Data: []byte("SECONDS_PER_SLOT: 12\n")},
+			"mainnet/heze/x/y/case/config.yaml":   {Data: []byte("HEZE_FORK_VERSION: 0x08000000\n")},
+			"mainnet/izar/x/y/case/config.yaml":   {Data: []byte("IZAR_FORK_VERSION: 0x09000000\n")},
+		}
+
+		reference, err := readConfigReference(root, "mainnet")
+		if err != nil {
+			t.Fatalf("read config reference: %v", err)
+		}
+		for _, key := range []string{"SECONDS_PER_SLOT", "HEZE_FORK_VERSION", "IZAR_FORK_VERSION"} {
+			if reference[key] == nil {
+				t.Errorf("missing %s", key)
+			}
+		}
+	})
 }
 
 func readConfigReference(root fs.FS, preset string) (map[string]*yaml.Node, error) {
@@ -169,14 +187,6 @@ func readConfigReference(root fs.FS, preset string) (map[string]*yaml.Node, erro
 			return err
 		}
 		if entry.IsDir() || entry.Name() != "config.yaml" {
-			return nil
-		}
-		parts := strings.Split(name, "/")
-		if len(parts) < 3 {
-			return nil
-		}
-		version, err := clparams.StringToClVersion(parts[1])
-		if err != nil || version > clparams.GloasVersion {
 			return nil
 		}
 
