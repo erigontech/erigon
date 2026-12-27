@@ -96,6 +96,37 @@ func TestAttestationDueMs(t *testing.T) {
 	}
 }
 
+func TestCustomConfigReadsSlotDuration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		name, yaml string
+		want       uint64
+		wantErr    string
+	}{
+		{name: "mainnet default", yaml: "PRESET_BASE: mainnet\n", want: 12},
+		{name: "minimal default", yaml: "PRESET_BASE: minimal\n", want: 6},
+		{name: "mainnet milliseconds", yaml: "PRESET_BASE: mainnet\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "minimal milliseconds", yaml: "PRESET_BASE: minimal\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "seconds", yaml: "SECONDS_PER_SLOT: 4\n", want: 4},
+		{name: "equal keys", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "different keys", yaml: "SECONDS_PER_SLOT: 12\nSLOT_DURATION_MS: 4000\n", wantErr: "SLOT_DURATION_MS is 4000, but a slot has 12 whole seconds"},
+		{name: "part of a second", yaml: "SLOT_DURATION_MS: 4500\n", wantErr: "SLOT_DURATION_MS is 4500, but a slot has 4 whole seconds"},
+		{name: "zero milliseconds", yaml: "SLOT_DURATION_MS: 0\n", wantErr: "slot duration must be positive"},
+		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "slot duration must be positive"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, _, err := CustomConfig(path)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, cfg.SecondsPerSlot)
+		})
+	}
+}
+
 func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte("MAX_PAYLOAD_SIZE: 20971520\n"), 0o644))
