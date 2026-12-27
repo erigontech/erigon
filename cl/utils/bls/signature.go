@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	blst "github.com/supranational/blst/bindings/go"
 
@@ -36,6 +37,16 @@ const _ = uint(muslThreadStackBytes - maxPublicKeysPerBatch*blstP1ScratchBytes)
 
 // ETH2 uses BLS12381-G2 Curve
 var eth2Curve = []byte("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")
+
+// DbgSerial turns the parallel reads off.
+var DbgSerial atomic.Bool
+
+func DbgWorkers() int {
+	if DbgSerial.Load() {
+		return 1
+	}
+	return runtime.GOMAXPROCS(0)
+}
 
 // Signature wraps CGO object repressenting the signature.
 type Signature struct {
@@ -120,7 +131,7 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
-	workers := min(runtime.GOMAXPROCS(0), (len(publicKeys)+maxPublicKeysPerBatch-1)/maxPublicKeysPerBatch)
+	workers := min(DbgWorkers(), (len(publicKeys)+maxPublicKeysPerBatch-1)/maxPublicKeysPerBatch)
 	if err := threading.ParallellForLoop(max(workers, 1), 0, len(publicKeys), func(i int) (err error) {
 		publicKeys[i], err = NewPublicKeyFromBytes(publicKeysBytes[i])
 		return err

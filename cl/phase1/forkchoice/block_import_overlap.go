@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/diagnostics/metrics"
@@ -112,6 +113,7 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 			overlap.err = fmt.Errorf("cloned block root mismatch: got %x, want %x", clonedRoot, blockRoot)
 			return
 		}
+		bls.DbgSerial.Store(attSerialAB && clonedBlock.Block.Slot%2 == 1)
 		started := time.Now()
 		segment.Transition()
 		overlap.transitionDuration = time.Since(started)
@@ -129,6 +131,8 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 	}()
 	return overlap
 }
+
+var attSerialAB = os.Getenv("CAPLIN_ATT_AB") == "true"
 
 var epochOverlapAB = os.Getenv("CAPLIN_EPOCH_OVERLAP_AB") == "true"
 
