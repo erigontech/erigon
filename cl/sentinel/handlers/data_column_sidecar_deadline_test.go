@@ -434,7 +434,7 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	f.handlers.host = h
 	f.prepareByRoot(t)
 	start := f.clock.now()
-	slotKey := f.stream.conn.RemotePeer().String()
+	slotKey := peerProtocolKey{peerID: f.stream.conn.RemotePeer().String(), protocol: communication.DataColumnSidecarsByRootProtocolV1}
 	f.store.onWrite = func(write int) {
 		if write == 2 {
 			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")

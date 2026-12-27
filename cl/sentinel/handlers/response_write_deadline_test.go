@@ -101,6 +101,7 @@ type slowLinkFixture struct {
 	fc        *mock_services.ForkChoiceStorageMock
 	roots     []common.Hash
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	refill    float64
 }
 
 func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
@@ -175,6 +176,9 @@ func (f *slowLinkFixture) serve(t *testing.T, tc slowLinkCase, stream *slowLinkS
 		cfg := f.handlers.beaconConfig
 		f.handlers.ctx = t.Context()
 		f.handlers.rateLimiter = newPeerRateLimiter()
+		if f.refill > 0 {
+			setTokens(f.handlers.rateLimiter, stream, 1, f.refill)
+		}
 		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
 		stream.start = time.Now()
 		f.handlers.handlers[stream.Protocol()](stream)

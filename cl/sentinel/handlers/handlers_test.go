@@ -33,8 +33,10 @@ import (
 func TestConsumeRateLimitRejectsNegativeCost(t *testing.T) {
 	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
 	stream := newHandlerTestStream(t, communication.PingProtocolV1, &cltypes.Ping{})
-	require.True(t, c.consumeRateLimit(stream, 0))
-	require.False(t, c.consumeRateLimit(stream, -1))
+	limit, _ := c.consumeRateLimit(stream, 0)
+	require.Equal(t, 1, limit)
+	limit, _ = c.consumeRateLimit(stream, -1)
+	require.Zero(t, limit)
 	code, err := stream.response.ReadByte()
 	require.NoError(t, err)
 	require.Equal(t, byte(InvalidRequestPrefix), code)
@@ -69,7 +71,8 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 
 	peerID := peer.ID("deadline-failure-peer")
 	c := &ConsensusHandlers{host: h, rateLimiter: newPeerRateLimiter()}
-	c.rateLimiter.concurrency[peerID.String()] = maxConcurrentRequestsPerPeer
+	key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
+	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
 	stream := &deadlineFailingStream{
 		conn: &remotePeerConn{peerID: peerID},
 		err:  errors.New("deadline unavailable"),
@@ -86,7 +89,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	require.True(t, stream.reset)
 	require.True(t, stream.closed)
 	require.Zero(t, stream.written, "the concurrency limiter must not be reached")
-	require.Equal(t, maxConcurrentRequestsPerPeer, c.rateLimiter.concurrency[peerID.String()], "no slot may be acquired or released")
+	require.Equal(t, maxConcurrentRequestsPerProtocol, c.rateLimiter.concurrency[key], "no slot may be acquired or released")
 }
 
 type deadlineRecordingStream struct {
@@ -100,35 +103,20 @@ func (s *deadlineRecordingStream) SetDeadline(time.Time) error {
 }
 
 func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
-	peerID := peer.ID("rejected-peer")
-	for _, tc := range []struct {
-		name   string
-		reject func(c *ConsensusHandlers)
-	}{
-		{"concurrency limit", func(c *ConsensusHandlers) {
-			c.rateLimiter.concurrency[peerID.String()] = maxConcurrentRequestsPerPeer
-		}},
-		{"rate limit", func(c *ConsensusHandlers) {
-			key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
-			c.rateLimiter.punished.Store(key, time.Now().Add(time.Hour))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
-			tc.reject(c)
-			stream := &deadlineRecordingStream{
-				deadlineFailingStream: deadlineFailingStream{conn: &remotePeerConn{peerID: peerID}},
-			}
-			handlerCalled := false
-
-			c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
-				handlerCalled = true
-				return nil
-			})(stream)
-
-			require.False(t, handlerCalled)
-			require.Equal(t, []int{0}, stream.deadlineAfterBytes, "SetDeadline must run once, before the error response is written")
-			require.NotZero(t, stream.written)
-		})
+	key := peerProtocolKey{peerID: peer.ID("rejected-peer").String(), protocol: communication.PingProtocolV1}
+	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
+	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
+	stream := &deadlineRecordingStream{
+		deadlineFailingStream: deadlineFailingStream{conn: &remotePeerConn{peerID: peer.ID("rejected-peer")}},
 	}
+	handlerCalled := false
+
+	c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
+		handlerCalled = true
+		return nil
+	})(stream)
+
+	require.False(t, handlerCalled)
+	require.Equal(t, []int{0}, stream.deadlineAfterBytes, "SetDeadline must run once, before the error response is written")
+	require.NotZero(t, stream.written)
 }

@@ -41,8 +41,6 @@ var errNoRebuildCredit = errors.New("execution payload envelope rebuild credit e
 // [New in Gloas:EIP7732]
 func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.Stream) error {
 	start := c.now()
-	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
-	defer cancel()
 	replyUnavailable := func() error {
 		if err := c.renewChunkWriteDeadline(s, start); err != nil {
 			return err
@@ -77,9 +75,13 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	if cost := int(min(req.Count, maxPayloads)) - 1; !c.consumeRateLimit(s, cost) {
+	limit, waited := c.consumeRateLimit(s, int(min(req.Count, maxPayloads))-1)
+	if limit == 0 {
 		return nil
 	}
+	start = start.Add(waited)
+	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
+	defer cancel()
 
 	minServeEpoch := minExecutionPayloadServeEpoch(c.beaconConfig, curEpoch, c.forkChoiceReader.FinalizedCheckpoint().Epoch)
 
@@ -121,7 +123,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		childSlot uint64
 		child     *cltypes.SignedBeaconBlock
 	}
-	responseCandidates := make([]responseCandidate, 0, maxPayloads)
+	responseCandidates := make([]responseCandidate, 0, limit)
 	type canonicalBlock struct {
 		root  common.Hash
 		slot  uint64
@@ -189,7 +191,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 					child:     current.block,
 				})
 				pending = nil
-				if uint64(len(responseCandidates)) == maxPayloads {
+				if len(responseCandidates) == limit {
 					return false
 				}
 			}
@@ -230,7 +232,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 			} else {
 				return replyUnavailable()
 			}
-		} else if uint64(len(responseCandidates)) == maxPayloads {
+		} else if len(responseCandidates) == limit {
 			pending = nil
 		}
 	}
@@ -296,8 +298,6 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 // [New in Gloas:EIP7732]
 func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Stream) error {
 	start := c.now()
-	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
-	defer cancel()
 
 	curEpoch := c.ethClock.GetCurrentEpoch()
 	if curEpoch < c.beaconConfig.GloasForkEpoch {
@@ -318,9 +318,13 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		return nil
 	}
 
-	if cost := req.Length() - 1; !c.consumeRateLimit(s, cost) {
+	limit, waited := c.consumeRateLimit(s, req.Length()-1)
+	if limit == 0 {
 		return nil
 	}
+	start = start.Add(waited)
+	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
+	defer cancel()
 
 	tx, err := c.indiciesDB.BeginRo(requestCtx)
 	if err != nil {
@@ -367,7 +371,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	seen := make(map[common.Hash]struct{}, req.Length())
 	stopped := false
 	req.Range(func(_ int, blockRoot common.Hash, _ int) bool {
-		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
+		if count >= limit || c.responseBudgetSpent(start, count) {
 			return false
 		}
 		if _, ok := seen[blockRoot]; ok {
@@ -424,7 +428,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 
 	peerID := s.Conn().RemotePeer().String()
 	for _, candidate := range rebuildCandidates {
-		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
+		if count >= limit || c.responseBudgetSpent(start, count) {
 			break
 		}
 		if c.forkChoiceReader.IsEnvelopeRejected(candidate.blockRoot) {

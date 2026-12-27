@@ -40,9 +40,11 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 		return nil
 	}
 
-	if cost := int(count) - 1; !c.consumeRateLimit(s, cost) {
+	limit, waited := c.consumeRateLimit(s, int(count)-1)
+	if limit == 0 {
 		return nil
 	}
+	start = start.Add(waited)
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
 	if err != nil {
@@ -51,8 +53,8 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	defer tx.Rollback()
 
 	currentRoot := req.BeaconRoot
-	for sent := range count {
-		if c.responseBudgetSpent(start, int(sent)) {
+	for sent := range limit {
+		if c.responseBudgetSpent(start, sent) {
 			break
 		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
@@ -75,7 +77,7 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			return err
 		}
 
-		if c.responseBudgetSpent(start, int(sent)) {
+		if c.responseBudgetSpent(start, sent) {
 			break
 		}
 		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {

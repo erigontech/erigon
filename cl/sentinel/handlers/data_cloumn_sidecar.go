@@ -34,8 +34,6 @@ func columnsByRootRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
 
 func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) error {
 	start := c.now()
-	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
-	defer cancel()
 	curEpoch := c.ethClock.GetCurrentEpoch()
 
 	// Use current epoch's version for decoding (supports Fulu and GLOAS)
@@ -76,9 +74,13 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 	}
 
 	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
-	if cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars); !c.consumeRateLimit(s, cost) {
+	limit, waited := c.consumeRateLimit(s, requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars))
+	if limit == 0 {
 		return nil
 	}
+	start = start.Add(waited)
+	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
+	defer cancel()
 
 	curSlot := c.ethClock.GetCurrentSlot()
 	if startSlot > curSlot {
@@ -90,11 +92,11 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return err
 	}
 	defer tx.Rollback()
-	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot)
+	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, uint64(limit))
 }
 
 // writeColumnsByRange serves whole blocks. Columns a block does not store take none of the response limit.
-func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot uint64) error {
+func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot, limit uint64) error {
 	requested := make([]uint64, 0, req.Columns.Length())
 	req.Columns.Range(func(_ int, columnIndex uint64, _ int) bool {
 		requested = append(requested, columnIndex)
@@ -103,7 +105,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 	slices.Sort(requested)
 	requested = slices.Compact(requested)
 	served := uint64(0)
-	for slot := startSlot; slot < endSlot && served < c.beaconConfig.MaxRequestDataColumnSidecars && ctx.Err() == nil; slot++ {
+	for slot := startSlot; slot < endSlot && served < limit && ctx.Err() == nil; slot++ {
 		if slot > curSlot {
 			// slot is in the future
 			break
@@ -146,7 +148,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 		if len(columns) == 0 {
 			continue
 		}
-		if served > 0 && served+uint64(len(columns)) > c.beaconConfig.MaxRequestDataColumnSidecars {
+		if served > 0 && served+uint64(len(columns)) > limit {
 			break
 		}
 
@@ -210,9 +212,11 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	if totalColumns == 0 {
 		return nil
 	}
-	if cost := requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars); !c.consumeRateLimit(s, cost) {
+	limit, waited := c.consumeRateLimit(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
+	if limit == 0 {
 		return nil
 	}
+	start = start.Add(waited)
 
 	curSlot := c.ethClock.GetCurrentSlot()
 	curEpoch = curSlot / c.beaconConfig.SlotsPerEpoch
@@ -263,7 +267,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 		}
 
 		columns.Range(func(index int, columnIndex uint64, length int) bool {
-			if count >= int(c.beaconConfig.MaxRequestDataColumnSidecars) {
+			if count >= limit {
 				// max number of sidecars reached
 				return false
 			}

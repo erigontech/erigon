@@ -19,6 +19,8 @@ package handlers
 import (
 	"bytes"
 	"io"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,9 +38,6 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-// TestPingRateLimit verifies end-to-end that the per-peer rate limiter rejects
-// excess ping requests over real libp2p streams. Ping has burst=2, so the 3rd
-// request is rate-limited. The 4th verifies the 30s punishment period is active.
 func TestPingRateLimit(t *testing.T) {
 	ctx := t.Context()
 
@@ -62,6 +61,8 @@ func TestPingRateLimit(t *testing.T) {
 		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, ethClock,
 		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
+	var skipped atomic.Int64
+	c.rateLimiter.now = func() time.Time { return time.Now().Add(time.Duration(skipped.Load())) }
 	c.Start()
 
 	sendPing := func() byte {
@@ -86,24 +87,12 @@ func TestPingRateLimit(t *testing.T) {
 	// Ping burst = 2. First 2 should succeed.
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 1 should succeed")
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 2 should succeed")
-	// 3rd ping exhausts the bucket and triggers punishment.
-	require.Equal(t, byte(InvalidRequestPrefix), sendPing(), "ping 3 should be rate-limited")
-
-	value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: client.ID().String(), protocol: communication.PingProtocolV1})
-	require.True(t, ok)
-	bucket := value.(*tokenBucket)
-	bucket.mu.Lock()
-	bucket.tokens = bucket.maxTokens
-	bucket.mu.Unlock()
-	// 4th ping: the bucket is full, so only the punishment can reject it.
-	require.Equal(t, byte(InvalidRequestPrefix), sendPing(), "ping 4 should be rejected (punishment)")
+	skipped.Store(int64(4800 * time.Millisecond))
+	start := time.Now()
+	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 3 should be served after a wait")
+	require.Greater(t, time.Since(start), 100*time.Millisecond, "ping 3 must wait for its token")
 }
 
-// TestBlocksByRangeRateLimit verifies end-to-end that the per-item rate limiter
-// rejects blocks-by-range requests that exceed the token bucket over real libp2p
-// streams. The block protocol has burst=128, counted per response item.
-// First request for 96 blocks costs 96 tokens (32 left); second request for 96
-// blocks passes the 1-token admission but fails the 95-token batch check.
 func TestBlocksByRangeRateLimit(t *testing.T) {
 	ctx := t.Context()
 
@@ -135,63 +124,96 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 		&clparams.NetworkConfig{}, nil, beaconCfg, ethClock,
 		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
+	var skipped atomic.Int64
+	c.rateLimiter.now = func() time.Time { return time.Now().Add(time.Duration(skipped.Load())) }
 	c.Start()
 
-	sendBlocksByRange := func(start, count uint64) byte {
-		req := &cltypes.BeaconBlocksByRangeRequest{
-			StartSlot: start,
-			Count:     count,
-			Step:      1,
-		}
+	requestAllBlocks := func() []byte {
 		var reqBuf bytes.Buffer
-		err := ssz_snappy.EncodeAndWrite(&reqBuf, req)
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: 96, Step: 1}))
+		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.BeaconBlocksByRangeProtocolV2))
 		require.NoError(t, err)
-
-		stream, err := client.NewStream(ctx, server.ID(),
-			protocol.ID(communication.BeaconBlocksByRangeProtocolV2))
-		require.NoError(t, err)
-		defer func() {
-			_, _ = io.ReadAll(stream)
-			stream.Close()
-		}()
-		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
-
+		defer stream.Close()
+		require.NoError(t, stream.SetDeadline(time.Now().Add(20*time.Second)))
 		_, err = stream.Write(reqBuf.Bytes())
 		require.NoError(t, err)
 		require.NoError(t, stream.CloseWrite())
-
-		firstByte := make([]byte, 1)
-		_, err = stream.Read(firstByte)
+		resp, err := io.ReadAll(stream)
 		require.NoError(t, err)
-		return firstByte[0]
+		require.NotEmpty(t, resp)
+		require.Equal(t, byte(SuccessfulResponsePrefix), resp[0], "a valid request over the rate limit must wait, not fail")
+		return resp
 	}
 
-	// First request: 96 blocks → 96 tokens consumed (1 admission + 95 batch), 32 left.
-	resp := sendBlocksByRange(100, 96)
-	require.Equal(t, byte(SuccessfulResponsePrefix), resp,
-		"first blocks-by-range (96 blocks) should succeed")
+	first := requestAllBlocks()
+	require.Len(t, responseChunkEnds(t, first), 96)
 
-	// Second request: 96 blocks → admission passes (1 token, 31 left),
-	// batch cost fails (needs 95, only 31 available) → rate-limited.
-	resp = sendBlocksByRange(100, 96)
-	require.Equal(t, byte(InvalidRequestPrefix), resp,
-		"second blocks-by-range should be rate-limited (per-item cost)")
-
-	// The rejected batch does not punish the peer: a request that fits the remaining tokens is served.
-	resp = sendBlocksByRange(100, 16)
-	require.Equal(t, byte(SuccessfulResponsePrefix), resp,
-		"a smaller blocks-by-range should succeed after a rejected batch")
+	skipped.Store(int64(4800 * time.Millisecond))
+	start := time.Now()
+	require.True(t, bytes.Equal(first, requestAllBlocks()), "a valid request over the rate limit must be served in full")
+	require.Greater(t, time.Since(start), 100*time.Millisecond, "the response must wait for the missing tokens")
 }
 
-// A Count above MaxInt64 must still be charged, so a second request from the same peer is rate-limited.
+func TestSlowStreamsOnOneProtocolDoNotBlockAnotherProtocol(t *testing.T) {
+	ctx := t.Context()
+	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+
+	_, indiciesDB := setupStore(t)
+	_, beaconCfg := clparams.GetConfigsByNetwork(1)
+	c := NewConsensusHandlers(
+		ctx, tests.NewMockBlockReader(), indiciesDB, server,
+		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, getEthClock(t),
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
+	)
+	c.Start()
+
+	refused := false
+	for range 20 {
+		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.BeaconBlocksByRangeProtocolV2))
+		require.NoError(t, err)
+		defer func() { _ = stream.Reset() }()
+		_, err = stream.Write([]byte{24})
+		require.NoError(t, err)
+		require.NoError(t, stream.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+		code := make([]byte, 1)
+		if _, err = io.ReadFull(stream, code); err == nil {
+			require.Equal(t, byte(InvalidRequestPrefix), code[0])
+			refused = true
+			break
+		}
+		var timeout net.Error
+		require.ErrorAs(t, err, &timeout)
+		require.True(t, timeout.Timeout())
+	}
+	require.True(t, refused, "the open streams of one protocol must be capped")
+
+	stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.PingProtocolV1))
+	require.NoError(t, err)
+	defer stream.Close()
+	require.NoError(t, stream.SetDeadline(time.Now().Add(4*time.Second)))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.Ping{Id: 1}))
+	require.NoError(t, stream.CloseWrite())
+	code := make([]byte, 1)
+	_, err = io.ReadFull(stream, code)
+	require.NoError(t, err)
+	require.Equal(t, byte(SuccessfulResponsePrefix), code[0], "slow streams on another protocol must not refuse a ping")
+}
+
 func TestByRangeRateLimitHugeCount(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		protocol string
 		request  ssz.Marshaler
+		tokens   float64
 	}{
-		{"blobs", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 1<<63 + 1}},
-		{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{StartPeriod: 0, Count: 1<<63 + 1}},
+		{"blobs", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 1<<63 + 1}, 0},
+		{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{StartPeriod: 0, Count: 1<<63 + 1}, 28},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -210,6 +232,8 @@ func TestByRangeRateLimitHugeCount(t *testing.T) {
 				&clparams.NetworkConfig{}, nil, beaconCfg, getEthClock(t),
 				nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 			)
+			now := time.Now()
+			c.rateLimiter.now = func() time.Time { return now }
 			c.Start()
 
 			send := func() []byte {
@@ -227,18 +251,14 @@ func TestByRangeRateLimitHugeCount(t *testing.T) {
 				return resp
 			}
 
-			require.Empty(t, send(), "nothing is stored, so the first request returns nothing")
+			require.Empty(t, send(), "nothing is stored, so the request returns nothing")
 
 			value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: client.ID().String(), protocol: tc.protocol})
 			require.True(t, ok)
 			bucket := value.(*tokenBucket)
 			bucket.mu.Lock()
-			bucket.lastRefill = time.Now().Add(time.Hour) // no refill between the two requests
-			bucket.mu.Unlock()
-
-			resp := send()
-			require.NotEmpty(t, resp, "the second request must be rate-limited")
-			require.Equal(t, byte(InvalidRequestPrefix), resp[0])
+			defer bucket.mu.Unlock()
+			require.Equal(t, tc.tokens, bucket.tokens, "a count above MaxInt64 must pay for the largest response")
 		})
 	}
 }
