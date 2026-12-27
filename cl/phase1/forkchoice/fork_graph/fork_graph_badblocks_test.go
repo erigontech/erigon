@@ -180,3 +180,64 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Success, status)
 }
+
+func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
+	for _, verdict := range []string{"none", "before the failure", "after the failure"} {
+		t.Run("payload verdict "+verdict, func(t *testing.T) {
+			blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+			blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+			anchorState := state.New(&clparams.MainnetBeaconConfig)
+			require.NoError(t, utils.DecodeSSZSnappy(blockA, block1, int(clparams.Phase0Version)))
+			require.NoError(t, utils.DecodeSSZSnappy(blockC, block2, int(clparams.Phase0Version)))
+			require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+			graph, err := NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			disk := graph.(*forkGraphDisk)
+			_, status, err := graph.AddChainSegment(blockA, true)
+			require.NoError(t, err)
+			require.Equal(t, Success, status)
+			rootC, err := blockC.Block.HashSSZ()
+			require.NoError(t, err)
+
+			if verdict == "before the failure" {
+				graph.MarkHeaderAsInvalid(rootC)
+			}
+			disk.currentState.SetEth1DepositIndex(disk.currentState.Eth1DepositIndex() + 1)
+			_, status, err = graph.AddChainSegment(blockC, true)
+			require.Error(t, err)
+			require.Equal(t, InvalidBlock, status)
+			require.True(t, graph.IsBlockInvalid(rootC))
+			if verdict == "after the failure" {
+				graph.MarkHeaderAsInvalid(rootC)
+			}
+
+			_, status, err = graph.AddChainSegment(blockC, true)
+			require.NoError(t, err)
+			require.Equal(t, Success, status)
+			require.Equal(t, verdict != "none", graph.IsBlockInvalid(rootC))
+		})
+	}
+}
+
+func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
+	disk := &forkGraphDisk{}
+	root := common.Hash{1}
+	markFailed := func() { disk.markFailedTransition(root, 1) }
+	clearFailed := func() { disk.clearFailedTransition(root, 1) }
+	withVerdict := func(update func()) {
+		var wg sync.WaitGroup
+		wg.Go(update)
+		wg.Go(func() { disk.MarkHeaderAsInvalid(root) })
+		wg.Wait()
+	}
+	for range 10_000 {
+		withVerdict(markFailed)
+		require.True(t, disk.payloadInvalidated(root))
+		disk.badBlocks.Delete(root)
+
+		markFailed()
+		withVerdict(clearFailed)
+		require.True(t, disk.payloadInvalidated(root))
+		disk.badBlocks.Delete(root)
+	}
+}
