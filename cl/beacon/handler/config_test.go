@@ -136,6 +136,23 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"DOMAIN_BUILDER_DEPOSIT":                `"0x0e000000"`,
 		"DOMAIN_PROPOSER_PREFERENCES":           `"0x0d000000"`,
 		"DOMAIN_PTC_ATTESTER":                   `"0x0c000000"`,
+
+		"IZAR_FORK_VERSION":             `"0x09000000"`,
+		"IZAR_FORK_EPOCH":               `"18446744073709551615"`,
+		"CORE_SIZE":                     `"7168"`,
+		"ORBIT_SIZE":                    `"1024"`,
+		"ATTESTATION_SUBNET_COUNT_IZAR": `"1"`,
+		"SUBNETS_PER_NODE_IZAR":         `"1"`,
+		"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY": `"16384"`,
+		"PTC_SIZE_IZAR":                              `"32"`,
+		"ATTESTING_SET_EPOCHS":                       `"3"`,
+		"ATTESTING_SET_LIMIT":                        `"16384"`,
+		"MAX_EFFECTIVE_BALANCE_IZAR":                 `"8192000000000"`,
+		"MAX_ATTESTATIONS_IZAR":                      `"16"`,
+		"MAX_ATTESTATION_SIGNATURES_PER_BLOCK":       `"1024"`,
+		"MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK": `"128"`,
+		"MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK": `"128"`,
+		"MAX_ATTESTER_SLASHINGS_IZAR":                `"64"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
