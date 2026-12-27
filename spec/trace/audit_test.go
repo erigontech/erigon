@@ -161,3 +161,52 @@ func TestTheRepositorySpecHasRulesInEveryLibrary(t *testing.T) {
 	require.Contains(t, libs, "spec/lean/Storage")
 	require.Equal(t, "spec/lean/Storage", dirs["Coordinates"])
 }
+
+// The site report is coverage-independent, so the checked-in copy is
+// reproducible from the table alone. Keeping it current is what turns the
+// duplicate side of the audit into a ratchet: a row that attributes one rule to
+// several declarations cannot be added without the group showing up here.
+func TestTheCheckedInSiteReportIsCurrent(t *testing.T) {
+	root := repoRoot(t)
+
+	rep, err := Audit(root)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	claims, _, err := TableClaims(root, nil)
+	if err != nil {
+		t.Fatalf("table claims: %v", err)
+	}
+	want := SiteReport(rep, claims)
+
+	path := filepath.Join(root, "spec", "lean", "SITES.md")
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(got) != want {
+		t.Fatalf("%s is stale; regenerate with\n"+
+			"  go run ./spec/trace/cmd/spectrace -root . -retest -sites spec/lean/SITES.md", path)
+	}
+}
+
+// A rule the table ties to one declaration is traced; one tied to several is
+// not, because nothing says which of them carries it. Grouping by site-set
+// recovers the row, so one coarse row reports as one group rather than as one
+// finding per rule it names.
+func TestUntracedGroupsRulesByTheirSiteSet(t *testing.T) {
+	claims := []Claim{
+		{File: "a.go", Decl: "One", Rules: []string{"Demo.shared", "Demo.alone"}},
+		{File: "b.go", Decl: "Two", Rules: []string{"Demo.shared"}},
+		{File: "c.go", Decl: "Three", Rules: []string{"Demo.other"}},
+	}
+
+	sites := RuleSites(claims)
+	require.Len(t, sites["Demo.alone"], 1, "a rule named by one declaration is traced")
+	require.Len(t, sites["Demo.shared"], 2, "a rule named by two is not")
+
+	groups := Untraced(claims)
+	require.Len(t, groups, 1, "only the rule with several sites is reported")
+	require.Equal(t, []string{"Demo.shared"}, groups[0].Rules)
+	require.Equal(t, []string{"`a.go` `One`", "`b.go` `Two`"}, groups[0].Sites)
+}

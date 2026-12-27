@@ -1801,9 +1801,10 @@
       "Lookup.the_offer_is_withdrawn_before_the_files_go",
       "Lookup.the_refusal_is_recorded_before_the_files_go",
       "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
-      "Lookup.writing_stops_before_the_files_go"
+      "Lookup.writing_stops_before_the_files_go",
+      "Ownership.a_stranded_claim_belongs_to_nobody"
     ],
-    "hash": "ca6b18a2ed9a8f95",
+    "hash": "b7c063f25510dd04",
     "evidence": "exercised"
   },
   {
@@ -2799,6 +2800,24 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "f203699e420ac738",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/inventory.go",
+    "decl": "Inventory.AbandonRebuild",
+    "rules": [
+      "Ownership.a_removal_can_always_retract_its_claim"
+    ],
+    "hash": "5ab04dc6de1f003d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/inventory.go",
+    "decl": "Inventory.IsProducing",
+    "rules": [
+      "Ownership.strandedClaim"
+    ],
+    "hash": "9b557e68a41edba3",
     "evidence": "exercised"
   },
   {

@@ -144,6 +144,7 @@ var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Lookup_writing_stops_before_the_files_go
+var _ = traced.Ownership_a_stranded_claim_belongs_to_nobody
 var _ = traced.Reclamation_Reclaim
 var _ = traced.Reclamation_a_sound_policy_leaves_the_read_listing_alone
 var _ = traced.Reclamation_soundFor
@@ -152,7 +153,7 @@ var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
 var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 
-// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go, Ownership.a_stranded_claim_belongs_to_nobody
 var _ = (*Provider).FinalizeUnwind
 
 // Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer

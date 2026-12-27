@@ -3661,7 +3661,7 @@ var StorageProviderWithdrawNamespaces = Translation{
 	},
 }
 
-// StorageProviderFinalizeUnwind is the recorded translation of 6 rules into
+// StorageProviderFinalizeUnwind is the recorded translation of 7 rules into
 // node/components/storage/provider_unwind_finalize.go,
 // Provider.FinalizeUnwind.
 //
@@ -3672,14 +3672,15 @@ var StorageProviderWithdrawNamespaces = Translation{
 //   - Lookup.the_refusal_is_recorded_before_the_files_go, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_refusal_is_recorded_before_the_offer_comes_off, in spec/lean/Archival/Lookup.lean
 //   - Lookup.writing_stops_before_the_files_go, in spec/lean/Archival/Lookup.lean
+//   - Ownership.a_stranded_claim_belongs_to_nobody, in spec/lean/Archival/Ownership.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage.Provider.FinalizeUnwind].
 //
-// Code hash ca6b18a2ed9a8f95; a test runs it.
+// Code hash b7c063f25510dd04; a test runs it.
 var StorageProviderFinalizeUnwind = Translation{
 	File:     "node/components/storage/provider_unwind_finalize.go",
 	Decl:     "Provider.FinalizeUnwind",
-	Hash:     "ca6b18a2ed9a8f95",
+	Hash:     "b7c063f25510dd04",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,
@@ -3688,6 +3689,7 @@ var StorageProviderFinalizeUnwind = Translation{
 		Lookup_the_refusal_is_recorded_before_the_files_go,
 		Lookup_the_refusal_is_recorded_before_the_offer_comes_off,
 		Lookup_writing_stops_before_the_files_go,
+		Ownership_a_stranded_claim_belongs_to_nobody,
 	},
 }
 
@@ -5690,6 +5692,45 @@ var SnapshotWithReadersIn = Translation{
 		Lookup_the_namespace_names_the_document,
 		Lookup_two_namespaces_do_not_share_a_document,
 		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotInventoryAbandonRebuild is the recorded translation of one rule
+// into node/components/storage/snapshot/inventory.go,
+// Inventory.AbandonRebuild.
+//
+// Rules carried:
+//   - Ownership.a_removal_can_always_retract_its_claim, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.AbandonRebuild].
+//
+// Code hash 5ab04dc6de1f003d; a test runs it.
+var SnapshotInventoryAbandonRebuild = Translation{
+	File:     "node/components/storage/snapshot/inventory.go",
+	Decl:     "Inventory.AbandonRebuild",
+	Hash:     "5ab04dc6de1f003d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_a_removal_can_always_retract_its_claim,
+	},
+}
+
+// SnapshotInventoryIsProducing is the recorded translation of one rule into
+// node/components/storage/snapshot/inventory.go, Inventory.IsProducing.
+//
+// Rules carried:
+//   - Ownership.strandedClaim, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.IsProducing].
+//
+// Code hash 9b557e68a41edba3; a test runs it.
+var SnapshotInventoryIsProducing = Translation{
+	File:     "node/components/storage/snapshot/inventory.go",
+	Decl:     "Inventory.IsProducing",
+	Hash:     "9b557e68a41edba3",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_strandedClaim,
 	},
 }
 

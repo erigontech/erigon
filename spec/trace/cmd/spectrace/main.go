@@ -51,6 +51,7 @@ func main() {
 	root := flag.String("root", ".", "repository root")
 	cover := flag.String("cover", "", "coverage profile from `go test -coverprofile`")
 	todo := flag.String("todo", "", "write the rules no row names to this file")
+	sitesOut := flag.String("sites", "", "write the rules no single declaration carries to this file")
 	ledger := flag.String("ledger", ledgerPath, "recorded claims")
 	record := flag.Bool("record", false, "rewrite the ledger from the tree, affirming every claim")
 	retest := flag.Bool("retest", false, "run the tests of the packages whose claims drifted")
@@ -121,6 +122,12 @@ func main() {
 			fail(err)
 		}
 		fmt.Printf("\nwrote %d outstanding rules to %s\n", len(trace.Outstanding(rep, claims)), *todo)
+	}
+	if *sitesOut != "" {
+		if err := os.WriteFile(*sitesOut, []byte(trace.SiteReport(rep, claims)), 0o644); err != nil {
+			fail(err)
+		}
+		fmt.Printf("\nwrote %d untraced rule groups to %s\n", len(trace.Untraced(claims)), *sitesOut)
 	}
 
 	if *record {
