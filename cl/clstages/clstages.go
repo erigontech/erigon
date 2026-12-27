@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
 type StageGraph[CONFIG any, ARGUMENTS any] struct {
@@ -67,6 +68,7 @@ func (s *StageGraph[CONFIG, ARGUMENTS]) StartWithStage(ctx context.Context, star
 		}()
 		err := <-errch
 		dur := time.Since(start)
+		metrics.GetOrCreateSummaryWithLabels("caplin_stage_duration_seconds", []string{"stage"}, []string{stageName}).Observe(dur.Seconds())
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || err.Error() == "timeout waiting for blocks" {
 				lg.Debug("error executing clstage", "err", err)

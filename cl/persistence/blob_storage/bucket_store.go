@@ -67,7 +67,10 @@ type bucketStore struct {
 	pruneFloor  atomic.Uint64
 	bucketLocks []sync.RWMutex
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
-	dropRows func(roots []common.Hash) error
+	dropRows    func(roots []common.Hash) error
+	wakeCleanup chan<- struct{}
+	onPrune     func(uint64)
+	stopped     func() error
 }
 
 func (b *bucketStore) init(fs afero.Fs) {
@@ -263,6 +266,10 @@ func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, f
 }
 
 func (b *bucketStore) buckets() ([]uint64, error) {
+	return b.listBuckets("")
+}
+
+func (b *bucketStore) listBuckets(prefix string) ([]uint64, error) {
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
 		return nil, err
@@ -272,7 +279,10 @@ func (b *bucketStore) buckets() ([]uint64, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		name := entry.Name()
+		name, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok {
+			continue
+		}
 		bucket, err := strconv.ParseUint(name, 10, 64)
 		if err != nil || strconv.FormatUint(bucket, 10) != name {
 			continue
@@ -299,6 +309,9 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	}
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
+		if b.onPrune != nil {
+			b.onPrune(slot)
+		}
 	}
 	effectiveFloor := b.pruneFloor.Load()
 	b.pruneMutex.Unlock()
@@ -309,6 +322,9 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	}
 	var firstErr error
 	for _, bucket := range buckets {
+		if b.stopped != nil && b.stopped() != nil {
+			return b.stopped()
+		}
 		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
@@ -335,6 +351,9 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 	l := b.forBucket(bucket)
 	l.Lock()
 	defer l.Unlock()
+	if b.wakeCleanup != nil {
+		return b.retireBucket(name)
+	}
 	return b.fs.RemoveAll(name)
 }
 
@@ -347,6 +366,9 @@ func (b *bucketStore) bucketRoots(dir string) ([]common.Hash, error) {
 	seen := map[common.Hash]struct{}{}
 	var roots []common.Hash
 	for {
+		if b.stopped != nil && b.stopped() != nil {
+			return nil, b.stopped()
+		}
 		names, err := f.Readdirnames(listBatch)
 		for _, name := range names {
 			hex, _, _ := strings.Cut(name, "_")

@@ -2,6 +2,11 @@ package stages
 
 import (
 	"context"
+	"sync"
+	"time"
+
+	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -64,6 +69,52 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		return err
 	}
 
+	if cfg.sidecarWake == nil {
+		// Standalone calls have no service to own a worker.
+		cfg.pruneSidecars(ctx, logger, currentSlot)
+	} else {
+		select {
+		case cfg.sidecarWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+// StartSidecarMaintenance starts one worker before the stage loop. Requests
+// coalesce while a scan runs. The worker samples the clock when it catches up.
+func (cfg *Cfg) StartSidecarMaintenance(ctx context.Context, logger log.Logger) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	cfg.sidecarWake = make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cfg.sidecarWake:
+				if ctx.Err() == nil {
+					cfg.pruneSidecars(ctx, logger, cfg.ethClock.GetCurrentSlot())
+				}
+			}
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+var maintenanceDuration = metrics.GetOrCreateSummary("caplin_sidecar_maintenance_seconds")
+
+func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlot uint64) {
+	defer maintenanceDuration.ObserveDuration(time.Now())
+	// Keep the stage runner's panic isolation when executing off the loop.
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[Caplin] panic pruning sidecars", "err", r, "stack", dbg.Stack())
+		}
+	}()
 	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
 	// stage does not retain data forever.
 	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
@@ -71,13 +122,15 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+	if ctx.Err() == nil && cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
 			logger.Warn("failed to retire blob snapshots", "err", err)
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil {
 		logger.Warn("failed to prune data column sidecars", "err", err)
 	}
-	return nil
 }
