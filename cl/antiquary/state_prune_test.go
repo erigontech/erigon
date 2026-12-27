@@ -232,7 +232,7 @@ func TestStatePruneBudget(t *testing.T) {
 func TestStatePruneEnvConfig(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	newA := func() *Antiquary {
-		return NewAntiquary(context.Background(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+		return NewAntiquary(context.Background(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	}
 	require.False(t, newA().statePruneDisabled)
 	require.Zero(t, newA().statePruneTimeout)
@@ -247,7 +247,7 @@ func TestStatePruneEnvConfig(t *testing.T) {
 func TestStatePruneBacklog(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	ctx := context.Background()
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		if err := state_accessors.SetStatePruneProgress(tx, kv.BlockRoot, 10); err != nil {
 			return err
@@ -272,7 +272,7 @@ func TestFloorStatePruneMarkers(t *testing.T) {
 	ctx := context.Background()
 	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, datadir.New(t.TempDir()), snapshotsync.MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig), log.New())
 	t.Cleanup(stateSn.Close)
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		if err := state_accessors.SetStatePruneProgress(tx, kv.BlockRoot, 100); err != nil {
 			return err
@@ -291,7 +291,7 @@ func TestStatePruneKillSwitch(t *testing.T) {
 	ctx := context.Background()
 	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, datadir.New(t.TempDir()), snapshotsync.MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig), log.New())
 	t.Cleanup(stateSn.Close)
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	a.statePruneBoundaryFn = func(string) uint64 { return 50 }
 
 	a.statePruneDisabled = true
@@ -322,7 +322,7 @@ func TestPruneFrozenStateTablesCapsBoundaryToFlushed(t *testing.T) {
 	ctx := context.Background()
 	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, datadir.New(t.TempDir()), snapshotsync.MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig), log.New())
 	t.Cleanup(stateSn.Close)
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	a.statePruneBoundaryFn = func(string) uint64 { return 80 }
 
 	// Coverage says 80, but a resumed reconstruction has only re-flushed rows
@@ -357,7 +357,7 @@ func TestStatePruneWiredIntoAntiquaryCycle(t *testing.T) {
 		vt := state_accessors.NewStaticValidatorTable()
 		stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, datadir.New(t.TempDir()), snapshotsync.MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig), log.New())
 		t.Cleanup(stateSn.Close)
-		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, reader, sn, log.New(), true, true, true, false, nil)
+		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, stateSn, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 		a.maxSlotsPerCommit = 8
 		a.statePruneDisabled = disabled
 		calls := &atomic.Int64{}

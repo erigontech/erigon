@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 )
 
@@ -64,7 +65,6 @@ type fillFixture struct {
 	sidecars map[common.Hash][]*cltypes.BlobSidecar
 	tip      common.Hash // the last block added; the next one builds on it
 	payload  common.Hash
-	frozen   uint64 // the frozen blob frontier
 	version  clparams.StateVersion
 }
 
@@ -215,7 +215,7 @@ func (f *fillFixture) fill(cmd *BlobArchiveStoreFill, store blob_storage.BlobSto
 	if store == nil {
 		store = f.store
 	}
-	return cmd.fill(f.t.Context(), f.db, f.blocks, store, f.frozen)
+	return cmd.fill(f.t.Context(), f.db, f.blocks, store, nil)
 }
 
 func TestBlobArchiveStoreFillBuildsGloasSidecarsFromBlobs(t *testing.T) {
@@ -926,13 +926,91 @@ func TestBlobArchiveStoreFillKeepsTheEndpointQuery(t *testing.T) {
 	require.EqualValues(t, 1, requestsFor(requests, root))
 }
 
+const repairSpan = snaptype.CaplinMergeLimit
+
+type repairFixture struct {
+	*fillFixture
+	dirs     datadir.Dirs
+	from, to uint64
+}
+
+func (f *repairFixture) writeBeaconSegment(start uint64) {
+	f.t.Helper()
+	writeCapcliSnapshotSegment(f.t, f.dirs, snaptype.BeaconBlocks, start, start+repairSpan, func(slot uint64) []byte {
+		if block := f.blocks.blocks[slot]; block != nil {
+			return capcliBlockSnapshotWord(f.t, block)
+		}
+		return nil
+	})
+}
+
+func encodeSidecars(t *testing.T, sidecars []*cltypes.BlobSidecar) []byte {
+	t.Helper()
+	var out []byte
+	var err error
+	for _, sidecar := range sidecars {
+		out, err = sidecar.EncodeSSZ(out)
+		require.NoError(t, err)
+	}
+	return out
+}
+
+func newStoreBoundary(t *testing.T) (*repairFixture, common.Hash, common.Hash) {
+	t.Helper()
+	f := &repairFixture{fillFixture: newFillFixture(t), dirs: datadir.New(t.TempDir()), from: 8_650_000}
+	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
+	require.NoError(t, err)
+	defer db.Close()
+	f.db = db
+	hot := f.addBlock(f.from-1, 2)
+	frozen := f.addBlock(f.from, 2)
+	f.to = f.from + repairSpan
+	f.addBlock(f.to, 1)
+	f.writeBeaconSegment(f.from - repairSpan)
+	f.writeBeaconSegment(f.from)
+	f.writeBeaconSegment(f.to)
+	writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(slot uint64) []byte {
+		if slot == f.from {
+			return encodeSidecars(t, f.sidecars[frozen])
+		}
+		return nil
+	})
+	return f, hot, frozen
+}
+
+func TestBlobArchiveStoreFillFillsOnlyTheSlotBeforeTheFirstSegment(t *testing.T) {
+	f, hot, frozen := newStoreBoundary(t)
+	url, requests := f.endpoint(false)
+	cmd := BlobArchiveStoreFill{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:     f.from - 1,
+		ToSlot:       f.to + 1,
+		Endpoints:    []string{url},
+	}
+	require.ErrorContains(t, cmd.Run(t.Context()), "past the local chain")
+	require.Zero(t, requestsFor(requests, hot))
+	cmd.ToSlot = f.from
+	require.NoError(t, cmd.Run(t.Context()))
+	require.Zero(t, requestsFor(requests, frozen))
+	store, closeStore, err := cmd.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	defer closeStore()
+	require.True(t, storedBlobsValid(t.Context(), store, f.from-1, hot, f.blocks.blocks[f.from-1]))
+}
+
 func TestBlobArchiveStoreFillRefusesSlotsBelowTheFrozenFrontier(t *testing.T) {
-	f := newFillFixture(t)
-	f.addBlock(fillTestSlot, 1)
-	f.frozen = fillTestSlot + 1
+	f, _, _ := newStoreBoundary(t)
 	url, requests := f.endpoint(false)
 
-	err := f.fill(&BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot}, nil)
+	cmd := BlobArchiveStoreFill{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:     f.from,
+		ToSlot:       f.from,
+		Endpoints:    []string{url},
+	}
+	err := cmd.Run(t.Context())
 	require.ErrorContains(t, err, "served from blob segments")
 	n := 0
 	requests.Range(func(any, any) bool { n++; return true })
@@ -1092,7 +1170,7 @@ func TestBlobArchiveStoreFillSparseWindowReads(t *testing.T) {
 	url, _ := f.endpoint(false)
 	reader := &fillReadCounter{BeaconSnapshotReader: f.blocks}
 	cmd := &BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot + slots - 1, DryRun: true}
-	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, 0))
+	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, nil))
 	t.Logf("sparse slots=%d reads=%d", slots, reader.reads.Load())
 	require.LessOrEqual(t, reader.reads.Load(), 2*slots+64, "the window search scanned a blob-free interval more than once")
 }
@@ -1130,7 +1208,7 @@ func TestBlobArchiveStoreFillDenseWindowReads(t *testing.T) {
 	url, _, _, requests := f.prunedChain(notServedAnswers["400"])
 	reader := &fillReadCounter{BeaconSnapshotReader: f.blocks}
 	cmd := &BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot + windowTestSlots - 1, DryRun: true}
-	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, 0))
+	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, nil))
 	t.Logf("dense slots=%d reads=%d requests=%d", windowTestSlots, reader.reads.Load(), requests.Load())
 	require.EqualValues(t, fillTestSlot+windowTestServedFrom, cmd.windows[0].from.Load())
 	require.LessOrEqual(t, reader.reads.Load(), uint64(windowTestSlots+64))
@@ -1144,7 +1222,7 @@ func TestBlobArchiveStoreCheckPassesAfterFillingASkippedGloasPayload(t *testing.
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, false)
 	require.NoError(t, err)
 	require.Zero(t, mismatched)
 }
@@ -1164,7 +1242,7 @@ func TestBlobArchiveStoreCheckKeepsTheBlobsOfASkippedGloasPayload(t *testing.T) 
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, true)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, true)
 	require.NoError(t, err)
 	require.Zero(t, mismatched)
 	require.True(t, f.storedValid(fillTestSlot+1, skipped))
@@ -1185,7 +1263,7 @@ func TestBlobArchiveStoreCheckFlagsPartialBlobsOfASkippedGloasPayload(t *testing
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, true)
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched)
 	require.Zero(t, unresolved)

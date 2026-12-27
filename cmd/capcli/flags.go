@@ -231,6 +231,7 @@ func (b *BenchmarkNode) command() *cli.Command {
 
 var (
 	blobStoreCheckFromSlotFlag = &cli.Uint64Flag{Name: "from-slot", Usage: "from slot"}
+	blobStoreCheckMinSlotFlag  = &cli.Uint64Flag{Name: "min-slot", Usage: "lowest slot to check (inclusive, defaults to the Deneb slot)"}
 	blobStoreCheckRemoveFlag   = &cli.BoolFlag{
 		Name:  "remove-mismatched",
 		Usage: "delete the stored sidecars and index entry of every mismatched slot instead of only reporting it",
@@ -243,6 +244,7 @@ func (b *BlobArchiveStoreCheck) fromCmd(cmd *cli.Command) error {
 		return err
 	}
 	b.FromSlot = cmd.Uint64(blobStoreCheckFromSlotFlag.Name)
+	b.MinSlot = cmd.Uint64(blobStoreCheckMinSlotFlag.Name)
 	b.RemoveMismatched = cmd.Bool(blobStoreCheckRemoveFlag.Name)
 	return nil
 }
@@ -287,7 +289,7 @@ func (b *BlobArchiveStoreCheck) command() *cli.Command {
 	return &cli.Command{
 		Name:  "blob-archive-store-check",
 		Usage: "blob archive store check",
-		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, blobStoreCheckFromSlotFlag, blobStoreCheckRemoveFlag},
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, blobStoreCheckFromSlotFlag, blobStoreCheckMinSlotFlag, blobStoreCheckRemoveFlag},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			if err := b.fromCmd(cmd); err != nil {
 				return err

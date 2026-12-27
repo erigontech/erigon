@@ -64,7 +64,7 @@ func setupGloasReplay(t *testing.T, fixture string) (kv.RwDB, []*cltypes.SignedB
 	require.NoError(t, err)
 	vt := state_accessors.NewStaticValidatorTable()
 	ctx := context.Background()
-	a := antiquary.NewAntiquary(ctx, nil, antiquaryState, vt, cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := antiquary.NewAntiquary(ctx, nil, antiquaryState, vt, cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 
 	readerVT := state_accessors.NewStaticValidatorTable()
@@ -85,7 +85,7 @@ func runTest(t *testing.T, blocks []*cltypes.SignedBeaconBlock, preState, postSt
 	require.NoError(t, sn.OnHeadState(postState))
 	ctx := context.Background()
 	vt := state_accessors.NewStaticValidatorTable()
-	a := antiquary.NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := antiquary.NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 	// Now lets test it against the reader
 	tx, err := db.BeginRw(ctx)
