@@ -261,6 +261,9 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable); err != nil {
 			return false, err
 		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, slot, cfg.downloader.Progress()+1); err != nil {
+			return false, err
+		}
 		// we need to backfill an equivalent number of blobs to the blocks
 		hasDownloadEnoughForImmediateBlobsBackfilling := true
 		if cfg.caplinConfig.ImmediateBlobsBackfilling {
