@@ -116,10 +116,12 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 	if !s.startWrite(slot) {
 		return nil
 	}
-	defer s.finishWrite()
 	bucket := s.forBucket(slot / subdivisionSlot)
 	bucket.RLock()
 	defer bucket.RUnlock()
+	// The bucket lock now excludes removal. Keeping pruneMutex across
+	// pack I/O would let a queued prune stall writes to other buckets.
+	s.finishWrite()
 
 	dir, file := s.packPath(slot, root)
 	pk, err := s.openPackFile(file)

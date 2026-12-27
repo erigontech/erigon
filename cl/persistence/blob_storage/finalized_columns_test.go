@@ -219,3 +219,40 @@ func TestCompactWorkerFullCustody(t *testing.T) {
 		require.Equal(t, uint64(i), col.Index)
 	}
 }
+
+func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
+	const expired, packing, live = subdivisionSlot, 3 * subdivisionSlot, 4 * subdivisionSlot
+	oldRoot, root, liveRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(packing, root))
+	s := implOf(newBatchHarness(t, fs))
+	ctx := t.Context()
+	writeLoose(t, s, oldRoot, expired)
+	writeLoose(t, s, root, packing)
+	require.NoError(t, s.WriteColumnSidecars(ctx, root, 1, createTestDataColumnSidecar(packing, 1)))
+
+	fs.armed.Store(true)
+	defer fs.let()
+	packed := make(chan error, 1)
+	go func() { packed <- s.compactColumns(ctx, packing, root) }()
+	fs.waitForRename(t)
+
+	pruned := make(chan error, 1)
+	go func() { pruned <- s.PruneBelow(packing) }()
+	require.NoError(t, waitForResult(t, pruned))
+	require.False(t, columnExists(t, s, expired, oldRoot, 0))
+
+	// Expiring the bucket being packed must wait for publication. The
+	// floor can still advance and admit writes in the next bucket.
+	go func() { pruned <- s.PruneBelow(live) }()
+	require.Eventually(t, func() bool { return s.pruneFloor.Load() == live }, 5*time.Second, time.Millisecond)
+	written := make(chan error, 1)
+	go func() { written <- s.WriteColumnSidecars(ctx, liveRoot, 0, createTestDataColumnSidecar(live, 0)) }()
+	require.NoError(t, waitForResult(t, written))
+	requireAllReadable(t, s, packing, root, 0, 1)
+
+	fs.let()
+	require.NoError(t, waitForResult(t, packed))
+	require.NoError(t, waitForResult(t, pruned))
+	require.False(t, columnExists(t, s, packing, root, 0))
+	requireAllReadable(t, s, live, liveRoot, 0)
+}
