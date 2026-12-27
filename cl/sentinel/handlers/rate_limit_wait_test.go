@@ -370,13 +370,13 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 	key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
 	synctest.Test(t, func(t *testing.T) {
 		c := &ConsensusHandlers{ctx: t.Context(), host: h, rateLimiter: newPeerRateLimiter()}
-		require.Zero(t, c.rateLimiter.consumeTokens(key.peerID, key.protocol, 2))
 		stream := &deadlineRecordingStream{
 			conn: &remotePeerConn{peerID: peerID},
 			onClose: func() {
 				require.NotContains(t, c.rateLimiter.concurrency, key, "the slot must be free before the peer sees the end of the response")
 			},
 		}
+		setTokens(c.rateLimiter, stream, 0, 0.1)
 		start := time.Now()
 		var servedAfter time.Duration
 

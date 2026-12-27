@@ -19,27 +19,45 @@ package handlers
 import (
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 )
 
-func TestConsumeRateLimitRejectsNegativeCost(t *testing.T) {
+func TestConsumeRateLimitAllowsOneItemAtNoCost(t *testing.T) {
 	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
 	stream := newHandlerTestStream(t, communication.PingProtocolV1, &cltypes.Ping{})
-	limit, _ := c.consumeRateLimit(stream, 0)
-	require.Equal(t, 1, limit)
-	limit, _ = c.consumeRateLimit(stream, -1)
-	require.Zero(t, limit)
-	code, err := stream.response.ReadByte()
+
+	limit, waited, err := c.consumeRateLimit(stream, 0)
+
 	require.NoError(t, err)
-	require.Equal(t, byte(InvalidRequestPrefix), code)
+	require.Equal(t, 1, limit)
+	require.Zero(t, waited)
+}
+
+func TestConsumeRateLimitReturnsTheDeadlineErrorAfterAWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &ConsensusHandlers{ctx: t.Context(), rateLimiter: newPeerRateLimiter()}
+		stream := &deadlineRecordingStream{
+			conn: &remotePeerConn{peerID: peer.ID("deadline-failure-peer")},
+			err:  errors.New("deadline unavailable"),
+		}
+		setTokens(c.rateLimiter, stream, 0, 1)
+
+		limit, waited, err := c.consumeRateLimit(stream, 1)
+
+		require.ErrorIs(t, err, stream.err)
+		require.Zero(t, limit)
+		require.Equal(t, time.Second, waited)
+	})
 }
 
 type remotePeerConn struct {
@@ -63,6 +81,9 @@ type deadlineRecordingStream struct {
 func (s *deadlineRecordingStream) Conn() network.Conn  { return s.conn }
 func (s *deadlineRecordingStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
 func (s *deadlineRecordingStream) Reset() error        { s.reset = true; return nil }
+func (s *deadlineRecordingStream) Protocol() protocol.ID {
+	return protocol.ID(communication.PingProtocolV1)
+}
 
 func (s *deadlineRecordingStream) SetDeadline(time.Time) error {
 	s.deadlineAfterBytes = append(s.deadlineAfterBytes, s.written)

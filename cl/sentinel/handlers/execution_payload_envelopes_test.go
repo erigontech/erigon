@@ -537,7 +537,7 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 		bucket := value.(*tokenBucket)
 		bucket.mu.Lock()
 		defer bucket.mu.Unlock()
-		require.Zero(t, bucket.tokens, "the request must pay for 128 envelopes")
+		require.Equal(t, bucket.maxTokens-128, bucket.tokens, "the request must pay for 128 envelopes")
 	}
 }
 

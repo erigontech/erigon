@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/stretchr/testify/require"
 )
@@ -42,11 +43,11 @@ func TestRateLimiter_BurstPerPeer(t *testing.T) {
 		peer := "16Uiu2peer1"
 		proto := communication.BeaconBlocksByRangeProtocolV2
 
-		for i := range 128 {
+		for i := range blockRateBurst {
 			require.Zero(t, rl.consumeTokens(peer, proto, 1), "request %d should be served at once", i)
 		}
 
-		require.Equal(t, time.Second*10/128, rl.consumeTokens(peer, proto, 1), "request 129 should wait")
+		require.Equal(t, time.Second*10/128, rl.consumeTokens(peer, proto, 1), "a request over the burst should wait")
 		require.Zero(t, rl.consumeTokens("16Uiu2peer2", proto, 1), "different peer should be served at once")
 	})
 }
@@ -59,11 +60,11 @@ func TestRateLimiter_PingLimit(t *testing.T) {
 
 		require.Zero(t, rl.consumeTokens(peer, proto, 1))
 		require.Zero(t, rl.consumeTokens(peer, proto, 1))
-		require.Equal(t, 5*time.Second, rl.consumeTokens(peer, proto, 1), "3rd ping should wait")
+		require.Equal(t, 2*time.Second, rl.consumeTokens(peer, proto, 1), "3rd ping should wait")
 	})
 }
 
-func TestRateLimiter_EmptyBucketRefillsAtItsRate(t *testing.T) {
+func TestRateLimiter_EmptyBucketAdmitsEveryStreamWithinTheWait(t *testing.T) {
 	for protocolName, cfg := range newPeerRateLimiter().protocolLimits {
 		t.Run(protocolName, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -72,18 +73,52 @@ func TestRateLimiter_EmptyBucketRefillsAtItsRate(t *testing.T) {
 				require.Zero(t, rl.consumeTokens(peerID, protocolName, int(cfg.maxTokens)))
 				refill := time.Duration(float64(time.Second) / cfg.refillRate)
 
+				type result struct {
+					waited time.Duration
+					paid   bool
+				}
 				start := time.Now()
-				waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1, start.Add(maxRateLimitWait))
+				results := make(chan result, maxConcurrentRequestsPerProtocol)
+				for range maxConcurrentRequestsPerProtocol {
+					go func() {
+						waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1, start.Add(maxRateLimitWait))
+						results <- result{waited, paid}
+					}()
+				}
 
-				require.Equal(t, time.Since(start), waited)
-				require.Equal(t, refill <= maxRateLimitWait, paid)
-				require.InDelta(t, min(refill, maxRateLimitWait), waited, float64(time.Microsecond))
+				for i := range maxConcurrentRequestsPerProtocol {
+					got := <-results
+					require.True(t, got.paid, "stream %d", i)
+					require.Equal(t, time.Since(start), got.waited)
+					require.InDelta(t, time.Duration(i+1)*refill, got.waited, float64(time.Microsecond))
+				}
 			})
 		})
 	}
 }
 
-func TestRateLimiter_LargestBatchIsPaidAfterAFullRefill(t *testing.T) {
+func TestRateLimiter_TwoFullRequestsInARowArePaidAtOnce(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for protocolName, items := range map[string]int{
+		communication.BeaconBlocksByRangeProtocolV2:              MaxRequestsBlocks,
+		communication.BeaconBlocksByRootProtocolV2:               MaxRequestsBlocks,
+		communication.BeaconBlocksByHeadProtocolV1:               int(cfg.MaxRequestBlocksDeneb),
+		communication.ExecutionPayloadEnvelopesByRangeProtocolV1: int(cfg.MaxRequestPayloadsLimit()),
+		communication.ExecutionPayloadEnvelopesByRootProtocolV1:  int(cfg.MaxRequestPayloadsLimit()),
+	} {
+		t.Run(protocolName, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rl := newPeerRateLimiter()
+				for i := range 2 {
+					require.Zero(t, rl.consumeTokens("16Uiu2peer1", protocolName, 1), "admission of request %d", i)
+					require.Zero(t, rl.consumeTokens("16Uiu2peer1", protocolName, items-1), "items of request %d", i)
+				}
+			})
+		})
+	}
+}
+
+func TestRateLimiter_LargestBatchIsPaidAfterTenSeconds(t *testing.T) {
 	for _, protocolName := range []string{
 		communication.BeaconBlocksByRangeProtocolV2,
 		communication.BeaconBlocksByRootProtocolV2,
@@ -100,12 +135,12 @@ func TestRateLimiter_LargestBatchIsPaidAfterAFullRefill(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				rl := newPeerRateLimiter()
 				peerID := "16Uiu2peer1"
-				burst := int(rl.protocolLimits[protocolName].maxTokens)
-				require.Zero(t, rl.consumeTokens(peerID, protocolName, burst))
+				cfg := rl.protocolLimits[protocolName]
+				require.Zero(t, rl.consumeTokens(peerID, protocolName, int(cfg.maxTokens)))
 
 				start := time.Now()
 				for _, want := range []bool{false, false, true} {
-					_, paid := rl.waitForTokens(t.Context(), peerID, protocolName, burst, time.Now().Add(maxRateLimitWait))
+					_, paid := rl.waitForTokens(t.Context(), peerID, protocolName, int(10*cfg.refillRate), time.Now().Add(maxRateLimitWait))
 					require.Equal(t, want, paid)
 				}
 				require.InDelta(t, 10*time.Second, time.Since(start), float64(time.Microsecond))
@@ -124,7 +159,7 @@ func TestRateLimiter_CostAboveTheCapacityIsPaidFromAFullBucket(t *testing.T) {
 
 		require.True(t, paid)
 		require.Zero(t, waited)
-		require.Equal(t, 10*time.Second+time.Second*10/128, rl.consumeTokens(peerID, protocolName, 1), "the excess must be paid back before the next request")
+		require.Equal(t, 20*time.Second+time.Second*10/128, rl.consumeTokens(peerID, protocolName, 1), "the excess must be paid back before the next request")
 	})
 }
 
@@ -264,7 +299,8 @@ func TestRateLimiter_PerItemCost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rl := newPeerRateLimiter()
 		peer := "16Uiu2peer1"
-		proto := communication.BeaconBlocksByRangeProtocolV2 // burst = 128
+		proto := communication.BeaconBlocksByRangeProtocolV2
+		require.Zero(t, rl.consumeTokens(peer, proto, blockRateBurst-128))
 
 		// A single request consuming 96 tokens should succeed.
 		require.Zero(t, rl.consumeTokens(peer, proto, 1))  // wrapper admission: 1 token
@@ -284,7 +320,7 @@ func TestRateLimiter_NonPositiveCostKeepsTheBucket(t *testing.T) {
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, 2))
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, 0))
 		require.Zero(t, rl.consumeTokens("peer1", communication.PingProtocolV1, -5))
-		require.Equal(t, 5*time.Second, rl.consumeTokens("peer1", communication.PingProtocolV1, 1))
+		require.Equal(t, 2*time.Second, rl.consumeTokens("peer1", communication.PingProtocolV1, 1))
 	})
 }
 

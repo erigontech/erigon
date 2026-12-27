@@ -113,9 +113,9 @@ func (c *ConsensusHandlers) lightClientUpdatesByRangeHandler(s network.Stream) e
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	limit, _ := c.consumeRateLimit(s, requestCost(req.Count, 1, maxLightClientsPerRequest))
-	if limit == 0 {
-		return nil
+	limit, _, err := c.consumeRateLimit(s, requestCost(req.Count, 1, maxLightClientsPerRequest))
+	if err != nil {
+		return err
 	}
 	lightClientUpdates := make([]*cltypes.LightClientUpdate, 0, maxLightClientsPerRequest)
 

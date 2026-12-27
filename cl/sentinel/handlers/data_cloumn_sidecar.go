@@ -75,9 +75,9 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 
 	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
 	cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars)
-	limit, waited := c.consumeRateLimit(s, cost)
-	if limit == 0 {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, cost)
+	if err != nil {
+		return err
 	}
 	start = start.Add(waited)
 	scanTime := StreamDeadline
@@ -217,9 +217,9 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	if totalColumns == 0 {
 		return nil
 	}
-	limit, waited := c.consumeRateLimit(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
-	if limit == 0 {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
+	if err != nil {
+		return err
 	}
 	start = start.Add(waited)
 

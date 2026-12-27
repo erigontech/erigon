@@ -46,9 +46,9 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	limit, waited := c.consumeRateLimit(s, requestCost(req.Count, 1, MaxRequestsBlocks))
-	if limit == 0 {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, requestCost(req.Count, 1, MaxRequestsBlocks))
+	if err != nil {
+		return err
 	}
 	start = start.Add(waited)
 
@@ -115,9 +115,9 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	}
 
 	// Cap the charge at the response limit so peers retain credit for the remaining roots.
-	limit, waited := c.consumeRateLimit(s, requestCost(uint64(req.Length()), 1, MaxRequestsBlocks))
-	if limit == 0 {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, requestCost(uint64(req.Length()), 1, MaxRequestsBlocks))
+	if err != nil {
+		return err
 	}
 	start = start.Add(waited)
 

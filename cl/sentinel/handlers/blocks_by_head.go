@@ -40,9 +40,9 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 		return nil
 	}
 
-	limit, waited := c.consumeRateLimit(s, int(count)-1)
-	if limit == 0 {
-		return nil
+	limit, waited, err := c.consumeRateLimit(s, int(count)-1)
+	if err != nil {
+		return err
 	}
 	start = start.Add(waited)
 

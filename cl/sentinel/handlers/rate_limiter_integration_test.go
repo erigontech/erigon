@@ -88,7 +88,7 @@ func TestPingRateLimit(t *testing.T) {
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 1 should succeed")
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 2 should succeed")
 	start := time.Now()
-	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, start.Add(-4500*time.Millisecond))
+	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, start.Add(-1500*time.Millisecond))
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 3 should be served after a wait")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "ping 3 must wait for its token")
 }
@@ -133,9 +133,10 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 
 	first := requestAllBlocks()
 	require.Len(t, responseChunkEnds(t, first), 96)
+	require.True(t, bytes.Equal(first, requestAllBlocks()), "a second full request right after the first must be served in full")
 
 	start := time.Now()
-	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.BeaconBlocksByRangeProtocolV2}, start.Add(-4500*time.Millisecond))
+	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.BeaconBlocksByRangeProtocolV2}, start.Add(-2*time.Second))
 	require.True(t, bytes.Equal(first, requestAllBlocks()), "a valid request over the rate limit must be served in full")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "the response must wait for the missing tokens")
 }
