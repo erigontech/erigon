@@ -125,19 +125,28 @@ func (s *clockedColumnStore) WriteStream(w io.Writer, _ uint64, _ common.Hash, c
 	return ssz_snappy.EncodeAndWrite(w, sidecar)
 }
 
-func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkEnds []int) {
+func decodeColumnSidecars(t *testing.T, response []byte, version clparams.StateVersion) (sidecars []*cltypes.DataColumnSidecar, chunkEnds []int) {
 	t.Helper()
 	r := bytes.NewReader(response)
 	for r.Len() > 0 {
-		prefix, err := r.ReadByte()
+		var header [5]byte
+		_, err := io.ReadFull(r, header[:])
 		require.NoError(t, err)
-		require.Equal(t, byte(SuccessfulResponsePrefix), prefix)
-		_, err = io.ReadFull(r, make([]byte, 4))
-		require.NoError(t, err)
-		sidecar := cltypes.NewDataColumnSidecar()
-		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(r, sidecar, clparams.FuluVersion))
-		columns = append(columns, sidecar.Index)
+		require.Equal(t, byte(SuccessfulResponsePrefix), header[0])
+		sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
+		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(r, sidecar, version))
+		sidecars = append(sidecars, sidecar)
 		chunkEnds = append(chunkEnds, len(response)-r.Len())
+	}
+	return sidecars, chunkEnds
+}
+
+func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkEnds []int) {
+	t.Helper()
+	sidecars, chunkEnds := decodeColumnSidecars(t, response, clparams.FuluVersion)
+	columns = make([]uint64, len(sidecars))
+	for i, sidecar := range sidecars {
+		columns[i] = sidecar.Index
 	}
 	return columns, chunkEnds
 }

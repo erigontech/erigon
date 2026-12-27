@@ -102,15 +102,16 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return nil
 	}
 	effectiveStart := max(startSlot, c.beaconConfig.DataColumnSidecarServeRangeStartSlot(curSlot))
-	var checkCustodyBelow uint64
+	var checkCustodyBelow, checkBlobsUntil uint64
 	if earliest := c.peerdasStateReader.GetEarliestAvailableSlot(); effectiveStart < endSlot && effectiveStart < earliest {
 		stored, found, err := c.dataColumnStorage.EarliestStoredSlot()
 		if err != nil {
 			log.Debug("failed to read the earliest stored column slot", "error", err)
 		}
-		if err != nil || !found || effectiveStart < stored {
+		if err != nil || !found {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 		}
+		checkBlobsUntil = min(stored, endSlot)
 		checkCustodyBelow = earliest
 	}
 
@@ -119,6 +120,20 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return err
 	}
 	defer tx.Rollback()
+	for slot := effectiveStart; slot < checkBlobsUntil; slot++ {
+		if err := requestCtx.Err(); err != nil {
+			return err
+		}
+		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+		if err != nil || root == (common.Hash{}) {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		}
+		hasBlobs, err := c.blockHasBlobs(requestCtx, tx, slot, root)
+		if err != nil || hasBlobs {
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		}
+		startSlot = slot + 1
+	}
 	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, effectiveStart, checkCustodyBelow)
 }
 

@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -649,18 +650,69 @@ func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
 
 			switch {
 			case tc.refused:
-				var want bytes.Buffer
-				require.NoError(t, ssz_snappy.EncodeAndWrite(&want, &emptyString{}, ResourceUnavailablePrefix))
-				require.Equal(t, want.Bytes(), reply)
+				requireColumnResourceUnavailable(t, reply)
 			case tc.served:
 				require.Greater(t, len(reply), 5)
-				require.Equal(t, byte(SuccessfulResponsePrefix), reply[0])
-				got := cltypes.NewDataColumnSidecar()
-				require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(reply[5:]), got, clparams.FuluVersion))
-				require.Equal(t, tc.earliest, got.SignedBlockHeader.Header.Slot)
+				sidecars, _ := decodeColumnSidecars(t, reply, clparams.FuluVersion)
+				require.Equal(t, tc.earliest, sidecars[0].SignedBlockHeader.Header.Slot)
 			default:
 				require.Empty(t, reply)
 			}
+		})
+	}
+}
+
+func TestDataColumnSidecarsByRangeBeforeFirstStoredColumn(t *testing.T) {
+	clock, cfg := columnRangeClock(clparams.FuluVersion)
+	first := clock.GetCurrentSlot() - 100
+	for _, tc := range []struct {
+		name          string
+		count         uint64
+		missingColumn bool
+		missingRoot   bool
+		emptyStore    bool
+		refused       bool
+		want          []uint64
+	}{
+		{name: "serves columns after two blocks without blobs", count: 5, want: []uint64{first + 2, first + 3, first + 4}},
+		{name: "refuses a block with blobs but no column", count: 5, missingColumn: true, refused: true},
+		{name: "refuses a slot without a canonical root", count: 5, missingRoot: true, refused: true},
+		{name: "ignores a missing root after the request", count: 1, missingRoot: true, want: []uint64{}},
+		{name: "refuses an empty store", count: 5, emptyStore: true, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
+			state.RaiseAdvertisedCgc(80)
+			ctx, server, client, _, db, store := setupDataColumnSidecarHandlerTestWithClock(t, clock, cfg, state)
+			tx, err := db.BeginRw(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			for slot := first; slot < first+5; slot++ {
+				if slot == first+1 && tc.missingRoot {
+					continue
+				}
+				block := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+				block.Block.Slot = slot
+				if slot >= first+2 || (slot == first+1 && tc.missingColumn) {
+					block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{1})
+				}
+				require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+				if slot >= first+2 && !tc.emptyStore {
+					storeColumnSidecar(t, store, block, 0)
+				}
+			}
+			require.NoError(t, tx.Commit())
+			das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
+			if !tc.emptyStore {
+				require.Equal(t, first+2, state.GetEarliestAvailableSlot())
+			}
+
+			reply := columnsByRangeReply(t, server, client, cfg, first, tc.count, []uint64{0})
+			if tc.refused {
+				requireColumnResourceUnavailable(t, reply)
+				return
+			}
+			require.Equal(t, tc.want, columnReplySlots(t, reply, clparams.FuluVersion))
 		})
 	}
 }
@@ -727,9 +779,7 @@ func TestDataColumnSidecarsByRangeBelowEarliest(t *testing.T) {
 
 	t.Run("refuses a gap after a stored column", func(t *testing.T) {
 		reply := columnsByRangeReply(t, server, client, cfg, first+1, 3, []uint64{0})
-		var want bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&want, &emptyString{}, ResourceUnavailablePrefix))
-		require.Equal(t, want.Bytes(), reply)
+		requireColumnResourceUnavailable(t, reply)
 	})
 
 	storeColumnSidecar(t, store, blocks[5], 0)
@@ -872,9 +922,7 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 					return beacon_indicies.WriteExecutionBlockHash(tx, root, common.Hash{2})
 				}))
 				reply := columnsByRangeReply(t, server, client, cfg, first+1, 2, []uint64{0})
-				var want bytes.Buffer
-				require.NoError(t, ssz_snappy.EncodeAndWrite(&want, &emptyString{}, ResourceUnavailablePrefix))
-				require.Equal(t, want.Bytes(), reply)
+				requireColumnResourceUnavailable(t, reply)
 			}
 		})
 	}
@@ -882,20 +930,14 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 
 func columnReplySlots(t *testing.T, reply []byte, version clparams.StateVersion) []uint64 {
 	t.Helper()
-	var slots []uint64
-	r := bytes.NewReader(reply)
-	for r.Len() > 0 {
-		var header [5]byte
-		_, err := io.ReadFull(r, header[:])
-		require.NoError(t, err)
-		require.Equal(t, byte(SuccessfulResponsePrefix), header[0])
-		sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
-		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(r, sidecar, version))
+	sidecars, _ := decodeColumnSidecars(t, reply, version)
+	slots := make([]uint64, len(sidecars))
+	for i, sidecar := range sidecars {
 		require.Equal(t, uint64(0), sidecar.Index)
 		if version < clparams.GloasVersion {
-			slots = append(slots, sidecar.SignedBlockHeader.Header.Slot)
+			slots[i] = sidecar.SignedBlockHeader.Header.Slot
 		} else {
-			slots = append(slots, sidecar.Slot)
+			slots[i] = sidecar.Slot
 		}
 	}
 	return slots
@@ -1008,6 +1050,13 @@ func setupDataColumnSidecarHandlerTestWithClock(t *testing.T, ethClock eth_clock
 	c.Start()
 
 	return ctx, server, client, cfg, indiciesDB, columnStorage
+}
+
+func requireColumnResourceUnavailable(t *testing.T, reply []byte) {
+	t.Helper()
+	var want bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&want, &emptyString{}, ResourceUnavailablePrefix))
+	require.Equal(t, want.Bytes(), reply)
 }
 
 func expectDataColumnSidecarResourceUnavailable(t *testing.T, stream network.Stream, reqData []byte) {
