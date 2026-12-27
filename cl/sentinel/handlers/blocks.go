@@ -18,7 +18,6 @@ package handlers
 
 import (
 	"errors"
-	"math"
 
 	"github.com/libp2p/go-libp2p/core/network"
 
@@ -114,20 +113,23 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return nil
 	}
 	if !blockNotHeld {
+		head, headSlot, err := c.forkChoiceReader.GetHeadNode()
+		if err != nil || headSlot < nextSlot {
+			return err
+		}
+		indexedHead, err := beacon_indicies.ReadCanonicalBlockRoot(tx, headSlot)
+		if err != nil {
+			return err
+		}
 		var firstSlot uint64
 		var firstRoot common.Hash
-		if err := beacon_indicies.RangeBlockRoots(tx, min(nextSlot, math.MaxUint32), math.MaxUint32, func(slot uint64, root common.Hash) bool {
+		if err := beacon_indicies.RangeBlockRoots(tx, nextSlot, headSlot, func(slot uint64, root common.Hash) bool {
 			firstSlot, firstRoot = slot, root
 			return false
 		}); err != nil {
 			return err
 		}
-		if firstRoot == (common.Hash{}) {
-			_, headSlot, err := c.forkChoiceReader.GetHeadNode()
-			if err != nil || headSlot < nextSlot {
-				return err
-			}
-		} else if firstSlot >= endSlot {
+		if firstSlot >= endSlot && (indexedHead == head.Root || c.forkChoiceReader.Ancestor(head.Root, firstSlot).Root == firstRoot) {
 			parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
 			if err != nil {
 				return err
