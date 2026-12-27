@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -38,6 +39,9 @@ import (
 var (
 	// ErrNotificationsUnsupported is returned when the connection doesn't support notifications
 	ErrNotificationsUnsupported = errors.New("notifications not supported")
+	// ErrNotificationEncoding is returned by Notify when the payload cannot be encoded. Nothing was
+	// sent, and later notifications can still reach the client.
+	ErrNotificationEncoding = errors.New("cannot encode notification")
 	// ErrSubscriptionNotFound is returned when the notification for the given id is not found
 	ErrSubscriptionNotFound = errors.New("subscription not found")
 	// ErrFilterNotFound is returned when the filter for the given id is not found
@@ -197,8 +201,7 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 }
 
 // Notify sends a notification to the client with the given data as payload.
-// It waits until the client has been sent the subscription ID. An encoding error is returned and
-// leaves the connection open.
+// It waits until the client has been sent the subscription ID.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
 	n.mu.Lock()
 	sub := n.sub
@@ -213,7 +216,7 @@ func (n *RemoteNotifier) Notify(id ID, data any) error {
 	defer jsonstream.Put(s)
 	s.WriteRawBytes(n.prefix)
 	if err := writeNotificationResult(s, data); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotificationEncoding, err)
 	}
 	if len(s.Buffer()) == len(n.prefix) {
 		s.WriteNil() // a notification carries a result even when the marshaller wrote none, as a response does

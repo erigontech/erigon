@@ -17,7 +17,9 @@
 package jsonrpc
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -163,7 +165,7 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 
 // subscribeRPC runs the shared subscription skeleton: subscription creation and a
 // goroutine that pumps items from the source channel into notify until the channel
-// closes, a notification fails or the client goes away. Callers guard their own preconditions
+// closes, a notification cannot be sent or the client goes away. Callers guard their own preconditions
 // before calling.
 // subscribe runs synchronously, before the subscription exists, so an item produced
 // while the client is still receiving its subscription ID queues instead of being lost;
@@ -188,7 +190,7 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 		var notifyErr error
 		emit := func(payload any) {
 			if notifyErr == nil {
-				notifyErr = notifier.Notify(rpcSub.ID, payload)
+				notifyErr = notifyOrSkip(notifier, rpcSub.ID, payload)
 			}
 		}
 		for {
@@ -204,10 +206,7 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 						notify(emit, <-ch)
 					}
 				})
-				if notifyErr != nil {
-					err = notifyErr
-				}
-				if err != nil {
+				if err := cmp.Or(notifyErr, err); err != nil {
 					log.Warn("[rpc] notification failed, subscription stopped", "err", err)
 					return
 				}
@@ -218,6 +217,17 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 	}()
 
 	return rpcSub, nil
+}
+
+// notifyOrSkip sends payload to the client. A payload that cannot be encoded is logged and
+// skipped, so it does not end the subscription.
+func notifyOrSkip(notifier rpc.Notifier, id rpc.ID, payload any) error {
+	err := notifier.Notify(id, payload)
+	if errors.Is(err, rpc.ErrNotificationEncoding) {
+		log.Warn("[rpc] notification skipped", "err", err)
+		return nil
+	}
+	return err
 }
 
 type fastMarshaler interface {

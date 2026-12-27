@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -73,22 +74,89 @@ func TestSubscriptionStopsAtTheFirstFailedNotification(t *testing.T) {
 	})
 }
 
+// sendSyncingEvents opens a syncing subscription on notifier and sends it count events.
+func sendSyncingEvents(t *testing.T, notifier rpc.Notifier, count int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, logger, nil)
+	_, err := NewEthSyncingSubscriptionAPI(ff, logger).Syncing(rpc.ContextWithNotifier(ctx, notifier))
+	require.NoError(t, err)
+
+	for range count {
+		ff.OnNewEvent(syncingSubscribeReply(t, &remoteproto.SyncingReply{Syncing: true, CurrentBlock: 100, LastNewBlockSeen: 200}))
+		synctest.Wait()
+	}
+}
+
 func TestSyncingSubscriptionStopsAtTheFirstFailedNotification(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		logger := log.New()
-		logger.SetHandler(log.DiscardHandler())
-		ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, logger, nil)
 		notifier := &goneClientNotifier{}
-		_, err := NewEthSyncingSubscriptionAPI(ff, logger).Syncing(rpc.ContextWithNotifier(ctx, notifier))
-		require.NoError(t, err)
-
-		for range 3 {
-			ff.OnNewEvent(syncingSubscribeReply(t, &remoteproto.SyncingReply{Syncing: true, CurrentBlock: 100, LastNewBlockSeen: 200}))
-			synctest.Wait()
-		}
+		sendSyncingEvents(t, notifier, 3)
 		require.EqualValues(t, 1, notifier.calls.Load())
 	})
+}
+
+// badFirstEventNotifier cannot encode the first event, and its client leaves before the third.
+type badFirstEventNotifier struct{ goneClientNotifier }
+
+func (n *badFirstEventNotifier) Notify(rpc.ID, any) error {
+	switch n.calls.Add(1) {
+	case 1:
+		return rpc.ErrNotificationEncoding
+	case 2:
+		return nil
+	default:
+		return errors.New("connection closed")
+	}
+}
+
+func TestSyncingSubscriptionSkipsAnEventItCannotEncode(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		notifier := &badFirstEventNotifier{}
+		sendSyncingEvents(t, notifier, 3)
+		require.EqualValues(t, 3, notifier.calls.Load())
+	})
+}
+
+type eventsService struct{ events chan any }
+
+func (s *eventsService) Events(ctx context.Context) (*rpc.Subscription, error) {
+	return subscribeRPC(ctx,
+		func() (<-chan any, func(), error) { return s.events, func() {}, nil },
+		func(emit func(payload any), item any) { emit(item) },
+		"events channel was closed")
+}
+
+func TestSubscriptionSkipsAnEventItCannotEncode(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	server := rpc.NewServer(1, false, false, true, logger, 0)
+	defer server.Stop()
+	service := &eventsService{events: make(chan any, 3)}
+	require.NoError(t, server.RegisterName("work", service))
+	client := rpc.DialInProc(server, logger)
+	defer client.Close()
+
+	received := make(chan int, 3)
+	sub, err := client.Subscribe(t.Context(), "work", received, "events")
+	require.NoError(t, err)
+	defer sub.Unsubscribe()
+
+	service.events <- 1
+	service.events <- func() {}
+	service.events <- 3
+	for _, want := range []int{1, 3} {
+		select {
+		case got := <-received:
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("event %d did not arrive", want)
+		}
+	}
 }
