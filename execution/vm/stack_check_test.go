@@ -126,7 +126,7 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 			if w.execute != nil {
 				require.Equal(t, reflect.ValueOf(w.execute).Pointer(), reflect.ValueOf(got.execute).Pointer(), "table %d %s execute", i, op)
 			} else {
-				scope := new(CallContext)
+				scope := withTestStack(new(CallContext))
 				for v := range uint64(16) {
 					scope.Stack.pushRef().SetUint64(v)
 				}

@@ -143,7 +143,8 @@ func blobIndexBuild(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	root := common.Hash{byte(slot)}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
+		return beacon_indicies.WriteHighestFinalized(tx, snaptype.CaplinMergeLimit)
 	}))
 	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
 	block.Block.Slot = slot

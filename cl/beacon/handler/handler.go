@@ -577,7 +577,7 @@ func (a *ApiHandler) init() {
 			}
 
 			if a.routerCfg.Debug {
-				r.Get("/debug/fork_choice", a.GetEthV1DebugBeaconForkChoice)
+				r.Get("/debug/fork_choice", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconForkChoice))
 				r.Get("/debug/beacon/data_column_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconDataColumnSidecars))
 			}
 			if a.routerCfg.Config {
@@ -632,7 +632,7 @@ func (a *ApiHandler) init() {
 						r.Get("/bootstrap/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientBootstrap))
 						r.Get("/optimistic_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientOptimisticUpdate))
 						r.Get("/finality_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientFinalityUpdate))
-						r.Get("/updates", a.GetEthV1BeaconLightClientUpdates)
+						r.Get("/updates", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientUpdates))
 					})
 					r.Get("/blob_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobSidecars))
 					// [New in Gloas:EIP7732]
