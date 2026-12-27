@@ -1146,8 +1146,11 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store, block := newBlockTestStore(t, anchor), blocks[0]
 			engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
-			store, block := buildExAnteStorePendingLast(t, engine)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
 			blockRoot := mustRoot(t, block)
 			payload := block.Block.Body.ExecutionPayload
 
@@ -1307,8 +1310,8 @@ func TestValidVerdictReachesBlockThatEnteredOptimisticStoreAfterItsDescendants(t
 			}
 			close(release)
 			require.NoError(t, awaitOnBlock(t, done))
-			// A VALID forkchoice update before the NOT_VALIDATED reply of P does not settle P, as P has no recorded status yet.
-			require.True(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+			require.Equal(t, !validHeadBeforeReply, store.IsRootOptimistic(mustRoot(t, p)))
+			require.Equal(t, !validHeadBeforeReply, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
 
 			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
 			require.NoError(t, store.OnBlock(t.Context(), v, true, true, false))

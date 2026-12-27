@@ -199,7 +199,7 @@ func TestCheckCaplinBlobSidecarsWithoutBlobArchive(t *testing.T) {
 		{"starts above the floor", []uint64{2 * limit}, limit, false, "missing blob snapshot coverage 10000-20000"},
 		{"gap above the floor", []uint64{limit, 3 * limit}, limit, false, "is not visible"},
 		{"gap below the floor", []uint64{limit, 3 * limit}, 3*limit + limit/2, false, "is not visible"},
-		{"blob archive", nil, limit / 2, true, "missing blob snapshot coverage 5000-30000"},
+		{"blob archive", nil, limit / 2, true, "missing blob snapshot coverage 10000-30000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -266,13 +266,59 @@ func TestCheckCaplinBlobSidecarsAcceptsBlobSnapshotsFromArchiveSlot(t *testing.T
 	require.NoError(t, CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, limit+limit/2, true, true, nil, log.New()))
 }
 
+func TestCheckCaplinBlobSidecarsRoundsTheArchiveStartUpToASegment(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	for _, tc := range []struct {
+		name       string
+		denebEpoch uint64
+		start      uint64
+		beaconTo   uint64
+		blobsFrom  []uint64
+		wantErr    string
+	}{
+		{name: "first segment at the boundary above the start", start: limit / 2, blobsFrom: []uint64{limit}},
+		{name: "first segment one file above a start on a boundary", start: limit, blobsFrom: []uint64{2 * limit}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "a missing range above a rounded start", start: limit / 2, blobsFrom: []uint64{2 * limit}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "start 0 needs every segment", blobsFrom: []uint64{limit}, wantErr: "missing blob snapshot coverage 0-10000"},
+		{name: "a segment that holds the start", start: limit + limit/2, blobsFrom: []uint64{limit}},
+		{name: "no segment is due below the boundary", start: limit + limit/2},
+		{name: "start below Deneb in its segment", denebEpoch: 412, start: 10_005, beaconTo: 40_000, blobsFrom: []uint64{20_000}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "start at Deneb", denebEpoch: 412, start: 13_184, beaconTo: 40_000, blobsFrom: []uint64{20_000}, wantErr: "missing blob snapshot coverage 10000-20000"},
+		{name: "start above Deneb", denebEpoch: 412, start: 25_000, beaconTo: 50_000, blobsFrom: []uint64{30_000}},
+		{name: "missing first segment above Deneb", denebEpoch: 412, start: 25_000, beaconTo: 50_000, wantErr: "missing blob snapshot coverage 30000-40000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			for from := uint64(0); from < max(3*limit, tc.beaconTo); from += limit {
+				writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, from, from+limit, func(uint64) []byte { return nil })
+			}
+			for _, from := range tc.blobsFrom {
+				writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, from, from+limit, func(uint64) []byte { return nil })
+			}
+
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch = tc.denebEpoch
+			snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+
+			err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, tc.start, true, true, nil, log.New())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestCheckCaplinBlobSidecarsRejectsMissingBlobSnapshotRangeAboveArchiveSlot(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 
 	dirs := datadir.New(t.TempDir())
-	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
-	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, limit, 2*limit, func(uint64) []byte { return nil })
-	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, limit, 2*limit, func(uint64) []byte { return nil })
+	for from := uint64(0); from < 3*limit; from += limit {
+		writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, from, from+limit, func(uint64) []byte { return nil })
+	}
+	writeCaplinIntegritySegment(t, dirs, snaptype.BlobSidecars, 2*limit, 3*limit, func(uint64) []byte { return nil })
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	cfg := clparams.MainnetBeaconConfig
@@ -280,7 +326,7 @@ func TestCheckCaplinBlobSidecarsRejectsMissingBlobSnapshotRangeAboveArchiveSlot(
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 	err := CheckCaplinBlobSidecars(t.Context(), db, snapshots, &cfg, limit/2, true, true, nil, log.New())
-	require.ErrorContains(t, err, "missing blob snapshot coverage 5000-10000")
+	require.ErrorContains(t, err, "missing blob snapshot coverage 10000-20000")
 }
 
 func TestCheckCaplinBlobSidecarsRejectsPreDenebBlobSnapshotBelowArchiveSlot(t *testing.T) {

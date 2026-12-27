@@ -75,11 +75,9 @@ func TestCaplinFloorsAt(t *testing.T) {
 	require.Equal(t, caplinIntegrityFloors{statesFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
 }
 
-func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
+func openCaplinBlobCheck(t *testing.T, cfg *clparams.BeaconChainConfig, blobFrom uint64) (kv.RwDB, *freezeblocks.CaplinSnapshots) {
+	t.Helper()
 	const limit = snaptype.CaplinMergeLimit
-	cfg := clparams.MainnetBeaconConfig
-	cfg.DenebForkEpoch = 0
-	cfg.MinEpochsForBlobSidecarsRequests = 625
 	dirs := datadir.New(t.TempDir())
 	write := func(typ snaptype.Type, from uint64) {
 		info, _, ok := snaptype.ParseFileName(dirs.Snap, typ.FileName(version.ZeroVersion, from, from+limit))
@@ -94,17 +92,36 @@ func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 		require.NoError(t, c.Compress())
 		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 1, dirs.Tmp, &background.Progress{}, log.LvlCrit, log.New()))
 	}
-	for from := uint64(0); from < 3*limit; from += limit {
+	for from := uint64(0); from < blobFrom+2*limit; from += limit {
 		write(snaptype.BeaconBlocks, from)
 	}
-	write(snaptype.BlobSidecars, limit)
-	snaps := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
-	defer snaps.Close()
+	write(snaptype.BlobSidecars, blobFrom)
+	snaps := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, cfg, dirs, log.New())
+	t.Cleanup(snaps.Close)
 	require.NoError(t, snaps.OpenFolder())
 
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
-	defer db.Close()
+	t.Cleanup(db.Close)
+	return db, snaps
+}
+
+func TestCaplinBlobCheckWithArchiveStartInsideServingWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 1_250
+	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	retention := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}}
+	floors := caplinFloorsAt(retention, &cfg, 44_000, 0)
+	err := integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
+	require.NoError(t, err)
+}
+
+func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 625
+	db, snaps := openCaplinBlobCheck(t, &cfg, snaptype.CaplinMergeLimit)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 35_000}})
 	}))

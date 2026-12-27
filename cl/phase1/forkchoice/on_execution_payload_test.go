@@ -332,8 +332,8 @@ func (dataAvailabilityForkGraph) IsBlockInvalid(common.Hash) bool { return false
 
 func (dataAvailabilityForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
 
-func (g dataAvailabilityForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g dataAvailabilityForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (g dataAvailabilityForkGraph) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) {
@@ -526,8 +526,8 @@ func (g *persistingEnvelopeForkGraph) MarkHeaderAsInvalid(common.Hash) {
 	g.ClearPayloadAccepted(common.Hash{})
 }
 
-func (g blockRefreshForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g blockRefreshForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (blockRefreshForkGraph) CurrentStateLocked(common.Hash) *state2.CachingBeaconState {

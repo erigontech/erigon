@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/diagnostics/metrics"
@@ -132,6 +133,7 @@ type blobPeerClient interface {
 type blobSnapshotReader interface {
 	FrozenBlobs() uint64
 	VisibleSegmentsMaxTo(snaptype.Enum) uint64
+	ViewSingleFile(snaptype.Type, uint64) (*snapshotsync.VisibleSegment, bool, func())
 }
 
 // BlobHistoryDownloader downloads blob history backwards from a head slot
@@ -613,12 +615,9 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 		b.logger.Info("[BlobHistoryDownloader] Downloading blobs backwards", "slot", currentSlot)
 	}
 
+	var scanning bool
 	for currentSlot >= targetSlot {
 		b.warnBackfillIncomplete()
-		firstUnfrozenSlot := max(targetSlot, b.sn.FrozenBlobs())
-		if currentSlot < firstUnfrozenSlot {
-			break
-		}
 		if !b.syncedChecker.Synced() {
 			if err := common.Sleep(b.ctx, 5*time.Second); err != nil {
 				return nil
@@ -633,17 +632,16 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 				return nil
 			}
 			retryPending = false
-			firstUnfrozenSlot = max(targetSlot, b.sn.FrozenBlobs())
-			if currentSlot < firstUnfrozenSlot {
-				break
-			}
+		}
+		if currentSlot, scanning = b.skipBlobSegments(currentSlot, targetSlot); !scanning {
+			break
 		}
 		// Admit a lagging head into the loop so retries can advance, but do not
 		// recreate non-archive work that has already left the blob-serving range.
 		if currentSlot < blobRetentionFloor {
 			break
 		}
-		batch, visited, err := b.collectIncompleteBlocks(currentSlot, firstUnfrozenSlot, fuluRetentionFloor)
+		batch, visited, err := b.collectIncompleteBlocks(currentSlot, targetSlot, fuluRetentionFloor)
 		if err != nil {
 			return err
 		}
@@ -655,7 +653,7 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 				slotSec := float64(prevLogSlot-currentSlot) / time.Since(prevTime).Seconds()
 				prevLogSlot = currentSlot
 				prevTime = time.Now()
-				progressFloor := max(targetSlot, b.sn.FrozenBlobs())
+				progressFloor := b.unfrozenFrom(targetSlot)
 				progress := 0.0
 				if startSlot > progressFloor {
 					processed := startSlot - min(currentSlot, startSlot)
@@ -710,12 +708,34 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	return nil
 }
 
+func (b *BlobHistoryDownloader) blobSegmentHolds(slot uint64) bool {
+	_, held, done := b.sn.ViewSingleFile(snaptype.BlobSidecars, slot)
+	done()
+	return held
+}
+
+func (b *BlobHistoryDownloader) skipBlobSegments(slot, floor uint64) (uint64, bool) {
+	for b.blobSegmentHolds(slot) {
+		if slot < snaptype.CaplinMergeLimit {
+			return slot, false
+		}
+		slot = slot/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit - 1
+	}
+	return slot, slot >= floor
+}
+
+func (b *BlobHistoryDownloader) unfrozenFrom(floor uint64) uint64 {
+	if b.blobSegmentHolds(max(floor, b.denebStartSlot)) {
+		return max(floor, b.sn.FrozenBlobs())
+	}
+	return floor
+}
+
 func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor, fuluRetentionFloor uint64) error {
 	if len(b.retryRanges) == 0 {
 		return nil
 	}
-	firstUnfrozenSlot := max(retryFloor, b.sn.FrozenBlobs())
-	b.trimRetryRanges(firstUnfrozenSlot)
+	b.trimRetryRanges(b.unfrozenFrom(retryFloor))
 	attemptedSlots := make(map[uint64]struct{}, blobRetryBatchSize)
 	for range blobRetryBatchSize {
 		var slot uint64
@@ -737,6 +757,11 @@ func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor, fuluRetentionF
 		}
 		if !found {
 			break
+		}
+
+		if b.blobSegmentHolds(slot) {
+			b.resolveRetrySlot(slot)
+			continue
 		}
 
 		item, expectsBlobs, err := b.readRetryBlock(slot)
@@ -1167,8 +1192,7 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 
 	batch = make([]incompleteBlock, 0, blocksBatchSize)
 	for ; visited < blocksBatchSize; visited++ {
-		targetSlot = max(targetSlot, b.sn.FrozenBlobs())
-		if currentSlot < visited || currentSlot-visited < targetSlot {
+		if currentSlot < visited || currentSlot-visited < targetSlot || b.blobSegmentHolds(currentSlot-visited) {
 			break
 		}
 		block, err := b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, currentSlot-visited)
