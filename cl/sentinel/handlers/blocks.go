@@ -80,7 +80,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			continue
 		}
 		if slot > nextSlot {
-			linked, err := parentIsBefore(tx, block.Block.ParentRoot, nextSlot)
+			linked, err := c.parentIsBefore(tx, block.Block.ParentRoot, nextSlot)
 			if err != nil {
 				return err
 			}
@@ -132,7 +132,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			if err != nil {
 				return err
 			}
-			if linked, err := parentIsBefore(tx, parentRoot, nextSlot); err != nil || linked {
+			if linked, err := c.parentIsBefore(tx, parentRoot, nextSlot); err != nil || linked {
 				return err
 			}
 		}
@@ -143,9 +143,16 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 }
 
-func parentIsBefore(tx kv.Tx, parentRoot common.Hash, slot uint64) (bool, error) {
+func (c *ConsensusHandlers) parentIsBefore(tx kv.Tx, parentRoot common.Hash, slot uint64) (bool, error) {
 	parentSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, parentRoot)
-	return parentSlot != nil && *parentSlot < slot, err
+	if err != nil {
+		return false, err
+	}
+	if parentSlot != nil {
+		return *parentSlot < slot, nil
+	}
+	header, ok := c.forkChoiceReader.GetHeader(parentRoot)
+	return ok && header.Slot < slot, nil
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
