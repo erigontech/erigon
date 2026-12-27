@@ -1252,7 +1252,7 @@ func (imp *impl) processAttestationPostAltair(
 
 	// Each balance read is a likely cache miss, and an attestation can cover every validator of a slot.
 	effectiveBalances := make([]uint64, len(attestingIndicies))
-	workers := min(runtime.GOMAXPROCS(0), len(attestingIndicies)/effectiveBalancesPerWorker+1)
+	workers := min(runtime.GOMAXPROCS(0), len(attestingIndicies)/effectiveBalancesPerWorker)
 	if err := threading.ParallellForLoop(workers, 0, len(attestingIndicies), func(i int) (err error) {
 		effectiveBalances[i], err = s.ValidatorEffectiveBalance(int(attestingIndicies[i]))
 		return err

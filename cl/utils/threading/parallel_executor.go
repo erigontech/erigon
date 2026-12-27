@@ -51,6 +51,14 @@ func (wp *ParallelExecutor) AddWork(f func() error) {
 }
 
 func ParallellForLoop(numWorkers int, from, to int, f func(int) error) error {
+	if numWorkers <= 1 {
+		for j := from; j < to; j++ {
+			if err := f(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	// divide the work into numWorkers parts
 	size := (to - from) / numWorkers
 	wp := ParallelExecutor{}

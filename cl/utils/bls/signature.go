@@ -32,6 +32,9 @@ const (
 	maxPublicKeysPerBatch = 512
 )
 
+// Fewer lookups than this cost less than starting a goroutine for them saves.
+const keyLookupsPerWorker = 2048
+
 const _ = uint(muslThreadStackBytes - maxPublicKeysPerBatch*blstP1ScratchBytes)
 
 // ETH2 uses BLS12381-G2 Curve
@@ -120,8 +123,8 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
-	workers := min(runtime.GOMAXPROCS(0), (len(publicKeys)+maxPublicKeysPerBatch-1)/maxPublicKeysPerBatch)
-	if err := threading.ParallellForLoop(max(workers, 1), 0, len(publicKeys), func(i int) (err error) {
+	workers := min(runtime.GOMAXPROCS(0), len(publicKeys)/keyLookupsPerWorker)
+	if err := threading.ParallellForLoop(workers, 0, len(publicKeys), func(i int) (err error) {
 		publicKeys[i], err = NewPublicKeyFromBytes(publicKeysBytes[i])
 		return err
 	}); err != nil {
