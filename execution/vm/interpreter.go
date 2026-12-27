@@ -87,7 +87,7 @@ type CallContext struct {
 	frameContext      *state.FrameContext
 	newAccountCharged bool
 	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
-	nested            bool // started by switchFrame: the caller's frame waits in the same loop
+	nested            bool // entered on errEnterFrame: the caller's frame waits in the same loop
 	input             []byte
 	Memory            Memory
 
@@ -808,8 +808,13 @@ frames:
 			evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, callContext, err)
 		}
 		// Tested on callContext, not against base: a local live across the loop costs the fast path a register.
-		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-			callContext, pc = evm.switchFrame(callContext, res, err)
+		if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
+			callContext, pc, err = evm.topContext(), 0, nil
+			callContext.nested = true
+			continue frames
+		}
+		if callContext.nested {
+			callContext, pc = evm.returnToCaller(callContext, res, err)
 			err = nil
 			continue frames
 		}
@@ -824,14 +829,9 @@ func (evm *EVM) topContext() *CallContext {
 	return evm.callStack.frames[len(evm.callStack.frames)-1].child
 }
 
-// switchFrame moves the loop into the frame a call opcode pushed, on errEnterFrame, or else
-// back to the caller after the code of the top frame stopped with ret and err.
-func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-		child := evm.topContext()
-		child.nested = true
-		return child, 0
-	}
+// returnToCaller ends the top frame, whose code stopped with ret and err, and returns the caller's
+// context and the pc after its call opcode.
+func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
 	frames := evm.callStack.frames
 	f := &frames[len(frames)-1]
 	ret, gasRemaining, gasUsed, err := evm.endFrame(f, ctx, ret, err)

@@ -1026,8 +1026,13 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against base: a local live across the loop costs the fast path a register.
-		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-			callContext, pc = evm.switchFrame(callContext, res, err)
+		if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
+			callContext, pc, err = evm.topContext(), 0, nil
+			callContext.nested = true
+			continue frames
+		}
+		if callContext.nested {
+			callContext, pc = evm.returnToCaller(callContext, res, err)
 			err = nil
 			continue frames
 		}
