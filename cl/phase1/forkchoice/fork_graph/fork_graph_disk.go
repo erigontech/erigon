@@ -122,12 +122,9 @@ type forkGraphDisk struct {
 	pruneChildrenHook func()
 
 	// Alternate beacon states
-	fs      afero.Fs
-	blocks  sync.Map // set of blocks (block root -> block)
-	headers sync.Map // set of headers
-	// badBlocks maps an invalid block root to a badBlock with the slot it was seen at, so Prune
-	// can drop it: an invalid block is deleted from blocks before its root is
-	// recorded here, so the block-keyed pruning below never reaches it.
+	fs                  afero.Fs
+	blocks              sync.Map // set of blocks (block root -> block)
+	headers             sync.Map // set of headers
 	badBlocks           sync.Map // common.Hash -> badBlock
 	badBlocksMu         sync.Mutex
 	unavailablePayloads sync.Map
