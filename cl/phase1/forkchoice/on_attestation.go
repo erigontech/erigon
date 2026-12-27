@@ -239,7 +239,8 @@ func (f *ForkChoiceStore) ProcessAttestingIndicies(
 ) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.fastConfirmation != nil && attestation.Data.Slot < f.Slot() && f.validateTargetEpochAgainstCurrentTime(attestation) != nil {
+	checkEpoch := f.fastConfirmation != nil || f.beaconCfg.GetCurrentStateVersion(attestation.Data.Target.Epoch) >= clparams.IzarVersion
+	if checkEpoch && attestation.Data.Slot < f.Slot() && f.validateTargetEpochAgainstCurrentTime(attestation) != nil {
 		return
 	}
 	f.updateLatestMessages(attestation, attestionIndicies)
