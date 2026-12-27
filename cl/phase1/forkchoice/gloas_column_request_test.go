@@ -120,6 +120,10 @@ type gloasColumnNode struct {
 func playGloasSlot(t *testing.T, syncing bool, play func(t *testing.T, n *gloasColumnNode)) {
 	t.Helper()
 	kzg.InitKZGCtx()
+	if clparams.GetBeaconConfig() == nil {
+		cfg := gloasTestConfig()
+		clparams.InitGlobalStaticConfig(&cfg)
+	}
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	nodeDB, err := enode.OpenDB("")
