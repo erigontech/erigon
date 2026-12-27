@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -713,6 +714,9 @@ func (f *ForkChoiceStore) readCustodyColumns(block *cltypes.SignedBeaconBlock) c
 // It allows one call per root, so the retries that wait for the columns do not repeat it.
 func (f *ForkChoiceStore) claimEarlyPayloadLocked(slot uint64, blockRoot common.Hash) bool {
 	if slot+1 < f.Slot() || f.syncedDataManager.Syncing() {
+		return false
+	}
+	if slot%2 == 1 && dbg.EnvBool("CAPLIN_EARLY_PAYLOAD_AB", false) {
 		return false
 	}
 	claimed, _ := f.earlyPayloadRoots.ContainsOrAdd(blockRoot, struct{}{})
