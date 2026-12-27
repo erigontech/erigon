@@ -125,12 +125,12 @@ func (c *auraChain) extend(t *testing.T, signers ...common.Address) {
 	}
 }
 
-// signal imports a block signed by signer with a transaction that makes contract emit InitiateChange.
+// signal imports a block of signer with a transaction that makes contract emit InitiateChange.
 func (c *auraChain) signal(t *testing.T, signer, contract common.Address) {
 	c.importBlock(t, signer, &contract, 0)
 }
 
-// importBlock imports a block signed by signer, with a transaction to contract if set, and with gasLimit gas if set.
+// importBlock imports a block with signer as its coinbase.
 func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *common.Address, gasLimit uint64) {
 	parent := c.head
 	header := builder.MakeEmptyHeader(parent, c.genesis.Config, parent.Time+5, nil)
@@ -586,6 +586,11 @@ func TestSimulateV1AuRaGasLimitContract(t *testing.T) {
 	}
 	result, err := c.simulateBlocks(t, c.engine, 74, blocks)
 	require.NoError(t, err)
+	// Block 76 with the limit of block 75 is refused, so the limits above pass a check that runs.
+	wrong := []SimulatedBlock{blocks[0], simulatedBlock(signer, nil, 0)}
+	wrong[1].BlockOverrides.GasLimit = (*hexutil.Uint64)(&limits[0])
+	_, err = c.simulateBlocks(t, c.engine, 74, wrong)
+	require.ErrorContains(t, err, "block gas limit doesn't match BlockGasLimitContract")
 	for i, gasLimit := range limits {
 		c.importBlock(t, signer, nil, gasLimit)
 		require.Equal(t, c.head.Root, result[i].StateRoot, "block %d", 75+i)
