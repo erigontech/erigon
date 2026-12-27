@@ -227,6 +227,24 @@ func TestGloasMissingColumnIsRequestedBeforeTheVoteWithoutAnEnvelope(t *testing.
 	}
 }
 
+func TestGloasBlocksOfOneSlotShareTheColumnRequests(t *testing.T) {
+	playGloasSlot(t, false, func(t *testing.T, n *gloasColumnNode) {
+		n.importBlock(t, time.Second)
+		sibling := cltypes.NewSignedBeaconBlock(n.store.beaconCfg, clparams.GloasVersion)
+		sibling.Block.Slot = n.block.Block.Slot
+		sibling.GetBlobKzgCommitments().Append(new(cltypes.KZGCommitment))
+		siblingRoot := mustRoot(t, sibling)
+		n.store.peerDas.SyncColumnDataBeforeEnvelope(sibling, siblingRoot)
+
+		n.sleepUntil(gloasSlot)
+		requests := n.requests()
+		require.NotEmpty(t, requests)
+		for _, request := range requests {
+			require.ElementsMatch(t, []common.Hash{n.root, siblingRoot}, slices.Collect(maps.Keys(request.columns)), "the request at %s", request.at)
+		}
+	})
+}
+
 func TestGloasColumnsOfAWithheldPayloadAreRequestedOnlyInTheSlotOfTheBlock(t *testing.T) {
 	playGloasSlot(t, false, func(t *testing.T, n *gloasColumnNode) {
 		n.importBlock(t, time.Second)

@@ -272,7 +272,7 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 	}{
 		{name: "before the payload deadline", blobs: 1, slotAge: time.Second, first: 7500 * time.Millisecond},
 		{name: "after the payload deadline", blobs: 1, slotAge: 7 * time.Second, first: 8500 * time.Millisecond},
-		{name: "archive node", blobs: 1, slotAge: time.Second, retention: archiveBlobsRetention, first: 7500 * time.Millisecond},
+		{name: "archive node", blobs: 1, slotAge: time.Second, retention: archiveBlobsRetention},
 		{name: "no time left in the slot", blobs: 1, slotAge: 10500 * time.Millisecond},
 		{name: "slot is over", blobs: 1, slotAge: time.Minute},
 		{name: "no blobs", slotAge: time.Second},
@@ -304,6 +304,29 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 			})
 		})
 	}
+}
+
+func TestSyncColumnDataLaterGivesGossipAFullSlotOnAnArchiveNode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+		block.Block.Slot = 100
+		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		slotStart := time.Now()
+		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		clock.EXPECT().GetSlotTime(uint64(100)).Return(slotStart).AnyTimes()
+		clock.EXPECT().GetSlotTime(uint64(101)).Return(slotStart.Add(12 * time.Second)).AnyTimes()
+		d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention}}
+		time.Sleep(time.Second)
+		d.SyncColumnDataBeforeEnvelope(block, root)
+		time.Sleep(time.Second)
+
+		require.NoError(t, d.SyncColumnDataLater(block))
+
+		require.Equal(t, 14*time.Second, nextAttempt(&d.blocksToCheckSync, root).Sub(slotStart))
+	})
 }
 
 func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testing.T) {
