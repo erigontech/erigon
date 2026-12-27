@@ -165,6 +165,16 @@ func init() {
 	addSszTests()
 }
 
+func newSyncAggregate() *cltypes.SyncAggregate {
+	return cltypes.NewSyncAggregateWithSize(int(clparams.MainnetBeaconConfig.SyncCommitteeSize) / 8)
+}
+
+func newContribution() *cltypes.Contribution {
+	contribution := &cltypes.Contribution{}
+	contribution.SetAggregationBitsSize(clparams.MainnetBeaconConfig.SyncCommitteeAggregationBitsSize())
+	return contribution
+}
+
 func addSszTests() {
 	TestFormats.Add("ssz_static").
 		With("AggregateAndProof", getSSZStaticConsensusTest(&cltypes.AggregateAndProof{})).
@@ -175,7 +185,9 @@ func addSszTests() {
 		With("BlobSidecar", getSSZStaticConsensusTest(&cltypes.BlobSidecar{})).
 		With("BLSToExecutionChange", getSSZStaticConsensusTest(&cltypes.BLSToExecutionChange{})).
 		With("Checkpoint", getSSZStaticConsensusTest(&solid.Checkpoint{})).
-		With("ContributionAndProof", getSSZStaticConsensusTest(&cltypes.ContributionAndProof{})).
+		With("ContributionAndProof", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *cltypes.ContributionAndProof {
+			return &cltypes.ContributionAndProof{Contribution: newContribution()}
+		}, withTestJson())).
 		With("Deposit", getSSZStaticConsensusTest(&cltypes.Deposit{})).
 		With("DepositData", getSSZStaticConsensusTest(&cltypes.DepositData{})).
 		//	With("DepositMessage", getSSZStaticConsensusTest(&cltypes.DepositMessage{})).
@@ -196,12 +208,18 @@ func addSszTests() {
 		With("SignedBeaconBlockHeader", getSSZStaticConsensusTest(&cltypes.SignedBeaconBlockHeader{})).
 		// With("SignedBlobSidecar", getSSZStaticConsensusTest(&cltypes.SignedBlobSideCar{})).
 		With("SignedBLSToExecutionChange", getSSZStaticConsensusTest(&cltypes.SignedBLSToExecutionChange{})).
-		With("SignedContributionAndProof", getSSZStaticConsensusTest(&cltypes.SignedContributionAndProof{})).
+		With("SignedContributionAndProof", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *cltypes.SignedContributionAndProof {
+			return &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{Contribution: newContribution()}}
+		}, withTestJson())).
 		With("SignedVoluntaryExit", getSSZStaticConsensusTest(&cltypes.SignedVoluntaryExit{})).
 		//	With("SigningData", getSSZStaticConsensusTest(&cltypes.SigningData{})). Not needed.
-		With("SyncAggregate", getSSZStaticConsensusTest(cltypes.NewSyncAggregate())).
+		With("SyncAggregate", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *cltypes.SyncAggregate {
+			return newSyncAggregate()
+		}, withTestJson())).
 		With("SyncAggregatorSelectionData", getSSZStaticConsensusTest(&cltypes.SyncAggregatorSelectionData{})).
-		With("SyncCommittee", getSSZStaticConsensusTest(&solid.SyncCommittee{})).
+		With("SyncCommittee", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *solid.SyncCommittee {
+			return solid.NewSyncCommitteeWithSize(int(clparams.MainnetBeaconConfig.SyncCommitteeSize))
+		}, withTestJson())).
 		//	With("SyncCommitteeMessage", getSSZStaticConsensusTest(&cltypes.SyncCommitteeMessage{})).
 		With("Validator", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) solid.Validator {
 			if v >= clparams.IzarVersion {
@@ -212,7 +230,9 @@ func addSszTests() {
 		With("ExecutionPayloadHeader", sszStaticTestNewObjectByFunc(
 			cltypes.NewEth1Header, withTestJson(),
 		)).
-		With("SyncCommitteeContribution", sszStaticTestByEmptyObject(&cltypes.Contribution{})).
+		With("SyncCommitteeContribution", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *cltypes.Contribution {
+			return newContribution()
+		})).
 		With("Withdrawal", sszStaticTestByEmptyObject(&cltypes.Withdrawal{}, withTestJson())).
 		With("LightClientHeader", sszStaticTestNewObjectByFunc(
 			cltypes.NewLightClientHeader, withTestJson(),
@@ -238,7 +258,9 @@ func addSszTests() {
 			}, withTestJson(), runAfterVersion(clparams.ElectraVersion),
 		)).
 		With("IndexedAttestation", sszStaticTestNewObjectByFunc(
-			cltypes.NewIndexedAttestation, withTestJson(),
+			func(v clparams.StateVersion) *cltypes.IndexedAttestation {
+				return cltypes.NewIndexedAttestationWithConfig(v, &clparams.MainnetBeaconConfig)
+			}, withTestJson(),
 		)).
 		With("BeaconBlock", sszStaticTestNewObjectByFunc(
 			func(v clparams.StateVersion) *cltypes.BeaconBlock {
@@ -246,7 +268,11 @@ func addSszTests() {
 			}, withTestJson(),
 		)).
 		With("AttesterSlashing", sszStaticTestNewObjectByFunc(
-			cltypes.NewAttesterSlashing, withTestJson(),
+			func(v clparams.StateVersion) *cltypes.AttesterSlashing {
+				slashing := cltypes.NewAttesterSlashing(v)
+				slashing.SetVersionWithConfig(v, &clparams.MainnetBeaconConfig)
+				return slashing
+			}, withTestJson(),
 		)).
 		With("BeaconBlockBody", sszStaticTestNewObjectByFunc(
 			func(v clparams.StateVersion) *cltypes.BeaconBody {
@@ -255,7 +281,10 @@ func addSszTests() {
 		)).
 		With("Attestation", sszStaticTestNewObjectByFunc(
 			func(v clparams.StateVersion) *solid.Attestation {
-				attestation := &solid.Attestation{}
+				cfg := &clparams.MainnetBeaconConfig
+				attestation := &solid.Attestation{
+					AggregationBits: solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee)),
+				}
 				attestation.SetVersion(v)
 				return attestation
 			}, withTestJson(),
