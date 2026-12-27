@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -89,7 +88,6 @@ type CallContext struct {
 	newAccountCharged bool
 	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	nested            bool // started by switchFrame: the caller's frame waits in the same loop
-	entering          bool // a call opcode recorded a callee for switchFrame to start
 	input             []byte
 	Memory            Memory
 
@@ -274,7 +272,6 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
 	ctx.nested = false
-	ctx.entering = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
@@ -585,18 +582,27 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	if len(contract.Code) == 0 {
 		return nil, gas, mdgas.MdGasUsage{}, nil
 	}
+	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, false, &contract, input, readOnly)
+	return evm.runFrames()
+}
+
+// runFrames runs the top frame, and the frames its calls push, in one loop until the top frame ends.
+func (evm *EVM) runFrames() (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	if evm.depth == 0 {
+		defer func() { evm.txOutput = nil }()
+	}
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
 	// Contract proofs must consult their restricted jump table for every opcode.
 	// Both generated loops inline some instructions that proofs forbid.
 	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
-		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
+		return evm.runTraced(debug, trace)
 	}
 	if debug {
-		return evm.runHooked(&contract, gas, input, readOnly, true, false)
+		return evm.runHooked(true, false)
 	}
-	return evm.run(&contract, gas, input, readOnly, false, false)
+	return evm.run(false, false)
 }
 
 // keepsFastPath reports whether runHooked can serve tracer: it emits no gas change
@@ -614,14 +620,18 @@ const fastPath = false
 // runTraced is Run's loop with the tracing code. execution/vm/vmgen generates
 // run in vm_run_gen.go from it, with anyTrace false and the fast-path switch,
 // and runHooked in vm_run_hooked_gen.go, with the switch and the tracing code.
-func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	// Reset the previous call's return data. It's unimportant to preserve the old buffer
-	// as every returning call will return new data anyway.
-	evm.returnData = nil
-
+func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	base := len(evm.frameStacks.frames) - 1
+	defer func() {
+		// The root frame's end returns the frame stack to its pool.
+		if fs := evm.frameStacks; fs != nil && len(fs.frames) > base {
+			evm.unwindCallFrames(base)
+		}
+	}()
 	var (
 		op          OpCode // current opcode
-		callContext = evm.getCallContext(contract, input, gas)
+		callContext = evm.enterTop()
+		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
@@ -635,49 +645,8 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
-	evm.startFrame(callContext)
-	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
-	}
-
-	// Make sure the readOnly is only set if we aren't in readOnly yet.
-	// This makes also sure that the readOnly flag isn't removed for child calls.
-	restoreReadonly := readOnly && !evm.readOnly
-	if restoreReadonly {
-		evm.readOnly = true
-	}
-	// Increment the call depth which is restricted to 1024
-	evm.depth++
-	defer func() {
-		if len(evm.frameStacks.frames) > frameBase {
-			evm.unwindCallFrames(frameBase)
-		}
-		if err != nil && evm.config.OnInitCodeOverrideError != nil {
-			evm.reportCreateError(frame0, err)
-		}
-		// Under EIP-8037, state gas can spill into execution gas and refills
-		// can make net usage negative. Record both the spill and the net usage
-		// before evm.putCallContext resets the spill counter. The caller computes
-		// execution gas after accounting for any gas burned on failure.
-		gasUsed.StateSpill = frame0.stateGasSpill
-		gasUsed.State = int64(gas.State) - int64(frame0.Gas().State) + int64(frame0.stateGasSpill)
-		evm.putCallContext(frame0)
-		if restoreReadonly {
-			evm.readOnly = false
-		}
-		evm.depth--
-	}()
-
-	// Register this defer last so the tracer sees the stack and memory
-	// before evm.putCallContext resets them.
-	if anyTrace && debug {
-		defer func() {
-			if err == nil {
-				return
-			}
-			evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, frame0, err)
-		}()
 	}
 
 	// The Interpreter main run loop (contextual). This loop runs until either an
@@ -835,11 +804,11 @@ frames:
 		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
 	failed:
-		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if callContext.nested || callContext.entering {
-			if anyTrace && debug && !callContext.entering && err != nil && err != errStopToken { //nolint:errorlint // never wrapped
-				evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, callContext, err)
-			}
+		if anyTrace && debug && err != nil && err != errStopToken && err != errEnterFrame { //nolint:errorlint // never wrapped
+			evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, callContext, err)
+		}
+		// Tested on callContext, not against base: a local live across the loop costs the fast path a register.
+		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
 			contract = &callContext.Contract
@@ -850,12 +819,7 @@ frames:
 		}
 		break
 	}
-
-	if err == errStopToken { //nolint:errorlint // never wrapped
-		err = nil // clear stop token error
-	}
-
-	return res, callContext.Gas(), mdgas.MdGasUsage{}, err
+	return evm.endRoot(callContext, res, err)
 }
 
 func (evm *EVM) startFrame(ctx *CallContext) {
@@ -865,21 +829,50 @@ func (evm *EVM) startFrame(ctx *CallContext) {
 
 var errEnterFrame = &loopSignal{"enter call frame"}
 
-// switchFrame moves the loop into the callee of the top frame on errEnterFrame, as Run would
-// start it, or else back to the caller after the callee stopped with ret and err.
+// enterTop starts the code of the top frame in the loop.
+func (evm *EVM) enterTop() *CallContext {
+	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	f.entered = true
+	// Every returning call sets new return data, so the old buffer need not be kept.
+	evm.returnData = nil
+	if f.restoreReadonly {
+		evm.readOnly = true
+	}
+	evm.depth++
+	return f.child
+}
+
+// switchFrame moves the loop into the frame a call opcode pushed, on errEnterFrame, or else
+// back to the caller after the code of the top frame stopped with ret and err.
 func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
+		child := evm.enterTop()
+		child.nested = true
+		return child, 0
+	}
 	frames := evm.frameStacks.frames
 	f := &frames[len(frames)-1]
-	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-		f.parent = ctx
-		ctx.entering = false
-		evm.returnData = nil
-		if f.restoreReadonly {
-			evm.readOnly = true
-		}
-		evm.depth++
-		return f.child, 0
+	ret, gasRemaining, gasUsed, err := evm.endFrame(f, ctx, ret, err)
+	parent := frames[len(frames)-2].child
+	if f.typ == CREATE || f.typ == CREATE2 {
+		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
+	} else {
+		parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed.StateSpill, err)
 	}
+	evm.popFrame(ctx)
+	return parent, parent.savedPC + 1
+}
+
+// endRoot ends the frame runFrames started, after its code stopped with ret and err.
+func (evm *EVM) endRoot(ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	ret, gasRemaining, gasUsed, err := evm.endFrame(&evm.frameStacks.frames[len(evm.frameStacks.frames)-1], ctx, ret, err)
+	evm.popFrame(ctx)
+	return ret, gasRemaining, gasUsed, err
+}
+
+// endFrame ends the call or create of frame f, whose code in ctx stopped with ret and err: the code
+// deposit, the revert and the exit trace.
+func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
 	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil
 	}
@@ -888,86 +881,60 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	}
 	gasRemaining := ctx.Gas()
 	gasUsed := mdgas.MdGasUsage{StateSpill: ctx.stateGasSpill, State: int64(f.gas.State) - int64(gasRemaining.State) + int64(ctx.stateGasSpill)}
-	evm.putCallContext(ctx)
-	f.child = nil
-	if f.restoreReadonly {
-		evm.readOnly = false
+	if f.typ == STOP {
+		return ret, gasRemaining, gasUsed, err
 	}
-	evm.depth--
-	isCreate := f.typ == CREATE || f.typ == CREATE2
-	if isCreate {
-		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, evm.depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
-	} else if err != nil || evm.config.RestoreState {
-		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, f.snapshot, f.gas.State)
+	depth := evm.depth - 1
+	if f.typ == CREATE || f.typ == CREATE2 {
+		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
+	} else {
+		if err == nil && depth == 0 && f.typ == CALL {
+			err = evm.commitPendingDelegations()
+		}
+		if err != nil || evm.config.RestoreState {
+			evm.handleFrameRevert(&gasRemaining, &gasUsed, err, f.snapshot, f.gas.State)
+		}
 	}
 	evm.intraBlockState.PopSnapshot(f.snapshot)
 	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
 	if f.gasTracing {
-		evm.captureEnd(evm.depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
+		evm.captureEnd(depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
 	}
-	parent := f.parent
-	if isCreate {
-		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
-	} else {
-		res := parent.Stack.pushRef()
-		if err != nil {
-			res.Clear()
-		} else {
-			res.SetOne()
-		}
-		if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-			parent.Memory.Set(f.retOffset, f.retSize, ret)
-		}
-		parent.restoreChildGas(gasRemaining, evm.config.Tracer)
-		if evm.chainRules.IsAmsterdam {
-			if err == nil {
-				parent.mergeChildStateGas(gasUsed.StateSpill, evm.config.Tracer)
-			} else if f.typ == CALL && parent.newAccountCharged {
-				parent.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
-			}
-		}
-		// APPROVE can debit the payer even inside a static call.
-		if f.typ != STATICCALL || evm.FrameContext != nil {
-			parent.Contract.selfBalanceCached = false
-		}
-		evm.returnData = ret
-	}
-	*f = callFrame{}
-	evm.frameStacks.frames = frames[:len(frames)-1]
-	return parent, parent.savedPC + 1
+	return ret, gasRemaining, gasUsed, err
 }
 
-// pushFrame returns a new top frame for enterLater to fill.
-func (evm *EVM) pushFrame() *callFrame {
-	frames := evm.frameStacks.frames
-	n := len(frames)
-	if n == cap(frames) {
-		frames = slices.Grow(frames, 1)
+// popFrame removes the top frame and releases ctx, its code's context.
+func (evm *EVM) popFrame(ctx *CallContext) {
+	n := len(evm.frameStacks.frames) - 1
+	restoreReadonly := evm.frameStacks.frames[n].restoreReadonly
+	evm.frameStacks.frames[n] = callFrame{}
+	evm.frameStacks.frames = evm.frameStacks.frames[:n]
+	evm.putCallContext(ctx)
+	if restoreReadonly {
+		evm.readOnly = false
 	}
-	frames = frames[:n+1]
-	evm.frameStacks.frames = frames
-	return &frames[n]
+	evm.depth--
 }
 
-// unwindCallFrames releases the callees a loop left open when it panicked and pops their snapshots,
-// as the deferred end of a recursive call does. A snapshot that switchFrame already popped is no
+// unwindCallFrames releases the frames a loop left open when it panicked and pops their snapshots,
+// as the deferred end of a recursive call does. A snapshot that endFrame already popped is no
 // longer on top, so popping it again does nothing.
 func (evm *EVM) unwindCallFrames(base int) {
 	for n := len(evm.frameStacks.frames) - 1; n >= base; n-- {
-		f := &evm.frameStacks.frames[n]
-		if f.child != nil {
-			evm.putCallContext(f.child)
-			if f.parent != nil {
-				if f.restoreReadonly {
-					evm.readOnly = false
-				}
-				evm.depth--
-			}
+		f := evm.frameStacks.frames[n]
+		evm.frameStacks.frames[n] = callFrame{}
+		evm.frameStacks.frames = evm.frameStacks.frames[:n]
+		if f.typ != STOP {
+			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}
-		evm.intraBlockState.PopSnapshot(f.snapshot)
+		evm.putCallContext(f.child)
+		if f.entered {
+			if f.restoreReadonly {
+				evm.readOnly = false
+			}
+			evm.depth--
+		}
 	}
-	clear(evm.frameStacks.frames[base:])
-	evm.frameStacks.frames = evm.frameStacks.frames[:base]
 }
 
 // traceFailedOp reports the op that ended a frame with err, unless the opcode hook already logged it.

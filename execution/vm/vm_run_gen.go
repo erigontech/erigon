@@ -12,14 +12,18 @@ import (
 )
 
 // run is runTraced without the tracing code and with the fast path.
-func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	// Reset the previous call's return data. It's unimportant to preserve the old buffer
-	// as every returning call will return new data anyway.
-	evm.returnData = nil
-
+func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	base := len(evm.frameStacks.frames) - 1
+	defer func() {
+		// The root frame's end returns the frame stack to its pool.
+		if fs := evm.frameStacks; fs != nil && len(fs.frames) > base {
+			evm.unwindCallFrames(base)
+		}
+	}()
 	var (
 		op          OpCode // current opcode
-		callContext = evm.getCallContext(contract, input, gas)
+		callContext = evm.enterTop()
+		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
@@ -27,36 +31,6 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 		cost mdgas.MdGasCost
 		res  []byte // result of the opcode execution function
 	)
-	evm.startFrame(callContext)
-	frame0, frameBase := callContext, len(evm.frameStacks.frames)
-
-	// Make sure the readOnly is only set if we aren't in readOnly yet.
-	// This makes also sure that the readOnly flag isn't removed for child calls.
-	restoreReadonly := readOnly && !evm.readOnly
-	if restoreReadonly {
-		evm.readOnly = true
-	}
-	// Increment the call depth which is restricted to 1024
-	evm.depth++
-	defer func() {
-		if len(evm.frameStacks.frames) > frameBase {
-			evm.unwindCallFrames(frameBase)
-		}
-		if err != nil && evm.config.OnInitCodeOverrideError != nil {
-			evm.reportCreateError(frame0, err)
-		}
-		// Under EIP-8037, state gas can spill into execution gas and refills
-		// can make net usage negative. Record both the spill and the net usage
-		// before evm.putCallContext resets the spill counter. The caller computes
-		// execution gas after accounting for any gas burned on failure.
-		gasUsed.StateSpill = frame0.stateGasSpill
-		gasUsed.State = int64(gas.State) - int64(frame0.Gas().State) + int64(frame0.stateGasSpill)
-		evm.putCallContext(frame0)
-		if restoreReadonly {
-			evm.readOnly = false
-		}
-		evm.depth--
-	}()
 
 	// The Interpreter main run loop (contextual). This loop runs until either an
 	// explicit STOP, RETURN or SELFDESTRUCT is executed, an error occurred during
@@ -1051,8 +1025,8 @@ frames:
 		// The generic path keeps callContext.gas current and jumps past this store when it fails.
 		callContext.gas = gasLeft
 	failed:
-		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if callContext.nested || callContext.entering {
+		// Tested on callContext, not against base: a local live across the loop costs the fast path a register.
+		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
 			contract = &callContext.Contract
@@ -1060,12 +1034,7 @@ frames:
 		}
 		break
 	}
-
-	if err == errStopToken { //nolint:errorlint // never wrapped
-		err = nil // clear stop token error
-	}
-
-	return res, callContext.Gas(), mdgas.MdGasUsage{}, err
+	return evm.endRoot(callContext, res, err)
 }
 
 // isColdOp marks the ops of run's second fast-path switch.

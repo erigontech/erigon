@@ -311,7 +311,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		case hooked:
 			f = evm.runHooked
 		}
-		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
+		ret, left, used, err := runFrom(evm, f, c, mdgas.MdGas{Execution: gas}, input, hooked)
 		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
@@ -547,7 +547,7 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(contract, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := runFrom(evm, f, contract, mdgas.MdGas{Execution: 100_000}, nil, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
@@ -585,7 +585,7 @@ func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
 						}
 						evm.jt, f = &jt, evm.run
 					}
-					ret, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+					ret, _, _, err := runFrom(evm, f, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 					if op == RETURNDATACOPY {
 						require.ErrorIs(t, err, ErrReturnDataOutOfBounds)
 						return
@@ -611,9 +611,9 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	evm.jt = &jt
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0xab, byte(PUSH1), 31, byte(MSTORE8)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	require.NoError(t, err)
-	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err = runFrom(evm, evm.runTraced, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	require.ErrorIs(t, err, errJumpTable)
 }
 
@@ -633,9 +633,9 @@ func TestRunTakesMemoryGrowFastPath(t *testing.T) {
 		evm.jt = &jt
 		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		c.Code = code
-		_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 		require.NoError(t, err, "%s", op)
-		_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err = runFrom(evm, evm.runTraced, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 		require.ErrorIs(t, err, errJumpTable, "%s", op)
 		ts.Close()
 	}
@@ -649,7 +649,7 @@ func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	var invalid *ErrInvalidOpCode
 	require.ErrorAs(t, err, &invalid)
 }
@@ -666,10 +666,16 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
-			_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+			_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 			ts.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)
 		}
 	}
+}
+
+// runFrom pushes c as Run does and runs it with loop, one of run, runHooked and runTraced.
+func runFrom(evm *EVM, loop func(debug, trace bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error), c *Contract, gas mdgas.MdGas, input []byte, debug bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	evm.pushFrame(STOP, c.caller, c.addr, gas, 0, false, c, input, false)
+	return loop(debug, false)
 }

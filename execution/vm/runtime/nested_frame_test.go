@@ -267,3 +267,34 @@ func TestEmptyInitCodeTracesNoOpcode(t *testing.T) {
 		})
 	}
 }
+
+func TestPanicInExitHookTracesNoFault(t *testing.T) {
+	var faults []string
+	hooks := &tracing.Hooks{
+		OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {},
+		OnFault: func(pc uint64, op byte, _, _ uint64, _ tracing.OpContext, d int, err error) {
+			faults = append(faults, fmt.Sprintf("pc=%d op=%s depth=%d err=%v", pc, vm.OpCode(op), d, err))
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+			if d == 1 {
+				panic("boom")
+			}
+		},
+	}
+	cfg := &Config{EVMConfig: vm.Config{Tracer: hooks}, GasLimit: 1_000_000}
+	setDefaults(cfg)
+	cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+	cfg.State.SetNoConflictDetection()
+	t.Cleanup(cfg.State.Close)
+	callee := accounts.InternAddress(common.HexToAddress("0xc001"))
+	caller := accounts.InternAddress(common.HexToAddress("0xc000"))
+	call := program.New().Push(0).Push(0).Push(0).Push(0).Push(0).Push(callee.Value()).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP).Bytes()
+	for addr, code := range map[accounts.Address][]byte{caller: call, callee: {byte(vm.STOP)}} {
+		require.NoError(t, cfg.State.CreateAccount(addr, true))
+		require.NoError(t, cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	}
+	require.Panics(t, func() {
+		_, _, _, _ = NewEnv(cfg).Call(cfg.Origin, caller, nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
+	})
+	require.Empty(t, faults)
+}
