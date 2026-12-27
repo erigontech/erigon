@@ -1355,14 +1355,14 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 	return fixture
 }
 
-func (x *izarWeakHeadFixture) equivocatorOnlyIn(t *testing.T, committee, other []uint32) uint64 {
+func (x *izarWeakHeadFixture) coreEquivocatorOnlyIn(t *testing.T, committee, other []uint32) uint64 {
 	t.Helper()
 	for _, index := range slices.Backward(committee) {
-		if index != x.headSlotCommittee[0] && !slices.Contains(other, index) {
+		if index != x.headSlotCommittee[0] && x.justifiedState.isForkChoiceVoter(int(index)) && !slices.Contains(other, index) {
 			return uint64(index)
 		}
 	}
-	t.Fatal("the shufflings of the two epochs give the same committee")
+	t.Fatal("no core member is in only one of the two committees")
 	return 0
 }
 
@@ -1376,14 +1376,14 @@ func TestIzarProposerBoostUsesTheHeadStateCommittee(t *testing.T) {
 	} {
 		t.Run(test.name+", equivocator in the head slot committee", func(t *testing.T) {
 			x := newIzarWeakHeadFixture(t, test.headSlot)
-			x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.headSlotCommittee, x.justifiedSlotCommittee))
+			x.store.setUnequivocating(x.coreEquivocatorOnlyIn(t, x.headSlotCommittee, x.justifiedSlotCommittee))
 			head, _, err := x.store.GetHead(nil)
 			require.NoError(t, err)
 			require.Equal(t, x.boosted, head, "the head is not weak, so its child keeps the boost")
 		})
 		t.Run(test.name+", equivocator in the committee of the justified epoch only", func(t *testing.T) {
 			x := newIzarWeakHeadFixture(t, test.headSlot)
-			x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
+			x.store.setUnequivocating(x.coreEquivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
 			head, _, err := x.store.GetHead(nil)
 			require.NoError(t, err)
 			require.Equal(t, x.siblingChild, head, "the head is weak and its proposer equivocated, so its child gets no boost")
@@ -1393,7 +1393,7 @@ func TestIzarProposerBoostUsesTheHeadStateCommittee(t *testing.T) {
 
 func TestIzarHeadWithoutKeptCommitteeIsNotWeak(t *testing.T) {
 	x := newIzarWeakHeadFixture(t, 9)
-	x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
+	x.store.setUnequivocating(x.coreEquivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
 	require.True(t, x.store.isHeadWeakWith(x.head, x.justifiedState, noAttestations))
 	require.False(t, x.store.isHeadWeakWith(x.siblingChild, x.justifiedState, noAttestations))
 }
