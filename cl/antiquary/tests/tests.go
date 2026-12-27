@@ -149,6 +149,10 @@ func (m *MockBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot ui
 	return m.U[slot], nil
 }
 
+func (m *MockBlockReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
+	return m.U[slot], slot >= m.FrozenFrom && slot < m.FrozenTo, nil
+}
+
 func (m *MockBlockReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	return m.U[slot], nil
 }
@@ -189,10 +193,6 @@ func (m *MockBlockReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, blockR
 
 func (m *MockBlockReader) FrozenSlots() uint64 {
 	panic("implement me")
-}
-
-func (m *MockBlockReader) IsFrozen(slot uint64) bool {
-	return slot >= m.FrozenFrom && slot < m.FrozenTo
 }
 
 func (m *MockBlockReader) CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {

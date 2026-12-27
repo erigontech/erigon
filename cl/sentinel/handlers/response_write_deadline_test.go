@@ -327,9 +327,9 @@ type hookedBlockReader struct {
 	onRead func()
 }
 
-func (r hookedBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r hookedBlockReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
 	r.onRead()
-	return r.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
+	return r.MockBlockReader.ReadBlockBySlotWithCoverage(ctx, tx, slot)
 }
 
 func (r hookedBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
