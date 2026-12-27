@@ -240,8 +240,12 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 
 func TestForkGraphBelowAnchorKeepsOldMarks(t *testing.T) {
 	for _, reason := range []string{"at the anchor slot", "below the pruned boundary", "pruned during a transition", "pruned during a failed transition"} {
-		for _, old := range []badBlock{{slot: slotUnknown, failedTransition: true}, {slot: slotUnknown, payloadInvalidated: true}} {
-			t.Run(fmt.Sprintf("%s, failed %v", reason, old.failedTransition), func(t *testing.T) {
+		for _, old := range []badBlock{
+			{slot: slotUnknown, failedTransition: true},
+			{slot: slotUnknown, payloadInvalidated: true},
+			{slot: slotUnknown, failedTransition: true, payloadInvalidated: true},
+		} {
+			t.Run(fmt.Sprintf("%s, failed %v, invalidated %v", reason, old.failedTransition, old.payloadInvalidated), func(t *testing.T) {
 				g, blocks := newLightClientGraph(t)
 				block := blocks[0]
 				slot := block.Block.Slot
