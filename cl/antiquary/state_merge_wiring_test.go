@@ -357,8 +357,10 @@ func (d *stateTorrentDownloader) Seed(ctx context.Context, paths []string) error
 
 func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 	for _, merge := range []bool{false, true} {
-		for _, attached := range []bool{false, true} {
-			t.Run(fmt.Sprintf("merge=%t/downloader=%t", merge, attached), func(t *testing.T) {
+		for _, tc := range []struct{ attached, missing bool }{
+			{}, {attached: true}, {missing: true}, {attached: true, missing: true},
+		} {
+			t.Run(fmt.Sprintf("merge=%t/downloader=%t/missing=%t", merge, tc.attached, tc.missing), func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				if merge {
 					writeStateFiles(t, dirs, 100_000, 10_000)
@@ -369,6 +371,9 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 				created, err := downloader.BuildTorrentIfNeed(t.Context(), key, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
 				require.NoError(t, err)
 				require.True(t, created)
+				if tc.missing {
+					require.NoError(t, dir.RemoveFile(output))
+				}
 				d := &stateTorrentDownloader{root: dirs.Snap}
 				a := &Antiquary{
 					ctx:                t.Context(),
@@ -379,7 +384,7 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 					sn:                 &freezeblocks.CaplinSnapshots{},
 					statePruneDisabled: true,
 				}
-				if attached {
+				if tc.attached {
 					a.downloader = d
 				}
 				if merge {
@@ -392,12 +397,14 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 					a.removeStateOverlapsAndSeed(t.Context(), to)
 				}
 				require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
-				if !attached {
+				if !tc.attached {
 					require.NoFileExists(t, output+".torrent")
 					return
 				}
 				require.Equal(t, []string{output}, d.seeded)
-				assert.Contains(t, d.deleted, key)
+				if !tc.missing {
+					assert.Contains(t, d.deleted, key)
+				}
 				mi, err := metainfo.LoadFromFile(output + ".torrent")
 				require.NoError(t, err)
 				info, err := mi.UnmarshalInfo()
@@ -454,14 +461,19 @@ func stoppedStateMergeDatadir(t *testing.T) (datadir.Dirs, string) {
 	return dirs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.idx")
 }
 
-func startStateLoop(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*Antiquary, context.CancelFunc, chan error) {
+func newStateLoop(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger) *Antiquary {
 	t.Helper()
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(sn.Close)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	stateSn := openStateSnapshots(t, dirs, mergeStateGetters())
+	return NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, nil)
+}
+
+func startStateLoop(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*Antiquary, context.CancelFunc, chan error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, nil)
+	a := newStateLoop(t, ctx, dirs, logger)
 	done := make(chan error, 1)
 	go func() { done <- a.Loop() }()
 	return a, cancel, done
@@ -487,6 +499,25 @@ func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
 	slices.Sort(files)
 	require.Equal(t, []string{idxPath, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")}, files)
 	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
+}
+
+func TestLoopDoesNotWarnWhenShutdownInterruptsStateIndexing(t *testing.T) {
+	dirs, _ := stoppedStateMergeDatadir(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var warnings strings.Builder
+	logger := log.New()
+	logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if strings.HasPrefix(r.Msg, "Generating idx for ") {
+			cancel()
+		}
+		return r.Lvl == log.LvlWarn
+	}, log.StreamHandler(&warnings, log.LogfmtFormat())))
+
+	err := newStateLoop(t, ctx, dirs, logger).Loop()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	assert.NoError(t, err)
+	require.Empty(t, warnings.String())
 }
 
 func TestLoopRunsOnWhenAStateIndexCannotBeBuilt(t *testing.T) {

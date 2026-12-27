@@ -526,6 +526,8 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 // not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
+var errDropStateFile = errors.New("cannot drop state file")
+
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
 
@@ -751,6 +753,10 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
 		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger, onDelete)
 		if err != nil {
+			if errors.Is(err, errDropStateFile) && ctx.Err() == nil {
+				logger.Warn("[Caplin] skipping state dump range", "type", job.name, "from", job.from, "to", job.to, "err", err)
+				continue
+			}
 			if errors.Is(err, errIncompleteStateRange) {
 				if job.to-job.from > blocksPerFile {
 					for from := job.from; from < job.to; from += blocksPerFile {
@@ -793,26 +799,26 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 
 func (s *CaplinStateSnapshots) prepareStateOutput(ctx context.Context, f snaptype.FileInfo, onDelete func(context.Context, []string) error) (bool, error) {
 	s.dirtyLock.RLock()
-	sn, ok := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name())
-	replace := ok && !sn.IsIndexed() && hasWrongWordCount(sn)
+	sn, exists := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name())
+	keep := exists && (sn.IsIndexed() || !hasWrongWordCount(sn))
 	s.dirtyLock.RUnlock()
-	if !replace {
-		return !ok, nil
-	}
-	if onDelete != nil {
-		if err := onDelete(ctx, downloaderKeys([]string{f.Name()})); err != nil {
-			return false, fmt.Errorf("drop %s: %w", f.Name(), err)
-		}
-	}
-	s.dirtyLock.Lock()
-	defer s.dirtyLock.Unlock()
-	if current, _ := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name()); current != sn || sn.IsIndexed() {
+	if keep {
 		return false, nil
+	}
+	if exists && onDelete != nil {
+		if err := onDelete(ctx, downloaderKeys([]string{f.Name()})); err != nil {
+			return false, fmt.Errorf("%w %s: %w", errDropStateFile, f.Name(), err)
+		}
 	}
 	if err := dir.RemoveFile(f.Path + ".torrent"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	s.delete(f.Name()).close()
+	if exists {
+		s.dirtyLock.Lock()
+		s.dirty[f.Type.Enum()].Delete(sn)
+		sn.close()
+		s.dirtyLock.Unlock()
+	}
 	return true, nil
 }
 

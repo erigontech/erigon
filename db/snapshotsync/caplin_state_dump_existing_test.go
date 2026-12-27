@@ -17,6 +17,7 @@
 package snapshotsync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -111,6 +112,37 @@ func TestDumpCaplinStateDoesNotCountAShortSegment(t *testing.T) {
 			require.Equal(t, uint64(1000), s.ContiguousCoverageEnd(c.table))
 		})
 	}
+}
+
+func TestDumpCaplinStateContinuesWhenTheDownloaderCannotDropAShortFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	short := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 10_000, 20_000)
+	writeBlockRootWords(t, dirs, short.Path, 10_000, 19_999)
+	before, err := os.ReadFile(short.Path)
+	require.NoError(t, err)
+	var warnings strings.Builder
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(&warnings, log.LogfmtFormat())))
+	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{
+		kv.BalancesDump: dumpSlotRootGetter,
+		kv.BlockRoot:    slotRootGetter,
+		kv.StateRoot:    slotRootGetter,
+	}}, logger)
+
+	err = s.DumpCaplinStateWithDelete(t.Context(), 40_000, 10_000, 0, dirs, 1, log.LvlDebug, logger, func(_ context.Context, names []string) error {
+		require.Equal(t, []string{"caplin/" + short.Name()}, names)
+		return errors.New("downloader unavailable")
+	})
+	require.NoError(t, err)
+	require.Contains(t, warnings.String(), "downloader unavailable")
+	require.NoError(t, s.OpenFolder())
+	require.EqualValues(t, 40_000, s.ContiguousCoverageEnd(kv.BalancesDump))
+	require.EqualValues(t, 40_000, s.ContiguousCoverageEnd(kv.StateRoot))
+	require.EqualValues(t, 10_000, s.ContiguousCoverageEnd(kv.BlockRoot))
+	require.Equal(t, []Range{{0, 10_000}, {20_000, 30_000}, {30_000, 40_000}}, s.coveredRangesForType(kv.BlockRoot))
+	after, err := os.ReadFile(short.Path)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(before, after))
 }
 
 func openSegmentCount(s *CaplinStateSnapshots, table, segName string) int {

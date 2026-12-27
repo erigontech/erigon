@@ -180,6 +180,7 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 	logInterval := time.NewTicker(30 * time.Second)
+	defer logInterval.Stop()
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
@@ -189,11 +190,13 @@ func (s *Antiquary) Loop() error {
 			return err
 		}
 		if err := s.stateSn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+			if s.shuttingDown() {
+				return nil
+			}
 			s.logger.Warn("[Antiquary] Failed to index state segments", "err", err)
 		}
 	}
 
-	defer logInterval.Stop()
 	indexedTo, err := rebuildBeaconSnapshotIndex(s.ctx, s.mainDB, s.sn.BlocksAvailable, s.sn.ReadHeader,
 		antiquaryIndexBatchSlots, func(slot uint64) {
 			select {
