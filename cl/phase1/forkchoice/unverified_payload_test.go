@@ -94,6 +94,9 @@ func writeBlockSlots(t *testing.T, store *ForkChoiceStore, slots map[common.Hash
 			if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
 				return err
 			}
+			if err := beacon_indicies.WriteExecutionBlockHash(tx, root, common.Hash{0xe}); err != nil {
+				return err
+			}
 		}
 		return nil
 	}))
@@ -402,6 +405,14 @@ func TestSideForkBlockKeepsFlagWhenPruned(t *testing.T) {
 			for _, block := range graph.blocks {
 				block.Block.Body.ExecutionPayload.BlockHash = common.Hash{}
 			}
+		}},
+		{"side fork before the merge", false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			for _, root := range []common.Hash{{1}, sideRoot} {
+				graph.blocks[root].Block.Body.ExecutionPayload.BlockHash = common.Hash{}
+			}
+			require.NoError(t, store.db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteExecutionBlockHash(tx, sideRoot, common.Hash{})
+			}))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

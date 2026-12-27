@@ -1913,11 +1913,18 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 		return false
 	}
 	var slot *uint64
+	var blockHash common.Hash
 	err := f.db.View(kv.WithNonBlockingAcquire(context.Background()), func(tx kv.Tx) (err error) {
-		slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		if slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, root); err != nil {
+			return err
+		}
+		blockHash, err = beacon_indicies.ReadExecutionBlockHash(tx, root)
 		return err
 	})
-	return err != nil || slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch
+	if err != nil {
+		return true
+	}
+	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {
