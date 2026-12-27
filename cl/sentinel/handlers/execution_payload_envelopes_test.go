@@ -44,6 +44,7 @@ type testEnvelopeRebuilder struct {
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	prepared  map[*envelope_history.PreparedRebuild]common.Hash
 	rejected  map[common.Hash]struct{}
+	onPrepare func()
 	onRebuild func()
 	err       error
 	called    []common.Hash
@@ -101,6 +102,9 @@ func (r *testEnvelopeRebuilder) PrepareFromBlocks(_ kv.Tx, _ uint64, blockRoot c
 }
 
 func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
+	if r.onPrepare != nil {
+		r.onPrepare()
+	}
 	if _, rejected := r.rejected[blockRoot]; rejected {
 		return nil, nil
 	}

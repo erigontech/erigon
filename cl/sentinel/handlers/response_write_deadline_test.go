@@ -279,17 +279,24 @@ func TestBlockAndEnvelopeResponsesAreCutAtTheHardStop(t *testing.T) {
 	}
 }
 
-func TestBlockAndEnvelopeResponsesStopBeforeAChunkWhoseDeadlineRenewalFails(t *testing.T) {
+func TestBlockAndEnvelopeResponsesResetWhenADeadlineRenewalFails(t *testing.T) {
 	f := newSlowLinkFixture(t)
+	check := func(t *testing.T, tc slowLinkCase) {
+		stream := &slowLinkStream{failRenewalAt: 2}
+
+		f.serve(t, tc, stream)
+
+		require.Len(t, stream.renewals, 2)
+		require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 1)
+		require.True(t, stream.reset)
+	}
 	for _, tc := range f.cases() {
-		t.Run(tc.name, func(t *testing.T) {
-			stream := &slowLinkStream{failRenewalAt: 2}
-
-			f.serve(t, tc, stream)
-
-			require.Len(t, stream.renewals, 2)
-			require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 1)
-		})
+		t.Run(tc.name, func(t *testing.T) { check(t, tc) })
+	}
+	f.deleteEnvelopes()
+	f.handlers.envelopeRebuilder = &testEnvelopeRebuilder{envelopes: f.envelopes}
+	for _, tc := range f.envelopeCases() {
+		t.Run(tc.name+"/rebuilt", func(t *testing.T) { check(t, tc) })
 	}
 }
 
@@ -362,18 +369,24 @@ func TestRebuiltEnvelopeResponses(t *testing.T) {
 	f.deleteEnvelopes()
 	for _, timing := range []struct {
 		name        string
+		prepareTime time.Duration
 		rebuildTime time.Duration
 		chunkTime   time.Duration
 		rebuilt     int
 		served      int
 	}{
-		{"outlive the stream deadline", 0, 3 * time.Second, slowLinkChunks, slowLinkChunks},
-		{"start no rebuild once the budget is spent", 0, 9 * time.Second, 4, 4},
-		{"start no chunk after a rebuild spends the budget", 800 * time.Millisecond, 9 * time.Second, 4, 3},
+		{"outlive the stream deadline", 0, 0, 3 * time.Second, slowLinkChunks, slowLinkChunks},
+		{"start no rebuild once the budget is spent", 0, 0, 9 * time.Second, 4, 4},
+		{"start no rebuild after a preparation spends the budget", 800 * time.Millisecond, 0, 9 * time.Second, 3, 3},
+		{"start no chunk after a rebuild spends the budget", 0, 800 * time.Millisecond, 9 * time.Second, 4, 3},
 	} {
 		for _, tc := range f.envelopeCases() {
 			t.Run(tc.name+"/"+timing.name, func(t *testing.T) {
-				rebuilder := &testEnvelopeRebuilder{envelopes: f.envelopes, onRebuild: func() { time.Sleep(timing.rebuildTime) }}
+				rebuilder := &testEnvelopeRebuilder{
+					envelopes: f.envelopes,
+					onPrepare: func() { time.Sleep(timing.prepareTime) },
+					onRebuild: func() { time.Sleep(timing.rebuildTime) },
+				}
 				f.handlers.envelopeRebuilder = rebuilder
 				stream := &slowLinkStream{chunkTime: timing.chunkTime}
 
