@@ -52,6 +52,19 @@ jobs:
       - name: Check that mainnet rejects an empty run
         run: make -C cl/spectest check-mainnet-guard
 
+      - name: Cache cl_minimal tarball
+        uses: actions/cache@v6
+        with:
+          path: test-fixtures-cache/cl_minimal.tar.gz
+          key: test-fixtures-cl-minimal-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
+          restore-keys: |
+            test-fixtures-cl-minimal-${{ runner.os }}-
+
+      - name: test-integration-caplin minimal izar
+        run: |
+          cd cl/spectest && make tests-minimal
+          make minimal FORK=izar 2>&1 | ../../tools/filter-test-output
+
       - uses: ./.github/actions/cleanup-erigon
         if: always()
 
