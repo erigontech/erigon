@@ -701,6 +701,22 @@ func TestGasChangeV2FailedStaticCallRefundsNoAccount(t *testing.T) {
 	}))
 }
 
+func TestGasChangeV2FailedCallRefundsNewAccount(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	// CALL value 1 to the empty 0x2000 without the balance for it
+	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP)}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	recorder := &gasTraceRecorder{t: t}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
+		return change.reason == tracing.GasChangeRefundAccountCreation && change.new.Total() == change.old.Total()+params.StateGasNewAccount
+	}))
+}
+
 func TestGasChangeV2CreateCollision(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()

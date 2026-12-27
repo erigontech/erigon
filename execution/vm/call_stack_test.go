@@ -91,3 +91,41 @@ func TestPooledFramesHoldNoHandles(t *testing.T) {
 	require.True(t, f.caller.IsNil(), "caller handle kept")
 	require.True(t, f.addr.IsNil(), "callee handle kept")
 }
+
+func TestCalleeStartsWithoutReturnData(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returner := accounts.InternAddress(common.HexToAddress("0x1001"))
+	probe := accounts.InternAddress(common.HexToAddress("0x1002"))
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(CALL), byte(POP),
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x02, byte(GAS), byte(CALL), byte(POP),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(returner, []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}, tracing.CodeChangeUnspecified))
+	// slot 0 = RETURNDATASIZE + 1
+	require.NoError(t, ts.SetCode(probe, []byte{byte(RETURNDATASIZE), byte(PUSH1), 1, byte(ADD), byte(PUSH0), byte(SSTORE)}, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	v, err := ts.GetState(probe, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64())
+}
+
+func TestRestoreStateRevertsCalleeWrites(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	writer := accounts.InternAddress(common.HexToAddress("0x1001"))
+	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(CALL), byte(POP)}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(writer, []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{RestoreState: true})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	v, err := ts.GetState(writer, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.True(t, v.IsZero())
+}

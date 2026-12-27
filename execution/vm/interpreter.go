@@ -903,17 +903,11 @@ func (evm *EVM) popFrame(ctx *CallContext) {
 // longer on top, so popping it again does nothing.
 func (evm *EVM) unwindCallFrames(base int) {
 	for n := len(evm.callStack.frames) - 1; n >= base; n-- {
-		f := evm.callStack.frames[n]
-		evm.callStack.frames[n] = callFrame{}
-		evm.callStack.frames = evm.callStack.frames[:n]
+		f := &evm.callStack.frames[n]
 		if f.typ != STOP {
 			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}
-		evm.putCallContext(f.child)
-		if f.restoreReadonly {
-			evm.readOnly = false
-		}
-		evm.depth--
+		evm.popFrame(f.child)
 	}
 }
 
