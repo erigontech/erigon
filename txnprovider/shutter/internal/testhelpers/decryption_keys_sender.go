@@ -45,6 +45,7 @@ func DialDecryptionKeysSender(ctx context.Context, logger log.Logger, key libp2p
 	p2pHost, err := libp2p.New(
 		libp2p.Identity(key),
 		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.DisableRelay(),
 		libp2p.UserAgent("test/decryption-key-sender"),
 		libp2p.ProtocolVersion(shutter.ProtocolVersion),
 	)
