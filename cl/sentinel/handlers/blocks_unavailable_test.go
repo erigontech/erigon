@@ -103,8 +103,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
 		require.NoError(t, handlers.beaconBlocksByRangeHandler(stream))
-		require.NotZero(t, stream.buffer.Len())
-		require.Equal(t, byte(ResourceUnavailablePrefix), stream.buffer.Bytes()[0])
+		requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
 	})
 
 	t.Run("range after a served block", func(t *testing.T) {
