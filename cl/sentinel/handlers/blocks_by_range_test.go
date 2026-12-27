@@ -375,7 +375,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slots", blockSlots: slots, start: 104, count: 6},
 		{name: "empty first slot", blockSlots: slots, start: 102, count: 5, want: []uint64{103}},
 		{name: "after the head", blockSlots: slots, start: 111, count: 10},
-		{name: "at a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 111, count: 1, wantUnavailable: true},
+		{name: "empty slot and a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 2, wantUnavailable: true},
 		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
 		{name: "empty slot before a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 1},
 		{name: "empty slot older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, start: 102, count: 1},
@@ -422,7 +422,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 				if !ok {
 					root = common.Hash{0x98, byte(slot)}
 				}
-				forkChoice.HeadVal = root
+				forkChoice.HeadVal, forkChoice.HeadSlotVal = root, slot
 				forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: slot}
 			}
 			forkChoice.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
