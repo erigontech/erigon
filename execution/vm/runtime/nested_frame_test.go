@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"math/big"
 	goruntime "runtime"
 	"testing"
 
@@ -163,5 +164,73 @@ func TestCallerStackItemsSurviveCallee(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestHookPanicInCalleeEndLeavesEVMUsable(t *testing.T) {
+	for _, tc := range []struct {
+		hook   string
+		create bool
+	}{{"exit", false}, {"exit", true}, {"gas", true}} {
+		t.Run(fmt.Sprintf("%s/create=%v", tc.hook, tc.create), func(t *testing.T) {
+			armed, lastDepth := true, 0
+			var depths []int
+			boom := func(d int) {
+				if armed && d == 2 {
+					armed = false
+					panic("boom")
+				}
+			}
+			tracer := &tracing.Hooks{
+				OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+					depths, lastDepth = append(depths, d), d
+				},
+			}
+			if tc.hook == "exit" {
+				tracer.OnExit = func(d int, _ []byte, _ uint64, _ error, _ bool) { boom(d) }
+			} else {
+				tracer.OnGasChange = func(_, _ uint64, reason tracing.GasChangeReason) {
+					if reason == tracing.GasChangeCallLeftOverRefunded {
+						boom(lastDepth)
+					}
+				}
+			}
+			cfg := &Config{EVMConfig: vm.Config{Tracer: tracer}, GasLimit: 5_000_000}
+			setDefaults(cfg)
+			cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+			cfg.State.SetNoConflictDetection()
+			t.Cleanup(cfg.State.Close)
+			addr := func(i int) accounts.Address {
+				return accounts.InternAddress(common.BigToAddress(big.NewInt(int64(0xc000 + i))))
+			}
+			for i := range 4 {
+				p := program.New()
+				switch {
+				case i == 3:
+					p.Op(vm.STOP)
+				case i == 1 && tc.create:
+					p.Push(1).Push(0).Push(0).Op(vm.CREATE, vm.POP, vm.STOP)
+				default:
+					p.Push(0).Push(0).Push(0).Push(0).Push(0).Push(addr(i+1).Value()).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP)
+				}
+				require.NoError(t, cfg.State.CreateAccount(addr(i), true))
+				require.NoError(t, cfg.State.SetCode(addr(i), p.Bytes(), tracing.CodeChangeUnspecified))
+			}
+			env := NewEnv(cfg)
+			call := func() (rec any) {
+				defer func() { rec = recover() }()
+				_, _, _, err := env.Call(cfg.Origin, addr(0), nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
+				require.NoError(t, err)
+				return nil
+			}
+			require.Equal(t, "boom", call(), "the hook's panic reaches the caller")
+			depths = nil
+			require.Nil(t, call(), "the EVM runs after a recovered panic")
+			if tc.create {
+				require.Equal(t, []int{0, 1, 2}, depths)
+			} else {
+				require.Equal(t, []int{0, 1, 2, 3}, depths)
+			}
+		})
 	}
 }

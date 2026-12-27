@@ -878,13 +878,11 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		f.parent = ctx
 		ctx.entering = false
 		evm.returnData = nil
-		child := f.child
-		f.restoreReadonly = f.readOnly && !evm.readOnly
 		if f.restoreReadonly {
 			evm.readOnly = true
 		}
 		evm.depth++
-		return child, 0
+		return f.child, 0
 	}
 	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil
@@ -895,26 +893,43 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	gasRemaining := ctx.Gas()
 	gasUsed := mdgas.MdGasUsage{StateSpill: ctx.stateGasSpill, State: int64(f.gas.State) - int64(gasRemaining.State) + int64(ctx.stateGasSpill)}
 	evm.putCallContext(ctx)
+	f.child = nil
 	if f.restoreReadonly {
 		evm.readOnly = false
 	}
 	evm.depth--
-	ret, gasRemaining, gasUsed, err = evm.endCall(f, ret, gasRemaining, gasUsed, err)
+	isCreate := f.typ == CREATE || f.typ == CREATE2
+	if isCreate {
+		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, evm.depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
+	} else if err != nil || evm.config.RestoreState {
+		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, f.snapshot, f.gas.State)
+	}
+	evm.intraBlockState.PopSnapshot(f.snapshot)
+	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
+	if f.gasTracing {
+		evm.captureEnd(evm.depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
+	}
 	parent := f.parent
-	if f.typ == CREATE || f.typ == CREATE2 {
+	if isCreate {
 		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
 	} else {
-		parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
+		parent.callReturned(evm, f, ret, gasRemaining, gasUsed.StateSpill, err)
 	}
-	f.parent, f.child = nil, nil
+	f.parent = nil
 	evm.frameStacks.frames = frames[:len(frames)-1]
 	return parent, parent.savedPC + 1
 }
 
-// pushFrame returns a new top frame; the call's begin function fills it.
+// pushFrame returns a new top frame for enterLater to fill.
 func (evm *EVM) pushFrame() *callFrame {
-	evm.frameStacks.frames = slices.Grow(evm.frameStacks.frames, 1)[:len(evm.frameStacks.frames)+1]
-	return &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
+	frames := evm.frameStacks.frames
+	n := len(frames)
+	if n == cap(frames) {
+		frames = slices.Grow(frames, 1)
+	}
+	frames = frames[:n+1]
+	evm.frameStacks.frames = frames
+	return &frames[n]
 }
 
 // unwindCallFrames releases the callees a loop left open when it panicked.

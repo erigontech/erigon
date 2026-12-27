@@ -1324,7 +1324,7 @@ func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
 }
 
 // callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode whose callee ran in the caller's loop.
-func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, childGasUsage mdgas.MdGasUsage, err error) {
+func (ctx *CallContext) callReturned(evm *EVM, f *callFrame, ret []byte, returnGas mdgas.MdGas, stateSpill uint64, err error) {
 	res := ctx.Stack.pushRef()
 	if err != nil {
 		res.Clear()
@@ -1332,19 +1332,19 @@ func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize ui
 		res.SetOne()
 	}
 	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		ctx.Memory.Set(retOffset, retSize, ret)
+		ctx.Memory.Set(f.retOffset, f.retSize, ret)
 	}
 
 	ctx.restoreChildGas(returnGas, evm.config.Tracer)
 	if evm.chainRules.IsAmsterdam {
 		if err == nil {
-			ctx.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-		} else if typ == CALL && ctx.newAccountCharged {
+			ctx.mergeChildStateGas(stateSpill, evm.config.Tracer)
+		} else if f.typ == CALL && ctx.newAccountCharged {
 			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		}
 	}
 	// APPROVE can debit the payer even inside a static call.
-	if typ != STATICCALL || evm.FrameContext != nil {
+	if f.typ != STATICCALL || evm.FrameContext != nil {
 		ctx.Contract.selfBalanceCached = false
 	}
 	evm.returnData = ret
