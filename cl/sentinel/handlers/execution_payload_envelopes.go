@@ -241,10 +241,10 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		}
 	}
 
-	wroteResponse := false
+	served := 0
 	peerID := s.Conn().RemotePeer().String()
 	for _, candidate := range responseCandidates {
-		if wroteResponse && c.now().Sub(start) >= responseBudget {
+		if c.responseBudgetSpent(start, served) {
 			break
 		}
 		var envelope *cltypes.SignedExecutionPayloadEnvelope
@@ -265,7 +265,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 			}
 		}
 		if err != nil || envelope == nil || c.forkChoiceReader.IsEnvelopeRejected(candidate.root) {
-			if wroteResponse {
+			if served > 0 {
 				break
 			}
 			return replyUnavailable()
@@ -277,19 +277,16 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 			return err
 		}
 
-		if err := c.renewChunkWriteDeadline(s, start); err != nil {
-			return err
+		if c.responseBudgetSpent(start, served) {
+			break
 		}
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
-		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, envelope); err != nil {
 			return err
 		}
-		wroteResponse = true
+		served++
 	}
 
 	return nil
@@ -340,9 +337,6 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	}
 
 	count := 0
-	responseFull := func() bool {
-		return count >= int(maxPayloads) || count > 0 && c.now().Sub(start) >= responseBudget
-	}
 	writeEnvelope := func(envelope *cltypes.SignedExecutionPayloadEnvelope, epoch uint64) bool {
 		if c.forkChoiceReader.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot) {
 			return true
@@ -353,13 +347,10 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return false
 		}
 
-		if err := c.renewChunkWriteDeadline(s, start); err != nil {
+		if c.responseBudgetSpent(start, count) {
 			return false
 		}
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return false
-		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return false
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, envelope); err != nil {
@@ -374,7 +365,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	seen := make(map[common.Hash]struct{}, req.Length())
 	stopped := false
 	req.Range(func(_ int, blockRoot common.Hash, _ int) bool {
-		if responseFull() {
+		if count >= int(maxPayloads) {
 			return false
 		}
 		if _, ok := seen[blockRoot]; ok {
@@ -431,7 +422,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 
 	peerID := s.Conn().RemotePeer().String()
 	for _, candidate := range rebuildCandidates {
-		if responseFull() {
+		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
 			break
 		}
 		if c.forkChoiceReader.IsEnvelopeRejected(candidate.blockRoot) {

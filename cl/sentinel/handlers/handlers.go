@@ -79,6 +79,9 @@ const (
 	ServerErrorPrefix         = 0x02
 	ResourceUnavailablePrefix = 0x03
 	StreamDeadline            = 5 * time.Second
+	chunkWriteDeadline        = 10 * time.Second
+	responseBudget            = 30 * time.Second
+	responseHardStop          = responseBudget + chunkWriteDeadline
 )
 
 func NewConsensusHandlers(
@@ -278,4 +281,27 @@ func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) bool {
 		return false
 	}
 	return true
+}
+
+func (c *ConsensusHandlers) responseBudgetSpent(start time.Time, served int) bool {
+	return served > 0 && c.now().Sub(start) >= responseBudget
+}
+
+func (c *ConsensusHandlers) renewChunkWriteDeadline(s network.Stream, start time.Time) error {
+	deadline := c.now().Add(chunkWriteDeadline)
+	if hardStop := start.Add(responseHardStop); deadline.After(hardStop) {
+		deadline = hardStop
+	}
+	return s.SetWriteDeadline(deadline)
+}
+
+func (c *ConsensusHandlers) writeChunkHeader(s network.Stream, start time.Time, forkDigest common.Bytes4) error {
+	if err := c.renewChunkWriteDeadline(s, start); err != nil {
+		return err
+	}
+	if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
+		return err
+	}
+	_, err := s.Write(forkDigest[:])
+	return err
 }

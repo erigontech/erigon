@@ -52,9 +52,6 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 
 	currentRoot := req.BeaconRoot
 	for sent := range count {
-		if sent > 0 && c.now().Sub(start) >= responseBudget {
-			break
-		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
 		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 			block, err = nil, nil
@@ -75,13 +72,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			return err
 		}
 
-		if err := c.renewChunkWriteDeadline(s, start); err != nil {
-			return err
+		if c.responseBudgetSpent(start, int(sent)) {
+			break
 		}
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
-		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
