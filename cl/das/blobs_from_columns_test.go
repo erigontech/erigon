@@ -18,6 +18,7 @@ package das
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -476,12 +477,17 @@ type unreadableColumnFs struct {
 	path     string
 	failures atomic.Int32
 	reads    atomic.Int32
+	failOpen atomic.Bool
 }
 
 func (f *unreadableColumnFs) Open(name string) (afero.File, error) {
 	fh, err := f.Fs.Open(name)
 	if err != nil || name != f.path {
 		return fh, err
+	}
+	if f.failOpen.Load() && f.failures.Add(-1) >= 0 {
+		f.reads.Add(1)
+		return nil, errors.Join(syscall.EIO, fh.Close())
 	}
 	return unreadableColumnFile{fh, f}, nil
 }
@@ -568,6 +574,46 @@ func TestBlobRecoveryRemovesAColumnThatStaysUnreadableSoThatBackfillRequestsIt(t
 	require.NoError(t, <-done)
 }
 
+func TestBlobRecoveryRemovesAColumnThatCannotBeOpenedAfterTheRetryLimit(t *testing.T) {
+	g, fs := startRecoveryWithUnreadableColumnOf(t, 64, math.MaxInt32)
+	fs.failOpen.Store(true)
+
+	g.schedule(t)
+
+	require.Eventually(t, func() bool {
+		saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+		return err == nil && len(saved) == 63
+	}, 30*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 5, fs.reads.Load())
+}
+
+func TestBlobRecoveryRebuildsAColumnWhoseFileCannotBeOpened(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g, fs := startRecoveryWithUnreadableColumnOf(t, 100, math.MaxInt32, configure)
+		fs.failOpen.Store(true)
+		g.schedule(t)
+		return g
+	})
+}
+
+func TestBlobRecoveryStartsANewRetryCountAfterTheLimit(t *testing.T) {
+	g, fs := startRecoveryWithUnreadableColumnOf(t, 64, math.MaxInt32)
+	g.schedule(t)
+	require.Eventually(t, func() bool {
+		saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+		return err == nil && len(saved) == 63
+	}, 30*time.Second, 10*time.Millisecond)
+	requireBlobRecoveryReleased(t, g.d, g.root)
+	g.storeColumn(t, 3)
+	fs.path = fmt.Sprintf("%d/%s_%d", recoveryTestSlot/10_000, g.root, 4)
+	fs.failures.Store(2)
+
+	g.schedule(t)
+
+	requireBlobRecoveryReleased(t, g.d, g.root)
+	g.requireAllColumnsStored(t)
+}
+
 func TestBlobRecoveryKeepsAnUnreadableColumnWhenTheMatrixCannotBeRecovered(t *testing.T) {
 	g, fs := startRecoveryWithUnreadableColumnOf(t, 65, 1)
 	invalid := *g.columns[5]
@@ -600,6 +646,17 @@ func TestBlobRecoveryKeepsAnUnreadableColumnWhenTheMatrixCannotBeRecovered(t *te
 func TestBlobsFromColumnsKeepsAnUnreadableColumnThatRecoveryCannotRebuild(t *testing.T) {
 	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
 		g, _ := startRecoveryWithUnreadableColumnOf(t, 64, 2, configure)
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		return g
+	})
+}
+
+func TestBlobsFromColumnsRemovesAnUnreadableColumnWhenEveryColumnIsListed(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g, _ := startRecoveryWithUnreadableColumnOf(t, 128, math.MaxInt32, configure)
 
 		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
 

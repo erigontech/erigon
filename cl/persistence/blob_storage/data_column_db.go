@@ -277,7 +277,7 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		return nil, os.ErrNotExist
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
 	defer closer.Close()
 	data := &cltypes.DataColumnSidecar{}
