@@ -169,7 +169,7 @@ func openStateMergeAntiquary(t *testing.T, dirs datadir.Dirs, d *rawNameDownload
 	stateSn := openStateSnapshots(t, dirs, getters)
 
 	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, dirs, d, db,
-		stateSn, nil, reader, sd, log.New(), true, true, true, snapgen, nil)
+		stateSn, nil, reader, sd, log.New(), true, true, true, snapgen, 0, nil, nil)
 	return a, blocks[len(blocks)-1].Block.Slot + 33
 }
 
@@ -255,7 +255,7 @@ func TestFailingStateMergeRetriesWithinTenPasses(t *testing.T) {
 }
 
 func TestStateMergeBackoffStopsGrowingAtNinePasses(t *testing.T) {
-	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 
 	for range 5 {
 		a.stateMerges.backoff.failed()
@@ -473,7 +473,7 @@ func newStateLoop(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger l
 	t.Cleanup(sn.Close)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	stateSn := openStateSnapshots(t, dirs, mergeStateGetters())
-	return NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, nil)
+	return NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, 0, nil, nil)
 }
 
 func startStateLoop(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*Antiquary, context.CancelFunc, chan error) {

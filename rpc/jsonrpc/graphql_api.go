@@ -18,7 +18,6 @@ package jsonrpc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -31,8 +30,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
-	"github.com/erigontech/erigon/execution/vm"
-	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -61,6 +58,9 @@ type GraphQLReceipt struct {
 	MaxPriorityFeePerGas *uint256.Int     `json:"maxPriorityFeePerGas,omitempty"`
 	MaxFeePerBlobGas     *hexutil.U256    `json:"maxFeePerBlobGas,omitempty"`
 	AccessList           types.AccessList `json:"accessList"`
+	V                    *hexutil.U256    `json:"v"`
+	R                    *hexutil.U256    `json:"r"`
+	S                    *hexutil.U256    `json:"s"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -69,6 +69,7 @@ func (r GraphQLReceipt) MarshalFastJSONTo(s *jsonstream.Stream) error {
 }
 
 func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfig *chain.Config, header *types.Header) *GraphQLReceipt {
+	v, r, s := txn.RawSignatureValues()
 	transaction := &GraphQLReceipt{
 		RPCReceipt: ethutils.MarshalReceipt(receipt, txn, chainConfig, header, true),
 		Nonce:      txn.GetNonce(),
@@ -76,6 +77,9 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 		Data:       txn.GetData(),
 		Gas:        txn.GetGasLimit(),
 		AccessList: txn.GetAccessList(),
+		V:          (*hexutil.U256)(v),
+		R:          (*hexutil.U256)(r),
+		S:          (*hexutil.U256)(s),
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil
@@ -110,6 +114,7 @@ type GraphQLAPI interface {
 	MaxPriorityFeePerGas(ctx context.Context) (string, error)
 	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
 	GetPendingTransactions(ctx context.Context) ([]types.Transaction, error)
+	GetPoolTransaction(ctx context.Context, hash common.Hash) (txn types.Transaction, ok bool, err error)
 }
 
 type GraphQLAPIImpl struct {
@@ -438,7 +443,7 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber
 		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.returnDataLimit)
 	}
 
-	if errors.Is(result.Err, vm.ErrExecutionReverted) {
+	if result.Failed() {
 		return &GraphQLCallResult{Data: result.Revert(), GasUsed: result.ReceiptGasUsed, Status: 0}, nil
 	}
 
@@ -495,8 +500,25 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		if decErr != nil {
 			return nil, fmt.Errorf("decoding pending transaction: %w", decErr)
 		}
-		txn.SetSender(accounts.InternAddress(gointerfaces.ConvertH160toAddress(txInfo.Sender)))
+		sender, err := poolTxnSender(txInfo.Sender)
+		if err != nil {
+			return nil, fmt.Errorf("pending transaction %x: %w", txn.Hash(), err)
+		}
+		txn.SetSender(accounts.InternAddress(sender))
 		result = append(result, txn)
 	}
 	return result, nil
+}
+
+// GetPoolTransaction returns ok=false when the pool does not hold the transaction or is not available.
+func (api *GraphQLAPIImpl) GetPoolTransaction(ctx context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	raw, err := poolRawTransaction(ctx, api.txPool, hash)
+	if err != nil || raw == nil {
+		return nil, false, err
+	}
+	txn, err := types.DecodeWrappedTransaction(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding pool transaction %x: %w", hash, err)
+	}
+	return txn, true, nil
 }
