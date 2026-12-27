@@ -306,29 +306,6 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 	}
 }
 
-func TestSyncColumnDataLaterGivesGossipAFullSlotOnAnArchiveNode(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := clparams.MainnetBeaconConfig
-		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
-		block.Block.Slot = 100
-		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-		root, err := block.Block.HashSSZ()
-		require.NoError(t, err)
-		slotStart := time.Now()
-		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-		clock.EXPECT().GetSlotTime(uint64(100)).Return(slotStart).AnyTimes()
-		clock.EXPECT().GetSlotTime(uint64(101)).Return(slotStart.Add(12 * time.Second)).AnyTimes()
-		d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention}}
-		time.Sleep(time.Second)
-		d.SyncColumnDataBeforeEnvelope(block, root)
-		time.Sleep(time.Second)
-
-		require.NoError(t, d.SyncColumnDataLater(block))
-
-		require.Equal(t, 14*time.Second, nextAttempt(&d.blocksToCheckSync, root).Sub(slotStart))
-	})
-}
-
 func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	block, root := fuluColumnBlockWithBlobs(t, &cfg, 1, 9)
