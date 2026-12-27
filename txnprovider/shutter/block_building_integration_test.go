@@ -239,14 +239,8 @@ func initBlockBuildingUniverse(ctx context.Context, t *testing.T) blockBuildingU
 		require.NoError(t, eat.Close())
 	})
 	// prepare shutter config for the next engine api tester
-	decryptionKeySenderPrivKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	decryptionKeySenderPrivKeyBytes := make([]byte, 32)
-	decryptionKeySenderPrivKey.D.FillBytes(decryptionKeySenderPrivKeyBytes)
-	decryptionKeySenderP2pPrivKey, err := libp2pcrypto.UnmarshalSecp256k1PrivateKey(decryptionKeySenderPrivKeyBytes)
-	require.NoError(t, err)
 	// start up shutter test decryption key sender p2p node
-	decryptionKeySender, err := testhelpers.DialDecryptionKeysSender(ctx, logger, decryptionKeySenderP2pPrivKey)
+	decryptionKeySender, err := testhelpers.DialDecryptionKeysSender(ctx, logger)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, decryptionKeySender.Close())

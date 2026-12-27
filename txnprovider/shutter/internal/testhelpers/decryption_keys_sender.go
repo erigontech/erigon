@@ -24,7 +24,6 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -39,11 +38,10 @@ type DecryptionKeysSender struct {
 	topic  *pubsub.Topic
 }
 
-func DialDecryptionKeysSender(ctx context.Context, logger log.Logger, key libp2pcrypto.PrivKey) (DecryptionKeysSender, error) {
+func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (DecryptionKeysSender, error) {
 	logger = logger.New("component", "decryption-key-sender")
 
 	p2pHost, err := libp2p.New(
-		libp2p.Identity(key),
 		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
 		libp2p.DisableRelay(),
 		libp2p.UserAgent("test/decryption-key-sender"),
