@@ -628,6 +628,7 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 // eventsService sends count notifications to each subscriber and counts those Notify took.
 type eventsService struct {
 	count    int
+	coalesce bool
 	notified atomic.Int64
 }
 
@@ -637,24 +638,29 @@ func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
 		return nil, ErrNotificationsUnsupported
 	}
 	sub := notifier.CreateSubscription()
-	go func() {
-		_ = CoalesceNotifications(notifier, func() {
-			for i := range s.count {
-				if notifier.Notify(sub.ID, i) != nil {
-					return
-				}
-				s.notified.Add(1)
+	send := func() {
+		for i := range s.count {
+			if notifier.Notify(sub.ID, i) != nil {
+				return
 			}
-		})
+			s.notified.Add(1)
+		}
+	}
+	go func() {
+		if s.coalesce {
+			_ = CoalesceNotifications(notifier, send)
+		} else {
+			send()
+		}
 	}()
 	return sub, nil
 }
 
-func serveEvents(t *testing.T, count int, wrap func(net.Conn) Conn) (*eventsService, net.Conn) {
+func serveEvents(t *testing.T, count int, coalesce bool, wrap func(net.Conn) Conn) (*eventsService, net.Conn) {
 	logger := log.New()
 	logger.SetHandler(log.DiscardHandler())
 	server := newTestServer(logger)
-	service := &eventsService{count: count}
+	service := &eventsService{count: count, coalesce: coalesce}
 	require.NoError(t, server.RegisterName("events", service))
 	clientConn, serverConn := net.Pipe()
 	served := make(chan struct{})
@@ -678,16 +684,20 @@ const (
 // bounded, and not pile up in the notifier.
 func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 	t.Parallel()
-	for name, request := range map[string]string{
-		"client does not read the answer": subscribeEvents,
-		"slow call in the same batch":     "[" + subscribeEvents + "," + sleepOneMinute + "]",
+	for name, test := range map[string]struct {
+		request  string
+		coalesce bool
+	}{
+		"client does not read the answer":          {request: subscribeEvents, coalesce: true},
+		"slow call in the same batch":              {request: "[" + subscribeEvents + "," + sleepOneMinute + "]", coalesce: true},
+		"slow call, notifications sent one by one": {request: "[" + subscribeEvents + "," + sleepOneMinute + "]"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				const count = 100
-				service, conn := serveEvents(t, count, func(c net.Conn) Conn { return c })
-				_, err := conn.Write([]byte(request))
+				service, conn := serveEvents(t, count, test.coalesce, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte(test.request))
 				require.NoError(t, err)
 
 				synctest.Wait()
@@ -696,12 +706,17 @@ func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 				in := json.NewDecoder(conn)
 				var answer json.RawMessage
 				require.NoError(t, in.Decode(&answer))
-				require.NotContains(t, string(answer), notificationMethodSuffix)
+				answers, _, err := parseMessage(answer, 0)
+				require.NoError(t, err)
+				var id string
+				require.NoError(t, json.Unmarshal(answers[0].Result, &id))
+				require.NotEmpty(t, id)
 				for i := range count {
 					var msg jsonrpcMessage
 					require.NoError(t, in.Decode(&msg))
 					var event subscriptionResult
 					require.NoError(t, json.Unmarshal(msg.Params, &event))
+					require.Equal(t, id, event.ID)
 					require.Equal(t, fmt.Sprint(i), string(event.Result))
 				}
 			})
@@ -713,7 +728,7 @@ func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 func TestWaitingNotificationsDoNotHoldOtherAnswers(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		_, conn := serveEvents(t, 1, func(c net.Conn) Conn { return &heldConn{Conn: c} })
+		_, conn := serveEvents(t, 1, true, func(c net.Conn) Conn { return &heldConn{Conn: c} })
 		_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
 		require.NoError(t, err)
 		synctest.Wait()

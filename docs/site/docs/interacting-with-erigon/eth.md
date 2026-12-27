@@ -444,9 +444,14 @@ Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above),
 `"transactionReceipts"`, which pushes the receipts of new blocks, optionally only those
 listed in `{"transactionHashes": [...]}`.
 
-Each subscription buffers its notifications. Except for `syncing`, a client that does
-not read them fast enough loses the notifications that arrive while its buffer is full;
-for example, `newPendingTransactions` buffers 256.
+Each subscription buffers its events. Except for `syncing`, a client that does not read
+its notifications fast enough loses the events that arrive while its buffer is full; for
+example, `newHeads` buffers 32 block headers and `newPendingTransactions` buffers 256
+groups of transactions, where a group holds the transactions that entered the pool together.
+
+Notifications start only after the client has been sent the subscription ID. In a batch the
+answers are sent together, so a slow call next to `eth_subscribe` delays them, and events
+can be lost in the same way. Send `eth_subscribe` outside a batch to avoid this.
 
 ### eth\_capabilities
 

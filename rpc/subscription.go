@@ -91,8 +91,8 @@ func ContextWithNotifier(ctx context.Context, n Notifier) context.Context {
 // Notifier is used by Server callbacks to send notifications.
 type Notifier interface {
 	CreateSubscription() *Subscription
-	// Notify blocks until the client has been sent the subscription ID, so the callback that
-	// creates the subscription must not call it before it returns.
+	// Notify may block until the callback that creates the subscription has returned and the client
+	// has been sent the subscription ID, so that callback must not call it.
 	Notify(id ID, data any) error
 	Closed() <-chan any
 }
@@ -201,7 +201,8 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 }
 
 // Notify sends a notification to the client with the given data as payload.
-// If an error occurs the RPC connection is closed and the error is returned.
+// It waits until the client has been sent the subscription ID. An encoding error is returned and
+// leaves the connection open.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
 	n.checkSubscription(id)
 	// Wait before encoding: an event waits as the value its subscribers share, not as a copy of its own.
