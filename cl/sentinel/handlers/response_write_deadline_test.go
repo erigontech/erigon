@@ -117,6 +117,10 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	_, indiciesDB := setupStore(t)
 	store := tests.NewMockBlockReader()
 	_, cfg := getGloasEthClockAndConfig(t)
+	if clparams.GetBeaconConfig() == nil {
+		_, mainnetCfg := clparams.GetConfigsByNetwork(1)
+		clparams.InitGlobalStaticConfig(mainnetCfg)
+	}
 	tx, err := indiciesDB.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
