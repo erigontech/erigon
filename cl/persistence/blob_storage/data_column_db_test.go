@@ -226,7 +226,7 @@ func TestColumnWritePanicReleasesLocks(t *testing.T) {
 			storage := NewDataColumnStore(panicCreateFs{afero.NewMemMapFs()}, globalBeaconConfig, beaconevents.NewEventEmitter())
 			require.Panics(t, func() { write(storage) })
 			impl := storage.(*dataColumnStorageImpl)
-			require.True(t, impl.forRoot(root).TryLock())
+			require.Empty(t, impl.roots)
 			require.True(t, impl.pruneMutex.TryLock())
 		})
 	}
@@ -888,4 +888,21 @@ func TestWriteColumnSidecarsWithoutEventNotifiesStoredButSendsNoEvent(t *testing
 	exists, err := storage.ColumnSidecarExists(t.Context(), 1000, root, 1)
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+func TestColumnRootLockLifetime(t *testing.T) {
+	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
+	root := common.Hash{1}
+	first := s.retainRoot(root)
+	first.Lock()
+	waiter := s.retainRoot(root)
+	require.Same(t, first, waiter)
+	first.Unlock()
+	s.releaseRoot(root)
+	// An arriving writer must still use the waiter's lock.
+	writer := s.retainRoot(root)
+	require.Same(t, waiter, writer)
+	s.releaseRoot(root)
+	s.releaseRoot(root)
+	require.Empty(t, s.roots)
 }

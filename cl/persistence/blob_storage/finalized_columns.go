@@ -110,7 +110,8 @@ func (s *dataColumnStorageImpl) compactNext(ctx context.Context, db kv.RoDB, nex
 // compactColumns preserves existing frames byte for byte. Concurrent readers
 // try loose files first, so publish and sync the pack before retiring any copy.
 func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64, root common.Hash) error {
-	lock := s.forRoot(root)
+	lock := s.retainRoot(root)
+	defer s.releaseRoot(root)
 	lock.Lock()
 	defer lock.Unlock()
 	if !s.startWrite(slot) {
