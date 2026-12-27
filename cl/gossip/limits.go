@@ -22,6 +22,8 @@ const (
 	executionPayloadBidSize  = 4*32 + 20 + 5*8 + 32 + sszOffsetSize
 	kzgCommitmentSize        = 48
 	kzgProofSize             = 48
+	payloadAttDataSize       = 32 + 8 + 2
+	proposerPreferencesSize  = 32 + 2*8 + 20 + 8
 )
 
 var errCompressedTooLarge = errors.New("gossip: compressed data exceeds max_compressed_len")
@@ -93,9 +95,9 @@ func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64,
 	case topicName == TopicNameAttesterSlashing:
 		return math.MaxUint64, true
 	case topicName == TopicNamePayloadAttestation:
-		return 8 + uint64((&cltypes.PayloadAttestationData{}).EncodingSizeSSZ()) + clparams.XMSSSignatureSize, true
+		return 8 + payloadAttDataSize + clparams.XMSSSignatureSize, true
 	case topicName == TopicNameProposerPreferences:
-		return uint64((&cltypes.ProposerPreferences{}).EncodingSizeSSZ()) + clparams.XMSSSignatureSize, true
+		return proposerPreferencesSize + clparams.XMSSSignatureSize, true
 	case IsTopicDataColumnSidecar(topicName):
 		blobs := beacon.MaxBlobsPerBlockUpperBound()
 		if beacon.FuluForkEpoch < beacon.GloasForkEpoch {
