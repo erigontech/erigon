@@ -329,6 +329,25 @@ func TestAttestationServicePQ(t *testing.T) {
 		require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
 		require.Equal(t, [][]uint64{{attester}}, votes.calls())
 	})
+	t.Run("vote waits for a full queue after its context ends", func(t *testing.T) {
+		service, _, votes := f.attestationService(t)
+		verifier := service.batchSignatureVerifier
+		for range cap(verifier.attestationCallbacks) {
+			verifier.attestationCallbacks <- func() {}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		zero := uint64(0)
+		att := newAttestation(f.sign(t, attester, message))
+		att.ImmediateProcess = false
+		result := make(chan error, 1)
+		go func() { result <- service.ProcessMessage(ctx, &zero, att) }()
+		require.Eventually(t, func() bool { return service.validatorVotes.seen(attester, f.data.Target.Epoch) }, 5*time.Second, time.Millisecond)
+		verifier.Start()
+		require.NoError(t, <-result)
+		require.NoError(t, verifier.FlushAttestations(t.Context()))
+		require.Equal(t, [][]uint64{{attester}}, votes.calls())
+	})
 	t.Run("vote that loses the claim does not count", func(t *testing.T) {
 		service, pqPool, votes := f.attestationService(t)
 		t.Cleanup(func() { f.fc.AncestorFn = nil })

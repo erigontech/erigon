@@ -17,7 +17,6 @@
 package services
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -38,7 +37,7 @@ func verifyAttestationXMSS(syncedData synced_data.SyncedData, cfg *clparams.Beac
 
 // processPQAttestation verifies the XMSS signature, records the vote and keeps the attestation in the PQ pool.
 // The aggregation pool keeps BLS aggregates, so the attestation does not go there.
-func (s *attestationService) processPQAttestation(ctx context.Context, validatorIndex uint64, att *AttestationForGossip, attestation *solid.Attestation, applyVote bool) error {
+func (s *attestationService) processPQAttestation(validatorIndex uint64, att *AttestationForGossip, attestation *solid.Attestation, applyVote bool) error {
 	single := att.SingleAttestation
 	if err := verifyAttestationXMSS(s.syncedDataManager, s.beaconCfg, single.Data, validatorIndex, single.XMSSSignature); err != nil {
 		return err
@@ -50,7 +49,7 @@ func (s *attestationService) processPQAttestation(ctx context.Context, validator
 		vote := func() { s.forkchoiceStore.ProcessAttestingIndicies(attestation, []uint64{validatorIndex}) }
 		if att.ImmediateProcess {
 			vote()
-		} else if err := s.batchSignatureVerifier.queueAttestationCallback(ctx, vote); err != nil {
+		} else if err := s.batchSignatureVerifier.queueAttestationCallback(vote); err != nil {
 			return err
 		}
 	}

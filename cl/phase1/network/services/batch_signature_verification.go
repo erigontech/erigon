@@ -416,12 +416,10 @@ func (b *BatchSignatureVerifier) runBatchVerification(signatures, signRoots, pks
 	return verified, nil
 }
 
-func (b *BatchSignatureVerifier) queueAttestationCallback(ctx context.Context, callback func()) error {
+func (b *BatchSignatureVerifier) queueAttestationCallback(callback func()) error {
 	select {
 	case b.attestationCallbacks <- callback:
 		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("%w: attestation callback canceled: %w", ErrIgnore, ctx.Err())
 	case <-b.ctx.Done():
 		return fmt.Errorf("%w: batch signature verifier stopped: %w", ErrIgnore, b.ctx.Err())
 	}
