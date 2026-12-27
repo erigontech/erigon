@@ -544,8 +544,12 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter, r *http.Request) {
+	limit := int64(poolJSONOverhead + proposerSlashingJSONBytes)
+	if a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch()) >= clparams.IzarVersion {
+		limit += 4 * clparams.XMSSSignatureSize
+	}
 	req := &cltypes.ProposerSlashing{}
-	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, req); err != nil {
+	if err := readJSONBody(w, r, limit, req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
