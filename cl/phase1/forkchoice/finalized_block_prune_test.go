@@ -56,21 +56,32 @@ func importEmptyBlock(t *testing.T, store *ForkChoiceStore, parentRoot common.Ha
 	return mustRoot(t, block)
 }
 
-func TestBlockImportAfterFinalityOverLongGap(t *testing.T) {
+func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
-	finalizedRoot := importUnverifiedBlocks(t, store, blocks[:4])[3]
+	roots := importUnverifiedBlocks(t, store, blocks[:6])
+	prunedRoot, storedRoot, finalizedRoot := roots[2], roots[3], roots[5]
 	finalized := solid.Checkpoint{Epoch: state.Epoch(anchor) + 4, Root: finalizedRoot}
 	finalizedSlot := store.computeStartSlotAtEpoch(finalized.Epoch)
-	headRoot := importEmptyBlock(t, store, finalizedRoot, finalizedSlot+1)
-	headState, err := store.GetStateAtBlockRoot(headRoot)
-	require.NoError(t, err)
-	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(headRoot, headState, true))
+	headRoot := importEmptyBlock(t, store, finalizedRoot, finalizedSlot+4)
+	for _, root := range []common.Hash{storedRoot, headRoot} {
+		blockState, err := store.GetStateAtBlockRoot(root)
+		require.NoError(t, err)
+		require.NoError(t, store.DumpBeaconStateOnDisk(blockState))
+		require.True(t, store.HasBeaconStateOnDisk(root))
+	}
 
 	store.mu.Lock()
 	store.updateCheckpoints(finalized, finalized)
 	store.mu.Unlock()
 	store.drainQueuedWork()
 
-	importEmptyBlock(t, store, headRoot, finalizedSlot+2)
+	_, retained := store.forkGraph.GetHeader(prunedRoot)
+	require.False(t, retained)
+	importEmptyBlock(t, store, headRoot, finalizedSlot+5)
+	finalizedState, err := store.GetStateAtBlockRoot(finalizedRoot)
+	require.NoError(t, err)
+	require.NotNil(t, finalizedState)
+	_, _, err = store.GetHead(nil)
+	require.NoError(t, err)
 }
