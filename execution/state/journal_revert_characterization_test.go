@@ -600,8 +600,23 @@ func TestTransientSlotsAddedInSiblingCallsClearEachSlotOnce(t *testing.T) {
 		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
 		ts.PopSnapshot(call)
 	}
-	_, cleared := transientSlotsAddedEntries(ts)
-	require.Equal(t, n, cleared, "an enclosing revert clears each added slot once")
+	cleared := uint64(0)
+	for _, e := range ts.journal.entries {
+		if e.kind != kindTransientSlotsAdded {
+			continue
+		}
+		require.Equal(t, cleared, e.aux, "each entry starts where the previous one ends")
+		require.NoError(t, e.revert(ts))
+		cleared = e.value.Uint64()
+		for i := range uint64(n) {
+			want := *uint256.NewInt(1)
+			if i < cleared {
+				want = uint256.Int{}
+			}
+			require.Equal(t, want, ts.GetTransientState(addr, key(i)), "slot %d after clearing up to %d", i, cleared)
+		}
+	}
+	require.Equal(t, uint64(n), cleared, "an enclosing revert clears each added slot once")
 
 	ts.RevertToSnapshot(outer, nil)
 	for i := range uint64(n) {
