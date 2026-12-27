@@ -280,3 +280,50 @@ func TestSweep_DroppingAGoneFileClaimsNoRebuild(t *testing.T) {
 	require.False(t, inv.IsProducing("a.seg"),
 		"a sweep that notices an absence is not a producer: it must not claim the name")
 }
+
+// A member whose primary will never arrive is a file the node can neither read
+// nor advertise: no reader can open it, and no arrival completes its set
+// because nothing is bringing the bytes it describes. The sweep names it for
+// reclamation instead of leaving it on disk for ever.
+func TestSweep_ReclaimsAMemberWhosePrimaryWillNotArrive(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "domain"), 0o755))
+	bt := filepath.Join(dir, "domain", "v1.0-accounts.0-1.bt")
+	require.NoError(t, os.WriteFile(bt, []byte{}, 0o644))
+
+	var reclaimed []string
+	inv := snapshot.NewInventory()
+	d := &Driver{Inv: inv, SnapDir: dir, Reclaim: func(names []string) {
+		reclaimed = append(reclaimed, names...)
+	}}
+	d.Sweep(context.Background(), nil)
+
+	require.Equal(t, []string{"domain/v1.0-accounts.0-1.bt"}, reclaimed,
+		"a member whose primary is neither on disk nor expected was left on disk")
+}
+
+// A member landing ahead of the primary it describes is the ordinary order of
+// a fetch, not an orphan. Reclaiming it there throws away a file the set still
+// needs and asks a peer for it again.
+func TestSweep_LeavesAMemberWhosePrimaryIsStillExpected(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "domain"), 0o755))
+	bt := filepath.Join(dir, "domain", "v1.0-accounts.0-1.bt")
+	require.NoError(t, os.WriteFile(bt, []byte{}, 0o644))
+
+	inv := snapshot.NewInventory()
+	_ = inv.AddFile(&snapshot.FileEntry{
+		Name:   "domain/v2.0-accounts.0-1.kv",
+		Domain: snapshot.DomainAccounts,
+		Local:  false,
+	})
+
+	var reclaimed []string
+	d := &Driver{Inv: inv, SnapDir: dir, Reclaim: func(names []string) {
+		reclaimed = append(reclaimed, names...)
+	}}
+	d.Sweep(context.Background(), nil)
+
+	require.Empty(t, reclaimed,
+		"the primary of this member's coordinate is declared: the fetch has to complete")
+}

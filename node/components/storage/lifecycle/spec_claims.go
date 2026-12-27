@@ -46,6 +46,10 @@ var _ = traced.Lookup_retains
 var _ = traced.Lookup_the_admitting_answer_does_not_keep_a_range
 var _ = traced.Lookup_the_layout_is_its_own_axis
 var _ = traced.Lookup_usable
+var _ = traced.Reclamation_withholding_an_undeliverable_span_restores_honouring
+
+// Reclamation.withholding_an_undeliverable_span_restores_honouring
+var _ = (*Driver).reclaimUnusableMembers
 
 // Lookup.retains, Lookup.the_admitting_answer_does_not_keep_a_range
 var _ = (*Driver).withdrawUnretained

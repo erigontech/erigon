@@ -1047,6 +1047,7 @@ func (p *Provider) Initialize(deps Deps) error {
 		}
 		p.LifecycleDriver.OnIndexing = lifecycle.BuildOnIndexing(
 			builder, deps.Inventory, snapDir, p.LifecycleDriver.SweepEpoch, logger)
+		p.LifecycleDriver.Reclaim = p.ReclaimNames
 		if err := p.LifecycleDriver.Start(ctx); err != nil {
 			return fmt.Errorf("storage: start lifecycle driver: %w", err)
 		}

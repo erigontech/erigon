@@ -1622,6 +1622,15 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/lifecycle/driver_orphans.go",
+    "decl": "Driver.reclaimUnusableMembers",
+    "rules": [
+      "Reclamation.withholding_an_undeliverable_span_restores_honouring"
+    ],
+    "hash": "a747480a3f5e4363",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/lifecycle/validation.go",
     "decl": "BuildOnBatchValidationWithHook",
     "rules": [
@@ -1657,6 +1666,16 @@
       "Lookup.the_admitting_answer_does_not_keep_a_range"
     ],
     "hash": "8912a40d723b008b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_reclaim.go",
+    "decl": "Provider.reclaim",
+    "rules": [
+      "Reclamation.release_before_withdraw_breaks_honesty",
+      "Reclamation.withdraw_then_release_stays_honest"
+    ],
+    "hash": "645db19474ea360c",
     "evidence": "exercised"
   },
   {
@@ -1805,16 +1824,6 @@
       "Ownership.a_stranded_claim_belongs_to_nobody"
     ],
     "hash": "058bc7f5b605a1ab",
-    "evidence": "exercised"
-  },
-  {
-    "file": "node/components/storage/provider_unwind_finalize.go",
-    "decl": "Provider.reclaim",
-    "rules": [
-      "Reclamation.release_before_withdraw_breaks_honesty",
-      "Reclamation.withdraw_then_release_stays_honest"
-    ],
-    "hash": "5616f802857f4c6f",
     "evidence": "exercised"
   },
   {

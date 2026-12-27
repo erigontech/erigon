@@ -145,6 +145,11 @@ type Driver struct {
 	// the whole set. nil → nothing is withdrawn.
 	Unretained func(names []string) []string
 
+	// Reclaim gives back names this node holds but can no longer use: the
+	// offer comes down and the bytes go. Asked once per sweep for the whole
+	// set. nil → nothing is reclaimed.
+	Reclaim func(names []string)
+
 	// Internal state.
 	mu          sync.Mutex
 	running     bool
@@ -337,6 +342,7 @@ func (d *Driver) Sweep(ctx context.Context, logger log.Logger) {
 	d.clearRetiredGoneFiles(logger)
 	d.discoverNewFiles(logger)
 	d.removeGoneFiles(logger)
+	d.reclaimUnusableMembers(logger)
 	d.withdrawUnretained(logger)
 	view := d.Inv.View()
 	defer view.Close()

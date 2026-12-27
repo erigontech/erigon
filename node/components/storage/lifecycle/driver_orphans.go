@@ -16,7 +16,11 @@
 
 package lifecycle
 
-import "github.com/erigontech/erigon/node/components/storage/snapshot"
+import (
+	"github.com/erigontech/erigon/common/log/v3"
+
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
+)
 
 // OrphanedSetMembers names members the last sweep found on disk whose primary
 // had gone. The sweep only reports them: ending a set's life belongs to the
@@ -39,4 +43,60 @@ func (d *Driver) orphansOf(gone []string) []string {
 		orphans = append(orphans, snapshot.AccessorsOnDisk(d.SnapDir, primary)...)
 	}
 	return orphans
+}
+
+// reclaimUnusableMembers gives back members on disk whose primary neither sits
+// beside them nor is on its way. Such a member is a file the node can neither
+// read nor advertise: nothing opens an accessor without the bytes it indexes,
+// and nothing produces those bytes from the accessor, so the set it belongs to
+// cannot complete. Holding it costs disk and hides a range the node will fill
+// again from somewhere else.
+//
+// A primary is matched on coordinate, never on spelling — a member's version
+// prefix is independent of its primary's — and a primary the inventory knows
+// but has not yet landed counts, because a member arriving ahead of the bytes
+// it describes is the ordinary order of a fetch.
+func (d *Driver) reclaimUnusableMembers(logger log.Logger) {
+	if d.Reclaim == nil || d.SnapDir == "" || d.Inv == nil {
+		return
+	}
+	type member struct {
+		name  string
+		coord snapshot.Coordinate
+	}
+	primaries := make(map[snapshot.Coordinate]struct{})
+	var members []member
+
+	view := d.Inv.View()
+	eachEntry(view, func(e *snapshot.FileEntry) {
+		coord, ok := snapshot.CoordinateOf(e.Name)
+		if !ok {
+			return
+		}
+		if snapshot.HasAccessors(e.Name) {
+			primaries[coord] = struct{}{}
+			return
+		}
+		if e.Local {
+			members = append(members, member{name: e.Name, coord: coord})
+		}
+	})
+	view.Close()
+
+	var unusable []string
+	for _, m := range members {
+		if _, expected := primaries[m.coord]; expected {
+			continue
+		}
+		if snapshot.PrimaryOnDisk(d.SnapDir, m.name) {
+			continue
+		}
+		unusable = append(unusable, m.name)
+	}
+	if len(unusable) == 0 {
+		return
+	}
+	logger.Info("[storage-lifecycle] reclaiming members whose primary is neither held nor coming",
+		"count", len(unusable), "first", unusable[0])
+	d.Reclaim(unusable)
 }

@@ -3321,6 +3321,24 @@ var FlowOfferedFrom = Translation{
 	},
 }
 
+// LifecycleDriverReclaimUnusableMembers is the recorded translation of one
+// rule into node/components/storage/lifecycle/driver_orphans.go,
+// Driver.reclaimUnusableMembers.
+//
+// Rules carried:
+//   - Reclamation.withholding_an_undeliverable_span_restores_honouring, in spec/lean/Archival/Reclamation.lean
+//
+// Code hash a747480a3f5e4363; a test runs it.
+var LifecycleDriverReclaimUnusableMembers = Translation{
+	File:     "node/components/storage/lifecycle/driver_orphans.go",
+	Decl:     "Driver.reclaimUnusableMembers",
+	Hash:     "a747480a3f5e4363",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Reclamation_withholding_an_undeliverable_span_restores_honouring,
+	},
+}
+
 // LifecycleBuildOnBatchValidationWithHook is the recorded translation of 3
 // rules into node/components/storage/lifecycle/validation.go,
 // BuildOnBatchValidationWithHook.
@@ -3395,6 +3413,25 @@ var LifecycleDriverWithdrawUnretained = Translation{
 	Rules: []Rule{
 		Lookup_retains,
 		Lookup_the_admitting_answer_does_not_keep_a_range,
+	},
+}
+
+// StorageProviderReclaim is the recorded translation of 2 rules into
+// node/components/storage/provider_reclaim.go, Provider.reclaim.
+//
+// Rules carried:
+//   - Reclamation.release_before_withdraw_breaks_honesty, in spec/lean/Archival/Reclamation.lean
+//   - Reclamation.withdraw_then_release_stays_honest, in spec/lean/Archival/Reclamation.lean
+//
+// Code hash 645db19474ea360c; a test runs it.
+var StorageProviderReclaim = Translation{
+	File:     "node/components/storage/provider_reclaim.go",
+	Decl:     "Provider.reclaim",
+	Hash:     "645db19474ea360c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Reclamation_release_before_withdraw_breaks_honesty,
+		Reclamation_withdraw_then_release_stays_honest,
 	},
 }
 
@@ -3690,25 +3727,6 @@ var StorageProviderFinalizeUnwind = Translation{
 		Lookup_the_refusal_is_recorded_before_the_offer_comes_off,
 		Lookup_writing_stops_before_the_files_go,
 		Ownership_a_stranded_claim_belongs_to_nobody,
-	},
-}
-
-// StorageProviderReclaim is the recorded translation of 2 rules into
-// node/components/storage/provider_unwind_finalize.go, Provider.reclaim.
-//
-// Rules carried:
-//   - Reclamation.release_before_withdraw_breaks_honesty, in spec/lean/Archival/Reclamation.lean
-//   - Reclamation.withdraw_then_release_stays_honest, in spec/lean/Archival/Reclamation.lean
-//
-// Code hash 5616f802857f4c6f; a test runs it.
-var StorageProviderReclaim = Translation{
-	File:     "node/components/storage/provider_unwind_finalize.go",
-	Decl:     "Provider.reclaim",
-	Hash:     "5616f802857f4c6f",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Reclamation_release_before_withdraw_breaks_honesty,
-		Reclamation_withdraw_then_release_stays_honest,
 	},
 }
 

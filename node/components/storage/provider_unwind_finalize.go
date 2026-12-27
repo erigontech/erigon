@@ -705,26 +705,6 @@ func (p *Provider) accessorSiblings(kvPath string) []string {
 	return paths
 }
 
-// reclaim gives a set of names back. The offer comes down first — the seed and
-// the inventory entry — and only then do the bytes go. The other order leaves a
-// window in which a peer is pointed at a file that is already gone, and since
-// reclaiming interleaves with a peer's read, that window is one a peer can land
-// in: it is as long as the gap between the two steps.
-func (p *Provider) reclaim(names []string, paths []string) {
-	if len(names) > 0 && p.downloaderClient != nil {
-		if err := p.downloaderClient.Delete(context.Background(), names); err != nil && p.logger != nil {
-			p.logger.Warn("[storage] Provider.FinalizeUnwind: downloader delete failed (continuing)", "err", err)
-		}
-	}
-	for _, path := range paths {
-		if err := dir.RemoveFile(path); err != nil && !os.IsNotExist(err) && p.logger != nil {
-			p.logger.Warn("[storage] Provider.FinalizeUnwind: remove failed (continuing)", "err", err, "path", path)
-			continue
-		}
-		_ = dir.RemoveFile(path + ".torrent")
-	}
-}
-
 // renameHistoryAccessorsToOld is renameAccessorsToOld for .v/.ef
 // primaries: given a primary path like <snapDir>/history/v2.1-<d>.<a>-<b>.v
 // or <snapDir>/idx/v3.1-<d>.<a>-<b>.ef, rename the matching accessor
