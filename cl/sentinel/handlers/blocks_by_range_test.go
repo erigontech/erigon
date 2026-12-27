@@ -74,7 +74,7 @@ func TestBeaconBlocksByRangeResponseBytes(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	start := cfg.FuluForkEpoch * cfg.SlotsPerEpoch
 	var want bytes.Buffer
@@ -116,7 +116,7 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), rateLimiter: newPeerRateLimiter(),
+				beaconDB: tests.NewMockBlockReader(), rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: tc.count, Step: 1})
@@ -386,7 +386,7 @@ func TestBlocksByRangeRefusesOversizedRequest(t *testing.T) {
 	require.NoError(t, sw.Close())
 
 	s := &countingStream{r: &req}
-	require.NoError(t, (&ConsensusHandlers{}).beaconBlocksByRangeHandler(s))
+	require.NoError(t, (&ConsensusHandlers{now: time.Now}).beaconBlocksByRangeHandler(s))
 	require.Equal(t, byte(InvalidRequestPrefix), s.w.Bytes()[0])
 	require.Less(t, s.read, 64, "the handler read the claimed payload")
 }

@@ -20,21 +20,6 @@ import (
 
 var errInvalidDataColumnIndex = errors.New("invalid column index")
 
-const (
-	// columnChunkWriteDeadline is the per-chunk response timeout that other clients still apply.
-	columnChunkWriteDeadline = 10 * time.Second
-	// columnByRootResponseBudget is when ByRoot stops starting chunks; plus columnChunkWriteDeadline it is both handlers' hard stop.
-	columnByRootResponseBudget = 30 * time.Second
-)
-
-func (c *ConsensusHandlers) renewColumnWriteDeadline(s network.Stream, start time.Time) error {
-	deadline := c.now().Add(columnChunkWriteDeadline)
-	if hardStop := start.Add(columnByRootResponseBudget + columnChunkWriteDeadline); deadline.After(hardStop) {
-		deadline = hardStop
-	}
-	return s.SetWriteDeadline(deadline)
-}
-
 // columnsByRangeRequestMaxSize is the SSZ size of a request for every column: start slot, count, the offset of
 // the column list and the column indices.
 func columnsByRangeRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
@@ -171,7 +156,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			return err
 		}
 		for _, columnIndex := range columns {
-			if err := c.renewColumnWriteDeadline(s, start); err != nil {
+			if err := c.renewChunkWriteDeadline(s, start); err != nil {
 				return err
 			}
 			if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
@@ -248,7 +233,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	count := 0
 	budgetSpent := false
 	outOfBudget := func() bool {
-		if !budgetSpent && count > 0 && c.now().Sub(start) >= columnByRootResponseBudget {
+		if !budgetSpent && c.responseBudgetSpent(start, count) {
 			budgetSpent = true
 			log.Debug("[pubsubhandler] data column sidecars by root response budget spent", "peer", s.Conn().RemotePeer().String(), "served", count, "requested", totalColumns)
 		}
@@ -313,7 +298,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				responseErr = err
 				return false
 			}
-			if err := c.renewColumnWriteDeadline(s, start); err != nil {
+			if err := c.renewChunkWriteDeadline(s, start); err != nil {
 				responseErr = err
 				return false
 			}

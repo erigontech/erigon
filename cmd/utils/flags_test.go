@@ -434,6 +434,26 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 	require.Equal(t, uint64(12345), parse("--caplin.columns-keep-slots=12345"), "a user-set window must reach the config")
 }
 
+func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
+	parse := func(args ...string) ethconfig.Config {
+		blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
+		cfg := ethconfig.Config{}
+		app := &cli.Command{
+			Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
+			Action: func(_ context.Context, cmd *cli.Command) error {
+				setCaplin(cmd, &cfg)
+				return nil
+			},
+		}
+		require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
+		return cfg
+	}
+
+	cfg := parse("--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
+	require.True(t, cfg.CaplinConfig.SnapshotGenerationEnabled)
+	require.Equal(t, uint64(12345), cfg.CaplinConfig.Retention.Sidecars.Slot)
+}
+
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {
 	parse := func(args ...string) ethconfig.Config {
 		disable, trusted := CaplinIPBlockLimitsDisableFlag, CaplinIPBlockLimitsTrustedCIDRsFlag

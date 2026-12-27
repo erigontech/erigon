@@ -19,7 +19,10 @@ package scalar_test
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar"
 )
@@ -49,29 +52,39 @@ func TestUnmarshalUint64(t *testing.T) {
 		name    string
 		input   any
 		want    uint64
-		wantErr bool
+		wantErr string
 	}{
-		{"hex string lowercase", "0x2", 2, false},
-		{"hex string uppercase", "0xFF", 255, false},
-		{"decimal string", "42", 42, false},
-		{"int64 positive", int64(10), 10, false},
-		{"float64", float64(7), 7, false},
-		{"zero hex", "0x0", 0, false},
-		{"zero decimal", "0", 0, false},
-		{"negative int64", int64(-1), 0, true},
-		{"empty string", "", 0, true},
-		{"invalid hex chars", "0xGG", 0, true},
+		{"hex string lowercase", "0x2", 2, ""},
+		{"hex string uppercase", "0xFF", 255, ""},
+		{"decimal string", "42", 42, ""},
+		{"int64 positive", int64(10), 10, ""},
+		{"json number", json.Number("18446744073709551615"), math.MaxUint64, ""},
+		{"zero hex", "0x0", 0, ""},
+		{"zero decimal", "0", 0, ""},
+		{"negative int64", int64(-1), 0, "-1"},
+		{"empty string", "", 0, `""`},
+		{"invalid hex chars", "0xGG", 0, `invalid value "0xGG"`},
+		{"hex string out of range", "0x10000000000000000", 0, `"0x10000000000000000"`},
+		{"fractional string", "1.9", 0, `invalid value "1.9"`},
+		{"whole float", float64(7), 0, "float 7"},
+		{"fractional float", 100000.7, 0, "float 100000.7"},
+		{"negative float", -1.5, 0, "float -1.5"},
+		{"large float", 21000000.5, 0, "float 2.10000005e+07"},
+		{"float out of range", 1e20, 0, "float 1e+20"},
+		{"fractional json number", json.Number("1.9"), 0, `invalid value "1.9"`},
+		{"whole json number with a fraction part", json.Number("7.0"), 0, `invalid value "7.0"`},
+		{"bool", true, 0, "type Long: bool"},
+		{"json number with an exponent", json.Number("1e3"), 0, `invalid value "1e3"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := scalar.UnmarshalUint64(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("UnmarshalUint64(%v) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
-			if !tt.wantErr && got != tt.want {
-				t.Errorf("UnmarshalUint64(%v) = %d, want %d", tt.input, got, tt.want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
 		})
 	}
 }

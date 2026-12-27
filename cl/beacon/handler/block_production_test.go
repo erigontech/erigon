@@ -3155,11 +3155,21 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	recorder := &installCountingSyncedData{SyncedData: handler.syncedData}
 	handler.syncedData = recorder
+	fcu.FinalizedSlotVal = 64
+	require.NoError(t, handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	}))
 
 	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
 
 	require.Equal(t, 1, recorder.ownedInstalls, "selectedHeadState returns an owned state, so it is installed without another copy")
 	require.Zero(t, recorder.copiedInstalls)
+	require.NoError(t, handler.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
 }
 
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {
@@ -4033,6 +4043,56 @@ func TestPublishBlindedBlocksRejectsNullAttestations(t *testing.T) {
 	var endpointErr *beaconhttp.EndpointError
 	require.ErrorAs(t, err, &endpointErr)
 	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+}
+
+func TestPublishBlocksRejectsFieldsOfAnotherFork(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	h := &ApiHandler{beaconChainCfg: cfg}
+	for _, tc := range []struct {
+		name    string
+		block   any
+		header  clparams.StateVersion
+		publish func(*http.Request, int) (*beaconhttp.BeaconResponse, error)
+		wantErr string
+	}{
+		{
+			name:    "blinded Electra block as Deneb",
+			block:   cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.ElectraVersion),
+			header:  clparams.DenebVersion,
+			publish: h.publishBlindedBlocks,
+			wantErr: "execution requests are not part of this fork",
+		},
+		{
+			name:    "Gloas block as Fulu",
+			block:   map[string]any{"signed_block": cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)},
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "list is not configured for decoding",
+		},
+		{
+			name:    "Fulu block as Gloas",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion),
+			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "execution payload is not part of this fork",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.block)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", tc.header.String())
+
+			require.NotPanics(t, func() {
+				_, err = tc.publish(req, 2)
+			})
+			require.ErrorContains(t, err, tc.wantErr)
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+		})
+	}
 }
 
 func TestValidateBuilderPayload(t *testing.T) {

@@ -165,7 +165,7 @@ func (f *ForkChoiceStore) updateCheckpoints(justifiedCheckpoint, finalizedCheckp
 			Block:               finalizedCheckpoint.Root,
 			Epoch:               finalizedCheckpoint.Epoch,
 			State:               blockHeader.Root,
-			ExecutionOptimistic: false,
+			ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 		}
 		f.queueEmit(func() { f.emitters.State().SendFinalizedCheckpoint(data) })
 	}
@@ -227,6 +227,9 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 				break
 			}
 			ancestors[root], lowestSlot = struct{}{}, header.Slot
+			if f.hasUnverifiedInlinePayload(root) {
+				f.unverifiedFinalized.Store(root, struct{}{})
+			}
 			root = header.ParentRoot
 		}
 		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
