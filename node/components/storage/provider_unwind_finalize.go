@@ -60,6 +60,10 @@ func (p *Provider) FinalizeUnwind() error {
 	p.pendingRegen = nil
 	p.pendingTrimLock.Unlock()
 
+	// Every name this run takes out of the inventory carries a claim that a
+	// local producer will put it back, settled once the cut is committed.
+	var claimed []string
+
 	hadRegen := regen != nil && len(regen.pairs) > 0
 	hadHistoryPairs := regen != nil && len(regen.historyPairs) > 0
 	hadRemovals := regen != nil && len(regen.removals) > 0
@@ -84,6 +88,7 @@ func (p *Provider) FinalizeUnwind() error {
 		if p.Inventory != nil {
 			for _, name := range staged.names {
 				p.Inventory.RemoveFile(name)
+				claimed = append(claimed, name)
 			}
 		}
 
@@ -97,6 +102,7 @@ func (p *Provider) FinalizeUnwind() error {
 		}
 
 		sweptNames := p.sweepBlockOrphansPastBlock(staged.toBlock)
+		claimed = append(claimed, sweptNames...)
 
 		deleteNames := staged.names
 		if len(sweptNames) > 0 || len(accessorBases) > 0 {
@@ -266,6 +272,7 @@ func (p *Provider) FinalizeUnwind() error {
 		if p.Inventory != nil {
 			for _, name := range removedBroadBaseNames {
 				p.Inventory.RemoveFile(name)
+				claimed = append(claimed, name)
 			}
 		}
 		if p.Aggregator != nil {
@@ -383,9 +390,11 @@ func (p *Provider) FinalizeUnwind() error {
 				}
 				if hp.efOldName != "" {
 					p.Inventory.RemoveFile(hp.efOldName)
+					claimed = append(claimed, hp.efOldName)
 				}
 				if hp.vOldName != "" {
 					p.Inventory.RemoveFile(hp.vOldName)
+					claimed = append(claimed, hp.vOldName)
 				}
 			}
 			histNewNames = append(histNewNames, filepath.Base(hp.efFinalPath), filepath.Base(hp.vFinalPath))
@@ -455,6 +464,13 @@ func (p *Provider) FinalizeUnwind() error {
 			oldSidecar := r.path + ".old"
 			if err := os.Rename(r.path, oldSidecar); err != nil {
 				if os.IsNotExist(err) {
+					// Already gone, by a sweep that claimed it on the way out.
+					// The cut still owes the retraction for a name it planned
+					// to remove.
+					if p.Inventory != nil {
+						p.Inventory.RemoveFile(r.name)
+						claimed = append(claimed, r.name)
+					}
 					continue
 				}
 				if p.logger != nil {
@@ -467,6 +483,7 @@ func (p *Provider) FinalizeUnwind() error {
 			_ = dir.RemoveFile(r.path + ".torrent")
 			if p.Inventory != nil {
 				p.Inventory.RemoveFile(r.name)
+				claimed = append(claimed, r.name)
 			}
 			removalNames = append(removalNames, filepath.Base(r.path))
 		}
@@ -552,20 +569,33 @@ func (p *Provider) FinalizeUnwind() error {
 		p.logger.Info("[storage] Provider.FinalizeUnwind: deferred snapshot-trim ops executed", "deleted", fileCount, "rebuilt", rebuildCount, "regenerated", regenCount, "historyRegenerated", historyRegenCount)
 	}
 
+	// A removal claims the name for a local producer, which is what stops a
+	// peer's copy landing over bytes a rebuild is still writing. Only a refill
+	// brings a name back, so every other removed name must have its claim
+	// retracted or it stays owned by a producer that never runs — and nothing
+	// may fetch a peer's copy of a name a producer owns.
+	owedToARefill := make(map[string]struct{})
 	if regen != nil {
-		released := make([]string, 0, len(regen.refetches))
-		for _, name := range regen.refetches {
-			if p.Inventory != nil && p.Inventory.AbandonRebuild(name) {
-				released = append(released, name)
-			}
+		for _, r := range regen.refills {
+			owedToARefill[r.name] = struct{}{}
 		}
-		if len(released) > 0 {
-			if p.logger != nil {
-				p.logger.Info("[storage] Provider.FinalizeUnwind: the cut reaches below what a rebuild covers, so these names come from a peer",
-					"files", released)
-			}
-			p.Orchestrator.ReleasedForRefetch(released...)
+		claimed = append(claimed, regen.refetches...)
+	}
+	released := make([]string, 0, len(claimed))
+	for _, name := range claimed {
+		if _, owed := owedToARefill[name]; owed {
+			continue
 		}
+		if p.Inventory != nil && p.Inventory.AbandonRebuild(name) {
+			released = append(released, name)
+		}
+	}
+	if len(released) > 0 {
+		if p.logger != nil {
+			p.logger.Info("[storage] Provider.FinalizeUnwind: the cut owes these names no rebuild, so they may come from a peer",
+				"files", len(released), "first", released[0])
+		}
+		p.Orchestrator.ReleasedForRefetch(released...)
 	}
 	// The cut is done and committed, so what it owes can be asked for. Asking
 	// before this point would run a producer against the files the swap is

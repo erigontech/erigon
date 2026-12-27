@@ -156,3 +156,53 @@ func TestInventory_AStalledRebuildIsNotAWriteInProgress(t *testing.T) {
 		t.Errorf("IsWriting(%q) = true after the producer finished", acctKV)
 	}
 }
+
+// Retracting an intent to rebuild releases the whole set, not the name that was
+// asked about: a rebuild that will not run leaves every member of the set
+// fetchable, or the hole is never filled by anybody.
+func TestInventory_AbandonRebuildReleasesTheWholeSet(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	inv.RemoveFile(acctKV)
+	if !inv.AbandonRebuild(acctKV) {
+		t.Fatalf("AbandonRebuild(%q) = false; nothing is writing the set", acctKV)
+	}
+
+	for _, name := range members {
+		if inv.IsProducing(name) {
+			t.Errorf("IsProducing(%q) = true after the rebuild was abandoned", name)
+		}
+	}
+}
+
+// A producer part-way through the set still owns it. Releasing the name here
+// would let a peer's copy land over bytes that are still moving.
+func TestInventory_AbandonRebuildIsRefusedWhileAProducerWrites(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor)...)
+
+	inv.RemoveFile(acctKV)
+	inv.MarkProducing(acctKV)
+
+	if inv.AbandonRebuild(acctKV) {
+		t.Errorf("AbandonRebuild(%q) = true while a producer is writing its set", acctKV)
+	}
+	if !inv.IsProducing(acctKV) {
+		t.Errorf("IsProducing(%q) = false; the refused abandon must leave the claim standing", acctKV)
+	}
+}
+
+// A merge consolidated the set away, so nothing re-materialises it. Releasing
+// the name would invite a refetch of a corpse.
+func TestInventory_AbandonRebuildIsRefusedForARetiredSet(t *testing.T) {
+	inv := NewInventory()
+	addLocal(t, inv, memberNames(t, acctKV, RolePrimary, RoleAccessor)...)
+
+	inv.RetireFile(acctKV)
+
+	if inv.AbandonRebuild(acctKV) {
+		t.Errorf("AbandonRebuild(%q) = true for a set a merge consolidated away", acctKV)
+	}
+}

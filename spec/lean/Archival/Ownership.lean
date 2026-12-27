@@ -77,6 +77,7 @@ inductive Step
   | opened     (c : Coord) (g : Gen)
   | closed     (c : Coord) (g : Gen)
   | rewrite    (a : Actor) (c : Coord) (m : Member)
+  | abandon    (a : Actor) (c : Coord)
   deriving Repr
 
 /-- The manifest is a parameter, not a definition: the model does not decide
@@ -120,6 +121,10 @@ def allowed (pub : Manifest) (w : World) : Step → Prop
   -- R7: nothing may rewrite a member anything holds open. A peer serving the
   -- file counts as holding it. This is the clause the 2026-12-08 panic violated.
   | .rewrite a c _ => ∃ g, w.state c = SetState.establishing a g ∧ w.held c g = 0
+  -- A claim is taken under the ownership of the moment, and the manifest moves.
+  -- Abandoning returns the set to `absent` so the new owner can begin. Refused
+  -- while a member is on disk, so retracting a claim cannot strand bytes.
+  | .abandon a c => (∃ g, w.state c = SetState.establishing a g) ∧ noMembers w c
 
 /-! ## The claims
 
@@ -259,5 +264,40 @@ theorem the_metainfo_arrives_only_while_establishing
     (pub : Manifest) (w : World) (a : Actor) (c : Coord)
     (h : allowed pub w (Step.add a c Member.metainfo)) :
     ∃ g, w.state c = SetState.establishing a g := h
+
+/-- A set claimed by an actor that is not its owner. `Manifest` is a parameter
+    here, but in any implementation it arrives over time, so a claim taken
+    before publication outlives the ownership that justified it. -/
+def strandedClaim (pub : Manifest) (w : World) (c : Coord) : Prop :=
+  ∃ a g, w.state c = SetState.establishing a g ∧ a ≠ owner pub c
+
+/-- **A claim blocks the owner it outlived.** `establish` needs `absent`, and a
+    claim is not absent, so no actor may begin the coordinate while one stands
+    — the entitled owner least of all. Paired with
+    `builder_may_not_establish_published`, which stops the holder from
+    delivering, this is the deferral ring the module header describes: the set
+    is owed by an actor that holds no claim and claimed by one that will not
+    act. -/
+theorem a_stranded_claim_belongs_to_nobody
+    (pub : Manifest) (w : World) (c : Coord)
+    (hstr : strandedClaim pub w c) :
+    (∀ a g, ¬ allowed pub w (Step.establish a c g)) ∧
+      (∃ b, b = owner pub c ∧ ∃ a g, w.state c = SetState.establishing a g ∧ b ≠ a) := by
+  obtain ⟨a, g, hst, hne⟩ := hstr
+  refine ⟨?_, ⟨owner pub c, rfl, a, g, hst, fun h => hne h.symm⟩⟩
+  intro b g' hall
+  have hab : w.state c = SetState.absent := hall.2
+  rw [hst] at hab
+  simp at hab
+
+/-- **Retracting the claim is the whole of the cure.** `abandon` is available
+    exactly once no member is left on disk, which is the state a removal leaves
+    behind — so the actor that removed the files is the one that can release
+    them, and it must, because nothing else can. -/
+theorem a_removal_can_always_retract_its_claim
+    (pub : Manifest) (w : World) (c : Coord) (a : Actor) (g : Gen)
+    (hst : w.state c = SetState.establishing a g) (hnone : noMembers w c) :
+    allowed pub w (Step.abandon a c) :=
+  ⟨⟨g, hst⟩, hnone⟩
 
 end Archival

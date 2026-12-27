@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -376,4 +377,104 @@ func TestProvider_FinalizeUnwind_SweepRemovesNarrowStraddler(t *testing.T) {
 	// existing converge test).
 	require.ElementsMatch(t, surviving, listInventoryBlockNames(inv),
 		"post-FinalizeUnwind: Inventory matches FS")
+}
+
+// A trim that schedules no rebuild must retract the claim its removal made.
+// Removing a file the inventory held records intent to rebuild, which is what
+// keeps a peer's copy from landing over bytes a local producer is writing. A
+// file entirely past the unwind boundary gets no refill and no refetch, so no
+// producer is coming — and with the claim left standing the aggregator will not
+// build the step either, because a peer publishes the name.
+func TestProvider_FinalizeUnwind_RetractsTheRebuildClaimNothingWillHonour(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	inv := snapshot.NewInventory()
+
+	const name = "v2.0-accounts.410-411.kv"
+	path := filepath.Join(tmpDir, name)
+	require.NoError(t, os.WriteFile(path, []byte("test contents"), 0o600))
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+		Name:     name,
+		Domain:   snapshot.Domain("accounts"),
+		FromStep: 410,
+		ToStep:   411,
+		Local:    true,
+	}))
+	require.False(t, inv.IsProducing(name), "a file present in the set is not in flux")
+
+	p := &Provider{snapDir: tmpDir, Inventory: inv}
+	p.pendingTrim = &pendingTrimState{names: []string{name}, paths: []string{path}}
+
+	require.NoError(t, p.FinalizeUnwind())
+
+	require.False(t, inv.IsProducing(name),
+		"a trim that promises no rebuild must retract its claim: left standing, the name is owned by a producer that never runs and no peer copy may be fetched")
+}
+
+// The lifecycle sweeper notices files gone from disk and drops them from the
+// inventory itself, so it can claim a trimmed name before FinalizeUnwind gets
+// to it. Whoever marked the claim, the cut is what has to settle it.
+func TestProvider_FinalizeUnwind_RetractsAClaimAnotherSweepRecorded(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	inv := snapshot.NewInventory()
+
+	const name = "v2.0-accounts.411-412.kv"
+	path := filepath.Join(tmpDir, name)
+	require.NoError(t, os.WriteFile(path, []byte("test contents"), 0o600))
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+		Name:     name,
+		Domain:   snapshot.Domain("accounts"),
+		FromStep: 411,
+		ToStep:   412,
+		Local:    true,
+	}))
+
+	// The sweeper gets there first: the file is gone from disk, so it drops the
+	// entry and the claim is recorded against its set.
+	require.NoError(t, dir.RemoveFile(path))
+	inv.RemoveFile(name)
+	require.True(t, inv.IsProducing(name), "the sweep's removal claims the name")
+
+	p := &Provider{snapDir: tmpDir, Inventory: inv}
+	p.pendingTrim = &pendingTrimState{names: []string{name}, paths: []string{path}}
+
+	require.NoError(t, p.FinalizeUnwind())
+
+	require.False(t, inv.IsProducing(name),
+		"the cut settles the claim on a name it trimmed, whichever sweep recorded it")
+}
+
+// An entirely-past-boundary removal whose file a sweep already deleted still
+// owes the retraction: the rename fails with NotExist, and the claim the sweep
+// recorded is nobody else's to settle.
+func TestProvider_FinalizeUnwind_RetractsAClaimWhoseFileWasAlreadyGone(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	inv := snapshot.NewInventory()
+
+	const name = "v2.0-accounts.412-413.kv"
+	path := filepath.Join(tmpDir, name)
+	require.NoError(t, os.WriteFile(path, []byte("test contents"), 0o600))
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+		Name:     name,
+		Domain:   snapshot.Domain("accounts"),
+		FromStep: 412,
+		ToStep:   413,
+		Local:    true,
+	}))
+
+	require.NoError(t, dir.RemoveFile(path))
+	inv.RemoveFile(name)
+	require.True(t, inv.IsProducing(name), "the sweep's removal claims the name")
+
+	p := &Provider{snapDir: tmpDir, Inventory: inv}
+	p.pendingRegen = &pendingRegenState{
+		removals: []removalEntry{{path: path, name: name}},
+	}
+
+	require.NoError(t, p.FinalizeUnwind())
+
+	require.False(t, inv.IsProducing(name),
+		"a removal whose file is already gone still owes its claim a retraction")
 }

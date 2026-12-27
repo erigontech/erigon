@@ -79,6 +79,27 @@ apart primary-first or not at all: removing the sidecar first leaves exactly
 the stranded shape above, and the remaining data file is no longer even
 nameable by the step that would have removed it.
 
+## A claim outlives the ownership it was taken under
+
+Removing a file locally claims it: the remover is saying a local producer will
+put it back. The claim is what keeps a peer's copy from being fetched over bytes
+that are still being written.
+
+Ownership, though, is a function of what the manifest publishes, and the
+manifest moves. A range removed while it was the builder's can be published
+before the rebuild runs, and the claim then names an actor that is no longer
+entitled to deliver it. The owner cannot take over, because beginning a set
+requires it to be absent and a claim is not absent. Neither side can act: the
+set is owed by an actor holding no claim and claimed by one that will not act.
+That is the deferral ring, arrived at from the other direction.
+
+The way out is for the claim to be retracted, and the actor that removed the
+files is the one that can do it — retraction is available exactly while no
+member is left on disk, which is the state a removal leaves behind. So a removal
+owes one of two things: the rebuild it promised, or the retraction that lets
+somebody else deliver. Leaving the claim standing is the third option, and it is
+the one that strands the range.
+
 ## Where it is enforced
 
 Every producer that writes a set under a name asks the question before
