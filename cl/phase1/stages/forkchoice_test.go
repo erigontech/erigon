@@ -2958,7 +2958,7 @@ func TestPendingSafeUpdateDoesNotDelayNewHead(t *testing.T) {
 				require.ErrorIs(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, newHead, block.Block.Slot), errHeadSuperseded)
 				require.Zero(t, time.Since(started), "a new beacon head must not wait, even with the same execution head")
 
-				// Another variant of the head is not the failed update, so it succeeds before the retry deadline.
+				// A different input skips the retry delay. The stage selects the head again and sends the FULL variant.
 				engine.forkChoiceErr = nil
 				emptyHead := forkchoice.ForkChoiceNode{Root: head.Root, PayloadStatus: cltypes.PayloadStatusEmpty}
 				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, emptyHead, block.Block.Slot))

@@ -161,6 +161,9 @@ type ForkChoiceStore struct {
 	// cache eviction so fork choice can exclude bids that build on the rejected hash.
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
+	// Retained beacon roots whose forward-synced payload does not produce its claimed hash. They must never
+	// become VALID, also after the entry of that hash in optimisticPayloads is gone. Guarded by mu.
+	mismatchedInlineRoots map[common.Hash]bool
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
 	inFlightInvalidPayloads *sync.Map
@@ -1498,6 +1501,7 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	}
 	if bid := f.executionPayloadBid(headRoot); bid != nil {
 		if executionHead == bid.BlockHash || executionHead == bid.ParentBlockHash {
+			f.validateOptimisticChainFromHashLocked(executionHead)
 			f.validateAncestorsLocked(headRoot)
 		}
 		return
@@ -1510,14 +1514,20 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	if status, _ := f.payloadStatusAuthority(headRoot); status == execution_client.PayloadStatusInvalidated {
 		return
 	}
+	// The answer covers another payload than the one this block carries, so it says nothing about the block
+	// or the parent that the block names.
+	if f.mismatchedInlineRoots[headRoot] {
+		f.validateOptimisticChainFromHashLocked(executionHead)
+		return
+	}
+	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
 	f.validateAncestorsLocked(headRoot)
 	f.optimisticStore.ValidateChain(headRoot)
-	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
 }
 
-// A block with a cached VALID verdict can still have optimistic ancestors. The walk stops at a block recorded as
-// mismatchedInline, because the verdict covers another payload. The hash walk of validateOptimisticPayloadChainLocked
-// drops that record.
+// A block with a cached VALID verdict can still have optimistic ancestors. The walk stops at a block in
+// mismatchedInlineRoots, because the verdict covers another payload. It drops the execution parent links of the
+// payloads it passes, so a walk over those links must run first.
 func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
@@ -1535,12 +1545,11 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
-		payload := block.Block.Body.ExecutionPayload
-		if payload != nil && f.inlinePayloadMismatchedLocked(root, payload.BlockHash) {
+		if f.mismatchedInlineRoots[root] {
 			break
 		}
 		coversFinalized = coversFinalized || root == finalized.Root
-		if payload != nil {
+		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
 		root = block.Block.ParentRoot

@@ -2982,7 +2982,8 @@ func TestMismatchedCopyKeepsTheParentLinkOfARejectedPayload(t *testing.T) {
 	parentRoot, rejectedRoot, mismatchedRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
 	parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
 	rejected := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
-	v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 41, rejected)
+	otherParent := common.Hash{77}
+	v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 41, &cltypes.Eth1Block{BlockHash: rejected.BlockHash, ParentHash: otherParent})
 	v.addForkBoundaryBlock(rejectedRoot, parentRoot, 65, rejected)
 	f.RecordGloasPayloadResult(rejectedRoot, rejected, execution_client.PayloadStatusInvalidated, nil)
 	require.True(t, f.executionHashMarkedInvalid(rejected.BlockHash))
@@ -2993,6 +2994,120 @@ func TestMismatchedCopyKeepsTheParentLinkOfARejectedPayload(t *testing.T) {
 	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: validHash})
 
 	require.True(t, f.executionHashMarkedInvalid(parent.BlockHash))
+	require.False(t, f.executionHashMarkedInvalid(otherParent))
+}
+
+func TestValidHeadWithMismatchedPayloadKeepsItsNamedParentOptimistic(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parentRoot, headRoot, correctRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+	correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 41, validHash, false)
+	v.addForkBoundaryBlock(headRoot, parentRoot, 41, &cltypes.Eth1Block{BlockHash: correct.BlockHash, ParentHash: parent.BlockHash})
+
+	f.OnHeadPayloadValidated(headRoot, correct.BlockHash)
+
+	require.False(t, f.IsRootOptimistic(correctRoot))
+	require.True(t, f.IsRootOptimistic(parentRoot))
+	require.True(t, f.IsRootOptimistic(headRoot))
+}
+
+// The beacon chain is ancestor <- mismatched <- child, and another root holds the correct copy of the hash that
+// the mismatched block claims.
+func TestMismatchedCopyIsNeverValidated(t *testing.T) {
+	ancestorRoot, mismatchedRoot, correctRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	for _, tc := range []struct {
+		name string
+		run  func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block)
+	}{
+		{"the correct copy is validated first", func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block) {
+			child := importBranch()
+			f.ApplyGloasHeadVerdict(correctHash, true, nil)
+			f.OnHeadPayloadValidated(childRoot, child.BlockHash)
+		}},
+		{"imported after its hash is VALID", func(f *ForkChoiceStore, correctHash common.Hash, importBranch func() *cltypes.Eth1Block) {
+			f.ApplyGloasHeadVerdict(correctHash, true, nil)
+			child := importBranch()
+			f.OnHeadPayloadValidated(childRoot, child.BlockHash)
+		}},
+		{"block import walks the hashes first", func(f *ForkChoiceStore, _ common.Hash, importBranch func() *cltypes.Eth1Block) {
+			child := importBranch()
+			f.validateOptimisticPayloadChainLocked(child)
+			f.validateAncestorsLocked(childRoot)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			v.addInlinePayload(t, ancestorRoot, v.justified.Root, 40, validHash, false)
+			correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 41, validHash, false)
+			importBranch := func() *cltypes.Eth1Block {
+				v.addForkBoundaryBlock(mismatchedRoot, ancestorRoot, 41, &cltypes.Eth1Block{BlockHash: correct.BlockHash})
+				return v.addInlinePayload(t, childRoot, mismatchedRoot, 42, correct.BlockHash, false)
+			}
+
+			tc.run(f, correct.BlockHash, importBranch)
+
+			require.False(t, f.IsRootOptimistic(correctRoot))
+			require.True(t, f.IsRootOptimistic(mismatchedRoot))
+			require.True(t, f.IsRootOptimistic(ancestorRoot))
+		})
+	}
+}
+
+// The beacon walk drops the execution parent links it passes, so the hash walk has to run before it.
+func TestHashWalkReachesTheCorrectCopyBehindAMismatchedBlock(t *testing.T) {
+	mismatchedRoot, verifiedRoot, correctRoot, tipRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block)
+	}{
+		{"forkchoiceUpdated for a Gloas head", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			v.addForkBoundaryBlock(tipRoot, verifiedRoot, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: verified.BlockHash})
+			v.store.OnHeadPayloadValidated(tipRoot, verified.BlockHash)
+			v.store.ApplyGloasHeadVerdict(verified.BlockHash, true, nil)
+		}},
+		{"newPayload for a Gloas envelope", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: verified.BlockHash}
+			v.addForkBoundaryBlock(tipRoot, verifiedRoot, 65, payload)
+			v.graph.noEnvelope[tipRoot] = false
+			_, retained := v.store.RecordGloasPayloadResult(tipRoot, payload, execution_client.PayloadStatusValidated, nil)
+			require.True(t, retained)
+		}},
+		{"forkchoiceUpdated for a pre-Gloas head", func(t *testing.T, v *viabilityTree, verified *cltypes.Eth1Block) {
+			head := v.addInlinePayload(t, tipRoot, verifiedRoot, 42, verified.BlockHash, false)
+			v.store.OnHeadPayloadValidated(tipRoot, head.BlockHash)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			correct := v.addInlinePayload(t, correctRoot, v.justified.Root, 40, validHash, false)
+			v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 40, &cltypes.Eth1Block{BlockHash: correct.BlockHash, ParentHash: validHash})
+			verified := v.addInlinePayload(t, verifiedRoot, mismatchedRoot, 41, correct.BlockHash, false)
+
+			tc.run(t, v, verified)
+
+			require.False(t, f.IsRootOptimistic(correctRoot))
+			require.True(t, f.IsRootOptimistic(mismatchedRoot))
+		})
+	}
+}
+
+func TestPruneDropsMismatchRecordsOfPrunedBlocks(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	root := common.Hash{2}
+	v.addInlinePayload(t, root, v.justified.Root, 40, validHash, true)
+	require.Contains(t, f.mismatchedInlineRoots, root)
+	f.optimisticPayloads.Clear()
+
+	f.pruneOptimisticPayloads()
+	require.Contains(t, f.mismatchedInlineRoots, root)
+
+	delete(v.graph.blocks, root)
+	f.pruneOptimisticPayloads()
+	require.NotContains(t, f.mismatchedInlineRoots, root)
 }
 
 // An INVALID verdict does not mark a block of the justified chain. When a later checkpoint

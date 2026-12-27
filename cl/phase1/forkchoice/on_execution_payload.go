@@ -731,8 +731,8 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusNotValidated:
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
-		f.validateAncestorsLocked(root)
 		f.validateOptimisticPayloadChainLocked(payload)
+		f.validateAncestorsLocked(root)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
 		f.invalidateGloasPayloadLocked(payload.BlockHash, new(payload.ParentHash), invalid)
@@ -767,11 +767,6 @@ func (f *ForkChoiceStore) optimisticallyImportedEnvelopeLocked(root, hash common
 	return ok && entry.(*optimisticPayload).roots[root] == envelopeAcceptedByEL && f.forkGraph.HasEnvelope(root)
 }
 
-func (f *ForkChoiceStore) inlinePayloadMismatchedLocked(root, hash common.Hash) bool {
-	entry, ok := f.optimisticPayloads.Load(hash)
-	return ok && entry.(*optimisticPayload).roots[root] == mismatchedInline
-}
-
 // Forward sync can import another copy before or after the EL verdict.
 func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *cltypes.BeaconBlock) {
 	payload := block.Body.ExecutionPayload
@@ -785,6 +780,12 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *clty
 	validated := f.payloadValidatedLocked(root, payload.BlockHash)
 	// Forward sync can skip newPayload, so check the claimed hash here.
 	hashMatches := verifyInlinePayloadHash(block, block.Body.GetExecutionRequestsList()) == nil
+	if !hashMatches {
+		if f.mismatchedInlineRoots == nil {
+			f.mismatchedInlineRoots = make(map[common.Hash]bool)
+		}
+		f.mismatchedInlineRoots[root] = true
+	}
 	if !validated {
 		source := verifiedInline
 		if !hashMatches {
@@ -951,6 +952,11 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	for root := range f.mismatchedInlineRoots {
+		if _, retained := f.forkGraph.GetBlock(root); !retained {
+			delete(f.mismatchedInlineRoots, root)
+		}
+	}
 	linksToPrune := make(map[common.Hash]*optimisticPayload)
 	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
 	collect := func(key, entry any) bool {
