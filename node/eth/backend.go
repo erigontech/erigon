@@ -176,6 +176,8 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinMu         sync.Mutex
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -943,6 +945,7 @@ func New(
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
 	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		backend.caplinErr = make(chan error, 1)
 		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if caplinConfig.EnableEngineAPI {
@@ -961,7 +964,12 @@ func New(
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
 			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
+					backend.caplinMu.Lock()
 					logger.Error("could not start caplin", "err", err)
+					if ctx.Err() == nil {
+						backend.caplinErr <- err
+					}
+					backend.caplinMu.Unlock()
 				}
 			}
 			ctxCancel()
@@ -1439,7 +1447,7 @@ func (s *Ethereum) Start() error {
 	hook := stageloop.NewHook(s.sentryCtx, s.notifications, s.stagedSync, s.chainConfig, s.logger, stageLoopDispatcher, s.sentryProvider.Client.SetStatus, s.sentryProvider.StatusDataProvider, s.sentryProvider.ExecutionP2PPublisher, s.blockReader)
 
 	currentTDProvider := func() *uint256.Int {
-		currentTD, err := readCurrentTotalDifficulty(s.sentryCtx, s.chainDB, s.blockReader)
+		currentTD, err := readCurrentTotalDifficulty(context.Background(), s.chainDB, s.blockReader)
 		if err != nil {
 			panic(err)
 		}
@@ -1482,8 +1490,10 @@ func (s *Ethereum) Start() error {
 // Stop implements node.Service, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()
+	s.caplinMu.Unlock()
 	if s.unsubscribeEthstat != nil {
 		s.unsubscribeEthstat()
 	}
@@ -1565,6 +1575,10 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

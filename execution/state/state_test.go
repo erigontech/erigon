@@ -20,6 +20,7 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -377,6 +378,39 @@ func TestDump(t *testing.T) {
 	if got != want {
 		t.Fatalf("dump mismatch:\ngot: %s\nwant: %s\n", got, want)
 	}
+
+	views := &codeViewTx{TemporalTx: tx}
+	dump, err := NewDumper(views, rawdbv3.TxNums, 1).IteratorDump(false, false, common.Address{}, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, views.codeViews)
+	for _, v := range views.codeViews {
+		clear(v)
+	}
+	require.Equal(t, []byte{3, 3, 3, 3, 3, 3, 3}, []byte(dump.Accounts[addr2.Value()].Code))
+}
+
+type codeViewTx struct {
+	kv.TemporalTx
+	codeViews [][]byte
+}
+
+func (tx *codeViewTx) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	v, step, err := tx.TemporalTx.GetLatest(name, k, opts)
+	return tx.view(name, v), step, err
+}
+
+func (tx *codeViewTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	v, ok, err := tx.TemporalTx.GetAsOf(name, k, ts)
+	return tx.view(name, v), ok, err
+}
+
+func (tx *codeViewTx) view(name kv.Domain, v []byte) []byte {
+	if name != kv.CodeDomain || len(v) == 0 {
+		return v
+	}
+	v = bytes.Clone(v)
+	tx.codeViews = append(tx.codeViews, v)
+	return v
 }
 
 func TestDumpReadsCodeAsOfTheBlock(t *testing.T) {
