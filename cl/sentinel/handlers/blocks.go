@@ -116,7 +116,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	if !blockNotHeld {
 		var firstSlot uint64
 		var firstRoot common.Hash
-		if err := beacon_indicies.RangeBlockRoots(tx, min(req.StartSlot, math.MaxUint32), math.MaxUint32, func(slot uint64, root common.Hash) bool {
+		if err := beacon_indicies.RangeBlockRoots(tx, min(nextSlot, math.MaxUint32), math.MaxUint32, func(slot uint64, root common.Hash) bool {
 			firstSlot, firstRoot = slot, root
 			return false
 		}); err != nil {
