@@ -17,13 +17,15 @@
 package snapshot
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/erigontech/erigon/db/state/statecfg"
-
 	"github.com/stretchr/testify/require"
+
+	snaptype2 "github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func TestAccessorsOf_PairsAcrossIndependentVersionPrefixes(t *testing.T) {
@@ -242,4 +244,67 @@ func TestPrimaryOnDiskMatchesABlockSegUnderAnotherVersion(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(snapDir, seg), []byte("x"), 0o644))
 	require.True(t, PrimaryOnDisk(snapDir, idx),
 		"the .seg of this coordinate is on disk whatever version it carries")
+}
+
+// A secondary accessor names a different thing from the file it indexes:
+// transactions-to-block.idx parses as its own type, so the member's own
+// coordinate lands in a bucket no primary ever fills. The primary's coordinate
+// is PrimaryOf's to give; the member's is not its own answer.
+func TestPrimaryOnDiskMatchesASecondaryAccessorToItsSeg(t *testing.T) {
+	snapDir := t.TempDir()
+	const seg = "v1.1-004261-004262-transactions.seg"
+	const idx = "v2.0-004261-004262-transactions-to-block.idx"
+
+	own, ok := CoordinateOf(idx)
+	require.True(t, ok)
+	primary, ok := PrimaryOf(idx)
+	require.True(t, ok)
+	ofPrimary, ok := CoordinateOf(primary)
+	require.True(t, ok)
+	require.NotEqual(t, ofPrimary, own,
+		"this test is only meaningful while the accessor parses as its own type")
+
+	require.False(t, PrimaryOnDisk(snapDir, idx), "nothing on disk yet")
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, seg), []byte("x"), 0o644))
+	require.True(t, PrimaryOnDisk(snapDir, idx),
+		"the .seg this accessor indexes is on disk")
+}
+
+// Every declared member must find its primary, for every type the schema
+// knows. Two members got this wrong in turn — a primary whose version the
+// schema no longer writes, and a secondary accessor that parses as its own
+// type — so check the whole declaration rather than the case that bit.
+func TestPrimaryOnDiskAnswersForEveryDeclaredMember(t *testing.T) {
+	primaries := make([]string, 0, len(AllDomains)+len(snaptype2.BlockSnapshotTypes))
+	for _, d := range AllDomains {
+		p, ok := PrimaryOf(fmt.Sprintf("domain/v1.0-%s.0-1.kv", d))
+		require.Truef(t, ok, "no primary for domain %s", d)
+		primaries = append(primaries, p)
+	}
+	for _, bt := range snaptype2.BlockSnapshotTypes {
+		primaries = append(primaries, bt.Enum().FileName(0, 1000))
+	}
+
+	for _, primary := range primaries {
+		t.Run(primary, func(t *testing.T) {
+			members, ok := Members(primary)
+			require.True(t, ok)
+			require.Greater(t, len(members), 1, "a set with no members proves nothing here")
+
+			snapDir := t.TempDir()
+			for _, m := range members {
+				require.Falsef(t, PrimaryOnDisk(snapDir, m.Name),
+					"%s: nothing is on disk yet", m.Name)
+			}
+
+			path := filepath.Join(snapDir, filepath.FromSlash(primary))
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+
+			for _, m := range members {
+				require.Truef(t, PrimaryOnDisk(snapDir, m.Name),
+					"%s: its primary %s is on disk", m.Name, primary)
+			}
+		})
+	}
 }
