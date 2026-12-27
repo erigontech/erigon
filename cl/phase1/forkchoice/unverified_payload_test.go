@@ -363,31 +363,20 @@ func TestStoredBlockOutsideForkGraphIsOptimistic(t *testing.T) {
 	requireOptimistic(t, store, false, storedRoot)
 }
 
-func TestPrunedBlocksWhenDatabaseHasNoFreeReader(t *testing.T) {
-	for _, verified := range []bool{false, true} {
-		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
-			blocks, anchor, _ := tests.GetBellatrixRandom()
-			store := newBlockTestStore(t, anchor)
-			store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
-			t.Cleanup(store.db.Close)
-			belowAnchorRoot := common.Hash{0xbe}
-			writeBlockSlots(t, store, map[common.Hash]uint64{belowAnchorRoot: anchor.Slot() - 1})
-			roots := importUnverifiedBlocks(t, store, blocks[:40])
-			if verified {
-				store.OnHeadPayloadValidated(roots[39], blocks[39].Block.Body.ExecutionPayload.BlockHash)
-			}
-			finalizeAndPrune(t, store, roots[39], roots[39])
-			_, retained := store.forkGraph.GetHeader(roots[3])
-			require.False(t, retained)
-			requireOptimistic(t, store, false, belowAnchorRoot)
+func TestBlocksOutsideForkGraphWhenDatabaseHasNoFreeReader(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	t.Cleanup(store.db.Close)
+	belowAnchorRoot, aboveAnchorRoot := common.Hash{0xbe}, common.Hash{0xaf}
+	writeBlockSlots(t, store, map[common.Hash]uint64{belowAnchorRoot: anchor.Slot() - 1, aboveAnchorRoot: anchor.Slot() + 1})
+	requireOptimistic(t, store, false, belowAnchorRoot)
 
-			tx, err := store.db.BeginRo(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			requireOptimistic(t, store, !verified, roots[:4]...)
-			requireOptimistic(t, store, false, store.AnchorRoot())
-		})
-	}
+	tx, err := store.db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	requireOptimistic(t, store, true, aboveAnchorRoot, belowAnchorRoot)
+	requireOptimistic(t, store, false, store.AnchorRoot())
 }
 
 func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {

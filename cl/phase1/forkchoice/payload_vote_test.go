@@ -1247,9 +1247,8 @@ func TestGloasBlockOptimismFollowsExecutionParent(t *testing.T) {
 
 type optimisticTestGraph struct {
 	payloadVoteForkGraph
-	cfg                 *clparams.BeaconChainConfig
-	blocks              map[common.Hash]*cltypes.SignedBeaconBlock
-	lowestAvailableSlot uint64
+	cfg    *clparams.BeaconChainConfig
+	blocks map[common.Hash]*cltypes.SignedBeaconBlock
 }
 
 func newOptimisticTestGraph(f *ForkChoiceStore) *optimisticTestGraph {
@@ -1282,8 +1281,6 @@ func (g optimisticTestGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHe
 
 func (g optimisticTestGraph) AnchorRoot() common.Hash { return common.Hash{0xaa} }
 
-func (g optimisticTestGraph) LowestAvailableSlot() uint64 { return g.lowestAvailableSlot }
-
 func (g optimisticTestGraph) IsBlockRetained(root common.Hash) bool {
 	return g.blocks[root] != nil
 }
@@ -1296,8 +1293,7 @@ func (g optimisticTestGraph) WithRetainedBlock(root common.Hash, visit func(func
 	return true
 }
 
-func (g *optimisticTestGraph) Prune(slot uint64) error {
-	g.lowestAvailableSlot = slot + 1
+func (g optimisticTestGraph) Prune(slot uint64) error {
 	for root, block := range g.blocks {
 		if block.Block.Slot < slot {
 			delete(g.blocks, root)

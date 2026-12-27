@@ -1918,7 +1918,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 		return err
 	})
 	if err != nil {
-		return f.forkGraph.LowestAvailableSlot() > verifiedSlot
+		return true
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }

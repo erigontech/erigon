@@ -2504,7 +2504,7 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlockRewards(common.Hash) (*eth2
 }
 
 func (g *getFinalizedExecutionHashForkGraph) LowestAvailableSlot() uint64 {
-	return g.anchorSlot
+	panic("not used")
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetLightClientBootstrap(common.Hash) (*cltypes.LightClientBootstrap, bool) {
