@@ -87,7 +87,6 @@ type CallContext struct {
 	frameContext      *state.FrameContext
 	newAccountCharged bool
 	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
-	flat              bool // the frame's loop runs the callees of its calls, see callFrame
 	nested            bool // started by switchFrame: the caller's frame waits in the same loop
 	entering          bool // a call opcode recorded a callee for switchFrame to start
 	input             []byte
@@ -286,7 +285,6 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cacheGen = 0
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
-	ctx.flat = false
 	ctx.nested = false
 	ctx.entering = false
 	ctx.create = createGasPreparation{}
@@ -655,7 +653,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
-	evm.startFrame(callContext, !anyTrace && evm.depth+1 >= flatDepth)
+	evm.startFrame(callContext)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
@@ -670,7 +668,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+		if len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -696,12 +694,7 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 			if err == nil {
 				return
 			}
-			switch {
-			case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):
-				tracer.EmitOpcode(pcCopy, byte(op), oldGas, cost, frame0, evm.returnData, evm.depth, VMErrorFromErr(err))
-			case tracer.HasOpcodeHook() && tracer.HasFaultHook():
-				tracer.EmitFault(pcCopy, byte(op), oldGas, cost, frame0, evm.depth, VMErrorFromErr(err))
-			}
+			evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, frame0, err)
 		}()
 	}
 
@@ -861,10 +854,16 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if !anyTrace && (callContext.nested || callContext.entering) {
+		if callContext.nested || callContext.entering {
+			if anyTrace && debug && !callContext.entering && err != nil && err != errStopToken { //nolint:errorlint // never wrapped
+				evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, callContext, err)
+			}
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
 			contract = &callContext.Contract
+			if anyTrace && debug {
+				callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+			}
 			continue frames
 		}
 		break
@@ -877,15 +876,10 @@ frames:
 	return res, callContext.Gas(), mdgas.MdGasUsage{}, err
 }
 
-func (evm *EVM) startFrame(ctx *CallContext, flat bool) {
+func (evm *EVM) startFrame(ctx *CallContext) {
 	_, ctx.slots.on = evm.intraBlockState.ReadStamp()
 	ctx.slots.misses = 0
-	ctx.flat = flat
 }
-
-// flatDepth is the depth from which run runs the callees of a frame's calls itself. Shallower
-// frames call Run, which is cheaper for a few frames, but each costs some kilobytes of Go stack.
-const flatDepth = 4
 
 var errEnterFrame = errors.New("enter call frame")
 
@@ -900,7 +894,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		evm.returnData = nil
 		child := evm.getCallContext(&f.contract, f.input, f.gas)
 		f.child = child
-		evm.startFrame(child, true)
+		evm.startFrame(child)
 		child.nested = true
 		f.restoreReadonly = f.readOnly && !evm.readOnly
 		if f.restoreReadonly {
@@ -949,4 +943,14 @@ func (evm *EVM) unwindCallFrames(base int) {
 	}
 	clear(evm.frameStacks.frames[base:])
 	evm.frameStacks.frames = evm.frameStacks.frames[:base]
+}
+
+// traceFailedOp reports the op that ended a frame with err, unless the opcode hook already logged it.
+func (evm *EVM) traceFailedOp(tracer *tracing.Hooks, logged bool, pc uint64, op OpCode, oldGas mdgas.MdGas, cost mdgas.MdGasCost, ctx *CallContext, err error) {
+	switch {
+	case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):
+		tracer.EmitOpcode(pc, byte(op), oldGas, cost, ctx, evm.returnData, evm.depth, VMErrorFromErr(err))
+	case tracer.HasOpcodeHook() && tracer.HasFaultHook():
+		tracer.EmitFault(pc, byte(op), oldGas, cost, ctx, evm.depth, VMErrorFromErr(err))
+	}
 }

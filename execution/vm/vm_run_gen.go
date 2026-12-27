@@ -27,7 +27,7 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 		cost mdgas.MdGasCost
 		res  []byte // result of the opcode execution function
 	)
-	evm.startFrame(callContext, !false && evm.depth+1 >= flatDepth)
+	evm.startFrame(callContext)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
@@ -39,7 +39,7 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
-		if !false && len(evm.frameStacks.frames) > frameBase {
+		if len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -1082,7 +1082,7 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if !false && (callContext.nested || callContext.entering) {
+		if callContext.nested || callContext.entering {
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
 			contract = &callContext.Contract

@@ -1250,7 +1250,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee, scope.flat)
+	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee, true)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		scope.entering = true
 		evm.setReturnArea(retOffset, retSize)
@@ -1341,7 +1341,7 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee, scope.flat)
+	ret, returnGas, childGasUsage, err := evm.callCode(scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee, true)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		scope.entering = true
 		evm.setReturnArea(retOffset, retSize)
@@ -1381,7 +1381,7 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee, scope.flat)
+	ret, returnGas, childGasUsage, err := evm.delegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee, true)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		scope.entering = true
 		evm.setReturnArea(retOffset, retSize)
@@ -1431,7 +1431,7 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee, scope.flat)
+	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee, true)
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
 		scope.entering = true
 		evm.setReturnArea(retOffset, retSize)

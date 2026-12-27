@@ -33,7 +33,7 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		res    []byte // result of the opcode execution function
 		tracer = evm.config.Tracer
 	)
-	evm.startFrame(callContext, !anyTrace && evm.depth+1 >= flatDepth)
+	evm.startFrame(callContext)
 	frame0, frameBase := callContext, len(evm.frameStacks.frames)
 	if anyTrace && debug {
 		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
@@ -48,7 +48,7 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
-		if !anyTrace && len(evm.frameStacks.frames) > frameBase {
+		if len(evm.frameStacks.frames) > frameBase {
 			evm.unwindCallFrames(frameBase)
 		}
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
@@ -74,12 +74,7 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 			if err == nil {
 				return
 			}
-			switch {
-			case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):
-				tracer.EmitOpcode(pcCopy, byte(op), oldGas, cost, frame0, evm.returnData, evm.depth, VMErrorFromErr(err))
-			case tracer.HasOpcodeHook() && tracer.HasFaultHook():
-				tracer.EmitFault(pcCopy, byte(op), oldGas, cost, frame0, evm.depth, VMErrorFromErr(err))
-			}
+			evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, frame0, err)
 		}()
 	}
 
@@ -1128,10 +1123,16 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if !anyTrace && (callContext.nested || callContext.entering) {
+		if callContext.nested || callContext.entering {
+			if anyTrace && debug && !callContext.entering && err != nil && err != errStopToken { //nolint:errorlint // never wrapped
+				evm.traceFailedOp(tracer, logged, pcCopy, op, oldGas, cost, callContext, err)
+			}
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
 			contract = &callContext.Contract
+			if anyTrace && debug {
+				callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+			}
 			continue frames
 		}
 		break
