@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
 )
 
 const (
@@ -82,7 +84,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			continue
 		}
 		if slot > nextSlot {
-			linked, err := parentIsBefore(tx, block.Block.ParentRoot, nextSlot)
+			linked, err := isLastRootBefore(tx, block.Block.ParentRoot, nextSlot)
 			if err != nil {
 				return err
 			}
@@ -146,12 +148,20 @@ func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (b
 	if err != nil {
 		return false, err
 	}
-	return parentIsBefore(tx, parentRoot, startSlot)
+	return isLastRootBefore(tx, parentRoot, startSlot)
 }
 
-func parentIsBefore(tx kv.Tx, parentRoot common.Hash, slot uint64) (bool, error) {
-	parentSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, parentRoot)
-	return parentSlot != nil && *parentSlot < slot, err
+func isLastRootBefore(tx kv.Tx, blockRoot common.Hash, slot uint64) (bool, error) {
+	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot-1), nil, order.Desc, 1)
+	if err != nil {
+		return false, err
+	}
+	defer roots.Close()
+	if !roots.HasNext() {
+		return false, nil
+	}
+	_, lastRoot, err := roots.Next()
+	return common.BytesToHash(lastRoot) == blockRoot, err
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {

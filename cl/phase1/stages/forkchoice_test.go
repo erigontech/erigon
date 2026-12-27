@@ -1686,10 +1686,6 @@ func TestUpdateCanonicalChainFromAnchorWithoutIndices(t *testing.T) {
 			root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, anchorSlot+2)
 			require.NoError(t, err)
 			require.Equal(t, newRoot, root)
-			slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, fixture.headRoot)
-			require.NoError(t, err)
-			require.NotNil(t, slot, "the anchor must have a slot index")
-			require.Equal(t, anchorSlot, *slot)
 		})
 	}
 }

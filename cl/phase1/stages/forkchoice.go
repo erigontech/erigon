@@ -220,9 +220,6 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 				return 0, false, fmt.Errorf("anchor header is not available for %s", anchorRoot)
 			}
 			newFoundSlot = &header.Slot
-			if err := beacon_indicies.WriteHeaderSlot(tx, anchorRoot, header.Slot); err != nil {
-				return 0, false, fmt.Errorf("failed to write anchor slot: %w", err)
-			}
 		}
 
 		currentSlot = *newFoundSlot
