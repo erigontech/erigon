@@ -676,6 +676,6 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 
 // runFrom pushes c as Run does and runs it with loop, one of run, runHooked and runTraced.
 func runFrom(evm *EVM, loop func(debug, trace bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error), c *Contract, gas mdgas.MdGas, input []byte, debug bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	evm.pushFrame(STOP, c.caller, c.addr, gas, 0, false, c, input, false)
+	evm.pushFrame(STOP, c.caller, c.addr, gas, 0, c, input, false)
 	return loop(debug, false)
 }

@@ -582,7 +582,7 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	if len(contract.Code) == 0 {
 		return nil, gas, mdgas.MdGasUsage{}, nil
 	}
-	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, false, &contract, input, readOnly)
+	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, &contract, input, readOnly)
 	return evm.runFrames()
 }
 
@@ -879,7 +879,7 @@ func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) 
 	}
 	evm.intraBlockState.PopSnapshot(f.snapshot)
 	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
-	if f.gasTracing {
+	if evm.callTracingEnabled() {
 		evm.captureEnd(depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
 	}
 	return ret, gasRemaining, gasUsed, err
