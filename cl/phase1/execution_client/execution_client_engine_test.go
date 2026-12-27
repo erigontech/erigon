@@ -279,6 +279,10 @@ func TestForkChoiceUpdateHeadVerdictAndPayloadID(t *testing.T) {
 		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus},
 	}
 	built := &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: valid.PayloadStatus, PayloadId: payloadID}
+	validationErr := errors.New("engine diagnostic")
+	validWithError := &engine_types.ForkChoiceUpdatedResponse{
+		PayloadStatus: &engine_types.PayloadStatus{Status: engine_types.ValidStatus, ValidationError: engine_types.NewStringifiedError(validationErr)},
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -292,6 +296,7 @@ func TestForkChoiceUpdateHeadVerdictAndPayloadID(t *testing.T) {
 		{name: "syncing", version: clparams.DenebVersion, attributes: build, reply: syncing, wantErr: ErrForkChoiceUpdateNoPayloadID},
 		{name: "missing build reply", version: clparams.GloasVersion, attributes: build, wantErr: ErrForkChoiceUpdateNoPayloadID},
 		{name: "valid head without a build", version: clparams.GloasVersion, reply: valid, wantValid: true},
+		{name: "valid with a validation error", version: clparams.GloasVersion, reply: validWithError, wantErr: validationErr},
 		{name: "valid without a payload ID", version: clparams.GloasVersion, attributes: build, reply: valid, wantValid: true, wantErr: ErrForkChoiceUpdateNoPayloadID},
 		{name: "valid with a payload ID", version: clparams.GloasVersion, attributes: build, reply: built, wantValid: true, wantID: *payloadID},
 	} {

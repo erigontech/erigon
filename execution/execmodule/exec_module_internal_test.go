@@ -135,6 +135,18 @@ func TestRememberedRejectionStopsAtTheCanonicalChain(t *testing.T) {
 	require.Nil(t, rejection)
 }
 
+func TestRememberedRejectionWithMissingAncestorHeader(t *testing.T) {
+	head := &types.Header{Number: *uint256.NewInt(3), ParentHash: common.Hash{2}}
+	module := &ExecModule{
+		blockReader:   sideForkReader{forkHeader: &types.Header{}},
+		lastRejection: &headerRejection{failedHash: common.Hash{1}},
+	}
+
+	rejection, err := module.rememberedRejection(t.Context(), nil, head.Hash(), head)
+	require.NoError(t, err)
+	require.Nil(t, rejection)
+}
+
 // viewedBlock is a block the tests' databases and block readers do not hold until a test commits it.
 var viewedBlock = types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
 

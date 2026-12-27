@@ -2937,6 +2937,64 @@ func TestForwardSyncImportChecksInlinePayloadHash(t *testing.T) {
 	}
 }
 
+func TestPreMergeBlockIsNotTrackedAsOptimisticPayload(t *testing.T) {
+	v, _ := newForkBoundaryTree(t)
+	f := v.store
+	block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.BellatrixVersion).Block
+	payload := block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Extra = solid.NewExtraData()
+	require.Zero(t, payload.BlockHash)
+
+	f.applyExecutionHashLocked(block, common.Hash{2}, clparams.BellatrixVersion)
+
+	_, tracked := f.optimisticPayloads.Load(common.Hash{})
+	require.False(t, tracked)
+}
+
+func TestForwardSyncedCopyOfValidPayloadValidatesItsParent(t *testing.T) {
+	addParent := func(v *viabilityTree, validHash common.Hash) *cltypes.Eth1Block {
+		return v.addInlinePayload(t, common.Hash{2}, v.justified.Root, 40, validHash, false)
+	}
+	addChild := func(v *viabilityTree, parentHash common.Hash) *cltypes.Eth1Block {
+		return v.addInlinePayload(t, common.Hash{3}, common.Hash{2}, 41, parentHash, false)
+	}
+	other, validHash := newForkBoundaryTree(t)
+	childHash := addChild(other, addParent(other, validHash).BlockHash).BlockHash
+
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parent := addParent(v, validHash)
+	require.False(t, f.ApplyGloasHeadVerdict(childHash, true, nil))
+	require.True(t, f.IsRootOptimistic(common.Hash{2}))
+
+	require.Equal(t, childHash, addChild(v, parent.BlockHash).BlockHash)
+
+	require.False(t, f.IsRootOptimistic(common.Hash{2}))
+	requireCachedValidPayload(t, f, parent.BlockHash)
+}
+
+// A forward-synced copy that does not produce its claimed hash has no parent link. It must not replace the link
+// that the rejected payload with this hash already has.
+func TestMismatchedCopyKeepsTheParentLinkOfARejectedPayload(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parentRoot, rejectedRoot, mismatchedRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+	rejected := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+	v.addForkBoundaryBlock(mismatchedRoot, v.justified.Root, 41, rejected)
+	v.addForkBoundaryBlock(rejectedRoot, parentRoot, 65, rejected)
+	f.RecordGloasPayloadResult(rejectedRoot, rejected, execution_client.PayloadStatusInvalidated, nil)
+	require.True(t, f.executionHashMarkedInvalid(rejected.BlockHash))
+	require.False(t, f.executionHashMarkedInvalid(parent.BlockHash))
+
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: rejected.BlockHash}
+	v.addForkBoundaryBlock(childRoot, rejectedRoot, 66, child)
+	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: validHash})
+
+	require.True(t, f.executionHashMarkedInvalid(parent.BlockHash))
+}
+
 // An INVALID verdict does not mark a block of the justified chain. When a later checkpoint
 // has an ancestor of that block as its root, only the rejected payload hash cuts the block off.
 func TestRejectedPayloadHashCutsOffPreGloasChild(t *testing.T) {

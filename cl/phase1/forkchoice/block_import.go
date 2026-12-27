@@ -105,7 +105,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 func (f *ForkChoiceStore) applyExecutionHashLocked(block *cltypes.BeaconBlock, blockRoot common.Hash, blockVersion clparams.StateVersion) {
 	if payload := block.Body.ExecutionPayload; payload != nil {
 		f.eth2Roots.Add(blockRoot, payload.BlockHash)
-		if block.Version() >= clparams.BellatrixVersion && payload.BlockHash != (common.Hash{}) {
+		if payload.BlockHash != (common.Hash{}) {
 			f.trackInlinePayloadLocked(blockRoot, block)
 		}
 	} else if blockVersion >= clparams.GloasVersion {

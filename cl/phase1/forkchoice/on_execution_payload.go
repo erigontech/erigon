@@ -783,13 +783,6 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *clty
 		return
 	}
 	validated := f.payloadValidatedLocked(root, payload.BlockHash)
-	if !validated {
-		if entry, ok := f.optimisticPayloads.Load(payload.BlockHash); ok {
-			if _, tracked := entry.(*optimisticPayload).roots[root]; tracked {
-				return
-			}
-		}
-	}
 	// Forward sync can skip newPayload, so check the claimed hash here.
 	hashMatches := verifyInlinePayloadHash(block, block.Body.GetExecutionRequestsList()) == nil
 	if !validated {
@@ -920,7 +913,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
 		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
 		// applies after the block or its cached status is pruned.
-		if source != payloadInBeaconBlock || f.optimisticStore == nil {
+		if source != payloadInBeaconBlock {
 			continue
 		}
 		switch status {
