@@ -65,7 +65,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
 	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
-	nextSlot := req.StartSlot
+	nextSlot := max(req.StartSlot, 1)
 	blockNotHeld := false
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks && !c.responseBudgetSpent(start, written); slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
@@ -123,14 +123,16 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if firstRoot == (common.Hash{}) {
-			return nil
-		}
-		if firstSlot >= endSlot {
+			_, headRoot, err := beacon_indicies.ReadCanonicalHead(tx)
+			if err != nil || headRoot != (common.Hash{}) {
+				return err
+			}
+		} else if firstSlot >= endSlot {
 			parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
 			if err != nil {
 				return err
 			}
-			if linked, err := parentIsBefore(tx, parentRoot, req.StartSlot); err != nil || linked {
+			if linked, err := parentIsBefore(tx, parentRoot, nextSlot); err != nil || linked {
 				return err
 			}
 		}

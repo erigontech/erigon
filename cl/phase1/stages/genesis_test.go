@@ -73,6 +73,30 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
 }
 
+func TestWriteGenesisBeaconBlockIndexesTheRootOfAnUnknownBody(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	genesisState := state.New(&config)
+	genesisState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{BodyRoot: common.Hash{0x22}})
+	genesisRoot, err := genesisState.BlockRoot()
+	require.NoError(t, err)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+
+	require.NoError(t, writeGenesisBeaconBlock(t.Context(), &Cfg{
+		state: genesisState, beaconCfg: &config, indiciesDB: db,
+	}))
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, genesisRoot)
+	require.NoError(t, err)
+	require.NotNil(t, slot)
+	require.Equal(t, config.GenesisSlot, *slot)
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, config.GenesisSlot)
+	require.NoError(t, err)
+	require.Zero(t, canonicalRoot)
+}
+
 // newGenesisStartCfg returns a Cfg whose slot 0 state header matches the default genesis
 // body, so DownloadHistoricalBlocks really writes the genesis block.
 func newGenesisStartCfg(t *testing.T) *Cfg {

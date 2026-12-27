@@ -398,6 +398,53 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 	}
 }
 
+func TestBeaconBlocksByRangeWithoutTheGenesisBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		genesisIndexed  bool
+		blockSlots      []uint64
+		start           uint64
+		count           uint64
+		want            []uint64
+		wantUnavailable bool
+	}{
+		{name: "block at slot 1", blockSlots: []uint64{1, 3}, start: 0, count: 5, want: []uint64{1, 3}},
+		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
+		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
+		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
+		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
+		{name: "no canonical block", start: 1, count: 5, wantUnavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db := setupStore(t)
+			store := tests.NewMockBlockReader()
+			writeLinkedBlocks(t, store, db, tc.blockSlots...)
+			if tc.genesisIndexed {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0)
+				}))
+			}
+			cfg := clparams.MainnetBeaconConfig
+			c := &ConsensusHandlers{
+				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+				ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
+			}
+			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
+				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
+
+			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+
+			if tc.wantUnavailable {
+				require.NotEmpty(t, stream.response.Bytes())
+				require.Equal(t, byte(ResourceUnavailablePrefix), stream.response.Bytes()[0])
+				return
+			}
+			stream.request = bytes.NewReader(stream.response.Bytes())
+			require.Equal(t, tc.want, readBlocksByRangeSlots(t, stream, c.ethClock))
+		})
+	}
+}
+
 // readBlocksByRangeSlots reads every response chunk until the stream ends and returns the block slots.
 func readBlocksByRangeSlots(t *testing.T, stream network.Stream, ethClock eth_clock.EthereumClock) []uint64 {
 	t.Helper()
