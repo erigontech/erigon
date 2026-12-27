@@ -40,12 +40,12 @@ func TestGossipCurrentSlotRejectsInvalidTimeConfig(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestAttesterSlashingDisabledFromGloasWithClockDisparity(t *testing.T) {
+func TestAttesterSlashingDisabledWithClockDisparity(t *testing.T) {
 	config := clparams.MainnetBeaconConfig
-	config.GloasForkEpoch = 1
+	config.AttesterSlashingsDisabledEpoch = 1
 	beaconState := state.New(&config)
 	require.NoError(t, beaconState.SetSlot(31))
-	// Both attestations have the same data, so a slashing that passes the fork guard is rejected.
+	// Both attestations have the same data, so a slashing that passes the epoch guard is rejected.
 	slashing := cltypes.NewAttesterSlashing(clparams.FuluVersion)
 	slashing.Attestation_1.Data = &solid.AttestationData{}
 	slashing.Attestation_2.Data = &solid.AttestationData{}

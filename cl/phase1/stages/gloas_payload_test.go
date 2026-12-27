@@ -1489,7 +1489,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			run := func(t *testing.T) {
 				cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
 				anchor.SetLatestExecutionPayloadBid(bid)
 				anchor.SetLatestBlockHash(bid.ParentBlockHash)
@@ -1537,7 +1537,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 					caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
 					rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
 				}
-				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
 				err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
@@ -1558,7 +1558,13 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 				if tc.fromHTTP {
 					require.Positive(t, httpHits.Load())
 				}
-			})
+			}
+			if tc.fromHTTP {
+				// A goroutine that waits on the network keeps the synctest clock from moving.
+				run(t)
+				return
+			}
+			synctest.Test(t, run)
 		})
 	}
 }
