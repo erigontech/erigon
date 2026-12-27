@@ -407,6 +407,8 @@ func TestColumnSidecarsRequestRejectsUnknownForkDigest(t *testing.T) {
 	require.Equal(t, "unknown-digest-peer", pid)
 	require.Equal(t, 1, snapshot.Len())
 	require.Empty(t, sentinel.rewardedPeers)
+	require.Empty(t, sentinel.bannedPeer)
+	require.Empty(t, sentinel.softBannedPeer)
 }
 
 func TestColumnSidecarsSparseMultiRootCapPreservesFilteredOrderAndWrapper(t *testing.T) {
@@ -1124,6 +1126,7 @@ func TestBlockAndEnvelopeRequestsRejectUnscheduledForkDigest(t *testing.T) {
 
 	unscheduled := *client.beaconConfig
 	unscheduled.IzarForkEpoch = math.MaxUint64
+	unscheduled.BlobSchedule = nil
 	unscheduled.InitializeForkSchedule()
 	client.beaconConfig = &unscheduled
 	client.ethClock = eth_clock.NewEthereumClock(0, common.Hash{1}, &unscheduled)
@@ -1164,6 +1167,7 @@ func TestBlockAndEnvelopeRequestsRejectUnscheduledForkDigest(t *testing.T) {
 			require.Equal(t, 1, sentinel.calls)
 			require.Empty(t, sentinel.rewardedPeers)
 			require.Empty(t, sentinel.bannedPeer)
+			require.Empty(t, sentinel.softBannedPeer)
 		})
 	}
 }

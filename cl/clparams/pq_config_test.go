@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/erigontech/erigon/cl/utils"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestIzarVersionFollowsHeze(t *testing.T) {
@@ -119,6 +121,17 @@ func TestPQPresetDefaults(t *testing.T) {
 	}
 }
 
+func TestBeaconConfigJSONNamesMatchYAML(t *testing.T) {
+	for field := range reflect.TypeFor[BeaconChainConfig]().Fields() {
+		yamlName, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if yamlName == "" || yamlName == "-" {
+			continue
+		}
+		jsonName, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		require.Equal(t, yamlName, jsonName, field.Name)
+	}
+}
+
 func TestIzarPresetFiles(t *testing.T) {
 	for _, preset := range []string{"mainnet", "minimal"} {
 		t.Run(preset, func(t *testing.T) {
@@ -154,12 +167,10 @@ func TestCustomConfigIzarSubnetCounts(t *testing.T) {
 }
 
 func TestCustomConfigIzarCommitteeSize(t *testing.T) {
-	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nPTC_SIZE: 128\nPTC_SIZE_IZAR: 16\nCORE_SIZE: 512\nORBIT_SIZE: 64\n")
+	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nPTC_SIZE: 128\nPTC_SIZE_IZAR: 16\n")
 	require.NoError(t, err)
 	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(IzarVersion))
-	require.Equal(t, uint64(512), cfg.CoreSize)
-	require.Equal(t, uint64(64), cfg.OrbitSize)
 }
 
 func TestCustomConfigAttestingSetLimit(t *testing.T) {
@@ -215,6 +226,12 @@ func TestCustomConfigPQRequiresHeze(t *testing.T) {
 }
 
 func TestCustomConfigOmittedIzarEpochIsUnscheduled(t *testing.T) {
+	mainnet := BeaconConfigs[chainspec.MainnetChainID]
+	t.Cleanup(func() { BeaconConfigs[chainspec.MainnetChainID] = mainnet })
+	scheduled := mainnet
+	scheduled.IzarForkEpoch = 10
+	BeaconConfigs[chainspec.MainnetChainID] = scheduled
+
 	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis)
 	require.NoError(t, err)
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)

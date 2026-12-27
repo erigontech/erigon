@@ -159,6 +159,24 @@ func TestReadMainnetConfigReference(t *testing.T) {
 			t.Fatalf("unexpected payload due BPS: got %d, want %d", got, want)
 		}
 	})
+
+	t.Run("reads every fork", func(t *testing.T) {
+		root := fstest.MapFS{
+			"mainnet/phase0/x/y/case/config.yaml": {Data: []byte("SECONDS_PER_SLOT: 12\n")},
+			"mainnet/heze/x/y/case/config.yaml":   {Data: []byte("HEZE_FORK_EPOCH: 1\n")},
+			"mainnet/izar/x/y/case/config.yaml":   {Data: []byte("CORE_SIZE: 7168\n")},
+		}
+
+		reference, err := readConfigReference(root, "mainnet")
+		if err != nil {
+			t.Fatalf("read config reference: %v", err)
+		}
+		for _, key := range []string{"SECONDS_PER_SLOT", "HEZE_FORK_EPOCH", "CORE_SIZE"} {
+			if reference[key] == nil {
+				t.Errorf("missing %s", key)
+			}
+		}
+	})
 }
 
 func readConfigReference(root fs.FS, preset string) (map[string]*yaml.Node, error) {

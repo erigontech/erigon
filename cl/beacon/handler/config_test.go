@@ -156,6 +156,9 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK": `"128"`,
 		"MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK": `"128"`,
 		"MAX_ATTESTER_SLASHINGS_IZAR":                `"64"`,
+		"TIMELY_SOURCE_WEIGHT_IZAR":                  `"15"`,
+		"TIMELY_HEAD_WEIGHT_IZAR":                    `"15"`,
+		"DOMAIN_ORBIT":                               `"0x12000000"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
