@@ -516,7 +516,7 @@ func opBalance(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 	evm.TransactionState().MarkAddressAccess(address, false)
 	balance, err := evm.TransactionState().GetBalance(address)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.Set(&balance)
 	return pc, nil, nil
@@ -671,7 +671,7 @@ func opExtCodeSize(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	evm.TransactionState().MarkAddressAccess(addr, false)
 	codeSize, err := evm.TransactionState().GetCodeSize(addr)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.SetUint64(uint64(codeSize))
 	return pc, nil, nil
@@ -706,7 +706,7 @@ func opExtCodeCopy(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		codeOffset64 = math.MaxUint64
 	}
 	if err := evm.TransactionState().ReadCodeSegmentTo(addr, codeOffset64, scope.Memory.GetPtr(memOffset.Uint64(), len64)); err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	return pc, nil, nil
 }
@@ -767,7 +767,7 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		var codeHash accounts.CodeHash
 		codeHash, err = evm.TransactionState().GetCodeHash(address)
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		codeHashValue := codeHash.Value()
 		slot.SetBytes(codeHashValue[:])
@@ -1159,7 +1159,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	default:
 		nonce, err := evm.intraBlockState.GetNonce(scope.Contract.Address())
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		address = accounts.InternAddress(types.CreateAddress(scope.Contract.Address().Value(), nonce))
 	}

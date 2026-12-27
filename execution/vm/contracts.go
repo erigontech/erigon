@@ -25,7 +25,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"maps"
 	"math/big"
 	"math/bits"
@@ -386,7 +385,7 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output 
 	recordCodeAccess(ts, signer, tracer)
 	allowed, err := ecrecoverCodeAllowed(ts, signer)
 	if err != nil {
-		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return nil, remaining, stateFailed(err)
 	}
 	if !allowed && !hasEcrecoverVouch(ts, signer, input) {
 		return nil, remaining, nil

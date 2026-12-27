@@ -247,3 +247,7 @@ func vmErrorCodeFromErr(err error) int {
 type loopSignal struct{ msg string }
 
 func (s *loopSignal) Error() string { return s.msg }
+
+func stateFailed(err error) error {
+	return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+}
