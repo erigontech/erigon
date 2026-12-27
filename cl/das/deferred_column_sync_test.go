@@ -292,7 +292,7 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 				clock.EXPECT().GetSlotTime(slot + 1).Return(slotStart.Add(12 * time.Second)).AnyTimes()
 				d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{Retention: tc.retention}}
 
-				require.NoError(t, d.SyncColumnDataBeforeEnvelope(block))
+				d.SyncColumnDataBeforeEnvelope(block, root)
 
 				if tc.first == 0 {
 					require.Empty(t, d.blocksToCheckSync.entries)
@@ -300,7 +300,7 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 				}
 				require.True(t, queued(&d.blocksToCheckSync, root), "the root is not queued")
 				require.Equal(t, tc.first, nextAttempt(&d.blocksToCheckSync, root).Sub(slotStart))
-				require.Equal(t, 12*time.Second, d.blocksToCheckSync.expiry(root).Sub(slotStart))
+				require.Equal(t, 12*time.Second, d.blocksToCheckSync.entries[root].expires.Sub(slotStart))
 			})
 		})
 	}
@@ -334,7 +334,7 @@ func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testin
 
 			require.Equal(t, deferredColumnSync{block: block, nextAttempt: tc.first, inFlight: tc.inFlight}, *queue.entries[root])
 			require.True(t, queue.holdable(root))
-			queue.release(root)
+			queue.release(queue.entries[root])
 			require.True(t, isDue(queue, root, expires), "the root left the queue with its slot")
 		})
 	}
@@ -350,7 +350,7 @@ func TestDeferredColumnSyncQueueBackfillReplacesTheEntryQueuedBeforeTheEnvelope(
 	queue.add(root, &backfillColumnBlock{version: clparams.FuluVersion, slot: 1, root: root, commitments: block.GetBlobKzgCommitments()}, first)
 
 	require.True(t, queue.isBackfill(root))
-	require.Zero(t, queue.expiry(root))
+	require.Zero(t, queue.entries[root].expires)
 }
 
 func TestDeferredColumnSyncQueueDropsARootWithoutAnEnvelopeAtTheEndOfItsSlot(t *testing.T) {
@@ -368,9 +368,25 @@ func TestDeferredColumnSyncQueueDropsARootWithoutAnEnvelopeAtTheEndOfItsSlot(t *
 
 		require.False(t, isDue(queue, root, slotEnd))
 		require.False(t, queued(queue, root), "the root stayed in the queue after its slot, in flight: %t", inFlight)
-		queue.release(root)
-		require.Empty(t, queue.entries)
 	}
+}
+
+func TestDeferredColumnSyncQueueRoundThatOutlivesItsSlotKeepsTheNextRoundInFlight(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	block, root := fuluColumnBlock(t, &cfg, 1)
+	queue := &deferredColumnSyncs{}
+	first := time.Unix(1000, 0)
+	slotEnd := first.Add(4500 * time.Millisecond)
+	queue.addUntil(root, block, first, slotEnd)
+	round, expires := queue.startBeforeEnvelope(root)
+	require.Equal(t, slotEnd, expires)
+	require.False(t, isDue(queue, root, slotEnd))
+	queue.add(root, block, slotEnd)
+	queue.start([]common.Hash{root})
+
+	queue.release(round)
+
+	require.True(t, queue.entries[root].inFlight)
 }
 
 func TestDeferredColumnSyncQueueKeepsTheEntryOfAnEnvelopeThatCameFirst(t *testing.T) {
@@ -383,7 +399,7 @@ func TestDeferredColumnSyncQueueKeepsTheEntryOfAnEnvelopeThatCameFirst(t *testin
 	queue.addUntil(root, block, first.Add(-time.Second), first.Add(time.Second))
 
 	require.Equal(t, first, nextAttempt(queue, root))
-	require.Zero(t, queue.expiry(root))
+	require.Zero(t, queue.entries[root].expires)
 }
 
 func TestSyncColumnDataWorkerDropsRootsThatLeftTheServeRange(t *testing.T) {

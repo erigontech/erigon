@@ -196,14 +196,10 @@ func (n *gloasColumnNode) receiveColumns(t *testing.T, columns []uint64) {
 	}
 }
 
-func (n *gloasColumnNode) requestTimes() []time.Duration {
+func (n *gloasColumnNode) requests() []columnRequest {
 	n.sentinel.mu.Lock()
 	defer n.sentinel.mu.Unlock()
-	times := make([]time.Duration, len(n.sentinel.requests))
-	for i, request := range n.sentinel.requests {
-		times[i] = request.at
-	}
-	return times
+	return slices.Clone(n.sentinel.requests)
 }
 
 func TestGloasMissingColumnIsRequestedBeforeTheVoteWithoutAnEnvelope(t *testing.T) {
@@ -221,11 +217,11 @@ func TestGloasMissingColumnIsRequestedBeforeTheVoteWithoutAnEnvelope(t *testing.
 				n.receiveColumns(t, n.custody[1:])
 
 				n.sleepUntil(gloasVoteDue)
-				times := n.requestTimes()
-				require.NotEmpty(t, times, "no column was requested before the payload attestation deadline")
-				require.GreaterOrEqual(t, times[0], tc.first, "the first request")
-				require.Less(t, times[0], tc.first+columnRequestSlack, "the first request")
-				require.Equal(t, map[common.Hash][]uint64{n.root: n.custody[:1]}, n.sentinel.requests[0].columns)
+				requests := n.requests()
+				require.NotEmpty(t, requests, "no column was requested before the payload attestation deadline")
+				require.GreaterOrEqual(t, requests[0].at, tc.first, "the first request")
+				require.Less(t, requests[0].at, tc.first+columnRequestSlack, "the first request")
+				require.Equal(t, map[common.Hash][]uint64{n.root: n.custody[:1]}, requests[0].columns)
 			})
 		})
 	}
@@ -236,9 +232,9 @@ func TestGloasColumnsOfAWithheldPayloadAreRequestedOnlyInTheSlotOfTheBlock(t *te
 		n.importBlock(t, time.Second)
 
 		n.sleepUntil(6 * gloasSlot)
-		times := n.requestTimes()
-		require.NotEmpty(t, times)
-		require.Less(t, times[len(times)-1], gloasSlot, "the last request")
+		requests := n.requests()
+		require.NotEmpty(t, requests)
+		require.Less(t, requests[len(requests)-1].at, gloasSlot, "the last request")
 	})
 }
 
@@ -249,7 +245,7 @@ func TestGloasColumnsThatArriveByGossipAreNotRequested(t *testing.T) {
 		n.receiveColumns(t, n.custody)
 
 		n.sleepUntil(3 * gloasSlot)
-		require.Empty(t, n.requestTimes())
+		require.Empty(t, n.requests())
 	})
 }
 
@@ -258,7 +254,7 @@ func TestGloasBlockRequestsNoColumnsWhileSyncing(t *testing.T) {
 		n.importBlock(t, time.Second)
 
 		n.sleepUntil(3 * gloasSlot)
-		require.Empty(t, n.requestTimes())
+		require.Empty(t, n.requests())
 	})
 }
 
@@ -278,13 +274,14 @@ func TestGloasEnvelopeTakesOverTheColumnRequest(t *testing.T) {
 				n.receiveEnvelope(t, tc.envelope)
 
 				n.sleepUntil(tc.envelope + gloasSlot)
-				times := slices.DeleteFunc(n.requestTimes(), func(at time.Duration) bool { return at < tc.first })
-				require.NotEmpty(t, times)
-				require.Less(t, times[0], tc.first+columnRequestSlack, "the first request")
-				for i := 1; i < len(times); i++ {
-					require.Less(t, times[i]-times[i-1], 3*time.Second, "requests stopped at %s", times[i-1])
+				requests := slices.DeleteFunc(n.requests(), func(r columnRequest) bool { return r.at < tc.envelope.Truncate(gloasSlot) })
+				require.NotEmpty(t, requests)
+				require.GreaterOrEqual(t, requests[0].at, tc.first, "the first request")
+				require.Less(t, requests[0].at, tc.first+columnRequestSlack, "the first request")
+				for i := 1; i < len(requests); i++ {
+					require.Less(t, requests[i].at-requests[i-1].at, 3*time.Second, "requests stopped at %s", requests[i-1].at)
 				}
-				require.Greater(t, times[len(times)-1], tc.envelope+gloasSlot-3*time.Second, "the last request")
+				require.Greater(t, requests[len(requests)-1].at, tc.envelope+gloasSlot-3*time.Second, "the last request")
 			})
 		})
 	}

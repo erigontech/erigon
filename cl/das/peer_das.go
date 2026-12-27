@@ -84,7 +84,7 @@ type PeerDas interface {
 	IsArchivedMode() bool
 	StateReader() peerdasstate.PeerDasStateReader
 	SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error
-	SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock) error
+	SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash)
 	SetForkChoice(forkChoice BlockGetter) // [New in Gloas:EIP7732]
 	// SetColumnPublisher sets how recovered columns are published. It must be called before Start.
 	SetColumnPublisher(publish func(ctx context.Context, sidecars []*cltypes.DataColumnSidecar))
@@ -2376,10 +2376,10 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	return nil
 }
 
-func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock) error {
+func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {
 	kzgCommitments := block.GetBlobKzgCommitments()
 	if kzgCommitments == nil || kzgCommitments.Len() == 0 {
-		return nil
+		return
 	}
 	slot := block.Block.Slot
 	start := d.ethClock.GetSlotTime(slot).Add(time.Duration(d.payloadDueMs()) * time.Millisecond)
@@ -2387,15 +2387,9 @@ func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock)
 		start = now
 	}
 	firstAttempt, slotEnd := start.Add(d.custodyGrace(true)), d.ethClock.GetSlotTime(slot+1)
-	if !firstAttempt.Before(slotEnd) {
-		return nil
+	if firstAttempt.Before(slotEnd) {
+		d.blocksToCheckSync.addUntil(blockRoot, block, firstAttempt, slotEnd)
 	}
-	blockRoot, err := block.BlockHashSSZ()
-	if err != nil {
-		return err
-	}
-	d.blocksToCheckSync.addUntil(common.Hash(blockRoot), block, firstAttempt, slotEnd)
-	return nil
 }
 
 // deferredColumnSync is a block queued for the column sync worker, with its retry state.
@@ -2443,25 +2437,23 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 	}
 }
 
-func (q *deferredColumnSyncs) expiry(root common.Hash) time.Time {
+func (q *deferredColumnSyncs) startBeforeEnvelope(root common.Hash) (*deferredColumnSync, time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if e := q.entries[root]; e != nil {
-		return e.expires
+	e := q.entries[root]
+	if e == nil || e.expires.IsZero() {
+		return nil, time.Time{}
 	}
-	return time.Time{}
+	e.inFlight = true
+	return e, e.expires
 }
 
-func (q *deferredColumnSyncs) release(root common.Hash) {
+func (q *deferredColumnSyncs) release(e *deferredColumnSync) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if e := q.entries[root]; e != nil {
-		e.inFlight = false
-	}
+	e.inFlight = false
 }
 
-// due drops the roots below serveRangeStart and returns the roots that are not in a round and
-// whose next attempt is due.
 func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]common.Hash, []cltypes.ColumnSyncableSignedBlock) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -2694,8 +2686,8 @@ func (d *peerdas) downloadDeferredColumns(ctx context.Context, blocks []cltypes.
 	}
 }
 
-func (d *peerdas) syncColumnDataUntil(ctx context.Context, root common.Hash, block cltypes.ColumnSyncableSignedBlock, expires time.Time) {
-	defer d.blocksToCheckSync.release(root)
+func (d *peerdas) syncColumnDataUntil(ctx context.Context, e *deferredColumnSync, block cltypes.ColumnSyncableSignedBlock, expires time.Time) {
+	defer d.blocksToCheckSync.release(e)
 	roundCtx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
 	d.downloadDeferredColumns(roundCtx, []cltypes.ColumnSyncableSignedBlock{block})
@@ -2745,9 +2737,8 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 				log.Trace("[syncColumnDataWorker] column data is already available, removing from sync queue", "slot", block.GetSlot(), "blockRoot", root)
 				d.blocksToCheckSync.forget(root)
 			default:
-				if expires := d.blocksToCheckSync.expiry(root); !expires.IsZero() {
-					d.blocksToCheckSync.start([]common.Hash{root})
-					go d.syncColumnDataUntil(ctx, root, block, expires)
+				if e, expires := d.blocksToCheckSync.startBeforeEnvelope(root); e != nil {
+					go d.syncColumnDataUntil(ctx, e, block, expires)
 					continue
 				}
 				blocks = append(blocks, block)
