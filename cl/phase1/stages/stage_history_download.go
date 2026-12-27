@@ -121,17 +121,31 @@ func elBackfillFinished(slot, elBlock, destinationSlot, destinationBlock uint64)
 }
 
 func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable bool) error {
-	if !inSnapshots {
-		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
-			return err
-		}
-	}
-	if block.Version() < clparams.GloasVersion || envelope == nil {
+	withEnvelope := block.Version() >= clparams.GloasVersion && envelope != nil
+	if inSnapshots && !withEnvelope {
 		return nil
 	}
 	blockRoot, err := block.Block.HashSSZ()
 	if err != nil {
 		return err
+	}
+	if !inSnapshots {
+		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
+		if err != nil {
+			return err
+		}
+		if header != nil {
+			block.Signature = header.Signature
+		}
+		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+			return err
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, block.Block.ParentRoot, block.Block.Slot); err != nil {
+			return err
+		}
+	}
+	if !withEnvelope {
+		return nil
 	}
 	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
 		return err
@@ -185,7 +199,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	cfg.downloader.SetBlockReader(cfg.blockReader)
 	cfg.downloader.SetOnInitialGloasBlock(blockRoot, func(block *cltypes.SignedBeaconBlock) error {
 		return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+			return writeDownloadedBlock(tx, block, nil, false, false)
 		})
 	})
 

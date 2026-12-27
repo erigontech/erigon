@@ -1135,11 +1135,39 @@ func TestAggregateAndProofUnseenBlockIsIgnoredBeforeCommitteeRange(t *testing.T)
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
-func TestAggregateAndProofForFailedBlockIsRejected(t *testing.T) {
+func TestAggregateAndProofForFailedBlockIsRejectedOutsideTheSlotWindow(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	data.Slot -= 3 * clparams.MainnetBeaconConfig.SlotsPerEpoch
+	data.Target.Epoch -= 3
+	fcu.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+func TestAggregateAndProofForImportedBlockWithAnOldFailedMarkIsNotRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	fcu.HeadLacksTargetShuffling = true
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, true}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "target block ancestor is unknown")
+}
+
+func TestAggregateAndProofForBlockThatFailsDuringTheHeadReadIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, false}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
 	require.ErrorContains(t, err, "failed validation")
