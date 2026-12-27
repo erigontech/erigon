@@ -97,7 +97,6 @@ func TestAttestationDueMs(t *testing.T) {
 }
 
 func TestCustomConfigReadsSlotDuration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
 	for _, test := range []struct {
 		name, yaml string
 		want       uint64
@@ -115,8 +114,7 @@ func TestCustomConfigReadsSlotDuration(t *testing.T) {
 		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "slot duration must be positive"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
-			cfg, _, err := CustomConfig(path)
+			cfg, err := loadConfigString(t, test.yaml)
 			if test.wantErr != "" {
 				require.EqualError(t, err, test.wantErr)
 				return
