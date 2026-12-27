@@ -86,9 +86,6 @@ only from the persisted finalized state (`finalized.ssz_snappy`), never a head s
   `isDataAvailable(ctx, slot, blockRoot, blobKzgCommitments)` verifies blob
   sidecars against commitments; Fulu uses PeerDAS/data-column availability and
   may schedule deferred column-data sync.
-- At the tip, `OnBlock` sends a Fulu payload to the EL once while its columns are
-  missing. It checks the columns again after that call, before the block enters
-  the fork graph, and takes the block's arrival time from that second check.
 - Gloas separates beacon block processing from execution payload envelope
   processing. For post-Gloas/Fulu blocks, check data availability in both the
   `OnBlock` PeerDAS path and `OnExecutionPayload.checkDataAvailability` path

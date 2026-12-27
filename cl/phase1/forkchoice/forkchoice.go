@@ -150,7 +150,6 @@ type ForkChoiceStore struct {
 	hotSidecars                    map[common.Hash][]*cltypes.BlobSidecar // Set of sidecars that are not yet processed.
 	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
 	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
-	earlyPayloadRoots              *lru.Cache[common.Hash, struct{}] // Payloads sent to the EL before their columns arrived.
 	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
 	// Each key is an execution block hash marked INVALID. A nil value stores only the verdict.
 	// Keep it while a cached beacon root maps to the hash or the hash matches the BlockHash
@@ -380,10 +379,6 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	earlyPayloadRoots, err := lru.New[common.Hash, struct{}](checkpointsPerCache)
-	if err != nil {
-		return nil, err
-	}
 	eth2Roots, err := lru.New[common.Hash, common.Hash](checkpointsPerCache)
 	if err != nil {
 		return nil, err
@@ -548,7 +543,6 @@ func NewForkChoiceStore(
 		probabilisticHeadGetter:        probabilisticHeadGetter,
 		publicKeysRegistry:             publicKeysRegistry,
 		verifiedExecutionPayload:       verifiedExecutionPayload,
-		earlyPayloadRoots:              earlyPayloadRoots,
 		inFlightInvalidPayloads:        &sync.Map{},
 		localValidators:                localValidators,
 		pendingConsolidations:          pendingConsolidations,
