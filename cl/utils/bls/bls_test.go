@@ -235,6 +235,25 @@ func TestVerifyAggregateRejectsCancellingPublicKeys(t *testing.T) {
 	require.False(t, valid)
 }
 
+func TestVerifyAggregateManyPublicKeys(t *testing.T) {
+	const count = 4099 // enough for several workers, with a remainder
+	_, publicKeyBytes, signatures := generateAggregateInputs(t, count)
+	signature, err := bls.AggregateSignatures(signatures[:count])
+	require.NoError(t, err)
+	keys := slices.Clone(publicKeyBytes[:count])
+
+	valid, err := bls.VerifyAggregate(signature, aggregateMessage, keys)
+	require.NoError(t, err)
+	require.True(t, valid)
+
+	for _, i := range []int{0, count / 2, count - 1} {
+		malformed := slices.Clone(keys)
+		malformed[i] = make([]byte, 48)
+		_, err = bls.VerifyAggregate(signature, aggregateMessage, malformed)
+		require.Error(t, err, "malformed key %d", i)
+	}
+}
+
 func TestVerifyAggregateEmptyPublicKeys(t *testing.T) {
 	message := aggregateMessage
 	_, publicKeyBytes, signatures := generateAggregateInputs(t, 1)
