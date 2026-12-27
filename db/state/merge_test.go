@@ -2187,3 +2187,40 @@ func TestMergeResultFilePathsIncludesHistory(t *testing.T) {
 	mf.dIdx[kv.AccountsDomain] = item("/snap/idx/v1.0-accounts.0-2.ef")
 	require.Equal(t, []string{"history/v1.0-accounts.0-2.v", "idx/v1.0-accounts.0-2.ef"}, mf.FilePaths("/snap"))
 }
+
+// The merge loop's idle pass is what reconciles a cover the node did not merge
+// itself — one that arrived from a peer. Nothing else reaches it: a merge
+// reconciles only the files it consumed, and OpenFolder deliberately leaves a
+// covered file dirty, which the interrupted-merge refusal and the retire
+// boundary both read. So the loop has to end on that pass even when it found
+// work to do first, or a downloaded cover never retires what it contains and
+// the planner rebuilds inside a range the node already holds.
+func TestMergeLoop_RetiresWhatAnArrivedCoverCovers(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	stepSize, stepsInFrozenFile := uint64(10), uint64(2)
+	db, agg := testDbAndAggregatorSmallFrozen(t, stepSize, stepsInFrozenFile)
+	generate := func(ranges []testFileRange) {
+		generateAccountsFile(t, agg.Dirs(), ranges)
+		generateCodeFile(t, agg.Dirs(), ranges)
+		generateStorageFile(t, agg.Dirs(), ranges)
+		generateCommitmentFile(t, agg.Dirs(), ranges)
+	}
+	generate([]testFileRange{{0, 2}, {2, 4}, {4, 5}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	generate([]testFileRange{{0, 4}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.NoError(t, agg.MergeLoop(t.Context()))
+
+	var steps [][2]uint64
+	agg.d[kv.AccountsDomain].dirtyFiles.Scan(func(item *FilesItem) bool {
+		steps = append(steps, [2]uint64{item.startTxNum / stepSize, item.endTxNum / stepSize})
+		return true
+	})
+	require.NotContains(t, steps, [2]uint64{0, 2},
+		"the arrived cover contains this file and the loop left it dirty: "+
+			"the planner will rebuild inside a range the node already holds")
+	require.NotContains(t, steps, [2]uint64{2, 4},
+		"the arrived cover contains this file and the loop left it dirty")
+}
