@@ -178,6 +178,41 @@ func TestMergeContinuesAfterARangeWithoutBodiesForTheTransactionIndex(t *testing
 	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 200_000, 300_000).Path)
 }
 
+func TestMergeReusesIndexedTransactionsUnderALargerBodiesFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 20_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
+	txns := signTxns(t, 20)
+	for from := uint64(10_000); from < 20_000; from += 1_000 {
+		base := (from - 10_000) / 1_000 * 2
+		createTestHeaderSegment(t, from, from+1_000, d, version.V1_0, logger)
+		createTestTxnSegment(t, from, from+1_000, d, version.V1_0, base, txns[base:base+2], logger)
+	}
+	createTestTxnSegment(t, 10_000, 20_000, d, snaptype2.Transactions.Versions().Current, 0, txns, logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []snapshotsync.Range{snapshotsync.NewRange(10_000, 20_000)}, ranges)
+	path := snaptype2.Transactions.FileInfo(d, 10_000, 20_000).Path
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+
+	require.NoError(t, m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, d, true, nil, nil))
+	for from := uint64(10_000); from < 20_000; from += 1_000 {
+		require.NoFileExists(t, filepath.Join(d, snaptype.SegmentFileName(version.V1_0, from, from+1_000, snaptype2.Enums.Transactions)))
+	}
+	require.FileExists(t, snaptype2.Headers.FileInfo(d, 10_000, 20_000).Path)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
 func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
