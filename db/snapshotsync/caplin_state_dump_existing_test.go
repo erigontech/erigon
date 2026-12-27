@@ -145,6 +145,61 @@ func TestDumpCaplinStateContinuesWhenTheDownloaderCannotDropAShortFile(t *testin
 	require.True(t, bytes.Equal(before, after))
 }
 
+func TestDumpCaplinStateContinuesWithOtherTablesAfterRefusingARange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		from    uint64
+		warning string
+	}{
+		{"file name cannot hold the range", 500, "does not match the range 500-10000"},
+		{"torrent cannot be removed", 0, ".seg.torrent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := newMergeTestDirs(t)
+			output := snaptype.BalancesDump.FileInfo(dirs.SnapCaplin, tc.from, 10_000)
+			var want []Range
+			if tc.from == 0 {
+				require.NoError(t, os.MkdirAll(filepath.Join(output.Path+".torrent", "occupied"), 0o755))
+			} else {
+				writeStateRanges(t, dirs, kv.BalancesDump, tc.from, 0, tc.from)
+				want = []Range{{0, tc.from}}
+			}
+			var warnings strings.Builder
+			logger := log.New()
+			logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(&warnings, log.LogfmtFormat())))
+			s := openTestCaplinStateSnapshotsWithTypes(t, dirs, SnapshotTypes{KeyValueGetters: mergeTestGetters}, logger)
+
+			err := s.DumpCaplinState(t.Context(), 20_000, 10_000, 0, dirs, 1, log.LvlDebug, logger)
+			require.NoError(t, err)
+			require.Equal(t, 1, strings.Count(warnings.String(), "lvl=warn"))
+			require.Contains(t, warnings.String(), output.Name())
+			require.Contains(t, warnings.String(), tc.warning)
+			require.Contains(t, warnings.String(), fmt.Sprintf("from=%d to=10000", tc.from))
+			require.NoFileExists(t, output.Path)
+			require.NoError(t, s.OpenFolder())
+			require.Equal(t, want, s.coveredRangesForType(kv.BalancesDump))
+			require.Equal(t, []Range{{0, 10_000}, {10_000, 20_000}}, s.visibleRangesForType(kv.BlockRoot))
+		})
+	}
+}
+
+func TestDumpCaplinStateStopsAtARefusedPartOfAWideRange(t *testing.T) {
+	s, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		if slot == 95_000 {
+			return nil, nil, nil
+		}
+		return slotRootGetter(slot)
+	})
+	output := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 10_000, 20_000)
+	require.NoError(t, os.MkdirAll(filepath.Join(output.Path+".torrent", "occupied"), 0o755))
+
+	err := s.DumpCaplinState(t.Context(), 110_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New())
+	require.NoFileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 100_000, 110_000).Path)
+	require.NoError(t, err)
+	require.NoError(t, s.OpenFolder())
+	require.Equal(t, []Range{{0, 10_000}}, s.coveredRangesForType(kv.BlockRoot))
+}
+
 func openSegmentCount(s *CaplinStateSnapshots, table, segName string) int {
 	count := 0
 	countOpen := func(sn *DirtySegment) {

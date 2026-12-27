@@ -526,7 +526,10 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 // not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
-var errDropStateFile = errors.New("cannot drop state file")
+var (
+	errDropStateFile     = errors.New("cannot drop state file")
+	errStateRangeRefused = errors.New("cannot write state range")
+)
 
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
@@ -543,7 +546,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 		return fmt.Errorf("invalid caplin state snapshot filename %q", segName)
 	}
 	if f.From != fromSlot || f.To != toSlot {
-		return fmt.Errorf("caplin state snapshot filename %q does not match the range %d-%d", segName, fromSlot, toSlot)
+		return fmt.Errorf("%w: caplin state snapshot filename %q does not match the range %d-%d", errStateRangeRefused, segName, fromSlot, toSlot)
 	}
 
 	compressCfg := seg.DefaultCfg
@@ -753,15 +756,24 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
 		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger, onDelete)
 		if err != nil {
+			if errors.Is(err, errStateRangeRefused) && ctx.Err() == nil {
+				logger.Warn("[Caplin] skipping remaining state dump ranges", "type", job.name, "from", job.from, "to", job.to, "err", err)
+				for i+1 < len(jobs) && jobs[i+1].name == job.name {
+					i++
+				}
+				continue
+			}
 			if errors.Is(err, errDropStateFile) && ctx.Err() == nil {
 				logger.Warn("[Caplin] skipping state dump range", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
 			if errors.Is(err, errIncompleteStateRange) {
 				if job.to-job.from > blocksPerFile {
+					parts := make([]caplinStateDumpJob, 0, (job.to-job.from)/blocksPerFile)
 					for from := job.from; from < job.to; from += blocksPerFile {
-						jobs = append(jobs, caplinStateDumpJob{name: job.name, from: from, to: from + blocksPerFile})
+						parts = append(parts, caplinStateDumpJob{name: job.name, from: from, to: from + blocksPerFile})
 					}
+					jobs = slices.Insert(jobs, i+1, parts...)
 					continue
 				}
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
@@ -811,7 +823,7 @@ func (s *CaplinStateSnapshots) prepareStateOutput(ctx context.Context, f snaptyp
 		}
 	}
 	if err := dir.RemoveFile(f.Path + ".torrent"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
+		return false, fmt.Errorf("%w: %w", errStateRangeRefused, err)
 	}
 	if exists {
 		s.dirtyLock.Lock()

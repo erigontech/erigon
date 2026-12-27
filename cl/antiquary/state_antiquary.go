@@ -746,7 +746,7 @@ func (s *Antiquary) removeStateOverlapsAndSeed(ctx context.Context, dumpedTo uin
 	if !s.stateFilesSeeded || (err == nil && dumpedTo == 0 && len(dropped) > 0) {
 		dumpedTo = math.MaxUint64
 	}
-	if dumpedTo == 0 || s.downloader == nil {
+	if !s.snapgen || dumpedTo == 0 || s.downloader == nil {
 		return
 	}
 	// A removal that failed part-way leaves superseded subsets in the dirty set, and

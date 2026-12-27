@@ -431,7 +431,8 @@ func TestDumpCaplinStateRefusesARangeItsFileNameCannotHold(t *testing.T) {
 	root, err := snapshots.Get(kv.BlockRoot, 0)
 	require.NoError(t, err)
 	require.Zero(t, binary.BigEndian.Uint64(root), "slot 0 returns its own root")
-	require.ErrorContains(t, dumpErr, "does not match the range 500-10000")
+	require.NoError(t, dumpErr)
+	require.Equal(t, []Range{{0, 500}}, snapshots.coveredRangesForType(kv.BlockRoot))
 }
 
 func TestMissingRanges(t *testing.T) {

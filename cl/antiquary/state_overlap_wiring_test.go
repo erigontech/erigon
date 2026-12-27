@@ -181,7 +181,7 @@ func TestRemoveStateOverlapsRunsWithoutDump(t *testing.T) {
 
 	require.NotEmpty(t, d.deleted, "removal must run when no dump is due")
 	require.NoFileExists(t, subSeg, "the covered subset must be unlinked")
-	require.Equal(t, []string{"delete", "seed"}, d.calls)
+	require.Equal(t, []string{"delete"}, d.calls)
 }
 
 // A failed Delete makes RemoveOverlaps return before retiring anything, so SegFileNames still
@@ -189,6 +189,7 @@ func TestRemoveStateOverlapsRunsWithoutDump(t *testing.T) {
 func TestRemoveStateOverlapsStillSeedsWhenRemovalFails(t *testing.T) {
 	d := &recordingDownloader{deleteErr: errors.New("downloader unreachable")}
 	a, subSeg := overlapAntiquary(t, d)
+	a.snapgen = true
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 
@@ -207,6 +208,7 @@ func TestRemoveStateOverlapsStillSeedsWhenRemovalFails(t *testing.T) {
 func TestRemoveStateOverlapsDeletesBeforeSeeding(t *testing.T) {
 	d := &recordingDownloader{}
 	a, subSeg := overlapAntiquary(t, d)
+	a.snapgen = true
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 
@@ -241,6 +243,7 @@ func TestIncrementBeaconStateRemovesOverlapsWithSnapgenOff(t *testing.T) {
 
 	require.NotEmpty(t, d.deleted, "removal must run from IncrementBeaconState with snapgen off")
 	require.NoFileExists(t, subSeg, "the covered subset must be unlinked")
+	require.Empty(t, d.seeded)
 }
 
 func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *testing.T) {
@@ -248,7 +251,7 @@ func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *tes
 	subTorrent := subSeg + ".torrent"
 	require.NoError(t, os.WriteFile(subTorrent, []byte("x"), 0o644))
 
-	a := &Antiquary{stateSn: stateSn, logger: log.New(), dirs: dirs}
+	a := &Antiquary{stateSn: stateSn, logger: log.New(), dirs: dirs, snapgen: true}
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 

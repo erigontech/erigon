@@ -206,7 +206,11 @@ func stateAntiquaryWithFailingSeeds(t *testing.T, d *rawNameDownloader, snapgen 
 	t.Helper()
 	a, dirs, to := stateMergeAntiquary(t, d, snapgen)
 	a.removeStateOverlapsAndSeed(t.Context(), 100_000)
-	require.Len(t, d.seeded, 20)
+	if snapgen {
+		require.Len(t, d.seeded, 20)
+	} else {
+		require.Empty(t, d.seeded)
+	}
 	d.seeded = nil
 	d.seedErr = errors.New("downloader unreachable")
 	return a, dirs, to
@@ -262,16 +266,24 @@ func TestStateMergeBackoffStopsGrowingAtNinePasses(t *testing.T) {
 
 func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 	d := &rawNameDownloader{}
-	a, dirs, to := stateMergeAntiquary(t, d, false)
-	inputs, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
-	require.NoError(t, err)
+	a, _, to := stateMergeAntiquary(t, d, false)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
-	require.ElementsMatch(t, inputs, d.seeded)
+	require.Empty(t, d.seeded)
 	require.Empty(t, d.deleted)
+}
+
+func mergedStateFilesToSeed(dirs datadir.Dirs, snapgen bool) []string {
+	if !snapgen {
+		return nil
+	}
+	return []string{
+		filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
+		filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
+	}
 }
 
 func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
@@ -287,10 +299,7 @@ func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
 
 			require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 10_000),
 				stateDownloaderNames(kv.BalancesDump, 100_000, 10_000)...), d.deleted)
-			want := []string{
-				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
-				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
-			}
+			want := mergedStateFilesToSeed(dirs, snapgen)
 			require.ElementsMatch(t, want, d.seeded)
 
 			a.stateSn.Close()
@@ -313,16 +322,13 @@ func TestIncrementBeaconStateRetriesFailedSeeds(t *testing.T) {
 				a, dirs, to := stateAntiquaryWithFailingSeeds(t, d, snapgen)
 				require.NoError(t, os.CopyFS(dirs.SnapCaplin, os.DirFS(donor.SnapCaplin)))
 				require.NoError(t, a.IncrementBeaconState(t.Context(), to))
-				want := []string{
-					filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
-					filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
-				}
+				want := mergedStateFilesToSeed(dirs, snapgen)
 				require.ElementsMatch(t, want, d.seeded)
 				require.NotEmpty(t, d.deleted)
 				for _, name := range d.deleted {
 					require.NoFileExists(t, filepath.Join(dirs.Snap, name))
 				}
-				created, err := downloader.BuildTorrentIfNeed(t.Context(), "caplin/"+filepath.Base(want[0]), dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+				created, err := downloader.BuildTorrentIfNeed(t.Context(), "caplin/v1.1-000000-000100-BlockRoot.seg", dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
 				require.NoError(t, err)
 				require.True(t, created)
 				d.seeded, d.deleted, d.seedErr = nil, nil, nil
