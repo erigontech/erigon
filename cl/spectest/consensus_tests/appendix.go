@@ -156,9 +156,9 @@ func init() {
 		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
 		WithFn("gossip_proposer_preferences", serviceGossipHandler).
 		WithFn("gossip_voluntary_exit", serviceGossipHandler).
-		WithFn("gossip_attester_slashing", gossipAttesterSlashingHandler).
+		WithFn("gossip_attester_slashing", serviceGossipHandler).
 		WithFn("gossip_bls_to_execution_change", gossipBLSToExecutionChangeHandler).
-		WithFn("gossip_proposer_slashing", gossipProposerSlashingHandler).
+		WithFn("gossip_proposer_slashing", serviceGossipHandler).
 		WithFn("gossip_sync_committee_message", gossipSyncCommitteeMessageHandler).
 		WithFn("gossip_sync_committee_contribution_and_proof", gossipSyncContributionHandler)
 
