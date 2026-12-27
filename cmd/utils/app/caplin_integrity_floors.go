@@ -36,10 +36,9 @@ type caplinIntegrityFloors struct {
 }
 
 func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig, currentSlot, blobsFromSlot uint64) caplinIntegrityFloors {
-	blobFloor := beaconCfg.BlobBackfillFloor(currentSlot, retention.Sidecars)
 	floors := caplinIntegrityFloors{
 		statesFromZero: retention.States,
-		blobs:          max(blobsFromSlot, blobFloor),
+		blobs:          max(blobsFromSlot, beaconCfg.BlobBackfillFloor(currentSlot, retention.Sidecars)),
 		blobArchive:    retention.Sidecars.Archive,
 	}
 	if !retention.Blocks {
