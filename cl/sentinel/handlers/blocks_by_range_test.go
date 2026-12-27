@@ -369,6 +369,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "beyond the last slot key", start: 1 << 40, count: 10},
 		{name: "zero count below the first held block", start: 90, count: 0},
 		{name: "no body in the range", missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
+		{name: "no body for a block with a held parent", missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
 		{name: "no body for the first block", missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
 		{name: "no body after the first block", missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
 	} {
