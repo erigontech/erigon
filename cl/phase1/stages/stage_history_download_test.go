@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -500,6 +501,8 @@ func (e envelopeHistoryEngine) GetPayloadBodiesByHash(context.Context, []common.
 
 func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 	stored := common.Bytes96{1}
+	signer, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
 	unknownBuilder := func(st *state.CachingBeaconState, _ *cltypes.SignedBeaconBlock) {
 		st.SetBuilders(solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ()))
 	}
@@ -536,6 +539,7 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 			blockRoot, err := block.Block.HashSSZ()
 			require.NoError(t, err)
 			envelope.Message.BeaconBlockRoot = blockRoot
+			signAnchorEnvelope(t, anchorState, signer, envelope, bid.Slot)
 
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			if test.stored != nil {
@@ -584,6 +588,9 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 				return err
 			}))
 			require.NotNil(t, prepared, "the envelope cannot be served")
+			if test.mutate == nil {
+				require.NoError(t, verifyAnchorEnvelopeSignature(cfg, anchorState, envelope, bid.Slot))
+			}
 			served, err := rebuilder.Rebuild(t.Context(), prepared)
 			require.NoError(t, err)
 			require.NotNil(t, served)
