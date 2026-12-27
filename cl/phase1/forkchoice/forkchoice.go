@@ -1428,6 +1428,14 @@ type retainedBlockGuard interface {
 	IsBlockRetained(common.Hash) bool
 }
 
+func (f *ForkChoiceStore) withRetainedBlock(root common.Hash, fn func()) {
+	if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
+		guard.WithRetainedBlock(root, func(func(common.Hash) bool) { fn() })
+		return
+	}
+	fn()
+}
+
 func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,
@@ -1520,11 +1528,7 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 	case execution_client.PayloadStatusNotValidated:
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
-		if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
-			guard.WithRetainedBlock(root, func(func(common.Hash) bool) { f.forkGraph.MarkPayloadAccepted(root, true) })
-		} else {
-			f.forkGraph.MarkPayloadAccepted(root, true)
-		}
+		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
 	}
 	f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 }
@@ -1639,10 +1643,8 @@ func (f *ForkChoiceStore) invalidateRootLocked(root common.Hash, isRetained func
 		if isRetained(root) {
 			invalidate()
 		}
-	} else if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
-		guard.WithRetainedBlock(root, func(func(common.Hash) bool) { invalidate() })
 	} else {
-		invalidate()
+		f.withRetainedBlock(root, invalidate)
 	}
 }
 
@@ -2047,11 +2049,7 @@ func (f *ForkChoiceStore) RequeuePendingELPayload(p PendingELPayload) {
 	if !ok {
 		return
 	}
-	if guard, guarded := f.forkGraph.(retainedBlockGuard); guarded {
-		guard.WithRetainedBlock(root, func(func(common.Hash) bool) { f.addPendingELPayload(p.Block, p.Envelope) })
-		return
-	}
-	f.addPendingELPayload(p.Block, p.Envelope)
+	f.withRetainedBlock(root, func() { f.addPendingELPayload(p.Block, p.Envelope) })
 }
 
 // DrainPendingELPayloads returns and clears all queued EL payloads.

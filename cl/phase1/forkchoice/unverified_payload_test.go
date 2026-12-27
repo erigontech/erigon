@@ -259,6 +259,32 @@ func TestValidHeadKeepsExecutionHashesCached(t *testing.T) {
 	require.Equal(t, headHash, store.GetEth1Hash(roots[3]))
 }
 
+func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	blocks = blocks[:40]
+	verifiedRoots := importUnverifiedBlocks(t, store, blocks[:1])
+	store.OnHeadPayloadValidated(verifiedRoots[0], blocks[0].Block.Body.ExecutionPayload.BlockHash)
+	roots := importUnverifiedBlocks(t, store, blocks[1:])
+	head := roots[len(roots)-1]
+	headState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
+
+	store.mu.Lock()
+	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: head})
+	store.mu.Unlock()
+	store.drainQueuedWork()
+
+	_, retained := store.forkGraph.GetHeader(roots[0])
+	require.False(t, retained)
+	requireOptimistic(t, store, true, roots...)
+	requireOptimistic(t, store, false, verifiedRoots[0], store.AnchorRoot())
+
+	store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
+	requireOptimistic(t, store, false, roots...)
+}
+
 func TestFinalizedEventReportsUnverifiedBlock(t *testing.T) {
 	for _, verified := range []bool{false, true} {
 		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {

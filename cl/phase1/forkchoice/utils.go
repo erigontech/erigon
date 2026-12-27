@@ -227,6 +227,9 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 				break
 			}
 			ancestors[root], lowestSlot = struct{}{}, header.Slot
+			if f.hasUnverifiedInlinePayload(root) {
+				f.unverifiedFinalized.Store(root, struct{}{})
+			}
 			root = header.ParentRoot
 		}
 		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
