@@ -477,6 +477,7 @@ func (f *slowLinkFixture) takeAllSlots(t *testing.T) *semaphore.Weighted {
 	require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
 	running, _ := rl.startRequest(t.Context(), peerID, time.Now())
 	require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+	require.False(t, running.TryAcquire(1), "no slot must be left")
 	return running
 }
 
