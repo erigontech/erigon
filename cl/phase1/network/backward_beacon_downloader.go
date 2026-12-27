@@ -1206,7 +1206,13 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err != nil {
 			return err
 		}
-		if slot == nil || *slot == 0 {
+		if slot == nil {
+			break
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
+			return err
+		}
+		if *slot == 0 {
 			break
 		}
 
@@ -1254,11 +1260,6 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 			prevBatchTopBlock = skippedBlock
 		} else {
 			prevBatchTopBlock = nil
-		}
-
-		// Clean up non-canonical slots
-		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, expectedRoot, *slot); err != nil {
-			return err
 		}
 	}
 
