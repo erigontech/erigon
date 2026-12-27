@@ -487,7 +487,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAddress(addr, state.Version{TxIndex: 0}, &created, true)
 
 	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
-	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader())
+	writes, err := applyDeferredCredits(credits, nil, state.Version{TxIndex: 1}, vm, newMapStateReader())
 	require.NoError(t, err)
 	balance, ok := writes.GetBalance(addr)
 	require.True(t, ok)
@@ -496,4 +496,47 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	before, err := state.NewVersionedStateReader(0, state.ReadSet{}, vm, newMapStateReader()).ReadAccountData(addr)
 	require.NoError(t, err)
 	require.Nil(t, before, "a view before the creating tx must not see the account")
+}
+
+func balanceDebitFixture(t *testing.T, n int, balance uint64) *blockreplay.Fixture {
+	t.Helper()
+	fx := counterChainFixture(t, n)
+	orig, err := fx.Block()
+	require.NoError(t, err)
+	sink := common.HexToAddress("0x5111c")
+	code := program.New().Push0().Push0().Push0().Push0().Push(1).Push(sink).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP).Bytes()
+	account := fx.Accounts[counterAddr]
+	sinkAccount := account
+	sinkAccount.CodeHash = crypto.Keccak256Hash([]byte{0x00})
+	fx.Accounts[sink] = sinkAccount
+	fx.Code[sink] = []byte{0x00}
+	account.CodeHash = crypto.Keccak256Hash(code)
+	account.Balance = uint256.NewInt(balance).Bytes32()
+	fx.Accounts[counterAddr] = account
+	fx.Code[counterAddr] = code
+	txs := make([]types.Transaction, n)
+	for i, old := range orig.Transactions() {
+		prev := old.(*types.LegacyTx)
+		tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &counterAddr, GasLimit: prev.GasLimit, V: prev.V, R: prev.R, S: prev.S}, GasPrice: prev.GasPrice}
+		tx.SetSender(accounts.InternAddress(fx.Senders[i]))
+		txs[i] = tx
+	}
+	rewriteFixtureBlock(t, fx, orig, txs, nil, func(i int) uint64 { return uint64(i+1) * 30318 })
+	return fx
+}
+
+func TestParallelBalanceDeltaDebits(t *testing.T) {
+	const txs = 20
+	fx := balanceDebitFixture(t, txs, 100)
+	c := countPool(t)
+	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 - txs)))
+	require.NoError(t, err)
+	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
+
+func TestParallelBalanceDeltaDebitsRunOut(t *testing.T) {
+	const txs = 20
+	fx := balanceDebitFixture(t, txs, 7)
+	err := runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, uint256.Int{}))
+	require.NoError(t, err)
 }

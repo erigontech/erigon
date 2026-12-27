@@ -2301,23 +2301,37 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
-// applyDeferredCredits returns the published balance writes for a deferred-credit
-// batch. A nil write set means a recipient is absent before this tx, so the caller
-// must re-run the tx without deferral.
-func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
+// applyDeferredCredits returns the published balance writes for a batch of deferred
+// credits and debits. A nil write set means an account is absent before this tx or
+// holds less than its debit, so the caller must re-run the tx without deferral.
+func applyDeferredCredits(credits, debits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
 	writes := &state.WriteSet{}
 	reader := vm.ApplyView(version.TxIndex, stateReader)
-	for addr, amount := range credits {
+	apply := func(addr accounts.Address) (bool, error) {
 		acc, err := reader.ReadAccountData(addr)
-		if err != nil {
+		if err != nil || acc == nil {
+			return false, err
+		}
+		credit, debit := credits[addr], debits[addr]
+		balance, overflow := u256.AddOverflow(acc.Balance, credit)
+		if overflow || balance.Lt(&debit) {
+			return false, nil
+		}
+		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: u256.Sub(balance, debit)})
+		return true, nil
+	}
+	for addr := range credits {
+		if ok, err := apply(addr); err != nil || !ok {
 			return nil, err
 		}
-		if acc == nil {
-			return nil, nil
+	}
+	for addr := range debits {
+		if _, credited := credits[addr]; credited {
+			continue
 		}
-		balance := acc.Balance
-		balance.Add(&balance, &amount)
-		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
+		if ok, err := apply(addr); err != nil || !ok {
+			return nil, err
+		}
 	}
 	return writes, nil
 }
@@ -2840,8 +2854,8 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
 			var preFeeWrites *state.WriteSet
 			var err error
-			if len(txResult.DeferredCredits) > 0 {
-				preFeeWrites, err = applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
+			if len(txResult.DeferredCredits) > 0 || len(txResult.DeferredDebits) > 0 {
+				preFeeWrites, err = applyDeferredCredits(txResult.DeferredCredits, txResult.DeferredDebits, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
@@ -2887,6 +2901,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				return nil, err
 			}
 			txResult.DeferredCredits = nil
+			txResult.DeferredDebits = nil
 			if !tipWrites.IsEmpty() {
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
