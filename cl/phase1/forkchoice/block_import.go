@@ -153,6 +153,11 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	// update_proposer_boost_root: only a timely block gets the boost, and a timely block's call time is in its
 	// slot. While the store time is still in that slot, admission has already run the slot start.
 	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, block.Slot)
+	if blockVersion >= clparams.IzarVersion && f.ProposerBoostRoot() == blockRoot {
+		if err := f.keepBoostParentCommittee(block, postState); err != nil {
+			return false, err
+		}
+	}
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
 	if blockVersion >= clparams.GloasVersion {

@@ -1253,7 +1253,7 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 type izarWeakHeadFixture struct {
 	store                                     *ForkChoiceStore
 	justifiedState                            *checkpointState
-	head, sibling, boosted                    common.Hash
+	head, boosted, sibling, siblingChild      common.Hash
 	headSlotCommittee, justifiedSlotCommittee []uint32
 }
 
@@ -1261,7 +1261,7 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 	t.Helper()
 	const validators, balance = 16, uint64(32e9)
 	cfg := newOrbitIzarConfig(1)
-	cfg.SlotsPerEpoch = 4
+	cfg.SlotsPerEpoch, cfg.TargetCommitteeSize = 4, 2
 	anchorState := state.New(cfg)
 	anchorState.SetVersion(clparams.HezeVersion)
 	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
@@ -1270,6 +1270,9 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
 		v.SetEffectiveBalance(balance)
 		v.SetExitEpoch(cfg.FarFutureEpoch)
+		if i == 0 {
+			v.SetExitEpoch(3)
+		}
 		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
 		require.NoError(t, anchorState.AddValidator(v, balance))
 		registrations.Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i), TargetIndex: uint64(i), SweepThreshold: 8192})
@@ -1332,7 +1335,7 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 		require.NoError(t, err)
 	}
 	fixture := &izarWeakHeadFixture{
-		store: store, head: common.Hash{0x0a}, sibling: common.Hash{0x0b}, boosted: common.Hash{0x0c},
+		store: store, head: common.Hash{0x0a}, boosted: common.Hash{0x0b}, sibling: common.Hash{0x0c}, siblingChild: common.Hash{0x0d},
 		headSlotCommittee:      slotCommittee(stateAt(headSlot), headSlot),
 		justifiedSlotCommittee: slotCommittee(anchorState, cfg.SlotsPerEpoch+headSlot%cfg.SlotsPerEpoch),
 	}
@@ -1345,7 +1348,7 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 	}}, []uint64{uint64(voter)})
 	store.OnTick(slotStartTimeMs(store, headSlot+1) + 1)
 	importBlock(fixture.boosted, fixture.head, fixture.head, headSlot+1)
-	importBlock(common.Hash{0x0d}, anchorRoot, fixture.boosted, headSlot+1)
+	importBlock(fixture.siblingChild, fixture.sibling, fixture.boosted, headSlot+1)
 	require.Equal(t, fixture.boosted, store.ProposerBoostRoot())
 	fixture.justifiedState, err = store.getCheckpointState(justified)
 	require.NoError(t, err)
@@ -1354,7 +1357,7 @@ func newIzarWeakHeadFixture(t *testing.T, headSlot uint64) *izarWeakHeadFixture 
 
 func (x *izarWeakHeadFixture) equivocatorOnlyIn(t *testing.T, committee, other []uint32) uint64 {
 	t.Helper()
-	for _, index := range committee {
+	for _, index := range slices.Backward(committee) {
 		if index != x.headSlotCommittee[0] && !slices.Contains(other, index) {
 			return uint64(index)
 		}
@@ -1383,9 +1386,16 @@ func TestIzarProposerBoostUsesTheHeadStateCommittee(t *testing.T) {
 			x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
 			head, _, err := x.store.GetHead(nil)
 			require.NoError(t, err)
-			require.Equal(t, x.sibling, head, "the head is weak and its proposer equivocated, so its child gets no boost")
+			require.Equal(t, x.siblingChild, head, "the head is weak and its proposer equivocated, so its child gets no boost")
 		})
 	}
+}
+
+func TestIzarHeadWithoutKeptCommitteeIsNotWeak(t *testing.T) {
+	x := newIzarWeakHeadFixture(t, 9)
+	x.store.setUnequivocating(x.equivocatorOnlyIn(t, x.justifiedSlotCommittee, x.headSlotCommittee))
+	require.True(t, x.store.isHeadWeakWith(x.head, x.justifiedState, noAttestations))
+	require.False(t, x.store.isHeadWeakWith(x.siblingChild, x.justifiedState, noAttestations))
 }
 
 // runSlotStart runs the slot-start work of currentSlot without advancing the time.

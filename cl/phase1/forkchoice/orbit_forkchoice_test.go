@@ -234,6 +234,7 @@ func TestOrbitCoreOnlyForkChoiceWeights(t *testing.T) {
 	store.setUnequivocating(2)
 	store.setLatestMessage(0, LatestMessage{})
 	zeroWeight := func(common.Hash) uint64 { return 0 }
+	store.boostParentRoot, store.boostParentCommittee = forkA, []uint32{2}
 	require.True(t, store.isHeadWeakWith(forkA, cs, zeroWeight), "equivocating orbit validator must not count in is_head_weak")
 }
 

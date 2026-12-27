@@ -21,6 +21,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
@@ -134,6 +135,20 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoo
 		return
 	}
 	f.proposerBoostRoot.Store(blockRoot)
+}
+
+func (f *ForkChoiceStore) keepBoostParentCommittee(block *cltypes.BeaconBlock, postState *state.CachingBeaconState) error {
+	parent, ok := f.forkGraph.GetHeader(block.ParentRoot)
+	if !ok || parent.Slot+1 != block.Slot {
+		return nil
+	}
+	indices := postState.GetActiveValidatorsIndices(f.computeEpochAtSlot(parent.Slot))
+	committee, err := postState.ComputeCommittee(indices, parent.Slot, f.computeSlotsSinceEpochStart(parent.Slot), f.beaconCfg.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	f.boostParentRoot, f.boostParentCommittee = block.ParentRoot, committee
+	return nil
 }
 
 // shouldApplyProposerBoostGloas implements the GLOAS spec's should_apply_proposer_boost logic.
@@ -272,9 +287,7 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 		return weight < reorgThreshold
 	}
 
-	committeeState := f.headEpochCommitteeState(root, headSlot, justifiedState)
-	for ci := range committeeState.committeeCount(uint64(len(committeeState.shuffledSet))) {
-		committee, _ := committeeState.beaconCommittee(headSlot, ci)
+	addEquivocators := func(committee []uint32) {
 		for _, validatorIndex := range committee {
 			if !f.isUnequivocating(uint64(validatorIndex)) {
 				continue
@@ -285,6 +298,18 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 			}
 		}
 	}
+	if headBlock.Version() >= clparams.IzarVersion {
+		if f.boostParentRoot != root {
+			return false
+		}
+		addEquivocators(f.boostParentCommittee)
+		return weight < reorgThreshold
+	}
+	committeeState := f.headEpochCommitteeState(root, headSlot, justifiedState)
+	for ci := range committeeState.committeeCount(uint64(len(committeeState.shuffledSet))) {
+		committee, _ := committeeState.beaconCommittee(headSlot, ci)
+		addEquivocators(committee)
+	}
 
 	return weight < reorgThreshold
 }
@@ -293,12 +318,10 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 func (f *ForkChoiceStore) headEpochCommitteeState(root common.Hash, headSlot uint64, justifiedState *checkpointState) *checkpointState {
 	headEpoch := f.computeEpochAtSlot(headSlot)
 	boundary := f.getAncestor(f.getNodeForRoot(root), f.computeStartSlotAtEpoch(headEpoch))
-	if f.beaconCfg.GetCurrentStateVersion(headEpoch) < clparams.IzarVersion {
-		if shuffled, _, ok := caches.GetShuffledIndicies(f.beaconCfg, headEpoch, func(slot uint64) (common.Hash, common.Hash, bool) {
-			return f.getAncestor(boundary, slot).Root, common.Hash{}, true
-		}); ok {
-			return &checkpointState{beaconConfig: f.beaconCfg, shuffledSet: shuffled}
-		}
+	if shuffled, _, ok := caches.GetShuffledIndicies(f.beaconCfg, headEpoch, func(slot uint64) (common.Hash, common.Hash, bool) {
+		return f.getAncestor(boundary, slot).Root, common.Hash{}, true
+	}); ok {
+		return &checkpointState{beaconConfig: f.beaconCfg, shuffledSet: shuffled}
 	}
 	if cached, ok := f.checkpointStates.Load(solid.Checkpoint{Epoch: headEpoch, Root: boundary.Root}); ok {
 		return cached.(*checkpointState)
