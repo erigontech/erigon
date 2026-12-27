@@ -399,7 +399,8 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	for _, envelope := range f.envelopes {
-		envelope.EncodingSizeSSZ()
+		_, err := envelope.EncodeSSZ(nil)
+		require.NoError(t, err)
 	}
 	db := f.handlers.indiciesDB
 	for _, tc := range []struct {
