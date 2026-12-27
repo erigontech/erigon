@@ -387,6 +387,11 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		p.lock.Unlock()
 		return frameValidationResult{}, errFrameStateChanged
 	}
+	// A variant may have been pooled while this one waited.
+	if p.frameVariantPooled(txn) {
+		p.lock.Unlock()
+		return frameValidationResult{reason: txpoolcfg.DuplicateHash}, nil
+	}
 	rejection, rejected := p.frameRejections.Get(hash)
 	rejected = rejected && rejection.applies(p, generation)
 	p.lock.Unlock()
