@@ -31,6 +31,20 @@ var (
 	BlindedSubmissionSuccess = blindedSubmissions.WithLabelValues("success")
 	BlindedSubmissionError   = blindedSubmissions.WithLabelValues("error")
 
+	// Head age is relative to the selected beacon slot, including repeated selections.
+	// The execution payload may belong to a different slot from Gloas onwards.
+	ForkChoiceSelectedHeadAge = metrics.NewHistogram("caplin_forkchoice_selected_head_age_seconds", []float64{0.5, 1, 2, 4, 8, 12, 24})
+	forkChoiceBuckets         = []float64{0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 12}
+	ForkChoiceDispatchDelay   = metrics.NewHistogram("caplin_forkchoice_dispatch_delay_seconds", forkChoiceBuckets)
+	ForkChoiceUpdateDuration  = metrics.NewHistogram("caplin_forkchoice_update_duration_seconds", forkChoiceBuckets)
+	forkChoiceUpdates         = metrics.GetOrCreateCounterVec("caplin_forkchoice_updates_total", []string{"result"}, "Head fork choice update calls from the Caplin fork choice stage.")
+	ForkChoiceValid           = forkChoiceUpdates.WithLabelValues("valid")
+	ForkChoiceUnconfirmed     = forkChoiceUpdates.WithLabelValues("unconfirmed")
+	ForkChoiceBusy            = forkChoiceUpdates.WithLabelValues("busy")
+	ForkChoiceTimeout         = forkChoiceUpdates.WithLabelValues("timeout")
+	ForkChoiceSyncing         = forkChoiceUpdates.WithLabelValues("syncing")
+	ForkChoiceError           = forkChoiceUpdates.WithLabelValues("error")
+
 	// Block processing metrics
 	fullBlockProcessingTime        = metrics.GetOrCreateGauge("full_block_processing_time")
 	attestationBlockProcessingTime = metrics.GetOrCreateGauge("attestation_block_processing_time")
