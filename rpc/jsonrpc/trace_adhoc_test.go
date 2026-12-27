@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/execution/vm/runtime"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
@@ -2654,29 +2655,41 @@ func TestTraceCallPopulatesTraceWhenRequested(t *testing.T) {
 // The gas of a root and of a nested frame is the gas the frame received, however large.
 func TestTraceCallActionGasAbove500M(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	api := newTraceApiForTest(m)
 	latest := rpc.LatestBlockNumber
-	forwarder := common.HexToAddress("0xcafe")
-	// CALL(GAS, 0xbeef, 0, 0, 0, 0, 0)
-	code := hexutil.Bytes(hexutil.MustDecode("0x6000600060006000600061beef5af100"))
-	overrides := ethapi.StateOverrides{accounts.InternAddress(forwarder): {Code: &code}}
+	contract := common.HexToAddress("0xcafe")
+	call := program.New().Call(nil, 0xbeef, 0, 0, 0, 0, 0).Bytes()
+	create := program.New().Push(0).Op(vm.DUP1, vm.DUP1, vm.CREATE).Bytes()
 
 	for name, tc := range map[string]struct {
-		gas  *hexutil.Uint64
-		want uint64
+		gasCap uint64
+		gas    *hexutil.Uint64
+		code   hexutil.Bytes
+		want   uint64
 	}{
-		"supplied":              {gas: new(hexutil.Uint64(600_000_000)), want: 600_000_000 - params.TxGas},
-		"omitted without a cap": {want: 1<<63 - 1 - params.TxGas},
+		"supplied":              {gas: new(hexutil.Uint64(600_000_000)), code: call, want: 600_000_000 - params.TxGas},
+		"omitted without a cap": {code: call, want: 1<<63 - 1 - params.TxGas},
+		"omitted with a cap":    {gasCap: 700_000_000, code: call, want: 700_000_000 - params.TxGas},
+		"contract creation":     {gas: new(hexutil.Uint64(600_000_000)), code: create, want: 600_000_000 - params.TxGas},
 	} {
 		t.Run(name, func(t *testing.T) {
-			result, err := api.Call(t.Context(), TraceCallParam{To: &forwarder, Gas: tc.gas}, []string{TraceTypeTrace},
+			api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: tc.gasCap})
+			overrides := ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &tc.code}}
+			result, err := api.Call(t.Context(), TraceCallParam{To: &contract, Gas: tc.gas}, []string{TraceTypeTrace},
 				&rpc.BlockNumberOrHash{BlockNumber: &latest}, &TraceCallConfig{StateOverrides: &overrides}, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Trace, 2)
 			root := uint256.Int(result.Trace[0].Action.(*CallTraceAction).Gas)
 			require.Equal(t, tc.want, root.Uint64())
-			nested := uint256.Int(result.Trace[1].Action.(*CallTraceAction).Gas)
-			require.Less(t, nested.Uint64(), root.Uint64())
+
+			var nested uint256.Int
+			switch action := result.Trace[1].Action.(type) {
+			case *CallTraceAction:
+				nested = uint256.Int(action.Gas)
+			case *CreateTraceAction:
+				nested = uint256.Int(action.Gas)
+			}
+			// A nested frame gets at most 63/64 of the gas left, so this also rules out the gas the CALL asks for.
+			require.LessOrEqual(t, nested.Uint64(), root.Uint64()-root.Uint64()/64)
 			require.Greater(t, nested.Uint64(), root.Uint64()/64*62)
 		})
 	}
