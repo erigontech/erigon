@@ -24,6 +24,14 @@ fi
 
 # Disabled tests for Ethereum mainnet
 DISABLED_TEST_LIST=(
+   # The reference system runs geth > v1.17.11, which has changes that Erigon has only on main.
+   # Re-enable a test if its change is backported to this branch.
+   debug_traceBlockByNumber/test_24.json # struct log refund before the step (#27534)
+   debug_traceCall/test_41.json # default gas cap of 200M (#27707)
+   debug_traceCall/test_42.json # default gas cap of 200M (#27707)
+   debug_traceCall/test_43.json # default gas cap of 200M (#27707)
+   eth_blobBaseFee/test_01.json # blob base fee of the next block (#27930)
+   eth_simulateV1 # default gas cap of 200M (#27707), EIP-7825 gas cap with validation (#27444)
    debug_traceBlockByNumber/test_30.json # huge JSON response => slow diff
    debug_traceCallMany
    erigon_
