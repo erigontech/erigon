@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"errors"
+	"math"
 
 	"github.com/libp2p/go-libp2p/core/network"
 
@@ -113,36 +114,37 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return nil
 	}
 	if !blockNotHeld {
-		head, headSlot, err := c.forkChoiceReader.GetHeadNode()
-		if err != nil || headSlot < nextSlot {
+		if empty, err := c.rangeIsEmpty(tx, nextSlot, endSlot); err != nil || empty {
 			return err
-		}
-		indexedHead, err := beacon_indicies.ReadCanonicalBlockRoot(tx, headSlot)
-		if err != nil {
-			return err
-		}
-		var firstSlot uint64
-		var firstRoot common.Hash
-		if err := beacon_indicies.RangeBlockRoots(tx, nextSlot, headSlot, func(slot uint64, root common.Hash) bool {
-			firstSlot, firstRoot = slot, root
-			return false
-		}); err != nil {
-			return err
-		}
-		if firstSlot >= endSlot && (indexedHead == head.Root || c.forkChoiceReader.Ancestor(head.Root, firstSlot).Root == firstRoot) {
-			parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
-			if err != nil {
-				return err
-			}
-			if linked, err := c.parentIsBefore(tx, parentRoot, nextSlot); err != nil || linked {
-				return err
-			}
 		}
 	}
 	if err := c.renewChunkWriteDeadline(s, start); err != nil {
 		return err
 	}
 	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+}
+
+func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (bool, error) {
+	head, _, err := c.forkChoiceReader.GetHeadNode()
+	if err != nil {
+		return false, err
+	}
+	if last, ok := c.forkChoiceReader.GetHeader(c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root); ok {
+		return last.Slot < startSlot, nil
+	}
+	var followingSlot uint64
+	var followingRoot common.Hash
+	if err := beacon_indicies.RangeBlockRoots(tx, startSlot, math.MaxUint32, func(slot uint64, root common.Hash) bool {
+		followingSlot, followingRoot = slot, root
+		return false
+	}); err != nil || followingSlot < endSlot {
+		return false, err
+	}
+	parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, followingRoot)
+	if err != nil {
+		return false, err
+	}
+	return c.parentIsBefore(tx, parentRoot, startSlot)
 }
 
 func (c *ConsensusHandlers) parentIsBefore(tx kv.Tx, parentRoot common.Hash, slot uint64) (bool, error) {
