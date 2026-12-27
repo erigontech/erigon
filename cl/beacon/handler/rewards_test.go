@@ -271,6 +271,26 @@ func TestGetBlockRewards(t *testing.T) {
 	}
 }
 
+func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, pre, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	readWithoutExecutionBodies(t, h, db, pre)
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	for _, blockID := range []string{common.Hash(canonicalRoot).Hex(), fmt.Sprint(post.Slot()), "finalized"} {
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+blockID)
+		require.Equal(t, http.StatusOK, status, "block %s: %s", blockID, body)
+		require.Contains(t, body, `"finalized":true`)
+	}
+
+	sideRoot, err := writeNoncanonicalHeader(t, db, post.Slot()).HashSSZ()
+	require.NoError(t, err)
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+	require.Equal(t, http.StatusNotFound, status, body)
+	require.Contains(t, body, "non-canonical finalized block not found")
+}
+
 func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	block := blocks[len(blocks)-1].Block
