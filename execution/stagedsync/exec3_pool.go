@@ -294,6 +294,11 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be, tv := pt.be, pt.tv
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
+	if result.DebitShort && !result.Operational {
+		be.noDeferredCredits[tv.Index].Store(true)
+		p.pe.reruns[rerunError].Add(1)
+		return pt.rerunAfterPredecessor()
+	}
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
 		p.pe.reruns[rerunAbort].Add(1)
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))

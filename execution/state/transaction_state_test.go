@@ -2183,3 +2183,51 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
 	_, removed := writes.GetSelfDestruct(target)
 	require.True(t, removed, "tx 2 touched an account its reads saw empty")
 }
+
+func TestDeferredDebit(t *testing.T) {
+	hub := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(10)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+	start := func(t *testing.T) *TransactionState {
+		ts := NewWithVersionMap(reader, NewVersionMap(nil))
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 3)
+		ts.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+		return ts
+	}
+
+	t.Run("left to validation", func(t *testing.T) {
+		ts := start(t)
+		can, err := ts.DebitMayDefer(hub, *uint256.NewInt(4))
+		require.NoError(t, err)
+		require.True(t, can)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		require.Equal(t, *uint256.NewInt(4), ts.DeferredDebits()[hub])
+		reads := ts.Reads()
+		_, read := reads.GetBalance(hub)
+		require.False(t, read)
+		can, err = ts.DebitMayDefer(hub, *uint256.NewInt(7))
+		require.NoError(t, err)
+		require.False(t, can, "the base balance covers only 10 in total")
+	})
+
+	t.Run("reverted", func(t *testing.T) {
+		ts := start(t)
+		snap := ts.PushSnapshot()
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		ts.RevertToSnapshot(snap, nil)
+		require.Nil(t, ts.DeferredDebits())
+	})
+
+	t.Run("read after the debit", func(t *testing.T) {
+		ts := start(t)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.Equal(t, *uint256.NewInt(6), balance)
+		require.Nil(t, ts.DeferredDebits())
+		require.False(t, ts.DebitShort())
+	})
+}
