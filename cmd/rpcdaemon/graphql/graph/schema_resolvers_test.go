@@ -199,28 +199,31 @@ func TestDecodeOptionalBig(t *testing.T) {
 	}
 }
 
+// queryPendingCall runs pending.call with one field of its data set to value. A value of $v
+// is declared as a variable of type gqlType.
+func queryPendingCall(t *testing.T, field, gqlType, value, variables string) (string, *mockGraphQLAPI) {
+	t.Helper()
+	operation := "query"
+	if value == "$v" {
+		operation = "query($v:" + gqlType + ")"
+	}
+	mock := &mockGraphQLAPI{callResult: &jsonrpc.GraphQLCallResult{Status: 1}}
+	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+	srv.AddTransport(transport.POST{})
+	body, err := json.Marshal(map[string]any{
+		"query":     operation + "{pending{call(data:{" + field + ":" + value + "}){status}}}",
+		"variables": json.RawMessage(variables),
+	})
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec.Body.String(), mock
+}
+
 func TestCallDataBigIntInputForms(t *testing.T) {
 	t.Parallel()
-
-	call := func(value, variables string) (string, *mockGraphQLAPI) {
-		operation := "query"
-		if value == "$v" {
-			operation = "query($v:BigInt)"
-		}
-		mock := &mockGraphQLAPI{callResult: &jsonrpc.GraphQLCallResult{Status: 1}}
-		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
-		srv.AddTransport(transport.POST{})
-		body, err := json.Marshal(map[string]any{
-			"query":     operation + "{pending{call(data:{value:" + value + "}){status}}}",
-			"variables": json.RawMessage(variables),
-		})
-		require.NoError(t, err)
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		return rec.Body.String(), mock
-	}
 
 	const maxU256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
 	for _, tt := range []struct{ name, value, variables, want string }{
@@ -234,7 +237,7 @@ func TestCallDataBigIntInputForms(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, mock := call(tt.value, tt.variables)
+			got, mock := queryPendingCall(t, "value", "BigInt", tt.value, tt.variables)
 			require.JSONEq(t, `{"data":{"pending":{"call":{"status":"0x1"}}}}`, got)
 			require.Equal(t, tt.want, mock.callArgs.Value.String())
 		})
@@ -252,9 +255,43 @@ func TestCallDataBigIntInputForms(t *testing.T) {
 	} {
 		t.Run("rejects "+tt.value+" "+tt.variables, func(t *testing.T) {
 			t.Parallel()
-			got, mock := call(tt.value, tt.variables)
+			got, mock := queryPendingCall(t, "value", "BigInt", tt.value, tt.variables)
 			require.Contains(t, strings.ReplaceAll(got, `\"`, `"`), tt.wantErr)
 			require.Nil(t, mock.callArgs.Value)
+		})
+	}
+}
+
+func TestCallDataLongInputForms(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, gqlType, value, variables string
+		want                            uint64
+	}{
+		{"number", "Long", `21000`, `{}`, 21000},
+		{"numberVariable", "Long", `$v`, `{"v":21000}`, 21000},
+		{"maxNumberVariable", "Long", `$v`, `{"v":18446744073709551615}`, math.MaxUint64},
+		{"default", "Long=21000", `$v`, `{}`, 21000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, mock := queryPendingCall(t, "gas", tt.gqlType, tt.value, tt.variables)
+			require.JSONEq(t, `{"data":{"pending":{"call":{"status":"0x1"}}}}`, got)
+			require.Equal(t, tt.want, uint64(*mock.callArgs.Gas))
+		})
+	}
+	for _, tt := range []struct{ name, gqlType, value, variables, wantErr string }{
+		{"fractional", "Long", `100000.7`, `{}`, "type Long must be an integer, got float 100000.7"},
+		{"whole float", "Long", `7.0`, `{}`, "type Long must be an integer, got float 7"},
+		{"fractional variable", "Long", `$v`, `{"v":1.9}`, `type Long has an invalid value "1.9"`},
+		{"fractional default", "Long=1.5", `$v`, `{}`, "type Long must be an integer, got float 1.5"},
+	} {
+		t.Run("rejects "+tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, mock := queryPendingCall(t, "gas", tt.gqlType, tt.value, tt.variables)
+			require.Contains(t, strings.ReplaceAll(got, `\"`, `"`), tt.wantErr)
+			require.Nil(t, mock.callArgs.Gas)
 		})
 	}
 }
@@ -1189,6 +1226,40 @@ func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockN
 	return map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false)}, nil
 }
 
+func queryBlocks(t *testing.T, mock *countingBlocksAPI, query string) string {
+	t.Helper()
+	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+	srv.AddTransport(transport.POST{})
+	body, err := json.Marshal(map[string]string{"query": query})
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec.Body.String()
+}
+
+func TestQueryResolver_Block_Bounds(t *testing.T) {
+	for _, number := range []string{"0x8000000000000000", "9223372036854775808", "0xfffffffffffffffe", "0xffffffffffffffff"} {
+		mock := &countingBlocksAPI{}
+		body := queryBlocks(t, mock, `{block(number:"`+number+`"){number}}`)
+		require.Zero(t, mock.calls, number)
+		require.Contains(t, body, "invalid block number", number)
+	}
+	for _, number := range []string{"0x7fffffffffffffff", "9223372036854775807"} {
+		mock := &countingBlocksAPI{readLimit: 1}
+		body := queryBlocks(t, mock, `{block(number:"`+number+`"){number}}`)
+		require.JSONEq(t, `{"data":{"block":{"number":"0x7fffffffffffffff"}}}`, body)
+	}
+}
+
+func TestBlockResolver_MinerRejectsInvalidOverride(t *testing.T) {
+	mock := &countingBlocksAPI{readLimit: 1}
+	body := queryBlocks(t, mock, `{block(number:7){miner(block:"0xffffffffffffffff"){address}}}`)
+	require.Contains(t, body, "invalid block number")
+	require.Zero(t, mock.accountInfoBlockNum)
+}
+
 func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	t.Parallel()
 
@@ -1209,28 +1280,21 @@ func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &countingBlocksAPI{readLimit: tc.wantReads}
-			srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
-			srv.AddTransport(transport.POST{})
-			body, err := json.Marshal(map[string]string{"query": "{blocks(" + tc.args + "){number}}"})
-			require.NoError(t, err)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
+			body := queryBlocks(t, mock, "{blocks("+tc.args+"){number}}")
 			require.Equal(t, tc.wantLatest, mock.latestCalls)
 			require.Equal(t, tc.wantReads, mock.calls)
 			if tc.wantReads == 0 {
-				require.Contains(t, rec.Body.String(), "Invalid params")
+				require.Contains(t, body, "Invalid params")
 				return
 			}
 
-			require.NotContains(t, rec.Body.String(), "errors")
+			require.NotContains(t, body, "errors")
 			var result struct {
 				Data struct {
 					Blocks []struct{ Number string }
 				}
 			}
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+			require.NoError(t, json.Unmarshal([]byte(body), &result))
 			require.Len(t, result.Data.Blocks, tc.wantReads)
 			for i, block := range result.Data.Blocks {
 				require.Equal(t, hexutil.EncodeUint64(tc.wantFirst+uint64(i)), block.Number)

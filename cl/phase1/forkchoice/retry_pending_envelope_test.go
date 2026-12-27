@@ -47,8 +47,8 @@ type retryPendingForkGraph struct {
 	attempts *atomic.Int32
 }
 
-func (g retryPendingForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g retryPendingForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (g retryPendingForkGraph) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) {
