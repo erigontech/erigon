@@ -159,6 +159,9 @@ func (me *downloadBatch) wait(ctx context.Context) (err error) {
 			me.d.dropTorrent(t.Name())
 			return fmt.Errorf("torrent %q: %w", t.Name(), rejection)
 		case <-t.Closed():
+			if t.Complete().Bool() {
+				continue
+			}
 			// Might have been asynchronously deleted. Don't want to get stuck.
 			return cmp.Or(context.Cause(ctx), fmt.Errorf("torrent unexpectedly closed: %q", t.Name()))
 		case <-ctx.Done():
