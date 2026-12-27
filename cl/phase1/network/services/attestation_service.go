@@ -545,7 +545,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	if clVersion >= clparams.IzarVersion {
-		return s.processPQAttestation(vIndex, att, attestation, blockHeader.Slot <= slot)
+		return s.processPQAttestation(ctx, vIndex, att, attestation, blockHeader.Slot <= slot)
 	}
 
 	// [REJECT] The signature of attestation is valid.

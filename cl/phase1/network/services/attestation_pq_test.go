@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,6 +153,16 @@ func (f *pqGossipFixture) attestationServiceWith(t *testing.T, store forkchoice.
 	return service.(*attestationService), pqPool
 }
 
+type blockedAttestingIndicesRecorder struct {
+	*attestingIndicesRecorder
+	release chan struct{}
+}
+
+func (f *blockedAttestingIndicesRecorder) ProcessAttestingIndicies(attestation *solid.Attestation, indices []uint64) {
+	<-f.release
+	f.attestingIndicesRecorder.ProcessAttestingIndicies(attestation, indices)
+}
+
 type importedBlocksForkGraph struct {
 	fork_graph.ForkGraph
 	postState *state.CachingBeaconState
@@ -228,6 +240,7 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 			sig := f.sign(t, attester, f.signingRoot(t, &data, f.cfg.DomainBeaconAttester))
 			service, _ := f.attestationServiceWith(t, store)
 			service.enableFastConfirmation = tc.fastConfirmation
+			service.batchSignatureVerifier.Start()
 			subnet := uint64(0)
 
 			requireHead := func(want common.Hash) {
@@ -236,13 +249,16 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want, head)
 			}
-			if !tc.inItsSlot {
+			if tc.inItsSlot {
+				service.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-f.cfg.SecondsPerSlot-1, common.Hash{}, f.cfg)
+			} else {
 				store.OnTick(nextSlot)
 			}
 			requireHead(winsTie)
 			require.NoError(t, service.ProcessMessage(t.Context(), &subnet, &AttestationForGossip{
-				SingleAttestation: &solid.SingleAttestation{AttesterIndex: attester, Data: &data, XMSSSignature: sig[:]}, ImmediateProcess: true,
+				SingleAttestation: &solid.SingleAttestation{AttesterIndex: attester, Data: &data, XMSSSignature: sig[:]},
 			}))
+			require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
 			if tc.inItsSlot {
 				requireHead(winsTie)
 				store.OnTick(nextSlot)
@@ -292,6 +308,27 @@ func TestAttestationServicePQ(t *testing.T) {
 			require.Equal(t, tc.calls, votes.calls())
 		})
 	}
+	t.Run("relay does not wait for fork choice, a flush does", func(t *testing.T) {
+		votes := &blockedAttestingIndicesRecorder{&attestingIndicesRecorder{ForkChoiceStorageMock: f.fc}, make(chan struct{})}
+		release := sync.OnceFunc(func() { close(votes.release) })
+		defer release()
+		service, pqPool := f.attestationServiceWith(t, votes)
+		service.batchSignatureVerifier.Start()
+		zero := uint64(0)
+		att := newAttestation(f.sign(t, attester, message))
+		att.ImmediateProcess = false
+		var relayed atomic.Bool
+		go func() { relayed.Store(service.ProcessMessage(t.Context(), &zero, att) == nil) }()
+		require.Eventually(t, relayed.Load, 5*time.Second, time.Millisecond)
+		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, service.batchSignatureVerifier.FlushAttestations(ctx), context.DeadlineExceeded)
+		release()
+		require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
+		require.Equal(t, [][]uint64{{attester}}, votes.calls())
+	})
 	t.Run("vote that loses the claim does not count", func(t *testing.T) {
 		service, pqPool, votes := f.attestationService(t)
 		t.Cleanup(func() { f.fc.AncestorFn = nil })
