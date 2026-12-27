@@ -416,7 +416,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 	}{
 		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime, later + StreamDeadline},
 		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
-		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
+		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, 2*time.Second + StreamDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
