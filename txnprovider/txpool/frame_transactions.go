@@ -40,8 +40,7 @@ import (
 // frameReservation prevents pooled transactions from promising the same payer
 // balance more than once. Reservations are protected by the pool lock.
 type frameReservation struct {
-	cost       uint256.Int
-	paymasters uint64
+	cost uint256.Int
 }
 
 // Rejections without a blocker expire with state; sender-policy rejections expire when
@@ -408,7 +407,6 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	v := &protocol.FrameValidation{
 		Payer:        gointerfaces.ConvertH160toAddress(reply.Payer),
 		PayerBalance: *gointerfaces.ConvertH256ToUint256Int(reply.PayerBalance),
-		Paymaster:    reply.Paymaster,
 		Deadline:     reply.Deadline,
 	}
 	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
@@ -438,7 +436,6 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Address:     gointerfaces.ConvertH160toAddress(signer.Address),
 			CodeAllowed: signer.CodeAllowed,
 			Canonical:   signer.Canonical,
-			Paymaster:   signer.Paymaster,
 		}
 	}
 	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
@@ -496,14 +493,6 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	reserved := p.frameReservations[v.Payer]
 	if old != nil && old.Payer == v.Payer {
 		reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
-		if old.Paymaster {
-			reserved.paymasters--
-		}
-	}
-	// All coded paymasters use the non-canonical pool policy: one pending frame
-	// transaction per paymaster, even when its balance could cover more.
-	if v.Paymaster && reserved.paymasters != 0 {
-		return txpoolcfg.InvalidFrame
 	}
 	var total uint256.Int
 	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
@@ -583,9 +572,6 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Add(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
-		r.paymasters++
-	}
 	p.frameReservations[v.Payer] = r
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
@@ -598,10 +584,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	p.releaseFrameSigners(v)
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
-	if v.Paymaster {
-		r.paymasters--
-	}
-	if r.cost.IsZero() && r.paymasters == 0 {
+	if r.cost.IsZero() {
 		delete(p.frameReservations, v.Payer)
 	} else {
 		p.frameReservations[v.Payer] = r

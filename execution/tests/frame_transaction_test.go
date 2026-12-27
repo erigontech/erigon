@@ -226,36 +226,22 @@ func TestFrameValidationSignerReply(t *testing.T) {
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
 	for _, tc := range []struct {
-		name                           string
-		canonical, paymaster, rejected bool
+		name                string
+		canonical, rejected bool
 	}{
 		{name: "other digest"},
 		{name: "canonical digest", canonical: true},
-		{name: "paymaster", paymaster: true},
 		{name: "rejected signer code", rejected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.TestChainOsakaConfig.Copy()
 			cfg.AmsterdamTime, cfg.BogotaTime = common.NewUint64(0), common.NewUint64(0)
 			sender := common.HexToAddress("0x1000")
-			target, flags := sender, uint8(types.FrameApproveBoth)
 			frame := &types.FrameTransaction{
 				ChainID: *cfg.ChainID, SenderAddress: sender,
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: flags, Limits: mdgas.MdGas{Execution: 20_000}}},
+				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}},
 			}
-			alloc := types.GenesisAlloc{
-				sender: {
-					Balance: big.NewInt(1_000_000_000_000_000_000),
-					Code:    program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes(),
-				},
-			}
-			if tc.paymaster {
-				target, flags = common.HexToAddress("0x2000"), types.FrameApprovePayment
-				frame.Frames[0].Flags = types.FrameApproveExecution
-				frame.Frames = append(frame.Frames, types.Frame{
-					Mode: types.FrameVerify, Flags: flags, Target: &target, Limits: mdgas.MdGas{Execution: 20_000},
-				})
-			}
+			alloc := types.GenesisAlloc{}
 			frame.Fees.MaxFee.SetUint64(10 * common.GWei * frame.GetGasLimit())
 			digest := crypto.Keccak256Hash([]byte("other digest"))
 			if tc.canonical {
@@ -267,11 +253,11 @@ func TestFrameValidationSignerReply(t *testing.T) {
 			copy(input, digest[:])
 			input[63] = signature[64] + 27
 			copy(input[64:], signature[:64])
-			alloc[target] = types.GenesisAccount{
+			alloc[sender] = types.GenesisAccount{
 				Balance: big.NewInt(1_000_000_000_000_000_000),
 				Code: program.New().Mstore(input, 0).
 					StaticCall(uint256.NewInt(6_100), common.HexToAddress("0x01"), 0, 128, 128, 32).Op(vm.POP).
-					Push(flags).Push0().Push0().Op(vm.APPROVE).Bytes(),
+					Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(),
 			}
 			if tc.rejected {
 				alloc[owner] = types.GenesisAccount{Code: []byte{byte(vm.STOP)}}
@@ -288,7 +274,6 @@ func TestFrameValidationSignerReply(t *testing.T) {
 				Address:     gointerfaces.ConvertAddressToH160(owner),
 				CodeAllowed: !tc.rejected,
 				Canonical:   tc.canonical,
-				Paymaster:   tc.paymaster,
 			}}, reply.Signers)
 		})
 	}

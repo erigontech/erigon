@@ -19,6 +19,7 @@ package txpool
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -61,7 +62,6 @@ type frameValidationBackend struct {
 	remoteproto.ETHBACKENDClient
 	payer          common.Address
 	balance        uint64
-	paymaster      bool
 	valid          bool
 	err            error
 	calls          []common.Hash
@@ -98,12 +98,23 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		Valid:          b.valid,
 		Payer:          gointerfaces.ConvertAddressToH160(b.payer),
 		PayerBalance:   gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
-		Paymaster:      b.paymaster,
 		Deadline:       expiry,
 		Dependencies:   dependencies,
 		CreationNonces: b.creationNonces,
 		Signers:        b.signers,
 	}, nil
+}
+
+// frameTestProof returns a PROOF frame that the secp256k1 protocol verifier accepts.
+func frameTestProof(t *testing.T, key *ecdsa.PrivateKey) types.Frame {
+	t.Helper()
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	msg := common.Hash{1}
+	claimKey := common.BytesToHash(signer[:])
+	sig, err := crypto.Sign(msg[:], key)
+	require.NoError(t, err)
+	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
+	return types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], msg[:]).ProofFrame(witness, 7000)
 }
 
 func framePoolSlot(t *testing.T, sender common.Address, tip, feePerGas uint64) *TxnSlot {
@@ -299,17 +310,10 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	signer := crypto.PubkeyToAddress(key.PublicKey)
-	msg := common.Hash{1}
-	claimKey := common.BytesToHash(signer[:])
-	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], msg[:])
-	sig, err := crypto.Sign(msg[:], key)
-	require.NoError(t, err)
-	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
 	frame := framePoolTransaction(sender, 0, 1, 2)
 	proofs := make([]types.Frame, 15)
 	for i := range proofs {
-		proofs[i] = claim.ProofFrame(witness, 7000)
+		proofs[i] = frameTestProof(t, key)
 	}
 	frame.Frames = slices.Concat(proofs, frame.Frames)
 	require.NoError(t, frame.Validate())
@@ -660,8 +664,7 @@ func TestFramePoolRevalidationRefreshesSenderNonceChain(t *testing.T) {
 				ChainID: *uint256.NewInt(1), SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, deadline), Limits: mdgas.MdGas{Execution: 5_000}},
-					{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 100}},
-					{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Limits: mdgas.MdGas{Execution: 100}},
+					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
 				},
 				Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
 			}
@@ -2801,8 +2804,6 @@ func TestFramePoolRevalidationQueuesNonceSuccessor(t *testing.T) {
 			}
 			if funding == "sponsor" {
 				backend.payer = common.Address{2}
-				frameTx.Frames[0].Flags = types.FrameApproveExecution
-				frameTx.Frames = append(frameTx.Frames, types.Frame{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &backend.payer, Limits: mdgas.MdGas{Execution: 100}})
 			}
 			frameTx.Fees.MaxFee.SetUint64(2 * frameTx.GetGasLimit())
 			frame := &TxnSlot{Txn: frameTx}
@@ -3170,9 +3171,9 @@ func TestFramePoolExpiry(t *testing.T) {
 					Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
 				}
 				if tc.withProof {
-					claimKey, claimMsg := common.Hash{1}, common.Hash{}
-					proof := types.NewFrameClaim(common.Address{9}, claimKey[:], claimMsg[:]).ProofFrame(nil, 5000)
-					tx.Frames = append([]types.Frame{proof}, tx.Frames...)
+					key, err := crypto.GenerateKey()
+					require.NoError(t, err)
+					tx.Frames = append([]types.Frame{frameTestProof(t, key)}, tx.Frames...)
 				}
 				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 				var encoded bytes.Buffer
@@ -3310,24 +3311,6 @@ func TestFramePoolReservationsAndReplacement(t *testing.T) {
 	backend.payer = common.Address{9}
 	backend.balance = 50_000
 	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 1, 2), "replacement must release the old payer reservation")
-}
-
-func TestFramePoolPaymasterLimit(t *testing.T) {
-	chainConfig := chain.AllProtocolChanges.Copy()
-	chainConfig.BogotaTime = common.NewUint64(0)
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, chainConfig)
-	pool.ethBackend = &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, paymaster: true, valid: true}
-	for i, address := range []common.Address{sender, {2}} {
-		var txns TxnSlots
-		txns.Append(framePoolSlot(t, address, 1, 2), address[:], true)
-		reasons, err := pool.AddLocalTxns(ctx, txns)
-		require.NoError(t, err)
-		if i == 0 {
-			require.Equal(t, txpoolcfg.Success, reasons[0])
-		} else {
-			require.Equal(t, txpoolcfg.InvalidFrame, reasons[0])
-		}
-	}
 }
 
 func TestFramePoolReplacementNeedsFeeIncrease(t *testing.T) {
@@ -3560,8 +3543,9 @@ func TestFramePoolEvictionOrder(t *testing.T) {
 				case e.expiresIn != 0:
 					var leading []types.Frame
 					if e.proof {
-						word := bytes.Repeat([]byte{1}, 32)
-						leading = append(leading, types.Frame{Mode: types.FrameProof, Data: types.EncodeFrameClaim(word, word)})
+						key, err := crypto.GenerateKey()
+						require.NoError(t, err)
+						leading = append(leading, frameTestProof(t, key))
 					}
 					slot = framePoolSlotWithExpiry(t, sender, frameTestPendingTime+e.expiresIn, e.tip, e.feeCap, leading...)
 				default:
