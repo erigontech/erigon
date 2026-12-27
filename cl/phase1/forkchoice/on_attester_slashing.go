@@ -228,10 +228,15 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		}); err != nil {
 			return err
 		}
+		var justifiedErr error
 		if err := f.viewIzarJustifiedState(slashing, func(s *state.CachingBeaconState) error {
-			return validateIzarAttesterSlashing(s, slashing, !test)
+			justifiedErr = validateIzarAttesterSlashing(s, slashing, !test)
+			return nil
 		}); err != nil {
-			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", err)
+			return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, err)
+		}
+		if justifiedErr != nil {
+			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", justifiedErr)
 			equivocating = nil
 		}
 	}

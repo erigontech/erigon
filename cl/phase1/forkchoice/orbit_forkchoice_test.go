@@ -489,11 +489,11 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 	v0c.SetPublicKey(pub0)
 	justifiedState.SetValidatorAtIndex(0, v0c)
 
-	_, pubOther := newOrbitTestKey(t, 9)
+	headKey, headPub := newOrbitTestKey(t, 9)
 	headState, err := justifiedState.Copy()
 	require.NoError(t, err)
 	vh := v0.Clone()
-	vh.SetPublicKey(pubOther)
+	vh.SetPublicKey(headPub)
 	headState.SetValidatorAtIndex(0, vh)
 	require.NoError(t, headState.AddValidator(v0.Clone(), 32e9))
 
@@ -512,7 +512,7 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 	sdm := synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, sdm.OnHeadStateWithBlockRoot(headState, headRoot))
 
-	makeSlashing := func(corrupt bool) *cltypes.AttesterSlashing {
+	makeSlashing := func(key *leanpq.XmssSecretKey, corrupt bool) *cltypes.AttesterSlashing {
 		slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
 		for i, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
 			att.AttestingIndices.Append(0)
@@ -522,7 +522,7 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 			require.NoError(t, err)
 			sr, err := fork.ComputeSigningRoot(att.Data, domain)
 			require.NoError(t, err)
-			rawSig, err := key0.Sign(pq.SigningMessage(sr), 0)
+			rawSig, err := key.Sign(pq.SigningMessage(sr), 0)
 			require.NoError(t, err)
 			if corrupt && i == 1 {
 				rawSig[100] ^= 1
@@ -551,20 +551,25 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 
 	// Corrupt signature must be rejected.
 	store := newStore()
-	require.ErrorIs(t, store.OnBlockAttesterSlashing(makeSlashing(true)), pq.ErrInvalidSignature)
+	require.ErrorIs(t, store.OnBlockAttesterSlashing(makeSlashing(key0, true)), pq.ErrInvalidSignature)
 
 	// Valid signature against justified checkpoint state must succeed even though head state has a different pubkey.
 	store = newStore()
-	require.NoError(t, store.OnBlockAttesterSlashing(makeSlashing(false)))
+	require.NoError(t, store.OnBlockAttesterSlashing(makeSlashing(key0, false)))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
 
 	store = newStore()
-	require.ErrorIs(t, store.OnAttesterSlashing(makeSlashing(false), false, false), pq.ErrInvalidSignature)
+	require.ErrorIs(t, store.OnAttesterSlashing(makeSlashing(key0, false), false, false), pq.ErrInvalidSignature)
 
 	store = newStore()
-	require.NoError(t, store.OnAttesterSlashing(makeSlashing(true), true, false), "signature checks are off")
+	require.NoError(t, store.OnAttesterSlashing(makeSlashing(key0, true), true, false), "signature checks are off")
 
-	onlyInHead := makeSlashing(false)
+	store = newStore()
+	require.NoError(t, store.OnAttesterSlashing(makeSlashing(headKey, false), false, false))
+	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+	require.False(t, store.isUnequivocating(0), "the signature is not valid in the justified checkpoint state")
+
+	onlyInHead := makeSlashing(key0, false)
 	for _, att := range []*cltypes.IndexedAttestation{onlyInHead.Attestation_1, onlyInHead.Attestation_2} {
 		att.AttestingIndices.Set(0, 2)
 	}
@@ -666,6 +671,17 @@ func TestOnAttesterSlashingIzarTakesTheGossipVerdictFromTheHeadState(t *testing.
 		require.NoError(t, store.OnAttesterSlashing(makeSlashing(t, 2), false, false))
 		require.Equal(t, 1, pooled(store))
 		require.False(t, store.isUnequivocating(2))
+	})
+
+	t.Run("justified state not available", func(t *testing.T) {
+		store := newStore(t, headState)
+		justified := store.justifiedCheckpoint.Load()
+		store.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: common.Hash{0x63}})
+		require.ErrorIs(t, store.OnAttesterSlashing(makeSlashing(t, 0), false, false), synced_data.ErrNotSynced)
+		require.Zero(t, pooled(store))
+		store.justifiedCheckpoint.Store(justified)
+		require.NoError(t, store.OnAttesterSlashing(makeSlashing(t, 0), false, false))
+		require.True(t, store.isUnequivocating(0))
 	})
 
 	t.Run("slashed in the head state only", func(t *testing.T) {
@@ -775,6 +791,7 @@ func TestOnAttesterSlashingIzarPreIzarJustifiedCheckpoint(t *testing.T) {
 
 	require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
 	require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
+	require.True(t, store.isUnequivocating(0))
 }
 
 func TestOnBlockIzarDoesNotNotifyPtcMessages(t *testing.T) {
