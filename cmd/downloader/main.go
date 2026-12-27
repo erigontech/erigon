@@ -632,20 +632,20 @@ func manifest() error {
 		}
 	}
 
-	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
+	marked, err := snaptype.HasPrivateMarker(dirs.Snap)
 	if err != nil {
 		return err
 	}
-	if isPrivate(snaptype.PrivateMarkerName) {
+	if marked {
 		files = slices.DeleteFunc(files, func(name string) bool {
-			if isPrivate(name) {
+			if snaptype.IsPrivateName(name) {
 				return true
 			}
 			if !strings.HasSuffix(name, ".torrent") {
 				return false
 			}
 			mi, err := metainfo.LoadFromFile(filepath.Join(dirs.Snap, filepath.FromSlash(name)))
-			return err == nil && downloader.NamesPrivateData(isPrivate, mi)
+			return err == nil && downloader.NamesPrivateData(snaptype.IsPrivateName, mi)
 		})
 	}
 	slices.Sort(files)

@@ -482,15 +482,15 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 }
 
 func (d *Downloader) dropPrivateTorrents() error {
-	isPrivate, err := snaptype.PrivateNames(d.snapDir())
-	if err != nil || !isPrivate(snaptype.PrivateMarkerName) {
+	marked, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil || !marked {
 		return err
 	}
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	for name, t := range d.torrentsByName {
-		if mi := t.Metainfo(); isPrivate(name) || NamesPrivateData(isPrivate, &mi) {
-			d.dropTorrentLocked(name)
+		if mi := t.Metainfo(); snaptype.IsPrivateName(name) || NamesPrivateData(snaptype.IsPrivateName, &mi) {
+			d.dropPrivateTorrentLocked(name)
 		}
 	}
 	return nil
@@ -902,7 +902,9 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 		return err
 	}
 	if isPrivate(name) {
-		d.dropTorrent(name)
+		d.lock.Lock()
+		defer d.lock.Unlock()
+		d.dropPrivateTorrentLocked(name)
 		return nil
 	}
 	// if we don't have the torrent file we build it if we have the .seg file
@@ -1225,7 +1227,7 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 		return
 	}
 	if isPrivate(name) {
-		d.dropTorrentLocked(name)
+		d.dropPrivateTorrentLocked(name)
 	} else if loaded, ok := d.torrentsByName[name]; ok {
 		if mi := loaded.Metainfo(); len(d.rejections[loaded]) > 0 || NamesPrivateData(isPrivate, &mi) {
 			d.dropTorrentLocked(name)
@@ -1804,9 +1806,12 @@ func beaconSegmentName(name string) string {
 }
 
 func existsInAnyVersion(path string) (bool, error) {
+	if exists, err := dir.FileExist(path); err != nil || exists {
+		return exists, err
+	}
 	want, _, ok := snaptype.ParseFileName("", filepath.Base(path))
 	if !ok {
-		return dir.FileExist(path)
+		return false, nil
 	}
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
@@ -1820,7 +1825,7 @@ func existsInAnyVersion(path string) (bool, error) {
 		if !ok || file.Ext != ".seg" || file.Type == nil {
 			continue
 		}
-		if file.From == want.From && file.To == want.To && want.Type != nil && file.Type.Enum() == want.Type.Enum() {
+		if file.From <= want.From && file.To >= want.To && want.Type != nil && file.Type.Enum() == want.Type.Enum() {
 			return true, nil
 		}
 	}
@@ -2141,6 +2146,14 @@ func (d *Downloader) Delete(name string) error {
 func (d *Downloader) dropTorrent(name string) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
+	d.dropTorrentLocked(name)
+}
+
+func (d *Downloader) dropPrivateTorrentLocked(name string) {
+	t := d.torrentsByName[name]
+	if _, downloading := d.downloads[t]; downloading && !t.Complete().Bool() && len(d.rejections[t]) == 0 {
+		return
+	}
 	d.dropTorrentLocked(name)
 }
 
