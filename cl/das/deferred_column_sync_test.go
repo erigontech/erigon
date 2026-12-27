@@ -264,15 +264,15 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 	cfg := clparams.MainnetBeaconConfig
 	const slot = uint64(100)
 	for _, tc := range []struct {
-		name      string
-		blobs     int
-		slotAge   time.Duration
-		retention clparams.CaplinRetention
-		first     time.Duration
+		name    string
+		blobs   int
+		slotAge time.Duration
+		archive bool
+		first   time.Duration
 	}{
 		{name: "before the payload deadline", blobs: 1, slotAge: time.Second, first: 7500 * time.Millisecond},
 		{name: "after the payload deadline", blobs: 1, slotAge: 7 * time.Second, first: 8500 * time.Millisecond},
-		{name: "archive node", blobs: 1, slotAge: time.Second, retention: archiveBlobsRetention, first: 7500 * time.Millisecond},
+		{name: "archive node", blobs: 1, slotAge: time.Second, archive: true, first: 7500 * time.Millisecond},
 		{name: "no time left in the slot", blobs: 1, slotAge: 10500 * time.Millisecond},
 		{name: "slot is over", blobs: 1, slotAge: time.Minute},
 		{name: "no blobs", slotAge: time.Second},
@@ -290,7 +290,7 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 				clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 				clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
 				clock.EXPECT().GetSlotTime(slot + 1).Return(slotStart.Add(12 * time.Second)).AnyTimes()
-				d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{Retention: tc.retention}}
+				d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: tc.archive}}
 
 				d.SyncColumnDataBeforeEnvelope(block, root)
 
