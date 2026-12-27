@@ -849,3 +849,26 @@ func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {
 		require.Equal(t, want.Bytes(), got, "size %d", size)
 	}
 }
+
+func TestReadLastCanonicalBlockRootBefore(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	require.NoError(t, MarkRootCanonical(tx, 5, common.Hash{5}))
+	require.NoError(t, MarkRootCanonical(tx, 7, common.Hash{7}))
+	for _, tc := range []struct {
+		slot uint64
+		want common.Hash
+	}{
+		{slot: 0},
+		{slot: 5},
+		{slot: 6, want: common.Hash{5}},
+		{slot: 7, want: common.Hash{5}},
+		{slot: 8, want: common.Hash{7}},
+		{slot: 1<<32 + 3, want: common.Hash{7}},
+	} {
+		t.Run(fmt.Sprint(tc.slot), func(t *testing.T) {
+			got, err := ReadLastCanonicalBlockRootBefore(tx, tc.slot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

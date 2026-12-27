@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -173,6 +174,22 @@ func ReadCanonicalBlockRoot(tx kv.Tx, slot uint64) (common.Hash, error) {
 
 	copy(blockRoot[:], bRoot)
 	return blockRoot, nil
+}
+
+func ReadLastCanonicalBlockRootBefore(tx kv.Tx, slot uint64) (common.Hash, error) {
+	if slot == 0 {
+		return common.Hash{}, nil
+	}
+	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(min(slot-1, math.MaxUint32)), nil, order.Desc, 1)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer roots.Close()
+	if !roots.HasNext() {
+		return common.Hash{}, nil
+	}
+	_, blockRoot, err := roots.Next()
+	return common.BytesToHash(blockRoot), err
 }
 
 func ReadCanonicalHead(tx kv.Tx) (uint64, common.Hash, error) {
