@@ -284,8 +284,8 @@ func TestCallLimitAnswersPing(t *testing.T) {
 	}
 	defer func() { _ = conn.CloseNow() }()
 	conn.CloseRead(t.Context())
-	for id := range 3 {
-		require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(workCall(id, "block"))))
+	for _, request := range []string{workCall(1, "block"), workBatch(2, "block"), workCall(2, "block")} {
+		require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(request)))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
