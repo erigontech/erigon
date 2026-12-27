@@ -126,11 +126,15 @@ func mergeHeadersWithMergedTransactions(t *testing.T, bodiesTo uint64) {
 	logger := log.New()
 	d := t.TempDir()
 	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
+	createTestSegmentFile(t, 100_000, 110_000, snaptype2.Enums.Headers, d, version.V1_0, logger, 1)
+	for from := uint64(110_000); from < 120_000; from += 1_000 {
+		createTestHeaderSegment(t, from, from+1_000, d, version.V1_0, logger)
+	}
+	createTestSegmentFile(t, 120_000, 200_000, snaptype2.Enums.Headers, d, version.V1_0, logger, 2)
 	createTestSegmentFile(t, 0, bodiesTo, snaptype2.Enums.Bodies, d, version.V1_0, logger)
 	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
-	for from := uint64(100_000); from < 200_000; from += 1_000 {
-		createTestHeaderSegment(t, from, from+1_000, d, version.V1_0, logger)
-		if from < 110_000 || from >= 120_000 && from < bodiesTo {
+	for from := uint64(100_000); from < bodiesTo; from += 1_000 {
+		if from < 110_000 || from >= 120_000 {
 			createTestSegmentFile(t, from, from+1_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
 		}
 	}
