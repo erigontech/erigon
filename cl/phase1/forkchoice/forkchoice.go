@@ -1521,7 +1521,10 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
-		coversFinalized = coversFinalized || root == finalized.Root
+		if root == finalized.Root {
+			coversFinalized = true
+			f.verifiedFinalizedSlot.Store(block.Block.Slot)
+		}
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
@@ -1532,33 +1535,26 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		f.advanceVerifiedFinalizedSlotLocked()
 		return
 	}
-	f.verifiedFinalizedSlot.Store(f.finalizedInlinePayloadSlot())
 	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
 		_, retained := f.forkGraph.GetHeader(root)
 		return !retained
 	})
 }
 
-func (f *ForkChoiceStore) finalizedInlinePayloadSlot() uint64 {
-	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	return f.computeStartSlotAtEpoch(min(finalized.Epoch, f.beaconCfg.GloasForkEpoch))
-}
-
 func (f *ForkChoiceStore) advanceVerifiedFinalizedSlotLocked() {
 	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	slot := f.finalizedInlinePayloadSlot()
-	for root := finalized.Root; slot > f.verifiedFinalizedSlot.Load(); {
+	for root := finalized.Root; ; {
 		block, ok := f.forkGraph.GetBlock(root)
-		if !ok || block == nil {
+		if !ok || block == nil || block.Block.Slot <= f.verifiedFinalizedSlot.Load() {
 			return
 		}
 		status, _ := f.payloadStatusAuthority(root)
 		beforeMerge := block.Version() < clparams.GloasVersion && !hasInlinePayload(block)
 		if status == execution_client.PayloadStatusValidated || beforeMerge {
-			f.verifiedFinalizedSlot.Store(slot)
+			f.verifiedFinalizedSlot.Store(block.Block.Slot)
 			return
 		}
-		root, slot = block.Block.ParentRoot, min(slot, block.Block.Slot-1)
+		root = block.Block.ParentRoot
 	}
 }
 
@@ -1909,7 +1905,9 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if ok && block != nil {
 		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
 	}
-	if f.db == nil || f.finalizedInlinePayloadSlot() <= verifiedSlot || root == f.forkGraph.AnchorRoot() {
+	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
+	header, ok := f.forkGraph.GetHeader(finalized.Root)
+	if f.db == nil || root == f.forkGraph.AnchorRoot() || ok && header.Slot <= verifiedSlot {
 		return false
 	}
 	var slot *uint64
