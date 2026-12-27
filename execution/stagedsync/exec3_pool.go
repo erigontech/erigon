@@ -35,6 +35,7 @@ type poolTask struct {
 	tv *exec.TxTask
 
 	next       int
+	heavy      bool
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
 	reruns     int
@@ -51,12 +52,18 @@ type poolWorker struct {
 	tx kv.TemporalTx
 }
 
+// goesFirst: the first run of a heavy tx can take longer than the rest of the block, so it does not queue behind lower txs.
+func (pt *poolTask) goesFirst() bool { return pt.heavy && pt.tv.Incarnation == 0 }
+
 type taskHeap []*poolTask
 
 func (h taskHeap) Len() int { return len(h) }
 func (h taskHeap) Less(i, j int) bool {
 	if h[i].be.blockNum != h[j].be.blockNum {
 		return h[i].be.blockNum < h[j].be.blockNum
+	}
+	if a, b := h[i].goesFirst(), h[j].goesFirst(); a != b {
+		return a
 	}
 	return h[i].tv.Index < h[j].tv.Index
 }
@@ -155,7 +162,7 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 }
 
 func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask) {
-	pt := &poolTask{be: be, tv: tv, next: psRun}
+	pt := &poolTask{be: be, tv: tv, next: psRun, heavy: heavyFirst && isHeavyTx(tv)}
 	be.poolTasks[tv.Index] = pt
 	pe.pool.push(pt)
 }

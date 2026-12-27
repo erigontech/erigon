@@ -3652,7 +3652,14 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 
 // heavyTxGas is the gas limit from which a transaction starts before the dispatch window reaches it:
 // one such transaction can take longer than the rest of the block, so a late start delays the whole block.
-const heavyTxGas = 2_000_000
+var heavyTxGas = dbg.EnvUint("HEAVY_TX_GAS", 2_000_000)
+
+var heavyFirst = dbg.EnvBool("HEAVY_TX_FIRST", false)
+
+func isHeavyTx(tv *exec.TxTask) bool {
+	tx := tv.Tx()
+	return tx != nil && tx.GetGasLimit() >= heavyTxGas
+}
 
 // takeHeavyPending marks in progress and returns the pending transactions past the dispatch window
 // whose gas limit is at least heavyTxGas.
@@ -3662,8 +3669,7 @@ func (be *blockExecutor) takeHeavyPending(workers int) []int {
 		if i <= limit || be.selfLoopDispatched[i] {
 			return false
 		}
-		tx := be.tasks[i].Tx()
-		return tx != nil && tx.GetGasLimit() >= heavyTxGas
+		return isHeavyTx(be.tasks[i])
 	})
 }
 
