@@ -48,7 +48,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	// Cap the charge at the response limit, since larger ranges cannot return more blobs.
 	startEpoch := req.StartSlot / c.beaconConfig.SlotsPerEpoch
 	maxBlobs := c.beaconConfig.GetBlobParameters(startEpoch).MaxBlobsPerBlock
-	limit, _, err := c.consumeRateLimit(s, requestCost(req.Count, maxBlobs, maxBlobsThroughputPerRequest))
+	limit, _, err := c.startDBRequest(s, requestCost(req.Count, maxBlobs, maxBlobsThroughputPerRequest))
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
-	limit, _, err := c.consumeRateLimit(s, requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest))
+	limit, _, err := c.startDBRequest(s, requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest))
 	if err != nil {
 		return err
 	}
