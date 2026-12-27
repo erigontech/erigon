@@ -163,11 +163,12 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 
 // subscribeRPC runs the shared subscription skeleton: subscription creation and a
 // goroutine that pumps items from the source channel into notify until the channel
-// closes or the client goes away. Callers guard their own preconditions before calling.
+// closes, a notification fails or the client goes away. Callers guard their own preconditions
+// before calling.
 // subscribe runs synchronously, before the subscription exists, so an item produced
 // while the client is still receiving its subscription ID queues instead of being lost;
 // it returns the item channel plus an unsubscribe func. notify receives an emit func
-// that sends a payload to the client, logging on failure.
+// that sends a payload to the client, and does nothing after a failure.
 func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func(), error), notify func(emit func(payload any), item T), closedWarn string) (*rpc.Subscription, error) {
 	notifier, supported := rpc.NotifierFromContext(ctx)
 	if !supported {
@@ -184,9 +185,10 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 		defer dbg.LogPanic()
 		defer unsubscribe()
 
+		var notifyErr error
 		emit := func(payload any) {
-			if err := notifier.Notify(rpcSub.ID, payload); err != nil {
-				log.Warn("[rpc] error while notifying subscription", "err", err)
+			if notifyErr == nil {
+				notifyErr = notifier.Notify(rpcSub.ID, payload)
 			}
 		}
 		for {
@@ -198,12 +200,16 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 				}
 				err := rpc.CoalesceNotifications(notifier, func() {
 					notify(emit, item)
-					for range len(ch) {
+					for n := len(ch); n > 0 && notifyErr == nil; n-- {
 						notify(emit, <-ch)
 					}
 				})
+				if notifyErr != nil {
+					err = notifyErr
+				}
 				if err != nil {
-					log.Warn("[rpc] notification batch write failed, connection closed", "err", err)
+					log.Warn("[rpc] notification failed, subscription stopped", "err", err)
+					return
 				}
 			case <-rpcSub.Err():
 				return

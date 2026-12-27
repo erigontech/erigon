@@ -116,7 +116,8 @@ func (api *EthSyncingSubscriptionAPI) Syncing(ctx context.Context) (*rpc.Subscri
 					return
 				}
 				if err := notifier.Notify(rpcSub.ID, syncingPayload(reply)); err != nil {
-					api.logger.Warn("[rpc] error while notifying syncing subscription", "err", err)
+					api.logger.Warn("[rpc] notification failed, syncing subscription stopped", "err", err)
+					return
 				}
 			case <-rpcSub.Err():
 				return

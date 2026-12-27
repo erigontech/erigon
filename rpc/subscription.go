@@ -148,11 +148,7 @@ func (n *LocalNotifier) Notify(id ID, data any) error {
 	if lv, ok := data.(localValuer); ok {
 		data = lv.LocalValue()
 	}
-	if n.sub == nil {
-		panic("can't Notify before subscription is created")
-	} else if n.sub.ID != id {
-		panic("Notify with wrong ID")
-	}
+	n.sub.check(id)
 
 	select {
 	case <-n.closec:
@@ -204,7 +200,10 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 // It waits until the client has been sent the subscription ID. An encoding error is returned and
 // leaves the connection open.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
-	n.checkSubscription(id)
+	n.mu.Lock()
+	sub := n.sub
+	n.mu.Unlock()
+	sub.check(id)
 	// Wait before encoding: an event waits as the value its subscribers share, not as a copy of its own.
 	<-n.activated
 
@@ -221,17 +220,6 @@ func (n *RemoteNotifier) Notify(id ID, data any) error {
 	}
 	s.WriteRaw("}}")
 	return n.h.conn.WriteJSON(context.Background(), rawResponse(s.Buffer()))
-}
-
-func (n *RemoteNotifier) checkSubscription(id ID) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if n.sub == nil {
-		panic("can't Notify before subscription is created")
-	} else if n.sub.ID != id {
-		panic("Notify with wrong ID")
-	}
 }
 
 func writeNotificationResult(s *jsonstream.Stream, data any) error {
@@ -289,6 +277,15 @@ type Subscription struct {
 	ID        ID
 	namespace string
 	err       chan error // closed on unsubscribe
+}
+
+// check panics unless s, the subscription of a notifier, was created with id.
+func (s *Subscription) check(id ID) {
+	if s == nil {
+		panic("can't Notify before subscription is created")
+	} else if s.ID != id {
+		panic("Notify with wrong ID")
+	}
 }
 
 // Err returns a channel that is closed when the client send an unsubscribe request.
