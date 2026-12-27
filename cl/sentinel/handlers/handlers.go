@@ -191,6 +191,7 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			_ = s.Close() // graceful close so the peer reads the error response
 			return
 		}
+		s = &acceptedStream{s, time.Now()}
 
 		l := log.Ctx{
 			"name": name,
@@ -244,6 +245,17 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 	return err
+}
+
+type acceptedStream struct {
+	network.Stream
+	accepted time.Time
+}
+
+func (s *acceptedStream) Stat() network.Stats {
+	stat := s.Stream.Stat()
+	stat.Opened = s.accepted
+	return stat
 }
 
 func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
