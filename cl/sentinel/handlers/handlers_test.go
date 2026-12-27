@@ -111,7 +111,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	peerID := peer.ID("deadline-failure-peer")
 	c := &ConsensusHandlers{host: h, rateLimiter: newPeerRateLimiter()}
 	key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
-	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
+	c.rateLimiter.concurrency[key] = maxStreamsPerProtocol
 	stream := &deadlineRecordingStream{
 		conn: &remotePeerConn{peerID: peerID},
 		err:  errors.New("deadline unavailable"),
@@ -128,13 +128,13 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	require.True(t, stream.reset)
 	require.True(t, stream.closed)
 	require.Zero(t, stream.written, "the concurrency limiter must not be reached")
-	require.Equal(t, maxConcurrentRequestsPerProtocol, c.rateLimiter.concurrency[key], "no slot may be acquired or released")
+	require.Equal(t, maxStreamsPerProtocol, c.rateLimiter.concurrency[key], "no slot may be acquired or released")
 }
 
 func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	key := peerProtocolKey{peerID: peer.ID("rejected-peer").String(), protocol: communication.PingProtocolV1}
 	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
-	c.rateLimiter.concurrency[key] = maxConcurrentRequestsPerProtocol
+	c.rateLimiter.concurrency[key] = maxStreamsPerProtocol
 	stream := &deadlineRecordingStream{conn: &remotePeerConn{peerID: peer.ID("rejected-peer")}}
 	handlerCalled := false
 

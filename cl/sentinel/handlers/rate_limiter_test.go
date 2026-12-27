@@ -60,7 +60,7 @@ func TestRateLimiter_PingLimit(t *testing.T) {
 
 		require.Zero(t, rl.consumeTokens(peer, proto, 1))
 		require.Zero(t, rl.consumeTokens(peer, proto, 1))
-		require.Equal(t, 2*time.Second, rl.consumeTokens(peer, proto, 1), "3rd ping should wait")
+		require.InDelta(t, 5*time.Second/3, rl.consumeTokens(peer, proto, 1), float64(time.Microsecond), "3rd ping should wait")
 	})
 }
 
@@ -78,15 +78,15 @@ func TestRateLimiter_EmptyBucketAdmitsEveryStreamWithinTheWait(t *testing.T) {
 					paid   bool
 				}
 				start := time.Now()
-				results := make(chan result, maxConcurrentRequestsPerProtocol)
-				for range maxConcurrentRequestsPerProtocol {
+				results := make(chan result, maxConcurrentRequests)
+				for range maxConcurrentRequests {
 					go func() {
-						waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1, start.Add(maxRateLimitWait))
+						waited, paid := rl.waitForTokens(t.Context(), peerID, protocolName, 1, start.Add(maxRateLimitWait-100*time.Millisecond))
 						results <- result{waited, paid}
 					}()
 				}
 
-				for i := range maxConcurrentRequestsPerProtocol {
+				for i := range maxConcurrentRequests {
 					got := <-results
 					require.True(t, got.paid, "stream %d", i)
 					require.Equal(t, time.Since(start), got.waited)
@@ -274,7 +274,7 @@ func TestRateLimiter_Concurrency(t *testing.T) {
 	proto := communication.BeaconBlocksByRangeProtocolV2
 
 	// Acquire up to the limit.
-	for i := range 2 {
+	for i := range maxStreamsPerProtocol {
 		require.True(t, rl.acquireConcurrency(peer, proto), "acquire %d should succeed", i)
 	}
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
@@ -50,6 +51,29 @@ func connectedHosts(t *testing.T) (host.Host, host.Host) {
 	return server, client
 }
 
+func sendPing(t *testing.T, client, server host.Host) byte {
+	t.Helper()
+	stream := openPing(t, client, server)
+	defer func() {
+		_, _ = io.ReadAll(stream)
+		stream.Close()
+	}()
+	firstByte := make([]byte, 1)
+	_, err := stream.Read(firstByte)
+	require.NoError(t, err)
+	return firstByte[0]
+}
+
+func openPing(t *testing.T, client, server host.Host) network.Stream {
+	t.Helper()
+	stream, err := client.NewStream(t.Context(), server.ID(), protocol.ID(communication.PingProtocolV1))
+	require.NoError(t, err)
+	require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.Ping{Id: 1}))
+	require.NoError(t, stream.CloseWrite())
+	return stream
+}
+
 func TestPingRateLimit(t *testing.T) {
 	ctx := t.Context()
 
@@ -66,31 +90,44 @@ func TestPingRateLimit(t *testing.T) {
 	)
 	c.Start()
 
-	sendPing := func() byte {
-		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(communication.PingProtocolV1))
-		require.NoError(t, err)
-		defer func() {
-			_, _ = io.ReadAll(stream)
-			stream.Close()
-		}()
-		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
-
-		require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.Ping{Id: 1}))
-		require.NoError(t, stream.CloseWrite())
-
-		firstByte := make([]byte, 1)
-		_, err = stream.Read(firstByte)
-		require.NoError(t, err)
-		return firstByte[0]
-	}
-
 	// Ping burst = 2. First 2 should succeed.
-	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 1 should succeed")
-	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 2 should succeed")
+	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 1 should succeed")
+	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 2 should succeed")
 	start := time.Now()
 	setRateLimiterLastRefill(t, c.rateLimiter, peerProtocolKey{client.ID().String(), communication.PingProtocolV1}, start.Add(-1500*time.Millisecond))
-	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 3 should be served after a wait")
+	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server), "ping 3 should be served after a wait")
 	require.Greater(t, time.Since(start), 100*time.Millisecond, "ping 3 must wait for its token")
+}
+
+func TestResetStreamsLeaveRoomForTheNextRequests(t *testing.T) {
+	server, client := connectedHosts(t)
+	beaconDB, indiciesDB := setupStore(t)
+	_, beaconCfg := clparams.GetConfigsByNetwork(1)
+	c := NewConsensusHandlers(
+		t.Context(), beaconDB, indiciesDB, server,
+		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, getEthClock(t),
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
+	)
+	c.Start()
+	key := peerProtocolKey{client.ID().String(), communication.PingProtocolV1}
+	for range 2 {
+		require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server))
+	}
+
+	streams := []network.Stream{openPing(t, client, server), openPing(t, client, server)}
+	require.Eventually(t, func() bool {
+		c.rateLimiter.concurrencyMu.Lock()
+		defer c.rateLimiter.concurrencyMu.Unlock()
+		return c.rateLimiter.concurrency[key] == len(streams)
+	}, time.Second, time.Millisecond, "the streams must wait for their tokens")
+	for _, stream := range streams {
+		require.NoError(t, stream.Reset())
+	}
+
+	setRateLimiterLastRefill(t, c.rateLimiter, key, time.Now().Add(-time.Minute))
+	for range 2 {
+		require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(t, client, server))
+	}
 }
 
 func TestBlocksByRangeRateLimit(t *testing.T) {

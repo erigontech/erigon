@@ -106,7 +106,9 @@ type protocolRateConfig struct {
 	refillRate float64 // tokens per second
 }
 
-const maxConcurrentRequestsPerProtocol = 2
+const maxConcurrentRequests = 2
+
+const maxStreamsPerProtocol = 2 * maxConcurrentRequests
 
 const maxRateLimitWait = 4 * time.Second
 
@@ -147,10 +149,10 @@ func newPeerRateLimiter() *peerRateLimiter {
 	blobRate := protocolRateConfig{maxTokens: 72, refillRate: 7.2}               // 72 per 10s
 	dataColRate := protocolRateConfig{maxTokens: 16384, refillRate: 1638.4}      // 16384 per 10s (proportional to blockRate × NumberOfColumns)
 	lcRate := protocolRateConfig{maxTokens: 128, refillRate: 12.8}               // 128 per 10s
-	pingRate := protocolRateConfig{maxTokens: 2, refillRate: 0.5}
+	pingRate := protocolRateConfig{maxTokens: 2, refillRate: 0.6}
 	goodbyeRate := protocolRateConfig{maxTokens: 1, refillRate: 1} // 1 per second
 	statusRate := protocolRateConfig{maxTokens: 5, refillRate: 1}  // 5 burst, 1 per second
-	metadataRate := protocolRateConfig{maxTokens: 2, refillRate: 0.5}
+	metadataRate := protocolRateConfig{maxTokens: 2, refillRate: 0.6}
 	envelopeRate := protocolRateConfig{maxTokens: 256, refillRate: 12.8} // 128 per 10s
 
 	rl.protocolLimits[communication.BeaconBlocksByRangeProtocolV2] = blockRate
@@ -234,7 +236,7 @@ func (rl *peerRateLimiter) acquireConcurrency(peerID string, protocol string) bo
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	if rl.concurrency[key] >= maxConcurrentRequestsPerProtocol {
+	if rl.concurrency[key] >= maxStreamsPerProtocol {
 		return false
 	}
 	rl.concurrency[key]++
