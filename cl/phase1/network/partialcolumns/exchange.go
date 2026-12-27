@@ -230,6 +230,9 @@ func (x *exchange) exchangedBlock(root common.Hash) (*exchangedBlock, error) {
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if b, ok := x.blocks[root]; ok {
+		return b, nil // added in the meantime, maybe with other columns
+	}
 	dropped, ok := x.assembler.addBlock(info)
 	if !ok {
 		return nil, nil
@@ -298,12 +301,10 @@ func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
 // mesh. A peer that is not told now can be chosen again at a later heartbeat.
 func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, peers peerStates) {
 	groupID, err := decodeGroupID(id)
-	index, ok := columnOfTopic(topic)
-	if err == nil && ok {
-		if column, ok := x.assembler.snapshot(groupID.BeaconBlockRoot, index); ok && column.missing == 0 {
-			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: index})
-			return
-		}
+	column, ok := columnOfTopic(topic)
+	if err == nil && ok && x.assembler.isComplete(groupID.BeaconBlockRoot, column) {
+		x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
+		return
 	}
 	for _, id := range gossipPeers {
 		delete(peers, id)

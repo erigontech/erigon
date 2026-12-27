@@ -712,6 +712,28 @@ func TestExchangeTracksBlocksOfAssembler(t *testing.T) {
 	})
 }
 
+func TestExchangeKeepsColumnsOfFirstAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1, 2)
+		late := make(chan struct{})
+		columns := []uint64{1}
+		a.config.block = func(root common.Hash) (blockInfo, error) {
+			info := testBlock(root, testSlot, testBlobs, columns...)
+			if len(columns) == 1 {
+				<-late
+			}
+			return info, nil
+		}
+		go func() { _ = a.addBlock(testRoot) }()
+		synctest.Wait()
+		columns = []uint64{1, 2}
+		require.NoError(t, a.addBlock(testRoot))
+		close(late)
+		synctest.Wait()
+		require.Equal(t, columns, a.blocks[testRoot].needed, "the assembler has these columns")
+	})
+}
+
 func TestExchangeWithoutBlobs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1)

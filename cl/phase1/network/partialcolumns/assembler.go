@@ -257,6 +257,17 @@ func (a *assembler) snapshot(root common.Hash, index uint64) (*columnSnapshot, b
 	}, true
 }
 
+func (a *assembler) isComplete(root common.Hash, index uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, ok := a.blocks[root]
+	if !ok {
+		return false
+	}
+	c, ok := b.columns[index]
+	return ok && c.missing == 0
+}
+
 // addCells queues cells for verification. They must be different cells that have passed every other gossip rule. Cells of
 // columns that are not needed are ignored. The caller has to get cells that are still missing later from another source:
 // after an error, some or all of them were dropped, and queued cells can turn out to be invalid or make room for those of
