@@ -178,8 +178,9 @@ func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 	for _, tc := range []struct {
 		hook   string
 		create bool
-	}{{"exit", false}, {"exit", true}, {"gas", true}, {"opcode", false}, {"opcode", true}} {
-		t.Run(fmt.Sprintf("%s/create=%v", tc.hook, tc.create), func(t *testing.T) {
+		static bool
+	}{{"exit", false, false}, {"exit", true, false}, {"gas", true, false}, {"opcode", false, false}, {"opcode", true, false}, {"opcode", false, true}} {
+		t.Run(fmt.Sprintf("%s/create=%v/static=%v", tc.hook, tc.create, tc.static), func(t *testing.T) {
 			armed, lastDepth := true, 0
 			var depths []int
 			boom := func(d, at int) {
@@ -220,6 +221,11 @@ func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 					p.Op(vm.STOP)
 				case i == 1 && tc.create:
 					p.Push(1).Push(0).Push(0).Op(vm.CREATE, vm.POP, vm.STOP)
+				case i == 1 && tc.static:
+					p.Push(0).Push(0).Push(0).Push(0).Push(addr(i+1).Value()).Op(vm.GAS, vm.STATICCALL, vm.POP, vm.STOP)
+				case i == 0:
+					// The SSTORE fails if the EVM stays read-only after an unwound static call.
+					p.Push(0).Push(0).Push(0).Push(0).Push(0).Push(addr(1).Value()).Op(vm.GAS, vm.CALL, vm.POP).Push(1).Push(1).Op(vm.SSTORE, vm.STOP)
 				default:
 					p.Push(0).Push(0).Push(0).Push(0).Push(0).Push(addr(i+1).Value()).Op(vm.GAS, vm.CALL, vm.POP, vm.STOP)
 				}

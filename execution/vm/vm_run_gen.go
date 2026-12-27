@@ -23,7 +23,6 @@ func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, ga
 	var (
 		op          OpCode // current opcode
 		callContext = evm.topContext()
-		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
@@ -41,6 +40,7 @@ func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, ga
 frames:
 	for {
 		// Hoist to locals so the compiler sees them as loop-invariant.
+		contract := &callContext.Contract
 		stack := callContext.Stack.view()
 		// Checked once here, so Go drops the nil checks on stack.data inside the loop.
 		if stack.data == nil {
@@ -1029,7 +1029,6 @@ frames:
 		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
-			contract = &callContext.Contract
 			continue frames
 		}
 		break

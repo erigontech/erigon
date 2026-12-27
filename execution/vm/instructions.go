@@ -1215,7 +1215,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	return pc, evm.returnData, nil
 }
 
-// createReturned ends a CREATE or CREATE2 opcode after its constructor ran, in this loop or in Run.
+// createReturned ends a CREATE or CREATE2 opcode after its constructor's frame ended, or when no frame was pushed.
 func (ctx *CallContext) createReturned(evm *EVM, res []byte, addr accounts.Address, returnGas mdgas.MdGas, childGasUsed mdgas.MdGasUsage, suberr error, forwarded, chargeNewAccount bool) {
 	ctx.Contract.selfBalanceCached = false
 	if forwarded {

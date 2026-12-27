@@ -631,7 +631,6 @@ func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 	var (
 		op          OpCode // current opcode
 		callContext = evm.topContext()
-		contract    = &callContext.Contract
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
@@ -645,9 +644,6 @@ func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
-	if anyTrace && debug {
-		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
-	}
 
 	// The Interpreter main run loop (contextual). This loop runs until either an
 	// explicit STOP, RETURN or SELFDESTRUCT is executed, an error occurred during
@@ -657,7 +653,11 @@ func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 	jt := evm.jt
 frames:
 	for {
+		if anyTrace && debug {
+			callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+		}
 		// Hoist to locals so the compiler sees them as loop-invariant.
+		contract := &callContext.Contract
 		stack := callContext.Stack.view()
 		// Checked once here, so Go drops the nil checks on stack.data inside the loop.
 		if stack.data == nil {
@@ -811,20 +811,11 @@ frames:
 		if callContext.nested || err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
 			callContext, pc = evm.switchFrame(callContext, res, err)
 			err = nil
-			contract = &callContext.Contract
-			if anyTrace && debug {
-				callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
-			}
 			continue frames
 		}
 		break
 	}
 	return evm.endRoot(callContext, res, err)
-}
-
-func (evm *EVM) startFrame(ctx *CallContext) {
-	_, ctx.slots.on = evm.intraBlockState.ReadStamp()
-	ctx.slots.misses = 0
 }
 
 var errEnterFrame = &loopSignal{"enter call frame"}

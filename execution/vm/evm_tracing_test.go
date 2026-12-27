@@ -674,6 +674,33 @@ func TestGasChangeV2FailedCreateRefund(t *testing.T) {
 	}))
 }
 
+// newAccountCharged stays set after a CALL charged a new account; a later failing call of
+// another type in the same frame must not refund that charge.
+func TestGasChangeV2FailedStaticCallRefundsNoAccount(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	empty := accounts.InternAddress(common.HexToAddress("0x2000"))
+	reverter := common.HexToAddress("0x1001")
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP),
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP), byte(STOP),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(caller, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reverter), []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
+	recorder := &gasTraceRecorder{t: t}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	balance, err := ts.GetBalance(empty)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), balance.Uint64(), "the CALL created the account")
+	require.False(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
+		return change.reason == tracing.GasChangeRefundAccountCreation
+	}))
+}
+
 func TestGasChangeV2CreateCollision(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()

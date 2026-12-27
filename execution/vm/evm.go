@@ -796,7 +796,8 @@ type callFrame struct {
 // pushFrame records a call or create whose code the loop runs, builds the context for that code and enters it.
 func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
 	child := evm.getCallContext(contract, input, gas)
-	evm.startFrame(child)
+	_, child.slots.on = evm.intraBlockState.ReadStamp()
+	child.slots.misses = 0
 	restoreReadonly := readOnly && !evm.readOnly
 	evm.callStack.frames = append(evm.callStack.frames, callFrame{
 		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot, gasTracing: gasTracing,
