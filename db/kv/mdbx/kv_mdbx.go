@@ -264,7 +264,7 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	opts.flags = mdbx.UtterlyNoSync | mdbx.NoMetaSync | mdbx.NoMemInit
 	opts.growthStep = 2 * datasize.MB
 	opts.mapSize = 16 * datasize.GB
-	opts.dirtySpace = uint64(16 * datasize.MB)
+	opts.dirtySpace = uint64(1 * datasize.GB) // the node's chaindata budget: a smaller one spills large block writes to the file mid-txn
 	opts.shrinkThreshold = 0 // disable
 	opts.pageSize = 4096
 	return opts
