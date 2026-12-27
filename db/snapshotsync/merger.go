@@ -114,9 +114,6 @@ func (v *View) missingBodiesForTxIndex(r Range, files map[snaptype.Enum][]*Dirty
 	}
 	snapDir := v.s.Dir()
 	path := snaptype2.Transactions.FileInfo(snapDir, r.From(), r.To()).Path
-	if len(txs) == 1 && txs[0].FilePath() == path {
-		return false
-	}
 	if v.s.indexedDirtyFilePaths(snaptype2.Enums.Transactions, path, snapDir) != nil {
 		return false
 	}
