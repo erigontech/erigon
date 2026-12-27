@@ -137,12 +137,13 @@ func (r *blobBackfillBlockReader) ReadBlindedBlockBySlot(_ context.Context, _ kv
 	return r.blocks[slot].Blinded()
 }
 
-func TestSidecarDistanceFetchesFuluBlobsOutsideTheColumnWindow(t *testing.T) {
+func TestSidecarDistanceSkipsEndpointRequestsBelowTheBlobFloor(t *testing.T) {
 	const head = uint64(100)
 	beacon := clparams.MainnetBeaconConfig
-	beacon.DenebForkEpoch, beacon.FuluForkEpoch = 0, 0
+	beacon.AltairForkEpoch, beacon.BellatrixForkEpoch, beacon.CapellaForkEpoch = 0, 0, 0
+	beacon.DenebForkEpoch, beacon.ElectraForkEpoch, beacon.FuluForkEpoch = 0, 0, 1
 	beacon.MinEpochsForBlobSidecarsRequests = 2
-	beacon.MinEpochsForDataColumnSidecarsRequests = 1
+	beacon.MinEpochsForDataColumnSidecarsRequests = 2
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-head*beacon.SecondsPerSlot, common.Hash{}, &beacon)
 	client := rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beacon, clock)
 	store := &forkchoice.ForkChoiceStore{}
@@ -157,7 +158,7 @@ func TestSidecarDistanceFetchesFuluBlobsOutsideTheColumnWindow(t *testing.T) {
 	require.NoError(t, err)
 	roots := make(map[uint64]common.Hash)
 	for _, slot := range []uint64{31, 32, 63} {
-		block := cltypes.NewSignedBeaconBlock(&beacon, clparams.FuluVersion)
+		block := cltypes.NewSignedBeaconBlock(&beacon, beacon.GetCurrentStateVersion(slot/beacon.SlotsPerEpoch))
 		block.Block.Slot = slot
 		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
 		block.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitment))
@@ -171,6 +172,7 @@ func TestSidecarDistanceFetchesFuluBlobsOutsideTheColumnWindow(t *testing.T) {
 	}
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.NotContains(t, r.URL.Path, roots[31].Hex())
 		if !strings.Contains(r.URL.Path, "/eth/v1/beacon/blobs/") {
 			w.WriteHeader(http.StatusNotFound)
 			return

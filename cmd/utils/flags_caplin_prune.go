@@ -196,7 +196,7 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
 	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
 	var slots uint64
-	if !blobs && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > 0 && columns >= columnWindow) {
+	if !blobs && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > columnWindow) {
 		slots = max(columns, caplinSidecarWindow(beaconCfg))
 	}
 
