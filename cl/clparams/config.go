@@ -1413,6 +1413,17 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 
+	var rawCfg map[string]any
+	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS"} {
+		value, ok := rawCfg[key]
+		if _, isFloat := value.(float64); isFloat || ok && value == nil {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
+		}
+	}
+
 	// Detect PRESET_BASE to use the correct base config.
 	// The minimal preset has different SSZ vector sizes, committee sizes, etc.
 	var presetProbe struct {
@@ -1455,16 +1466,6 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 
 	// Forks absent from a custom config are unscheduled (far-future), as in other
 	// clients, rather than inheriting the mainnet base config's finite epochs.
-	var rawCfg map[string]any
-	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
-		return BeaconChainConfig{}, NetworkConfig{}, err
-	}
-	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS"} {
-		value, ok := rawCfg[key]
-		if _, isFloat := value.(float64); isFloat || ok && value == nil {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
-		}
-	}
 	forkEpochs := []struct {
 		key     string
 		epoch   *uint64
