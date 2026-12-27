@@ -1215,7 +1215,7 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 		return root, encodeChunk(t, digest, block)
 	}
 	fuluRoot, fulu := chunkFor(clparams.FuluVersion)
-	_, unasked := chunkFor(clparams.GloasVersion)
+	_, unrequested := chunkFor(clparams.GloasVersion)
 	hezeRoot, heze := chunkFor(clparams.HezeVersion)
 	roots := [][32]byte{fuluRoot, hezeRoot, {1}}
 	for _, tc := range []struct {
@@ -1226,7 +1226,7 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 	}{
 		{"partial unordered", roots, [][]byte{heze, fulu}, true},
 		{"requested twice", [][32]byte{hezeRoot, hezeRoot}, [][]byte{heze, heze}, true},
-		{"unrequested", roots, [][]byte{fulu, unasked}, false},
+		{"unrequested", roots, [][]byte{fulu, unrequested}, false},
 		{"repeated", roots, [][]byte{heze, heze}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

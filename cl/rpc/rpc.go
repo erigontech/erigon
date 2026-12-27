@@ -140,13 +140,8 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, fmt.Errorf("%w: slot %d, decoded version %s", errBlockForkSchemaSlotMismatch, slot, responseChunk.Version())
 		}
-		expectedDigest, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
-		if err != nil {
+		if err := b.checkForkDigest(ctx, pid, data.forkDigest, slot); err != nil {
 			return nil, err
-		}
-		if data.forkDigest != expectedDigest {
-			b.BanPeerForInvalidData(ctx, pid)
-			return nil, fmt.Errorf("%w: block fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, data.forkDigest, slot, expectedDigest)
 		}
 		// By-root requests can list roots in any slot order.
 		if req.roots != nil {
@@ -176,6 +171,18 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 	}
 	b.rewardPeer(ctx, pid, len(responsePacket))
 	return responsePacket, nil
+}
+
+func (b *BeaconRpcP2P) checkForkDigest(ctx context.Context, pid string, digest common.Bytes4, slot uint64) error {
+	expected, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	if digest != expected {
+		b.BanPeerForInvalidData(ctx, pid)
+		return fmt.Errorf("%w: fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, digest, slot, expected)
+	}
+	return nil
 }
 
 func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqData []byte, maxChunks uint64) ([]*cltypes.BlobSidecar, string, error) {
@@ -252,13 +259,8 @@ func (b *BeaconRpcP2P) SendColumnSidecarsByRootIdentifierReqWithSnapshot(
 			}
 			slot = columnSidecar.SignedBlockHeader.Header.Slot
 		}
-		expectedForkDigest, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
-		if err != nil {
+		if err := b.checkForkDigest(ctx, pid, data.forkDigest, slot); err != nil {
 			return nil, pid, filteredReq, err
-		}
-		if data.forkDigest != expectedForkDigest {
-			b.BanPeerForInvalidData(ctx, pid)
-			return nil, pid, filteredReq, fmt.Errorf("column sidecar fork digest %x disagrees with slot %d fork digest %x", data.forkDigest, slot, expectedForkDigest)
 		}
 		ColumnSidecars[i] = columnSidecar
 	}
