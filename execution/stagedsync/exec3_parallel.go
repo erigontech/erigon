@@ -2837,7 +2837,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
 				}
 			}
-			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
 			var preFeeWrites *state.WriteSet
 			var err error
 			if len(txResult.DeferredCredits) > 0 {
@@ -2874,13 +2873,12 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			}
 			if preFeeWrites != nil {
 				be.blockState.FlushWrites(preFeeWrites, false)
-				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(preFeeWrites)
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, preFeeWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				txResult.TxOut = ownedWrites
+				txResult.TxOut = be.blockIO.WriteSet(txVersion.TxIndex).Merge(preFeeWrites)
+				be.blockIO.RecordWrites(txVersion, txResult.TxOut)
+				be.markReadersDirty(tx, preFeeWrites)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
@@ -2891,11 +2889,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(tipWrites)
-				} else {
-					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
-				}
+				be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
 				be.markReadersDirty(tx, tipWrites)
 			}
 		}
