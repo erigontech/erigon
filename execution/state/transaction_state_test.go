@@ -2190,8 +2190,10 @@ func TestDeferredDebit(t *testing.T) {
 	account.Balance = *uint256.NewInt(10)
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+	var vm *VersionMap
 	start := func(t *testing.T) *TransactionState {
-		ts := NewWithVersionMap(reader, NewVersionMap(nil))
+		vm = NewVersionMap(nil)
+		ts := NewWithVersionMap(reader, vm)
 		t.Cleanup(ts.Close)
 		ts.WithTxContext(1, 3)
 		ts.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
@@ -2204,7 +2206,7 @@ func TestDeferredDebit(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, can)
 		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
-		require.Equal(t, *uint256.NewInt(4), ts.DeferredDebits()[hub])
+		require.Equal(t, u256.Sub(uint256.Int{}, *uint256.NewInt(4)), ts.DeferredCredits()[hub], "a debit is a negative delta")
 		reads := ts.Reads()
 		_, read := reads.GetBalance(hub)
 		require.False(t, read)
@@ -2218,7 +2220,7 @@ func TestDeferredDebit(t *testing.T) {
 		snap := ts.PushSnapshot()
 		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
 		ts.RevertToSnapshot(snap, nil)
-		require.Nil(t, ts.DeferredDebits())
+		require.Nil(t, ts.DeferredCredits())
 	})
 
 	t.Run("read after the debit", func(t *testing.T) {
@@ -2227,7 +2229,17 @@ func TestDeferredDebit(t *testing.T) {
 		balance, err := ts.GetBalance(hub)
 		require.NoError(t, err)
 		require.Equal(t, *uint256.NewInt(6), balance)
-		require.Nil(t, ts.DeferredDebits())
-		require.False(t, ts.DebitShort())
+		require.Nil(t, ts.DeferredCredits())
+		require.Equal(t, UnknownDep, ts.DepTxIndex())
+	})
+
+	t.Run("balance lowered by a lower tx during the run", func(t *testing.T) {
+		ts := start(t)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(8), tracing.BalanceChangeTransfer))
+		writeFor(vm, hub, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), true)
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.True(t, balance.IsZero())
+		require.Equal(t, 2, ts.DepTxIndex(), "the run re-runs once every lower tx is committed")
 	})
 }

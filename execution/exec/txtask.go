@@ -54,8 +54,6 @@ type TxResult struct {
 	TxIn            state.ReadSet
 	TxOut           *state.WriteSet
 	DeferredCredits map[accounts.Address]uint256.Int
-	DeferredDebits  map[accounts.Address]uint256.Int
-	DebitShort      bool
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
@@ -602,8 +600,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		} else {
 			result.TxIn = ts.Reads()
 			result.DeferredCredits = ts.DeferredCredits()
-			result.DeferredDebits = ts.DeferredDebits()
-			result.DebitShort = ts.DebitShort()
 		}
 	}
 
