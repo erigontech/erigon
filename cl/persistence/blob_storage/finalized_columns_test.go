@@ -256,3 +256,31 @@ func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
 	require.False(t, columnExists(t, s, packing, root, 0))
 	requireAllReadable(t, s, live, liveRoot, 0)
 }
+
+func TestEarliestStoredSlotDuringCompaction(t *testing.T) {
+	const slot = 35_123
+	fs := &openHookFs{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+	s := implOf(newBatchHarness(t, fs))
+	root := common.Hash{1}
+	writeLoose(t, s, root, slot)
+	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1)))
+	writeLoose(t, s, common.Hash{2}, slot+1)
+
+	// Publish the pack after the scan lists the loose files but before
+	// it opens either of them. Directory iteration order is unspecified.
+	_, first := s.path(slot, root, 0)
+	_, second := s.path(slot, root, 1)
+	fs.setOnOpen(func(name string) {
+		if name != first && name != second {
+			return
+		}
+		fs.setOnOpen(nil)
+		require.NoError(t, s.compactColumns(t.Context(), slot, root))
+	})
+
+	requireEarliest(t, s, slot)
+	_, err := fs.Stat(testPackFile(slot, root))
+	require.NoError(t, err)
+	requireAllReadable(t, s, slot, root, 0, 1)
+	requireEarliest(t, s, slot)
+}
