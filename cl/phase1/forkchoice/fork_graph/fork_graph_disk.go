@@ -127,8 +127,7 @@ type forkGraphDisk struct {
 	headers sync.Map // set of headers
 	// badBlocks maps an invalid block root to a badBlock with the slot it was seen at, so Prune
 	// can drop it: an invalid block is deleted from blocks before its root is
-	// recorded here, so the block-keyed pruning below never reaches it. Roots
-	// marked with no header to take a slot from are stored as slotUnknown.
+	// recorded here, so the block-keyed pruning below never reaches it.
 	badBlocks           sync.Map // common.Hash -> badBlock
 	badBlocksMu         sync.Mutex
 	unavailablePayloads sync.Map
@@ -646,13 +645,17 @@ func (f *forkGraphDisk) GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Che
 }
 
 func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
-	slot := uint64(slotUnknown)
-	if header, ok := f.GetHeader(blockRoot); ok {
-		slot = header.Slot
-	}
 	f.badBlocksMu.Lock()
 	defer f.badBlocksMu.Unlock()
-	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot), payloadInvalidated: true})
+	bad := badBlock{slot: slotUnknown}
+	if old, ok := f.badBlocks.Load(blockRoot); ok {
+		bad = old.(badBlock)
+	}
+	if header, ok := f.GetHeader(blockRoot); ok {
+		bad.slot = header.Slot
+	}
+	bad.payloadInvalidated = true
+	f.badBlocks.Store(blockRoot, bad)
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
