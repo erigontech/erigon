@@ -2889,7 +2889,8 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
-				be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
+				txResult.TxOut = be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites)
+				be.blockIO.RecordWrites(txVersion, txResult.TxOut)
 				be.markReadersDirty(tx, tipWrites)
 			}
 		}
