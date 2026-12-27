@@ -62,6 +62,7 @@ type slowLinkStream struct {
 	failRenewalAt int
 	reset         bool
 	closed        bool
+	ended         time.Duration
 }
 
 func (s *slowLinkStream) Read(p []byte) (int, error) {
@@ -181,11 +182,20 @@ func (f *slowLinkFixture) reset(t *testing.T) {
 	f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
 }
 
+func newPeerTestStream(t *testing.T, tc slowLinkCase, peerID peer.ID) *envelopeHandlerStream {
+	t.Helper()
+	stream := newHandlerTestStream(t, tc.protocol, tc.request)
+	stream.conn = &remotePeerConn{peerID: peerID}
+	return stream
+}
+
 func (f *slowLinkFixture) start(t *testing.T, wg *sync.WaitGroup, tc slowLinkCase, peerID peer.ID, chunkTime time.Duration) *slowLinkStream {
 	t.Helper()
-	stream := &slowLinkStream{envelopeHandlerStream: *newHandlerTestStream(t, tc.protocol, tc.request), start: time.Now(), chunkTime: chunkTime}
-	stream.conn = &remotePeerConn{peerID: peerID}
-	wg.Go(func() { f.handlers.handlers[stream.Protocol()](stream) })
+	stream := &slowLinkStream{envelopeHandlerStream: *newPeerTestStream(t, tc, peerID), start: time.Now(), chunkTime: chunkTime}
+	wg.Go(func() {
+		f.handlers.handlers[stream.Protocol()](stream)
+		stream.ended = time.Since(stream.start)
+	})
 	synctest.Wait()
 	return stream
 }

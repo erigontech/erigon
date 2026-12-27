@@ -132,9 +132,14 @@ type peerRateLimiter struct {
 	concurrencyMu sync.Mutex
 	concurrency   map[peerProtocolKey]int // an idle peer has no entry
 
-	running sync.Map // map[string]*semaphore.Weighted
+	peers map[string]*openStreams
 
 	now func() time.Time
+}
+
+type openStreams struct {
+	count   int
+	running *semaphore.Weighted
 }
 
 const envelopeRebuildKey = "envelope_rebuild"
@@ -146,6 +151,7 @@ func newPeerRateLimiter() *peerRateLimiter {
 	rl := &peerRateLimiter{
 		protocolLimits: make(map[string]protocolRateConfig),
 		concurrency:    make(map[peerProtocolKey]int),
+		peers:          make(map[string]*openStreams),
 		now:            time.Now,
 	}
 
@@ -239,8 +245,9 @@ func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, pro
 }
 
 func (rl *peerRateLimiter) startRequest(ctx context.Context, peerID string, deadline time.Time) (running *semaphore.Weighted, waited time.Duration) {
-	value, _ := rl.running.LoadOrStore(peerID, semaphore.NewWeighted(maxRunningRequestsPerPeer))
-	running = value.(*semaphore.Weighted)
+	rl.concurrencyMu.Lock()
+	running = rl.peers[peerID].running
+	rl.concurrencyMu.Unlock()
 	if running.TryAcquire(1) {
 		return running, 0
 	}
@@ -261,6 +268,12 @@ func (rl *peerRateLimiter) acquireConcurrency(peerID string, protocol string) bo
 		return false
 	}
 	rl.concurrency[key]++
+	peer := rl.peers[peerID]
+	if peer == nil {
+		peer = &openStreams{running: semaphore.NewWeighted(maxRunningRequestsPerPeer)}
+		rl.peers[peerID] = peer
+	}
+	peer.count++
 	return true
 }
 
@@ -268,11 +281,15 @@ func (rl *peerRateLimiter) releaseConcurrency(peerID string, protocol string) {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	if rl.concurrency[key] <= 1 {
-		delete(rl.concurrency, key)
-		return
-	}
 	rl.concurrency[key]--
+	if rl.concurrency[key] == 0 {
+		delete(rl.concurrency, key)
+	}
+	peer := rl.peers[peerID]
+	peer.count--
+	if peer.count == 0 {
+		delete(rl.peers, peerID)
+	}
 }
 
 // startCleanup runs a background goroutine that periodically evicts stale
@@ -304,14 +321,6 @@ func (rl *peerRateLimiter) cleanup() {
 		bucket.mu.Unlock()
 		if idle {
 			rl.buckets.Delete(key)
-		}
-		return true
-	})
-
-	rl.running.Range(func(peerID, value any) bool {
-		if running := value.(*semaphore.Weighted); running.TryAcquire(maxRunningRequestsPerPeer) {
-			rl.running.Delete(peerID)
-			running.Release(maxRunningRequestsPerPeer)
 		}
 		return true
 	})
