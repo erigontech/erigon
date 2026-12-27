@@ -459,28 +459,30 @@ func TestForwardSyncDatesTipMarkerAfterFlush(t *testing.T) {
 // More than an epoch of empty slots after the tip keeps the seen epoch behind the target epoch. The stage loop must
 // still reach ForkChoice and CleanupAndPruning instead of going back to ForwardSync.
 func TestStageLoopAfterGloasTipWithEmptyEpochs(t *testing.T) {
-	f := newForwardSyncTipFixture(t, 2*32, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	stageErr := forwardSync(ctx, log.Root(), f.cfg, Args{})
-	require.NoError(t, stageErr)
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2*32, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		stageErr := forwardSync(ctx, log.Root(), f.cfg, Args{})
+		require.NoError(t, stageErr)
 
-	graph := ConsensusClStages()
-	stage := ForwardSync
-	var visited []string
-	for range 8 {
-		args := graph.ArgsFunc(ctx, f.cfg)
-		require.Less(t, args.seenEpoch, args.targetEpoch)
-		stage = graph.Stages[stage].TransitionFunc(f.cfg, args, stageErr)
-		visited = append(visited, stage)
-		stageErr = nil
-		if stage == ChainTipSync {
-			stageErr = context.DeadlineExceeded
+		graph := ConsensusClStages()
+		stage := ForwardSync
+		var visited []string
+		for range 8 {
+			args := graph.ArgsFunc(ctx, f.cfg)
+			require.Less(t, args.seenEpoch, args.targetEpoch)
+			stage = graph.Stages[stage].TransitionFunc(f.cfg, args, stageErr)
+			visited = append(visited, stage)
+			stageErr = nil
+			if stage == ChainTipSync {
+				stageErr = context.DeadlineExceeded
+			}
 		}
-	}
-	require.NotContains(t, visited, ForwardSync)
-	require.Equal(t, ForkChoice, visited[0])
-	require.Contains(t, visited, CleanupAndPruning)
+		require.NotContains(t, visited, ForwardSync)
+		require.Equal(t, ForkChoice, visited[0])
+		require.Contains(t, visited, CleanupAndPruning)
+	})
 }
 
 func (*forwardSyncTipSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {

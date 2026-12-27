@@ -426,6 +426,9 @@ func TestBackwardBeaconDownloaderHTTPFastPathCancelsPrefetches(t *testing.T) {
 }
 
 func TestBackwardBeaconDownloaderHTTPFallbackCancelsPrefetches(t *testing.T) {
+	previousDeadline := p2pRangeDeadline
+	p2pRangeDeadline = 20 * time.Millisecond
+	t.Cleanup(func() { p2pRangeDeadline = previousDeadline })
 	url, cfg := singleBlockBeaconAPI(t, 100)
 	downloader := &BackwardBeaconDownloader{
 		reqInterval:     time.NewTicker(time.Hour),

@@ -292,7 +292,9 @@ func listenNATPMP(t *testing.T) (*net.UDPConn, net.IP) {
 }
 
 func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
-	t.Parallel()
+	previous := pmpRequestTimeout
+	pmpRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { pmpRequestTimeout = previous })
 
 	_, loopback := listenNATPMP(t)
 	m, err := Parse("pmp:" + loopback.String())
