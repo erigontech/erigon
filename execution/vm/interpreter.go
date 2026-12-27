@@ -862,7 +862,12 @@ func (evm *EVM) startFrame(ctx *CallContext) {
 	ctx.slots.misses = 0
 }
 
-var errEnterFrame = errors.New("enter call frame")
+// enterFrame is a concrete pointer type, so err == errEnterFrame compiles to two word compares, not a runtime.ifaceeq call.
+type enterFrame struct{ _ byte }
+
+func (*enterFrame) Error() string { return "enter call frame" }
+
+var errEnterFrame = &enterFrame{}
 
 // switchFrame moves the loop into the callee of the top frame on errEnterFrame, as Run would
 // start it, or else back to the caller after the callee stopped with ret and err.
@@ -873,10 +878,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 		f.parent = ctx
 		ctx.entering = false
 		evm.returnData = nil
-		child := evm.getCallContext(&f.contract, f.input, f.gas)
-		f.child = child
-		evm.startFrame(child)
-		child.nested = true
+		child := f.child
 		f.restoreReadonly = f.readOnly && !evm.readOnly
 		if f.restoreReadonly {
 			evm.readOnly = true
@@ -904,7 +906,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	} else {
 		parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
 	}
-	f.parent, f.child, f.input, f.contract.Code = nil, nil, nil, nil
+	f.parent, f.child = nil, nil
 	evm.frameStacks.frames = frames[:len(frames)-1]
 	return parent, parent.savedPC + 1
 }
@@ -920,10 +922,12 @@ func (evm *EVM) unwindCallFrames(base int) {
 	for n := len(evm.frameStacks.frames) - 1; n >= base; n-- {
 		if f := &evm.frameStacks.frames[n]; f.child != nil {
 			evm.putCallContext(f.child)
-			if f.restoreReadonly {
-				evm.readOnly = false
+			if f.parent != nil {
+				if f.restoreReadonly {
+					evm.readOnly = false
+				}
+				evm.depth--
 			}
-			evm.depth--
 		}
 	}
 	clear(evm.frameStacks.frames[base:])
