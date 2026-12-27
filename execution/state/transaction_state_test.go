@@ -447,7 +447,11 @@ func TestTransientStorageManySlots(t *testing.T) {
 	addr := accounts.Address{}
 	key := func(i int) TransientKey { return TransientKey(*uint256.NewInt(uint64(i))) }
 	const n = 2 * transientScanLimit
+	var snap int
 	for i := range n {
+		if i == transientScanLimit/2 {
+			snap = state.PushSnapshot()
+		}
 		k := key(i)
 		state.SetTransientState(addr, &k, uint256.NewInt(uint64(i+1)))
 	}
@@ -465,7 +469,7 @@ func TestTransientStorageManySlots(t *testing.T) {
 		}
 	}
 	check(n)
-	state.journal.revert(state, transientScanLimit/2)
+	state.RevertToSnapshot(snap, nil)
 	check(transientScanLimit / 2)
 }
 
@@ -528,6 +532,31 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, &key), "slot %d", i)
 			}
 		})
+	}
+}
+
+// A revert across Prepare meets entries whose slot index is past the end of the next tx's slots.
+func TestTransientStorageRevertAcrossClearToFewerSlots(t *testing.T) {
+	t.Parallel()
+	addr := accounts.Address{}
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	for _, changeOld := range []bool{false, true} {
+		state := New(nil)
+		outer := state.PushSnapshot()
+		for i := range uint64(5) {
+			state.SetTransientState(addr, key(i), uint256.NewInt(1))
+		}
+		state.PushSnapshot()
+		if changeOld {
+			state.SetTransientState(addr, key(4), uint256.NewInt(2))
+		} else {
+			state.SetTransientState(addr, key(5), uint256.NewInt(2))
+		}
+		state.Prepare(&chain.Rules{}, addr, addr, addr, nil, nil)
+		state.SetTransientState(addr, key(9), uint256.NewInt(1))
+		state.RevertToSnapshot(outer, nil)
+		require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key(9)), "changeOld=%v", changeOld)
+		state.Close()
 	}
 }
 
@@ -1471,9 +1500,8 @@ func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts, vm := newNoMaterializeIBS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
-	for i := range maxKeptJournalEntries + 1 {
-		k := TransientKey(*uint256.NewInt(uint64(i)))
-		ts.SetTransientState(addr, &k, uint256.NewInt(1))
+	for range maxKeptJournalEntries + 1 {
+		ts.AddRefund(1)
 	}
 	ts.Reset()
 	require.Greater(t, cap(ts.journal.entries), maxKeptJournalEntries, "Reset keeps the journal's peak")
