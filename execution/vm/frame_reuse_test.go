@@ -6,8 +6,10 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 func TestSpareFrameReusesAnalysisOnlyForSameCodeHash(t *testing.T) {
@@ -173,4 +175,14 @@ func TestFrameWithoutJumpsDoesNotHideKeptAnalysis(t *testing.T) {
 
 	ctx = evm.getCallContext(&Contract{Code: codes[1].Bytes, CodeHash: codes[1].Hash}, nil, mdgas.MdGas{})
 	require.NotNil(t, ctx.Contract.analysis, "a spare frame without a bitmap must not hide the kept one")
+}
+
+func TestNewBlockMakesRoomInJumpDests(t *testing.T) {
+	codes := sharedCodes(t, maxJumpDests+1)
+	evm := &EVM{depth: 2}
+	runFrames(evm, codes[:maxJumpDests])
+	evm.ResetBetweenBlocks(evmtypes.BlockContext{BlockNumber: 1}, evmtypes.TxContext{}, nil, Config{}, &chain.Rules{})
+	evm.depth = 2
+	runFrames(evm, codes[maxJumpDests:])
+	require.Contains(t, evm.jumpDests, codes[maxJumpDests].Hash, "the codes of an earlier block must not keep the hot codes of a later block out")
 }
