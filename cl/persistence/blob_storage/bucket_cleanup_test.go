@@ -111,10 +111,30 @@ func TestBucketCleanupDoesNotFollowSymlinks(t *testing.T) {
 		require.NoError(t, os.Symlink(filepath.Join(root, "2"), filepath.Join(root, name)))
 	}
 	store := newBucketStore(t, fs)
+	makeBuckets(t, fs, "3")
+	require.ErrorIs(t, store.retireBucket("3"), os.ErrExist)
 	store.cleanRetiredBuckets(t.Context(), "column")
-	require.Equal(t, []string{".pruning-3", "2"}, rootEntryNames(t, fs))
+	require.Equal(t, []string{".pruning-3", "2", "3"}, rootEntryNames(t, fs))
 	_, err := fs.Stat("2/live")
 	require.NoError(t, err)
+}
+
+func TestBucketCleanupDefersRecreatedBucket(t *testing.T) {
+	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+	// A write after restart can recreate the bucket before the first prune.
+	makeBuckets(t, fs, ".pruning-1", "1")
+	require.NoError(t, afero.WriteFile(fs, ".pruning-1/old", nil, 0o600))
+	require.NoError(t, afero.WriteFile(fs, "1/new", nil, 0o600))
+	store := newBucketStore(t, fs)
+	store.wakeCleanup = make(chan struct{}, 1)
+
+	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+	store.cleanRetiredBuckets(t.Context(), "column")
+	_, err := fs.Stat("1/new")
+	require.NoError(t, err)
+	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+	store.cleanRetiredBuckets(t.Context(), "column")
+	require.Empty(t, rootEntryNames(t, fs))
 }
 
 func TestBucketCleanupRenameFailure(t *testing.T) {
@@ -194,8 +214,8 @@ func (fs stuckEntryFS) Remove(name string) error {
 
 func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
 	fs := stuckEntryFS{afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
-	makeBuckets(t, fs, ".pruning-1/unexpected", ".pruning-2")
-	for _, file := range []string{"bad", "unexpected/file"} {
+	makeBuckets(t, fs, ".pruning-1/unexpected/deep", ".pruning-2")
+	for _, file := range []string{"bad", "unexpected/deep/file"} {
 		require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+file, nil, 0o600))
 	}
 	for i := range 600 {
@@ -204,7 +224,7 @@ func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
 	b := newBucketStore(t, fs)
 	b.cleanRetiredBuckets(t.Context(), "column")
 	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
-	require.Equal(t, []string{"bad", "unexpected"}, rootEntryNames(t, afero.NewBasePathFs(fs, ".pruning-1")))
+	require.Equal(t, []string{"bad"}, rootEntryNames(t, afero.NewBasePathFs(fs, ".pruning-1")))
 }
 
 func TestBucketCleanupNetworks(t *testing.T) {

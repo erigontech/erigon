@@ -87,10 +87,29 @@ func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColu
 }
 
 // The rename under the bucket lock is the logical removal. The directory
-// itself is the durable queue, so coalescing wakeups cannot lose work.
+// itself records pending work even if wakeCleanup already has a signal.
 func (b *bucketStore) retireBucket(name string) error {
 	defer bucketDetachTime.ObserveDuration(time.Now())
-	if err := b.fs.Rename(name, retiredPrefix+name); err != nil {
+	retired := retiredPrefix + name
+	// A restart can leave an older generation draining. Check before renaming
+	// since some filesystems can replace the destination directory.
+	var info os.FileInfo
+	var err error
+	if l, ok := b.fs.(afero.Lstater); ok {
+		info, _, err = l.LstatIfPossible(retired)
+	} else {
+		info, err = b.fs.Stat(retired)
+	}
+	if err == nil {
+		if !info.IsDir() {
+			return &os.PathError{Op: "retire", Path: retired, Err: os.ErrExist}
+		}
+		return nil // the next prune retries
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := b.fs.Rename(name, retired); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // another prune already detached it
 		}
@@ -153,11 +172,11 @@ func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error
 					return err
 				}
 				child := path.Join(dir, file.Name())
-				if file.IsDir() && file.Name() == "packs" && path.Base(dir) != "packs" {
+				if file.IsDir() {
 					err = b.deleteRetiredBucket(ctx, child)
 				} else {
 					err = b.fs.Remove(child)
-					if err == nil && !file.IsDir() {
+					if err == nil {
 						bucketFilesDeleted.Inc()
 					}
 				}

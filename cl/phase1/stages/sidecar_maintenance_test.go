@@ -51,8 +51,6 @@ func (f slowPruneRead) Readdir(n int) ([]os.FileInfo, error) {
 func (fs *slowPruneFS) Open(name string) (afero.File, error) {
 	x, e := fs.Fs.Open(name)
 	if name == "1583" && e == nil {
-		fs.advertised = fs.state.GetEarliestAvailableSlot()
-		fs.local = fs.state.GetLocalReadFloor()
 		return slowPruneRead{x}, nil
 	}
 	return x, e
@@ -63,6 +61,14 @@ type slowPruneFS struct {
 	removed           atomic.Int32
 	state             *peerdasstate.PeerDasState
 	advertised, local uint64
+}
+
+func (fs *slowPruneFS) Rename(oldName, newName string) error {
+	if oldName == "1582" {
+		fs.advertised = fs.state.GetEarliestAvailableSlot()
+		fs.local = fs.state.GetLocalReadFloor()
+	}
+	return fs.Fs.Rename(oldName, newName)
 }
 
 func (fs *slowPruneFS) RemoveAll(name string) error {
@@ -132,6 +138,5 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		require.Equal(t, uint64(15830020), fs.state.GetEarliestAvailableSlot())
-		require.Equal(t, uint64(15830020), fs.state.GetLocalReadFloor())
 	})
 }

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strconv"
@@ -293,8 +294,15 @@ func (b *bucketStore) listBuckets(prefix string) ([]uint64, error) {
 	return buckets, nil
 }
 
-func isStoredSidecar(f os.FileInfo) bool {
+func isStoredSidecar(f fs.DirEntry) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
+}
+
+func (b *bucketStore) stopErr() error {
+	if b.stopped == nil {
+		return nil
+	}
+	return b.stopped()
 }
 
 func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
@@ -309,6 +317,7 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	}
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
+		// Publish both floors before any rename can make a bucket unavailable.
 		if b.onPrune != nil {
 			b.onPrune(slot)
 		}
@@ -322,8 +331,8 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	}
 	var firstErr error
 	for _, bucket := range buckets {
-		if b.stopped != nil && b.stopped() != nil {
-			return b.stopped()
+		if err := b.stopErr(); err != nil {
+			return err
 		}
 		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
@@ -366,8 +375,8 @@ func (b *bucketStore) bucketRoots(dir string) ([]common.Hash, error) {
 	seen := map[common.Hash]struct{}{}
 	var roots []common.Hash
 	for {
-		if b.stopped != nil && b.stopped() != nil {
-			return nil, b.stopped()
+		if err := b.stopErr(); err != nil {
+			return nil, err
 		}
 		names, err := f.Readdirnames(listBatch)
 		for _, name := range names {

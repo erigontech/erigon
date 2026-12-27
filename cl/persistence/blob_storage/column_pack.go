@@ -440,12 +440,10 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-
 	err = s.eachEntry(bucket, func(f fs.DirEntry) {
-		if f.IsDir() || strings.HasSuffix(f.Name(), tmpSuffix) {
+		if !isStoredSidecar(f) {
 			return
 		}
-
 		root, _, _ := strings.Cut(f.Name(), "_")
 		if _, done := peeked[root]; done {
 			return
@@ -483,16 +481,15 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 		defer pk.Close()
 		for idx, fr := range pk.frames {
-			// A loose file of the same column is read instead of its frame.
 			if fr.n == 0 {
 				continue
 			}
+			// A loose file of the same column is read instead of its frame.
 			shadowed, err := s.exists(bucketNum*subdivisionSlot, root, uint64(idx))
 			if err != nil {
 				noteOpenErr(err)
-				continue
 			}
-			if shadowed {
+			if shadowed || err != nil {
 				continue
 			}
 			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
@@ -526,8 +523,8 @@ func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(fs.DirEntry)) erro
 	}
 	defer f.Close()
 	for {
-		if s.stopped != nil && s.stopped() != nil {
-			return s.stopped()
+		if err := s.stopErr(); err != nil {
+			return err
 		}
 		files, err := f.(fs.ReadDirFile).ReadDir(listBatch)
 		for _, file := range files {

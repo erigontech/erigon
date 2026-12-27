@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -872,13 +873,13 @@ func TestBucketStoreWriteSurfacesAShortWriteFromTheFinalFlush(t *testing.T) {
 
 // holdsSidecar reads like a binary that predates packs: it sees only the files directly in the bucket.
 func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
-	f, err := b.fs.Open(dir)
+	f, err := afero.NewIOFS(b.fs).Open(dir)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 	for {
-		files, err := f.Readdir(listBatch)
+		files, err := f.(fs.ReadDirFile).ReadDir(listBatch)
 		if slices.ContainsFunc(files, isStoredSidecar) {
 			return true, nil
 		}
