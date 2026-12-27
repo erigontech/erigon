@@ -51,9 +51,9 @@ type transientSlots struct {
 	index []uint32
 
 	// addEntry is 1 + the journal index of the entry for the latest slots added, 0 for none.
-	// New slots join it while journal.epoch is still addEpoch and no open snapshot is newer.
+	// New slots join it while journal.cuts is still addCuts and no open snapshot is newer.
 	addEntry int
-	addEpoch uint64
+	addCuts  uint64
 }
 
 // newTransientStorage creates a new instance of a transientStorage.
@@ -78,11 +78,11 @@ func (t transientStorage) Set(j *journal, snapshot int, addr accounts.Address, k
 			t[addr] = s
 		}
 		i = s.add(key, cell)
-		if s.addEntry > snapshot && s.addEpoch == j.epoch {
+		if s.addEntry > snapshot && s.addCuts == j.cuts {
 			j.entries[s.addEntry-1].value[0] = uint64(i + 1)
 		} else {
 			j.transientSlotsAdded(addr, i)
-			s.addEntry, s.addEpoch = len(j.entries), j.epoch
+			s.addEntry, s.addCuts = len(j.entries), j.cuts
 		}
 		s.journaled[i] = j.slotEpoch
 	}

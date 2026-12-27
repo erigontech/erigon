@@ -600,8 +600,23 @@ func TestTransientSlotsAddedInSiblingCallsClearEachSlotOnce(t *testing.T) {
 		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
 		ts.PopSnapshot(call)
 	}
-	_, cleared := transientSlotsAddedEntries(ts)
-	require.Equal(t, n, cleared, "an enclosing revert clears each added slot once")
+	cleared := uint64(0)
+	for _, e := range ts.journal.entries {
+		if e.kind != kindTransientSlotsAdded {
+			continue
+		}
+		require.Equal(t, cleared, e.aux, "each entry starts where the previous one ends")
+		require.NoError(t, e.revert(ts))
+		cleared = e.value.Uint64()
+		for i := range uint64(n) {
+			want := *uint256.NewInt(1)
+			if i < cleared {
+				want = uint256.Int{}
+			}
+			require.Equal(t, want, ts.GetTransientState(addr, key(i)), "slot %d after clearing up to %d", i, cleared)
+		}
+	}
+	require.Equal(t, uint64(n), cleared, "an enclosing revert clears each added slot once")
 
 	ts.RevertToSnapshot(outer, nil)
 	for i := range uint64(n) {
@@ -623,6 +638,31 @@ func TestTransientSlotsAddedAfterFinishedCallsShareOneEntry(t *testing.T) {
 	}
 	entries, cleared := transientSlotsAddedEntries(ts)
 	require.Equal(t, 1, entries, "a finished call cannot be reverted alone, so it does not split the entry")
+	require.Equal(t, n, cleared)
+
+	ts.RevertToSnapshot(outer, nil)
+	for i := range uint64(n) {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "slot %d", i)
+	}
+}
+
+func TestTransientSlotsAddedBetweenStorageRewritesShareOneEntry(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0d})
+	slot := accounts.InternKey([32]byte{0x01})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	acc := accounts.NewAccount()
+	acc.Nonce, acc.Incarnation = 1, 1
+	ts := revertIBS(&storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{}})
+
+	outer := ts.PushSnapshot()
+	const n = 100
+	for i := range uint64(n) {
+		require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(i + 1)))
+		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
+	}
+	entries, cleared := transientSlotsAddedEntries(ts)
+	require.Equal(t, 1, entries, "a storage rewrite does not split the entry")
 	require.Equal(t, n, cleared)
 
 	ts.RevertToSnapshot(outer, nil)
