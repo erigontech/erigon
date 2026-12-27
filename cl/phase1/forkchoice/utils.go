@@ -229,8 +229,6 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 			ancestors[root], lowestSlot = struct{}{}, header.Slot
 			if f.hasUnverifiedInlinePayload(root) {
 				f.unverifiedFinalized.Store(root, struct{}{})
-			} else {
-				f.unverifiedFinalized.Delete(root)
 			}
 			root = header.ParentRoot
 		}

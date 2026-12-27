@@ -1504,6 +1504,8 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
+	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
+	coversFinalized := false
 	for root := head; ; {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
@@ -1516,19 +1518,20 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
-		if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok && root == finalized.Root {
-			f.unverifiedFinalized.Clear()
-			f.optimisticStore.PruneRoots(func(root common.Hash) bool {
-				_, retained := f.forkGraph.GetHeader(root)
-				return !retained
-			})
-		}
+		coversFinalized = coversFinalized || root == finalized.Root
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
+	if coversFinalized {
+		f.unverifiedFinalized.Clear()
+		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+			_, retained := f.forkGraph.GetHeader(root)
+			return !retained
+		})
+	}
 }
 
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
@@ -1537,6 +1540,7 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
+		f.unverifiedFinalized.Delete(root)
 	}
 	f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 }
@@ -1621,6 +1625,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		case execution_client.PayloadStatusValidated:
 			f.forkGraph.MarkPayloadAvailable(blockRoot)
 			f.forkGraph.MarkPayloadAccepted(blockRoot, true)
+			f.unverifiedFinalized.Delete(blockRoot)
 		case execution_client.PayloadStatusInvalidated:
 			f.invalidatePayloadRoot(blockRoot, location)
 		}
