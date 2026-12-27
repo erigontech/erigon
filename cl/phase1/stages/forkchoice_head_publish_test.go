@@ -80,6 +80,19 @@ func headUpdateResult(result string) metrics.Counter {
 	return metrics.GetOrCreateCounterVec("caplin_forkchoice_updates_total", []string{"result"}).WithLabelValues(result)
 }
 
+func requireOneHeadUpdateResult(t *testing.T, want string, send func()) {
+	t.Helper()
+	before := make(map[string]float64)
+	for _, result := range []string{"valid", "unconfirmed", "busy", "timeout", "syncing", "error"} {
+		before[result] = headUpdateResult(result).GetValue()
+	}
+	before[want]++
+	send()
+	for result, value := range before {
+		require.Equal(t, value, headUpdateResult(result).GetValue(), result)
+	}
+}
+
 func headTiming(t *testing.T, name string) *dto.Histogram {
 	t.Helper()
 	var m dto.Metric

@@ -846,7 +846,9 @@ func TestGloasForkChoiceKeepsRejectedUntrackedParent(t *testing.T) {
 		require.ErrorIs(t, err, engine.forkChoiceErr)
 
 		engine.forkChoiceErr = nil // SYNCING on a head-only update.
-		require.Error(t, run(t.Context(), log.New(), cfg, Args{}))
+		requireOneHeadUpdateResult(t, "unconfirmed", func() {
+			require.Error(t, run(t.Context(), log.New(), cfg, Args{}))
+		})
 	})
 	require.Equal(t, []common.Hash{parent, parent}, engine.forkChoiceHeads)
 	require.NotEqual(t, parent, cfg.forkChoice.LastExecutionHead())
@@ -960,11 +962,10 @@ func TestGloasHeadInvalidWithoutKnownAncestorKeepsEmptyVariant(t *testing.T) {
 		require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
 		engine.forkChoiceErr = verdict
 
-		rejected := headUpdateResult("error")
-		before := rejected.GetValue()
-		err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+		requireOneHeadUpdateResult(t, "error", func() {
+			err = notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot)
+		})
 		require.ErrorIs(t, err, errHeadSuperseded)
-		require.Equal(t, before+1, rejected.GetValue())
 		next, _, err := store.GetHeadNode()
 		require.NoError(t, err)
 		require.Equal(t, forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, next)
@@ -1007,12 +1008,23 @@ func TestGloasForkChoiceYieldsWhenJustifiedFallbackUsesRejectedPayload(t *testin
 
 	synctest.Test(t, func(t *testing.T) {
 		started := time.Now()
-		for attempt, reply := range []error{invalid, invalid, execution_client.ErrForkChoiceUpdateTimeout} {
-			engine.forkChoiceErr = reply
-			err := stage.ActionFunc(t.Context(), log.New(), cfg, atTip)
+		for attempt, reply := range []struct {
+			err    error
+			result string
+		}{
+			{invalid, "error"},
+			{invalid, "error"},
+			{execution_client.ErrForkChoiceUpdateTimeout, "timeout"},
+			{execution_client.ErrForkChoiceUpdateSyncing, "syncing"},
+		} {
+			engine.forkChoiceErr = reply.err
+			var err error
+			requireOneHeadUpdateResult(t, reply.result, func() {
+				err = stage.ActionFunc(t.Context(), log.New(), cfg, atTip)
+			})
 			require.NotEqual(t, payload.BlockHash, cfg.forkChoice.LastExecutionHead())
 			require.Equal(t, CleanupAndPruning, stage.TransitionFunc(cfg, atTip, err))
-			require.ErrorIs(t, err, reply)
+			require.ErrorIs(t, err, reply.err)
 			require.Equal(t, time.Duration(attempt)*sleepForSlotRewakeInterval, time.Since(started))
 			head, _, err := cfg.forkChoice.GetHeadNode()
 			require.NoError(t, err)
@@ -1020,7 +1032,7 @@ func TestGloasForkChoiceYieldsWhenJustifiedFallbackUsesRejectedPayload(t *testin
 			require.Equal(t, payload.BlockHash, cfg.forkChoice.GetHeadExecutionHash(head))
 		}
 	})
-	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash, payload.BlockHash}, engine.forkChoiceHeads)
+	require.Equal(t, []common.Hash{payload.BlockHash, payload.BlockHash, payload.BlockHash, payload.BlockHash}, engine.forkChoiceHeads)
 	require.Zero(t, cfg.committedRoot)
 }
 

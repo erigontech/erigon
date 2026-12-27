@@ -99,18 +99,14 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		}
 		switch {
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
-			monitor.ForkChoiceTimeout.Inc()
 			// A forkchoice update that ran out of time is not a rejection, and sync has no payload
 			// to lose by carrying on: the next head will send another one.
 			logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateBusy):
-			monitor.ForkChoiceBusy.Inc()
 			logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateSyncing):
-			monitor.ForkChoiceSyncing.Inc()
 			logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", fcuErr)
 		default:
-			monitor.ForkChoiceError.Inc()
 			return head, fmt.Errorf("failed to run forkchoice: %w", fcuErr)
 		}
 	}
@@ -167,22 +163,36 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 		started := time.Now()
 		_, engineReportedValid, fcuErr = engine.ForkChoiceUpdate(ctx, update.finalized, update.safe, update.executionHead, nil, headVersion)
 		monitor.ForkChoiceUpdateDuration.ObserveDuration(started)
+		countForkChoiceUpdate(engineReportedValid, fcuErr)
 		if engineReportedValid {
-			monitor.ForkChoiceValid.Inc()
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.executionHead)
-		} else if fcuErr == nil {
-			monitor.ForkChoiceUnconfirmed.Inc()
 		}
 		if gloasActive {
 			discardHead := cfg.forkChoice.ApplyGloasHeadVerdict(update.executionHead, engineReportedValid, fcuErr)
 			if discardHead {
-				monitor.ForkChoiceError.Inc()
 				return head, update, fcuErr, cfg.retryAfterHeadRejection(update, fcuErr)
 			}
 		}
 	}
 	cfg.forkChoice.RecordExecutionHead(update.executionHead, fcuErr)
 	return head, update, fcuErr, nil
+}
+
+func countForkChoiceUpdate(engineReportedValid bool, err error) {
+	switch {
+	case engineReportedValid:
+		monitor.ForkChoiceValid.Inc()
+	case err == nil:
+		monitor.ForkChoiceUnconfirmed.Inc()
+	case errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout):
+		monitor.ForkChoiceTimeout.Inc()
+	case errors.Is(err, execution_client.ErrForkChoiceUpdateBusy):
+		monitor.ForkChoiceBusy.Inc()
+	case errors.Is(err, execution_client.ErrForkChoiceUpdateSyncing):
+		monitor.ForkChoiceSyncing.Inc()
+	default:
+		monitor.ForkChoiceError.Inc()
+	}
 }
 
 func (cfg *Cfg) retryAfterHeadRejection(rejected forkChoiceUpdate, fcuErr error) error {
