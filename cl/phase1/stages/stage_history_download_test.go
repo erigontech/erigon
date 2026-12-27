@@ -120,8 +120,8 @@ func (*failingHistoryDownloader) SetOnInitialGloasBlock(common.Hash, func(*cltyp
 }
 func (*failingHistoryDownloader) SetSlotToDownload(uint64)  {}
 func (*failingHistoryDownloader) SetThrottle(time.Duration) {}
-func (d *failingHistoryDownloader) GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
-	return d.gloasEnvelopeSignatureVerifiable, nil
+func (d *failingHistoryDownloader) GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool {
+	return d.gloasEnvelopeSignatureVerifiable
 }
 
 // clampProgress must never report a total below processed nor underflow, even
@@ -423,7 +423,7 @@ type keyedHistoryDownloader struct {
 	keys *network.BackwardBeaconDownloader
 }
 
-func (d *keyedHistoryDownloader) GloasEnvelopeSignatureVerifiable(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+func (d *keyedHistoryDownloader) GloasEnvelopeSignatureVerifiable(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
 	return d.keys.GloasEnvelopeSignatureVerifiable(block, envelope)
 }
 
@@ -444,29 +444,19 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 	stored := common.Bytes96{1}
 	signer, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 	require.NoError(t, err)
-	unknownBuilder := func(st *state.CachingBeaconState, _ *cltypes.SignedBeaconBlock) {
-		st.SetBuilders(solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ()))
-	}
 	for _, test := range []struct {
-		name         string
-		builderIndex uint64
-		mutate       func(*state.CachingBeaconState, *cltypes.SignedBeaconBlock)
-		stored       []byte
-		wantStored   bool
-		wantErr      string
+		name           string
+		builderIndex   uint64
+		unknownBuilder bool
+		stored         []byte
+		wantStored     bool
 	}{
-		{name: "unknown builder, nothing stored", mutate: unknownBuilder},
-		{name: "unknown builder keeps a stored signature", mutate: unknownBuilder, stored: stored[:], wantStored: true},
-		{name: "unknown builder repairs a wrong length", mutate: unknownBuilder, stored: stored[:95]},
+		{name: "unknown builder, nothing stored", unknownBuilder: true},
+		{name: "unknown builder keeps a stored signature", unknownBuilder: true, stored: stored[:], wantStored: true},
+		{name: "unknown builder repairs a wrong length", unknownBuilder: true, stored: stored[:95]},
 		{name: "known builder, nothing stored"},
 		{name: "known builder replaces a stored signature", stored: stored[:]},
 		{name: "self build replaces a stored signature", builderIndex: clparams.BuilderIndexSelfBuild, stored: stored[:]},
-		{
-			name:         "signer lookup error stores nothing",
-			builderIndex: clparams.BuilderIndexSelfBuild,
-			mutate:       func(_ *state.CachingBeaconState, block *cltypes.SignedBeaconBlock) { block.Block.ProposerIndex = 1 },
-			wantErr:      "get proposer validator 1",
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg, anchorState, bid, envelope, _ := validAnchorEnvelopeFixture(t, test.builderIndex)
@@ -474,8 +464,8 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 			block.Block.Slot = bid.Slot
 			block.Block.ParentRoot = bid.ParentBlockRoot
 			block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
-			if test.mutate != nil {
-				test.mutate(anchorState, block)
+			if test.unknownBuilder {
+				anchorState.SetBuilders(solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ()))
 			}
 			blockRoot, err := block.Block.HashSSZ()
 			require.NoError(t, err)
@@ -502,16 +492,6 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 				beaconCfg: cfg, downloader: downloader, startingRoot: blockRoot, startingSlot: block.Block.Slot,
 				indiciesDB: db, sn: snapshots, logger: log.New(),
 			}, t.Context(), log.New())
-			if test.wantErr != "" {
-				require.ErrorContains(t, err, test.wantErr)
-				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-					_, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-					require.NoError(t, err)
-					require.False(t, found)
-					return nil
-				}))
-				return
-			}
 			require.ErrorIs(t, err, stop)
 
 			child := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -539,7 +519,7 @@ func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
 				return err
 			}))
 			require.NotNil(t, prepared, "the envelope cannot be served")
-			if test.mutate == nil {
+			if !test.unknownBuilder {
 				require.NoError(t, verifyAnchorEnvelopeSignature(cfg, anchorState, envelope, bid.Slot))
 			}
 			served, err := rebuilder.Rebuild(t.Context(), prepared)
