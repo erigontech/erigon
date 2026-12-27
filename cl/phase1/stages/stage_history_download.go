@@ -74,7 +74,7 @@ type historyDownloader interface {
 	SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error)
 	SetSlotToDownload(uint64)
 	SetThrottle(time.Duration)
-	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool
+	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error)
 }
 
 type blobHistoryDownloader interface {
@@ -150,10 +150,11 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
 		return err
 	}
-	if !signatureVerifiable {
-		return nil
+	writeSignature := beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent
+	if signatureVerifiable {
+		writeSignature = beacon_indicies.WriteExecutionPayloadEnvelopeSignature
 	}
-	return beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, block.Block.Slot, common.Hash(blockRoot), envelope.Signature)
+	return writeSignature(tx, block.Block.Slot, common.Hash(blockRoot), envelope.Signature)
 }
 
 // clampProgress derives (processed, total) for a backwards download, guarding the
@@ -225,7 +226,10 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			if err := network.ValidateDownloadedGloasEnvelope(cfg.beaconCfg, blk, envelope); err != nil {
 				return false, fmt.Errorf("invalid downloaded Gloas envelope: %w", err)
 			}
-			signatureVerifiable = cfg.downloader.GloasEnvelopeSignatureVerifiable(blk, envelope)
+			signatureVerifiable, err = cfg.downloader.GloasEnvelopeSignatureVerifiable(blk, envelope)
+			if err != nil {
+				return false, fmt.Errorf("look up Gloas envelope signer: %w", err)
+			}
 		}
 		tx, err := cfg.indiciesDB.BeginRw(ctx)
 		if err != nil {
