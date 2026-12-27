@@ -38,7 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-func connectedHosts(t *testing.T) (server, client host.Host) {
+func connectedHosts(t *testing.T) (host.Host, host.Host) {
 	t.Helper()
 	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
@@ -46,7 +46,7 @@ func connectedHosts(t *testing.T) (server, client host.Host) {
 	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
 	t.Cleanup(func() { client.Close() })
-	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
 	return server, client
 }
 
