@@ -75,17 +75,9 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	minServeEpoch := minExecutionPayloadServeEpoch(c.beaconConfig, curEpoch, c.forkChoiceReader.FinalizedCheckpoint().Epoch)
-
-	startSlot := max(req.StartSlot, minServeEpoch*c.beaconConfig.SlotsPerEpoch)
-	if startSlot >= endSlot || startSlot > c.ethClock.GetCurrentSlot() {
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
 		return nil
 	}
-	lowestAvailableSlot := c.forkChoiceReader.LowestAvailableSlot()
-	if c.envelopeRebuilder == nil && startSlot < lowestAvailableSlot {
-		return replyUnavailable()
-	}
-	needsCanonicalParent := c.envelopeRebuilder != nil && startSlot < lowestAvailableSlot
 
 	limit, waited, err := c.startDBRequest(s, int(min(req.Count, maxPayloads))-1)
 	if err != nil {
@@ -94,6 +86,18 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 	start = start.Add(waited)
 	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
 	defer cancel()
+
+	minServeEpoch := minExecutionPayloadServeEpoch(c.beaconConfig, curEpoch, c.forkChoiceReader.FinalizedCheckpoint().Epoch)
+
+	startSlot := max(req.StartSlot, minServeEpoch*c.beaconConfig.SlotsPerEpoch)
+	if startSlot >= endSlot {
+		return nil
+	}
+	lowestAvailableSlot := c.forkChoiceReader.LowestAvailableSlot()
+	if c.envelopeRebuilder == nil && startSlot < lowestAvailableSlot {
+		return replyUnavailable()
+	}
+	needsCanonicalParent := c.envelopeRebuilder != nil && startSlot < lowestAvailableSlot
 
 	head, headSlot, err := c.forkChoiceReader.GetHeadNode()
 	if err != nil {
