@@ -194,7 +194,7 @@ type EVM struct {
 	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
 	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
 	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
-	// the same code skips the shared cache. At most maxJumpDests entries.
+	// the same code skips the shared cache. At most maxJumpDests entries, emptied when the block changes.
 	jumpDests map[accounts.CodeHash]bitvec
 }
 
@@ -295,6 +295,9 @@ func (evm *EVM) ResetBetweenBlocks(blockCtx evmtypes.BlockContext, txCtx evmtype
 // ResetForSystemCall prepares the EVM for another system call while preserving
 // cancellation. System calls within a task share that task's cancellation state.
 func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
+	if blockCtx.BlockNumber != evm.Context.BlockNumber {
+		clear(evm.jumpDests)
+	}
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
