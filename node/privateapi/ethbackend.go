@@ -69,7 +69,8 @@ import (
 // 5.1.0 - add FrameValidationReply.signers
 // 5.2.0 - remove FrameValidationReply.proxy_dependencies
 // 5.2.1 - send txn hashes in place of txns to Block requests that set txn_hashes_only (opt-in, so a patch bump)
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 1}
+// 5.3.0 - remove FrameValidationReply.paymaster and FrameSignerDependency.paymaster
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 3, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.

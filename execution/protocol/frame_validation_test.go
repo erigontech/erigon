@@ -81,6 +81,16 @@ func TestFrameValidationRejectsSeparatePayer(t *testing.T) {
 	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
 }
 
+func TestFrameValidationRejectsPartialApproval(t *testing.T) {
+	for _, flags := range []uint8{0, types.FrameApproveExecution, types.FrameApprovePayment} {
+		tx := &types.FrameTransaction{
+			SenderAddress: common.Address{1},
+			Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: flags}},
+		}
+		require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix, "flags %d", flags)
+	}
+}
+
 func TestFrameValidationProofTarget(t *testing.T) {
 	contract := common.Address{2}
 	tx := &types.FrameTransaction{
@@ -266,6 +276,17 @@ func TestFrameValidationRejectsExecutionGasUsedRead(t *testing.T) {
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
+}
+
+func TestFrameValidationDeploymentReadsExecutionGasUsed(t *testing.T) {
+	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
+	prependCode(t, ts, factory, program.New().Push(frameParamExecutionGasUsed).Push0().Op(vm.FRAMEPARAM, vm.POP).Bytes())
+	expiry := types.Frame{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, math.MaxUint64), Limits: mdgas.MdGas{Execution: 5_000}}
+	tx.Frames = append([]types.Frame{expiry}, tx.Frames...)
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
 }
 
 func TestSenderAsProofVerifierWithUnexecutedSetSelfDelegate(t *testing.T) {
@@ -570,6 +591,18 @@ func TestFrameValidationRejectsDelegatedHelper(t *testing.T) {
 	require.Contains(t, result.Dependencies, helper.Value())
 
 	require.NoError(t, ts.SetCode(helper, types.AddressToECDSADisabledDelegation(accounts.InternAddress(factory)), tracing.CodeChangeSelfDelegation))
+	_, err = ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "delegated validation target")
+}
+
+func TestFrameValidationRejectsDelegatedDeploymentTarget(t *testing.T) {
+	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	ts := evm.TransactionState()
+	implementation := accounts.InternAddress(common.HexToAddress("0x3000"))
+	code, err := ts.GetCode(accounts.InternAddress(factory))
+	require.NoError(t, err)
+	require.NoError(t, ts.SetCode(implementation, code, tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(factory), types.AddressToDelegation(implementation), tracing.CodeChangeAuthorization))
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "delegated validation target")
 }

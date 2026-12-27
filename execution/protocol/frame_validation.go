@@ -414,7 +414,10 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 			}
 		}
 	case vm.FRAMEPARAM:
-		banned = verifying && len(stack) > 1 && stack[len(stack)-2].Eq(uint256.NewInt(frameParamExecutionGasUsed))
+		if verifying && len(stack) > 1 {
+			selector := &stack[len(stack)-2]
+			banned = selector.IsUint64() && selector.Uint64() == frameParamExecutionGasUsed
+		}
 	case vm.APPROVE:
 		if len(stack) >= 3 {
 			banned = !stack[len(stack)-3].IsUint64() || stack[len(stack)-3].Uint64() != uint64(ctx.Transaction.Frames[ctx.Index].Flags)
