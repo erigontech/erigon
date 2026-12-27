@@ -551,8 +551,7 @@ func extractBootstrapCommitmentAnchors(ctx context.Context, inv *snapshot.Invent
 			// touches the bad bytes. Drops the Inventory entry so
 			// chain.toml stops advertising it.
 			if errors.Is(err, integrity.ErrCommitmentRecordInvalid) && snapDir != "" {
-				quarantineCorruptStateFileFamily(snapDir, entry.Name, "extract-panic-or-parse-fail", logger)
-				inv.RemoveFile(entry.Name)
+				quarantineCorruptStateFileFamily(snapDir, entry.Name, "extract-panic-or-parse-fail", inv, logger)
 			}
 			continue
 		}
@@ -598,7 +597,7 @@ func safeExtractCommitmentRecord(ctx context.Context, tx kv.TemporalTx, startTxN
 // Best-effort — os errors are logged but do not fail the caller: the
 // point is to survive corruption at boot, not to make bootstrap fail on
 // a rename hiccup.
-func quarantineCorruptStateFileFamily(snapDir, primaryName, reason string, logger log.Logger) {
+func quarantineCorruptStateFileFamily(snapDir, primaryName, reason string, inv *snapshot.Inventory, logger log.Logger) {
 	// Producers spell a state file either as a layout path or as a bare
 	// basename. The stem is a property of the file, not of the spelling.
 	base := path.Base(primaryName)
@@ -647,6 +646,15 @@ func quarantineCorruptStateFileFamily(snapDir, primaryName, reason string, logge
 	if len(renamed) > 0 && logger != nil {
 		logger.Warn("[storage] quarantined corrupt commitment file family",
 			"primary", primaryName, "reason", reason, "renamed", renamed)
+	}
+
+	// The bytes are untrustworthy, so a replacement has to come from
+	// elsewhere. Removing the entry would otherwise claim the name for a local
+	// producer this path never starts, and nothing fetches a peer's copy of a
+	// name a producer owns.
+	if inv != nil {
+		inv.RemoveFile(primaryName)
+		inv.AbandonRebuild(primaryName)
 	}
 }
 

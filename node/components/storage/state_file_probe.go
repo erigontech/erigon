@@ -95,8 +95,7 @@ func probeBootstrapDomainFiles(inv *snapshot.Inventory, snapDir string, logger l
 					logger.Warn("[storage] bootstrap probe: quarantining domain file with mis-sized accessor",
 						"domain", domain, "file", entry.Name, "err", err)
 				}
-				quarantineCorruptStateFileFamily(snapDir, entry.Name, "accessor-past-kv-end", logger)
-				inv.RemoveFile(entry.Name)
+				quarantineCorruptStateFileFamily(snapDir, entry.Name, "accessor-past-kv-end", inv, logger)
 				quarantined++
 			}
 		}

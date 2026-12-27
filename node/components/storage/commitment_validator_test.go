@@ -310,7 +310,7 @@ func TestQuarantineCorruptStateFileFamily(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(domainDir, f), []byte("test"), 0o644))
 	}
 
-	quarantineCorruptStateFileFamily(snapDir, targetFamily[0], "test", log.New())
+	quarantineCorruptStateFileFamily(snapDir, targetFamily[0], "test", nil, log.New())
 
 	// Every file in the target family is now <name>.corrupt.
 	for _, f := range targetFamily {
@@ -344,7 +344,7 @@ func TestQuarantineCorruptStateFileFamily_Idempotent(t *testing.T) {
 	stem := "v2.1-commitment.300-301"
 	require.NoError(t, os.WriteFile(filepath.Join(domainDir, stem+".kv.corrupt"), []byte("test"), 0o644))
 
-	quarantineCorruptStateFileFamily(snapDir, stem+".kv", "test", log.New())
+	quarantineCorruptStateFileFamily(snapDir, stem+".kv", "test", nil, log.New())
 
 	_, statErr := os.Stat(filepath.Join(domainDir, stem+".kv.corrupt"))
 	require.NoError(t, statErr, "existing .corrupt file must be left alone")
@@ -376,7 +376,7 @@ func TestQuarantineCorruptStateFileFamily_TakesTheSetWhateverTheSpelling(t *test
 				require.NoError(t, os.WriteFile(filepath.Join(domainDir, f), []byte("test"), 0o644))
 			}
 
-			quarantineCorruptStateFileFamily(snapDir, spelling, "test", log.New())
+			quarantineCorruptStateFileFamily(snapDir, spelling, "test", nil, log.New())
 
 			for _, f := range family {
 				orig := filepath.Join(domainDir, f)
@@ -387,4 +387,35 @@ func TestQuarantineCorruptStateFileFamily_TakesTheSetWhateverTheSpelling(t *test
 			}
 		})
 	}
+}
+
+// Quarantine says the local bytes are not to be trusted, so a good copy has to
+// come from somewhere else. Dropping the entry claims the name for a local
+// producer, and with the claim standing nothing can deliver: the builder will
+// not produce a name a peer publishes, and the downloader will not fetch a name
+// a producer owns.
+func TestQuarantineLeavesTheSetFetchable(t *testing.T) {
+	t.Parallel()
+	snapDir := t.TempDir()
+	domainDir := filepath.Join(snapDir, "domain")
+	require.NoError(t, os.MkdirAll(domainDir, 0o755))
+
+	const name = "v2.0-accounts.410-411.kv"
+	require.NoError(t, os.WriteFile(filepath.Join(domainDir, name), []byte("bad bytes"), 0o644))
+
+	inv := snapshot.NewInventory()
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+		Name:     name,
+		Domain:   snapshot.Domain("accounts"),
+		FromStep: 410,
+		ToStep:   411,
+		Local:    true,
+	}))
+	require.False(t, inv.IsProducing(name), "a file present in the set is not in flux")
+
+	quarantineCorruptStateFileFamily(snapDir, name, "test", inv, log.New())
+
+	require.NoFileExists(t, filepath.Join(domainDir, name), "the corrupt bytes are moved aside")
+	require.False(t, inv.IsProducing(name),
+		"a quarantine owes no rebuild, so it must not leave the name owned by a producer")
 }
