@@ -582,7 +582,7 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	if len(contract.Code) == 0 {
 		return nil, gas, mdgas.MdGasUsage{}, nil
 	}
-	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, &contract, input, readOnly)
+	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, false, &contract, input, readOnly)
 	return evm.runFrames()
 }
 
@@ -829,19 +829,19 @@ func (evm *EVM) topContext() *CallContext {
 	return evm.callStack.frames[len(evm.callStack.frames)-1].child
 }
 
-// returnToCaller ends the top frame, whose code stopped with ret and err, and returns the caller's
-// context and the pc after its call opcode.
 func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
 	frames := evm.callStack.frames
-	f := &frames[len(frames)-1]
-	ret, gasRemaining, gasUsed, err := evm.endFrame(f, ctx, ret, err)
+	f := frames[len(frames)-1]
+	ret, gasRemaining, gasUsed, err := evm.endFrame(&f, ctx, ret, err)
+	// The callee's operand stack is released before the caller takes the result, so hooks that run
+	// code meanwhile build on the caller's stack.
+	evm.popFrame(ctx)
 	parent := frames[len(frames)-2].child
 	if f.typ == CREATE || f.typ == CREATE2 {
 		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
 	} else {
 		parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed.StateSpill, err)
 	}
-	evm.popFrame(ctx)
 	return parent, parent.savedPC + 1
 }
 
@@ -879,7 +879,7 @@ func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) 
 	}
 	evm.intraBlockState.PopSnapshot(f.snapshot)
 	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
-	if evm.callTracingEnabled() {
+	if f.gasTracing {
 		evm.captureEnd(depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
 	}
 	return ret, gasRemaining, gasUsed, err

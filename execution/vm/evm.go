@@ -519,7 +519,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// The contract is a scoped environment for this execution context only.
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
-		evm.pushFrame(CALL, caller, addr, gas, snapshot, &contract, input, false)
+		evm.pushFrame(CALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
 		if depth > 0 {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
@@ -612,7 +612,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
-		evm.pushFrame(CALLCODE, caller, addr, gas, snapshot, &contract, input, false)
+		evm.pushFrame(CALLCODE, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
 		if depth > 0 {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
@@ -688,7 +688,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	case code.Len() > 0:
 		contract := Contract{caller: callerAddress, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
-		evm.pushFrame(DELEGATECALL, caller, addr, gas, snapshot, &contract, input, false)
+		evm.pushFrame(DELEGATECALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
 		if depth > 0 {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
@@ -777,7 +777,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
-		evm.pushFrame(STATICCALL, caller, addr, gas, snapshot, &contract, input, true)
+		evm.pushFrame(STATICCALL, caller, addr, gas, snapshot, gasTracing, &contract, input, true)
 		if depth > 0 {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
@@ -796,6 +796,7 @@ type callFrame struct {
 	addr            accounts.Address
 	gas             mdgas.MdGas
 	snapshot        int
+	gasTracing      bool
 	restoreReadonly bool
 	child           *CallContext
 	retOffset       uint64
@@ -805,13 +806,13 @@ type callFrame struct {
 }
 
 // pushFrame records a call or create whose code the loop runs, builds the context for that code and enters it.
-func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, contract *Contract, input []byte, readOnly bool) {
+func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
 	child := evm.getCallContext(contract, input, gas)
 	_, child.slots.on = evm.intraBlockState.ReadStamp()
 	child.slots.misses = 0
 	restoreReadonly := readOnly && !evm.readOnly
 	evm.callStack.frames = append(evm.callStack.frames, callFrame{
-		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot,
+		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot, gasTracing: gasTracing,
 		restoreReadonly: restoreReadonly, child: child,
 	})
 	// Every returning call sets new return data, so the old buffer need not be kept.
@@ -1020,7 +1021,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		return ret, address, gasRemaining, gasUsed, err
 	}
 	entered = true
-	evm.pushFrame(typ, caller, address, gas, snapshot, &contract, nil, false)
+	evm.pushFrame(typ, caller, address, gas, snapshot, gasTracing, &contract, nil, false)
 	if depth > 0 {
 		return nil, address, gasRemaining, gasUsed, errEnterFrame
 	}
