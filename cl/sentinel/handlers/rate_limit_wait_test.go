@@ -397,7 +397,7 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 }
 
 func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
-	const later = 3 * time.Second
+	const later, laterChunkTime = 3 * time.Second, 9 * time.Second
 	f := newSlowLinkFixture(t)
 	f.handlers.me = testLocalNode(t)
 	db := f.handlers.indiciesDB
@@ -413,7 +413,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 		laterChunks    int
 		laterEnd       time.Duration
 	}{
-		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, slowLinkChunks, later + slowLinkChunks*later},
+		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, slowLinkChunks, later + slowLinkChunks*laterChunkTime},
 		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
 		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
 	} {
@@ -437,7 +437,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 					if tc.tokenWait > 0 {
 						setTokens(f.handlers.rateLimiter, newPeerTestStream(t, request, "peer"), 1, (slowLinkChunks-1)/tc.tokenWait.Seconds())
 					}
-					second = append(second, f.start(t, &wg, request, "peer", later))
+					second = append(second, f.start(t, &wg, request, "peer", laterChunkTime))
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
 				ping := f.start(t, &wg, slowLinkCase{"ping", communication.PingProtocolV1, &cltypes.Ping{}}, "peer", 0)
