@@ -51,7 +51,7 @@
   no-ramdisk: true
 - shard: transactiontests-devnet-race
   workers: 12
-  max-allowed-failures: 36 # hegota-devnet-1 EIP-8141 is not implemented yet: https://github.com/erigontech/erigon/issues/28281
+  max-allowed-failures: 38 # hegota-devnet-1 EIP-8141 not implemented on main (https://github.com/erigontech/erigon/issues/28281); +2 for the v1.0.0 fixtures' pre-#12845 12000 frame intrinsic vs the live 9000 (https://github.com/erigontech/erigon/issues/28540)
   no-ramdisk: true
 - shard: statetests-legacy-parallel
   workers: 12

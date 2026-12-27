@@ -373,6 +373,10 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
+func (*ecrecoverAccountCode) RequiredGas(input []byte) uint64 {
+	return params.EcrecoverGasEIP8151
+}
+
 func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
@@ -404,21 +408,17 @@ func ecrecoverCodeAllowed(ts *state.TransactionState, signer accounts.Address) (
 	return types.EcrecoverCodeAllowed(code), err
 }
 
-var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
-
 func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, input []byte) bool {
-	// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
-	if !ts.HasTransientSlots(signer) {
+	if !ts.HasVouchSlots(signer) {
 		return false
 	}
 
 	// A vouch covers the 128 bytes ECRECOVER reads. Inputs share a vouch if they
 	// match after right-padding with zeros or truncation to that length.
-	var preimage [len(ecrecoverVouchPrefix) + ecRecoverInputLength]byte
-	copy(preimage[:], ecrecoverVouchPrefix[:])
-	copy(preimage[len(ecrecoverVouchPrefix):], input)
+	var preimage [ecRecoverInputLength]byte
+	copy(preimage[:], input)
 	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
-	vouch := ts.GetTransientState(signer, &key)
+	vouch := ts.GetVouch(signer, &key)
 	return !vouch.IsZero()
 }
 

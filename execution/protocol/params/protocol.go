@@ -41,11 +41,11 @@ const (
 	TxGasContractCreation uint64 = 53000 // Per transaction that creates a contract. NOTE: Not payable on data of calls between transactions.
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
-	FrameIntrinsicGas uint64 = 12_000
-	// A protocol verifier accepts only a valid proof of one fixed length, so its
-	// proof cannot carry arbitrary data and pays a lower floor than other bytes.
-	FrameProofFloorGasPerByte uint64 = 48
-	FrameOverheadGas          uint64 = 475
+	FrameIntrinsicGas uint64 = 9_000
+	FrameOverheadGas  uint64 = 475
+	// EIP-8141 signature floor: a protocol verifier's proof bytes are priced below
+	// FLOOR_GAS_PER_BYTE (provisional until EIP-8288 aggregates signatures).
+	SignatureFloorGasPerByte uint64 = 48
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.
@@ -157,13 +157,16 @@ const (
 
 	// Precompiled contract gas prices
 
-	EcrecoverGas        uint64 = 3000 // Elliptic curve sender recovery gas price
-	Sha256BaseGas       uint64 = 60   // Base price for a SHA256 operation
-	Sha256PerWordGas    uint64 = 12   // Per-word price for a SHA256 operation
-	Ripemd160BaseGas    uint64 = 600  // Base price for a RIPEMD160 operation
-	Ripemd160PerWordGas uint64 = 120  // Per-word price for a RIPEMD160 operation
-	IdentityBaseGas     uint64 = 15   // Base price for a data copy operation
-	IdentityPerWordGas  uint64 = 3    // Per-work price for a data copy operation
+	EcrecoverGas uint64 = 3000 // Elliptic curve sender recovery gas price
+	// EIP-8151 lowers the ecRecover base so the warm total (base + code-access + code-query)
+	// stays at the historical 3000 gas.
+	EcrecoverGasEIP8151 uint64 = EcrecoverGas - 2*WarmStorageReadCostEIP2929 // 2800
+	Sha256BaseGas       uint64 = 60                                          // Base price for a SHA256 operation
+	Sha256PerWordGas    uint64 = 12                                          // Per-word price for a SHA256 operation
+	Ripemd160BaseGas    uint64 = 600                                         // Base price for a RIPEMD160 operation
+	Ripemd160PerWordGas uint64 = 120                                         // Per-word price for a RIPEMD160 operation
+	IdentityBaseGas     uint64 = 15                                          // Base price for a data copy operation
+	IdentityPerWordGas  uint64 = 3                                           // Per-work price for a data copy operation
 
 	Bn254AddGasByzantium             uint64 = 500    // Byzantium gas needed for an elliptic curve addition
 	Bn254AddGasIstanbul              uint64 = 150    // Gas needed for an elliptic curve addition

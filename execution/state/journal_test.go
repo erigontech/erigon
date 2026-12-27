@@ -82,6 +82,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			ts := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
 			ts.ResetFrameTransientStorage()
 		}},
+		{"vouchStorageChange", kindVouchStorage, func(j *journal) { j.vouchStorageChange(addr, 0, val) }},
 	}
 
 	covered := map[entryKind]bool{}

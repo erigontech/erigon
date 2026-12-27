@@ -73,12 +73,20 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !delegated {
 		return code, nil
 	}
-	if evm.depth == 0 && evm.FrameContext != nil && bytes.Equal(code.Bytes, types.FrameKeyedAccountCode) {
-		// A frame at a keyed account runs the default code: nothing is loaded from the delegate.
+	if evm.FrameContext != nil && evm.depth == 0 && bytes.Equal(code.Bytes, frameKeyedAccountCode) {
+		// A frame entering a keyed account runs the protocol default code, not
+		// its delegate's, so it does not follow the indicator or access the
+		// default account. A nested message call does follow the indicator.
 		return accounts.EmptyCode, nil
 	}
 	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
+		evm.intraBlockState.MarkAddressAccess(target, false)
+		return accounts.EmptyCode, nil
+	}
+	if _, isPrecompile := evm.precompile(target); isPrecompile {
+		// Following a delegation disables precompile dispatch: the target
+		// resolves to empty code and the precompile's native logic never runs.
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
@@ -924,12 +932,28 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
 
+	// EIP-7851: initcode that recorded a self-delegation deposits the indicator
+	// as the account's code instead of the returned data. Non-empty returned data
+	// while an indicator is pending fails the creation.
+	selfDelegateDeposit := false
+	if err == nil && evm.chainRules.IsBogota {
+		if pending := evm.intraBlockState.PendingDelegation(address); !pending.IsNil() {
+			if len(ret) != 0 {
+				err = ErrInvalidCode
+			} else {
+				ret = types.AddressToECDSADisabledDelegation(pending)
+				evm.intraBlockState.ConsumePendingDelegation(address)
+				selfDelegateDeposit = true
+			}
+		}
+	}
 	// EIP-170: Contract code size limit
 	if err == nil {
 		err = CheckMaxCodeSize(len(ret), evm.chainRules)
 	}
-	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if err == nil && evm.chainRules.IsLondon && len(ret) >= 1 && ret[0] == 0xEF {
+	// Reject code starting with 0xEF if EIP-3541 is enabled. The EIP-7851 delegation
+	// indicator is the one exemption.
+	if err == nil && evm.chainRules.IsLondon && !selfDelegateDeposit && len(ret) >= 1 && ret[0] == 0xEF {
 		err = ErrInvalidCode
 	}
 	// If the contract creation ran successfully and no errors were returned,
