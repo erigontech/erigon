@@ -705,7 +705,8 @@ func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvances(t *testing.T)
 				defer func() { beaconAPIClient = previousClient }()
 
 				ctx := t.Context()
-				rpcClient, cfg := newContextBlockingBeaconRPC(ctx, newContextBlockingSentinel())
+				sentinel := newContextBlockingSentinel()
+				rpcClient, cfg := newContextBlockingBeaconRPC(ctx, sentinel)
 				downloader := NewForwardBeaconDownloader(ctx, rpcClient, cfg)
 				downloader.SetHighestProcessedSlot(10)
 				downloader.SetHTTPFallbackURL("http://beacon.invalid")
@@ -745,6 +746,11 @@ func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvances(t *testing.T)
 				require.Equal(t, uint64(20), downloader.GetHighestProcessedSlot(), "HTTP fallback did not request the block")
 				require.Equal(t, tc.preferred, requestDelay == 0, "HTTP fallback requested the block after %s", requestDelay)
 				require.Equal(t, !tc.duringFetch, accepted, "HTTP response accepted")
+				select {
+				case <-sentinel.started:
+				default:
+					require.Fail(t, "no peer was asked")
+				}
 				require.False(t, processed, "HTTP response was not revalidated before processing")
 			})
 		})
