@@ -153,6 +153,24 @@ func snapDirCandidates(snapDir string) []string {
 	return candidates
 }
 
+// PrimaryOnDisk reports whether the primary of the set this file belongs to is
+// on disk. The symmetric question to AccessorsOnDisk, and the one a member has
+// to ask: a primary's accessors can be built from it, but nothing produces a
+// primary from the files that describe it, so a member whose primary is absent
+// describes nothing. Names the schema cannot resolve answer true — the question
+// was not askable, which is not the same as answered no.
+func PrimaryOnDisk(snapDir, member string) bool {
+	if snapDir == "" {
+		return true
+	}
+	primary, ok := PrimaryOf(member)
+	if !ok {
+		return true
+	}
+	_, err := os.Stat(ResolveExistingPath(snapDir, primary))
+	return err == nil
+}
+
 // AccessorIndex answers AccessorsOnDisk's question for many primaries from one
 // reading of the snapshot directories. It is a snapshot of the disk at the
 // moment it was built, so callers rebuild it as often as they need the answer

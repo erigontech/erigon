@@ -77,6 +77,17 @@ func BuildOnIndexing(builder IndexBuilder, inv *snapshot.Inventory, snapDir stri
 		// builder sweeps every segment regardless of what it is handed,
 		// so what actually keeps a build off an in-flight file is the
 		// download check inside the sweep itself.
+		// A member whose primary is absent is a part: its set is missing a
+		// declared member, so nothing may release it. Released, it is a
+		// member no reader can open and no arrival can complete, because a
+		// set that is not being established acquires nothing.
+		if !snapshot.PrimaryOnDisk(snapDir, e.Name) {
+			if logger != nil {
+				logger.Debug("[storage-lifecycle] held back: the primary of this member's set is not on disk",
+					"file", e.Name)
+			}
+			return nil
+		}
 		if waiting, ok := depsExpected(inv, e.Dependencies); ok {
 			// Logged because a download that never resolves leaves this
 			// file here indefinitely, and a silent wait looks exactly

@@ -2115,6 +2115,24 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/snapshot/atomic_set.go",
+    "decl": "AccessorIndex.Has",
+    "rules": [
+      "Ownership.release_is_group_wise"
+    ],
+    "hash": "b5b7701182641ad4",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/atomic_set.go",
+    "decl": "PrimaryOnDisk",
+    "rules": [
+      "Ownership.no_reader_sees_a_part"
+    ],
+    "hash": "e89636ac85af3b2a",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/snapshot/attestation.go",
     "decl": "Attestation",
     "rules": [

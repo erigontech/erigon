@@ -354,3 +354,28 @@ func TestBuildOnIndexing_DoesNotBuildADependencyThatIsExpected(t *testing.T) {
 	require.Equal(t, snapshot.LifecycleDownloaded, state,
 		"not advanced either — a later sweep decides once the download resolves")
 }
+
+// An accessor on disk whose primary is not is a part: its set is missing a
+// declared member, so nothing may release it. Released, it is a member no
+// reader can open and no arrival can complete — the coordinate can then be
+// neither published nor abandoned.
+func TestBuildOnIndexing_AccessorWithoutItsPrimaryDoesNotAdvance(t *testing.T) {
+	snapDir := t.TempDir()
+	inv := snapshot.NewInventory()
+	accessor := &snapshot.FileEntry{
+		Name:     "domain/v2.0-commitment.410-411.bt",
+		Domain:   snapshot.DomainCommitment,
+		FromStep: 410,
+		ToStep:   411,
+		Local:    true,
+	}
+	require.NoError(t, inv.AddFile(accessor))
+	writeFile(t, snapDir, accessor.Name)
+
+	builder := &countingNoopBuilder{}
+	require.NoError(t, BuildOnIndexing(builder, inv, snapDir, nil, nil)(context.Background(), accessor))
+
+	state, _ := inv.LifecycleState(accessor.Name)
+	require.Equal(t, snapshot.LifecycleDownloaded, state,
+		"an accessor whose primary is absent is a part; releasing it strands the coordinate")
+}

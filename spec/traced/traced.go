@@ -4304,6 +4304,44 @@ var StorageVerifyPostUnwindDBImage = Translation{
 	},
 }
 
+// SnapshotAccessorIndexHas is the recorded translation of one rule into
+// node/components/storage/snapshot/atomic_set.go, AccessorIndex.Has.
+//
+// Rules carried:
+//   - Ownership.release_is_group_wise, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.AccessorIndex.Has].
+//
+// Code hash b5b7701182641ad4; a test runs it.
+var SnapshotAccessorIndexHas = Translation{
+	File:     "node/components/storage/snapshot/atomic_set.go",
+	Decl:     "AccessorIndex.Has",
+	Hash:     "b5b7701182641ad4",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_release_is_group_wise,
+	},
+}
+
+// SnapshotPrimaryOnDisk is the recorded translation of one rule into
+// node/components/storage/snapshot/atomic_set.go, PrimaryOnDisk.
+//
+// Rules carried:
+//   - Ownership.no_reader_sees_a_part, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.PrimaryOnDisk].
+//
+// Code hash e89636ac85af3b2a; a test runs it.
+var SnapshotPrimaryOnDisk = Translation{
+	File:     "node/components/storage/snapshot/atomic_set.go",
+	Decl:     "PrimaryOnDisk",
+	Hash:     "e89636ac85af3b2a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_no_reader_sees_a_part,
+	},
+}
+
 // SnapshotAttestation is the recorded translation of 9 rules into
 // node/components/storage/snapshot/attestation.go, Attestation.
 //

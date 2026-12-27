@@ -169,3 +169,37 @@ func TestAccessorIndex_PartialAccessorSetIsNotAccessored(t *testing.T) {
 	require.True(t, NewAccessorIndex(snapDir).Has(kv),
 		"the complete set is accessored")
 }
+
+// A member names its own set, so the question "is my primary here" is askable
+// from the member itself. Answered no, the member is a part.
+func TestPrimaryOnDisk(t *testing.T) {
+	snapDir := t.TempDir()
+	const primary = "domain/v3.0-commitment.410-411.kv"
+	const accessor = "domain/v2.0-commitment.410-411.bt"
+
+	if PrimaryOnDisk(snapDir, accessor) {
+		t.Errorf("PrimaryOnDisk(%q) = true with no primary on disk", accessor)
+	}
+
+	path := filepath.Join(snapDir, filepath.FromSlash(primary))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+
+	if !PrimaryOnDisk(snapDir, accessor) {
+		t.Errorf("PrimaryOnDisk(%q) = false with its primary on disk", accessor)
+	}
+	if !PrimaryOnDisk(snapDir, primary) {
+		t.Errorf("PrimaryOnDisk(%q) = false for the primary itself", primary)
+	}
+}
+
+// A name the schema cannot resolve leaves the question unasked, which is not
+// the same as answered no: holding such a file back would strand it.
+func TestPrimaryOnDiskAnswersTrueWhenUnaskable(t *testing.T) {
+	if !PrimaryOnDisk("", "domain/v2.0-commitment.410-411.bt") {
+		t.Error("PrimaryOnDisk with no snapshot directory must not hold a member back")
+	}
+	if !PrimaryOnDisk(t.TempDir(), "not-a-snapshot-name") {
+		t.Error("PrimaryOnDisk for an unresolvable name must not hold a member back")
+	}
+}

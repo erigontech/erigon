@@ -154,8 +154,13 @@ var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_usable
 var _ = traced.Lookup_writes
 var _ = traced.Ownership_a_removal_can_always_retract_its_claim
+var _ = traced.Ownership_no_reader_sees_a_part
+var _ = traced.Ownership_release_is_group_wise
 var _ = traced.Ownership_rewrite_needs_no_reader
 var _ = traced.Ownership_strandedClaim
+
+// Ownership.release_is_group_wise
+var _ = (*AccessorIndex).Has
 
 // Ownership.a_removal_can_always_retract_its_claim
 var _ = (*Inventory).AbandonRebuild
@@ -207,6 +212,9 @@ var _ = ParseAttestation
 
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = PopulateFromName
+
+// Ownership.no_reader_sees_a_part
+var _ = PrimaryOnDisk
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = QualifyType
