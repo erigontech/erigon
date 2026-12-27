@@ -67,15 +67,14 @@ var (
 type ChainSegmentInsertionResult uint
 
 const (
-	Success                        ChainSegmentInsertionResult = 0
-	InvalidBlock                   ChainSegmentInsertionResult = 1
-	MissingSegment                 ChainSegmentInsertionResult = 2
-	BelowAnchor                    ChainSegmentInsertionResult = 3
-	LogisticError                  ChainSegmentInsertionResult = 4
-	PreValidated                   ChainSegmentInsertionResult = 5
-	Started                        ChainSegmentInsertionResult = 6
-	ReplayRequired                 ChainSegmentInsertionResult = 7
-	PrecomputedEpochStateAvailable ChainSegmentInsertionResult = 8
+	Success        ChainSegmentInsertionResult = 0
+	InvalidBlock   ChainSegmentInsertionResult = 1
+	MissingSegment ChainSegmentInsertionResult = 2
+	BelowAnchor    ChainSegmentInsertionResult = 3
+	LogisticError  ChainSegmentInsertionResult = 4
+	PreValidated   ChainSegmentInsertionResult = 5
+	Started        ChainSegmentInsertionResult = 6
+	ReplayRequired ChainSegmentInsertionResult = 7
 )
 
 func (r ChainSegmentInsertionResult) String() string {
@@ -96,8 +95,6 @@ func (r ChainSegmentInsertionResult) String() string {
 		return "segment started"
 	case ReplayRequired:
 		return "parent state needs a replay"
-	case PrecomputedEpochStateAvailable:
-		return "precomputed epoch state available"
 	default:
 		return fmt.Sprintf("%d <unknown>", r)
 	}

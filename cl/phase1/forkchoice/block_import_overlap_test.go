@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
-	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
@@ -424,13 +423,13 @@ func TestBlockImportOverlapMatchesSerial(t *testing.T) {
 			overlapRoots := []common.Hash{overlap.graph.AnchorRoot()}
 			epochs := []uint64{state.Epoch(serialAnchor)}
 			epochStarts := 0
-			epochBoundaryBlocks := 0
+			serialBoundaryBlocks := 0
 			parentSlot := overlapAnchor.Slot()
 			for index := range serialBlocks {
 				serialBlock := serialBlocks[index]
 				overlapBlock := overlapBlocks[index]
 				if overlapBlock.Block.Slot/overlap.store.beaconCfg.SlotsPerEpoch > parentSlot/overlap.store.beaconCfg.SlotsPerEpoch {
-					epochBoundaryBlocks++
+					serialBoundaryBlocks++
 				}
 				if serialBlock.Block.Slot%serial.store.beaconCfg.SlotsPerEpoch == 0 {
 					if epochStarts == 0 {
@@ -438,6 +437,9 @@ func TestBlockImportOverlapMatchesSerial(t *testing.T) {
 						tickOverlapStore(overlap, overlapBlock)
 						require.NoError(t, serial.store.precomputeNextEpochState(t.Context(), serialBlock.Block.Slot))
 						require.NoError(t, overlap.store.precomputeNextEpochState(t.Context(), overlapBlock.Block.Slot))
+						if fullValidation && overlap.store.hasNextEpochState(overlapBlock.Block) {
+							serialBoundaryBlocks--
+						}
 					}
 					epochStarts++
 				}
@@ -458,7 +460,7 @@ func TestBlockImportOverlapMatchesSerial(t *testing.T) {
 				require.NotNil(t, overlap.graph.CurrentStateLocked(overlapRoot))
 				parentSlot = overlapBlock.Block.Slot
 			}
-			require.Equal(t, int64(len(overlapBlocks)-epochBoundaryBlocks), hookCount.Load())
+			require.Equal(t, int64(len(overlapBlocks)-serialBoundaryBlocks), hookCount.Load())
 			if fixture.name != "electra" {
 				require.Positive(t, epochStarts, "fixture must cover an epoch-first block")
 			}
@@ -570,51 +572,33 @@ func TestBlockImportOverlapPriorEpochBlockUsesCommitTime(t *testing.T) {
 	assertOverlapForkGraphArtifactsEqual(t, serial, overlap, serialRoot, overlapRoot, block.Block.Slot)
 }
 
-func TestBlockImportOverlapSkipsPrecomputedEpochState(t *testing.T) {
-	const targetIndex = 32
+func TestBlockImportOverlapPreparesEpochFirstBlockDuringNewPayload(t *testing.T) {
+	const targetIndex = 31
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	engine, entered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
-	released := false
-	defer func() {
-		if !released {
-			close(releaseEL)
-		}
-	}()
+	release := sync.OnceFunc(func() { close(releaseEL) })
+	defer release()
 	test := newOverlapTestStore(t, anchor, engine, false)
 	for index := range targetIndex {
 		importOverlapSetupBlock(t, test, blocks[index])
 	}
 	block := blocks[targetIndex]
-	test.store.mu.RLock()
-	parentState := test.graph.CurrentStateLocked(block.Block.ParentRoot)
-	require.NotNil(t, parentState)
-	parentSlot := parentState.Slot()
-	precomputed, err := parentState.Copy()
-	test.store.mu.RUnlock()
-	require.NoError(t, err)
-	require.Equal(t, parentSlot/test.store.beaconCfg.SlotsPerEpoch, block.Block.Slot/test.store.beaconCfg.SlotsPerEpoch)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(precomputed, block.Block.Slot))
-	_, err = precomputed.HashSSZ()
-	require.NoError(t, err)
+	require.Zero(t, block.Block.Slot%test.store.beaconCfg.SlotsPerEpoch)
 	tickOverlapStore(test, block)
-	test.graph.SetNextEpochState(block.Block.ParentRoot, precomputed)
-	var hookCount atomic.Int64
-	test.store.blockImportPrepareHook = func() { hookCount.Add(1) }
-	skipCounter := blockImportOverlapCounter.WithLabelValues("skipped_precomputed_epoch_state")
-	skipBefore := skipCounter.GetValue()
+	require.NoError(t, test.store.precomputeNextEpochState(t.Context(), block.Block.Slot))
+	prepared := make(chan struct{}, 1)
+	test.store.blockImportPrepareHook = func() { prepared <- struct{}{} }
+	hits := metrics.GetOrCreateCounterVec("caplin_next_epoch_state_outcomes_total", []string{"outcome"}).WithLabelValues("hit")
+	hitBefore := hits.GetValue()
+	newest := test.graph.NewestLightClientUpdate()
 	done := make(chan error, 1)
 	go func() { done <- test.store.OnBlock(t.Context(), block, true, true, false) }()
 	awaitSignal(t, entered, "NewPayload")
-	test.store.mu.RLock()
-	parentCurrentDuringEL := test.graph.CurrentStateLocked(block.Block.ParentRoot) != nil
-	test.store.mu.RUnlock()
-	close(releaseEL)
-	released = true
+	awaitSignal(t, prepared, "the epoch-first block's prepare")
+	assertOverlapBlockNotPublished(t, test, block, newest)
+	release()
 	require.NoError(t, awaitOnBlock(t, done))
-
-	require.True(t, parentCurrentDuringEL)
-	require.Zero(t, hookCount.Load())
-	require.Equal(t, 1.0, skipCounter.GetValue()-skipBefore)
+	require.Equal(t, 1.0, hits.GetValue()-hitBefore)
 }
 
 func TestBlockImportOverlapEpochBoundaryAcceptsPrecomputeDuringEL(t *testing.T) {
@@ -657,11 +641,11 @@ func TestBlockImportOverlapEpochBoundaryAcceptsPrecomputeDuringEL(t *testing.T) 
 	require.NoError(t, test.store.OnBlock(t.Context(), block, true, true, false))
 	require.Zero(t, outcomes.WithLabelValues("late").GetValue()-lateBefore)
 	require.Equal(t, 1.0, outcomes.WithLabelValues("hit").GetValue()-hitBefore)
-	require.Zero(t, hookCount.Load())
-	require.Equal(t, 2.0, skipCounter.GetValue()-skipBefore)
+	require.Equal(t, int64(1), hookCount.Load())
+	require.Equal(t, 1.0, skipCounter.GetValue()-skipBefore)
 }
 
-func TestBlockImportOverlapRetryPreservesPrecomputedEpochState(t *testing.T) {
+func TestBlockImportOverlapRetryAfterDiscardedEpochFirstBlock(t *testing.T) {
 	const targetIndex = 31
 	overlapBlocks, overlapAnchor, _ := tests.GetBellatrixRandom()
 	serialBlocks, serialAnchor, _ := tests.GetBellatrixRandom()
@@ -690,19 +674,13 @@ func TestBlockImportOverlapRetryPreservesPrecomputedEpochState(t *testing.T) {
 	lateBefore := outcomes.WithLabelValues("late").GetValue()
 	overlap.store.engine = newReturningEngine(t, execution_client.PayloadStatusInvalidated, errors.New("invalid payload"))
 	require.ErrorIs(t, overlap.store.OnBlock(t.Context(), invalidSibling, true, true, false), ErrBlockInvalid)
-	hitAfterInvalid := outcomes.WithLabelValues("hit").GetValue()
-	overlap.store.mu.RLock()
-	parentCurrentAfterInvalid := overlap.graph.CurrentStateLocked(block.Block.ParentRoot) != nil
-	overlap.store.mu.RUnlock()
 	assertOverlapBlockNotPublished(t, overlap, invalidSibling, overlap.graph.NewestLightClientUpdate())
 
 	overlap.store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
 	require.NoError(t, overlap.store.OnBlock(t.Context(), block, true, true, false))
-	require.Equal(t, 1.0, outcomes.WithLabelValues("hit").GetValue()-hitAfterInvalid)
-	require.Zero(t, hitAfterInvalid-hitBefore)
+	require.Zero(t, outcomes.WithLabelValues("hit").GetValue()-hitBefore, "the discarded import consumed the precomputed state")
 	require.Zero(t, outcomes.WithLabelValues("late").GetValue()-lateBefore)
-	require.True(t, parentCurrentAfterInvalid)
-	require.Zero(t, hookCount.Load())
+	require.Equal(t, int64(1), hookCount.Load())
 	overlapRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	overlapRoots = append(overlapRoots, overlapRoot)

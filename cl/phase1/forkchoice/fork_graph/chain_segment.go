@@ -84,9 +84,8 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 }
 
 // BeginChainSegment starts the import of a block. It returns a segment only with
-// Started; ReplayRequired and PrecomputedEpochStateAvailable require AddChainSegment.
-// Other results are final. A started segment leaves the fork graph without a current
-// state until it is committed.
+// Started; ReplayRequired requires AddChainSegment. Other results are final. A started
+// segment leaves the fork graph without a current state until it is committed.
 func (f *forkGraphDisk) BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error) {
 	f.addPruneMu.Lock()
 	defer f.addPruneMu.Unlock()
@@ -154,9 +153,6 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		return nil, MissingSegment, nil
 	}
 	runTransition := !isBlockRootTheCurrentState
-	if !allowReplay && runTransition && f.nextEpochState != nil && block.Slot >= f.nextEpochState.Slot() {
-		return nil, PrecomputedEpochStateAvailable, nil
-	}
 	// The finalized block may be unavailable; the update is then built without finality, as create_light_client_update
 	// allows.
 	finalizedBlock, _ := f.GetBlock(parentState.FinalizedCheckpoint().Root)

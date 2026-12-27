@@ -23,6 +23,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -73,7 +74,7 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 	case f.syncedDataManager.HeadRoot() != block.Block.ParentRoot:
 		blockImportOverlapCounter.WithLabelValues("skipped_parent_not_synced_head").Inc()
 		return nil
-	case block.Block.Slot/f.beaconCfg.SlotsPerEpoch > parentState.Slot()/f.beaconCfg.SlotsPerEpoch:
+	case block.Block.Slot/f.beaconCfg.SlotsPerEpoch > parentState.Slot()/f.beaconCfg.SlotsPerEpoch && !(fullValidation && f.hasNextEpochState(block.Block)):
 		blockImportOverlapCounter.WithLabelValues("skipped_epoch_boundary").Inc()
 		return nil
 	}
@@ -83,10 +84,6 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 		return nil
 	}
 	segment, result, err := f.forkGraph.BeginChainSegment(clonedBlock, blockRoot, fullValidation)
-	if result == fork_graph.PrecomputedEpochStateAvailable {
-		blockImportOverlapCounter.WithLabelValues("skipped_precomputed_epoch_state").Inc()
-		return nil
-	}
 	if err != nil || result != fork_graph.Started {
 		blockImportOverlapCounter.WithLabelValues("skipped_begin").Inc()
 		return nil
@@ -129,6 +126,13 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 		}
 	}()
 	return overlap
+}
+
+// hasNextEpochState reports whether the import of an epoch's first block can start from the precomputed state.
+// Without one the block stays on the serial path, because the state can still arrive during the EL call.
+func (f *ForkChoiceStore) hasNextEpochState(block *cltypes.BeaconBlock) bool {
+	found, _ := f.forkGraph.ViewNextEpochState(block.ParentRoot, f.beaconCfg.RoundSlotToEpoch(block.Slot), func(*state.CachingBeaconState) error { return nil })
+	return found
 }
 
 func (f *ForkChoiceStore) settleBlockImportOverlapLocked(blockRoot common.Hash, overlap *blockImportOverlap) {

@@ -564,22 +564,18 @@ func TestBeginChainSegmentUsesSuppliedRoot(t *testing.T) {
 	})
 }
 
-func TestBeginChainSegmentKeepsPrecomputedEpochState(t *testing.T) {
+func TestBeginChainSegmentTakesPrecomputedEpochState(t *testing.T) {
 	graph, parent, block := newEpochBoundaryGraph(t, tests.GetBellatrixRandom)
 	advanced := precomputedEpochState(t, parent, block)
 	graph.SetNextEpochState(block.Block.ParentRoot, advanced)
-	parentState := graph.CurrentStateLocked(block.Block.ParentRoot)
-	require.NotNil(t, parentState)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 
 	seg, result, err := graph.BeginChainSegment(block, blockRoot, true)
 	require.NoError(t, err)
-	require.Equal(t, PrecomputedEpochStateAvailable, result)
-	require.Nil(t, seg)
-	require.Same(t, parentState, graph.currentState)
-	require.Same(t, advanced, graph.nextEpochState)
-	require.Zero(t, graph.highestTransitionSlot)
+	require.Equal(t, Started, result)
+	require.Same(t, advanced, seg.precomputedState)
+	require.Nil(t, graph.nextEpochState)
 }
 
 // A block whose parent state's finalized block is unavailable still records its light client update, without finality.
