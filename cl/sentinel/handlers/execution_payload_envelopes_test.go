@@ -1081,6 +1081,26 @@ func TestExecutionPayloadEnvelopesByRangeStartsAtFirstKnownCanonicalBlock(t *tes
 	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, data, cfg))
 }
 
+func TestExecutionPayloadEnvelopesByRangeStartsAtAnEmptySlotAfterTheAnchor(t *testing.T) {
+	c, cfg, _, _, _, stream := newRangeHistoryHandler(t, 3, 3)
+	firstBlockSlot := stream.startSlot
+	anchorRoot := c.beaconDB.(*tests.MockBlockReader).U[firstBlockSlot].Block.ParentRoot
+	require.NoError(t, c.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(firstBlockSlot-1)); err != nil {
+			return err
+		}
+		if err := tx.Delete(kv.BlockRootToSlot, anchorRoot[:]); err != nil {
+			return err
+		}
+		return beacon_indicies.MarkRootCanonical(tx, firstBlockSlot-2, anchorRoot)
+	}))
+	lowestAvailableSlot := firstBlockSlot + 2
+	c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock).LowestAvailableSlotVal = &lowestAvailableSlot
+	stream.startSlot--
+
+	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, stream.run(t, c), cfg))
+}
+
 func TestExecutionPayloadEnvelopesByRangeRejectsUnknownLeadingHistory(t *testing.T) {
 	for _, test := range []struct {
 		name             string
