@@ -407,7 +407,10 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot 1 from genesis", anchorSlot: new(uint64(0)), blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
 		{name: "empty slot 1 after genesis", anchorSlot: new(uint64(0)), blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
 		{name: "no block before the first one", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 1, count: 3},
-		{name: "no block before the first one from genesis", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 0, count: 4},
+		{name: "genesis block that is not held", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 0, count: 1, wantUnavailable: true},
+		{name: "no block after a genesis block that is not held", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 0, count: 4, wantUnavailable: true},
+		{name: "no genesis block in the snapshots", frozenTo: 1000, headChainSlots: []uint64{2000}, start: 0, count: 4, wantUnavailable: true},
+		{name: "zero count from genesis", blockSlots: slots, start: 0, count: 0},
 		{name: "empty slot after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
 		{name: "empty range after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 1},
 		{name: "range crosses an anchor that is not held", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
@@ -481,6 +484,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 
 			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
 
+			if tc.start > forkChoice.HeadSlotVal {
+				require.Zero(t, forkChoice.AncestorCalls.Load(), "the range starts after the head")
+			}
 			stream.request = bytes.NewReader(stream.response.Bytes())
 			if tc.wantUnavailable {
 				requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
