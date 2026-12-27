@@ -1055,6 +1055,9 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 	if report := gapReport(files, l, checker, toTxNum, newVisibleFiles); report != "" {
 		log.Warn("[agg] visible files stop below the files on disk", "detail", report)
 	}
+	if report := unusableReport(files, l, checker, newVisibleFiles); report != "" {
+		log.Warn("[agg] a file inside the covered range cannot be read and nothing supersedes it", "detail", report)
+	}
 
 	return newVisibleFiles
 }
@@ -1303,6 +1306,44 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 		from, filesEnd, strings.Join(refused, "; "))
 }
 
+// unusableReport names files inside the range the node already covers that it
+// cannot read and nothing wider supersedes. A file above the coverage end is
+// not reached yet and one a wider file contains is hidden on purpose; a file
+// that is neither is one the node holds and cannot use, and no waiting fixes
+// it — the merge planner reads dirtyFiles and will rebuild the range it
+// occupies, while the idle reconcile retires only what a visible file covers,
+// so neither touches it. gapReport is silent here because coverage does not
+// stop.
+func unusableReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, visible visibleFiles) string {
+	end := contiguousEnd(visible)
+	shown := make(map[*FilesItem]struct{}, len(visible))
+	for _, f := range visible {
+		shown[f.src] = struct{}{}
+	}
+	unusable := make([]string, 0, files.Len())
+	files.Scan(func(item *FilesItem) bool {
+		if item.endTxNum > end {
+			return true
+		}
+		if _, ok := shown[item]; ok {
+			return true
+		}
+		if gapRefusalFallback(item, files) == subsumedRefusal {
+			return true
+		}
+		refusal := visibilityRefusal(item, l, checker)
+		if refusal == "" {
+			refusal = "no reason given"
+		}
+		unusable = append(unusable, fmt.Sprintf("%s: %s", itemName(item), refusal))
+		return true
+	})
+	if len(unusable) == 0 {
+		return ""
+	}
+	return strings.Join(unusable, "; ")
+}
+
 // gapRefusalFallback says why a file nothing refuses is still not visible. A
 // cull removed it only if a wider file holds its range; otherwise it sits above
 // a hole, which names where to look rather than asserting a file that need not
@@ -1318,10 +1359,15 @@ func gapRefusalFallback(item *FilesItem, files *DirtyFiles) string {
 		return false
 	})
 	if subsumed {
-		return "subsumed by a wider file"
+		return subsumedRefusal
 	}
 	return "stranded above the gap"
 }
+
+// subsumedRefusal is why a file a wider one contains is not visible. Named
+// because unusableReport tells it apart from every other refusal: this one is
+// the system working.
+const subsumedRefusal = "subsumed by a wider file"
 
 // itemName is the file's name, or its range when the data file is not open to
 // supply one.

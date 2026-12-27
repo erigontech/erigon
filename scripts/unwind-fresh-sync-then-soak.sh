@@ -800,6 +800,20 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     QUIESCE_POLL_SEC="${DISK_CLEAN_MERGE_POLL_SEC:-15}"
     NODE_FILE_LOG="$DATADIR/logs/erigon.log"
     MERGE_QUIESCE_TIMED_OUT=0
+    # Erigon rotates logs/erigon.log mid-run, so the live file can hold only the
+    # last minutes of a multi-hour leg. Reading one file turns a rotation into an
+    # absence of evidence.
+    node_log_cat() {
+        local f
+        for f in "$DATADIR/logs"/erigon-*.log.gz "$DATADIR/logs"/erigon-*.log "$NODE_FILE_LOG"; do
+            [[ -e "$f" ]] || continue
+            case "$f" in
+                *.gz) gzip -cd "$f" ;;
+                *) cat "$f" ;;
+            esac
+        done
+        return 0
+    }
     merge_in_flight() {
         local last
         last=$(grep -hE "snapshots\] merge state |snapshots\] state merge done " \
@@ -967,6 +981,23 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     TOTAL=$((OVERLAP_COUNT + GAP_COUNT + ORPHAN_COUNT))
     if [[ $TOTAL -gt 0 ]]; then
         echo "FAIL: disk-clean assertion — overlaps=$OVERLAP_COUNT gaps=$GAP_COUNT orphans=$ORPHAN_COUNT v4_transient=$V4_TRANSIENT_COUNT (persisted across $DISK_CLEAN_TRY measurements ${DISK_CLEAN_SETTLE_SEC}s apart, merge_quiesce_timed_out=$MERGE_QUIESCE_TIMED_OUT)"
+        # An overlap means a file the node holds is not the one it reads from.
+        # The node answers why: a file inside the covered range that it cannot
+        # read is neither retired by the idle reconcile (which takes only what a
+        # visible file covers) nor skipped by the merge planner (which reads
+        # dirtyFiles), so it stays and the range gets rebuilt beside it.
+        dump_node_lines() {
+            local label="$1" needle="$2" empty="$3" found
+            found=$(node_log_cat | grep -F "$needle" | tail -20)
+            echo "  --- node: $label ---"
+            if [[ -n "$found" ]]; then echo "$found"; else echo "  ($empty)"; fi
+        }
+        dump_node_lines "files inside coverage that cannot be read" \
+            "a file inside the covered range cannot be read" \
+            "none — the overlapping files were readable, so visibility is not the cause"
+        dump_node_lines "coordinates claimed from more than one manifest generation" \
+            "coordinate spans manifest generations" "none"
+        echo "  --- end dump ---"
         SOAK_RC=2
     elif [[ $V4_TRANSIENT_COUNT -gt 0 ]]; then
         # Under the launcher's default ERIGON_MERGE_MIN_AGE_STEPS=6

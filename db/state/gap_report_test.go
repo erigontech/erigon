@@ -80,3 +80,62 @@ func TestGapReport_SaysNothingAboutAListThatIsOnlyBehindTheCap(t *testing.T) {
 	require.Empty(t, gapReport(d.dirtyFiles, d.Accessors, nil, 2*alignStepSize, visible),
 		"behind the cap is not holed")
 }
+
+// A file inside the range the node already covers, which it cannot read and
+// which nothing wider supersedes, is the state no waiting fixes: the merge
+// planner reads dirtyFiles and will rebuild the range, and the idle reconcile
+// retires only what a visible file covers, so neither touches it. The coverage
+// report is silent here by design — coverage does not stop — so this needs its
+// own answer.
+func TestUnusableReport_NamesAFileInsideCoverageThatCannotBeRead(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), all)
+	generateCommitmentFile(t, agg.Dirs(), all)
+	generateStandaloneIIFiles(t, agg.Dirs(), all)
+	// A wider cover of a range the narrow files already hold, landed without
+	// the accessor that would let it be read.
+	cover := []testFileRange{{0, 2}}
+	generateStateFiles(t, agg.Dirs(), cover)
+	generateCommitmentFile(t, agg.Dirs(), cover)
+	generateStandaloneIIFiles(t, agg.Dirs(), cover)
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapDomain, "v1.0-accounts.0-2.bt")))
+	require.NoError(t, agg.OpenFolder(db))
+
+	d := agg.d[kv.AccountsDomain]
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	visible := at.d[kv.AccountsDomain].files
+
+	require.Empty(t, gapReport(d.dirtyFiles, d.Accessors, nil, 3*alignStepSize, visible),
+		"coverage is whole: the gap report has nothing to say, which is why this case went unseen")
+
+	report := unusableReport(d.dirtyFiles, d.Accessors, nil, visible)
+	require.Contains(t, report, "accounts.0-2.kv", "the file the node holds and cannot use")
+	require.Contains(t, report, "btindex", "why it cannot be read")
+}
+
+// A file a wider one supersedes is unreadable on purpose, and one above the
+// coverage end is simply not reached yet. Neither is this report's business.
+func TestUnusableReport_SaysNothingAboutASupersededOrUnreachedFile(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), all)
+	generateCommitmentFile(t, agg.Dirs(), all)
+	generateStandaloneIIFiles(t, agg.Dirs(), all)
+	// {0,2} covers {0,1} and {1,2}, and is readable, so those two are
+	// superseded rather than broken.
+	cover := []testFileRange{{0, 2}}
+	generateStateFiles(t, agg.Dirs(), cover)
+	generateCommitmentFile(t, agg.Dirs(), cover)
+	generateStandaloneIIFiles(t, agg.Dirs(), cover)
+	require.NoError(t, agg.OpenFolder(db))
+
+	d := agg.d[kv.AccountsDomain]
+	at := agg.BeginFilesRo()
+	defer at.Close()
+
+	require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, at.d[kv.AccountsDomain].files))
+}
