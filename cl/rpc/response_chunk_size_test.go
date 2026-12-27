@@ -175,6 +175,7 @@ func TestEnvelopeRPCForkDigestSchedule(t *testing.T) {
 			require.NoError(t, err)
 			envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&sender, test.version)}
 			envelope.Message.BeaconBlockRoot = common.Hash{1}
+			envelope.Message.Payload.SlotNumber = test.epoch * cfg.SlotsPerEpoch
 			var response bytes.Buffer
 			require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 			sentinel := &blockResponseSentinel{response: response.Bytes()}
@@ -198,6 +199,7 @@ func TestEnvelopeRPCForkDigestSchedule(t *testing.T) {
 func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
 	envelope.Message.BeaconBlockRoot = common.Hash{1}
+	envelope.Message.Payload.SlotNumber = (clparams.MainnetBeaconConfig.FuluForkEpoch + 1) * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			client, sentinel := clientForForkResponse(t, version, true, envelope)
