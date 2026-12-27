@@ -70,6 +70,7 @@ func (s *Server) SetSpoolDir(dir string) {
 	}
 	s.spool.limit = spoolLimit()
 	s.spool.left.Store(s.spool.limit)
+	s.spool.removeLeftovers()
 }
 
 // NewServer creates a new server instance with no registered handlers.

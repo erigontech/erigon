@@ -646,7 +646,9 @@ func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpC
 func startRegularRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
 	// register apis and create handler stack
 	srv := rpc.NewServer(cfg.RpcBatchConcurrency, cfg.TraceRequests, cfg.DebugSingleRequest, cfg.RpcStreamingDisable, logger, cfg.RPCSlowLogThreshold)
-	srv.SetSpoolDir(cfg.Dirs.Tmp) // empty without --datadir, which keeps answers in memory: /tmp is often RAM
+	if cfg.WebsocketEnabled || cfg.SocketServerEnabled { // only these answers are spooled
+		srv.SetSpoolDir(cfg.Dirs.Tmp) // empty without --datadir, which keeps answers in memory: /tmp is often RAM
+	}
 
 	allowListForRPC, err := parseAllowListForRPC(cfg.RpcAllowListFilePath)
 	if err != nil {

@@ -40,9 +40,10 @@ const (
 	maxPooledBufferSize = int(1 * datasize.MB)
 
 	// sinkThreshold is where a sink is handed the buffer: as late as still leaves room for one more
-	// value below FlushThreshold in a buffer the pool keeps. A response below it never reaches the
-	// sink, so it is built and sent as on a stream without a writer.
-	sinkThreshold = maxPooledBufferSize - FlushThreshold
+	// value below FlushThreshold, with up to 1 KiB of field name and separators before it, in a buffer
+	// the pool keeps. A response below it never reaches the sink, so it is built and sent as on a
+	// stream without a writer.
+	sinkThreshold = maxPooledBufferSize - FlushThreshold - int(datasize.KB)
 )
 
 // MaxPooledBufferSize is what Put admits back into the pool.
@@ -96,13 +97,21 @@ func Get(out io.Writer) *Stream {
 }
 
 // GetSink is Get for a writer that never fails, such as a spool. It is handed the buffer only once it
-// holds sinkThreshold, not at a Flush, and what is left at the end stays in Buffer for the caller. It
-// also takes the bytes written after an encoding error latched, so it gets the same bytes as a stream
-// without a writer keeps. A nil out is Get(nil).
+// holds sinkThreshold, or with whatever it holds right before a large value that goes to the sink in
+// one piece, not at a Flush. What is left at the end stays in Buffer for the caller. It also takes the
+// bytes written after an encoding error latched, so it gets the same bytes as a stream without a
+// writer keeps. A nil out is Get(nil).
 func GetSink(out io.Writer) *Stream {
 	s := Get(out)
 	s.sink = out != nil
 	return s
+}
+
+// OwnedWriter is a sink that can keep a buffer it is handed. It gets a buffer of twice what the pool keeps,
+// or more, through WriteOwned. When it reports that it kept p, the stream starts a new buffer.
+type OwnedWriter interface {
+	io.Writer
+	WriteOwned(p []byte) (kept bool)
 }
 
 // Put returns a stream to the pool. The caller must hold no view of Buffer()

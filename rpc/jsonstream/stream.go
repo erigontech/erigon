@@ -265,10 +265,20 @@ func (s *Stream) writeThrough(content []byte) {
 // drain hands the buffer to a sink. It never fails, so it also takes what was written after an
 // encoding error latched, as a stream without a writer keeps it.
 func (s *Stream) drain() {
-	if buf := s.stream.Buffer(); len(buf) > 0 {
-		_, _ = s.out.Write(buf)
-		s.stream.SetBuffer(buf[:0])
+	buf := s.stream.Buffer()
+	if len(buf) == 0 {
+		return
 	}
+	// From twice what the pool keeps, the buffer is offered to the sink, so a large value it keeps is held
+	// once, not copied. Below that a copy can allocate less than a new buffer that has to grow again.
+	if w, ok := s.out.(OwnedWriter); ok && len(buf) >= 2*maxPooledBufferSize {
+		if w.WriteOwned(buf) {
+			buf = make([]byte, 0, InitialBufferSize)
+		}
+	} else {
+		_, _ = s.out.Write(buf)
+	}
+	s.stream.SetBuffer(buf[:0])
 }
 
 // WriteRaw writes raw content to the stream

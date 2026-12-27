@@ -18,8 +18,11 @@ package rpc
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 
 	"github.com/c2h5oh/datasize"
@@ -28,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
@@ -42,12 +46,23 @@ func spoolLimit() int64 {
 	return int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
 }
 
+const spoolFilePrefix = "rpc-answer-"
+
 // answerSpool is where a server's WS and IPC answers that outgrow the stream's buffer wait until they
 // are complete, so the connection is taken only to write them, as an answer built in memory is.
 type answerSpool struct {
 	dir   string       // "" keeps every answer in memory
 	limit int64        // spoolLimit when the server got its spool
 	left  atomic.Int64 // bytes its answers may still put on disk, from limit
+}
+
+// removeLeftovers removes the answer files an earlier process left in the dir: where an open file cannot
+// be removed, a file keeps its name until its answer is done, so a crash leaves it behind.
+func (s *answerSpool) removeLeftovers() {
+	names, _ := dir.Glob(filepath.Join(s.dir, spoolFilePrefix+"*")) // the dir is not read as a pattern
+	for _, name := range names {
+		removeSpoolFile(name)
+	}
 }
 
 // take takes n bytes of the room if it has them. The room never goes below zero, so a piece that does
@@ -78,17 +93,36 @@ type spooledAnswer struct {
 // Write takes the answer in the pieces the stream hands over. An answer asks for a file once, with its
 // first piece. Once a piece is in memory, the rest follows it, so the order holds.
 func (a *spooledAnswer) Write(p []byte) (int, error) {
-	n := len(p)
+	a.write(p, false)
+	return len(p), nil
+}
+
+// WriteOwned is Write for a piece the stream offers to give away. It reports whether it kept p: what the
+// file does not take stays in memory without a copy if it is more than half of p's buffer, so a short rest
+// does not hold a large buffer.
+func (a *spooledAnswer) WriteOwned(p []byte) bool { return a.write(p, true) }
+
+// write reports whether the answer kept p itself.
+func (a *spooledAnswer) write(p []byte, owned bool) bool {
+	buffer := cap(p)
 	if a.f == nil && a.mem == nil {
-		a.create(int64(n))
+		a.create(int64(len(p)))
 	}
 	if a.f != nil && a.mem == nil {
 		p = a.toFile(p)
+		if a.size == 0 { // no room or a failed write: an empty file is not kept open for the answer
+			a.dropFile()
+			a.f = nil
+		}
 	}
-	if len(p) > 0 {
-		a.mem = append(a.mem, bytes.Clone(p)) // the stream writes its buffer again
+	if len(p) == 0 {
+		return false
 	}
-	return n, nil
+	if owned = owned && len(p) > buffer/2; !owned {
+		p = bytes.Clone(p) // the stream writes its buffer again
+	}
+	a.mem = append(a.mem, p)
+	return owned
 }
 
 // toFile writes p to the file if the spool has room for it and returns what the file did not take.
@@ -112,14 +146,31 @@ func (a *spooledAnswer) create(need int64) {
 		return
 	}
 	if u, err := disk.Usage(a.spool.dir); err == nil && u.Free >= uint64(room+a.spool.limit) {
-		a.f, _ = os.CreateTemp(a.spool.dir, "rpc-answer-") // nil when it fails
+		a.f, _ = os.CreateTemp(a.spool.dir, spoolFilePrefix) // nil when it fails
 	}
 	if a.f == nil {
 		a.noFile = true
 		return
 	}
 	// The open file outlives its name, so nothing is left if the process dies.
-	a.named = dir.RemoveFile(a.f.Name()) != nil
+	a.named = !removeSpoolFile(a.f.Name())
+}
+
+// removeSpoolFile reports whether no file is left under name.
+func removeSpoolFile(name string) bool {
+	err := dir.RemoveFile(name)
+	return err == nil || errors.Is(err, fs.ErrNotExist)
+}
+
+// dropFile closes the answer's file and gives its room back once the file is gone, so the room never
+// counts less than what is on disk.
+func (a *spooledAnswer) dropFile() {
+	_ = a.f.Close()
+	if !a.named || removeSpoolFile(a.f.Name()) {
+		a.spool.left.Add(a.size)
+	} else {
+		log.Warn("[rpc] spool file not removed, its room stays taken", "file", a.f.Name(), "size", a.size)
+	}
 }
 
 // answer is what to send for the response in s once the method has returned: the stream's buffer when
@@ -157,15 +208,10 @@ func (a *spooledAnswer) writeTo(w io.Writer) error {
 	return nil
 }
 
-// close drops the answer's file and then gives its room back, so the room never counts a file that is
-// still on disk, and counts the answer by where it ended up.
+// close drops the answer's file and counts the answer by where it ended up.
 func (a *spooledAnswer) close() {
 	if a.f != nil {
-		_ = a.f.Close()
-		if a.named {
-			_ = dir.RemoveFile(a.f.Name())
-		}
-		a.spool.left.Add(a.size)
+		a.dropFile()
 	}
 	switch {
 	case a.size > 0 && a.mem != nil:

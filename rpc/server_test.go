@@ -367,6 +367,7 @@ type spoolRig struct {
 	svc     *spoolService
 	ws      *httptest.Server
 	writes  atomic.Int64             // socket writes of the server
+	sent    atomic.Int64             // bytes of them on WS
 	held    atomic.Pointer[heldConn] // the server side of the last IPC connection
 	serving atomic.Int32             // connections being served
 }
@@ -383,6 +384,11 @@ func newSpoolRig(t *testing.T, cfg spoolRigConfig) *spoolRig {
 	r := &spoolRig{spoolRigConfig: cfg, srv: NewServer(50, false, false, cfg.disableStreaming, log.New(), 0), svc: newSpoolService()}
 	r.srv.SetSpoolDir(cfg.dir)
 	r.srv.spool.limit = cmp.Or(cfg.limit, 64<<20)
+	if cfg.dir != "" {
+		usage, err := disk.Usage(cfg.dir)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, usage.Free, uint64(2*r.srv.spool.limit), "free space in the temp dir")
+	}
 	r.srv.spool.left.Store(r.srv.spool.limit)
 	require.NoError(t, r.srv.RegisterName("spool", r.svc))
 	mode := websocket.CompressionDisabled
@@ -395,7 +401,7 @@ func newSpoolRig(t *testing.T, cfg spoolRigConfig) *spoolRig {
 		if err != nil {
 			return
 		}
-		hw.conn.Conn = writeCountingConn{hw.conn.Conn, &r.writes}
+		hw.conn.Conn = writeCountingConn{hw.conn.Conn, &r.writes, &r.sent}
 		wc := newWebsocketCodec(conn, hw.conn, &r.srv.ingress, r.srv.bodyLimit, req.Host, req.Header, req.RemoteAddr)
 		r.serve(wc.jsonCodec, wc)
 	}))
@@ -443,7 +449,7 @@ func (r *spoolRig) dial(t *testing.T, transport string) *spoolClient {
 	}
 	if transport == "ipc" {
 		server, client := net.Pipe()
-		held := &heldConn{Conn: writeCountingConn{server, &r.writes}}
+		held := &heldConn{Conn: writeCountingConn{Conn: server, writes: &r.writes}}
 		r.held.Store(held)
 		codec := NewCodec(held).(*jsonCodec)
 		go r.serve(codec, codec)
@@ -508,9 +514,14 @@ func (c *spoolClient) readSlowly() error {
 		r = msg
 	}
 	buf := make([]byte, 64<<10)
+	var last byte
 	for {
 		n, err := r.Read(buf)
-		if c.ws == nil && bytes.IndexByte(buf[:n], '\n') >= 0 || errors.Is(err, io.EOF) {
+		if n > 0 {
+			last = buf[n-1]
+		}
+		// The end of the connection can also read as io.EOF, on WS too.
+		if last == '\n' || c.ws != nil && last == '}' && errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -536,7 +547,7 @@ func spoolCall(id int, method, params string) string {
 // started late, as one whose client left, has its file under a name for a moment before it is unlinked.
 func waitSpoolDone(t *testing.T, srv *Server, room int64) {
 	t.Helper()
-	require.Eventually(t, func() bool {
+	assert.Eventually(t, func() bool { // also called off the test goroutine
 		if srv.spool.left.Load() != room {
 			return false
 		}
@@ -554,25 +565,35 @@ var spoolTransports = []struct {
 	compression     bool
 }{{"ws", "ws", false}, {"ws compressed", "ws", true}, {"ipc", "ipc", false}, {"ipc socket", "unix", false}}
 
-// A spooled answer reaches the client with the same bytes as one built in memory, and an answer
-// that fits the stream's buffer leaves in the same socket writes.
+// A spooled answer reaches the client with the same bytes as one built in memory, also with an encoding
+// error latched before or after a part of it was spooled, and an answer that fits the stream's buffer
+// leaves in the same socket writes.
 func TestServerSpoolGivesSameAnswers(t *testing.T) {
 	for _, tt := range spoolTransports {
 		t.Run(tt.name, func(t *testing.T) {
 			on := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression})
 			off := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression, disableStreaming: true})
 			c, coff := on.dial(t, tt.transport), off.dial(t, tt.transport)
+			counts := spoolCounts()
 			for _, req := range []struct {
-				msg                  string
-				answered, sameWrites bool
+				msg               string
+				answered, spooled bool
 			}{
-				{spoolCall(1, "big", "[1]"), true, true},
-				{spoolCall(2, "big", "[64]"), true, false},
-				{spoolCall(3, "bigThenFail", "[64]"), true, false},
-				{spoolCall(7, "plain", "[64]"), true, false},
+				{spoolCall(1, "big", "[1]"), true, false},
+				{spoolCall(2, "big", "[64]"), true, true},
+				{spoolCall(3, "bigThenFail", "[64]"), true, true},
+				{spoolCall(7, "plain", "[64]"), true, true},
+				{spoolCall(8, "latch", "[2,false]"), true, false},
+				{spoolCall(9, "latch", "[64,false]"), true, true},
+				{spoolCall(10, "latch", "[64,true]"), true, true},
+				{spoolCall(11, "latchedValue", "[64,false]"), true, true},
+				{spoolCall(12, "latchedValue", "[64,true]"), true, true},
 				{`{"jsonrpc":"2.0","method":"spool_big","params":[64]}`, false, false},
-				{"[" + spoolCall(5, "big", "[64]") + "," + spoolCall(6, "big", "[1]") + "]", true, true},
+				{"[" + spoolCall(5, "big", "[64]") + "," + spoolCall(6, "big", "[1]") + "]", true, false},
 			} {
+				if req.spooled {
+					counts[spoolFile]++
+				}
 				writes, offWrites := on.writes.Load(), off.writes.Load()
 				c.send(t, req.msg)
 				coff.send(t, req.msg)
@@ -582,12 +603,13 @@ func TestServerSpoolGivesSameAnswers(t *testing.T) {
 				want, err := coff.read()
 				require.NoError(t, err)
 				got, err := c.read()
-				require.NoError(t, err)
+				require.NoError(t, err, req.msg)
 				require.Equal(t, string(want), string(got), req.msg)
-				if req.sameWrites {
+				if !req.spooled && tt.transport != "unix" { // the unix socket's writes are not counted
 					require.Equal(t, off.writes.Load()-offWrites, on.writes.Load()-writes, req.msg)
 				}
 			}
+			waitSpoolCounts(t, counts)
 			waitSpoolDone(t, on.srv, on.srv.spool.limit)
 		})
 	}
@@ -602,10 +624,13 @@ func TestServerSpoolCopiesInLargePieces(t *testing.T) {
 	runtime.GC() // empties the stream pool, so the call gets a stream with a small buffer
 	writes := r.writes.Load()
 	c.send(t, spoolCall(1, "plain", "[64]"))
-	msg, err := c.read()
+	_, err := c.read()
 	require.NoError(t, err)
-	// A piece is one frame, which takes at most two socket writes.
-	require.LessOrEqual(t, r.writes.Load()-writes, int64(2*(len(msg)/jsonstream.FlushThreshold+1)+1))
+	// A piece is one frame, which takes one or two socket writes.
+	pieces := int64(64 * 2 * len(r.svc.payload) / jsonstream.FlushThreshold)
+	writes = r.writes.Load() - writes
+	require.GreaterOrEqual(t, writes, pieces)
+	require.LessOrEqual(t, writes, 2*(pieces+1)+1)
 }
 
 // A result that reaches the stream in one piece asks for a file with the few bytes before it, and
@@ -618,7 +643,7 @@ func TestServerSpoolOnePieceNeedsRoomForFullBuffer(t *testing.T) {
 	_, err := c.read()
 	require.NoError(t, err)
 	counts[spoolNoRoom]++
-	require.Eventually(t, func() bool { return assert.ObjectsAreEqual(counts, spoolCounts()) }, 10*time.Second, time.Millisecond)
+	waitSpoolCounts(t, counts)
 }
 
 // An answer the pool keeps whole is built and sent as without a spool, whether it comes in small values or
@@ -634,13 +659,13 @@ func TestServerSpoolLeavesMidSizeAnswersAlone(t *testing.T) {
 				msg, err := c.read()
 				require.NoError(t, err)
 				require.Greater(t, len(msg), jsonstream.FlushThreshold, i)
-				require.Less(t, len(msg), jsonstream.MaxPooledBufferSize()-jsonstream.FlushThreshold, i)
+				require.Less(t, len(msg), jsonstream.MaxPooledBufferSize()-jsonstream.FlushThreshold-1<<10, i)
 			}
 			c.send(t, spoolCall(5, "big", "[64]"))
 			_, err := c.read()
 			require.NoError(t, err)
 			counts[spoolFile]++
-			require.Eventually(t, func() bool { return assert.ObjectsAreEqual(counts, spoolCounts()) }, 10*time.Second, time.Millisecond)
+			waitSpoolCounts(t, counts)
 		})
 	}
 }
@@ -747,7 +772,7 @@ func TestServerSpoolAfterHeldNotifications(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir()})
 			svc := &heldNotesService{start: make(chan struct{}), between: func() {
-				require.Eventually(t, func() bool {
+				assert.Eventually(t, func() bool {
 					h := r.held.Load()
 					h.mu.Lock()
 					defer h.mu.Unlock()
@@ -783,7 +808,7 @@ func TestServerSpoolAfterHeldNotifications(t *testing.T) {
 // The limit is read when a server gets its spool: a value that does not parse stops that server
 // and no server without a spool, and a new value is taken by the next server.
 func TestServerSpoolLimitReadWithDir(t *testing.T) {
-	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "bogus")
+	t.Setenv("RPC_SPOOL_LIMIT", "bogus")
 	srv := NewServer(50, false, false, false, log.New(), 0)
 	defer srv.Stop()
 	require.Zero(t, srv.spool.limit)
@@ -792,7 +817,7 @@ func TestServerSpoolLimitReadWithDir(t *testing.T) {
 	defer noStreaming.Stop()
 	noStreaming.SetSpoolDir(t.TempDir())
 	require.Panics(t, func() { srv.SetSpoolDir(t.TempDir()) })
-	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "3MB")
+	t.Setenv("RPC_SPOOL_LIMIT", "3MB")
 	srv.SetSpoolDir(t.TempDir())
 	require.Equal(t, int64(3<<20), srv.spool.limit)
 	require.Equal(t, int64(3<<20), srv.spool.left.Load())
@@ -800,17 +825,13 @@ func TestServerSpoolLimitReadWithDir(t *testing.T) {
 
 // --rpc.streaming.disable, or a server without a spool dir, builds every answer in memory.
 func TestServerSpoolOff(t *testing.T) {
+	t.Setenv("RPC_SPOOL_LIMIT", "") // hides a limit set under either name
 	srv := NewServer(50, false, false, false, log.New(), 0)
 	defer srv.Stop()
 	srv.SetSpoolDir(t.TempDir())
-	limit := spoolLimit()
+	limit := int64(min(1<<30, estimate.TotalMemory()/64)) // the page cache it takes stays small next to the memory
 	require.Equal(t, limit, srv.spool.limit, "a server's room is the whole limit")
 	require.Equal(t, limit, srv.spool.left.Load(), "a server's room is the whole limit")
-	if os.Getenv("RPC_SPOOL_LIMIT")+os.Getenv("ERIGON_RPC_SPOOL_LIMIT") == "" && estimate.TotalMemory() > 0 {
-		require.Positive(t, limit, "answers are spooled by default")
-		require.LessOrEqual(t, limit, int64(1<<30), "at most 1 GB on disk by default")
-		require.LessOrEqual(t, limit, int64(estimate.TotalMemory()/64), "the page cache it takes stays small next to the memory")
-	}
 	for _, cfg := range []spoolRigConfig{{disableStreaming: true, dir: t.TempDir()}, {}} {
 		for _, transport := range []string{"ws", "ipc"} {
 			r := newSpoolRig(t, cfg)
@@ -833,6 +854,7 @@ func TestServerSpoolClientGone(t *testing.T) {
 			c := r.dial(t, transport)
 			c.send(t, spoolCall(1, "hold", "[]"))
 			<-r.svc.held
+			require.Less(t, r.srv.spool.left.Load(), r.srv.spool.limit, "the answer is on disk")
 			c.close()
 			require.ErrorIs(t, <-r.svc.ended, context.Canceled)
 			waitSpoolDone(t, r.srv, r.srv.spool.limit)
@@ -908,6 +930,7 @@ func TestServerSpoolPastRoom(t *testing.T) {
 	for _, room := range []int64{1 << 20, 0} { // the 2 MiB answer: its first piece on disk, then none
 		for _, tt := range spoolTransports {
 			t.Run(fmt.Sprintf("%s room %d", tt.name, room), func(t *testing.T) {
+				counts := spoolCounts()
 				on := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression})
 				on.srv.spool.left.Store(room)
 				off := newSpoolRig(t, spoolRigConfig{compression: tt.compression})
@@ -919,10 +942,45 @@ func TestServerSpoolPastRoom(t *testing.T) {
 				got, err := c.read()
 				require.NoError(t, err)
 				require.Equal(t, string(want), string(got))
+				if room > 0 {
+					counts[spoolPartial]++
+				} else {
+					counts[spoolNoRoom]++
+				}
+				waitSpoolCounts(t, counts)
 				waitSpoolDone(t, on.srv, room)
 			})
 		}
 	}
+}
+
+// A spooled answer leaves a compressed WS connection compressed, also when it starts with the few bytes
+// before a one-piece result: with those in the file and the result past the room, or with no room at all.
+func TestServerSpoolKeepsCompression(t *testing.T) {
+	for _, room := range []int64{300 << 10, 0} {
+		r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: true})
+		r.srv.spool.left.Store(room)
+		c := r.dial(t, "ws")
+		sent := r.sent.Load()
+		c.send(t, spoolCall(1, "plain", "[64]"))
+		msg, err := c.read()
+		require.NoError(t, err)
+		require.Less(t, r.sent.Load()-sent, int64(len(msg)/2), "room %d", room)
+	}
+}
+
+// A server that gets its spool removes the answer files an earlier process left in the dir, and no other file.
+func TestServerSpoolRemovesLeftovers(t *testing.T) {
+	spoolDir := filepath.Join(t.TempDir(), "node[12]") // a name that is also a pattern
+	require.NoError(t, os.Mkdir(spoolDir, 0o700))
+	leftover, other := filepath.Join(spoolDir, spoolFilePrefix+"1"), filepath.Join(spoolDir, "other")
+	require.NoError(t, os.WriteFile(leftover, nil, 0o600))
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+	srv := NewServer(50, false, false, false, log.New(), 0)
+	defer srv.Stop()
+	srv.SetSpoolDir(spoolDir)
+	require.NoFileExists(t, leftover)
+	require.FileExists(t, other)
 }
 
 // A spool file that cannot be read back cuts the answer, so the connection is closed.
@@ -944,36 +1002,6 @@ func TestServerSpoolReadError(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrClosedPipe, "connection left open")
 }
 
-// An encoding error latched before or after part of an answer went to the spool, in memory or on disk,
-// sends the bytes the answer has without the spool, and the connection stays open.
-func TestServerSpoolLatchedError(t *testing.T) {
-	for _, tt := range spoolTransports {
-		t.Run(tt.name, func(t *testing.T) {
-			on := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression})
-			off := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression, disableStreaming: true})
-			c, coff := on.dial(t, tt.transport), off.dial(t, tt.transport)
-			for i, req := range []struct{ method, params string }{
-				{"latch", "[2,false]"},
-				{"latch", "[64,false]"},
-				{"latch", "[64,true]"},
-				{"latchedValue", "[64,false]"},
-				{"latchedValue", "[64,true]"},
-				{"big", "[1]"},
-			} {
-				msg := spoolCall(i, req.method, req.params)
-				c.send(t, msg)
-				coff.send(t, msg)
-				want, err := coff.read()
-				require.NoError(t, err)
-				got, err := c.read()
-				require.NoError(t, err, msg)
-				require.Equal(t, string(want), string(got), msg)
-			}
-			waitSpoolDone(t, on.srv, on.srv.spool.limit)
-		})
-	}
-}
-
 // Many connections with large answers at once, read slowly, some clients leaving during the answer: the
 // answers wait on disk, so the heap stays small, and every goroutine ends.
 func TestServerSpoolStress(t *testing.T) {
@@ -981,11 +1009,7 @@ func TestServerSpoolStress(t *testing.T) {
 		t.Skip("long-running test")
 	}
 	const limit = 640 << 20 // room for the 512 MiB of answers in flight
-	dir := t.TempDir()
-	if usage, err := disk.Usage(dir); err != nil || usage.Free < 2*limit {
-		t.Skip("needs 1.25 GiB free in the temp dir")
-	}
-	r := newSpoolRig(t, spoolRigConfig{dir: dir, limit: limit})
+	r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), limit: limit})
 	goroutines := runtime.NumGoroutine()
 	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 	// Collect often so the peak shows what answers hold, not garbage, and leave out what earlier tests left.
@@ -1035,10 +1059,9 @@ func TestServerSpoolStress(t *testing.T) {
 	}
 	grown := peak.Load() - min(base, peak.Load())
 	t.Logf("peak heap growth %.1f MiB", float64(grown)/(1<<20))
-	// An answer in flight holds at most the stream it is built in, which the pool keeps up to 1 MiB, and the
-	// buffer it is copied out with: 160 MiB if all 128 are in flight at once, against 512 MiB of answers.
-	// How many are depends on the machine: measured 11-22 MiB on Linux, 62-66 MiB on macOS and 38-108 MiB
-	// on Windows. The race detector's own memory makes the peak say little, so it is not held to the bound.
+	// An answer in flight holds the stream it is built in, then the buffer it is copied out with, each up to
+	// 1 MiB from its pool. The bound is above that for all 128 clients and far below their 512 MiB of answers.
+	// The race detector's own memory makes the peak say little, so it is not held to the bound.
 	if !race.Enabled {
 		require.Less(t, grown, uint64(192<<20))
 	}
@@ -1054,11 +1077,7 @@ func TestServerSpoolAnswerGivesStreamBack(t *testing.T) {
 	const limit = 2 * clients * each
 	for _, transport := range []string{"ws", "ipc"} {
 		t.Run(transport, func(t *testing.T) {
-			dir := t.TempDir()
-			if usage, err := disk.Usage(dir); err != nil || usage.Free < 2*limit {
-				t.Skip("needs 1 GiB free in the temp dir")
-			}
-			r := newSpoolRig(t, spoolRigConfig{dir: dir, limit: limit})
+			r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), limit: limit})
 			conns := make([]*spoolClient, clients)
 			for i := range conns {
 				conns[i] = r.dial(t, transport)
@@ -1075,8 +1094,8 @@ func TestServerSpoolAnswerGivesStreamBack(t *testing.T) {
 				c.send(t, spoolCall(i, "big", "[512]"))
 			}
 			require.Eventually(t, func() bool { return limit-r.srv.spool.left.Load() >= clients*each }, 30*time.Second, 5*time.Millisecond)
-			// A waiting answer holds the buffer it is copied out with: measured 259 KiB on WS and 34 KiB on
-			// IPC. With its stream it holds 1 MiB more. The race detector drops sync.Pool puts at random.
+			// A waiting answer holds the buffer it is copied out with. With its stream it holds 1 MiB more.
+			// The race detector drops sync.Pool puts at random.
 			if !race.Enabled {
 				require.Eventually(t, func() bool {
 					now := heap()

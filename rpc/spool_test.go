@@ -27,11 +27,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -56,6 +58,12 @@ func spoolCounts() map[metrics.Counter]uint64 {
 		spoolFile: spoolFile.GetValueUint64(), spoolPartial: spoolPartial.GetValueUint64(),
 		spoolNoRoom: spoolNoRoom.GetValueUint64(), spoolNoDisk: spoolNoDisk.GetValueUint64(),
 	}
+}
+
+// waitSpoolCounts waits until the spool has counted want: an answer is counted after it is sent.
+func waitSpoolCounts(t *testing.T, want map[metrics.Counter]uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return assert.ObjectsAreEqual(want, spoolCounts()) }, 10*time.Second, time.Millisecond, "spool counts")
 }
 
 func newTestSpool(dir string, room int64) *answerSpool {
@@ -114,21 +122,18 @@ func TestSpooledAnswerNoFile(t *testing.T) {
 		name        string
 		dir         string
 		limit, room int64
-		size        int
 		counted     metrics.Counter
 	}{
-		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20, len(answer), spoolNoDisk},
-		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2, len(answer), spoolNoDisk},
-		{"dir is a file", notDir, 1 << 30, 1 << 30, len(answer), spoolNoDisk},
-		{"limit 0", t.TempDir(), 0, 0, len(answer), spoolNoRoom},
-		{"limit 0, an answer of exactly the threshold", t.TempDir(), 0, 0, jsonstream.FlushThreshold, spoolNoRoom},
+		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20, spoolNoDisk},
+		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2, spoolNoDisk},
+		{"dir is a file", notDir, 1 << 30, 1 << 30, spoolNoDisk},
+		{"limit 0", t.TempDir(), 0, 0, spoolNoRoom},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			spool := newTestSpool(tt.dir, tt.room)
 			spool.limit = tt.limit
 			counts := spoolCounts()
 			a := &spooledAnswer{spool: spool}
-			answer := answer[:tt.size]
 			for i := range 2 { // the second write does not ask for a file again
 				_, err := a.Write(answer[i*len(answer)/2 : (i+1)*len(answer)/2])
 				require.NoError(t, err)
@@ -230,24 +235,35 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 func TestSpooledAnswerWriteError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "answer")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	f, err := os.Open(path) // read only: every write fails
+	readOnly, err := os.Open(path)
 	require.NoError(t, err)
-	spool := newTestSpool(t.TempDir(), 1<<20)
-	counts := spoolCounts()
-	a := &spooledAnswer{spool: spool, f: f}
+	files := map[metrics.Counter]*os.File{spoolNoDisk: readOnly}
+	if runtime.GOOS != "windows" { // a failed pipe write need not report there what the pipe took
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		go func() {
+			_, _ = r.Read(make([]byte, 1)) // the pipe has taken a part of the piece, which is larger than its buffer
+			_ = r.Close()
+		}()
+		files[spoolPartial] = w
+	}
 	answer := bytes.Repeat([]byte("ab"), 300<<10)
-	n, err := a.Write(answer)
-	require.NoError(t, err)
-	require.Equal(t, len(answer), n)
-	require.Equal(t, string(answer), string(spooledBytes(t, a)))
-	_, err = a.Write([]byte("cd"))
-	require.NoError(t, err)
-	require.Equal(t, string(answer)+"cd", string(spooledBytes(t, a)))
-	require.Equal(t, int64(1<<20), spool.left.Load())
-	a.close()
-	require.Equal(t, int64(1<<20), spool.left.Load())
-	counts[spoolNoDisk]++
-	require.Equal(t, counts, spoolCounts())
+	for counted, f := range files {
+		spool := newTestSpool(t.TempDir(), 1<<20)
+		counts := spoolCounts()
+		a := &spooledAnswer{spool: spool, f: f}
+		n, err := a.Write(answer)
+		require.NoError(t, err)
+		require.Equal(t, len(answer), n)
+		_, err = a.Write([]byte("cd"))
+		require.NoError(t, err)
+		require.Equal(t, string(answer[a.size:])+"cd", string(bytes.Join(a.mem, nil)))
+		require.Equal(t, int64(1<<20)-a.size, spool.left.Load())
+		a.close()
+		require.Equal(t, int64(1<<20), spool.left.Load())
+		counts[counted]++
+		require.Equal(t, counts, spoolCounts())
+	}
 }
 
 // An answer that got its file and then lost the room to another answer before its first piece is all
@@ -265,6 +281,7 @@ func TestSpooledAnswerLostRoom(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Zero(t, a.size)
+	require.Nil(t, a.f, "the empty file is kept open")
 	require.Equal(t, string(piece)+string(piece), string(spooledBytes(t, a)))
 	a.close()
 	require.Zero(t, spool.left.Load())
@@ -355,7 +372,7 @@ func TestSpooledAnswerFileName(t *testing.T) {
 	require.Empty(t, files)
 
 	// A file that still has its name at close, as on Windows, is removed then.
-	f, err := os.CreateTemp(dir, "rpc-answer-")
+	f, err := os.CreateTemp(dir, spoolFilePrefix)
 	require.NoError(t, err)
 	(&spooledAnswer{spool: newTestSpool(dir, 0), f: f, named: true}).close()
 	files, err = os.ReadDir(dir)
@@ -372,6 +389,49 @@ func TestSpooledAnswerFileName(t *testing.T) {
 		_, err = os.Stat(a.f.Name())
 		require.NoError(t, err)
 	}
+}
+
+// A file that still has its name and cannot be removed keeps its room, since it is still on disk. One that
+// is gone already gives it back.
+func TestSpooledAnswerKeepsRoomOfFileLeftOnDisk(t *testing.T) {
+	spool := newTestSpool(t.TempDir(), 0)
+	full := filepath.Join(spool.dir, "full") // a dir with a file in it, which no system removes
+	require.NoError(t, os.Mkdir(full, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(full, "file"), nil, 0o600))
+	stuck, err := os.Open(full)
+	require.NoError(t, err)
+	(&spooledAnswer{spool: spool, f: stuck, size: 5, named: true}).close()
+	require.Zero(t, spool.left.Load())
+
+	gone, err := os.CreateTemp(spool.dir, spoolFilePrefix)
+	require.NoError(t, err)
+	require.NoError(t, gone.Close())
+	require.NoError(t, dir.RemoveFile(gone.Name()))
+	(&spooledAnswer{spool: spool, f: gone, size: 5, named: true}).close()
+	require.Equal(t, int64(5), spool.left.Load())
+}
+
+// A piece the stream offers to give away stays in memory as it is where the room cannot take it, and is left
+// to the stream where the file takes it. Any other piece is copied.
+func TestSpooledAnswerKeepsOwnedPiece(t *testing.T) {
+	a := &spooledAnswer{spool: newTestSpool(t.TempDir(), 0)}
+	defer a.close()
+	owned, lent := []byte("owned"), []byte("lent")
+	require.True(t, a.WriteOwned(owned))
+	_, err := a.Write(lent)
+	require.NoError(t, err)
+	require.Same(t, &owned[0], &a.mem[0][0])
+	require.NotSame(t, &lent[0], &a.mem[1][0])
+	require.Equal(t, "ownedlent", string(spooledBytes(t, a)))
+
+	short := make([]byte, 8, 16) // half of its buffer: copied, so it does not hold the rest
+	require.False(t, a.WriteOwned(short))
+	require.NotSame(t, &short[0], &a.mem[2][0])
+
+	onDisk := &spooledAnswer{spool: newTestSpool(t.TempDir(), 1<<20)}
+	defer onDisk.close()
+	require.False(t, onDisk.WriteOwned(make([]byte, jsonstream.FlushThreshold)))
+	require.Empty(t, onDisk.mem)
 }
 
 // An answer whose dir cannot take a file stays in memory to its end, even if the dir comes back.

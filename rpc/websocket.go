@@ -53,6 +53,7 @@ const (
 	wsPingWriteTimeout = 5 * time.Second
 	wsMessageSizeLimit = MaxRequestContentLength
 	heldWriteLimit     = int(64 * datasize.KB) // held bytes past which a coalesced batch writes out early
+	wsFirstWrite       = 512                   // the largest size below which coder leaves a message uncompressed
 )
 
 // WebsocketHandler returns a handler that serves JSON-RPC to WebSocket connections.
@@ -468,8 +469,13 @@ func (a *wsConnAdapter) encode(v any) error {
 func (a *wsConnAdapter) writeSpooled(ctx context.Context, answer *spooledAnswer) error {
 	w, err := a.conn.Writer(ctx, websocket.MessageText)
 	if err == nil {
-		if err = answer.writeTo(w); err == nil {
-			err = w.Close()
+		// coder decides at the first write whether the message is compressed, and a spooled answer can start
+		// with a piece of a few bytes. Only the writer is passed on, so the file is still copied in large pieces.
+		head := bufio.NewWriterSize(w, wsFirstWrite)
+		if err = answer.writeTo(struct{ io.Writer }{head}); err == nil {
+			if err = head.Flush(); err == nil {
+				err = w.Close()
+			}
 		}
 	}
 	if err != nil {
