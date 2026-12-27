@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -471,7 +472,7 @@ func warmBALStateTask(ctx context.Context, stateReader *state.ReaderV3, account 
 
 // warmBody warms state for all transactions in a body using multiple workers.
 // It reads: To accounts, To account code, To account storage from access lists,
-// and block-level access lists. Each worker creates its own transaction.
+// the accounts the block credits, and block-level access lists. Each worker creates its own transaction.
 // AddHeaderAndBody permits only one warmBody at a time; concurrent requests
 // skip warming.
 func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *types.Header, body *types.Body, bal types.BlockAccessList, workers int) {
@@ -488,9 +489,34 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
+	var credits errgroup.Group
+	credits.Go(func() error {
+		return bra.warmBAL(ctx, db, blockCredits(header, body.Withdrawals), nil, balCodeWarmupNone, workers)
+	})
 	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
+	if err := credits.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn("[warmBody] block credits failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+	}
+}
+
+// blockCredits returns the accounts that the block credits without a transaction naming them: the coinbase and the
+// withdrawal recipients.
+func blockCredits(header *types.Header, withdrawals types.Withdrawals) types.BlockAccessList {
+	addresses := make([]common.Address, 0, 1+len(withdrawals))
+	addresses = append(addresses, header.Coinbase)
+	for _, w := range withdrawals {
+		addresses = append(addresses, w.Address)
+	}
+	slices.SortFunc(addresses, common.Address.Cmp)
+	addresses = slices.Compact(addresses)
+	credits := make(types.BlockAccessList, len(addresses))
+	for i, address := range addresses {
+		// The trie warmup takes only changed accounts. It does not use the value.
+		credits[i] = types.AccountChanges{Address: address, BalanceChanges: []*types.BalanceChange{{}}}
+	}
+	return credits
 }
 
 var hexWarmupsOffLog sync.Once
