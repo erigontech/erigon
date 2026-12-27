@@ -103,7 +103,7 @@ func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
 	s.ethClock = clock
-	ps, err := pubsub.NewGossipSub(t.Context(), local)
+	ps, err := pubsub.NewGossipSub(network.WithNoDial(t.Context(), "keep evicted peers closed"), local)
 	require.NoError(t, err)
 	s.p2p = stubP2P{host: local, ps: ps, lastUseful: lastUseful}
 	return s
