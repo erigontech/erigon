@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -469,6 +470,16 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 	}
 }
 
+func (f *slowLinkFixture) takeAllSlots(t *testing.T) *semaphore.Weighted {
+	t.Helper()
+	f.reset(t)
+	rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
+	require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
+	running, _ := rl.startRequest(t.Context(), peerID, time.Now())
+	require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+	return running
+}
+
 func (f *slowLinkFixture) serveWithoutFreeSlot(t *testing.T, tc slowLinkCase) (stream *slowLinkStream) {
 	t.Helper()
 	db := f.handlers.indiciesDB
@@ -476,11 +487,7 @@ func (f *slowLinkFixture) serveWithoutFreeSlot(t *testing.T, tc slowLinkCase) (s
 	began := false
 	f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() { began = true }}
 	synctest.Test(t, func(t *testing.T) {
-		f.reset(t)
-		rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
-		require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
-		running, _ := rl.startRequest(t.Context(), peerID, time.Now())
-		require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+		f.takeAllSlots(t)
 		var wg sync.WaitGroup
 		stream = f.start(t, &wg, tc, "peer", 0)
 		wg.Wait()
@@ -512,28 +519,38 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 	}
 }
 
-func TestStreamHandlersAnswerARangeWithoutBlocksAtOnce(t *testing.T) {
-	const lowestAvailable, future = slowLinkStartSlot, 5000
+func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
+	const future = 5000
 	f := newSlowLinkFixture(t)
-	f.fc.LowestAvailableSlotVal = new(uint64)
-	*f.fc.LowestAvailableSlotVal = lowestAvailable
 	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
-	for _, tc := range []struct {
-		slowLinkCase
-		response []byte
-	}{
-		{slowLinkCase{"future columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}}, nil},
-		{slowLinkCase{"future envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}}, nil},
-		{slowLinkCase{"pruned envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: lowestAvailable - 1, Count: 1}}, []byte{ResourceUnavailablePrefix}},
+	for _, tc := range []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stream := f.serveWithoutFreeSlot(t, tc.slowLinkCase)
+			stream := f.serveWithoutFreeSlot(t, tc)
 
 			require.Zero(t, stream.ended)
 			require.False(t, stream.reset)
-			require.Equal(t, tc.response, stream.response.Next(1))
+			require.Zero(t, stream.response.Len())
 		})
 	}
+}
+
+func TestEnvelopeRangePrunedDuringTheSlotWaitIsUnavailable(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.fc.LowestAvailableSlotVal = new(uint64)
+	synctest.Test(t, func(t *testing.T) {
+		running := f.takeAllSlots(t)
+		var wg sync.WaitGroup
+		stream := f.start(t, &wg, slowLinkCase{"envelopes by range", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}}, "peer", 0)
+
+		*f.fc.LowestAvailableSlotVal = slowLinkStartSlot + 1
+		running.Release(1)
+		wg.Wait()
+
+		require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Next(1))
+	})
 }
 
 func TestStreamHandlersWaitForTokensWithoutASlot(t *testing.T) {
