@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -676,18 +677,21 @@ func TestOnAttesterSlashingIzarTakesTheGossipVerdictFromTheHeadState(t *testing.
 		require.ErrorIs(t, err, ErrNoSlashableValidators)
 	})
 
-	t.Run("slashed in a new head state while the justified state loads", func(t *testing.T) {
-		store := newStore(t, headState)
-		store.forkGraph = &syncingReplayCheckForkGraph{
-			orbitTestForkGraph: store.forkGraph.(*orbitTestForkGraph),
-			onReplay: func() {
-				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(headWithSlashed, common.Hash{0x64}))
-			},
-		}
-		err := store.OnAttesterSlashing(newOrbitXMSSSlashing(t, justifiedState, 0, keys[0], false), false, false)
-		require.ErrorIs(t, err, ErrNoSlashableValidators)
-		require.Zero(t, pooled(store))
-	})
+	for _, justified := range []common.Hash{justifiedRoot, {0x63}} {
+		t.Run(fmt.Sprintf("slashed in a new head state while the justified state %x loads", justified[:1]), func(t *testing.T) {
+			store := newStore(t, headState)
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: justified})
+			store.forkGraph = &syncingReplayCheckForkGraph{
+				orbitTestForkGraph: store.forkGraph.(*orbitTestForkGraph),
+				onReplay: func() {
+					require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(headWithSlashed, common.Hash{0x64}))
+				},
+			}
+			err := store.OnAttesterSlashing(newOrbitXMSSSlashing(t, justifiedState, 0, keys[0], false), false, false)
+			require.ErrorIs(t, err, ErrNoSlashableValidators)
+			require.Zero(t, pooled(store))
+		})
+	}
 
 	t.Run("block slashing of a validator that is slashed in the head state only", func(t *testing.T) {
 		store := newStore(t, headWithSlashed)

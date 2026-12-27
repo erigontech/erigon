@@ -221,6 +221,7 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		})
 	}
 	equivocating := intersection
+	var justifiedErr error
 	useHead := !fromBlock && !f.syncedDataManager.Syncing()
 	if !useHead {
 		s, err := f.izarJustifiedState(slashing)
@@ -236,12 +237,8 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		}
 		s, err := f.izarJustifiedState(slashing)
 		if err != nil {
-			if !anySlashable {
-				return ErrNoSlashableValidators
-			}
-			return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, err)
-		}
-		if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
+			justifiedErr = err
+		} else if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
 			log.Debug("[OnAttesterSlashing] not valid in the justified state", "err", err)
 			equivocating = nil
 		}
@@ -255,6 +252,12 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		f.mu.Lock()
 	}
 	defer f.mu.Unlock()
+	if justifiedErr != nil {
+		if !anySlashable {
+			return ErrNoSlashableValidators
+		}
+		return fmt.Errorf("%w: justified state: %w", synced_data.ErrNotSynced, justifiedErr)
+	}
 	if !validateKnown && f.attesterSlashingIsKnown(intersection, fromBlock) {
 		return ErrIgnore
 	}
