@@ -2102,12 +2102,14 @@ type attestingIndicesRecorder struct {
 	*mock_services.ForkChoiceStorageMock
 	mu   sync.Mutex
 	seen [][]uint64
+	data []solid.AttestationData
 }
 
-func (f *attestingIndicesRecorder) ProcessAttestingIndicies(_ *solid.Attestation, indices []uint64) {
+func (f *attestingIndicesRecorder) ProcessAttestingIndicies(attestation *solid.Attestation, indices []uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.seen = append(f.seen, slices.Clone(indices))
+	f.data = append(f.data, *attestation.Data)
 }
 
 func (f *attestingIndicesRecorder) calls() [][]uint64 {

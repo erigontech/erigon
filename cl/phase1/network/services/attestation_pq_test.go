@@ -288,25 +288,34 @@ func TestAttestationServicePQ(t *testing.T) {
 		require.Empty(t, votes.calls())
 	})
 	for _, tc := range []struct {
-		name      string
-		blockSlot uint64
-		calls     [][]uint64
+		name         string
+		blockSlot    uint64
+		payloadIndex uint64
+		calls        [][]uint64
 	}{
-		{"block older than the vote counts", f.data.Slot - 1, [][]uint64{{attester}}},
-		{"block of the slot of the vote counts", f.data.Slot, [][]uint64{{attester}}},
-		{"block newer than the vote does not count", f.data.Slot + 1, nil},
+		{"block older than the vote counts", f.data.Slot - 1, 0, [][]uint64{{attester}}},
+		{"payload of an older block counts", f.data.Slot - 1, 1, [][]uint64{{attester}}},
+		{"block of the slot of the vote counts", f.data.Slot, 0, [][]uint64{{attester}}},
+		{"block newer than the vote does not count", f.data.Slot + 1, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := f.fc.Headers[f.data.BeaconBlockRoot]
-			t.Cleanup(func() { f.fc.Headers[f.data.BeaconBlockRoot] = header })
+			t.Cleanup(func() { f.fc.Headers[f.data.BeaconBlockRoot], f.fc.VerifiedPayloads = header, nil })
 			f.fc.Headers[f.data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: tc.blockSlot}
+			f.fc.VerifiedPayloads = map[common.Hash]bool{f.data.BeaconBlockRoot: true}
 			service, pqPool, votes := f.attestationService(t)
 			zero := uint64(0)
-			att := newAttestation(f.sign(t, attester, message))
+			data := *f.data
+			data.CommitteeIndex = tc.payloadIndex
+			att := newAttestation(f.sign(t, attester, f.signingRoot(t, &data, f.cfg.DomainBeaconAttester)))
+			att.SingleAttestation.Data = &data
 			require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 			require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 			require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
 			require.Equal(t, tc.calls, votes.calls())
+			for _, voted := range votes.data {
+				require.Equal(t, data, voted)
+			}
 		})
 	}
 	t.Run("relay does not wait for fork choice, a flush does", func(t *testing.T) {
