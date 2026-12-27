@@ -1,24 +1,31 @@
-.PHONY: clean setup example run mainnet check-mainnet-guard
+.PHONY: clean setup example run mainnet minimal tests-minimal check-mainnet-guard
 
 export GOEXPERIMENT ?= jsonv2
 
 tests:
 	$(MAKE) -C ../.. test-fixtures-cl
 
+tests-minimal:
+	$(MAKE) -C ../.. test-fixtures-cl-minimal
+
 clean:
-	rm -rf ../../test-fixtures-cache/cl_mainnet
+	rm -rf ../../test-fixtures-cache/cl_mainnet ../../test-fixtures-cache/cl_minimal
 
-mainnet check-mainnet-guard: SHELL := bash
+mainnet minimal check-mainnet-guard: SHELL := bash
 
-run-mainnet = CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run='$(1)' -v --timeout 30m | \
+run-spec = CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run='$(1)' -v --timeout 30m | \
 	awk -F/ '{ print; fflush() } NF == 7 && $$1 ~ /--- PASS: Test$$/ { passed++ } \
-		END { print passed+0, "mainnet spec cases passed"; exit !passed }'
+		END { print passed+0, "$(2) spec cases passed"; exit !passed }'
 
 mainnet:
-	set -o pipefail && $(call run-mainnet,Test/mainnet/)
+	set -o pipefail && $(call run-spec,Test/mainnet/,mainnet)
+
+minimal: export ERIGON_CL_SPECTEST_PRESET := minimal
+minimal:
+	set -o pipefail && $(call run-spec,Test/minimal/,minimal)
 
 check-mainnet-guard:
-	@$(call run-mainnet,^$$); \
+	@$(call run-spec,^$$,mainnet); \
 		status="$${PIPESTATUS[*]}"; \
 		[[ "$$status" == "0 1" ]] || { echo "Expected Go to pass and the empty run to fail, got $$status"; exit 1; }
 

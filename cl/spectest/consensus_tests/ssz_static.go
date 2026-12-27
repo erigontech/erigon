@@ -186,10 +186,18 @@ func sszStaticTestNewObjectByFunc[T unmarshalerMarshalerHashable](
 
 		// new container
 		object := newObjFunc(c.Version())
+		decode := object.DecodeSSZ
+		if withConfig, ok := any(object).(interface {
+			DecodeSSZWithConfig([]byte, int, *clparams.BeaconChainConfig) error
+		}); ok {
+			decode = func(buf []byte, version int) error {
+				return withConfig.DecodeSSZWithConfig(buf, version, &clparams.MainnetBeaconConfig)
+			}
+		}
 
 		if !sszStaticCaseValid(t, fsroot) {
 			requireInvalidSSZ(t, fsroot, func(encoded []byte) error {
-				return object.DecodeSSZ(encoded, int(c.Version()))
+				return decode(encoded, int(c.Version()))
 			})
 			return nil
 		}
@@ -206,7 +214,7 @@ func sszStaticTestNewObjectByFunc[T unmarshalerMarshalerHashable](
 		require.NoError(t, err)
 		encoded, err := utils.DecompressSnappy(snappyEncoded, false)
 		require.NoError(t, err)
-		if err := object.DecodeSSZ(encoded, int(c.Version())); err != nil {
+		if err := decode(encoded, int(c.Version())); err != nil {
 			return err
 		}
 

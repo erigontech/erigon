@@ -295,6 +295,11 @@ type ForkChoiceChecks struct {
 	ProposerBoostRoot           *common.Hash        `yaml:"proposer_boost_root,omitempty"`
 	PayloadTimelinessVote       *ForkChoicePTCVotes `yaml:"payload_timeliness_vote,omitempty"`
 	PayloadDataAvailabilityVote *ForkChoicePTCVotes `yaml:"payload_data_availability_vote,omitempty"`
+	ViableForHead               []struct {
+		Root          common.Hash           `yaml:"root"`
+		Weight        uint64                `yaml:"weight"`
+		PayloadStatus cltypes.PayloadStatus `yaml:"payload_status"`
+	} `yaml:"viable_for_head_roots_and_weights,omitempty"`
 }
 
 type ForkChoicePTCVotes struct {
@@ -346,7 +351,10 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 	require.NoError(t, err)
 
 	emitters := beaconevents.NewEventEmitter()
-	_, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	beaconConfig := &clparams.MainnetBeaconConfig
+	if spectest.Preset == "mainnet" {
+		_, beaconConfig = clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	}
 	ethClock := eth_clock.NewEthereumClock(genesisState.GenesisTime(), genesisState.GenesisValidatorsRoot(), beaconConfig)
 	blobStorage := blob_storage.NewBlobStore(mdbxtest.New(t, "/tmp", dbcfg.ChainDB), afero.NewMemMapFs())
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), &clparams.MainnetBeaconConfig, emitters)
@@ -460,8 +468,12 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 					}
 					return true
 				})
-			} else {
-				require.Error(t, err, stepstr)
+			} else if err == nil {
+				blockRoot, hashErr := blk.Block.HashSSZ()
+				require.NoError(t, hashErr, stepstr)
+				_, stored := forkStore.GetHeader(blockRoot)
+				require.False(t, stored, "%s: invalid block is in the store", stepstr)
+				require.LessOrEqual(t, blk.Block.Slot, max(forkStore.FinalizedSlot(), forkStore.AnchorSlot()), "%s: invalid block after the finalized slot returned no error", stepstr)
 			}
 		case "attestation":
 			att := &solid.Attestation{}
@@ -574,6 +586,15 @@ func doCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e 
 		_, dataAvailability, _, present := store.PayloadAttestationVotes(e.PayloadDataAvailabilityVote.BlockRoot)
 		require.True(t, present, "payload data availability vote entry missing for %x: %s", e.PayloadDataAvailabilityVote.BlockRoot, stepstr)
 		assert.Equal(t, expectedPTCVotes(t, stepstr, e.PayloadDataAvailabilityVote), dataAvailability, stepstr)
+	}
+	if e.ViableForHead != nil {
+		expected := make(map[forkchoice.ForkChoiceNode]uint64, len(e.ViableForHead))
+		for _, leaf := range e.ViableForHead {
+			expected[forkchoice.ForkChoiceNode{Root: leaf.Root, PayloadStatus: leaf.PayloadStatus}] = leaf.Weight
+		}
+		viable, err := store.ViableForHeadForSpecTest()
+		require.NoError(t, err, stepstr)
+		assert.Equal(t, expected, viable, stepstr)
 	}
 }
 

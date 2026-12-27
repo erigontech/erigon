@@ -292,6 +292,11 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
 
+## test-fixtures-cl-minimal:           download & extract only the cl_minimal tarball
+.PHONY: test-fixtures-cl-minimal
+test-fixtures-cl-minimal:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache cl_minimal
+
 ## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
 .PHONY: test-fixtures-ssz
 test-fixtures-ssz:

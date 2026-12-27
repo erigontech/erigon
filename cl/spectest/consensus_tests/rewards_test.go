@@ -30,8 +30,8 @@ import (
 )
 
 func TestMinimalRewards(t *testing.T) {
+	useMinimalPreset(t)
 	cfg := clparams.MainnetBeaconConfig
-	clparams.ApplyMinimalPreset(&cfg)
 	s := state.New(&cfg)
 	s.SetVersion(clparams.IzarVersion)
 	empty := utils.CompressSnappy(rewardDeltaOffsets(8, 8, 8))

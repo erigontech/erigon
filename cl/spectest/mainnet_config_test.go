@@ -18,7 +18,6 @@ package spectest
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -32,6 +31,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/spectest/spectest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -40,26 +40,29 @@ type configValueCount struct {
 	count int
 }
 
-func testMainnetConfig(t *testing.T) {
-	reference, err := readMainnetConfigReference(os.DirFS(mainnetDir))
+func testPresetConfig(t *testing.T) {
+	reference, err := readConfigReference(os.DirFS(fixturesDir()), spectest.Preset)
 	if err != nil {
-		t.Fatalf("read mainnet config fixtures: %v", err)
+		t.Fatalf("read %s config fixtures: %v", spectest.Preset, err)
 	}
 	referenceYAML, err := yaml.Marshal(reference)
 	if err != nil {
-		t.Fatalf("marshal mainnet config reference: %v", err)
+		t.Fatalf("marshal %s config reference: %v", spectest.Preset, err)
 	}
 
-	_, mainnetBeacon := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	builtInBeacon := *mainnetBeacon
+	builtInBeacon := clparams.MainnetBeaconConfig
+	if spectest.Preset == "mainnet" {
+		_, mainnetBeacon := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+		builtInBeacon = *mainnetBeacon
+	}
 	builtInNetwork := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	specBeacon := builtInBeacon
 	specNetwork := builtInNetwork
 	if err := yaml.Unmarshal(referenceYAML, &specBeacon); err != nil {
-		t.Fatalf("decode mainnet beacon config reference: %v", err)
+		t.Fatalf("decode %s beacon config reference: %v", spectest.Preset, err)
 	}
 	if err := yaml.Unmarshal(referenceYAML, &specNetwork); err != nil {
-		t.Fatalf("decode mainnet network config reference: %v", err)
+		t.Fatalf("decode %s network config reference: %v", spectest.Preset, err)
 	}
 
 	matched := make(map[string]struct{})
@@ -116,7 +119,7 @@ func testMainnetConfig(t *testing.T) {
 
 	if len(problems) > 0 {
 		slices.Sort(problems)
-		t.Errorf("mainnet config differs from consensus-spec fixtures:\n%s", strings.Join(problems, "\n"))
+		t.Errorf("%s config differs from consensus-spec fixtures:\n%s", spectest.Preset, strings.Join(problems, "\n"))
 	}
 }
 
@@ -127,7 +130,7 @@ func TestReadMainnetConfigReference(t *testing.T) {
 			"mainnet/gloas/x/y/case_b/config.yaml": {Data: []byte("PAYLOAD_DUE_BPS: 7500\nATTESTATION_DUE_BPS: 2500\n")},
 		}
 
-		_, err := readMainnetConfigReference(root)
+		_, err := readConfigReference(root, "mainnet")
 		if err == nil {
 			t.Fatal("expected tied config values to fail")
 		}
@@ -144,7 +147,7 @@ func TestReadMainnetConfigReference(t *testing.T) {
 			"mainnet/gloas/x/y/case_c/config.yaml": {Data: []byte("PAYLOAD_DUE_BPS: 7500\n")},
 		}
 
-		reference, err := readMainnetConfigReference(root)
+		reference, err := readConfigReference(root, "mainnet")
 		if err != nil {
 			t.Fatalf("read config reference: %v", err)
 		}
@@ -158,10 +161,10 @@ func TestReadMainnetConfigReference(t *testing.T) {
 	})
 }
 
-func readMainnetConfigReference(root fs.FS) (map[string]*yaml.Node, error) {
+func readConfigReference(root fs.FS, preset string) (map[string]*yaml.Node, error) {
 	values := make(map[string]map[string]*configValueCount)
 	configFiles := 0
-	err := fs.WalkDir(root, "mainnet", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, preset, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -218,7 +221,7 @@ func readMainnetConfigReference(root fs.FS) (map[string]*yaml.Node, error) {
 		return nil, err
 	}
 	if configFiles == 0 {
-		return nil, errors.New("no mainnet config fixtures found")
+		return nil, fmt.Errorf("no %s config fixtures found", preset)
 	}
 
 	reference := make(map[string]*yaml.Node, len(values))
@@ -245,7 +248,7 @@ func readMainnetConfigReference(root fs.FS) (map[string]*yaml.Node, error) {
 	}
 	if len(tiedKeys) > 0 {
 		slices.Sort(tiedKeys)
-		return nil, fmt.Errorf("ambiguous mainnet config values: %s", strings.Join(tiedKeys, ", "))
+		return nil, fmt.Errorf("ambiguous %s config values: %s", preset, strings.Join(tiedKeys, ", "))
 	}
 	return reference, nil
 }

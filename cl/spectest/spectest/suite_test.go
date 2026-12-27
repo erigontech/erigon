@@ -44,6 +44,14 @@ func TestReadTestCasesIgnoresFilesAndHiddenDirs(t *testing.T) {
 	require.Equal(t, "case", cases[0].CaseName)
 }
 
+func TestReadTestCasesRejectsCaseOfAnotherPreset(t *testing.T) {
+	_, err := ReadTestCases(fstest.MapFS{
+		"mainnet/gloas/fork/fork/pyspec_tests/case/meta.yaml": {},
+		"minimal/gloas/fork/fork/pyspec_tests/case/meta.yaml": {},
+	})
+	require.ErrorContains(t, err, `case of preset "minimal" in a "mainnet" run`)
+}
+
 func TestReadTestCasesMissingRoot(t *testing.T) {
 	root, err := fs.Sub(fstest.MapFS{}, "missing")
 	require.NoError(t, err)
