@@ -25,6 +25,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -44,6 +45,8 @@ import (
 )
 
 var ErrResourceUnavailable = errors.New("resource unavailable")
+
+var errTooManyRunningRequests = errors.New("too many running requests")
 
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
@@ -207,7 +210,8 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			_ = s.Close() // graceful close so the peer reads the error response
 			return
 		}
-		s = &acceptedStream{s, time.Now()}
+		accepted := &acceptedStream{Stream: s, accepted: time.Now()}
+		s = accepted
 
 		l := log.Ctx{
 			"name": name,
@@ -224,6 +228,8 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			if _, _, err := c.consumeRateLimit(s, 1); err != nil {
 				return err
 			}
+			accepted.admitted = true
+			defer accepted.finish()
 			return fn(s)
 		}()
 		if err != nil {
@@ -266,6 +272,14 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 type acceptedStream struct {
 	network.Stream
 	accepted time.Time
+	admitted bool
+	running  *semaphore.Weighted
+}
+
+func (s *acceptedStream) finish() {
+	if s.running != nil {
+		s.running.Release(1)
+	}
 }
 
 func (s *acceptedStream) Stat() network.Stats {
@@ -277,7 +291,16 @@ func (s *acceptedStream) Stat() network.Stats {
 func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
 	peerID := s.Conn().RemotePeer().String()
 	protocol := string(s.Protocol())
-	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, s.Stat().Opened.Add(maxRateLimitWait))
+	deadline := s.Stat().Opened.Add(maxRateLimitWait)
+	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, deadline)
+	if accepted, ok := s.(*acceptedStream); ok && accepted.admitted {
+		running, slotWait := c.rateLimiter.startRequest(c.ctx, peerID, deadline)
+		waited += slotWait
+		if running == nil {
+			return 0, waited, errTooManyRunningRequests
+		}
+		accepted.running = running
+	}
 	if waited > 0 {
 		if err := s.SetDeadline(time.Now().Add(StreamDeadline)); err != nil {
 			return 0, waited, err
