@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -118,7 +119,9 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{},
+				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
+					Headers: map[common.Hash]*cltypes.BeaconBlockHeader{{}: {Slot: 99}},
+				},
 				rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
@@ -326,8 +329,9 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 	}
 }
 
-func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, slots ...uint64) {
+func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, slots ...uint64) map[uint64]common.Hash {
 	t.Helper()
+	roots := make(map[uint64]common.Hash, len(slots))
 	parentRoot := common.Hash{0x99}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, slot := range slots {
@@ -342,10 +346,12 @@ func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, s
 				return err
 			}
 			parentRoot = root
+			roots[slot] = root
 			store.U[slot] = block
 		}
 		return nil
 	}))
+	return roots
 }
 
 func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
@@ -353,9 +359,11 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		blockSlots      []uint64
-		genesisIndexed  bool
-		anchorSlot      uint64
-		headSlot        uint64
+		anchorSlot      *uint64
+		frozenFrom      uint64
+		frozenTo        uint64
+		notIndexed      bool
+		headChainSlots  []uint64
 		missingBodies   []uint64
 		start           uint64
 		count           uint64
@@ -368,8 +376,15 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty slot", blockSlots: slots, start: 102, count: 1},
 		{name: "empty slots", blockSlots: slots, start: 104, count: 6},
 		{name: "empty first slot", blockSlots: slots, start: 102, count: 5, want: []uint64{103}},
-		{name: "after the head", blockSlots: slots, headSlot: 110, start: 111, count: 10},
-		{name: "at a head that is not indexed yet", blockSlots: slots, headSlot: 111, start: 111, count: 1, wantUnavailable: true},
+		{name: "after the head", blockSlots: slots, start: 111, count: 10},
+		{name: "empty slot and a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 2, wantUnavailable: true},
+		{name: "head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 112, count: 1, wantUnavailable: true},
+		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
+		{name: "empty slot before a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 1},
+		{name: "empty slot older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, start: 102, count: 1},
+		{name: "no body in a range older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
+		{name: "block of the new chain in an empty slot of the old chain", blockSlots: slots, headChainSlots: []uint64{100, 101, 102, 111}, start: 102, count: 1, wantUnavailable: true},
+		{name: "empty slots of both chains in a reorg", blockSlots: slots, headChainSlots: []uint64{100, 101, 102, 111}, start: 104, count: 6},
 		{name: "beyond the last slot key", blockSlots: slots, start: 1 << 40, count: 10},
 		{name: "zero count below the first held block", blockSlots: slots, start: 90, count: 0},
 		{name: "no body in the range", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
@@ -377,36 +392,66 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "no body for the first block", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
 		{name: "no body after the first block", blockSlots: slots, missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
 		{name: "block at slot 1", blockSlots: []uint64{1, 3}, start: 0, count: 5, want: []uint64{1, 3}},
-		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
-		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
-		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
-		{name: "no block before the first one from genesis", genesisIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
-		{name: "empty slot after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
-		{name: "empty range after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 1},
-		{name: "range crosses an anchor that is not held", anchorSlot: 64, blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "empty slot 1 from genesis", anchorSlot: new(uint64(0)), blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
+		{name: "empty slot 1 after genesis", anchorSlot: new(uint64(0)), blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
+		{name: "no block before the first one", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 1, count: 3},
+		{name: "genesis block that is not held", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 0, count: 1, wantUnavailable: true},
+		{name: "no block after a genesis block that is not held", anchorSlot: new(uint64(0)), blockSlots: []uint64{4}, start: 0, count: 4, wantUnavailable: true},
+		{name: "no genesis block in the snapshots", frozenTo: 1000, headChainSlots: []uint64{2000}, start: 0, count: 4, wantUnavailable: true},
+		{name: "zero count from genesis", blockSlots: slots, start: 0, count: 0},
+		{name: "empty slot after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
+		{name: "empty range after an anchor", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 65, count: 1},
+		{name: "range crosses an anchor that is not held", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "range below an anchor with an unknown parent", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 10, count: 5, wantUnavailable: true},
+		{name: "empty slot after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
+		{name: "range starts after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, start: 102, count: 2, wantUnavailable: true},
+		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
+		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
+		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, notIndexed: true, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
+		{name: "empty slots across the last snapshot", frozenTo: 106, blockSlots: slots, start: 104, count: 7, want: []uint64{110}},
+		{name: "range after the last snapshot that is not indexed", frozenTo: 106, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
-		{name: "no canonical block", headSlot: 64, start: 1, count: 5, wantUnavailable: true},
-		{name: "after a genesis head", start: 1, count: 5},
+		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
+		{name: "after a genesis head", headChainSlots: []uint64{0}, start: 1, count: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, db := setupStore(t)
 			store := tests.NewMockBlockReader()
-			writeLinkedBlocks(t, store, db, tc.blockSlots...)
-			if tc.genesisIndexed {
+			roots := writeLinkedBlocks(t, store, db, tc.blockSlots...)
+			store.FrozenFrom, store.FrozenTo = tc.frozenFrom, tc.frozenTo
+			if tc.notIndexed {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					if err := beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0); err != nil {
-						return err
-					}
-					return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{0x99})
+					return beacon_indicies.TruncateCanonicalChain(tx, 0)
+				}))
+			}
+			if tc.anchorSlot != nil {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.MarkRootCanonical(tx, *tc.anchorSlot, common.Hash{0x99})
 				}))
 			}
 			forkChoice := mock_services.NewForkChoiceStorageMock(t)
-			forkChoice.HeadSlotVal = tc.headSlot
-			if tc.anchorSlot != 0 {
-				forkChoice.Headers[common.Hash{0x99}] = &cltypes.BeaconBlockHeader{Slot: tc.anchorSlot}
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.MarkRootCanonical(tx, tc.anchorSlot, common.Hash{0x99})
-				}))
+			headChainSlots := tc.headChainSlots
+			if headChainSlots == nil {
+				headChainSlots = tc.blockSlots
+			}
+			for _, slot := range headChainSlots {
+				root, ok := roots[slot]
+				if !ok {
+					root = common.Hash{0x98, byte(slot)}
+				}
+				forkChoice.HeadVal, forkChoice.HeadSlotVal = root, slot
+				forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: slot}
+			}
+			forkChoice.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+				require.Equal(t, forkChoice.HeadVal, root)
+				var ancestor forkchoice.ForkChoiceNode
+				for headerRoot, header := range forkChoice.Headers {
+					best := forkChoice.Headers[ancestor.Root]
+					if header.Slot <= slot && (best == nil || header.Slot > best.Slot) {
+						ancestor.Root = headerRoot
+					}
+				}
+				return ancestor
 			}
 			for _, slot := range tc.missingBodies {
 				delete(store.U, slot)
@@ -421,6 +466,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 
 			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
 
+			if tc.start > forkChoice.HeadSlotVal {
+				require.Zero(t, forkChoice.AncestorCalls.Load(), "the range starts after the head")
+			}
 			stream.request = bytes.NewReader(stream.response.Bytes())
 			if tc.wantUnavailable {
 				requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))

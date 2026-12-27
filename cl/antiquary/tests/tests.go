@@ -137,6 +137,8 @@ type MockBlockReader struct {
 	U                map[uint64]*cltypes.SignedBeaconBlock
 	CachedBodies     []uint64
 	CachedBodyHashes []common.Hash
+	FrozenFrom       uint64
+	FrozenTo         uint64
 }
 
 func NewMockBlockReader() *MockBlockReader {
@@ -145,6 +147,10 @@ func NewMockBlockReader() *MockBlockReader {
 
 func (m *MockBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	return m.U[slot], nil
+}
+
+func (m *MockBlockReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
+	return m.U[slot], slot >= m.FrozenFrom && slot < m.FrozenTo, nil
 }
 
 func (m *MockBlockReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {

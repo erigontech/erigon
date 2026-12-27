@@ -43,11 +43,11 @@ type unavailableBlocksReader struct {
 	blocksBySlot map[uint64]*cltypes.SignedBeaconBlock
 }
 
-func (r *unavailableBlocksReader) ReadBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r *unavailableBlocksReader) ReadBlockBySlotWithCoverage(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
 	if slot == 42 {
-		return nil, snapshot_format.ErrExecutionBodyNotFound
+		return nil, false, snapshot_format.ErrExecutionBodyNotFound
 	}
-	return r.blocksBySlot[slot], nil
+	return r.blocksBySlot[slot], false, nil
 }
 
 func (r *unavailableBlocksReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -68,6 +68,8 @@ func (s *memoryStream) Conn() network.Conn {
 }
 
 func (s *memoryStream) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *memoryStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
 
 func (s *memoryStream) Protocol() protocol.ID {
 	return protocol.ID(communication.BeaconBlocksByRangeProtocolV2)

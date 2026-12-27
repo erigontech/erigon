@@ -25,6 +25,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -44,6 +45,8 @@ import (
 )
 
 var ErrResourceUnavailable = errors.New("resource unavailable")
+
+var errTooManyRunningRequests = errors.New("too many running requests")
 
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
@@ -201,22 +204,14 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 
 		peerID := s.Conn().RemotePeer().String()
 
-		// Enforce per-peer concurrent stream cap.
-		if !c.rateLimiter.acquireConcurrency(peerID) {
+		if !c.rateLimiter.acquireConcurrency(peerID, name) {
 			log.Debug("[pubsubhandler] too many concurrent requests", "protocol", name, "peer", peerID)
 			_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 			_ = s.Close() // graceful close so the peer reads the error response
 			return
 		}
-		defer c.rateLimiter.releaseConcurrency(peerID)
-
-		// Charge admission before decoding the request; see consumeRateLimit for batch charges.
-		if !c.rateLimiter.allowRequest(peerID, name, 1) {
-			log.Debug("[pubsubhandler] rate limit exceeded", "protocol", name, "peer", peerID)
-			_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-			_ = s.Close() // graceful close so the peer reads the error response
-			return
-		}
+		accepted := &acceptedStream{Stream: s, accepted: time.Now()}
+		s = accepted
 
 		l := log.Ctx{
 			"name": name,
@@ -228,7 +223,16 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			}
 		}
 
-		if err := fn(s); err != nil {
+		err = func() error {
+			defer c.rateLimiter.releaseConcurrency(peerID, name)
+			if _, _, err := c.consumeRateLimit(s, 1); err != nil {
+				return err
+			}
+			accepted.admitted = true
+			defer accepted.finish()
+			return fn(s)
+		}()
+		if err != nil {
 			if (errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) || errors.Is(err, ssz_snappy.ErrTrailingData)) &&
 				ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix) == nil {
 				_ = s.Close()
@@ -265,22 +269,48 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 	return err
 }
 
-// consumeRateLimit consumes additional rate-limit tokens for a batch request.
-// Handlers estimate cost from the request before reading or building responses,
-// excluding the admission token already consumed by the stream wrapper.
-// It returns false and writes an SSZ error response if cost is negative or credit is insufficient.
-func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) bool {
-	if cost == 0 {
-		return true
+type acceptedStream struct {
+	network.Stream
+	accepted time.Time
+	admitted bool
+	running  *semaphore.Weighted
+}
+
+func (s *acceptedStream) finish() {
+	if s.running != nil {
+		s.running.Release(1)
 	}
+}
+
+func (s *acceptedStream) Stat() network.Stats {
+	stat := s.Stream.Stat()
+	stat.Opened = s.accepted
+	return stat
+}
+
+func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
 	peerID := s.Conn().RemotePeer().String()
 	protocol := string(s.Protocol())
-	if !c.rateLimiter.consumeTokens(peerID, protocol, cost) {
-		log.Debug("[pubsubhandler] rate limit exceeded (batch)", "protocol", protocol, "peer", peerID, "cost", cost)
-		_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		return false
+	deadline := s.Stat().Opened.Add(maxRateLimitWait)
+	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, deadline)
+	if accepted, ok := s.(*acceptedStream); ok && accepted.admitted {
+		running, slotWait := c.rateLimiter.startRequest(c.ctx, peerID, deadline)
+		waited += slotWait
+		if running == nil {
+			return 0, waited, errTooManyRunningRequests
+		}
+		accepted.running = running
 	}
-	return true
+	if waited > 0 {
+		if err := s.SetDeadline(time.Now().Add(StreamDeadline)); err != nil {
+			return 0, waited, err
+		}
+	}
+	if !paid {
+		log.Debug("[pubsubhandler] rate limit exceeded", "protocol", protocol, "peer", peerID, "cost", cost)
+		return 1, waited, nil
+	}
+	return cost + 1, waited, nil
 }
 
 func (c *ConsensusHandlers) responseBudgetSpent(start time.Time, served int) bool {
