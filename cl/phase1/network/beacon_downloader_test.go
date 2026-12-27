@@ -701,142 +701,125 @@ func TestForwardRequestMoreBoundsPreferredHTTPFallback(t *testing.T) {
 }
 
 func TestForwardRequestMoreRejectsStalePreferredHTTPFallback(t *testing.T) {
-	previousTimeout := forwardBeaconRequestTimeout
-	forwardBeaconRequestTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestTimeout = previousTimeout })
+	synctest.Test(t, func(t *testing.T) {
+		previousTimeout := forwardBeaconRequestTimeout
+		previousClient := beaconAPIClient
+		forwardBeaconRequestTimeout = 100 * time.Millisecond
+		defer func() {
+			forwardBeaconRequestTimeout = previousTimeout
+			beaconAPIClient = previousClient
+		}()
 
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InitializeForkSchedule()
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
-	block.Block.Slot = 11
-	encodedBlock, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
+		cfg := clparams.MainnetBeaconConfig
+		cfg.InitializeForkSchedule()
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		encodedBlock, err := block.EncodeSSZ(nil)
+		require.NoError(t, err)
 
-	fallbackStarted := make(chan struct{})
-	releaseFallback := make(chan struct{})
-	var fallbackOnce sync.Once
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseFallback) }) }
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackOnce.Do(func() { close(fallbackStarted) })
-		<-releaseFallback
-		if r.URL.Path != "/eth/v2/beacon/blocks/11" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Eth-Consensus-Version", "phase0")
-		_, _ = w.Write(encodedBlock)
-	}))
-	t.Cleanup(func() {
-		release()
-		server.Close()
+		releaseFallback := make(chan struct{})
+		var servedBlocks atomic.Int32
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-releaseFallback
+			if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			servedBlocks.Add(1)
+			header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encodedBlock)), Request: r}, nil
+		})}
+
+		ctx := t.Context()
+		rpcClient, rpcCfg := newContextBlockingBeaconRPC(ctx, newContextBlockingSentinel())
+		downloader := NewForwardBeaconDownloader(ctx, rpcClient, rpcCfg)
+		downloader.SetHighestProcessedSlot(10)
+		downloader.SetHTTPFallbackURL("http://beacon.invalid")
+		downloader.httpPreferred.Store(true)
+		var processCalls atomic.Int32
+		downloader.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			processCalls.Add(1)
+			return highest, nil
+		})
+
+		done := make(chan struct{})
+		go func() {
+			downloader.RequestMore(ctx)
+			close(done)
+		}()
+		synctest.Wait()
+		downloader.SetHighestProcessedSlot(20)
+		close(releaseFallback)
+		<-done
+		require.Equal(t, int32(1), servedBlocks.Load(), "preferred HTTP fallback did not get the block")
+		require.Zero(t, processCalls.Load(), "stale preferred HTTP result was processed after the frontier advanced")
 	})
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sentinel := newContextBlockingSentinel()
-	rpcClient, rpcCfg := newContextBlockingBeaconRPC(ctx, sentinel)
-	downloader := NewForwardBeaconDownloader(ctx, rpcClient, rpcCfg)
-	downloader.SetHighestProcessedSlot(10)
-	downloader.SetHTTPFallbackURL(server.URL)
-	downloader.httpPreferred.Store(true)
-	var processCalls atomic.Int32
-	downloader.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		processCalls.Add(1)
-		return highest, nil
-	})
-
-	done := make(chan struct{})
-	go func() {
-		downloader.RequestMore(ctx)
-		close(done)
-	}()
-	select {
-	case <-fallbackStarted:
-	case <-time.After(time.Second):
-		t.Fatal("preferred HTTP fallback did not start")
-	}
-	downloader.SetHighestProcessedSlot(20)
-	release()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("RequestMore did not finish")
-	}
-	require.Zero(t, processCalls.Load(), "stale preferred HTTP result was processed after the frontier advanced")
 }
 
 func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvancesDuringFetch(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	previousTimeout := forwardBeaconRequestTimeout
-	previousFallbackDelay := forwardBeaconFallbackDelay
-	previousResponsePoll := forwardBeaconResponsePoll
-	forwardBeaconRequestInterval = time.Millisecond
-	forwardBeaconRequestTimeout = 300 * time.Millisecond
-	forwardBeaconFallbackDelay = 5 * time.Millisecond
-	forwardBeaconResponsePoll = 100 * time.Millisecond
-	t.Cleanup(func() {
-		forwardBeaconRequestInterval = previousInterval
-		forwardBeaconRequestTimeout = previousTimeout
-		forwardBeaconFallbackDelay = previousFallbackDelay
-		forwardBeaconResponsePoll = previousResponsePoll
-	})
-
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InitializeForkSchedule()
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
-	block.Block.Slot = 11
-	encodedBlock, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
-
-	requestsCompleted := make(chan struct{})
-	var completedOnce sync.Once
-	var completedRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, func(t *testing.T) {
+		previousInterval := forwardBeaconRequestInterval
+		previousTimeout := forwardBeaconRequestTimeout
+		previousFallbackDelay := forwardBeaconFallbackDelay
+		previousResponsePoll := forwardBeaconResponsePoll
+		previousClient := beaconAPIClient
+		forwardBeaconRequestInterval = time.Millisecond
+		forwardBeaconRequestTimeout = 300 * time.Millisecond
+		forwardBeaconFallbackDelay = 5 * time.Millisecond
+		forwardBeaconResponsePoll = 100 * time.Millisecond
 		defer func() {
-			if completedRequests.Add(1) == 42 {
-				completedOnce.Do(func() { close(requestsCompleted) })
-			}
+			forwardBeaconRequestInterval = previousInterval
+			forwardBeaconRequestTimeout = previousTimeout
+			forwardBeaconFallbackDelay = previousFallbackDelay
+			forwardBeaconResponsePoll = previousResponsePoll
+			beaconAPIClient = previousClient
 		}()
-		if r.URL.Path != "/eth/v2/beacon/blocks/11" {
-			http.NotFound(w, r)
-			return
+
+		cfg := clparams.MainnetBeaconConfig
+		cfg.InitializeForkSchedule()
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = 11
+		encodedBlock, err := block.EncodeSSZ(nil)
+		require.NoError(t, err)
+
+		blockServed := make(chan struct{})
+		beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/eth/v2/beacon/blocks/11" {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+			}
+			close(blockServed)
+			header := http.Header{"Eth-Consensus-Version": []string{"phase0"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(encodedBlock)), Request: r}, nil
+		})}
+
+		ctx := t.Context()
+		rpcClient, rpcCfg := newContextBlockingBeaconRPC(ctx, newContextBlockingSentinel())
+		downloader := NewForwardBeaconDownloader(ctx, rpcClient, rpcCfg)
+		downloader.SetHighestProcessedSlot(10)
+		downloader.SetHTTPFallbackURL("http://beacon.invalid")
+		var accepted atomic.Bool
+		downloader.onRequestComplete = func(response *peerAndBlocks, _ bool) {
+			if response != nil && response.fromHTTP {
+				accepted.Store(true)
+			}
 		}
-		w.Header().Set("Eth-Consensus-Version", "phase0")
-		_, _ = w.Write(encodedBlock)
-	}))
-	t.Cleanup(server.Close)
+		var processCalls atomic.Int32
+		downloader.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+			processCalls.Add(1)
+			return highest, nil
+		})
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sentinel := newContextBlockingSentinel()
-	rpcClient, rpcCfg := newContextBlockingBeaconRPC(ctx, sentinel)
-	downloader := NewForwardBeaconDownloader(ctx, rpcClient, rpcCfg)
-	downloader.SetHighestProcessedSlot(10)
-	downloader.SetHTTPFallbackURL(server.URL)
-	var processCalls atomic.Int32
-	downloader.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		processCalls.Add(1)
-		return highest, nil
+		done := make(chan struct{})
+		go func() {
+			downloader.RequestMore(ctx)
+			close(done)
+		}()
+		<-blockServed
+		synctest.Wait()
+		require.True(t, accepted.Load(), "HTTP response was not accepted before the frontier advanced")
+		downloader.SetHighestProcessedSlot(20)
+		<-done
+		require.Zero(t, processCalls.Load(), "HTTP response was not revalidated before processing")
 	})
-
-	done := make(chan struct{})
-	go func() {
-		downloader.RequestMore(ctx)
-		close(done)
-	}()
-	select {
-	case <-requestsCompleted:
-	case <-time.After(time.Second):
-		t.Fatal("HTTP fallback did not complete")
-	}
-	downloader.SetHighestProcessedSlot(20)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("RequestMore did not finish")
-	}
-	require.Zero(t, processCalls.Load(), "HTTP response was not revalidated before processing")
 }
 
 func TestForwardRequestMoreDropsHTTPPreferenceWhenFrontierAdvancesDuringEnvelopeFetch(t *testing.T) {
