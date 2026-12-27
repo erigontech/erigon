@@ -103,7 +103,18 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
 		require.NoError(t, handlers.beaconBlocksByRangeHandler(stream))
-		require.Zero(t, stream.buffer.Len())
+		requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
+	})
+
+	t.Run("range after a served block", func(t *testing.T) {
+		served, _ := makeBlocksByHeadChain(t, 41, 1)
+		partial := *handlers
+		partial.beaconDB = &unavailableBlocksReader{blocksBySlot: map[uint64]*cltypes.SignedBeaconBlock{41: served[0], 43: blocks[0]}}
+		stream := &memoryStream{}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 41, Count: 3, Step: 1}))
+
+		require.NoError(t, partial.beaconBlocksByRangeHandler(stream))
+		require.Equal(t, []uint64{41}, readBlocksByRangeSlots(t, stream, partial.ethClock))
 	})
 
 	t.Run("root", func(t *testing.T) {

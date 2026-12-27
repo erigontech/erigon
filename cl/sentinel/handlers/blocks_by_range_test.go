@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/snappypool"
 	"github.com/erigontech/erigon/common/ssz"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 type interruptedRangeStream struct {
@@ -116,7 +118,8 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), rateLimiter: newPeerRateLimiter(), now: time.Now,
+				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{},
+				rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: tc.count, Step: 1})
@@ -277,7 +280,7 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 		{name: "empty slot in range", blockSlots: []uint64{100, 102, 110, 111, 112}, start: 100, count: 5, want: []uint64{100, 102}},
 		{name: "zero count", blockSlots: []uint64{100, 102, 110, 111, 112}, start: 100, count: 0, want: nil},
 		// MAX_REQUEST_BLOCKS_DENEB is 128: the whole range is searched, not only its first 96 slots.
-		{name: "first block late in a full-size range", blockSlots: []uint64{200}, start: 100, count: 128, want: []uint64{200}},
+		{name: "first block late in a full-size range", blockSlots: []uint64{99, 200}, start: 100, count: 128, want: []uint64{200}},
 		{name: "response limited to 96 blocks", blockSlots: slotRange(100, 128), start: 100, count: 128, want: slotRange(100, MaxRequestsBlocks)},
 		// A larger count is capped, not rejected: Caplin's chain tip sync can request more than 128 slots.
 		{name: "count above the request limit is capped", blockSlots: []uint64{100, 300}, start: 100, count: 1000, want: []uint64{100}},
@@ -295,13 +298,7 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 
 			_, indiciesDB := setupStore(t)
 			store := tests.NewMockBlockReader()
-			tx, err := indiciesDB.BeginRw(ctx)
-			require.NoError(t, err)
-			defer tx.Rollback()
-			for _, slot := range tc.blockSlots {
-				populateDatabaseWithBlocks(t, store, tx, slot, 0)
-			}
-			require.NoError(t, tx.Commit())
+			writeLinkedBlocks(t, store, indiciesDB, tc.blockSlots...)
 
 			ethClock := getEthClock(t)
 			_, beaconCfg := clparams.GetConfigsByNetwork(1)
@@ -325,6 +322,111 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 				return
 			}
 			require.Equal(t, tc.want, readBlocksByRangeSlots(t, stream, ethClock))
+		})
+	}
+}
+
+func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, slots ...uint64) {
+	t.Helper()
+	parentRoot := common.Hash{0x99}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, slot := range slots {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+			block.Block.Slot = slot
+			block.Block.ParentRoot = parentRoot
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			root, err := block.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			parentRoot = root
+			store.U[slot] = block
+		}
+		return nil
+	}))
+}
+
+func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
+	slots := []uint64{100, 101, 103, 110}
+	for _, tc := range []struct {
+		name            string
+		blockSlots      []uint64
+		genesisIndexed  bool
+		anchorSlot      uint64
+		headSlot        uint64
+		missingBodies   []uint64
+		start           uint64
+		count           uint64
+		want            []uint64
+		wantUnavailable bool
+	}{
+		{name: "range below the first held block", blockSlots: slots, start: 90, count: 5, wantUnavailable: true},
+		{name: "range crosses the first held block", blockSlots: slots, start: 98, count: 6, wantUnavailable: true},
+		{name: "range starts at the first held block", blockSlots: slots, start: 100, count: 5, want: []uint64{100, 101, 103}},
+		{name: "empty slot", blockSlots: slots, start: 102, count: 1},
+		{name: "empty slots", blockSlots: slots, start: 104, count: 6},
+		{name: "empty first slot", blockSlots: slots, start: 102, count: 5, want: []uint64{103}},
+		{name: "after the head", blockSlots: slots, headSlot: 110, start: 111, count: 10},
+		{name: "at a head that is not indexed yet", blockSlots: slots, headSlot: 111, start: 111, count: 1, wantUnavailable: true},
+		{name: "beyond the last slot key", blockSlots: slots, start: 1 << 40, count: 10},
+		{name: "zero count below the first held block", blockSlots: slots, start: 90, count: 0},
+		{name: "no body in the range", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 2, wantUnavailable: true},
+		{name: "no body for a block with a held parent", blockSlots: slots, missingBodies: []uint64{101}, start: 101, count: 1, wantUnavailable: true},
+		{name: "no body for the first block", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
+		{name: "no body after the first block", blockSlots: slots, missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
+		{name: "block at slot 1", blockSlots: []uint64{1, 3}, start: 0, count: 5, want: []uint64{1, 3}},
+		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
+		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
+		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
+		{name: "no block before the first one from genesis", genesisIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
+		{name: "empty slot after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
+		{name: "empty range after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 1},
+		{name: "range crosses an anchor that is not held", anchorSlot: 64, blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
+		{name: "no canonical block", headSlot: 64, start: 1, count: 5, wantUnavailable: true},
+		{name: "after a genesis head", start: 1, count: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db := setupStore(t)
+			store := tests.NewMockBlockReader()
+			writeLinkedBlocks(t, store, db, tc.blockSlots...)
+			if tc.genesisIndexed {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					if err := beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0); err != nil {
+						return err
+					}
+					return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{0x99})
+				}))
+			}
+			forkChoice := mock_services.NewForkChoiceStorageMock(t)
+			forkChoice.HeadSlotVal = tc.headSlot
+			if tc.anchorSlot != 0 {
+				forkChoice.Headers[common.Hash{0x99}] = &cltypes.BeaconBlockHeader{Slot: tc.anchorSlot}
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.MarkRootCanonical(tx, tc.anchorSlot, common.Hash{0x99})
+				}))
+			}
+			for _, slot := range tc.missingBodies {
+				delete(store.U, slot)
+			}
+			cfg := clparams.MainnetBeaconConfig
+			c := &ConsensusHandlers{
+				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+				forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
+			}
+			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
+				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
+
+			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+
+			stream.request = bytes.NewReader(stream.response.Bytes())
+			if tc.wantUnavailable {
+				requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
+				return
+			}
+			require.Equal(t, tc.want, readBlocksByRangeSlots(t, stream, c.ethClock))
 		})
 	}
 }

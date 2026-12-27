@@ -140,12 +140,14 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 		}
 	}
 	signature := envelope.SignatureBytes()
-	if !signatureVerifiable || len(signature) != solid.SignatureSize(block.Version()) {
+	if len(signature) != solid.SignatureSize(block.Version()) {
 		return nil
 	}
-	stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-	if err != nil || (found && len(stored) == len(signature)) {
-		return err
+	if !signatureVerifiable {
+		stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
+		if err != nil || (found && len(stored) == len(signature)) {
+			return err
+		}
 	}
 	return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot, signature)
 }
