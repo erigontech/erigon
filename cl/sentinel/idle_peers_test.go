@@ -108,7 +108,7 @@ func idleTestSentinel(t *testing.T, local host.Host, version clparams.StateVersi
 	clock.EXPECT().ComputeForkDigest(uint64(7)).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
 	clock.EXPECT().StateVersionByEpoch(uint64(7)).Return(version).AnyTimes()
 	s.ethClock = clock
-	ps, err := pubsub.NewGossipSub(t.Context(), local)
+	ps, err := pubsub.NewGossipSub(network.WithNoDial(t.Context(), "keep evicted peers closed"), local)
 	require.NoError(t, err)
 	s.p2p = stubP2P{host: local, ps: ps, lastUseful: lastUseful}
 	return s
