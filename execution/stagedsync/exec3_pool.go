@@ -276,6 +276,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
 		be.execCpuNanos.Add(result.Duration.Nanoseconds())
+		be.noteRun(tv.TxIndex, result.Duration)
 	}
 	if be.profile && result.Err == nil {
 		be.Mutex.Lock()

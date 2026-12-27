@@ -1060,6 +1060,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
+					blockExecutor.logCrit(pe.logger, blockResult.BlockNum)
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2484,6 +2485,8 @@ type blockExecutor struct {
 	// execCpuNanos sums exec CPU across ALL incarnations (NEWPAYLOAD_PHASES only)
 	// for worker-occupancy attribution vs the npWait/npProc wall.
 	execCpuNanos atomic.Int64
+	critMu       sync.Mutex
+	crit         map[int]*critStat
 
 	// coinbase is the block's fee recipient, cached from the first tx result so
 	// dependency-ordered validation can gate coinbase readers.
@@ -3680,4 +3683,58 @@ func closeWorkers(workers []*exec.WorkerContext) {
 	for _, w := range workers {
 		w.Close()
 	}
+}
+
+type critStat struct {
+	runs    int
+	ns      int64
+	lastNs  int64
+	lastEnd time.Time
+}
+
+func (be *blockExecutor) noteRun(txIndex int, d time.Duration) {
+	be.critMu.Lock()
+	if be.crit == nil {
+		be.crit = map[int]*critStat{}
+	}
+	c := be.crit[txIndex]
+	if c == nil {
+		c = &critStat{}
+		be.crit[txIndex] = c
+	}
+	c.runs++
+	c.ns += d.Nanoseconds()
+	c.lastNs = d.Nanoseconds()
+	c.lastEnd = time.Now()
+	be.critMu.Unlock()
+}
+
+func (be *blockExecutor) logCrit(logger log.Logger, blockNum uint64) {
+	be.critMu.Lock()
+	defer be.critMu.Unlock()
+	topIdx, lateIdx := -1, -1
+	var top, late *critStat
+	var reruns int
+	var rerunNs int64
+	for i, c := range be.crit {
+		if top == nil || c.ns > top.ns {
+			top, topIdx = c, i
+		}
+		if late == nil || c.lastEnd.After(late.lastEnd) {
+			late, lateIdx = c, i
+		}
+		if c.runs > 1 {
+			reruns++
+			rerunNs += c.ns - c.lastNs
+		}
+	}
+	if top == nil {
+		return
+	}
+	ms := func(ns int64) string { return fmt.Sprintf("%.2f", float64(ns)/1e6) }
+	logger.Info("[np-phase] crit", "blk", blockNum,
+		"topTx", topIdx, "topRuns", top.runs, "topMs", ms(top.ns), "topLastMs", ms(top.lastNs), "topEndMs", ms(top.lastEnd.Sub(be.execStarted).Nanoseconds()),
+		"lateTx", lateIdx, "lateRuns", late.runs, "lateEndMs", ms(late.lastEnd.Sub(be.execStarted).Nanoseconds()),
+		"rerunTxs", reruns, "rerunMs", ms(rerunNs))
+	be.crit = nil
 }
