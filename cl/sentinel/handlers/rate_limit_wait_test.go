@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -434,7 +435,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 					second = append(second, f.start(t, &wg, request, "peer", 9*time.Second))
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
-				require.True(t, otherPeer.closed)
+				otherPeerServed := otherPeer.closed
 				pinged := false
 				ping := newHandlerTestStream(t, communication.PingProtocolV1, &cltypes.Ping{})
 				ping.conn = &remotePeerConn{peerID: "peer"}
@@ -442,10 +443,12 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 					pinged = true
 					return nil
 				})(&slowLinkStream{envelopeHandlerStream: *ping, start: start})
-				require.True(t, pinged)
-				require.Zero(t, time.Since(start), "a ping and another peer must not wait")
+				pingTime := time.Since(start)
 				wg.Wait()
 
+				require.True(t, otherPeerServed, "another peer must not wait")
+				require.True(t, pinged)
+				require.Zero(t, pingTime)
 				require.Equal(t, tc.began, began)
 				require.Equal(t, tc.end, time.Since(start))
 				for _, stream := range append(first, otherPeer) {
@@ -465,23 +468,24 @@ func TestStreamHandlersWaitForTokensWithoutASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	synctest.Test(t, func(t *testing.T) {
 		f.reset(t)
-		start := time.Now()
 		var wg sync.WaitGroup
+		var waiting []*slowLinkStream
 		for _, request := range f.blockCases() {
 			stream := newHandlerTestStream(t, request.protocol, request.request)
 			stream.conn = &remotePeerConn{peerID: "peer"}
 			setTokens(f.handlers.rateLimiter, stream, maxConcurrentRequests, 0.1)
 			for range maxConcurrentRequests {
-				waiting := f.start(t, &wg, request, "peer", 0)
-				require.False(t, waiting.closed)
+				waiting = append(waiting, f.start(t, &wg, request, "peer", 0))
 			}
 		}
 
-		served := f.start(t, &wg, f.envelopeCases()[0], "peer", 0)
-
-		require.True(t, served.closed)
-		require.Len(t, responseChunkEnds(t, served.response.Bytes()), slowLinkChunks)
-		require.Zero(t, time.Since(start), "six requests that wait for tokens must not take the slots")
+		envelopes := f.start(t, &wg, f.envelopeCases()[0], "peer", 0)
+		served := envelopes.closed
+		stillWaiting := !slices.ContainsFunc(waiting, func(stream *slowLinkStream) bool { return stream.closed })
 		wg.Wait()
+
+		require.True(t, stillWaiting)
+		require.True(t, served, "six requests that wait for tokens must not take the slots")
+		require.Len(t, responseChunkEnds(t, envelopes.response.Bytes()), slowLinkChunks)
 	})
 }
