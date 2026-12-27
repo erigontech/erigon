@@ -2503,6 +2503,8 @@ type blockExecutor struct {
 	// every later task. A per-cell index costs several map operations per read on the
 	// serial execLoop; the exact cell is checked against the reader's read set instead.
 	readerByAddr map[accounts.Address][]addrReader
+	// writtenScratch is markReadersDirty's reused per-call address->paths map.
+	writtenScratch map[accounts.Address]uint16
 
 	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
 	// published, so it must be re-validated at the finalize boundary. A clean tx is
@@ -2626,7 +2628,19 @@ func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 	if ws == nil {
 		return
 	}
-	written := map[accounts.Address]uint16{}
+	written := be.writtenScratch
+	if written == nil {
+		written = map[accounts.Address]uint16{}
+	}
+	defer func() {
+		// Keep only a small map: clear costs the map's peak size on every later call.
+		if len(written) <= 64 {
+			clear(written)
+			be.writtenScratch = written
+		} else {
+			be.writtenScratch = nil
+		}
+	}()
 	for h := range ws.AllHeaders() {
 		if h.Path.AffectsAccountLifecycle() {
 			written[h.Address] = ^uint16(0) // invalidates a read of any path at the address
