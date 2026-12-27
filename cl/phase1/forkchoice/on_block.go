@@ -619,6 +619,11 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if updateValidatorsCustody {
 		f.peerDas.UpdateValidatorsCustody(custodyRequirement)
 	}
+	if isGloas && f.peerDas != nil && !f.syncedDataManager.Syncing() {
+		if err := f.peerDas.SyncColumnDataBeforeEnvelope(block); err != nil {
+			log.Warn("OnBlock: failed to schedule the column data sync", "slot", block.Block.Slot, "blockRoot", common.Hash(blockRoot), "err", err)
+		}
+	}
 
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool

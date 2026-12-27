@@ -611,6 +611,44 @@ func (c *MockPeerDasStateReaderCall) DoAndReturn(f func() peerdasstate.PeerDasSt
 	return c
 }
 
+// SyncColumnDataBeforeEnvelope mocks base method.
+func (m *MockPeerDas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SyncColumnDataBeforeEnvelope", block)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SyncColumnDataBeforeEnvelope indicates an expected call of SyncColumnDataBeforeEnvelope.
+func (mr *MockPeerDasMockRecorder) SyncColumnDataBeforeEnvelope(block any) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncColumnDataBeforeEnvelope", reflect.TypeOf((*MockPeerDas)(nil).SyncColumnDataBeforeEnvelope), block)
+	return &MockPeerDasSyncColumnDataBeforeEnvelopeCall{Call: call}
+}
+
+// MockPeerDasSyncColumnDataBeforeEnvelopeCall wrap *gomock.Call
+type MockPeerDasSyncColumnDataBeforeEnvelopeCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Return(arg0 error) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Do(f func(*cltypes.SignedBeaconBlock) error) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) DoAndReturn(f func(*cltypes.SignedBeaconBlock) error) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SyncColumnDataLater mocks base method.
 func (m *MockPeerDas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	m.ctrl.T.Helper()

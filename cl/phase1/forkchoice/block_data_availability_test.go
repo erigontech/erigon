@@ -209,6 +209,26 @@ func TestOnBlockRejectsColumnReadTakenBeforeCustodyRaise(t *testing.T) {
 	require.ErrorIs(t, store.OnBlock(t.Context(), block, false, false, true), ErrEIP7594ColumnDataNotAvailable)
 }
 
+func TestOnBlockQueuesNoColumnSyncForAnImportedFuluBlock(t *testing.T) {
+	store, block := newFuluStoreWithBlock(t)
+	store.OnTick(2 * store.beaconCfg.SecondsPerSlot * 1000)
+	headState := state2.New(store.beaconCfg)
+	headState.SetVersion(clparams.FuluVersion)
+	require.NoError(t, headState.SetSlot(1))
+	require.NoError(t, store.syncedDataManager.OnHeadState(headState))
+	postState, err := headState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, postState.SetSlot(2))
+	graph := &embeddedPtcVoteForkGraph{getFinalizedExecutionHashForkGraph: store.forkGraph.(*getFinalizedExecutionHashForkGraph), postState: postState}
+	store.forkGraph = graph
+	peerDas, _ := newColumnPeerDas(t, store.beaconCfg)
+	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, mustRoot(t, block)).Return(true, nil)
+	store.peerDas = peerDas
+
+	require.NoError(t, store.OnBlock(t.Context(), block, false, false, true))
+	require.True(t, graph.addChainSegmentCalled)
+}
+
 func TestOnBlockSkipsColumnReadForEmptyCommitments(t *testing.T) {
 	store, block := newFuluStoreWithBlock(t)
 	block.Block.Body.BlobKzgCommitments = cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion).Block.Body.BlobKzgCommitments
