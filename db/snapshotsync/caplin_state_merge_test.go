@@ -383,6 +383,7 @@ func TestMergeCaplinStateDownloaderNamesAndFailedSeed(t *testing.T) {
 	before := stateFiles(t, dirs, kv.BlockRoot)
 	inputKeys := stateDownloaderKeys(t, dirs, kv.BlockRoot)
 	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+kv.BlockRoot+".seg")
+	outputKey := "caplin/" + filepath.Base(output)
 
 	var seeded, deleted []string
 	seedErr := errors.New("downloader unreachable")
@@ -398,14 +399,14 @@ func TestMergeCaplinStateDownloaderNamesAndFailedSeed(t *testing.T) {
 	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, onDelete), seedErr)
 
 	require.Equal(t, []string{output}, seeded)
-	require.Equal(t, []string{output}, deleted, "the rollback passes the absolute name, which the client converts")
+	require.Equal(t, []string{outputKey, output}, deleted, "the rollback passes the absolute name, which the client converts")
 	require.Equal(t, before, stateFiles(t, dirs, kv.BlockRoot), "the output is removed and the inputs stay")
 
 	seedErr, seeded, deleted = nil, nil, nil
 	require.NoError(t, s.MergeCaplinState(t.Context(), onMerge, onDelete))
 
 	require.Equal(t, []string{output}, seeded)
-	require.ElementsMatch(t, inputKeys, deleted)
+	require.ElementsMatch(t, append(inputKeys, outputKey), deleted)
 	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 

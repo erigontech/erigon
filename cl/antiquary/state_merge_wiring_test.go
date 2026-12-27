@@ -192,8 +192,9 @@ func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
 
 	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump), "one merge per pass")
-	require.ElementsMatch(t, append(inputs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")), d.seeded)
-	require.ElementsMatch(t, stateDownloaderNames(kv.BlockRoot, 100_000, 10_000), d.deleted)
+	const output = "v1.1-000000-000100-BlockRoot.seg"
+	require.ElementsMatch(t, append(inputs, filepath.Join(dirs.SnapCaplin, output)), d.seeded)
+	require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 10_000), "caplin/"+output), d.deleted)
 	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
@@ -408,9 +409,7 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 					return
 				}
 				require.Equal(t, []string{output}, d.seeded)
-				if !tc.missing {
-					assert.Contains(t, d.deleted, key)
-				}
+				assert.Contains(t, d.deleted, key)
 				mi, err := metainfo.LoadFromFile(output + ".torrent")
 				require.NoError(t, err)
 				info, err := mi.UnmarshalInfo()

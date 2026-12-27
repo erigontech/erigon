@@ -817,7 +817,7 @@ func (s *CaplinStateSnapshots) prepareStateOutput(ctx context.Context, f snaptyp
 	if keep {
 		return false, nil
 	}
-	if exists && onDelete != nil {
+	if onDelete != nil {
 		if err := onDelete(ctx, downloaderKeys([]string{f.Name()})); err != nil {
 			return false, fmt.Errorf("%w %s: %w", errDropStateFile, f.Name(), err)
 		}

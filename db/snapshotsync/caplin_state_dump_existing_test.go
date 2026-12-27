@@ -130,8 +130,11 @@ func TestDumpCaplinStateContinuesWhenTheDownloaderCannotDropAShortFile(t *testin
 	}}, logger)
 
 	err = s.DumpCaplinStateWithDelete(t.Context(), 40_000, 10_000, 0, dirs, 1, log.LvlDebug, logger, func(_ context.Context, names []string) error {
-		require.Equal(t, []string{"caplin/" + short.Name()}, names)
-		return errors.New("downloader unavailable")
+		require.Len(t, names, 1)
+		if names[0] == "caplin/"+short.Name() {
+			return errors.New("downloader unavailable")
+		}
+		return nil
 	})
 	require.NoError(t, err)
 	require.Contains(t, warnings.String(), "downloader unavailable")
