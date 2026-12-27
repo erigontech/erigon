@@ -728,19 +728,18 @@ func TestFastConfirmationProposerScoreExcludesSlashedBalance(t *testing.T) {
 
 func TestGossipVoteOutsideTargetEpochWindowDoesNotCount(t *testing.T) {
 	cp := solid.Checkpoint{Root: common.Hash{1}}
-	for name, setup := range map[string]func(*ForkChoiceStore){
-		"fast confirmation": func(f *ForkChoiceStore) { f.EnableFastConfirmation(cp) },
-		"Izar": func(f *ForkChoiceStore) {
-			f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 0
-			f.beaconCfg.InitializeForkSchedule()
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newPendingVotesTestStore(true)
+	for _, izar := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Izar %t", izar), func(t *testing.T) {
+			f := newPendingVotesTestStore(izar)
 			f.finalizedCheckpoint.Store(cp)
 			slots := f.beaconCfg.SlotsPerEpoch
 			f.setTimeWithSlotStartsRun(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
-			setup(f)
+			if izar {
+				f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 0
+				f.beaconCfg.InitializeForkSchedule()
+			} else {
+				f.EnableFastConfirmation(cp)
+			}
 			for _, epoch := range []uint64{1, 2, 4} {
 				f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
 					Slot: epoch * slots, Target: solid.Checkpoint{Epoch: epoch, Root: cp.Root}, BeaconBlockRoot: cp.Root,

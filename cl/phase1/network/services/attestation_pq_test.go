@@ -18,14 +18,18 @@ package services
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	leanpq "leanvm.org/go"
 
 	mockAggregation "github.com/erigontech/erigon/cl/aggregation/mock_services"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -35,7 +39,9 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
@@ -127,16 +133,114 @@ func (f *pqGossipFixture) sign(t *testing.T, validatorIndex uint64, message [32]
 
 func (f *pqGossipFixture) attestationService(t *testing.T) (*attestationService, *pool.PQAttestationPool, *attestingIndicesRecorder) {
 	t.Helper()
+	votes := &attestingIndicesRecorder{ForkChoiceStorageMock: f.fc}
+	service, pqPool := f.attestationServiceWith(t, votes)
+	return service, pqPool, votes
+}
+
+func (f *pqGossipFixture) attestationServiceWith(t *testing.T, store forkchoice.ForkChoiceStorage) (*attestationService, *pool.PQAttestationPool) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	// The pool keeps BLS aggregates, so a PQ attestation must not reach it.
 	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
 	pqPool := pool.NewPQAttestationPool()
-	votes := &attestingIndicesRecorder{ForkChoiceStorageMock: f.fc}
-	service := NewAttestationService(ctx, votes, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
+	service := NewAttestationService(ctx, store, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
 		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false)
-	return service.(*attestationService), pqPool, votes
+	return service.(*attestationService), pqPool
+}
+
+// importedBlocksForkGraph accepts every block without a state transition.
+type importedBlocksForkGraph struct {
+	fork_graph.ForkGraph
+	postState *state.CachingBeaconState
+	blocks    map[common.Hash]*cltypes.SignedBeaconBlock
+}
+
+func (g *importedBlocksForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, _ bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+	root, err := block.Block.HashSSZ()
+	if err != nil {
+		return nil, fork_graph.LogisticError, err
+	}
+	g.blocks[root] = block
+	return g.postState, fork_graph.Success, nil
+}
+
+func (g *importedBlocksForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if block, ok := g.blocks[root]; ok {
+		return block, true
+	}
+	return g.ForkGraph.GetBlock(root)
+}
+
+func (g *importedBlocksForkGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	if block, ok := g.blocks[root]; ok {
+		return block.SignedBeaconBlockHeader().Header, true
+	}
+	return g.ForkGraph.GetHeader(root)
+}
+
+func (g *importedBlocksForkGraph) GetCurrentJustifiedCheckpoint(common.Hash) (solid.Checkpoint, bool) {
+	return g.postState.CurrentJustifiedCheckpoint(), true
+}
+
+func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
+	for _, fastConfirmation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fast confirmation %t", fastConfirmation), func(t *testing.T) {
+			f := newPQGossipFixture(t)
+			anchor, err := f.headState.Copy()
+			require.NoError(t, err)
+			require.NoError(t, anchor.SetSlot(0))
+			anchor.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: common.Hash{0xff}})
+			anchorRoot, err := anchor.BlockRoot()
+			require.NoError(t, err)
+			disk, err := fork_graph.NewForkGraphDisk(anchor, f.syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			graph := &importedBlocksForkGraph{ForkGraph: disk, postState: f.headState, blocks: make(map[common.Hash]*cltypes.SignedBeaconBlock)}
+			store, err := forkchoice.NewForkChoiceStore(f.clock, anchor, nil, pool.NewOperationsPool(f.cfg), graph, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+			require.NoError(t, err)
+			store.SetSynced(true)
+			if fastConfirmation {
+				store.EnableFastConfirmation(store.FinalizedCheckpoint())
+			}
+
+			store.OnTick(f.cfg.SecondsPerSlot * 1000)
+			var branches []common.Hash
+			for i := range 2 {
+				block := cltypes.NewSignedBeaconBlock(f.cfg, clparams.IzarVersion)
+				block.Block.Slot = f.data.Slot
+				block.Block.ParentRoot = anchorRoot
+				block.Block.ProposerIndex = uint64(i)
+				block.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{BlockHash: common.Hash{byte(i + 1)}}}
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+				branches = append(branches, root)
+			}
+			slices.SortFunc(branches, func(a, b common.Hash) int { return a.Cmp(b) })
+			voted, winsTie := branches[0], branches[1]
+
+			data := *f.data
+			data.BeaconBlockRoot = voted
+			data.Target = store.JustifiedCheckpoint()
+			attester := f.committee[1]
+			sig := f.sign(t, attester, f.signingRoot(t, &data, f.cfg.DomainBeaconAttester))
+			service, _ := f.attestationServiceWith(t, store)
+			subnet := uint64(0)
+
+			store.OnTick(2 * f.cfg.SecondsPerSlot * 1000)
+			head, _, err := store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, winsTie, head)
+			require.NoError(t, service.ProcessMessage(t.Context(), &subnet, &AttestationForGossip{
+				SingleAttestation: &solid.SingleAttestation{AttesterIndex: attester, Data: &data, XMSSSignature: sig[:]}, ImmediateProcess: true,
+			}))
+			head, _, err = store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, voted, head)
+		})
+	}
 }
 
 func TestAttestationServicePQ(t *testing.T) {
