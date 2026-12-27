@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -201,10 +202,16 @@ func TestRunIsGenerated(t *testing.T) {
 	require.NoError(t, err, string(out))
 }
 
-// TestRunHasNoJumpTable fails when Go compiles run's opcode switch to a jump
-// table, which it does once the cases are dense enough. The indirect jump made
-// the fast path slower than the compare tree.
-func TestRunHasNoJumpTable(t *testing.T) {
+// TestRunHasOnlyColdJumpTable fails when Go compiles run's hot opcode switch to a
+// jump table, which it does once the cases are dense enough: the indirect jump made
+// the fast path slower than the compare tree. The cold switch is a jump table by design.
+func TestRunHasOnlyColdJumpTable(t *testing.T) {
+	src, err := os.ReadFile("vm_run_gen.go")
+	require.NoError(t, err)
+	coldLine := slices.IndexFunc(strings.Split(string(src), "\n"), func(l string) bool {
+		return strings.TrimSpace(l) == "switch c {"
+	}) + 1
+	require.Positive(t, coldLine)
 	// The test binary has no symbol table; the package archive keeps it.
 	pkg := filepath.Join(t.TempDir(), "vm.a")
 	out, err := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".").CombinedOutput()
@@ -212,8 +219,10 @@ func TestRunHasNoJumpTable(t *testing.T) {
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
 	require.NoError(t, err)
 	require.Contains(t, string(out), "vm_run_gen.go")
-	tableJump := regexp.MustCompile(`(?m)\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
-	require.Empty(t, tableJump.FindString(string(out)), "run dispatches through a jump table")
+	tableJump := regexp.MustCompile(`(?m)^\s*vm_run_gen\.go:(\d+)\s.*\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
+	jumps := tableJump.FindAllStringSubmatch(string(out), -1)
+	require.Len(t, jumps, 1, "run must have exactly one jump table, the cold switch")
+	require.Equal(t, strconv.Itoa(coldLine), jumps[0][1], "the jump table is not the cold switch")
 }
 
 // TestRunLoopHeadStoresNothing fails when Go spills run's loop-carried registers at

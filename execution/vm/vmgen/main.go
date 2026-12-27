@@ -491,7 +491,7 @@ func coldSwitch(srcs map[string][]byte, ops []fastOp) (switches, table string) {
 	t.WriteString("\n// coldCase numbers the cases of run's second fast-path switch from 1; 0 is no case.\nvar coldCase = [256]uint8{\n")
 	for i := range names {
 		fmt.Fprintf(&b, "case %d: // %s\n%s", i+1, names[i], codes[i])
-		for _, name := range strings.Split(names[i], ", ") {
+		for name := range strings.SplitSeq(names[i], ", ") {
 			fmt.Fprintf(&t, "%s: %d,\n", name, i+1)
 		}
 	}
