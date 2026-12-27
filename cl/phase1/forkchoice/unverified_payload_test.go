@@ -87,7 +87,9 @@ func addNotValidatedBlock(t *testing.T, store *ForkChoiceStore, graph *optimisti
 
 func writeBlockSlots(t *testing.T, store *ForkChoiceStore, slots map[common.Hash]uint64) {
 	t.Helper()
-	store.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	if store.db == nil {
+		store.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	}
 	require.NoError(t, store.db.Update(t.Context(), func(tx kv.RwTx) error {
 		for root, slot := range slots {
 			require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, root, slot))
@@ -290,13 +292,11 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	validate := func(block *cltypes.SignedBeaconBlock) {
 		store.OnHeadPayloadValidated(mustRoot(t, block), block.Block.Body.ExecutionPayload.BlockHash)
 	}
-	belowAnchorRoot := common.Hash{0xbe}
-	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot(), belowAnchorRoot: anchor.Slot() - 1}
+	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot()}
 	for _, block := range blocks {
 		slots[mustRoot(t, block)] = block.Block.Slot
 	}
 	writeBlockSlots(t, store, slots)
-	requireOptimistic(t, store, false, store.AnchorRoot(), belowAnchorRoot)
 	verifiedRoots := importUnverifiedBlocks(t, store, blocks[:1])
 	validate(blocks[0])
 	roots := importUnverifiedBlocks(t, store, blocks[1:])
@@ -323,23 +323,39 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	requireOptimistic(t, store, false, roots...)
 }
 
-func TestPrunedBlockIsOptimisticWhenDatabaseHasNoFreeReader(t *testing.T) {
-	_, anchor, _ := tests.GetBellatrixRandom()
-	store := newBlockTestStore(t, anchor)
-	store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
-	t.Cleanup(store.db.Close)
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: state.Epoch(anchor) + 1, Root: common.Hash{3}})
-	unknownRoot := common.Hash{9}
-	requireOptimistic(t, store, false, unknownRoot, store.AnchorRoot())
+func TestPrunedBlocksWhenDatabaseHasNoFreeReader(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store := newBlockTestStore(t, anchor)
+			store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+			t.Cleanup(store.db.Close)
+			belowAnchorRoot := common.Hash{0xbe}
+			writeBlockSlots(t, store, map[common.Hash]uint64{belowAnchorRoot: anchor.Slot() - 1})
+			roots := importUnverifiedBlocks(t, store, blocks[:40])
+			head, finalizedRoot := roots[39], roots[3]
+			headState, err := store.GetStateAtBlockRoot(head)
+			require.NoError(t, err)
+			require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
+			if verified {
+				store.OnHeadPayloadValidated(finalizedRoot, blocks[3].Block.Body.ExecutionPayload.BlockHash)
+			}
+			store.mu.Lock()
+			store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: finalizedRoot})
+			store.mu.Unlock()
+			store.drainQueuedWork()
+			store.payloadStatusByRoot.Purge()
+			_, retained := store.forkGraph.GetHeader(finalizedRoot)
+			require.False(t, retained)
+			requireOptimistic(t, store, false, belowAnchorRoot)
 
-	tx, err := store.db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	requireOptimistic(t, store, true, unknownRoot)
-	requireOptimistic(t, store, false, store.AnchorRoot())
-
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: state.Epoch(anchor), Root: store.AnchorRoot()})
-	requireOptimistic(t, store, false, unknownRoot)
+			tx, err := store.db.BeginRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			requireOptimistic(t, store, !verified, roots[:4]...)
+			requireOptimistic(t, store, false, store.AnchorRoot())
+		})
+	}
 }
 
 func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {
