@@ -125,7 +125,7 @@ func (f *pqGossipFixture) sign(t *testing.T, validatorIndex uint64, message [32]
 	return sig
 }
 
-func (f *pqGossipFixture) attestationService(t *testing.T) (AttestationService, *pool.PQAttestationPool) {
+func (f *pqGossipFixture) attestationService(t *testing.T) (*attestationService, *pool.PQAttestationPool, *attestingIndicesRecorder) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -133,18 +133,10 @@ func (f *pqGossipFixture) attestationService(t *testing.T) (AttestationService, 
 	// The pool keeps BLS aggregates, so a PQ attestation must not reach it.
 	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
 	pqPool := pool.NewPQAttestationPool()
-	return NewAttestationService(ctx, f.fc, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
-		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false), pqPool
-}
-
-type claimingSyncedData struct {
-	synced_data.SyncedData
-	claim func()
-}
-
-func (s claimingSyncedData) ViewHeadStateForEpoch(epoch uint64, fn synced_data.ViewHeadStateWithIdentityFn) error {
-	s.claim()
-	return s.SyncedData.ViewHeadStateForEpoch(epoch, fn)
+	votes := &attestingIndicesRecorder{ForkChoiceStorageMock: f.fc}
+	service := NewAttestationService(ctx, votes, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
+		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false)
+	return service.(*attestationService), pqPool, votes
 }
 
 func TestAttestationServicePQ(t *testing.T) {
@@ -158,72 +150,58 @@ func TestAttestationServicePQ(t *testing.T) {
 		return &AttestationForGossip{SingleAttestation: single, ImmediateProcess: true}
 	}
 
-	recordingService := func(t *testing.T) (*attestationService, *pool.PQAttestationPool, *attestedRootRecorder) {
-		t.Helper()
-		created, pqPool := f.attestationService(t)
-		service := created.(*attestationService)
-		votes := &attestedRootRecorder{ForkChoiceStorageMock: f.fc}
-		service.forkchoiceStore = votes
-		return service, pqPool, votes
-	}
-
-	t.Run("valid signature", func(t *testing.T) {
-		service, pqPool, votes := recordingService(t)
-		zero := uint64(0)
-		att := newAttestation(f.sign(t, attester, message))
-		require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
-		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
-		require.Equal(t, []common.Hash{f.data.BeaconBlockRoot}, votes.recorded())
-		require.Equal(t, []uint64{attester}, votes.voters)
-	})
 	t.Run("signature of another validator", func(t *testing.T) {
-		service, _, votes := recordingService(t)
+		service, _, votes := f.attestationService(t)
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, f.committee[0], message))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), pq.ErrInvalidSignature)
-		require.Empty(t, votes.recorded())
+		require.Empty(t, votes.calls())
 	})
 	for _, tc := range []struct {
 		name      string
 		blockSlot uint64
-		voters    []uint64
+		calls     [][]uint64
 	}{
-		{"block of the slot of the vote counts", f.data.Slot, []uint64{attester}},
+		{"block older than the vote counts", f.data.Slot - 1, [][]uint64{{attester}}},
+		{"block of the slot of the vote counts", f.data.Slot, [][]uint64{{attester}}},
 		{"block newer than the vote does not count", f.data.Slot + 1, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := f.fc.Headers[f.data.BeaconBlockRoot]
 			t.Cleanup(func() { f.fc.Headers[f.data.BeaconBlockRoot] = header })
 			f.fc.Headers[f.data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: tc.blockSlot}
-			service, pqPool, votes := recordingService(t)
+			service, pqPool, votes := f.attestationService(t)
 			zero := uint64(0)
 			att := newAttestation(f.sign(t, attester, message))
 			require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 			require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
-			require.Equal(t, tc.voters, votes.voters)
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
+			require.Equal(t, tc.calls, votes.calls())
 		})
 	}
 	t.Run("vote that loses the claim does not count", func(t *testing.T) {
-		service, pqPool, votes := recordingService(t)
-		service.syncedDataManager = claimingSyncedData{SyncedData: f.syncedData, claim: func() {
-			service.validatorVotes.claim(attester, f.data.Target.Epoch)
-		}}
+		service, pqPool, votes := f.attestationService(t)
+		t.Cleanup(func() { f.fc.AncestorFn = nil })
+		f.fc.AncestorFn = func(_ common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+			f.fc.AncestorFn = nil
+			require.True(t, service.validatorVotes.claim(attester, f.data.Target.Epoch))
+			return f.fc.Ancestors[slot]
+		}
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, attester, message))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrAttestationAlreadySeen)
 		require.Empty(t, pqPool.Singles())
-		require.Empty(t, votes.recorded())
+		require.Empty(t, votes.calls())
 	})
 	t.Run("wrong subnet rejected at izar", func(t *testing.T) {
-		service, _ := f.attestationService(t)
+		service, _, _ := f.attestationService(t)
 		wrongSubnet := uint64(1)
 		att := newAttestation(f.sign(t, attester, message))
 		err := service.ProcessMessage(t.Context(), &wrongSubnet, att)
 		require.ErrorContains(t, err, "wrong subnet")
 	})
 	t.Run("slot mapping uses single subnet at izar", func(t *testing.T) {
-		service, pqPool := f.attestationService(t)
+		service, pqPool, _ := f.attestationService(t)
 		// Slot 1 gives subnet 1 with 64 subnets; at Izar it must map to subnet 0.
 		require.Equal(t, uint64(1), subnet)
 		zero := uint64(0)
@@ -232,14 +210,14 @@ func TestAttestationServicePQ(t *testing.T) {
 		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 	})
 	t.Run("target epoch older than head previous epoch ignored unless the block failed validation", func(t *testing.T) {
-		service, _ := f.attestationService(t)
+		service, _, _ := f.attestationService(t)
 		headCopy, err := f.headState.Copy()
 		require.NoError(t, err)
 		require.NoError(t, headCopy.SetSlot(2*f.cfg.SlotsPerEpoch))
 		require.NoError(t, f.syncedData.OnHeadState(headCopy))
 		// Clock at epoch 1 allows epoch 0 as previous epoch, while head is already at epoch 2.
 		f.clock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-f.cfg.SlotsPerEpoch*f.cfg.SecondsPerSlot-1, common.Hash{}, f.cfg)
-		service.(*attestationService).ethClock = f.clock
+		service.ethClock = f.clock
 		f.fc.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
 			t.Fatal("must not build target checkpoint state")
 			return nil, 0, nil
