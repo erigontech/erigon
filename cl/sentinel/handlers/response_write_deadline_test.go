@@ -21,6 +21,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -184,7 +185,7 @@ var slowLinkEnvelopeCases = []slowLinkCase{
 	},
 }
 
-var slowLinkCases = append(append([]slowLinkCase{}, slowLinkBlockCases...), slowLinkEnvelopeCases...)
+var slowLinkCases = slices.Concat(slowLinkBlockCases, slowLinkEnvelopeCases)
 
 func (f *slowLinkFixture) serve(t *testing.T, tc slowLinkCase, stream *slowLinkStream) (elapsed time.Duration) {
 	t.Helper()
