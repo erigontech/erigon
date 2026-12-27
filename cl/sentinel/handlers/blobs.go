@@ -50,8 +50,9 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	// Cap the charge at the response limit, since larger ranges cannot return more blobs.
 	startEpoch := req.StartSlot / c.beaconConfig.SlotsPerEpoch
 	maxBlobs := c.beaconConfig.GetBlobParameters(startEpoch).MaxBlobsPerBlock
-	if cost := requestCost(req.Count, maxBlobs, maxBlobsThroughputPerRequest); !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, _, err := c.consumeRateLimit(s, requestCost(req.Count, maxBlobs, maxBlobsThroughputPerRequest))
+	if err != nil {
+		return err
 	}
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
@@ -63,7 +64,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	written := 0
 	maxIter := 32
 	currIter := 0
-	for slot := req.StartSlot; slot < req.StartSlot+req.Count && written < maxBlobsThroughputPerRequest; slot++ {
+	for slot := req.StartSlot; slot < req.StartSlot+req.Count && written < limit; slot++ {
 		if c.beaconConfig.FuluForkEpoch != math.MaxUint64 &&
 			slot >= c.beaconConfig.FuluForkEpoch*c.beaconConfig.SlotsPerEpoch {
 			// deprecated after Fulu upgrade
@@ -132,8 +133,9 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
-	if cost := requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest); !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, _, err := c.consumeRateLimit(s, requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest))
+	if err != nil {
+		return err
 	}
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
@@ -147,7 +149,7 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 	var frozen []*cltypes.BlobSidecar
 	frozenReads := 0
 	seen := make(map[cltypes.BlobIdentifier]struct{}, req.Len())
-	for i := 0; i < req.Len() && written < maxBlobsThroughputPerRequest; i++ {
+	for i := 0; i < req.Len() && written < limit; i++ {
 
 		id := req.Get(i)
 		if _, ok := seen[*id]; ok {
