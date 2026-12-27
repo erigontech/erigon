@@ -69,6 +69,7 @@ const (
 	flagSelfdestructHadIncarnation uint8 = 1 << 2 // kindSelfdestruct: a versioned incarnation write predated the destruct
 	flagSelfdestructHadBalance     uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
 	flagBalanceDeleted             uint8 = 1 << 4
+	debitFlag                      uint8 = 1 << 5 // kindDeferredCredit: the entry restores a deferred debit
 )
 
 // journalExtra holds the fields needed only by the infrequent entry kinds,
@@ -241,6 +242,10 @@ func (j *journal) deferredCredit(account accounts.Address, prev uint256.Int) {
 	j.push(journalEntry{kind: kindDeferredCredit, account: account, value: prev})
 }
 
+func (j *journal) deferredDebit(account accounts.Address, prev uint256.Int) {
+	j.push(journalEntry{kind: kindDeferredCredit, account: account, value: prev, flags: debitFlag})
+}
+
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
@@ -312,10 +317,14 @@ var ripemd = accounts.InternAddress(common.HexToAddress("00000000000000000000000
 func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
 	case kindDeferredCredit:
+		m := s.deferredCredits
+		if je.flags&debitFlag != 0 {
+			m = s.deferredDebits
+		}
 		if je.value.IsZero() {
-			delete(s.deferredCredits, je.account)
+			delete(m, je.account)
 		} else {
-			s.deferredCredits[je.account] = je.value
+			m[je.account] = je.value
 		}
 		return nil
 	case kindPendingDelegation:

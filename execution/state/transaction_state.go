@@ -169,6 +169,8 @@ type TransactionState struct {
 	writes           WriteSet
 	reads            ReadSet
 	deferredCredits  map[accounts.Address]uint256.Int
+	deferredDebits   map[accounts.Address]uint256.Int
+	debitShort       bool
 	deferCredits     bool
 	deferredSender   accounts.Address
 	deferredCoinbase accounts.Address
@@ -348,6 +350,8 @@ func (ts *TransactionState) hasWrite(addr accounts.Address, path AccountPath, ke
 // the underlying state trie to avoid reloading data for the next operations.
 func (ts *TransactionState) Reset() {
 	ts.deferredCredits = nil
+	ts.deferredDebits = nil
+	ts.debitShort = false
 	ts.deferCredits = false
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
@@ -859,7 +863,7 @@ func (ts *TransactionState) GetBalance(addr accounts.Address) (uint256.Int, erro
 }
 
 func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
-	if len(ts.deferredCredits) != 0 {
+	if len(ts.deferredCredits) != 0 || len(ts.deferredDebits) != 0 {
 		if err := ts.materializeDeferredCredit(addr); err != nil {
 			return uint256.Int{}, false, err
 		}
@@ -1198,18 +1202,78 @@ func (ts *TransactionState) DeferredCredits() map[accounts.Address]uint256.Int {
 }
 
 func (ts *TransactionState) materializeDeferredCredit(addr accounts.Address) error {
-	credit := ts.deferredCredits[addr]
-	if credit.IsZero() {
+	credit, debit := ts.deferredCredits[addr], ts.deferredDebits[addr]
+	if credit.IsZero() && debit.IsZero() {
 		return nil
 	}
-	ts.journal.deferredCredit(addr, credit)
-	delete(ts.deferredCredits, addr)
+	if !credit.IsZero() {
+		ts.journal.deferredCredit(addr, credit)
+		delete(ts.deferredCredits, addr)
+	}
+	if !debit.IsZero() {
+		ts.journal.deferredDebit(addr, debit)
+		delete(ts.deferredDebits, addr)
+	}
 	base, wasCommitted, err := ts.getBalance(addr)
 	if err != nil {
 		return err
 	}
-	return ts.writeBalance(addr, &base, u256.Add(base, credit), wasCommitted, tracing.BalanceChangeTransfer)
+	next := u256.Add(base, credit)
+	if next.Lt(&debit) {
+		// The run moved more than the account holds: its transfer checks were wrong, so it must re-run without deferral.
+		ts.debitShort = true
+		debit = next
+	}
+	return ts.writeBalance(addr, &base, u256.Sub(next, debit), wasCommitted, tracing.BalanceChangeTransfer)
 }
+
+var deferDebits = dbg.EnvBool("DEFER_DEBITS", false)
+
+// DebitMayDefer reports whether a transfer of amount out of addr can leave its balance check to validation:
+// addr is a contract whose balance this run has not read, and its base balance covers every deferred debit.
+func (ts *TransactionState) DebitMayDefer(addr accounts.Address, amount uint256.Int) (bool, error) {
+	if !deferDebits || !ts.deferCredits || addr == ts.deferredSender || addr == ts.deferredCoinbase {
+		return false, nil
+	}
+	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+		return false, nil
+	}
+	base, _, _, err := ts.accountBase(addr, true)
+	if err != nil || base == nil || base.CodeHash.IsEmpty() {
+		return false, err
+	}
+	avail, overflow := u256.AddOverflow(base.Balance, ts.deferredCredits[addr])
+	if overflow {
+		return false, nil
+	}
+	need, overflow := u256.AddOverflow(ts.deferredDebits[addr], amount)
+	return !overflow && !avail.Lt(&need), nil
+}
+
+func (ts *TransactionState) tryDeferDebit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if reason != tracing.BalanceChangeTransfer {
+		return false, nil
+	}
+	if ok, err := ts.DebitMayDefer(addr, amount); err != nil || !ok {
+		return false, err
+	}
+	prev := ts.deferredDebits[addr]
+	ts.journal.deferredDebit(addr, prev)
+	if ts.deferredDebits == nil {
+		ts.deferredDebits = make(map[accounts.Address]uint256.Int)
+	}
+	ts.deferredDebits[addr] = u256.Add(prev, amount)
+	return true, nil
+}
+
+func (ts *TransactionState) DeferredDebits() map[accounts.Address]uint256.Int {
+	if len(ts.deferredDebits) == 0 {
+		return nil
+	}
+	return ts.deferredDebits
+}
+
+func (ts *TransactionState) DebitShort() bool { return ts.debitShort }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
@@ -1508,6 +1572,9 @@ func (ts *TransactionState) SubBalance(addr accounts.Address, amount uint256.Int
 		return nil
 	}
 
+	if deferred, err := ts.tryDeferDebit(addr, amount, reason); err != nil || deferred {
+		return err
+	}
 	prev, wasCommited, err := ts.getBalance(addr)
 	if err != nil {
 		return err
