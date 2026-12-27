@@ -768,13 +768,17 @@ func (f *forkGraphDisk) GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Che
 }
 
 func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
-	slot := uint64(slotUnknown)
-	if header, ok := f.GetHeader(blockRoot); ok {
-		slot = header.Slot
-	}
 	f.badBlocksMu.Lock()
 	defer f.badBlocksMu.Unlock()
-	f.badBlocks.Store(blockRoot, badBlock{slot: slot, payloadInvalidated: true})
+	bad := badBlock{slot: slotUnknown}
+	if old, ok := f.badBlocks.Load(blockRoot); ok {
+		bad = old.(badBlock)
+	}
+	if header, ok := f.GetHeader(blockRoot); ok {
+		bad.slot = header.Slot
+	}
+	bad.payloadInvalidated = true
+	f.badBlocks.Store(blockRoot, bad)
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
