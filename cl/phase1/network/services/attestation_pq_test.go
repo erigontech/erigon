@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/afero"
@@ -330,23 +331,28 @@ func TestAttestationServicePQ(t *testing.T) {
 		require.Equal(t, [][]uint64{{attester}}, votes.calls())
 	})
 	t.Run("vote waits for a full queue after its context ends", func(t *testing.T) {
-		service, _, votes := f.attestationService(t)
-		verifier := service.batchSignatureVerifier
-		for range cap(verifier.attestationCallbacks) {
-			verifier.attestationCallbacks <- func() {}
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		zero := uint64(0)
-		att := newAttestation(f.sign(t, attester, message))
-		att.ImmediateProcess = false
-		result := make(chan error, 1)
-		go func() { result <- service.ProcessMessage(ctx, &zero, att) }()
-		require.Eventually(t, func() bool { return service.validatorVotes.seen(attester, f.data.Target.Epoch) }, 5*time.Second, time.Millisecond)
-		verifier.Start()
-		require.NoError(t, <-result)
-		require.NoError(t, verifier.FlushAttestations(t.Context()))
-		require.Equal(t, [][]uint64{{attester}}, votes.calls())
+		synctest.Test(t, func(t *testing.T) {
+			service, _, votes := f.attestationService(t)
+			service.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-2*f.cfg.SecondsPerSlot-1, common.Hash{}, f.cfg)
+			verifier := service.batchSignatureVerifier
+			for range cap(verifier.attestationCallbacks) {
+				verifier.attestationCallbacks <- func() {}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			zero := uint64(0)
+			att := newAttestation(f.sign(t, attester, message))
+			att.ImmediateProcess = false
+			result := make(chan error, 1)
+			go func() { result <- service.ProcessMessage(ctx, &zero, att) }()
+			synctest.Wait()
+			require.True(t, service.validatorVotes.seen(attester, f.data.Target.Epoch))
+			require.Empty(t, result)
+			verifier.Start()
+			require.NoError(t, <-result)
+			require.NoError(t, verifier.FlushAttestations(t.Context()))
+			require.Equal(t, [][]uint64{{attester}}, votes.calls())
+		})
 	})
 	t.Run("vote that loses the claim does not count", func(t *testing.T) {
 		service, pqPool, votes := f.attestationService(t)
