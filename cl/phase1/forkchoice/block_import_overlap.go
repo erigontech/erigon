@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"fmt"
+	"os"
 	"runtime/debug"
 	"time"
 
@@ -74,7 +75,7 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 	case f.syncedDataManager.HeadRoot() != block.Block.ParentRoot:
 		blockImportOverlapCounter.WithLabelValues("skipped_parent_not_synced_head").Inc()
 		return nil
-	case block.Block.Slot/f.beaconCfg.SlotsPerEpoch > parentState.Slot()/f.beaconCfg.SlotsPerEpoch && !(fullValidation && f.hasNextEpochState(block.Block)):
+	case block.Block.Slot/f.beaconCfg.SlotsPerEpoch > parentState.Slot()/f.beaconCfg.SlotsPerEpoch && !(!epochOverlapOff(block.Block.Slot/f.beaconCfg.SlotsPerEpoch) && fullValidation && f.hasNextEpochState(block.Block)):
 		blockImportOverlapCounter.WithLabelValues("skipped_epoch_boundary").Inc()
 		return nil
 	}
@@ -114,6 +115,7 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 		started := time.Now()
 		segment.Transition()
 		overlap.transitionDuration = time.Since(started)
+		log.Debug("[dbg] overlap transition", "slot", clonedBlock.Block.Slot, "us", overlap.transitionDuration.Microseconds())
 		if postState := segment.PostState(); postState != nil {
 			overlap.prepared = preparePostState(postState, clonedBlock.Block)
 			// Warm the hash caches that the addPending* calls read under f.mu at commit.
@@ -127,6 +129,10 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 	}()
 	return overlap
 }
+
+var epochOverlapAB = os.Getenv("CAPLIN_EPOCH_OVERLAP_AB") == "true"
+
+func epochOverlapOff(epoch uint64) bool { return epochOverlapAB && epoch%2 == 1 }
 
 // hasNextEpochState reports whether the import of an epoch's first block can start from the precomputed state.
 // Without one the block stays on the serial path, because the state can still arrive during the EL call.
