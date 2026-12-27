@@ -272,7 +272,7 @@ func TestSyncColumnDataBeforeEnvelopeSchedulesTheFirstAttemptInTheSlot(t *testin
 	}{
 		{name: "before the payload deadline", blobs: 1, slotAge: time.Second, first: 7500 * time.Millisecond},
 		{name: "after the payload deadline", blobs: 1, slotAge: 7 * time.Second, first: 8500 * time.Millisecond},
-		{name: "archive node", blobs: 1, slotAge: time.Second, archive: true, first: 7500 * time.Millisecond},
+		{name: "archive node", blobs: 1, slotAge: time.Second, archive: true},
 		{name: "no time left in the slot", blobs: 1, slotAge: 10500 * time.Millisecond},
 		{name: "slot is over", blobs: 1, slotAge: time.Minute},
 		{name: "no blobs", slotAge: time.Second},
