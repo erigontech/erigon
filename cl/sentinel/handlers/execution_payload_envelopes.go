@@ -365,7 +365,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	seen := make(map[common.Hash]struct{}, req.Length())
 	stopped := false
 	req.Range(func(_ int, blockRoot common.Hash, _ int) bool {
-		if count >= int(maxPayloads) {
+		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
 			return false
 		}
 		if _, ok := seen[blockRoot]; ok {
