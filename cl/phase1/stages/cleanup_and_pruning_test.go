@@ -363,7 +363,7 @@ func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T
 		beaconCfg:    &beaconCfg,
 		blobStore:    blobStore,
 		peerDas:      peerDas,
-		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, 0, nil, nil),
 		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}},
 	}
 

@@ -18,6 +18,7 @@ package cltypes
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -261,6 +262,9 @@ func (b *Eth1Block) MarshalJSON() ([]byte, error) {
 }
 
 func (b *Eth1Block) UnmarshalJSON(data []byte) error {
+	if b.beaconCfg == nil {
+		return errors.New("execution payload is not part of this fork")
+	}
 	var aux struct {
 		ParentHash      common.Hash                 `json:"parent_hash"`
 		FeeRecipient    common.Address              `json:"fee_recipient"`

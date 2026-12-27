@@ -85,7 +85,7 @@ func runStateAntiquaryWithSnapshots(t *testing.T, ctx context.Context, blocks []
 	dirs := datadir.New(t.TempDir())
 	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(db, cfg), log.New())
 	t.Cleanup(stateSn.Close)
-	a := NewAntiquary(ctx, nil, preState, vt, cfg, dirs, nil, db, stateSn, nil, reader, sd, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, preState, vt, cfg, dirs, nil, db, stateSn, nil, reader, sd, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 	return &historicalReadEnv{db: db, reader: reader, genesis: preState, stateSn: stateSn, sd: sd}, dirs
 }
@@ -591,7 +591,7 @@ func TestSeedPQRegistrationsFindsRowOnlyInSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, tableSlots(t, db, kv.PQRegistrations))
 
-	a := NewAntiquary(ctx, nil, nil, nil, cfg, dirs, nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, nil, nil, cfg, dirs, nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, 0, nil, nil)
 	a.currentState = fixture.PreState
 	a.stateScannedThrough = scanned
 	collector := newBeaconStatesCollector(cfg, dirs.Tmp, log.New())

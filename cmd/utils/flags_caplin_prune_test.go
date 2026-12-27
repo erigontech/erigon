@@ -103,6 +103,7 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 		{args: "--caplin.prune.sidecars=262144", network: chainspec.GnosisChainID, want: sidecars(false, distance(262_144))},
 		{args: "--caplin.prune.sidecars=320 --caplin.custom-config=" + custom, want: sidecars(false, distance(320))},
 		{args: "--caplin.snapgen --caplin.prune.sidecars=300000", want: sidecars(false, distance(300_000))},
+		{args: "--caplin.snapgen --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: sidecars(true, from(9_000_000))},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			if tc.network == 0 {
@@ -142,13 +143,13 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 		{args: "--caplin.prune.sidecars=keep-all", want: "--caplin.prune.sidecars=keep-all needs --caplin.prune.distance=keep-all"},
 		{args: "--caplin.prune.sidecars=4096e", want: `invalid --caplin.prune.sidecars "4096e"`},
 		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:", want: `invalid --caplin.prune.sidecars "from:"`},
+		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:18446744073709540001", want: "Option --caplin.prune.sidecars must be at most 18446744073709540000 to fit a full blob segment"},
 		{args: "--caplin.prune.distance=keep-all --caplin.blocks-archive", want: combined("caplin.blocks-archive")},
 		{args: "--caplin.prune.distance=keep-all --caplin.states-archive", want: combined("caplin.states-archive")},
 		{args: "--caplin.prune.distance=keep-all --caplin.blobs-archive", want: combined("caplin.blobs-archive")},
 		{args: "--caplin.prune.distance=keep-all --caplin.blobs-archive-from-slot=1", want: combined("caplin.blobs-archive-from-slot")},
 		{args: "--caplin.prune.mode=minimal --caplin.columns-keep-slots=1", want: combined("caplin.columns-keep-slots")},
 		{args: "--caplin.prune.mode=minimal --caplin.blobs-immediate-backfill", want: combined("caplin.blobs-immediate-backfill")},
-		{args: "--caplin.snapgen --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: "Option caplin.prune.sidecars cannot be combined with caplin.snapgen"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			if tc.network == "" {
