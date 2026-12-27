@@ -1189,6 +1189,40 @@ func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockN
 	return map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false)}, nil
 }
 
+func queryBlocks(t *testing.T, mock *countingBlocksAPI, query string) string {
+	t.Helper()
+	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+	srv.AddTransport(transport.POST{})
+	body, err := json.Marshal(map[string]string{"query": query})
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec.Body.String()
+}
+
+func TestQueryResolver_Block_Bounds(t *testing.T) {
+	for _, number := range []string{"0x8000000000000000", "9223372036854775808", "0xfffffffffffffffe", "0xffffffffffffffff"} {
+		mock := &countingBlocksAPI{}
+		body := queryBlocks(t, mock, `{block(number:"`+number+`"){number}}`)
+		require.Zero(t, mock.calls, number)
+		require.Contains(t, body, "invalid block number", number)
+	}
+	for _, number := range []string{"0x7fffffffffffffff", "9223372036854775807"} {
+		mock := &countingBlocksAPI{readLimit: 1}
+		body := queryBlocks(t, mock, `{block(number:"`+number+`"){number}}`)
+		require.JSONEq(t, `{"data":{"block":{"number":"0x7fffffffffffffff"}}}`, body)
+	}
+}
+
+func TestBlockResolver_MinerRejectsInvalidOverride(t *testing.T) {
+	mock := &countingBlocksAPI{readLimit: 1}
+	body := queryBlocks(t, mock, `{block(number:7){miner(block:"0xffffffffffffffff"){address}}}`)
+	require.Contains(t, body, "invalid block number")
+	require.Zero(t, mock.accountInfoBlockNum)
+}
+
 func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	t.Parallel()
 
@@ -1209,28 +1243,21 @@ func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &countingBlocksAPI{readLimit: tc.wantReads}
-			srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
-			srv.AddTransport(transport.POST{})
-			body, err := json.Marshal(map[string]string{"query": "{blocks(" + tc.args + "){number}}"})
-			require.NoError(t, err)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
+			body := queryBlocks(t, mock, "{blocks("+tc.args+"){number}}")
 			require.Equal(t, tc.wantLatest, mock.latestCalls)
 			require.Equal(t, tc.wantReads, mock.calls)
 			if tc.wantReads == 0 {
-				require.Contains(t, rec.Body.String(), "Invalid params")
+				require.Contains(t, body, "Invalid params")
 				return
 			}
 
-			require.NotContains(t, rec.Body.String(), "errors")
+			require.NotContains(t, body, "errors")
 			var result struct {
 				Data struct {
 					Blocks []struct{ Number string }
 				}
 			}
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+			require.NoError(t, json.Unmarshal([]byte(body), &result))
 			require.Len(t, result.Data.Blocks, tc.wantReads)
 			for i, block := range result.Data.Blocks {
 				require.Equal(t, hexutil.EncodeUint64(tc.wantFirst+uint64(i)), block.Number)
