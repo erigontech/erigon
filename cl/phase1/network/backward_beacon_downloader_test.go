@@ -331,9 +331,7 @@ func TestBackfilledEnvelopeBeforeIzarIsNotVerifiedWithAnIzarAnchor(t *testing.T)
 	downloader := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &cfg)
 	t.Cleanup(downloader.reqInterval.Stop)
 	downloader.SetGloasEnvelopeSignatureValidator(anchorState)
-	verifiable, err := downloader.GloasEnvelopeSignatureVerifiable(block, signed)
-	require.NoError(t, err)
-	require.False(t, verifiable)
+	require.False(t, downloader.GloasEnvelopeSignatureVerifiable(block, signed))
 }
 
 func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {
