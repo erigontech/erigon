@@ -86,7 +86,7 @@ func (p *peerState) wantedCells(column *columnSnapshot) bitfield.Bitlist {
 		if cell == nil || !p.requests.BitAt(blob) || p.available.BitAt(blob) {
 			continue
 		}
-		if p.sent != nil && (p.sent[i].times > maxResends || p.requestedAt.Sub(p.sent[i].at) < resendAfter) {
+		if i < len(p.sent) && (p.sent[i].times > maxResends || p.requestedAt.Sub(p.sent[i].at) < resendAfter) {
 			continue
 		}
 		wanted.SetBitAt(blob, true)
