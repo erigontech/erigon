@@ -280,8 +280,6 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", invoked.Output.String())
 }
 
-// The bundle mixes trace types because a stateDiff call resets ibs, so the
-// overrides must survive outside it.
 func TestCallManyStateOverridesApplyToEveryCall(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newTraceApiForTest(m)
@@ -595,6 +593,74 @@ func TestReplayBlockTransactions(t *testing.T) {
 	addrDiff := results[0].StateDiff[internedAddress("0x0000000000000001000000000000000000000000")]
 	v := addrDiff.Balance.(map[string]*hexutil.U256)["+"].ToInt().Uint64()
 	require.Equal(t, uint64(1_000_000_000_000_000), v)
+}
+
+func TestTraceRecreatedContractStorage(t *testing.T) {
+	// Empty input destroys the contract. Otherwise return the old slot and write 7.
+	runtime := common.FromHex("0x3660065733ff5b600054600052600760005560206000f3")
+	initCode := append(common.FromHex("0x6017600c60003960176000f3"), runtime...)
+	factory := common.HexToAddress("0xfac7")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: cfg,
+		Alloc: types.GenesisAlloc{
+			testAddr: {Balance: big.NewInt(common.Ether)},
+			// CREATE2 with the supplied init code and salt zero.
+			factory: {Nonce: 1, Code: common.FromHex("0x36600060003760003660006000f500")},
+			target:  {Nonce: 1, Code: runtime, Storage: map[common.Hash]common.Hash{{}: {31: 7}}},
+		},
+	}))
+	api := newTraceApiForTest(m)
+	calls := []struct {
+		to   common.Address
+		data []byte
+	}{{target, nil}, {factory, initCode}, {target, []byte{1}}}
+	check := func(t *testing.T, row *TraceCallResult) {
+		t.Helper()
+		require.Equal(t, hexutil.Bytes(make([]byte, 32)), row.Output)
+		diff := row.StateDiff[accounts.InternAddress(target)]
+		require.NotNil(t, diff)
+		require.Equal(t, &StateDiffStorage{To: common.Hash{31: 7}}, diff.Storage[common.Hash{}]["*"])
+	}
+	t.Run("callMany", func(t *testing.T) {
+		bundle := make([]string, len(calls))
+		for i, call := range calls {
+			bundle[i] = fmt.Sprintf(`[{"from":%q,"to":%q,"gas":"0x30d40","data":"0x%x"},["stateDiff"]]`, testAddr, call.to, call.data)
+		}
+		rows, err := api.CallMany(t.Context(), json.RawMessage("["+strings.Join(bundle, ",")+"]"), nil, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 3)
+		check(t, rows[2])
+	})
+	t.Run("block", func(t *testing.T) {
+		// Repeat the cycle so the second destruction wipes a write made in this block.
+		generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+			signer := types.LatestSigner(cfg)
+			for range 2 {
+				for _, call := range calls {
+					tx, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), call.to, new(uint256.Int), 200_000, uint256.NewInt(common.GWei), call.data), *signer, testKey)
+					require.NoError(t, err)
+					b.AddTx(tx)
+				}
+			}
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.InsertChain(generated))
+		rows, err := api.ReplayBlockTransactions(t.Context(), rpc.BlockNumberOrHashWithNumber(1), []string{TraceTypeStateDiff}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 6)
+		for _, i := range []int{2, 5} {
+			check(t, rows[i])
+			addr := accounts.InternAddress(target)
+			require.Equal(t, map[string]hexutil.Bytes{"-": runtime}, rows[i-2].StateDiff[addr].Code)
+			require.Equal(t, map[string]hexutil.Bytes{"+": runtime}, rows[i-1].StateDiff[addr].Code)
+			balance := rows[i].StateDiff[accounts.InternAddress(testAddr)].Balance.(map[string]*StateDiffBalance)["*"]
+			paid := new(uint256.Int).Sub((*uint256.Int)(balance.From), (*uint256.Int)(balance.To))
+			require.Equal(t, generated.Receipts[0][i].GasUsed*common.GWei, paid.Uint64())
+		}
+	})
 }
 
 func TestTraceBlockUnknownBlockIsResourceNotFound(t *testing.T) {
