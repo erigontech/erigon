@@ -198,6 +198,8 @@ func TestCustomConfigReadsSlotDuration(t *testing.T) {
 		{name: "too many seconds", yaml: "SECONDS_PER_SLOT: 3601\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 		{name: "longest epoch", yaml: "SLOTS_PER_EPOCH: 92233720\nSECONDS_PER_SLOT: 1\n", want: 1},
+		{name: "fraction of a slot in an epoch", yaml: "SLOTS_PER_EPOCH: 92233720.5\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be an integer"},
+		{name: "blank slots", yaml: "SLOTS_PER_EPOCH:\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be an integer"},
 		{name: "too many slots in an epoch", yaml: "SLOTS_PER_EPOCH: 92233721\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH is 92233721, want at most 92233720"},
 		{name: "seconds that wrap to the milliseconds", yaml: "SECONDS_PER_SLOT: 2305843009213693956\nSLOT_DURATION_MS: 4000\n", wantErr: "a slot has 2305843009213693956 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 	} {
