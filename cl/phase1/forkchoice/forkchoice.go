@@ -1516,13 +1516,19 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
+		if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok && root == finalized.Root {
+			f.unverifiedFinalized.Clear()
+			f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+				_, retained := f.forkGraph.GetHeader(root)
+				return !retained
+			})
+		}
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
-	f.unverifiedFinalized.Clear()
 }
 
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
