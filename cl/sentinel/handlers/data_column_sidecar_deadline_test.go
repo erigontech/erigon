@@ -80,9 +80,8 @@ func (s *columnResponseStream) Write(p []byte) (int, error) {
 	return s.envelopeHandlerStream.Write(p)
 }
 
-func (s *columnResponseStream) SetDeadline(time.Time) error { return nil }
-func (s *columnResponseStream) Reset() error                { s.reset = true; return nil }
-func (s *columnResponseStream) Close() error                { s.closed = true; return nil }
+func (s *columnResponseStream) Reset() error { s.reset = true; return nil }
+func (s *columnResponseStream) Close() error { s.closed = true; return nil }
 
 func (s *columnResponseStream) SetWriteDeadline(t time.Time) error {
 	s.writeDeadlines = append(s.writeDeadlines, t)
@@ -434,7 +433,7 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	f.handlers.host = h
 	f.prepareByRoot(t)
 	start := f.clock.now()
-	slotKey := f.stream.conn.RemotePeer().String()
+	slotKey := peerProtocolKey{peerID: f.stream.conn.RemotePeer().String(), protocol: communication.DataColumnSidecarsByRootProtocolV1}
 	f.store.onWrite = func(write int) {
 		if write == 2 {
 			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")

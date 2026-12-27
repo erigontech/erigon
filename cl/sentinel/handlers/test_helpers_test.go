@@ -31,7 +31,7 @@ func newHandlerTestStream(t *testing.T, proto string, request ssz.EncodableSSZ) 
 func admitHandlerTestRequest(t *testing.T, c *ConsensusHandlers, stream network.Stream) *tokenBucket {
 	t.Helper()
 	key := peerProtocolKey{peerID: stream.Conn().RemotePeer().String(), protocol: string(stream.Protocol())}
-	require.True(t, c.rateLimiter.allowRequest(key.peerID, key.protocol, 1))
+	require.Zero(t, c.rateLimiter.consumeTokens(key.peerID, key.protocol, 1))
 	value, ok := c.rateLimiter.buckets.Load(key)
 	require.True(t, ok)
 	bucket := value.(*tokenBucket)

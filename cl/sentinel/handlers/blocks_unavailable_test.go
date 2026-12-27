@@ -69,6 +69,8 @@ func (s *memoryStream) Conn() network.Conn {
 
 func (s *memoryStream) SetWriteDeadline(time.Time) error { return nil }
 
+func (s *memoryStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
+
 func (s *memoryStream) Protocol() protocol.ID {
 	return protocol.ID(communication.BeaconBlocksByRangeProtocolV2)
 }
