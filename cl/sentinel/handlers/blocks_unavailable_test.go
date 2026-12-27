@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -66,6 +67,8 @@ func (s *memoryStream) Conn() network.Conn {
 	return &memoryConn{}
 }
 
+func (s *memoryStream) SetWriteDeadline(time.Time) error { return nil }
+
 func (s *memoryStream) Protocol() protocol.ID {
 	return protocol.ID(communication.BeaconBlocksByRangeProtocolV2)
 }
@@ -92,6 +95,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		beaconConfig: &clparams.MainnetBeaconConfig,
 		ethClock:     getEthClock(t),
 		rateLimiter:  newPeerRateLimiter(),
+		now:          time.Now,
 	}
 
 	t.Run("range", func(t *testing.T) {

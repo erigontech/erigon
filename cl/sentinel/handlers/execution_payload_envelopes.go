@@ -40,8 +40,15 @@ var errNoRebuildCredit = errors.New("execution payload envelope rebuild credit e
 // executionPayloadEnvelopesByRangeHandler handles the ExecutionPayloadEnvelopesByRange v1 req/resp protocol.
 // [New in Gloas:EIP7732]
 func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.Stream) error {
-	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
+	start := c.now()
+	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
 	defer cancel()
+	replyUnavailable := func() error {
+		if err := c.renewChunkWriteDeadline(s, start); err != nil {
+			return err
+		}
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	}
 
 	curEpoch := c.ethClock.GetCurrentEpoch()
 	if curEpoch < c.beaconConfig.GloasForkEpoch {
@@ -82,7 +89,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 	}
 	lowestAvailableSlot := c.forkChoiceReader.LowestAvailableSlot()
 	if c.envelopeRebuilder == nil && startSlot < lowestAvailableSlot {
-		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		return replyUnavailable()
 	}
 	needsCanonicalParent := c.envelopeRebuilder != nil && startSlot < lowestAvailableSlot
 
@@ -206,22 +213,22 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		canonicalUnavailable = true
 	}
 	if canonicalUnavailable {
-		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		return replyUnavailable()
 	}
 	if !headIndexMatches {
 		if lastCanonical == nil || c.forkChoiceReader.Ancestor(head.Root, lastCanonical.slot).Root != lastCanonical.root {
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+			return replyUnavailable()
 		}
 	}
 	if pending != nil {
 		if pending.slot != headSlot || pending.root != head.Root {
 			if scanLimitReached {
 				if len(responseCandidates) == 0 {
-					return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+					return replyUnavailable()
 				}
 				pending = nil
 			} else {
-				return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+				return replyUnavailable()
 			}
 		} else if uint64(len(responseCandidates)) == maxPayloads {
 			pending = nil
@@ -234,9 +241,12 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		}
 	}
 
-	wroteResponse := false
+	served := 0
 	peerID := s.Conn().RemotePeer().String()
 	for _, candidate := range responseCandidates {
+		if c.responseBudgetSpent(start, served) {
+			break
+		}
 		var envelope *cltypes.SignedExecutionPayloadEnvelope
 		if c.forkChoiceReader.HasEnvelope(candidate.root) {
 			envelope, err = c.forkChoiceReader.ReadEnvelopeFromDisk(candidate.root)
@@ -247,7 +257,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		if envelope == nil && err == nil && candidate.child != nil && c.envelopeRebuilder != nil && !c.forkChoiceReader.IsEnvelopeRejected(candidate.root) {
 			prepared, prepareErr := c.envelopeRebuilder.PrepareFromBlocks(tx, candidate.slot, candidate.root, candidate.block, candidate.childSlot, candidate.child)
 			err = prepareErr
-			if err == nil && prepared != nil {
+			if err == nil && prepared != nil && !c.responseBudgetSpent(start, served) {
 				envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 			}
 			if err != nil {
@@ -255,10 +265,10 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 			}
 		}
 		if err != nil || envelope == nil || c.forkChoiceReader.IsEnvelopeRejected(candidate.root) {
-			if wroteResponse {
+			if served > 0 {
 				break
 			}
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+			return replyUnavailable()
 		}
 
 		forkDigest, err := c.ethClock.ComputeForkDigest(candidate.epoch)
@@ -267,16 +277,16 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 			return err
 		}
 
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
+		if c.responseBudgetSpent(start, served) {
+			break
 		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, envelope); err != nil {
 			return err
 		}
-		wroteResponse = true
+		served++
 	}
 
 	return nil
@@ -285,7 +295,8 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 // executionPayloadEnvelopesByRootHandler handles the ExecutionPayloadEnvelopesByRoot v1 req/resp protocol.
 // [New in Gloas:EIP7732]
 func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Stream) error {
-	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
+	start := c.now()
+	requestCtx, cancel := context.WithTimeout(c.ctx, responseHardStop)
 	defer cancel()
 
 	curEpoch := c.ethClock.GetCurrentEpoch()
@@ -326,23 +337,25 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	}
 
 	count := 0
+	var writeErr error
 	writeEnvelope := func(envelope *cltypes.SignedExecutionPayloadEnvelope, epoch uint64) bool {
 		if c.forkChoiceReader.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot) {
 			return true
 		}
-		forkDigest, err := c.ethClock.ComputeForkDigest(epoch)
-		if err != nil {
-			log.Debug("failed to compute fork digest", "error", err)
+		var forkDigest common.Bytes4
+		forkDigest, writeErr = c.ethClock.ComputeForkDigest(epoch)
+		if writeErr != nil {
+			log.Debug("failed to compute fork digest", "error", writeErr)
 			return false
 		}
 
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
+		if c.responseBudgetSpent(start, count) {
 			return false
 		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if writeErr = c.writeChunkHeader(s, start, forkDigest); writeErr != nil {
 			return false
 		}
-		if err := ssz_snappy.EncodeAndWrite(s, envelope); err != nil {
+		if writeErr = ssz_snappy.EncodeAndWrite(s, envelope); writeErr != nil {
 			return false
 		}
 
@@ -354,7 +367,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	seen := make(map[common.Hash]struct{}, req.Length())
 	stopped := false
 	req.Range(func(_ int, blockRoot common.Hash, _ int) bool {
-		if count >= int(maxPayloads) {
+		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
 			return false
 		}
 		if _, ok := seen[blockRoot]; ok {
@@ -406,12 +419,12 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	})
 
 	if stopped {
-		return nil
+		return writeErr
 	}
 
 	peerID := s.Conn().RemotePeer().String()
 	for _, candidate := range rebuildCandidates {
-		if count >= int(maxPayloads) {
+		if count >= int(maxPayloads) || c.responseBudgetSpent(start, count) {
 			break
 		}
 		if c.forkChoiceReader.IsEnvelopeRejected(candidate.blockRoot) {
@@ -426,6 +439,9 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		if prepared == nil {
 			continue
 		}
+		if c.responseBudgetSpent(start, count) {
+			break
+		}
 		envelope, err := c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 		if err != nil {
 			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
@@ -436,7 +452,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		}
 	}
 
-	return nil
+	return writeErr
 }
 
 func (c *ConsensusHandlers) tryRebuildEnvelope(ctx context.Context, peerID string, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
@@ -449,6 +465,8 @@ func (c *ConsensusHandlers) tryRebuildEnvelope(ctx context.Context, peerID strin
 	defer func() {
 		c.rateLimiter.finishEnvelopeRebuild(bucket, c.rateLimiter.now().Sub(started), charge)
 	}()
+	ctx, cancel := context.WithTimeout(ctx, StreamDeadline)
+	defer cancel()
 	envelope, err := c.envelopeRebuilder.TryRebuild(ctx, prepared)
 	if errors.Is(err, envelope_history.ErrRebuildBusy) {
 		charge = false
