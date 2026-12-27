@@ -20,6 +20,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -929,6 +930,62 @@ func TestBeaconBodyJSONForkFields(t *testing.T) {
 					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
 					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
 				})
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	type bodyKind struct {
+		name    string
+		newBody func() any
+		fields  map[string]json.RawMessage
+	}
+	var kinds []bodyKind
+	allFields := map[string]json.RawMessage{}
+	for version := clparams.Phase0Version; version <= clparams.HezeVersion; version++ {
+		kinds = append(kinds, bodyKind{name: version.String() + " beacon body", newBody: func() any { return NewBeaconBody(cfg, version) }})
+		if version < clparams.GloasVersion {
+			kinds = append(kinds, bodyKind{name: version.String() + " blinded beacon body", newBody: func() any { return NewBlindedBeaconBody(cfg, version) }})
+		}
+	}
+	for i, kind := range kinds {
+		// A new body leaves out sync_aggregate, a decoded one has all fields of its fork.
+		body := kind.newBody()
+		require.NoError(t, json.Unmarshal([]byte("{}"), body))
+		encoded, err := json.Marshal(body)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(encoded, &kinds[i].fields))
+		require.NoError(t, json.Unmarshal(encoded, kind.newBody()))
+		maps.Copy(allFields, kinds[i].fields)
+	}
+	for _, kind := range kinds {
+		for field, value := range allFields {
+			if _, ok := kind.fields[field]; ok {
+				continue
+			}
+			t.Run(kind.name+"/"+field, func(t *testing.T) {
+				for _, v := range []json.RawMessage{value, json.RawMessage("null")} {
+					fields := maps.Clone(kind.fields)
+					fields[field] = v
+					encoded, err := json.Marshal(fields)
+					require.NoError(t, err)
+					assert.ErrorContains(t, json.Unmarshal(encoded, kind.newBody()), kind.name+" contains "+field)
+				}
+			})
+		}
+	}
+}
+
+func TestBeaconBodyJSONUnknownFields(t *testing.T) {
+	for version := clparams.Phase0Version; version <= clparams.HezeVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			err := json.Unmarshal([]byte(`{"no_such_field":1}`), NewBeaconBody(&clparams.MainnetBeaconConfig, version))
+			if version < clparams.GloasVersion {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, `unknown field "no_such_field"`)
 			}
 		})
 	}

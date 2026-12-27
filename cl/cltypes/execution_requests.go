@@ -430,6 +430,19 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if e.cfg == nil {
 		return errors.New("execution requests are not part of this fork")
 	}
+	if !e.isHeze() {
+		// Heze always sends these fields, so an empty or null one also means requests of another fork.
+		var pq struct {
+			Validator json.RawMessage `json:"validator_pq_registrations"`
+			Builder   json.RawMessage `json:"builder_pq_registrations"`
+		}
+		if err := json.Unmarshal(b, &pq); err != nil {
+			return err
+		}
+		if pq.Validator != nil || pq.Builder != nil {
+			return errors.New("pq registration execution requests before heze")
+		}
+	}
 	e.ensureLists()
 	newDeposits := solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
 	newWithdrawals := solid.NewStaticListSSZ[*solid.WithdrawalRequest](int(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
@@ -527,9 +540,6 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	e.ensureLists()
 	if e.effectiveVersion() < clparams.GloasVersion && (e.BuilderDeposits.Len() > 0 || e.BuilderExits.Len() > 0) {
 		return errors.New("builder execution requests before gloas")
-	}
-	if !e.isHeze() && (c.ValidatorPQRegistrations.Len() > 0 || c.BuilderPQRegistrations.Len() > 0) {
-		return errors.New("pq registration execution requests before heze")
 	}
 	return nil
 }
