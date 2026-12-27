@@ -239,7 +239,7 @@ type ForkChoiceStore struct {
 	pendingDeposits       *lru.Cache[common.Hash, *solid.ListSSZ[*solid.PendingDeposit]]
 	partialWithdrawals    *lru.Cache[common.Hash, *solid.ListSSZ[*solid.PendingPartialWithdrawal]]
 
-	proposerLookahead *lru.Cache[uint64, solid.Uint64VectorSSZ]
+	proposerLookahead *lru.Cache[common.Hash, solid.Uint64VectorSSZ]
 
 	mu                             sync.RWMutex
 	attesterSlashingMu             sync.Mutex // one slashing at a time copies keys and verifies outside mu
@@ -434,9 +434,14 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	proposerLookahead, err := lru.New[uint64, solid.Uint64VectorSSZ](queueCacheSize)
+	proposerLookahead, err := lru.New[common.Hash, solid.Uint64VectorSSZ](queueCacheSize * int(anchorState.BeaconConfig().SlotsPerEpoch))
 	if err != nil {
 		return nil, err
+	}
+	if anchorState.LatestBlockHeader().Slot/anchorState.BeaconConfig().SlotsPerEpoch == state.Epoch(anchorState) {
+		anchorLookahead := solid.NewUint64VectorSSZ(anchorState.ProposerLookahead().Length())
+		anchorState.ProposerLookahead().CopyTo(anchorLookahead)
+		proposerLookahead.Add(anchorRoot, anchorLookahead)
 	}
 
 	// [New in Gloas:EIP7732] LRU cache for pending envelopes waiting for their block
@@ -1979,12 +1984,8 @@ func (f *ForkChoiceStore) GetPendingPartialWithdrawals(blockRoot common.Hash) (*
 	return f.partialWithdrawals.Get(blockRoot)
 }
 
-func (f *ForkChoiceStore) GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool) {
-	if f.proposerLookahead == nil {
-		return nil, false
-	}
-	epoch := slot / f.beaconCfg.SlotsPerEpoch
-	return f.proposerLookahead.Get(epoch)
+func (f *ForkChoiceStore) GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool) {
+	return f.proposerLookahead.Get(blockRoot)
 }
 
 func (f *ForkChoiceStore) addPendingELPayload(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) {
