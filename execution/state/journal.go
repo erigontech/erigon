@@ -104,6 +104,7 @@ type journal struct {
 	dirties map[accounts.Address]int // Dirty accounts and the number of changes
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
+	cuts    uint64                   // Moves on every revert and reset, which can reuse an entry index
 
 	// slotEpoch moves on every snapshot, revert and reset. A storage or transient slot already
 	// journalled in the current epoch has an entry newer than the latest snapshot, so it needs no
@@ -126,6 +127,7 @@ func (j *journal) release() {
 
 func (j *journal) Reset() {
 	j.epoch++
+	j.cuts++
 	j.slotEpoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
@@ -167,6 +169,7 @@ func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	clear(j.entries[snapshot:])
 	j.entries = j.entries[:snapshot]
 	j.epoch++
+	j.cuts++
 	j.slotEpoch++
 }
 
