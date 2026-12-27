@@ -161,11 +161,50 @@ func logChunks(matches []logMatch) []logChunk {
 	return chunks
 }
 
+// logChunkQueue hands the chunks of one batch to its readers. It counts the logs of all of them, so
+// that they stop together once the result is over maxResults.
+type logChunkQueue struct {
+	chunks     []logChunk
+	maxResults int
+	next       atomic.Int64
+	found      atomic.Int64
+}
+
+func newLogChunkQueue(matches []logMatch, found, maxResults int) *logChunkQueue {
+	q := &logChunkQueue{chunks: logChunks(matches), maxResults: maxResults}
+	q.found.Store(int64(found))
+	return q
+}
+
+func (q *logChunkQueue) tooMany() bool {
+	return q.maxResults != 0 && q.found.Load() > int64(q.maxResults)
+}
+
+func (q *logChunkQueue) claim() *logChunk {
+	if q.tooMany() {
+		return nil
+	}
+	if i := int(q.next.Add(1)) - 1; i < len(q.chunks) {
+		return &q.chunks[i]
+	}
+	return nil
+}
+
+func (q *logChunkQueue) read(ctx context.Context, s *logScanner, c *logChunk) error {
+	logs, err := s.scan(ctx, nil, c.matches)
+	if err != nil {
+		return err
+	}
+	c.logs, c.done = logs, true
+	q.found.Add(int64(len(logs)))
+	return nil
+}
+
 // scanParallel is scan with helpers that read on their own tx. Each reader claims the next chunk; the
 // caller's goroutine reads every chunk that no helper completed, so a helper is never required.
 func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs types.Logs, matches []logMatch) (types.Logs, error) {
 	last := matches[len(matches)-1].blockNum
-	lastHash, ok, err := s.api.logReader().CanonicalHash(ctx, s.tx, last)
+	lastHash, ok, err := s.api.viewReader().CanonicalHash(ctx, s.tx, last)
 	if err != nil {
 		return nil, err
 	}
@@ -173,53 +212,45 @@ func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs 
 		return s.scan(ctx, logs, matches)
 	}
 
-	chunks := logChunks(matches)
-	var next atomic.Int64
-	claim := func() *logChunk {
-		if i := int(next.Add(1)) - 1; i < len(chunks) {
-			return &chunks[i]
-		}
-		return nil
-	}
-
+	q := newLogChunkQueue(matches, len(logs), s.maxResults)
 	helperCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
-	for range min(logScanHelpers, len(chunks)-1) {
+	for range min(logScanHelpers, len(q.chunks)-1) {
 		if !logScanSlots.TryAcquire(1) {
 			break
 		}
 		wg.Go(func() {
 			defer logScanSlots.Release(1)
-			s.help(helperCtx, db, last, lastHash, claim)
+			s.help(helperCtx, db, last, lastHash, q)
 		})
 	}
 
-	for c := claim(); c != nil; c = claim() {
-		if c.logs, err = s.scan(ctx, nil, c.matches); err != nil {
+	for c := q.claim(); c != nil; c = q.claim() {
+		if err := q.read(ctx, s, c); err != nil {
 			return nil, err
 		}
-		c.done = true
 	}
 	wg.Wait()
 
-	for i := range chunks {
-		c := &chunks[i]
-		if !c.done {
-			if c.logs, err = s.scan(ctx, nil, c.matches); err != nil {
+	for i := range q.chunks {
+		if c := &q.chunks[i]; !c.done && !q.tooMany() {
+			if err := q.read(ctx, s, c); err != nil {
 				return nil, err
 			}
 		}
-		if s.maxResults != 0 && len(logs)+len(c.logs) > s.maxResults {
-			return nil, errTooManyLogs(s.maxResults)
-		}
-		logs = append(logs, c.logs...)
+	}
+	if q.tooMany() {
+		return nil, errTooManyLogs(s.maxResults)
+	}
+	for i := range q.chunks {
+		logs = append(logs, q.chunks[i].logs...)
 	}
 	return logs, nil
 }
 
-func (s *logScanner) help(ctx context.Context, db kv.TemporalRoDB, last uint64, lastHash common.Hash, claim func() *logChunk) {
+func (s *logScanner) help(ctx context.Context, db kv.TemporalRoDB, last uint64, lastHash common.Hash, q *logChunkQueue) {
 	// The caller reads the chunk again, on the goroutine whose panics the RPC server recovers.
 	defer func() {
 		if r := recover(); r != nil {
@@ -234,15 +265,14 @@ func (s *logScanner) help(ctx context.Context, db kv.TemporalRoDB, last uint64, 
 	defer tx.Rollback()
 	tx = rpchelper.PinToOverlay(tx, nil)
 	// This tx opens after the request's: the same hash at the last block means the same chain below it.
-	if hash, ok, err := s.api.logReader().CanonicalHash(ctx, tx, last); err != nil || !ok || hash != lastHash {
+	if hash, ok, err := s.api.viewReader().CanonicalHash(ctx, tx, last); err != nil || !ok || hash != lastHash {
 		return
 	}
 	h := &logScanner{api: s.api, tx: tx, chainConfig: s.chainConfig, filter: s.filter, maxResults: s.maxResults}
-	for c := claim(); c != nil; c = claim() {
-		if c.logs, err = h.scan(ctx, nil, c.matches); err != nil {
+	for c := q.claim(); c != nil; c = q.claim() {
+		if err := q.read(ctx, h, c); err != nil {
 			return
 		}
-		c.done = true
 	}
 }
 
