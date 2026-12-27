@@ -218,8 +218,9 @@ type ForkChoiceStore struct {
 	voteTally         voteTally
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
-	eth2Roots     *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
-	validatedHead common.Hash
+	eth2Roots           *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
+	validatedHead       common.Hash
+	unverifiedFinalized sync.Map
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
@@ -1521,6 +1522,7 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
+	f.unverifiedFinalized.Clear()
 }
 
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
@@ -1861,10 +1863,11 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 		return false
 	}
 	block, ok := f.forkGraph.GetBlock(root)
-	if !ok || block == nil || block.Block.Body.ExecutionPayload == nil {
-		return false
+	if !ok || block == nil {
+		_, unverified := f.unverifiedFinalized.Load(root)
+		return unverified
 	}
-	return block.Block.Body.ExecutionPayload.BlockHash != (common.Hash{})
+	return block.Block.Body.ExecutionPayload != nil && block.Block.Body.ExecutionPayload.BlockHash != (common.Hash{})
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {
