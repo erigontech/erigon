@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,15 +27,22 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 // TestGetAccountStorage_InvalidSlot checks that malformed slot strings are
@@ -185,4 +193,80 @@ func TestGraphQLReceiptLogsHaveBlockTimestamp(t *testing.T) {
 	data, err := json.Marshal(got)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"blockTimestamp":"0x7"`)
+}
+
+func TestGraphQLCallStatus(t *testing.T) {
+	t.Parallel()
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: 100_000})
+
+	for _, tt := range []struct {
+		name     string
+		initCode hexutil.Bytes
+		status   uint64
+		data     hexutil.Bytes
+		gasUsed  uint64
+	}{
+		{"success", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3}, 1, hexutil.Bytes{0x01}, 53_354},
+		{"revert", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd}, 0, hexutil.Bytes{0x01}, 53_154},
+		{"invalidOpcode", hexutil.Bytes{0xfe}, 0, nil, 100_000},
+		{"outOfGas", hexutil.Bytes{0x5b, 0x60, 0x00, 0x56}, 0, nil, 100_000},
+		// The inner CREATE runs the init code 0xfe and fails, the outer call stops normally.
+		{"failedInnerCreate", hexutil.Bytes{0x60, 0xfe, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00}, 1, nil, 99_769},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := api.Call(t.Context(), rpc.LatestBlockNumber, ethapi.CallArgs{Input: &tt.initCode})
+			require.NoError(t, err)
+			require.Equal(t, tt.status, got.Status)
+			require.Equal(t, tt.data, got.Data)
+			require.Equal(t, tt.gasUsed, got.GasUsed)
+		})
+	}
+}
+
+func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
+	t.Parallel()
+
+	txn := &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, V: *uint256.NewInt(27), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}}
+	receipt := &types.Receipt{BlockNumber: uint256.NewInt(1)}
+
+	got := NewGraphQLReceipt(receipt, txn, &chain.Config{ChainID: uint256.NewInt(1)}, &types.Header{Number: *uint256.NewInt(1)})
+	data, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"v":"0x1b","r":"0xa","s":"0xb"`)
+}
+
+type pendingPoolClient struct {
+	txpoolproto.TxpoolClient
+	reply *txpoolproto.PendingReply
+}
+
+func (c pendingPoolClient) Pending(context.Context, *emptypb.Empty, ...grpc.CallOption) (*txpoolproto.PendingReply, error) {
+	return c.reply, nil
+}
+
+// The pool already knows the sender, so no signature recovery is needed: the transaction here has no valid signature.
+func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
+	t.Parallel()
+
+	sender := common.HexToAddress("0x02")
+	var rlpTx bytes.Buffer
+	require.NoError(t, (&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{0x01}}}).MarshalBinary(&rlpTx))
+	pooled := &txpoolproto.PendingReply_Tx{Sender: gointerfaces.ConvertAddressToH160(sender), RlpTx: rlpTx.Bytes()}
+	api := &GraphQLAPIImpl{txPool: pendingPoolClient{reply: &txpoolproto.PendingReply{Txs: []*txpoolproto.PendingReply_Tx{pooled}}}}
+
+	txns, err := api.GetPendingTransactions(t.Context())
+	require.NoError(t, err)
+	require.Len(t, txns, 1)
+	got, ok := txns[0].GetSender()
+	require.True(t, ok)
+	require.Equal(t, sender, got.Value())
+
+	for _, sender := range []*typesproto.H160{nil, {Lo: 1}} {
+		pooled.Sender = sender
+		_, err = api.GetPendingTransactions(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+	}
 }

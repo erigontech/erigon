@@ -190,25 +190,40 @@ func (a *ApiHandler) GetEthV2BeaconPoolAttestations(w http.ResponseWriter, r *ht
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	atts := a.operationsPool.AttestationsPool.Raw()
-	if slot == nil && committeeIndex == nil {
-		return newBeaconResponse(atts), nil
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
 	}
-	ret := make([]any, 0, len(atts))
-	for i := range atts {
-		if slot != nil && atts[i].Data.Slot != *slot {
+	version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+	hasCommitteeBits := version >= clparams.ElectraVersion
+	atts := a.operationsPool.AttestationsPool.Raw()
+	ret := make([]*solid.Attestation, 0, len(atts))
+	for _, att := range atts {
+		if (att.CommitteeBits != nil) != hasCommitteeBits {
+			continue
+		}
+		if slot != nil && att.Data.Slot != *slot {
 			continue
 		}
 		if committeeIndex != nil {
-			indices := atts[i].CommitteeBits.GetOnIndices()
-			if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+			if hasCommitteeBits {
+				indices := att.CommitteeBits.GetOnIndices()
+				if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+					continue
+				}
+			} else if att.Data.CommitteeIndex != *committeeIndex {
 				continue
 			}
 		}
-		ret = append(ret, atts[i])
+		ret = append(ret, att)
 	}
 
-	return newBeaconResponse(ret), nil
+	return newBeaconResponse(ret).WithVersion(version), nil
+}
+
+func (a *ApiHandler) GetEthV2BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	version := a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch())
+	return newBeaconResponse(a.operationsPool.AttesterSlashingsPool.Raw()).WithVersion(version), nil
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *http.Request) {

@@ -1483,8 +1483,8 @@ func verifyAttestations(
 ) (bool, error) {
 	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
 	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
-		idxAttestations := state.GetIndexedAttestation(a, attestingIndicies[idx])
-		indexedAttestations = append(indexedAttestations, idxAttestations)
+		// Unsorted but unique: committees of one slot are disjoint.
+		indexedAttestations = append(indexedAttestations, state.GetUnsortedIndexedAttestation(a, attestingIndicies[idx]))
 		return true
 	})
 
@@ -1505,7 +1505,7 @@ func batchVerifyAttestations(
 
 	for idx := range indexedAttestations {
 		go func(idx int) {
-			valid, err := state.IsValidIndexedAttestation(s, indexedAttestations[idx])
+			valid, err := state.IsValidUniqueIndexedAttestation(s, indexedAttestations[idx])
 			c <- indexedAttestationVerificationResult{
 				valid: valid,
 				err:   err,
@@ -1954,7 +1954,7 @@ func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconCha
 	if err != nil {
 		return nil, err
 	}
-	if !target.Active(state.Epoch(s)) {
+	if !target.Active(state.Epoch(s)) || target.ExitEpoch() != cfg.FarFutureEpoch {
 		return nil, nil
 	}
 	plan.targetIndex = targetIndex
@@ -2129,7 +2129,6 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		SourceIndex: sourceIndex,
 		TargetIndex: targetIndex,
 	})
-	s.RemoveValidatorPQRegistration(sourceIndex)
 	return nil
 }
 

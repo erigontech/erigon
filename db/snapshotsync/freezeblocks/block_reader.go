@@ -364,7 +364,7 @@ func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, ha
 	}
 	txnHashes := make([]common.Hash, len(reply.TxnHashes)/length.Hash)
 	for i := range txnHashes {
-		txnHashes[i] = common.BytesToHash(reply.TxnHashes[i*length.Hash : (i+1)*length.Hash])
+		txnHashes[i].SetBytes(reply.TxnHashes[i*length.Hash : (i+1)*length.Hash])
 	}
 	return block, txnHashes, reply.Size, nil
 }

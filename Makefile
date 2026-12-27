@@ -306,6 +306,7 @@ test-fixtures-cl:
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/whisk
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7441
 	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/eip7805
+	rm -rf test-fixtures-cache/cl_mainnet/tests/mainnet/izar # until main supports Izar: https://github.com/erigontech/erigon/issues/27571
 
 ## test-fixtures-ssz:                  download & extract only the ssz-specs conformance vectors
 .PHONY: test-fixtures-ssz

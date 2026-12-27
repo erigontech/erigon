@@ -220,7 +220,7 @@ func (b *slowCommitmentsBlock) GetBlobKzgCommitments() *solid.ListSSZ[*cltypes.K
 
 // Unless every condition holds, the recovery starts after the quiet period and leaves the deferred column sync alone.
 func TestBlobRecoveryDoesNotHoldWithoutTheConditions(t *testing.T) {
-	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{ArchiveBlobs: true} }
+	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{Retention: archiveBlobsRetention} }
 	for _, tc := range []struct {
 		name      string
 		blobs     int
@@ -285,7 +285,7 @@ func TestBlobRecoveryWaitIsRestartedByStoredColumnsForARootThatCanHold(t *testin
 // A queued root that cannot hold keeps the quiet period of the first column: an archive node never holds, and neither
 // does a block with fewer than 9 blobs.
 func TestBlobRecoveryWaitIsNotRestartedByStoredColumnsOfAQueuedRootThatCannotHold(t *testing.T) {
-	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{ArchiveBlobs: true} }
+	archive := func(r *recoveryRun) { r.d.caplinConfig = &clparams.CaplinConfig{Retention: archiveBlobsRetention} }
 	for _, tc := range []struct {
 		name      string
 		blobs     int

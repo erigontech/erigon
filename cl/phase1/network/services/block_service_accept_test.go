@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -473,15 +474,17 @@ func TestLoopExpiresQueuedBlockThatGetsNoRetrySlot(t *testing.T) {
 }
 
 func TestLoopAdmitsQueuedBlockBeforeStalledRetriesRunAgain(t *testing.T) {
-	_, stalling, _, _ := startHeldRetries(t)
-	time.Sleep(3 * blockJobsIntervalTick)
-	for range maxConcurrentGossipBlockImports {
-		stalling.finish <- struct{}{}
-		// A stalled retry may take its slot back within the same scan, so offer one slot at a time across several ticks.
-		time.Sleep(2 * blockJobsIntervalTick)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, stalling, _, _ := startHeldRetries(t)
+		time.Sleep(3 * blockJobsIntervalTick)
+		for range maxConcurrentGossipBlockImports {
+			stalling.finish <- struct{}{}
+			// A stalled retry may take its slot back within the same scan, so offer one slot at a time across several ticks.
+			time.Sleep(2 * blockJobsIntervalTick)
+		}
 
-	require.Eventually(t, func() bool { return stalling.waitingCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "a block that waited during the stall must run before the stalled retries take the slots again")
+		require.Eventually(t, func() bool { return stalling.waitingCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "a block that waited during the stall must run before the stalled retries take the slots again")
+	})
 }
 
 func receiveWithin[T any](t *testing.T, ch <-chan T) T {

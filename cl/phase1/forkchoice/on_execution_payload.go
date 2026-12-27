@@ -731,6 +731,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusNotValidated:
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
+		f.validateAncestorsLocked(root)
 		f.validateOptimisticPayloadChainLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
@@ -764,6 +765,11 @@ type optimisticPayload struct {
 func (f *ForkChoiceStore) optimisticallyImportedEnvelopeLocked(root, hash common.Hash) bool {
 	entry, ok := f.optimisticPayloads.Load(hash)
 	return ok && entry.(*optimisticPayload).roots[root] == envelopeAcceptedByEL && f.forkGraph.HasEnvelope(root)
+}
+
+func (f *ForkChoiceStore) inlinePayloadMismatchedLocked(root, hash common.Hash) bool {
+	entry, ok := f.optimisticPayloads.Load(hash)
+	return ok && entry.(*optimisticPayload).roots[root] == mismatchedInline
 }
 
 // Forward sync can import another copy before or after the EL verdict.
@@ -920,6 +926,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		switch status {
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.ValidateChain(root)
+			f.unverifiedFinalized.Delete(root)
 		case execution_client.PayloadStatusInvalidated:
 			f.optimisticStore.InvalidateSubtree(root)
 		}

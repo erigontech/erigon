@@ -201,6 +201,9 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		Nonce:             hexutil.EncodeUint64(receipt.Nonce),
 		Type:              ptr(uint64(receipt.Type)),
 		Value:             receipt.Value.Hex(),
+		V:                 receipt.V.String(),
+		R:                 receipt.R.String(),
+		S:                 receipt.S.String(),
 	}
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
@@ -256,19 +259,65 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		trans.CreatedContract.Address = hexutil.Encode(receipt.ContractAddress[:])
 	}
 
-	trans.AccessList = make([]*model.AccessTuple, len(receipt.AccessList))
-	for i, entry := range receipt.AccessList {
+	// By type, as in ethapi.NewRPCTransaction: an empty list of a typed transaction decodes to nil.
+	if receipt.Type != types.LegacyTxType && receipt.Type != types.FrameTxType {
+		trans.AccessList = accessListToModel(receipt.AccessList)
+	}
+
+	return trans
+}
+
+// buildPendingTransaction leaves the block and receipt fields nil: a pooled transaction has neither.
+func buildPendingTransaction(txn types.Transaction) *model.Transaction {
+	rpcTxn := ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0)
+	v, r, s := txn.RawSignatureValues()
+	latest := rpc.LatestBlockNumber
+	trans := &model.Transaction{
+		Hash:      rpcTxn.Hash.Hex(),
+		Nonce:     rpcTxn.Nonce.String(),
+		From:      model.NewAccountAtBlock(uint64(latest)),
+		Value:     rpcTxn.Value.String(),
+		GasPrice:  rpcTxn.GasPrice.String(),
+		Gas:       uint64(rpcTxn.Gas),
+		InputData: rpcTxn.Input.String(),
+		V:         v.Hex(),
+		R:         r.Hex(),
+		S:         s.Hex(),
+		Type:      ptr(uint64(rpcTxn.Type)),
+	}
+	if rpcTxn.Accesses != nil {
+		trans.AccessList = accessListToModel(rpcTxn.Accesses)
+	}
+	trans.From.Address = hexutil.Encode(rpcTxn.From[:])
+	if rpcTxn.To != nil {
+		trans.To = model.NewAccountAtBlock(uint64(latest))
+		trans.To.Address = hexutil.Encode(rpcTxn.To[:])
+	}
+	if rpcTxn.MaxFeePerGas != nil {
+		trans.MaxFeePerGas = ptr(rpcTxn.MaxFeePerGas.String())
+	}
+	if rpcTxn.MaxPriorityFeePerGas != nil {
+		trans.MaxPriorityFeePerGas = ptr(rpcTxn.MaxPriorityFeePerGas.String())
+	}
+	if rpcTxn.MaxFeePerBlobGas != nil {
+		trans.MaxFeePerBlobGas = ptr(rpcTxn.MaxFeePerBlobGas.String())
+	}
+	return trans
+}
+
+func accessListToModel(accessList types.AccessList) []*model.AccessTuple {
+	result := make([]*model.AccessTuple, len(accessList))
+	for i, entry := range accessList {
 		keys := make([]string, len(entry.StorageKeys))
 		for j, k := range entry.StorageKeys {
 			keys[j] = k.Hex()
 		}
-		trans.AccessList[i] = &model.AccessTuple{
+		result[i] = &model.AccessTuple{
 			Address:     hexutil.Encode(entry.Address[:]),
 			StorageKeys: keys,
 		}
 	}
-
-	return trans
+	return result
 }
 
 func addressesFromModel(addrs []string) ([]common.Address, error) {
@@ -400,9 +449,17 @@ func decodeOptionalU256(s *string, fieldName string) (*hexutil.U256, error) {
 	if s == nil {
 		return nil, nil
 	}
-	u, err := hexutil.DecodeU256(*s)
+	var (
+		u   uint256.Int
+		err error
+	)
+	if hexutil.Has0xPrefix(*s) {
+		u, err = hexutil.DecodeU256(*s)
+	} else {
+		err = u.SetFromDecimal(*s)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
+		return nil, fmt.Errorf("invalid %s %q: %w", fieldName, *s, err)
 	}
 	return (*hexutil.U256)(&u), nil
 }

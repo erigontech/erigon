@@ -1489,74 +1489,82 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-			anchor.SetLatestExecutionPayloadBid(bid)
-			anchor.SetLatestBlockHash(bid.ParentBlockHash)
-			root, err := anchor.BlockRoot()
-			require.NoError(t, err)
-			envelope.Message.BeaconBlockRoot = root
-			key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
-			require.NoError(t, err)
-			signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
-			tc.corrupt(t, anchor, bid, envelope)
-			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
-			sentinel := &chainTipBatchEnvelopeSentinel{}
-			var store *forkchoice.ForkChoiceStore
-			switch {
-			case tc.fromP2P:
-				sentinel.response = encodeEnvelopeResponse(t, cfg, envelope)
-				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
-			case tc.fromHTTP:
-				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
-			default:
-				fs := afero.NewMemMapFs()
-				graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
+			run := func(t *testing.T) {
+				cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+				anchor.SetLatestExecutionPayloadBid(bid)
+				anchor.SetLatestBlockHash(bid.ParentBlockHash)
+				root, err := anchor.BlockRoot()
 				require.NoError(t, err)
-				require.NoError(t, graph.DumpEnvelopeOnDisk(root, envelope))
-				store, err = forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-					public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+				envelope.Message.BeaconBlockRoot = root
+				key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 				require.NoError(t, err)
-			}
-			var httpHits atomic.Int64
-			if tc.fromHTTP {
-				envelopeBytes, err := envelope.EncodeSSZ(nil)
-				require.NoError(t, err)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					httpHits.Add(1)
-					w.Header().Set("Eth-Consensus-Version", "gloas")
-					_, _ = w.Write(envelopeBytes)
-				}))
-				t.Cleanup(server.Close)
-				previousURLs := clparams.ConfigurableCheckpointsURLs
-				clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-				t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = previousURLs })
-			}
-			stageCfg := &Cfg{
-				beaconCfg: cfg, forkChoice: store, gloasPayloadValidator: store,
-				caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
-				rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-			defer cancel()
+				signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
+				tc.corrupt(t, anchor, bid, envelope)
+				clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+				sentinel := &chainTipBatchEnvelopeSentinel{}
+				var store *forkchoice.ForkChoiceStore
+				switch {
+				case tc.fromP2P:
+					sentinel.response = encodeEnvelopeResponse(t, cfg, envelope)
+					store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+				case tc.fromHTTP:
+					store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+				default:
+					fs := afero.NewMemMapFs()
+					graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
+					require.NoError(t, err)
+					require.NoError(t, graph.DumpEnvelopeOnDisk(root, envelope))
+					store, err = forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), nil, nil,
+						public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+					require.NoError(t, err)
+				}
+				var httpHits atomic.Int64
+				if tc.fromHTTP {
+					envelopeBytes, err := envelope.EncodeSSZ(nil)
+					require.NoError(t, err)
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						httpHits.Add(1)
+						w.Header().Set("Eth-Consensus-Version", "gloas")
+						_, _ = w.Write(envelopeBytes)
+					}))
+					t.Cleanup(server.Close)
+					previousURLs := clparams.ConfigurableCheckpointsURLs
+					clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+					t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = previousURLs })
+				}
+				stageCfg := &Cfg{
+					beaconCfg: cfg, forkChoice: store, gloasPayloadValidator: store,
+					caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
+					rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
 
-			err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
-			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
-			} else {
-				require.Error(t, err)
-			}
+				err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.Error(t, err)
+				}
 
-			if tc.wantBan {
-				sentinel.requireBans(t, "envelope-peer")
-			} else {
-				sentinel.requireNoBans(t)
-			}
-			if !tc.fromP2P {
-				require.Zero(t, sentinel.calls)
+				if tc.wantBan {
+					sentinel.requireBans(t, "envelope-peer")
+				} else {
+					sentinel.requireNoBans(t)
+				}
+				if !tc.fromP2P {
+					require.Zero(t, sentinel.calls)
+				}
+				if tc.fromHTTP {
+					require.Positive(t, httpHits.Load())
+				}
 			}
 			if tc.fromHTTP {
-				require.Positive(t, httpHits.Load())
+				// A goroutine that waits on the network keeps the synctest clock from moving.
+				run(t)
+				return
 			}
+			synctest.Test(t, run)
 		})
 	}
 }

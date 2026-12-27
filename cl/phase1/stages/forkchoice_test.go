@@ -656,6 +656,19 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 }
 
+func sealInlinePayload(t *testing.T, cfg *Cfg, block *cltypes.BeaconBlock) common.Hash {
+	t.Helper()
+	payload := block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.beaconCfg.MaxWithdrawalsPerPayload), 44)
+	payload.Extra = solid.NewExtraData()
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
+	hash, err := payload.ComputeBlockHash(&block.ParentRoot, requestsHash, nil)
+	require.NoError(t, err)
+	payload.BlockHash = hash
+	return hash
+}
+
 func TestGloasForkChoiceWithFuluHead(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -669,16 +682,9 @@ func TestGloasForkChoiceWithFuluHead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, graph, block, engine := newForwardSyncPersistenceFixture(t)
 			store := cfg.forkChoice
-			payload := block.Block.Body.ExecutionPayload
-			payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
-			payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.beaconCfg.MaxWithdrawalsPerPayload), 44)
-			payload.Extra = solid.NewExtraData()
-			requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
-			hash, err := payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
-			require.NoError(t, err)
-			payload.BlockHash = hash
+			hash := sealInlinePayload(t, cfg, block.Block)
 			if tc.hashMismatch {
-				payload.GasUsed++
+				block.Block.Body.ExecutionPayload.GasUsed++
 			}
 			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
 			root, err := block.Block.HashSSZ()
@@ -726,6 +732,49 @@ func TestGloasForkChoiceWithFuluHead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The execution parent links can end at a Gloas payload that fork choice never tracked. The VALID reply
+// still covers the beacon ancestors behind it.
+func TestGloasValidHeadCoversPreGloasAncestor(t *testing.T) {
+	cfg, graph, preGloas, engine := newForwardSyncPersistenceFixture(t)
+	store := cfg.forkChoice
+	preGloasHash := sealInlinePayload(t, cfg, preGloas.Block)
+	require.NoError(t, store.OnBlock(t.Context(), preGloas, false, true, false))
+	preGloasRoot, err := preGloas.Block.HashSSZ()
+	require.NoError(t, err)
+	parentRoot, parentHash := common.Hash(preGloasRoot), preGloasHash
+	firstGloasSlot := cfg.beaconCfg.GloasForkEpoch * cfg.beaconCfg.SlotsPerEpoch
+	parentPayloadHash := common.Hash{0xa1}
+	for i, hash := range []common.Hash{parentPayloadHash, {0xa2}} {
+		block := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+		block.Block.Slot, block.Block.ParentRoot = firstGloasSlot+uint64(i), parentRoot
+		bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
+		bid.BlockHash, bid.ParentBlockHash = hash, parentHash
+		store.OnTick(utils.SecondsToMilliseconds(store.GenesisTime() + block.Block.Slot*cfg.beaconCfg.SecondsPerSlot))
+		require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		if hash == parentPayloadHash {
+			payload := &cltypes.Eth1Block{BlockHash: hash, ParentHash: parentHash}
+			graph.envelopes[root] = &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}}
+			store.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNotValidated)
+		}
+		parentRoot, parentHash = root, hash
+	}
+	// The FULL variant of a block from the previous slot needs payload votes.
+	store.OnTick(utils.SecondsToMilliseconds(store.GenesisTime() + (firstGloasSlot+3)*cfg.beaconCfg.SecondsPerSlot))
+	head := forkchoice.ForkChoiceNode{Root: parentRoot, PayloadStatus: cltypes.PayloadStatusEmpty}
+	selected, slot, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, head, selected)
+	require.True(t, store.IsRootOptimistic(preGloasRoot))
+	engine.forkChoiceValid = true
+
+	require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, slot))
+
+	require.Equal(t, []common.Hash{parentPayloadHash}, engine.forkChoiceHeads)
+	require.False(t, store.IsRootOptimistic(preGloasRoot))
 }
 
 func newGloasCanonicalForkChoiceFixture(t *testing.T, full bool) (*Cfg, *chainTipBatchForkGraph, common.Hash, *cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope, *testExecutionEngine) {
@@ -1214,7 +1263,7 @@ func TestPostForkchoiceOperationsDoesNotInvertSyncedDataLockOrder(t *testing.T) 
 	}()
 
 	requireLockOrderOperationCompletes(t, fixture, done)
-	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg)
+	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg, fixture.headState.GenesisValidatorsRoot())
 	require.NoError(t, err)
 }
 
