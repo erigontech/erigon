@@ -1953,7 +1953,10 @@ func TestDiskScanRefusesBadPrivateMarker(t *testing.T) {
 	require.ErrorContains(t, err, marker)
 }
 
-const privateSegmentName = "v1.1-000020-000030-beaconblocks.seg"
+const (
+	privateSegmentName = "v1.1-000020-000030-beaconblocks.seg"
+	privateIndexName   = "v1.1-000020-000030-beaconblocks.idx"
+)
 
 func registeredNames(d *Downloader) (names []string) {
 	for _, tor := range d.torrentClient.Torrents() {
@@ -2029,7 +2032,6 @@ func TestDownloadDoesNotRegisterPublishedMetainfoOverPrivateSegment(t *testing.T
 }
 
 func TestDownloadFetchesNoIndexForHeldPrivateSegment(t *testing.T) {
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	for _, tc := range []struct{ held, complete bool }{{true, false}, {true, true}, {false, false}, {false, true}} {
 		t.Run(fmt.Sprintf("segmentHeld=%t,initialDownloadComplete=%t", tc.held, tc.complete), func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -2037,12 +2039,12 @@ func TestDownloadFetchesNoIndexForHeldPrivateSegment(t *testing.T) {
 			want := []string(nil)
 			if !tc.held {
 				require.NoError(t, dir.RemoveFile(segment))
-				want = []string{index, privateSegmentName}
+				want = []string{privateIndexName, privateSegmentName}
 			}
 			if tc.complete {
 				markInitialDownloadComplete(t, test.downloader)
 			}
-			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), snaptype.Hex2InfoHash("aa"), index))
+			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), snaptype.Hex2InfoHash("aa"), privateIndexName))
 			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), snaptype.Hex2InfoHash("bb"), privateSegmentName))
 			require.ElementsMatch(t, want, registeredNames(test.downloader))
 		})
@@ -2055,14 +2057,13 @@ func TestDownloadKeepsIncompleteTorrent(t *testing.T) {
 		marked bool
 	}{
 		{privateSegmentName, true},
-		{"v1.1-000020-000030-beaconblocks.idx", true},
+		{privateIndexName, true},
 		{privateSegmentName, false},
-		{"v1.1-000020-000030-beaconblocks.idx", false},
+		{privateIndexName, false},
 		{"v1.1-000020-000030-headers.seg", true},
 	} {
 		src := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(src, tc.name), []byte("published"), 0o600))
-		mi, _ := buildAndLoadTorrent(t, src, tc.name)
+		mi := publishedSnapshot(t, src, tc.name)
 		item := preverifiedSnapshot{Name: tc.name, InfoHash: mi.HashInfoBytes()}
 		for _, trigger := range []string{"duplicate", "scan", "seed"} {
 			t.Run(fmt.Sprintf("%s/%s/marked=%t", trigger, tc.name, tc.marked), func(t *testing.T) {
@@ -2105,10 +2106,9 @@ func TestDownloadKeepsIncompleteTorrent(t *testing.T) {
 }
 
 func TestDownloadSkipsCoveredPrivateRange(t *testing.T) {
-	for _, name := range []string{privateSegmentName, "v1.1-000020-000030-beaconblocks.idx"} {
+	for _, name := range []string{privateSegmentName, privateIndexName} {
 		src := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(src, name), []byte("published"), 0o600))
-		mi, _ := buildAndLoadTorrent(t, src, name)
+		mi := publishedSnapshot(t, src, name)
 		for _, tc := range []struct {
 			segment string
 			held    bool
@@ -2526,7 +2526,6 @@ func TestWebseedMetainfoDoesNotOpenPrivateData(t *testing.T) {
 }
 
 func TestDownloadCompletesInterruptedPrivatePair(t *testing.T) {
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -2534,7 +2533,7 @@ func TestDownloadCompletesInterruptedPrivatePair(t *testing.T) {
 			require.NoError(t, dir.RemoveFile(segment))
 			src := t.TempDir()
 			var items []preverifiedSnapshot
-			for _, name := range []string{index, privateSegmentName} {
+			for _, name := range []string{privateIndexName, privateSegmentName} {
 				require.NoError(t, os.WriteFile(filepath.Join(src, name), []byte("published "+name), 0o600))
 				mi, _ := buildAndLoadTorrent(t, src, name)
 				items = append(items, preverifiedSnapshot{Name: name, InfoHash: mi.HashInfoBytes()})
@@ -2558,30 +2557,29 @@ func TestDownloadCompletesInterruptedPrivatePair(t *testing.T) {
 			}
 
 			require.NoError(t, d.DownloadSnapshots(ctx, items, "test"))
-			require.FileExists(t, filepath.Join(test.dirs.Snap, index))
+			require.FileExists(t, filepath.Join(test.dirs.Snap, privateIndexName))
 			require.FileExists(t, segment)
 		})
 	}
 }
 
 func TestDownloadHashesOrphanPrivateIndex(t *testing.T) {
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	for _, onDisk := range []string{"published", "stale", "none"} {
 		t.Run("metainfo="+onDisk, func(t *testing.T) {
 			test := newDownloaderTest(t)
 			writeMarker(t, test.dirs.Snap)
 			src := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(src, index), []byte("published index"), 0o600))
-			mi, _ := buildAndLoadTorrent(t, src, index)
-			local := filepath.Join(test.dirs.Snap, index)
+			require.NoError(t, os.WriteFile(filepath.Join(src, privateIndexName), []byte("published index"), 0o600))
+			mi, _ := buildAndLoadTorrent(t, src, privateIndexName)
+			local := filepath.Join(test.dirs.Snap, privateIndexName)
 			switch onDisk {
 			case "published":
-				published, err := os.ReadFile(filepath.Join(src, index+".torrent"))
+				published, err := os.ReadFile(filepath.Join(src, privateIndexName+".torrent"))
 				require.NoError(t, err)
 				require.NoError(t, os.WriteFile(local+".torrent", published, 0o600))
 			case "stale":
 				require.NoError(t, os.WriteFile(local, []byte("old"), 0o600))
-				_, err := BuildTorrentIfNeed(t.Context(), index, test.dirs.Snap, test.downloader.torrentFS)
+				_, err := BuildTorrentIfNeed(t.Context(), privateIndexName, test.dirs.Snap, test.downloader.torrentFS)
 				require.NoError(t, err)
 				markInitialDownloadComplete(t, test.downloader)
 			case "none":
@@ -2594,7 +2592,7 @@ func TestDownloadHashesOrphanPrivateIndex(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: index, InfoHash: mi.HashInfoBytes()}}, "test"))
+			require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: privateIndexName, InfoHash: mi.HashInfoBytes()}}, "test"))
 
 			data, err := os.ReadFile(local)
 			require.NoError(t, err)
@@ -2610,8 +2608,8 @@ func TestDownloadKeepsPrivateIndexByRange(t *testing.T) {
 	}{
 		{"majorOnly", "v1-000020-000030-beaconblocks.idx", privateSegmentName, true},
 		{"incomplete", "v1-000020-000030-beaconblocks.idx", privateSegmentName, false},
-		{"nineDigits", "v1.1-000020-000030-beaconblocks.idx", "v1.1-000020000-000030000-beaconblocks.seg", false},
-		{"mixedCase", "v1.1-000020-000030-beaconblocks.idx", "v1.1-000020-000030-BeaconBlocks.seg", true},
+		{"nineDigits", privateIndexName, "v1.1-000020000-000030000-beaconblocks.seg", false},
+		{"mixedCase", privateIndexName, "v1.1-000020-000030-BeaconBlocks.seg", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -2659,7 +2657,7 @@ func TestDownloadRejectsPrivateSegmentDirectory(t *testing.T) {
 }
 
 func TestPrivateSegmentListingError(t *testing.T) {
-	const index = "missing/v1.1-000020-000030-beaconblocks.idx"
+	const index = "missing/" + privateIndexName
 	t.Run("download", func(t *testing.T) {
 		test := newDownloaderTest(t)
 		writeMarker(t, test.dirs.Snap)
@@ -2680,7 +2678,6 @@ func TestPrivateSegmentListingError(t *testing.T) {
 }
 
 func TestDownloadKeepsOlderPrivatePair(t *testing.T) {
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	older := strings.Replace(privateSegmentName, "v1.1-", "v1.0-", 1)
 	for _, complete := range []bool{false, true} {
 		t.Run(fmt.Sprintf("initialDownloadComplete=%t", complete), func(t *testing.T) {
@@ -2688,12 +2685,12 @@ func TestDownloadKeepsOlderPrivatePair(t *testing.T) {
 			writeMarker(t, test.dirs.Snap)
 			src := t.TempDir()
 			var items []preverifiedSnapshot
-			for _, name := range []string{index, privateSegmentName} {
+			for _, name := range []string{privateIndexName, privateSegmentName} {
 				require.NoError(t, os.WriteFile(filepath.Join(src, name), []byte("published "+name), 0o600))
 				mi, _ := buildAndLoadTorrent(t, src, name)
 				items = append(items, preverifiedSnapshot{Name: name, InfoHash: mi.HashInfoBytes()})
 			}
-			private := map[string]string{older: "PRIVATE SEGMENT", index: "PRIVATE INDEX!!"}
+			private := map[string]string{older: "PRIVATE SEGMENT", privateIndexName: "PRIVATE INDEX!!"}
 			for name, data := range private {
 				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), []byte(data), 0o600))
 			}
@@ -2726,7 +2723,6 @@ func TestDownloadKeepsOlderPrivatePair(t *testing.T) {
 }
 
 func TestWebseedMetainfoAddsNoIndexToHeldPrivateSegment(t *testing.T) {
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	for _, tc := range []struct {
 		name  string
 		held  bool
@@ -2735,7 +2731,7 @@ func TestWebseedMetainfoAddsNoIndexToHeldPrivateSegment(t *testing.T) {
 		{name: "backup", held: true},
 		{name: "backup", held: true, older: true},
 		{name: "v1.1-000100-000110-beaconblocks.seg", held: true},
-		{name: index},
+		{name: privateIndexName},
 	} {
 		t.Run(fmt.Sprintf("name=%s,segmentHeld=%t,older=%t", tc.name, tc.held, tc.older), func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -2747,11 +2743,11 @@ func TestWebseedMetainfoAddsNoIndexToHeldPrivateSegment(t *testing.T) {
 				require.NoError(t, os.Rename(segment, strings.Replace(segment, "v1.1-", "v1.0-", 1)))
 			}
 			src := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(src, index), []byte("published index"), 0o600))
-			_, err := BuildTorrentIfNeed(t.Context(), index, src, NewAtomicTorrentFS(src))
+			require.NoError(t, os.WriteFile(filepath.Join(src, privateIndexName), []byte("published index"), 0o600))
+			_, err := BuildTorrentIfNeed(t.Context(), privateIndexName, src, NewAtomicTorrentFS(src))
 			require.NoError(t, err)
 			published := filepath.Join(src, tc.name+".torrent")
-			require.NoError(t, os.Rename(filepath.Join(src, index+".torrent"), published))
+			require.NoError(t, os.Rename(filepath.Join(src, privateIndexName+".torrent"), published))
 			mi, err := metainfo.LoadFromFile(published)
 			require.NoError(t, err)
 			webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
@@ -2764,11 +2760,11 @@ func TestWebseedMetainfoAddsNoIndexToHeldPrivateSegment(t *testing.T) {
 
 			if !tc.held {
 				require.NoError(t, err)
-				require.FileExists(t, filepath.Join(test.dirs.Snap, index))
+				require.FileExists(t, filepath.Join(test.dirs.Snap, privateIndexName))
 				return
 			}
-			assert.NoFileExists(t, filepath.Join(test.dirs.Snap, index))
-			assert.NoFileExists(t, filepath.Join(test.dirs.Snap, index+".part"))
+			assert.NoFileExists(t, filepath.Join(test.dirs.Snap, privateIndexName))
+			assert.NoFileExists(t, filepath.Join(test.dirs.Snap, privateIndexName+".part"))
 			require.ErrorContains(t, err, "refusing to open private Caplin file")
 			require.Empty(t, test.downloader.torrentClient.Torrents())
 		})
@@ -2779,10 +2775,9 @@ func TestDownloadKeepsPublishedPairWithLateIndexMetainfo(t *testing.T) {
 	test := newDownloaderTest(t)
 	segment := writeSegment(t, test, true)
 	require.NoError(t, dir.RemoveFile(segment))
-	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
 	src := t.TempDir()
 	var items []preverifiedSnapshot
-	for _, name := range []string{index, privateSegmentName} {
+	for _, name := range []string{privateIndexName, privateSegmentName} {
 		require.NoError(t, os.WriteFile(filepath.Join(src, name), []byte("published "+name), 0o600))
 		mi, _ := buildAndLoadTorrent(t, src, name)
 		items = append(items, preverifiedSnapshot{Name: name, InfoHash: mi.HashInfoBytes()})
@@ -2790,7 +2785,7 @@ func TestDownloadKeepsPublishedPairWithLateIndexMetainfo(t *testing.T) {
 	var fetches atomic.Int32
 	files := http.FileServer(http.Dir(src))
 	webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/"+index+".torrent" {
+		if r.URL.Path == "/"+privateIndexName+".torrent" {
 			if fetches.Add(1) == 1 {
 				http.NotFound(w, r)
 				return
@@ -2809,7 +2804,7 @@ func TestDownloadKeepsPublishedPairWithLateIndexMetainfo(t *testing.T) {
 	defer cancel()
 	require.NoError(t, test.downloader.DownloadSnapshots(ctx, items, "test"))
 
-	require.FileExists(t, filepath.Join(test.dirs.Snap, index))
+	require.FileExists(t, filepath.Join(test.dirs.Snap, privateIndexName))
 	require.FileExists(t, segment)
 }
 
@@ -2819,17 +2814,16 @@ func TestWebseedMetainfoKeepsPrivateIndexWrittenAfterRequest(t *testing.T) {
 			test := newDownloaderTest(t)
 			segment := writeSegment(t, test, true)
 			require.NoError(t, dir.RemoveFile(segment))
-			index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
-			written := []string{filepath.Join(test.dirs.Snap, index)}
+			written := []string{filepath.Join(test.dirs.Snap, privateIndexName)}
 			if withSegment {
 				written = append(written, segment)
 			}
 			src := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(src, index), []byte("published index"), 0o600))
-			mi, _ := buildAndLoadTorrent(t, src, index)
+			require.NoError(t, os.WriteFile(filepath.Join(src, privateIndexName), []byte("published index"), 0o600))
+			mi, _ := buildAndLoadTorrent(t, src, privateIndexName)
 			files := http.FileServer(http.Dir(src))
 			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/"+index+".torrent" {
+				if r.URL.Path == "/"+privateIndexName+".torrent" {
 					for _, p := range written {
 						assert.NoError(t, os.WriteFile(p, []byte("PRIVATE INDEX!!"), 0o600))
 					}
@@ -2841,10 +2835,10 @@ func TestWebseedMetainfoKeepsPrivateIndexWrittenAfterRequest(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: index, InfoHash: mi.HashInfoBytes()}}, "test")
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: privateIndexName, InfoHash: mi.HashInfoBytes()}}, "test")
 
 			require.ErrorContains(t, err, "refusing to open private Caplin file")
-			data, err := os.ReadFile(filepath.Join(test.dirs.Snap, index))
+			data, err := os.ReadFile(filepath.Join(test.dirs.Snap, privateIndexName))
 			require.NoError(t, err)
 			require.Equal(t, "PRIVATE INDEX!!", string(data))
 		})
@@ -3008,6 +3002,27 @@ func TestDownloadBatchAcceptsDroppedCompleteTorrent(t *testing.T) {
 	}
 }
 
+func holdSnapshotData(t *testing.T, test *downloaderTest, src, name string) <-chan struct{} {
+	t.Helper()
+	started := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(started) })
+	files := http.FileServer(http.Dir(src))
+	webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+name {
+			signal()
+			select {
+			case <-r.Context().Done():
+			case <-t.Context().Done():
+			}
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	t.Cleanup(webseed.Close)
+	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+	return started
+}
+
 func TestPrivateSegmentDropsCancelledDownload(t *testing.T) {
 	src := t.TempDir()
 	mi := publishedSnapshot(t, src, privateSegmentName)
@@ -3015,22 +3030,7 @@ func TestPrivateSegmentDropsCancelledDownload(t *testing.T) {
 		t.Run(trigger, func(t *testing.T) {
 			test := newDownloaderTest(t)
 			writeMarker(t, test.dirs.Snap)
-			started := make(chan struct{})
-			signal := sync.OnceFunc(func() { close(started) })
-			files := http.FileServer(http.Dir(src))
-			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/"+privateSegmentName {
-					signal()
-					select {
-					case <-r.Context().Done():
-					case <-t.Context().Done():
-					}
-					return
-				}
-				files.ServeHTTP(w, r)
-			}))
-			t.Cleanup(webseed.Close)
-			test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+			started := holdSnapshotData(t, test, src, privateSegmentName)
 
 			d := test.downloader
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -3051,6 +3051,43 @@ func TestPrivateSegmentDropsCancelledDownload(t *testing.T) {
 			data, err := os.ReadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, "local data", string(data))
+		})
+	}
+}
+
+func TestDiskScanDropsDownloadForHeldPrivateRange(t *testing.T) {
+	for _, tc := range []struct{ name, download, local string }{
+		{"index", privateIndexName, privateSegmentName},
+		{"otherVersion", privateSegmentName, "v1.0-000020-000030-beaconblocks.seg"},
+		{"widerRange", privateSegmentName, "v1.1-000000-000100-beaconblocks.seg"},
+		{"sameSegment", privateSegmentName, privateSegmentName},
+		{"sameIndex", privateIndexName, privateIndexName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			writeMarker(t, test.dirs.Snap)
+			src := t.TempDir()
+			mi := publishedSnapshot(t, src, tc.download)
+			started := holdSnapshotData(t, test, src, tc.download)
+			d := test.downloader
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			wait, err := d.testStartSingleDownload(ctx, mi.HashInfoBytes(), tc.download)
+			require.NoError(t, err)
+			defer func() {
+				cancel()
+				require.ErrorIs(t, wait(ctx), context.Canceled)
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Equal(t, []string{tc.download}, registeredNames(d))
+			require.NoError(t, os.WriteFile(d.filePathForName(tc.local), []byte("local data"), 0o600))
+			_, err = d.AddTorrentsFromDisk(ctx)
+			require.NoError(t, err)
+			require.Empty(t, registeredNames(d))
 		})
 	}
 }
