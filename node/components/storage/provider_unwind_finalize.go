@@ -92,29 +92,25 @@ func (p *Provider) FinalizeUnwind() error {
 			}
 		}
 
-		var accessorBases []string
+		// Everything the trim takes is named before any of it is unlinked, so
+		// the offer can come down for the whole lot first.
+		names := append([]string{}, staged.names...)
+		paths := append([]string{}, staged.paths...)
 		for _, path := range staged.paths {
-			_ = dir.RemoveFile(path)
-			_ = dir.RemoveFile(path + ".torrent")
-			if strings.HasSuffix(path, ".kv") {
-				accessorBases = append(accessorBases, p.removeAccessorSiblings(path)...)
+			if !strings.HasSuffix(path, ".kv") {
+				continue
+			}
+			for _, sibling := range p.accessorSiblings(path) {
+				names = append(names, filepath.Base(sibling))
+				paths = append(paths, sibling)
 			}
 		}
 
 		sweptNames := p.sweepBlockOrphansPastBlock(staged.toBlock)
 		claimed = append(claimed, sweptNames...)
+		names = append(names, sweptNames...)
 
-		deleteNames := staged.names
-		if len(sweptNames) > 0 || len(accessorBases) > 0 {
-			deleteNames = append([]string{}, staged.names...)
-			deleteNames = append(deleteNames, sweptNames...)
-			deleteNames = append(deleteNames, accessorBases...)
-		}
-		if p.downloaderClient != nil {
-			if err := p.downloaderClient.Delete(context.Background(), deleteNames); err != nil && p.logger != nil {
-				p.logger.Warn("[storage] Provider.FinalizeUnwind: downloaderClient.Delete failed (continuing)", "err", err, "files", len(deleteNames))
-			}
-		}
+		p.reclaim(names, paths)
 
 		if p.republishChainToml != nil {
 			if err := p.republishChainToml(); err != nil && p.logger != nil {
@@ -684,15 +680,10 @@ func (p *Provider) sweepBlockOrphansPastBlock(toBlock uint64) []string {
 	return removedPrimaries
 }
 
-// removeAccessorSiblings unlinks every accessor file (.bt / .kvi /
-// .kvei) sharing the trimmed .kv's domain + step-range, plus any
-// .torrent sidecars carrying that accessor's hash. Symmetric to
-// renameAccessorsToOld but for the staged-trim path where the file is
-// gone for good (no regen-in-place, no need for the .old dance).
-// Returns the basenames of every accessor removed so the caller can
-// pass them to downloaderClient.Delete alongside the .kv basename —
-// otherwise the downloader keeps policing the retired torrents.
-func (p *Provider) removeAccessorSiblings(kvPath string) []string {
+// accessorSiblings names the accessor files (.bt / .kvi / .kvei) built from
+// this .kv, without touching them. Discovery is separate from removal so a
+// reclaim can take the offer down for every name before any of the bytes go.
+func (p *Provider) accessorSiblings(kvPath string) []string {
 	kvBase := filepath.Base(kvPath)
 	_, after, ok := strings.Cut(kvBase, "-")
 	if !ok {
@@ -703,22 +694,35 @@ func (p *Provider) removeAccessorSiblings(kvPath string) []string {
 		return nil
 	}
 	kvDir := filepath.Dir(kvPath)
-	var removedBases []string
+	var paths []string
 	for _, ext := range []string{".bt", ".kvi", ".kvei"} {
 		matches, err := filepath.Glob(filepath.Join(kvDir, "v*-"+suffix+ext))
 		if err != nil {
 			continue
 		}
-		for _, m := range matches {
-			if err := dir.RemoveFile(m); err != nil && !os.IsNotExist(err) && p.logger != nil {
-				p.logger.Warn("[storage] Provider.FinalizeUnwind: remove accessor sibling failed (continuing)", "err", err, "path", m)
-				continue
-			}
-			_ = dir.RemoveFile(m + ".torrent")
-			removedBases = append(removedBases, filepath.Base(m))
+		paths = append(paths, matches...)
+	}
+	return paths
+}
+
+// reclaim gives a set of names back. The offer comes down first — the seed and
+// the inventory entry — and only then do the bytes go. The other order leaves a
+// window in which a peer is pointed at a file that is already gone, and since
+// reclaiming interleaves with a peer's read, that window is one a peer can land
+// in: it is as long as the gap between the two steps.
+func (p *Provider) reclaim(names []string, paths []string) {
+	if len(names) > 0 && p.downloaderClient != nil {
+		if err := p.downloaderClient.Delete(context.Background(), names); err != nil && p.logger != nil {
+			p.logger.Warn("[storage] Provider.FinalizeUnwind: downloader delete failed (continuing)", "err", err)
 		}
 	}
-	return removedBases
+	for _, path := range paths {
+		if err := dir.RemoveFile(path); err != nil && !os.IsNotExist(err) && p.logger != nil {
+			p.logger.Warn("[storage] Provider.FinalizeUnwind: remove failed (continuing)", "err", err, "path", path)
+			continue
+		}
+		_ = dir.RemoveFile(path + ".torrent")
+	}
 }
 
 // renameHistoryAccessorsToOld is renameAccessorsToOld for .v/.ef

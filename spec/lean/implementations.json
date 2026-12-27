@@ -1804,7 +1804,17 @@
       "Lookup.writing_stops_before_the_files_go",
       "Ownership.a_stranded_claim_belongs_to_nobody"
     ],
-    "hash": "b7c063f25510dd04",
+    "hash": "058bc7f5b605a1ab",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_finalize.go",
+    "decl": "Provider.reclaim",
+    "rules": [
+      "Reclamation.release_before_withdraw_breaks_honesty",
+      "Reclamation.withdraw_then_release_stays_honest"
+    ],
+    "hash": "5616f802857f4c6f",
     "evidence": "exercised"
   },
   {

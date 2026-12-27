@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -478,4 +479,51 @@ func TestProvider_FinalizeUnwind_RetractsAClaimWhoseFileWasAlreadyGone(t *testin
 
 	require.False(t, inv.IsProducing(name),
 		"a removal whose file is already gone still owes its claim a retraction")
+}
+
+// orderObservingDownloaderClient records whether the file it watches was still
+// on disk when the downloader was told to drop it.
+type orderObservingDownloaderClient struct {
+	recordingDownloaderClient
+	watch     string
+	called    bool
+	bytesWere bool
+}
+
+func (c *orderObservingDownloaderClient) Delete(ctx context.Context, paths []string) error {
+	c.called = true
+	if _, err := os.Stat(c.watch); err == nil {
+		c.bytesWere = true
+	}
+	return c.recordingDownloaderClient.Delete(ctx, paths)
+}
+
+// Reduce the offer, then delete. The other order leaves a window in which a
+// peer is pointed at bytes that are gone, which is the publishing rule — a
+// visible file is a verified file — read backwards.
+func TestProvider_FinalizeUnwind_WithdrawsTheOfferBeforeTheBytes(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	inv := snapshot.NewInventory()
+
+	const name = "v2.0-accounts.411-412.kv"
+	path := filepath.Join(tmpDir, name)
+	require.NoError(t, os.WriteFile(path, []byte("test contents"), 0o600))
+	require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+		Name:     name,
+		Domain:   snapshot.Domain("accounts"),
+		FromStep: 411,
+		ToStep:   412,
+		Local:    true,
+	}))
+
+	dl := &orderObservingDownloaderClient{watch: path}
+	p := &Provider{snapDir: tmpDir, Inventory: inv, downloaderClient: dl}
+	p.pendingTrim = &pendingTrimState{names: []string{name}, paths: []string{path}}
+
+	require.NoError(t, p.FinalizeUnwind())
+
+	require.True(t, dl.called, "the downloader is told at all")
+	require.True(t, dl.bytesWere,
+		"the offer comes down while the bytes are still there to serve, not after")
 }

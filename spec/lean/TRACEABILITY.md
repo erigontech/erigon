@@ -692,6 +692,7 @@ no unwind beyond the data in the snapshots.
 
 | Rule | Design | Go | Production entry | Level |
 |---|---|---|---|---|
+| `Reclamation.withdraw_then_release_stays_honest`, `Reclamation.release_before_withdraw_breaks_honesty` | `RETENTION.md` § Reclamation is node-local | `node/components/storage/provider_unwind_finalize.go` `Provider.reclaim` | `FinalizeUnwind` ← unwind commit | **full** |
 | `Reclamation.Reclaim`, `Reclamation.soundFor`, `Reclamation.a_sound_policy_leaves_the_read_listing_alone` | `RETENTION.md` § Reclamation is node-local | `node/components/storage/block_triple_sweep.go` `sweepIncompleteBlockTriples` | `Provider.Initialize` ← storage component at bootstrap | **partial** |
 
 The boot sweep was the fourth implementation of what a node keeps, and the one

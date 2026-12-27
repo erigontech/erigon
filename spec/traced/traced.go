@@ -3676,11 +3676,11 @@ var StorageProviderWithdrawNamespaces = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage.Provider.FinalizeUnwind].
 //
-// Code hash b7c063f25510dd04; a test runs it.
+// Code hash 058bc7f5b605a1ab; a test runs it.
 var StorageProviderFinalizeUnwind = Translation{
 	File:     "node/components/storage/provider_unwind_finalize.go",
 	Decl:     "Provider.FinalizeUnwind",
-	Hash:     "b7c063f25510dd04",
+	Hash:     "058bc7f5b605a1ab",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,
@@ -3690,6 +3690,25 @@ var StorageProviderFinalizeUnwind = Translation{
 		Lookup_the_refusal_is_recorded_before_the_offer_comes_off,
 		Lookup_writing_stops_before_the_files_go,
 		Ownership_a_stranded_claim_belongs_to_nobody,
+	},
+}
+
+// StorageProviderReclaim is the recorded translation of 2 rules into
+// node/components/storage/provider_unwind_finalize.go, Provider.reclaim.
+//
+// Rules carried:
+//   - Reclamation.release_before_withdraw_breaks_honesty, in spec/lean/Archival/Reclamation.lean
+//   - Reclamation.withdraw_then_release_stays_honest, in spec/lean/Archival/Reclamation.lean
+//
+// Code hash 5616f802857f4c6f; a test runs it.
+var StorageProviderReclaim = Translation{
+	File:     "node/components/storage/provider_unwind_finalize.go",
+	Decl:     "Provider.reclaim",
+	Hash:     "5616f802857f4c6f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Reclamation_release_before_withdraw_breaks_honesty,
+		Reclamation_withdraw_then_release_stays_honest,
 	},
 }
 
