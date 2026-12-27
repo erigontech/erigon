@@ -1550,7 +1550,9 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			slots.Append(frame, frameSender[:], true)
 			slots.Append(setCode, sender[:], true)
 			// A separate input with the same signed body must supply its own sidecar.
-			slots.Append(encodeRemoteTxn(t, &TxnSlot{Txn: frame.Txn}), frameSender[:], true)
+			bodyOnly := encodeRemoteTxn(t, &TxnSlot{Txn: frame.Txn})
+			bodyOnly.IDHash = frame.IDHash
+			slots.Append(bodyOnly, frameSender[:], true)
 
 			// SetCode becomes eligible after the precheck and forces a second admission pass.
 			pool.blockGasLimit.Store(setCode.GetGas() - 1)

@@ -302,7 +302,7 @@ func TestFramePoolKeepsAStoredRowItCannotRestore(t *testing.T) {
 
 // Both variants pass the first duplicate check before either is pooled.
 func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
-	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	ctx, pool, sender, simulations := framePoolVariantEnv(t)
 	simulate := pool.ethBackend.(*frameValidationFuncBackend).validate
 	variantReason := make(chan txpoolcfg.DiscardReason, 1)
 	variant := framePoolVariant(t, sender, otherValidFrameProof)
@@ -325,4 +325,18 @@ func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
 
 	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
 	require.Equal(t, txpoolcfg.DuplicateHash, <-variantReason)
+	require.Equal(t, 1, *simulations)
+	require.Empty(t, pool.frameAdmissions)
+}
+
+func TestFramePoolDropsAVariantInTheSameBatch(t *testing.T) {
+	ctx, pool, sender, simulations := framePoolVariantEnv(t)
+	var txns TxnSlots
+	txns.Append(framePoolVariant(t, sender, validFrameProof), sender[:], true)
+	txns.Append(framePoolVariant(t, sender, otherValidFrameProof), sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.DuplicateHash}, reasons)
+	require.Equal(t, 1, *simulations)
+	require.Empty(t, pool.frameAdmissions)
 }
