@@ -342,6 +342,7 @@ func TestPrunedBlockAfterVerifiedFinalizedBlockIsOptimistic(t *testing.T) {
 	writeBlockSlots(t, store, map[common.Hash]uint64{roots[3]: blocks[3].Block.Slot, roots[4]: blocks[4].Block.Slot})
 	store.OnHeadPayloadValidated(roots[3], blocks[3].Block.Body.ExecutionPayload.BlockHash)
 	finalizeAndPrune(t, store, roots[3], roots[39])
+	require.NoError(t, store.forkGraph.Prune(blocks[5].Block.Slot))
 	_, retained := store.forkGraph.GetHeader(roots[4])
 	require.False(t, retained)
 
