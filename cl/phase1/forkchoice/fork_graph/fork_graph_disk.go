@@ -764,8 +764,6 @@ type badBlock struct {
 	payloadInvalidated bool
 }
 
-// slotUnknown marks a bad block with no header to take a slot from, so no prune
-// drops it; MarkHeaderAsInvalid records the header's slot when there is one.
 const slotUnknown = math.MaxUint64
 
 func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
