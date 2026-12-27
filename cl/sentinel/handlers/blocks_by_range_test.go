@@ -359,7 +359,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		blockSlots      []uint64
-		genesisIndexed  bool
+		anchorIndexed   bool
 		anchorSlot      uint64
 		headChainSlots  []uint64
 		missingBodies   []uint64
@@ -389,13 +389,13 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "no body for the first block", blockSlots: slots, missingBodies: []uint64{100, 101}, start: 100, count: 5, wantUnavailable: true},
 		{name: "no body after the first block", blockSlots: slots, missingBodies: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
 		{name: "block at slot 1", blockSlots: []uint64{1, 3}, start: 0, count: 5, want: []uint64{1, 3}},
-		{name: "empty slot 1 from genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
-		{name: "empty slot 1 after genesis", genesisIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
-		{name: "no block before the first one", genesisIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
-		{name: "no block before the first one from genesis", genesisIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
-		{name: "empty slot after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
-		{name: "empty range after an anchor that is not indexed", anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 1},
-		{name: "range crosses an anchor that is not held", anchorSlot: 64, blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
+		{name: "empty slot 1 from genesis", anchorIndexed: true, blockSlots: []uint64{2}, start: 0, count: 5, want: []uint64{2}},
+		{name: "empty slot 1 after genesis", anchorIndexed: true, blockSlots: []uint64{2}, start: 1, count: 5, want: []uint64{2}},
+		{name: "no block before the first one", anchorIndexed: true, blockSlots: []uint64{4}, start: 1, count: 3},
+		{name: "no block before the first one from genesis", anchorIndexed: true, blockSlots: []uint64{4}, start: 0, count: 4},
+		{name: "empty slot after an anchor", anchorIndexed: true, anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 2, want: []uint64{66}},
+		{name: "empty range after an anchor", anchorIndexed: true, anchorSlot: 64, blockSlots: []uint64{66}, start: 65, count: 1},
+		{name: "range crosses an anchor that is not held", anchorIndexed: true, anchorSlot: 64, blockSlots: []uint64{66}, start: 63, count: 4, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
 		{name: "after a genesis head", headChainSlots: []uint64{0}, start: 1, count: 5},
@@ -404,12 +404,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			_, db := setupStore(t)
 			store := tests.NewMockBlockReader()
 			roots := writeLinkedBlocks(t, store, db, tc.blockSlots...)
-			if tc.genesisIndexed {
+			if tc.anchorIndexed {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					if err := beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, 0); err != nil {
-						return err
-					}
-					return beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{0x99})
+					return beacon_indicies.WriteHeaderSlot(tx, common.Hash{0x99}, tc.anchorSlot)
 				}))
 			}
 			forkChoice := mock_services.NewForkChoiceStorageMock(t)
@@ -435,12 +432,6 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 					}
 				}
 				return ancestor
-			}
-			if tc.anchorSlot != 0 {
-				forkChoice.Headers[common.Hash{0x99}] = &cltypes.BeaconBlockHeader{Slot: tc.anchorSlot}
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.MarkRootCanonical(tx, tc.anchorSlot, common.Hash{0x99})
-				}))
 			}
 			for _, slot := range tc.missingBodies {
 				delete(store.U, slot)
