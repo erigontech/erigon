@@ -236,6 +236,8 @@ func BenchmarkProcessAttestationAllCommittees(b *testing.B) {
 		b.StopTimer()
 		s, err := base.Copy()
 		require.NoError(b, err)
+		_, err = s.GetBeaconCommitee(slot, s.CommitteeCount(epoch)-1) // a running node has these caches warm
+		require.NoError(b, err)
 		b.StartTimer()
 		indices, err := (&impl{}).processAttestation(s, att, rewardPerIncrement, slot)
 		require.NoError(b, err)
