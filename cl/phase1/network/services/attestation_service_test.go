@@ -550,14 +550,16 @@ func (t *attestationTestSuite) TestElectraAttestationUsesTargetShuffling() {
 
 type attestedRootRecorder struct {
 	*mock_services.ForkChoiceStorageMock
-	mu    sync.Mutex
-	roots []common.Hash
+	mu     sync.Mutex
+	roots  []common.Hash
+	voters []uint64
 }
 
-func (f *attestedRootRecorder) ProcessAttestingIndicies(att *solid.Attestation, _ []uint64) {
+func (f *attestedRootRecorder) ProcessAttestingIndicies(att *solid.Attestation, indices []uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.roots = append(f.roots, att.Data.BeaconBlockRoot)
+	f.voters = append(f.voters, indices...)
 }
 
 func (f *attestedRootRecorder) recorded() []common.Hash {

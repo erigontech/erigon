@@ -137,6 +137,16 @@ func (f *pqGossipFixture) attestationService(t *testing.T) (AttestationService, 
 		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false), pqPool
 }
 
+type claimingSyncedData struct {
+	synced_data.SyncedData
+	claim func()
+}
+
+func (s claimingSyncedData) ViewHeadStateForEpoch(epoch uint64, fn synced_data.ViewHeadStateWithIdentityFn) error {
+	s.claim()
+	return s.SyncedData.ViewHeadStateForEpoch(epoch, fn)
+}
+
 func TestAttestationServicePQ(t *testing.T) {
 	f := newPQGossipFixture(t)
 	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
@@ -148,19 +158,62 @@ func TestAttestationServicePQ(t *testing.T) {
 		return &AttestationForGossip{SingleAttestation: single, ImmediateProcess: true}
 	}
 
+	recordingService := func(t *testing.T) (*attestationService, *pool.PQAttestationPool, *attestedRootRecorder) {
+		t.Helper()
+		created, pqPool := f.attestationService(t)
+		service := created.(*attestationService)
+		votes := &attestedRootRecorder{ForkChoiceStorageMock: f.fc}
+		service.forkchoiceStore = votes
+		return service, pqPool, votes
+	}
+
 	t.Run("valid signature", func(t *testing.T) {
-		service, pqPool := f.attestationService(t)
+		service, pqPool, votes := recordingService(t)
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, attester, message))
 		require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
+		require.Equal(t, []common.Hash{f.data.BeaconBlockRoot}, votes.recorded())
+		require.Equal(t, []uint64{attester}, votes.voters)
 	})
 	t.Run("signature of another validator", func(t *testing.T) {
-		service, _ := f.attestationService(t)
+		service, _, votes := recordingService(t)
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, f.committee[0], message))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), pq.ErrInvalidSignature)
+		require.Empty(t, votes.recorded())
+	})
+	for _, tc := range []struct {
+		name      string
+		blockSlot uint64
+		voters    []uint64
+	}{
+		{"block of the slot of the vote counts", f.data.Slot, []uint64{attester}},
+		{"block newer than the vote does not count", f.data.Slot + 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := f.fc.Headers[f.data.BeaconBlockRoot]
+			t.Cleanup(func() { f.fc.Headers[f.data.BeaconBlockRoot] = header })
+			f.fc.Headers[f.data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: tc.blockSlot}
+			service, pqPool, votes := recordingService(t)
+			zero := uint64(0)
+			att := newAttestation(f.sign(t, attester, message))
+			require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
+			require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
+			require.Equal(t, tc.voters, votes.voters)
+		})
+	}
+	t.Run("vote that loses the claim does not count", func(t *testing.T) {
+		service, pqPool, votes := recordingService(t)
+		service.syncedDataManager = claimingSyncedData{SyncedData: f.syncedData, claim: func() {
+			service.validatorVotes.claim(attester, f.data.Target.Epoch)
+		}}
+		zero := uint64(0)
+		att := newAttestation(f.sign(t, attester, message))
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrAttestationAlreadySeen)
+		require.Empty(t, pqPool.Singles())
+		require.Empty(t, votes.recorded())
 	})
 	t.Run("wrong subnet rejected at izar", func(t *testing.T) {
 		service, _ := f.attestationService(t)
