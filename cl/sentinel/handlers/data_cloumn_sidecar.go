@@ -92,6 +92,10 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 	defer cancel()
 
 	curSlot := c.ethClock.GetCurrentSlot()
+	if startSlot > curSlot {
+		return nil
+	}
+
 	tx, err := c.indiciesDB.BeginRo(requestCtx)
 	if err != nil {
 		return err
