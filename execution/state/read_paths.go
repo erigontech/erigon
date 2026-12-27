@@ -478,6 +478,9 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		// The predecessor write is in flight (Estimate): record the dependency verdict
 		// and fall back to the in-flight value.
 		s.recordDep(res.DepIdx())
+		if ProbeDepKeys && s.depKey == "" {
+			s.depKey = fmt.Sprintf("%x:%s", addr.Value(), AccountKey{path, key})
+		}
 		hdr.Source = MapRead
 		s.reads.SetHeader(addr, path, key, hdr)
 		r.outcome = outcomeMapDone
@@ -1590,6 +1593,10 @@ func (ts *TransactionState) ReadStamp() (ReadStamp, bool) {
 // recordDep records that this run read through tx dep's unfinished or vanished write: its result is void, so
 // its run is cancelled: a call made after that fails, and each frame stops at its next jump. Writes made before a
 // frame stops are thrown away with the run.
+var ProbeDepKeys = dbg.EnvBool("PROBE_DEP_KEYS", false)
+
+func (ts *TransactionState) DepKey() string { return ts.depKey }
+
 func (ts *TransactionState) recordDep(dep int) {
 	ts.dep = max(ts.dep, dep)
 	if ts.HadInvalidRead() && ts.cancel != nil {

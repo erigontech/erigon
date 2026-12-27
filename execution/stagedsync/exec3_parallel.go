@@ -2491,6 +2491,7 @@ type blockExecutor struct {
 	earlyHeavyCnt  int
 	crit           map[int]*critStat
 	rr             map[string]*rrStat
+	rrKey          map[string]*rrStat
 	rrReason       [8]int
 
 	// coinbase is the block's fee recipient, cached from the first tx result so
@@ -3767,6 +3768,21 @@ func (be *blockExecutor) toOf(taskIdx int) string {
 	return "create"
 }
 
+func (be *blockExecutor) noteRerunKey(k string, d time.Duration) {
+	be.critMu.Lock()
+	if be.rrKey == nil {
+		be.rrKey = map[string]*rrStat{}
+	}
+	st := be.rrKey[k]
+	if st == nil {
+		st = &rrStat{}
+		be.rrKey[k] = st
+	}
+	st.n++
+	st.ns += d.Nanoseconds()
+	be.critMu.Unlock()
+}
+
 // noteRerun attributes a void run of task reader to the writer task that voided it.
 func (be *blockExecutor) noteRerun(reason int, reader, writer int, d time.Duration) {
 	k := "w:" + be.toOf(writer) + ">r:" + be.toOf(reader)
@@ -3824,6 +3840,13 @@ func (be *blockExecutor) logCrit(logger log.Logger, blockNum uint64) {
 		}
 		fmt.Fprintf(&sb, "%s=%d/%s,", k, be.rr[k].n, ms(be.rr[k].ns))
 	}
+	var kb strings.Builder
+	for k, st := range be.rrKey {
+		fmt.Fprintf(&kb, "%s=%d/%s,", k, st.n, ms(st.ns))
+	}
+	if kb.Len() > 0 {
+		logger.Info("[np-phase] rk", "blk", blockNum, "keys", kb.String())
+	}
 	logger.Info("[np-phase] rr", "blk", blockNum, "abort", be.rrReason[rerunAbort], "sender", be.rrReason[rerunSender], "err", be.rrReason[rerunError], "inv", be.rrReason[rerunPoolInvalid], "applyInv", be.rrReason[rerunInvalid], "top", sb.String())
-	be.crit, be.rr, be.rrReason = nil, nil, [8]int{}
+	be.crit, be.rr, be.rrKey, be.rrReason = nil, nil, nil, [8]int{}
 }

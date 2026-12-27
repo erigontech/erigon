@@ -68,7 +68,8 @@ type TxResult struct {
 	// tx must re-execute once that predecessor commits. It is a validation
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
-	Dep int
+	Dep    int
+	DepKey string
 
 	// Duration is the wall-clock time the worker spent in Execute, for the
 	// parallel executor's occupancy accounting and per-tx profiling.
@@ -607,6 +608,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// mid-execution-changed value and must re-execute once that predecessor commits
 		// — a scheduler verdict, not an execution error.
 		result.Dep = ts.DepTxIndex()
+		result.DepKey = ts.DepKey()
 	}
 
 	return &result

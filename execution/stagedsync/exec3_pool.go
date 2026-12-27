@@ -301,6 +301,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
 		p.pe.reruns[rerunAbort].Add(1)
 		if logNpPhases {
+			be.noteRerunKey("k:"+result.DepKey, result.Duration)
 			be.noteRerun(rerunAbort, tv.Index, be.taskIndexOf(result.Dep), result.Duration)
 		}
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))

@@ -190,6 +190,7 @@ type TransactionState struct {
 	codeReadCount       int64
 	version             Incarnation
 	dep                 int
+	depKey              string
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	stateReadErr        error
 
@@ -377,6 +378,7 @@ func (ts *TransactionState) Reset() {
 	ts.codeReadDuration = 0
 	ts.codeReadCount = 0
 	ts.dep = UnknownDep
+	ts.depKey = ""
 	ts.stateReadErr = nil
 }
 
@@ -3127,6 +3129,7 @@ func (ts *TransactionState) ResetIO() {
 	ts.reads = ReadSet{}
 	ts.writes.recycle()
 	ts.dep = UnknownDep
+	ts.depKey = ""
 	ts.recordAccess = false
 	ts.stateReadErr = nil
 }
