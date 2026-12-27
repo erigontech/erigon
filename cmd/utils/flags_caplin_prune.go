@@ -42,9 +42,9 @@ func caplinPruneFlagsSet(ctx *cli.Command) bool {
 }
 
 func caplinRetentionBeaconConfig(cfg *ethconfig.Config) (*clparams.BeaconChainConfig, error) {
-	if path := cfg.CaplinConfig.CustomConfigPath; path != "" {
-		beaconCfg, _, err := clparams.CustomConfig(path)
-		return &beaconCfg, err
+	if cfg.CaplinConfig.IsDevnet() {
+		beaconCfg, _, err := cfg.CaplinConfig.LoadDevnetConfig()
+		return beaconCfg, err
 	}
 	_, beaconCfg := clparams.GetConfigsByNetwork(clparams.NetworkType(cfg.NetworkID))
 	if beaconCfg.SlotsPerEpoch == 0 {
@@ -164,7 +164,7 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config)
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
-		if ctx.Bool(CaplinUseEngineApiFlag.Name) {
+		if cfg.CaplinConfig.EnableEngineAPI {
 			log.Warn(strings.Join(set, ", ") + warning + "; the --caplin.prune.* flags are ignored when engine API is enabled")
 			return
 		}
@@ -179,7 +179,11 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config)
 			warning += "; it has no new form"
 		}
 		if wouldDelete {
-			warning += ": without it, Caplin deletes expired blob folders except those kept as history"
+			if sidecars.Archive {
+				warning += ": without it, Caplin deletes blobs older than both the start slot and the serving window"
+			} else {
+				warning += ": without it, Caplin deletes expired blob folders except those kept as history"
+			}
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
 	}
@@ -195,8 +199,9 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
 	fromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
 	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
+	immediate := ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	var slots uint64
-	if !blobs && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > columnWindow) {
+	if !blobs && (immediate || columns > columnWindow) {
 		slots = max(columns, caplinSidecarWindow(beaconCfg))
 	}
 
@@ -226,7 +231,7 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
 	switch {
 	case blobs && columns > columnWindow:
 		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
-	case columns > 0 && slots > 0:
+	case slots > 0 && !immediate:
 		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
 	}
 	return message
