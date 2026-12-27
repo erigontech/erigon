@@ -3328,11 +3328,11 @@ var FlowOfferedFrom = Translation{
 // Rules carried:
 //   - Reclamation.withholding_an_undeliverable_span_restores_honouring, in spec/lean/Archival/Reclamation.lean
 //
-// Code hash 8449b7035f7e0af5; a test runs it.
+// Code hash c4326a9fd5c35c1e; a test runs it.
 var LifecycleDriverReclaimUnusableMembers = Translation{
 	File:     "node/components/storage/lifecycle/driver_orphans.go",
 	Decl:     "Driver.reclaimUnusableMembers",
-	Hash:     "8449b7035f7e0af5",
+	Hash:     "c4326a9fd5c35c1e",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Reclamation_withholding_an_undeliverable_span_restores_honouring,
