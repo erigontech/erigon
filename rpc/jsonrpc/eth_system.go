@@ -774,7 +774,7 @@ func (b *GasPriceOracleBackend) Fork(ctx context.Context) (gasprice.OracleBacken
 	if b.parentTipErr != nil {
 		return nil, nil, nil
 	}
-	// The caller already holds a read tx, and waiting for another one while holding it can deadlock.
+	// The caller already holds a read tx (see kv.WithRequestAcquire).
 	tx, err := b.db.BeginTemporalRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic
 	if err != nil {
 		log.Debug("gas price: fork tx unavailable, serving sequentially", "err", err)

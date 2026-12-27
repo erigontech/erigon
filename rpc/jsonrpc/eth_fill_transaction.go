@@ -50,23 +50,19 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 		return nil, errors.New("maxFeePerBlobGas, if specified, must be non-zero")
 	}
 
-	if args.Nonce == nil {
-		var nonce uint64
-		if args.From != nil {
-			pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
-			count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
-			if err != nil {
-				return nil, err
-			}
-			nonce = uint64(*count)
+	if args.Nonce == nil && args.From != nil {
+		pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+		count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
+		if err != nil {
+			return nil, err
 		}
-		args.Nonce = (*hexutil.Uint64)(&nonce)
+		args.Nonce = count
 	}
 
 	// The pinned view keeps the current header and the gas-oracle fee defaults
 	// on one head (including the in-flight overlay block). The nonce and
-	// gas-estimate sub-calls open their own txs, before and after this one: a
-	// request that waits for a tx while it holds another can deadlock.
+	// gas-estimate sub-calls open their own txs, before and after this one
+	// (see kv.WithRequestAcquire).
 	overlayTx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err

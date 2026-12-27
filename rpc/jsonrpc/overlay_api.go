@@ -120,8 +120,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	defer func(start time.Time) { log.Trace("CallConstructor finished", "runtime", time.Since(start)) }(time.Now())
 
 	var originalCreate2InitCode *vm.Create2InitCode
-	// The lookup opens its own tx, so it comes before this one: a request that waits for a tx while it holds another
-	// can deadlock.
+	// The lookup opens its own tx, so it comes before this one (see kv.WithRequestAcquire).
 	lookupCtx := context.WithValue(ctx, create2InputHookKey{}, func(input []byte) {
 		originalCreate2InitCode = vm.NewCreate2InitCode(input)
 	})
@@ -322,12 +321,6 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	workerTxs, err := beginReplayReadTxs(ctx, api.db, min(runtime.NumCPU(), int(numBlocks)))
 	if errors.Is(err, errNoReplayReadTx) {
 		workerTxs, err = []kv.TemporalTx{tx}, nil // only the worker reads it from here on
-	} else {
-		defer func() {
-			for _, tx := range workerTxs {
-				tx.Rollback()
-			}
-		}()
 	}
 	if err != nil {
 		return nil, err
@@ -335,6 +328,7 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	jobs := make(chan *blockReplayTask, len(workerTxs))
 	for _, tx := range workerTxs {
 		pend.Go(func() {
+			defer tx.Rollback()
 			for task := range jobs {
 				blockNumber := task.BlockNumber
 				if err := ctx.Err(); err != nil {

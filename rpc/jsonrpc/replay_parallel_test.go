@@ -510,6 +510,8 @@ type openTxCountingDB struct {
 	failErr error
 	mu      sync.Mutex
 	txs     []*countedTx
+	// beforeHistoryRead, when set, runs before every history read of a tx.
+	beforeHistoryRead func()
 }
 
 // rollbackLeaked rolls back the txs left open, so a failing test can still close the db.
@@ -532,6 +534,17 @@ func (tx *countedTx) Rollback() {
 		tx.db.open.Add(-1)
 		tx.TemporalTx.Rollback()
 	})
+}
+
+func (tx *countedTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *countedTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if tx.db.beforeHistoryRead != nil {
+		tx.db.beforeHistoryRead()
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
 }
 
 func (db *openTxCountingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
@@ -568,5 +581,26 @@ func TestReplayTxnsParallelRollsBackOnOpenError(t *testing.T) {
 			return nil, nil
 		})
 	require.ErrorIs(t, err, errOpen)
+	require.Zero(t, db.open.Load())
+}
+
+// TestOverlayGetLogsWorkerReleasesReadTx pins that a replay worker of overlay_getLogs rolls back its read tx when it
+// is done, not when the request ends: the first history read waits until only the request and one worker hold a tx.
+// With one CPU there is one worker and nothing to wait for.
+func TestOverlayGetLogsWorkerReleasesReadTx(t *testing.T) {
+	m, _ := createLogIndexTestModule(t)
+	db := &openTxCountingDB{TemporalRoDB: m.DB, failErr: kv.ErrReadTxLimitExceeded}
+	db.left.Store(3) // the request and two workers
+	t.Cleanup(db.rollbackLeaked)
+	ctx := readTxLimitCtx(t, m.Ctx)
+	db.beforeHistoryRead = sync.OnceFunc(func() {
+		for db.open.Load() > 2 && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+	})
+	base := newBaseApiForTest(m)
+	logs, err := NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, db, 25)).GetLogs(ctx, filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(1)}, nil, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
 	require.Zero(t, db.open.Load())
 }

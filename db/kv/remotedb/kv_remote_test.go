@@ -279,8 +279,11 @@ func TestBeginRoRequestWaitsAtReadTxLimit(t *testing.T) {
 		ctx, cancel := context.WithTimeout(kv.WithRequestAcquire(t.Context()), time.Minute)
 		defer cancel()
 
+		_, err := db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+		require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+
 		start := time.Now()
-		_, err := db.BeginRo(ctx) //nolint:gocritic // no slot is free, so there is no tx.
+		_, err = db.BeginRo(ctx) //nolint:gocritic // no slot is free, so there is no tx.
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, time.Minute, time.Since(start))
 	})

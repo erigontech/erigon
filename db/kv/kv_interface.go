@@ -105,17 +105,13 @@ See Tx and RwTx for transaction and cursor ownership rules.
 Lifetime: read data valid until end of transaction.
 Example:
 
-	tx, err := db.BeginRo()
+	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // it's safe to Rollback after `tx.Commit()`
+	defer tx.Rollback()
 
 	... application logic using `tx`
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 */
 type RoDB interface {
 	Closer
