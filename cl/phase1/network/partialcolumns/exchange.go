@@ -79,8 +79,9 @@ type exchangeConfig struct {
 	beacon            *clparams.BeaconChainConfig
 	heartbeatInterval time.Duration // of gossipsub
 	currentSlot       func() uint64
-	// block returns an imported block, with the columns whose topics use partial messages.
-	block func(root common.Hash) (blockInfo, bool)
+	// block returns an imported block, with the columns whose topics use partial messages. It returns errUnknownBlock if
+	// the block is not imported, and another error if the block is invalid.
+	block func(root common.Hash) (blockInfo, error)
 	// topic returns the topic of a column at the slot. It returns false if the topic does not use partial messages.
 	topic func(slot, column uint64) (string, bool)
 	// cells applies every gossip rule except the KZG verification. It returns the cells left to verify.
@@ -100,12 +101,11 @@ type exchange struct {
 
 	publishPartial func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error
 	peerFeedback   func(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) error
-	workers        sync.WaitGroup
 
 	received chan cellMessage
 	wake     chan struct{} // there is something in dirty or feedback
 
-	mu             sync.Mutex // not held during calls
+	mu             sync.Mutex // not held during calls to pubsub, the assembler or the functions of the config
 	blocks         map[common.Hash]*exchangedBlock
 	dirty          map[columnRef]struct{} // columns to publish
 	feedback       []feedback
@@ -186,19 +186,18 @@ func (x *exchange) start(ps *pubsub.PubSub) {
 		return pubsub.PublishPartial(ps, topic, groupID, actions)
 	}
 	x.peerFeedback = ps.PeerFeedback
-	x.workers.Go(x.runPublisher)
-	x.workers.Go(x.runReceiver)
+	go x.runPublisher()
+	go x.runReceiver()
 }
 
-// addBlock starts to request the columns of a block from the peers. It returns errUnknownBlock if the block is not
-// imported.
+// addBlock starts to request the columns of a block from the peers. It returns an error if the block is not imported.
 func (x *exchange) addBlock(root common.Hash) error {
 	_, err := x.exchangedBlock(root)
 	return err
 }
 
 // addColumn takes a full column that the node validated and stored in another way, so that peers can request its cells.
-// It returns errUnknownBlock if the block is not imported.
+// It returns an error if the block is not imported.
 func (x *exchange) addColumn(sidecar *cltypes.DataColumnSidecar) error {
 	if !x.isRecent(sidecar.Slot) {
 		return nil
@@ -215,9 +214,9 @@ func (x *exchange) exchangedBlock(root common.Hash) (*exchangedBlock, error) {
 	if b := x.knownBlock(root); b != nil {
 		return b, nil
 	}
-	info, ok := x.config.block(root)
-	if !ok {
-		return nil, errUnknownBlock
+	info, err := x.config.block(root)
+	if err != nil {
+		return nil, err
 	}
 	if !x.isRecent(info.slot) || !x.assembler.addBlock(info) {
 		return nil, nil
@@ -239,11 +238,10 @@ func (x *exchange) knownBlock(root common.Hash) *exchangedBlock {
 	return x.blocks[root]
 }
 
+func (x *exchange) isRecent(slot uint64) bool { return isRecent(slot, x.config.currentSlot()) }
+
 // isRecent reports whether peers still exchange columns of the slot.
-func (x *exchange) isRecent(slot uint64) bool {
-	current := x.config.currentSlot()
-	return slot+1 >= current && slot <= current+1
-}
+func isRecent(slot, current uint64) bool { return slot+1 >= current && slot <= current+1 }
 
 // onIncomingRPC runs on the pubsub loop.
 func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.PartialMessagesExtension) error {
@@ -275,14 +273,15 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 	return nil
 }
 
-// peerState returns the state of the peer. State from before the peer reconnected does not count: pubsub can keep it if
-// the inbound stream closed before the outbound one.
+// peerState returns the state of the peer. State from an earlier outbound stream does not count: pubsub can keep it if
+// the inbound stream closed first. But a peer can send messages before the new outbound stream is open.
 func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
-	p := peers[id]
-	if p == nil || p.stream != x.streams[id] {
-		p = &peerState{stream: x.streams[id]}
+	p, stream := peers[id], x.streams[id]
+	if p == nil || p.stream != nil && p.stream != stream {
+		p = &peerState{}
 		peers[id] = p
 	}
+	p.stream = stream
 	return p
 }
 
@@ -349,7 +348,13 @@ func (x *exchange) runReceiver() {
 func (x *exchange) receive(m cellMessage) error {
 	root := m.groupID.BeaconBlockRoot
 	b, err := x.exchangedBlock(root)
-	if err != nil || b == nil || !slices.Contains(b.needed, m.column) {
+	if errors.Is(err, errUnknownBlock) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if b == nil || !slices.Contains(b.needed, m.column) {
 		return nil
 	}
 	if topic, ok := x.config.topic(b.slot, m.column); !ok || topic != m.topic {
@@ -465,10 +470,11 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 
 // refresh forgets old blocks and publishes the columns of the others again, for new mesh peers and repeated requests.
 func (x *exchange) refresh() {
+	current := x.config.currentSlot()
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for root, b := range x.blocks {
-		if !x.isRecent(b.slot) {
+		if !isRecent(b.slot, current) {
 			delete(x.blocks, root)
 			continue
 		}
@@ -501,6 +507,9 @@ func (x *exchange) publish(ref columnRef) error {
 			encoded := make(map[string][]byte)
 			for id := range peers {
 				p := x.peerState(peers, id)
+				if p.stream == nil {
+					continue
+				}
 				action := partialmessages.PublishAction{EncodedPartsMetadata: metadata}
 				var cells bitfield.Bitlist
 				if requestsPartial(id) {
@@ -508,7 +517,7 @@ func (x *exchange) publish(ref columnRef) error {
 				}
 				switch {
 				case cells.Count() > 0:
-					// Always with the metadata: Lighthouse drops cells of a peer whose metadata it does not know.
+					// Always with the metadata: Lighthouse can drop cells of a peer whose metadata it does not know.
 					message, ok := encoded[string(cells)]
 					if !ok {
 						message, action.Err = column.encodeCells(cells)

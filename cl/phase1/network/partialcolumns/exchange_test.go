@@ -51,6 +51,8 @@ const (
 	testBlobs = 3
 )
 
+var invalidRoot = common.Hash{0xff}
+
 func init() {
 	clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig)
 }
@@ -114,10 +116,16 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 		beacon:            &clparams.MainnetBeaconConfig,
 		heartbeatInterval: 700 * time.Millisecond,
 		currentSlot:       n.slot.Load,
-		block: func(root common.Hash) (blockInfo, bool) {
+		block: func(root common.Hash) (blockInfo, error) {
 			node.sync() // blocks if this is called on the loop
+			if root == invalidRoot {
+				return blockInfo{}, errors.New("the block is invalid")
+			}
 			info, ok := node.imported[root]
-			return info, ok
+			if !ok {
+				return blockInfo{}, errUnknownBlock
+			}
+			return info, nil
 		},
 		topic: func(slot, column uint64) (string, bool) {
 			node.sync()
@@ -170,8 +178,8 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 			}
 		}
 	}()
-	node.workers.Go(node.runPublisher)
-	node.workers.Go(node.runReceiver)
+	go node.runPublisher()
+	go node.runReceiver()
 	n.nodes[id] = node
 	return node
 }
@@ -194,12 +202,23 @@ func testPrepare(_ context.Context, column uint64, groupID *cltypes.PartialDataC
 
 func (n *testNetwork) connect(a, b *testNode) {
 	for _, pair := range [][2]*testNode{{a, b}, {b, a}} {
-		from, to := pair[0], pair[1]
-		from.run(func() {
-			from.mesh = append(from.mesh, to.id)
-			sendTracer{from.exchange}.OnNewOutboundStream(to.id, "")
-		})
+		pair[0].openStream(pair[1].id)
 	}
+}
+
+// openStream opens an outbound stream to the peer and adds it to the mesh.
+func (n *testNode) openStream(id peer.ID) {
+	n.run(func() {
+		n.mesh = append(n.mesh, id)
+		sendTracer{n.exchange}.OnNewOutboundStream(id, "")
+	})
+}
+
+func (n *testNode) closeStream(id peer.ID) {
+	n.run(func() {
+		n.mesh = slices.DeleteFunc(n.mesh, func(other peer.ID) bool { return other == id })
+		sendTracer{n.exchange}.OnClosedOutboundStream(id)
+	})
 }
 
 // run runs f on the loop of the node. It returns false if the node stopped.
@@ -387,6 +406,9 @@ func TestExchangeSendsPeersDifferentCells(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		a := n.add("a", 1)
+		for _, id := range []peer.ID{"b", "c", "d"} {
+			a.openStream(id)
+		}
 		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3, 0), bits(3, 0, 1, 2)), nil))
 		require.NoError(t, a.receiveFrom("c", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3), bits(3, 0)), nil))
 		require.NoError(t, a.receiveFrom("d", testTopic(1), testGroupID, encodeTestMetadata(t, bits(4), bits(4, 0, 1, 2, 3)), nil))
@@ -417,7 +439,7 @@ func TestExchangeAnswersOffer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		b := n.add("b", 1)
-		b.run(func() { b.mesh = []peer.ID{"a"} })
+		b.openStream("a")
 		require.NoError(t, b.addBlock(testRoot))
 		wait(1500 * time.Millisecond)
 		before := b.metadata
@@ -477,13 +499,28 @@ func TestExchangeForgetsStateOfClosedStream(t *testing.T) {
 
 		// pubsub keeps the state if the inbound stream closed first.
 		before := a.metadata
-		a.run(func() {
-			sendTracer{a.exchange}.OnClosedOutboundStream("b")
-			sendTracer{a.exchange}.OnNewOutboundStream("b", "")
-		})
+		a.closeStream("b")
+		a.openStream("b")
 		wait(refreshInterval)
 		require.Equal(t, before+1, a.metadata, "b is told again")
 		require.Len(t, n.sent, 1)
+	})
+}
+
+func TestExchangeKeepsRequestFromBeforeStreamOpens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a := n.add("a", 1)
+		a.openStream("b")
+		require.NoError(t, a.addBlock(testRoot))
+		a.closeStream("b")
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3), bits(3, 0, 1, 2)), nil))
+		require.NoError(t, a.addColumn(testColumn(1)))
+		wait(refreshInterval)
+		require.Empty(t, n.sent)
+		a.openStream("b")
+		wait(refreshInterval)
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
 	})
 }
 
@@ -506,6 +543,7 @@ func TestExchangeGossipsCompleteColumns(t *testing.T) {
 		a := n.add("a", 1, 2)
 		require.NoError(t, a.addColumn(testColumn(1)))
 		require.NoError(t, a.assembler.addCells("x", testRoot, []das.PartialCell{testCell(2, 0)}))
+		a.run(func() { sendTracer{a.exchange}.OnNewOutboundStream("b", "") })
 		synctest.Wait()
 		for _, column := range []uint64{1, 2} {
 			a.run(func() { a.ext.EmitGossip(testTopic(column), []peer.ID{"b"}) })
@@ -527,9 +565,9 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 	for name, test := range map[string]struct {
 		groupID, metadata, sidecar []byte
 		topic                      string
-		invalid                    bool
+		invalid, useful            bool
 	}{
-		"valid":                    {groupID: testGroupID, metadata: metadata, sidecar: cells},
+		"valid":                    {groupID: testGroupID, metadata: metadata, sidecar: cells, useful: true},
 		"unknown group version":    {groupID: otherVersion, metadata: []byte{1}, sidecar: []byte{1}},
 		"no group ID":              {metadata: metadata, invalid: true},
 		"short group ID":           {groupID: testGroupID[:40], metadata: metadata, invalid: true},
@@ -546,6 +584,7 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"invalid cell":             {groupID: testGroupID, sidecar: encodeTestCells(t, badCell(1, 0)), invalid: true},
 		"slot of another block":    {groupID: encodeGroupID(testRoot, testSlot+1), sidecar: cells, invalid: true},
 		"unknown block":            {groupID: encodeGroupID(common.Hash{9}, testSlot), sidecar: cells[:100]},
+		"invalid block":            {groupID: encodeGroupID(invalidRoot, testSlot), sidecar: cells, invalid: true},
 		"column not needed":        {groupID: testGroupID, sidecar: cells[:100], topic: testTopic(5)},
 		"topic of another fork":    {groupID: testGroupID, sidecar: cells[:100], topic: "/eth2/05060708/data_column_sidecar_1/ssz_snappy"},
 		"not a column topic":       {groupID: testGroupID, metadata: []byte{1}, topic: "/eth2/01020304/beacon_block/ssz_snappy"},
@@ -557,10 +596,12 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 				require.NoError(t, a.addBlock(testRoot))
 				topic := cmp.Or(test.topic, testTopic(1))
 				_ = a.receiveFrom("b", topic, test.groupID, test.metadata, test.sidecar)
-				a.feedback = slices.DeleteFunc(a.feedback, func(f string) bool { return strings.HasSuffix(f, "useful") })
-				if test.invalid {
+				switch {
+				case test.invalid:
 					require.Equal(t, []string{"b 1 invalid"}, a.feedback)
-				} else {
+				case test.useful:
+					require.Equal(t, []string{"b 1 useful"}, a.feedback)
+				default:
 					require.Empty(t, a.feedback)
 				}
 			})
@@ -591,7 +632,7 @@ func TestExchangeLimitsQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		x := newExchange(t.Context(), exchangeConfig{
 			beacon: &clparams.MainnetBeaconConfig,
-			block:  func(common.Hash) (blockInfo, bool) { return blockInfo{}, false },
+			block:  func(common.Hash) (blockInfo, error) { return blockInfo{}, errUnknownBlock },
 		})
 		message := func(from string, size int) cellMessage {
 			return cellMessage{from: peer.ID(from), groupID: &cltypes.PartialDataColumnGroupID{}, sidecar: make([]byte, size)}
@@ -614,7 +655,7 @@ func TestExchangeLimitsQueue(t *testing.T) {
 		}
 		require.False(t, x.enqueue(message("b", 0)), "limit of the messages")
 
-		x.workers.Go(x.runReceiver)
+		go x.runReceiver()
 		synctest.Wait()
 		require.Zero(t, x.queuedBytes)
 		require.Empty(t, x.queuedMessages)
@@ -655,18 +696,6 @@ func TestExchangeForgetsBlocksOfAssembler(t *testing.T) {
 	})
 }
 
-func TestExchangeStops(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		x := newExchange(ctx, exchangeConfig{beacon: &clparams.MainnetBeaconConfig})
-		x.workers.Go(x.runPublisher)
-		x.workers.Go(x.runReceiver)
-		synctest.Wait()
-		cancel()
-		x.workers.Wait()
-	})
-}
-
 func TestPeerStateUpdate(t *testing.T) {
 	now := time.Now()
 	p := &peerState{}
@@ -684,43 +713,30 @@ func TestPeerStateResends(t *testing.T) {
 	now := time.Now()
 	p := &peerState{}
 	require.Zero(t, p.wantedCells(column).Count())
-
 	p.update(bits(3), bits(3, 0), now)
 	require.Equal(t, bits(3, 0), p.wantedCells(column))
 	p.delivered(have, bits(3, 0), now)
 	require.Zero(t, p.wantedCells(column).Count())
 
-	now = now.Add(resendAfter / 2)
+	now = now.Add(resendAfter - 1)
 	p.update(bits(3), all, now)
 	require.Equal(t, bits(3, 1, 2), p.wantedCells(column))
-	p.delivered(have, bits(3, 1), now)
-	now = now.Add(resendAfter / 2)
-	p.update(bits(3, 1), all, now)
-	require.Equal(t, bits(3, 0, 2), p.wantedCells(column), "the age of the oldest cell counts")
-	p.delivered(have, bits(3, 0), now)
+	p.delivered(have, bits(3, 1, 2), now)
+	require.Zero(t, p.wantedCells(column).Count())
 
-	now = now.Add(resendAfter)
-	p.update(bits(3, 1), bits(3, 2), now)
-	require.Equal(t, 1, p.resends, "the peer does not request the cell any more")
+	now = now.Add(1)
+	p.update(bits(3), bits(3, 1, 2), now)
+	require.Zero(t, p.wantedCells(column).Count(), "the peer does not request the old cell any more")
 	p.update(bits(3, 1), all, now)
-	require.Equal(t, bits(3, 0, 2), p.wantedCells(column))
-	p.delivered(have, bits(3, 0), now)
-	now = now.Add(resendAfter)
-	p.update(bits(3, 1), all, now)
-	require.Equal(t, bits(3, 2), p.wantedCells(column), "sent maxResends times again")
-}
-
-func TestPeerStateForgetsConfirmedCells(t *testing.T) {
-	column := &columnSnapshot{cells: testColumnCells(0, 1, 2)}
-	now := time.Now()
-	p := &peerState{}
-	p.update(bits(3), bits(3, 0, 1, 2), now)
-	p.delivered(column.have(), bits(3, 0), now)
-	now = now.Add(resendAfter)
-	p.update(bits(3, 0), bits(3, 0, 1, 2), now)
-	p.delivered(column.have(), bits(3, 1), now)
-	p.update(bits(3), bits(3, 0, 1, 2), now)
-	require.Equal(t, bits(3, 2), p.wantedCells(column), "the peer can still get cell 1")
+	require.Equal(t, bits(3, 0), p.wantedCells(column), "the other cells were sent just now")
+	for range maxResends {
+		require.Equal(t, bits(3, 0), p.wantedCells(column))
+		p.delivered(have, bits(3, 0), now)
+		require.Zero(t, p.wantedCells(column).Count(), "only after the peer requests it again")
+		now = now.Add(resendAfter)
+		p.update(bits(3, 2), all, now)
+	}
+	require.Zero(t, p.wantedCells(column).Count())
 }
 
 func testColumnCells(blobs ...int) []*cltypes.Cell {
@@ -733,9 +749,15 @@ func testColumnCells(blobs ...int) []*cltypes.Cell {
 
 func TestPeerStateIgnoresWrongLength(t *testing.T) {
 	column := &columnSnapshot{cells: testColumnCells(0, 1, 2)}
+	now := time.Now()
 	p := &peerState{}
-	p.update(bits(4), bits(4, 0, 1, 2, 3), time.Now())
+	p.update(bits(3), bits(3, 0), now)
+	p.delivered(column.have(), bits(3, 0), now)
+	p.update(bits(4, 0, 1), bits(4, 0, 1, 2, 3), now)
 	require.Zero(t, p.wantedCells(column).Count())
+	require.False(t, p.offers(&columnSnapshot{cells: testColumnCells()}))
+	p.update(bits(3), bits(3, 0), now)
+	require.Zero(t, p.wantedCells(column).Count(), "cell 0 was sent just now")
 }
 
 func TestGroupID(t *testing.T) {
@@ -762,7 +784,7 @@ func TestColumnOfTopic(t *testing.T) {
 	}
 }
 
-func TestMaxSidecarSize(t *testing.T) {
+func TestMaxSizes(t *testing.T) {
 	for _, blobs := range []int{1, 7, 8, 21} {
 		column := &columnSnapshot{version: clparams.GloasVersion}
 		for blob := range blobs {
@@ -772,5 +794,13 @@ func TestMaxSidecarSize(t *testing.T) {
 		encoded, err := column.encodeCells(column.have())
 		require.NoError(t, err)
 		require.Len(t, encoded, maxSidecarSize(blobs))
+
+		metadata, err := encodeMetadata(clparams.GloasVersion, column.have())
+		require.NoError(t, err)
+		require.Len(t, metadata, maxMetadataSize(blobs))
+		_, _, err = decodeMetadata(metadata, uint64(blobs))
+		require.NoError(t, err)
+		_, _, err = decodeMetadata(append(metadata, 0), uint64(blobs))
+		require.ErrorContains(t, err, "at most")
 	}
 }

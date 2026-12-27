@@ -35,8 +35,8 @@ const (
 	// The intervals are a bit shorter than full refreshes, so that a refresh does not come just before the end of one.
 	repeatInterval      = 3*refreshInterval - 100*time.Millisecond
 	quickRepeatInterval = refreshInterval - 100*time.Millisecond
-	// A peer that still requests a cell this long after it was sent did not get it. Then the cell is sent again, at most
-	// maxResends times.
+	// A peer that still requests a cell this long after it was sent probably did not get it. Then the cell is sent again,
+	// at most maxResends times.
 	resendAfter = time.Second
 	maxResends  = 2
 )
@@ -46,17 +46,21 @@ var errNonCanonicalSSZ = errors.New("non-canonical SSZ")
 // outboundStream identifies one outbound stream to a peer.
 type outboundStream struct{ _ byte }
 
+type sentCell struct {
+	at    time.Time // the last time
+	times int
+}
+
 // peerState is what the node knows about a peer for one column. It is only used on the pubsub loop. A bitlist has one
 // bit for each blob and is nil before the first message.
 type peerState struct {
-	stream *outboundStream
+	stream *outboundStream // nil while the node cannot send to the peer
 
-	available bitfield.Bitlist // every cell that the peer said it has
-	requests  bitfield.Bitlist // from its last message
+	available   bitfield.Bitlist // every cell that the peer said it has
+	requests    bitfield.Bitlist // from its last message
+	requestedAt time.Time
 
-	sent    bitfield.Bitlist // cells that were sent to the peer and that it did not confirm
-	sentAt  time.Time        // when the oldest of them was sent
-	resends int
+	sent []sentCell // one for each blob, or nil before the first cell
 
 	told    bitfield.Bitlist // the cells that the peer knows the node has
 	toldAt  time.Time
@@ -68,23 +72,10 @@ func (p *peerState) update(available, requests bitfield.Bitlist, now time.Time) 
 	if p.available.Len() == available.Len() {
 		available, _ = available.Or(p.available)
 	}
-	p.available, p.requests = available, requests
-
-	lost := false
-	for _, blob := range p.sent.BitIndices() {
-		if available.BitAt(uint64(blob)) {
-			p.sent.SetBitAt(uint64(blob), false)
-		} else if requests.BitAt(uint64(blob)) {
-			lost = true
-		}
-	}
-	if lost && now.Sub(p.sentAt) >= resendAfter && p.resends < maxResends {
-		p.resends++
-		p.sent = nil
-	}
+	p.available, p.requests, p.requestedAt = available, requests, now
 }
 
-// wantedCells returns the cells of the column that the peer requests and did not get yet.
+// wantedCells returns the cells of the column that the peer requests, without those that can still be on their way.
 func (p *peerState) wantedCells(column *columnSnapshot) bitfield.Bitlist {
 	wanted := bitfield.NewBitlist(uint64(len(column.cells)))
 	if p.requests.Len() != wanted.Len() {
@@ -92,9 +83,13 @@ func (p *peerState) wantedCells(column *columnSnapshot) bitfield.Bitlist {
 	}
 	for i, cell := range column.cells {
 		blob := uint64(i)
-		if cell != nil && p.requests.BitAt(blob) && !p.available.BitAt(blob) && !p.sent.BitAt(blob) {
-			wanted.SetBitAt(blob, true)
+		if cell == nil || !p.requests.BitAt(blob) || p.available.BitAt(blob) {
+			continue
 		}
+		if p.sent != nil && (p.sent[i].times > maxResends || p.requestedAt.Sub(p.sent[i].at) < resendAfter) {
+			continue
+		}
+		wanted.SetBitAt(blob, true)
 	}
 	return wanted
 }
@@ -116,6 +111,9 @@ func (p *peerState) needsMetadata(column *columnSnapshot, have bitfield.Bitlist,
 
 // offers reports whether the peer has a cell that the node misses.
 func (p *peerState) offers(column *columnSnapshot) bool {
+	if p.available.Len() != uint64(len(column.cells)) {
+		return false
+	}
 	for blob, cell := range column.cells {
 		if cell == nil && p.available.BitAt(uint64(blob)) {
 			return true
@@ -130,13 +128,12 @@ func (p *peerState) delivered(have, cells bitfield.Bitlist, now time.Time) {
 		p.repeats++
 	}
 	p.told, p.toldAt = have, now
-	if cells.Count() == 0 {
-		return
+	for _, blob := range cells.BitIndices() {
+		if p.sent == nil {
+			p.sent = make([]sentCell, cells.Len())
+		}
+		p.sent[blob] = sentCell{at: now, times: p.sent[blob].times + 1}
 	}
-	if p.sent.Len() != cells.Len() || p.sent.Count() == 0 {
-		p.sent, p.sentAt = bitfield.NewBitlist(cells.Len()), now
-	}
-	p.sent, _ = p.sent.Or(cells)
 }
 
 func (c *columnSnapshot) have() bitfield.Bitlist {
@@ -168,6 +165,9 @@ func encodeMetadata(version clparams.StateVersion, have bitfield.Bitlist) ([]byt
 }
 
 func decodeMetadata(data []byte, maxBlobs uint64) (available, requests bitfield.Bitlist, err error) {
+	if limit := maxMetadataSize(int(maxBlobs)); len(data) > limit {
+		return nil, nil, fmt.Errorf("parts metadata has %d bytes, want at most %d", len(data), limit)
+	}
 	metadata := cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion)
 	if err := decodeCanonicalSSZ(metadata, data, clparams.GloasVersion); err != nil {
 		return nil, nil, err
@@ -177,6 +177,11 @@ func decodeMetadata(data []byte, maxBlobs uint64) (available, requests bitfield.
 		return nil, nil, fmt.Errorf("parts metadata has %d available and %d requests bits, want 1 to %d", blobs, requests.Len(), maxBlobs)
 	}
 	return available, requests, nil
+}
+
+// maxMetadataSize is the size of encoded metadata: two offsets and two bitlists.
+func maxMetadataSize(blobs int) int {
+	return 2*4 + 2*(blobs/8+1)
 }
 
 func toBitList(bits bitfield.Bitlist) *solid.BitList {

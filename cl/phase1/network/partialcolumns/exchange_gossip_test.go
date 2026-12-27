@@ -31,41 +31,36 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/common"
 )
 
 // gossipNode is an exchange on a real gossipsub, subscribed to the topic of column 1.
 type gossipNode struct {
 	*exchange
-	host     host.Host
-	topic    *pubsub.Topic
-	complete atomic.Int32 // columns that the exchange completed
-	full     atomic.Int32 // full columns from other peers
+	host      host.Host
+	topic     *pubsub.Topic
+	completed chan []byte  // encoded columns that the exchange completed
+	full      atomic.Int32 // full columns from other peers
 }
 
-func newGossipNode(t *testing.T, network mocknet.Mocknet, partial bool) *gossipNode {
+func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, partial bool) *gossipNode {
 	h, err := network.GenPeer()
 	require.NoError(t, err)
-	node := &gossipNode{host: h}
+	node := &gossipNode{host: h, completed: make(chan []byte, 10)}
 	node.exchange = newExchange(t.Context(), exchangeConfig{
 		beacon:            &clparams.MainnetBeaconConfig,
 		heartbeatInterval: pubsub.GossipSubHeartbeatInterval,
 		currentSlot:       func() uint64 { return testSlot },
-		block: func(root common.Hash) (blockInfo, bool) {
-			return testBlock(root, testSlot, testBlobs, 1), root == testRoot
-		},
-		topic: func(_, column uint64) (string, bool) { return testTopic(column), true },
-		cells: testPrepare,
+		block:             func(common.Hash) (blockInfo, error) { return block, nil },
+		topic:             func(_, column uint64) (string, bool) { return testTopic(column), true },
+		cells:             testPrepare,
 		complete: func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error {
-			node.complete.Add(int32(len(columns)))
 			encoded, err := columns[0].EncodeSSZ(nil)
 			require.NoError(t, err)
+			node.completed <- encoded
 			return node.topic.Publish(ctx, encoded)
 		},
 	})
-	node.assembler.verify = func([]das.PartialCell, *solid.ListSSZ[*cltypes.KZGCommitment]) error { return nil }
 
 	options := []pubsub.Option{
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
@@ -101,6 +96,19 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, partial bool) *gossipN
 }
 
 func TestExchangeOverGossipsub(t *testing.T) {
+	cells, commitments := realCells(t, 2, 2)
+	block := blockInfo{root: testRoot, slot: testSlot, version: clparams.GloasVersion, commitments: commitments, needed: []uint64{1}}
+	column := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+	column.Index, column.Slot, column.BeaconBlockRoot = 1, testSlot, testRoot
+	for _, cell := range cells {
+		if cell.Column == 1 {
+			column.Column.Append(cell.Cell)
+			column.KzgProofs.Append(cell.Proof)
+		}
+	}
+	encoded, err := column.EncodeSSZ(nil)
+	require.NoError(t, err)
+
 	synctest.Test(t, func(t *testing.T) {
 		network := mocknet.New()
 		connect := func(a, b *gossipNode) {
@@ -109,8 +117,8 @@ func TestExchangeOverGossipsub(t *testing.T) {
 			_, err = network.ConnectPeers(a.host.ID(), b.host.ID())
 			require.NoError(t, err)
 		}
-		a, b, c := newGossipNode(t, network, true), newGossipNode(t, network, true), newGossipNode(t, network, true)
-		plain := newGossipNode(t, network, false)
+		a, b, c := newGossipNode(t, network, block, true), newGossipNode(t, network, block, true), newGossipNode(t, network, block, true)
+		plain := newGossipNode(t, network, block, false)
 		connect(a, b)
 		connect(b, c)
 		connect(c, plain)
@@ -119,18 +127,19 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		for _, node := range []*gossipNode{a, b, c} {
 			require.NoError(t, node.addBlock(testRoot))
 		}
-		require.NoError(t, a.addColumn(testColumn(1)))
+		require.NoError(t, a.addColumn(column))
 		wait(time.Second)
 		for _, node := range []*gossipNode{b, c} {
-			require.EqualValues(t, 1, node.complete.Load())
+			require.Len(t, node.completed, 1)
+			require.Equal(t, encoded, <-node.completed)
 		}
 		require.EqualValues(t, 1, plain.full.Load(), "a node without partial messages gets the full column")
 
-		late := newGossipNode(t, network, true)
+		late := newGossipNode(t, network, block, true)
 		connect(b, late)
 		require.NoError(t, late.addBlock(testRoot))
 		wait(3 * time.Second)
-		require.EqualValues(t, 1, late.complete.Load())
+		require.Len(t, late.completed, 1)
 
 		for _, node := range []*gossipNode{a, b, c, late} {
 			require.Zero(t, node.full.Load(), "nodes with partial messages do not get the full column")
