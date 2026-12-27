@@ -69,12 +69,18 @@ func newNestedFrameEnv(tb testing.TB, depth uint16, held int, body ...vm.OpCode)
 }
 
 func (e *nestedFrameEnv) run(tb testing.TB) {
-	snap := e.cfg.State.PushSnapshot()
-	if _, _, _, err := e.env.Call(e.cfg.Origin, e.entry, e.input, mdgas.MdGas{Execution: e.cfg.GasLimit, State: 1 << 20}, e.cfg.Value, false); err != nil {
+	if err := e.call(); err != nil {
 		tb.Fatal(err)
 	}
+}
+
+// call is run for goroutines other than the test's, which must not call tb.Fatal.
+func (e *nestedFrameEnv) call() error {
+	snap := e.cfg.State.PushSnapshot()
+	_, _, _, err := e.env.Call(e.cfg.Origin, e.entry, e.input, mdgas.MdGas{Execution: e.cfg.GasLimit, State: 1 << 20}, e.cfg.Value, false)
 	e.cfg.State.RevertToSnapshot(snap, nil)
 	e.cfg.State.PopSnapshot(snap)
+	return err
 }
 
 func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
@@ -168,16 +174,16 @@ func TestCallerStackItemsSurviveCallee(t *testing.T) {
 	}
 }
 
-func TestHookPanicInCalleeEndLeavesEVMUsable(t *testing.T) {
+func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 	for _, tc := range []struct {
 		hook   string
 		create bool
-	}{{"exit", false}, {"exit", true}, {"gas", true}} {
+	}{{"exit", false}, {"exit", true}, {"gas", true}, {"opcode", false}, {"opcode", true}} {
 		t.Run(fmt.Sprintf("%s/create=%v", tc.hook, tc.create), func(t *testing.T) {
 			armed, lastDepth := true, 0
 			var depths []int
-			boom := func(d int) {
-				if armed && d == 2 {
+			boom := func(d, at int) {
+				if armed && d == at {
 					armed = false
 					panic("boom")
 				}
@@ -188,13 +194,15 @@ func TestHookPanicInCalleeEndLeavesEVMUsable(t *testing.T) {
 				},
 			}
 			if tc.hook == "exit" {
-				tracer.OnExit = func(d int, _ []byte, _ uint64, _ error, _ bool) { boom(d) }
-			} else {
+				tracer.OnExit = func(d int, _ []byte, _ uint64, _ error, _ bool) { boom(d, 2) }
+			} else if tc.hook == "gas" {
 				tracer.OnGasChange = func(_, _ uint64, reason tracing.GasChangeReason) {
 					if reason == tracing.GasChangeCallLeftOverRefunded {
-						boom(lastDepth)
+						boom(lastDepth, 2)
 					}
 				}
+			} else {
+				tracer.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, d int, _ error) { boom(d, 3) }
 			}
 			cfg := &Config{EVMConfig: vm.Config{Tracer: tracer}, GasLimit: 5_000_000}
 			setDefaults(cfg)
@@ -224,7 +232,11 @@ func TestHookPanicInCalleeEndLeavesEVMUsable(t *testing.T) {
 				require.NoError(t, err)
 				return nil
 			}
+			snapshot := cfg.State.PushSnapshot()
+			cfg.State.PopSnapshot(snapshot)
 			require.Equal(t, "boom", call(), "the hook's panic reaches the caller")
+			require.Equal(t, snapshot, cfg.State.PushSnapshot(), "the unwound frames popped their snapshots")
+			cfg.State.PopSnapshot(snapshot)
 			depths = nil
 			require.Nil(t, call(), "the EVM runs after a recovered panic")
 			if tc.create {

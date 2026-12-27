@@ -44,14 +44,17 @@ func BenchmarkNestedFrameFreshGoroutine(b *testing.B) {
 			// The leaf gets about 200k gas after 63/64 of the gas went down each level.
 			e.cfg.GasLimit = uint64(200_000 * math.Pow(64.0/63.0, float64(depth)))
 			e.run(b)
-			stack := stackAfter(func() { e.run(b) })
-			done := make(chan struct{})
+			var err error
+			stack := stackAfter(func() { err = e.call() })
+			if err != nil {
+				b.Fatal(err)
+			}
+			done := make(chan error)
 			for b.Loop() {
-				go func() {
-					e.run(b)
-					done <- struct{}{}
-				}()
-				<-done
+				go func() { done <- e.call() }()
+				if err := <-done; err != nil {
+					b.Fatal(err)
+				}
 			}
 			b.ReportMetric(float64(stack), "stack-B")
 		})

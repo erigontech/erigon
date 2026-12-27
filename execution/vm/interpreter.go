@@ -949,10 +949,13 @@ func (evm *EVM) pushFrame() *callFrame {
 	return &frames[n]
 }
 
-// unwindCallFrames releases the callees a loop left open when it panicked.
+// unwindCallFrames releases the callees a loop left open when it panicked and pops their snapshots,
+// as the deferred end of a recursive call does. A snapshot that switchFrame already popped is no
+// longer on top, so popping it again does nothing.
 func (evm *EVM) unwindCallFrames(base int) {
 	for n := len(evm.frameStacks.frames) - 1; n >= base; n-- {
-		if f := &evm.frameStacks.frames[n]; f.child != nil {
+		f := &evm.frameStacks.frames[n]
+		if f.child != nil {
 			evm.putCallContext(f.child)
 			if f.parent != nil {
 				if f.restoreReadonly {
@@ -961,6 +964,7 @@ func (evm *EVM) unwindCallFrames(base int) {
 				evm.depth--
 			}
 		}
+		evm.intraBlockState.PopSnapshot(f.snapshot)
 	}
 	clear(evm.frameStacks.frames[base:])
 	evm.frameStacks.frames = evm.frameStacks.frames[:base]
