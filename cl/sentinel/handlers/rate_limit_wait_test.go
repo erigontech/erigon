@@ -553,6 +553,34 @@ func TestEnvelopeRangePrunedDuringTheSlotWaitIsUnavailable(t *testing.T) {
 	})
 }
 
+func TestStreamHandlersReadTheCurrentSlotAfterTheSlotWait(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	db, cfg := f.handlers.indiciesDB, f.handlers.beaconConfig
+	columns := solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0})
+	for _, tc := range []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				running := f.takeAllSlots(t)
+				began := false
+				f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() { began = true }}
+				var wg sync.WaitGroup
+				stream := f.start(t, &wg, tc, "peer", 0)
+
+				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-(slowLinkStartSlot-1)*cfg.SecondsPerSlot, common.Hash{}, cfg)
+				running.Release(1)
+				wg.Wait()
+
+				require.False(t, began, "no read transaction for a future range")
+				require.False(t, stream.reset)
+				require.Zero(t, stream.response.Len())
+			})
+		})
+	}
+}
+
 func TestStreamHandlersWaitForTokensWithoutASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	synctest.Test(t, func(t *testing.T) {
