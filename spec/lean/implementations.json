@@ -237,6 +237,23 @@
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
+    "decl": "anchorContradictsChain",
+    "rules": [
+      "Quorum.HeaderRoots",
+      "Quorum.ProofClaim",
+      "Quorum.a_header_denies_only_a_root_it_records",
+      "Quorum.a_header_this_node_lacks_denies_nothing",
+      "Quorum.a_placed_root_the_header_denies_is_refused",
+      "Quorum.an_entry_recording_no_root_is_never_refused",
+      "Quorum.contradicts",
+      "Quorum.contradictsAnyRoot",
+      "Quorum.denies"
+    ],
+    "hash": "6a0f963d5b62291d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/downloader/chaintoml_v2.go",
     "decl": "isCanonicalFile",
     "rules": [
       "Coordinates.alignment_must_not_gate_the_offer"
@@ -291,6 +308,19 @@
       "Residency.pieceResident"
     ],
     "hash": "a3364d66b2e8cc80",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/integrity/commitment_integrity.go",
+    "decl": "CommitmentRootInfo.PartialBlock",
+    "rules": [
+      "Quorum.CommitmentRecord",
+      "Quorum.a_record_at_its_blocks_end_is_placed",
+      "Quorum.a_record_short_of_its_blocks_end_is_unplaced",
+      "Quorum.a_record_without_its_blocks_end_is_unplaced",
+      "Quorum.claimOf"
+    ],
+    "hash": "b2fceadaceaa938d",
     "evidence": "exercised"
   },
   {

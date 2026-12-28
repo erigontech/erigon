@@ -274,6 +274,122 @@ theorem a_transitional_entry_needs_a_verified_issuer
   · simp [offerFetchableFrom, offerFetchable, htrans]
   · simp [offerFetchableFrom, keepCanonical, hshort]
 
+/-! ## 4c. A refusal rests on a claim the entry makes
+
+  The offer survived the catalogue; what it meets next is the consumer's own
+  chain. An entry may carry a state root, and a consumer holding that block can
+  check it. What it may not do is read silence as disagreement. Two silences
+  matter: an entry that never placed its root at a block's end makes no claim a
+  header can deny, and a header this node has not reached denies nothing at
+  all. -/
+
+/-- What an entry claims about the chain position of the bytes it names. The wire
+    carries a root and a flag; the meanings are three, and collapsing the middle
+    one into the last is the defect below. -/
+inductive ProofClaim where
+  /-- No root recorded. -/
+  | noRoot
+  /-- A root the entry could not place at a block's end: taken mid-block, or
+      taken without the block's txnum range to place it by. -/
+  | unplaced (blk : Nat) (root : String)
+  /-- A root the entry places at the end of a block, which is the state a header
+      records. -/
+  | atBlock (blk : Nat) (root : String)
+  deriving DecidableEq, Repr
+
+/-- The chain as this consumer can read it: the state root it holds for a block,
+    and nothing where it has not reached that block. -/
+def HeaderRoots := Nat → Option String
+
+/-- Whether the chain denies a root offered for a block. A block the consumer
+    has not reached denies nothing: a node behind the claim cannot judge it, and
+    treating that as a refusal rejects every claim during a fresh sync. -/
+def denies (ch : HeaderRoots) (blk : Nat) (rt : String) : Bool :=
+  match ch blk with
+  | none   => false
+  | some h => h != rt
+
+/-- The refusal the rule allows: only a placed root is a claim about a header. -/
+def contradicts (ch : HeaderRoots) : ProofClaim → Bool
+  | .noRoot      => false
+  | .unplaced _ _   => false
+  | .atBlock blk rt => denies ch blk rt
+
+/-- The refusal as first written: every recorded root is read as a claim about
+    its block, whether or not the entry placed it there. -/
+def contradictsAnyRoot (ch : HeaderRoots) : ProofClaim → Bool
+  | .noRoot       => false
+  | .unplaced blk rt => denies ch blk rt
+  | .atBlock blk rt  => denies ch blk rt
+
+/-- **A header denies only a root placed at its block.** A step boundary lands
+    inside a block far more often than on its edge, so most commitment roots are
+    the state after part of one. Such a root differs from the header's by
+    construction, and a check that compares it anyway refuses what no peer ever
+    withheld -- the whole domain, at every generation. -/
+theorem a_header_denies_only_a_root_it_records
+    (ch : HeaderRoots) (blk : Nat) (rt h : String)
+    (hhdr : ch blk = some h) (hne : h ≠ rt) :
+    contradicts ch (.unplaced blk rt) = false ∧
+      contradictsAnyRoot ch (.unplaced blk rt) = true := by
+  refine ⟨rfl, ?_⟩
+  simp [contradictsAnyRoot, denies, hhdr, hne]
+
+/-- **A header this node lacks denies nothing.** -/
+theorem a_header_this_node_lacks_denies_nothing
+    (ch : HeaderRoots) (blk : Nat) (rt : String) (hhdr : ch blk = none) :
+    contradicts ch (.atBlock blk rt) = false := by
+  simp [contradicts, denies, hhdr]
+
+/-- **A placed root the header denies is still refused.** The exemption is for
+    the claim never made, not for the claim found false. -/
+theorem a_placed_root_the_header_denies_is_refused
+    (ch : HeaderRoots) (blk : Nat) (rt h : String)
+    (hhdr : ch blk = some h) (hne : h ≠ rt) :
+    contradicts ch (.atBlock blk rt) = true := by
+  simp [contradicts, denies, hhdr, hne]
+
+/-- **An entry recording no root is never refused on one.** -/
+theorem an_entry_recording_no_root_is_never_refused (ch : HeaderRoots) :
+    contradicts ch .noRoot = false := rfl
+
+/-- A commitment record as the producer reads it: the root, the txnum it was
+    taken at, the block it belongs to, and the block's last txnum -- which a
+    producer that never read the block's range does not have. -/
+structure CommitmentRecord where
+  blk      : Nat
+  txNum    : Nat
+  root     : String
+  blockEnd : Option Nat
+  deriving DecidableEq, Repr
+
+/-- The anchor a record supports. Alignment is established, not assumed. -/
+def claimOf (r : CommitmentRecord) : ProofClaim :=
+  match r.blockEnd with
+  | none   => .unplaced r.blk r.root
+  | some e => if r.txNum = e then .atBlock r.blk r.root else .unplaced r.blk r.root
+
+/-- **A record that never read its block's end is unplaced.** The producer that
+    answers otherwise offers a root as checkable that it never placed, and is
+    then contradicted by every consumer that checks it. -/
+theorem a_record_without_its_blocks_end_is_unplaced
+    (r : CommitmentRecord) (h : r.blockEnd = none) :
+    claimOf r = .unplaced r.blk r.root := by
+  simp [claimOf, h]
+
+/-- **A record short of its block's end is unplaced.** -/
+theorem a_record_short_of_its_blocks_end_is_unplaced
+    (r : CommitmentRecord) (e : Nat) (h : r.blockEnd = some e) (hne : r.txNum ≠ e) :
+    claimOf r = .unplaced r.blk r.root := by
+  simp [claimOf, h, hne]
+
+/-- **A record at its block's end is placed.** The check has something to bite
+    on exactly where the state is the state a header records. -/
+theorem a_record_at_its_blocks_end_is_placed
+    (r : CommitmentRecord) (e : Nat) (h : r.blockEnd = some e) (heq : r.txNum = e) :
+    claimOf r = .atBlock r.blk r.root := by
+  simp [claimOf, h, heq]
+
 /-! ## 5. Quorum changes: growth, shrinkage, and the barrier
 
   The issuer population is not fixed. Operators join and leave, so the

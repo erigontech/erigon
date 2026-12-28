@@ -77,6 +77,15 @@ var _ = traced.Lookup_the_namespace_names_the_document
 var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_usable
+var _ = traced.Quorum_HeaderRoots
+var _ = traced.Quorum_ProofClaim
+var _ = traced.Quorum_a_header_denies_only_a_root_it_records
+var _ = traced.Quorum_a_header_this_node_lacks_denies_nothing
+var _ = traced.Quorum_a_placed_root_the_header_denies_is_refused
+var _ = traced.Quorum_an_entry_recording_no_root_is_never_refused
+var _ = traced.Quorum_contradicts
+var _ = traced.Quorum_contradictsAnyRoot
+var _ = traced.Quorum_denies
 var _ = traced.Quorum_mayAdvertise
 var _ = traced.Residency_Holding
 var _ = traced.Residency_a_lapsed_lease_stops_counting
@@ -111,6 +120,9 @@ var _ = GenerateV2
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = ParseExtensionToml
+
+// Quorum.HeaderRoots, Quorum.ProofClaim, Quorum.a_header_denies_only_a_root_it_records, Quorum.a_header_this_node_lacks_denies_nothing, Quorum.a_placed_root_the_header_denies_is_refused, Quorum.an_entry_recording_no_root_is_never_refused, Quorum.contradicts, Quorum.contradictsAnyRoot, Quorum.denies
+var _ = anchorContradictsChain
 
 // Coordinates.alignment_must_not_gate_the_offer
 var _ = isCanonicalFile

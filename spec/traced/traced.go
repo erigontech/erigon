@@ -523,6 +523,39 @@ var DownloaderGenerateV2 = Translation{
 	},
 }
 
+// DownloaderAnchorContradictsChain is the recorded translation of 9 rules
+// into db/downloader/chaintoml_v2.go, anchorContradictsChain.
+//
+// Rules carried:
+//   - Quorum.HeaderRoots, in spec/lean/Archival/Quorum.lean
+//   - Quorum.ProofClaim, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_header_denies_only_a_root_it_records, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_header_this_node_lacks_denies_nothing, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_placed_root_the_header_denies_is_refused, in spec/lean/Archival/Quorum.lean
+//   - Quorum.an_entry_recording_no_root_is_never_refused, in spec/lean/Archival/Quorum.lean
+//   - Quorum.contradicts, in spec/lean/Archival/Quorum.lean
+//   - Quorum.contradictsAnyRoot, in spec/lean/Archival/Quorum.lean
+//   - Quorum.denies, in spec/lean/Archival/Quorum.lean
+//
+// Code hash 6a0f963d5b62291d; a test runs it.
+var DownloaderAnchorContradictsChain = Translation{
+	File:     "db/downloader/chaintoml_v2.go",
+	Decl:     "anchorContradictsChain",
+	Hash:     "6a0f963d5b62291d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Quorum_HeaderRoots,
+		Quorum_ProofClaim,
+		Quorum_a_header_denies_only_a_root_it_records,
+		Quorum_a_header_this_node_lacks_denies_nothing,
+		Quorum_a_placed_root_the_header_denies_is_refused,
+		Quorum_an_entry_recording_no_root_is_never_refused,
+		Quorum_contradicts,
+		Quorum_contradictsAnyRoot,
+		Quorum_denies,
+	},
+}
+
 // DownloaderIsCanonicalFile is the recorded translation of one rule into
 // db/downloader/chaintoml_v2.go, isCanonicalFile.
 //
@@ -637,6 +670,34 @@ var DownloaderResidencyViewHolders = Translation{
 	Rules: []Rule{
 		Residency_a_lapsed_lease_stops_counting,
 		Residency_pieceResident,
+	},
+}
+
+// IntegrityCommitmentRootInfoPartialBlock is the recorded translation of 5
+// rules into db/integrity/commitment_integrity.go,
+// CommitmentRootInfo.PartialBlock.
+//
+// Rules carried:
+//   - Quorum.CommitmentRecord, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_record_at_its_blocks_end_is_placed, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_record_short_of_its_blocks_end_is_unplaced, in spec/lean/Archival/Quorum.lean
+//   - Quorum.a_record_without_its_blocks_end_is_unplaced, in spec/lean/Archival/Quorum.lean
+//   - Quorum.claimOf, in spec/lean/Archival/Quorum.lean
+//
+// The code is [github.com/erigontech/erigon/db/integrity.CommitmentRootInfo.PartialBlock].
+//
+// Code hash b2fceadaceaa938d; a test runs it.
+var IntegrityCommitmentRootInfoPartialBlock = Translation{
+	File:     "db/integrity/commitment_integrity.go",
+	Decl:     "CommitmentRootInfo.PartialBlock",
+	Hash:     "b2fceadaceaa938d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Quorum_CommitmentRecord,
+		Quorum_a_record_at_its_blocks_end_is_placed,
+		Quorum_a_record_short_of_its_blocks_end_is_unplaced,
+		Quorum_a_record_without_its_blocks_end_is_unplaced,
+		Quorum_claimOf,
 	},
 }
 
