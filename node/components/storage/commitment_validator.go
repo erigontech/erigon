@@ -307,10 +307,11 @@ func (v CommitmentDomainValidator) ValidateStep(ctx context.Context, files []*sn
 			// supersedes it and its own data is unreadable. Skipping
 			// it would publish a step every reader stops at, and the
 			// hole hides the dependent domains' files for the same
-			// range as well. Pause: the data file is expected to
-			// arrive, and until it does this entry must not advance.
-			return fmt.Errorf("commitment step [%d, %d): %w; pausing: %w",
-				fromStep, toStep, loadErr, validation.ErrPause)
+			// range as well. Pause either way; the supply answer says
+			// whether anything is coming that could end the wait.
+			return absentDataPause(fromStep, toStep, loadErr,
+				supplyForTxNumRange(v.Inventory, snapshot.DomainCommitment,
+					startTxNum, endTxNum, stepSize))
 		case errors.Is(loadErr, integrity.ErrCommitmentRangeMismatch):
 			// The aggregator has merged this commitment file into a
 			// wider file: GetLatestFromFiles for this txnum range now
