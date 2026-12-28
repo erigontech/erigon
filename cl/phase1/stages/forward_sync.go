@@ -529,6 +529,9 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		log.Debug("[ensureAnchorEnvelopeOnce] anchor state not available, skipping", "err", err)
 		return nil
 	}
+	if anchorHasNoEnvelope(anchorState) {
+		return nil
+	}
 	bid := anchorState.GetLatestExecutionPayloadBid()
 	if bid == nil {
 		return nil
