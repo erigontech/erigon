@@ -385,6 +385,60 @@ theorem preFork_always_burns (fk : Fork) (keptBalance : Bool) (h : fk.eip8246 = 
   simp [modeOf, h]
   cases f <;> rfl
 
+/-
+  Validation dual of the field-wipe rules (`ValidateReadSet.validatePath`, `wiped` branch).
+
+  The rules above fix what a wiped field read RETURNS. These fix when that recorded read stays
+  VALID once concurrent lower-tx writes land — the dual the read side must enforce, and only
+  can once it has RECORDED the read. The nonce gap fixed in #28670 was a missing record: with
+  no recorded read there is no hypothesis for these theorems to discharge, so validation never
+  runs and a per-field revival slips through.
+-/
+
+/-- Commit-time re-check of a recorded wiped read, mirroring the `wiped` branch of
+    `ValidateReadSet.validatePath`. The flags fold the Go checks: `stillDestructed` is
+    `state ≠ Live`, `sameAnchor` is `(at, inc)` equal to the recorded wipe version,
+    `fieldRevived` is `LatestTxIndex(field) > at`, and `codeHashFlip` is the codeHash
+    `(state = Revived) ≠ (recorded = empty)` cross-check. Value-free (**R8**): it rejects on
+    ANY field write above the destruct, never comparing the written value. -/
+def validateWiped (stillDestructed sameAnchor fieldRevived codeHashFlip : Bool) : Bool :=
+  stillDestructed && sameAnchor && !fieldRevived && !codeHashFlip
+
+/-- **Dual of `partial_revival_wipes_untouched_fields`.** A write to THIS field above the
+    destruct (a per-field revival) invalidates the recorded wiped read whatever the account's
+    other flags — the check the missing nonce record defeated. -/
+theorem field_revival_invalidates_recorded_wipe
+    (stillDestructed sameAnchor codeHashFlip : Bool) :
+    validateWiped stillDestructed sameAnchor true codeHashFlip = false := by
+  simp [validateWiped]
+
+/-- A code-less revival turns codeHash from nil into keccak("") with no hash write; the
+    codeHash cross-check still invalidates the stale nil read. -/
+theorem codehash_flip_invalidates_recorded_wipe
+    (stillDestructed sameAnchor fieldRevived : Bool) :
+    validateWiped stillDestructed sameAnchor fieldRevived true = false := by
+  simp [validateWiped]
+
+/-- Reverting the destruct (back to Live) or moving its anchor also invalidates. -/
+theorem destruct_gone_or_moved_invalidates
+    (sameAnchor fieldRevived codeHashFlip : Bool) :
+    validateWiped false sameAnchor fieldRevived codeHashFlip = false
+    ∧ validateWiped true false fieldRevived codeHashFlip = false := by
+  constructor <;> simp [validateWiped]
+
+/-- **SOUNDNESS.** Folding `fieldRevived := (rev f).isSome`, a passing re-check (destruct
+    intact, no field revival, no codeHash flip) implies the field STILL resolves to the 0 the
+    read recorded. Value-free and so conservative: it may reject a revival that rewrote the
+    same 0, but it never accepts a stale read. -/
+theorem validateWiped_sound (base : Field → Val) (rev : Field → Option Val) (f : Field)
+    (hvalid : validateWiped true true (rev f).isSome false = true) :
+    resolveField base Mode.burn rev f = 0 := by
+  have hnone : rev f = none := by
+    cases h : rev f with
+    | none => rfl
+    | some v => simp [validateWiped, h] at hvalid
+  simp only [resolveField, hnone]
+
 end Lifecycle
 
 /-
