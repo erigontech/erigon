@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -807,16 +808,71 @@ func TestConcurrentForgedEnvelopeDoesNotDisplaceSignedCopy(t *testing.T) {
 	}
 }
 
-func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) {
-	for name, park := range map[string]func(*ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
+	for source, park := range map[string]func(*ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
 		"gossip": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			store.QueuePendingExecutionPayloadEnvelope(envelope, time.Now())
 		},
 		"import": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeStateUnavailable)
 		},
+	} {
+		for _, tc := range []struct {
+			name     string
+			settled  bool
+			verified bool
+			parked   bool
+		}{
+			{name: "verified copy replaces the parked one", verified: true, parked: true},
+			{name: "parked one is settled, verified copy", settled: true, verified: true, parked: true},
+			{name: "parked one is settled, copy that the head cannot verify", settled: true, parked: true},
+			{name: "copy that the head cannot verify"},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				store, late, early := newParkingTestStore(t)
+				store.emitters = beaconevents.NewEventEmitter()
+				root := late.Message.BeaconBlockRoot
+				store.pendingEnvelopes.Add(root, early)
+				original := blsVerify
+				t.Cleanup(func() { blsVerify = original })
+				blsVerify = func([]byte, []byte, []byte) (bool, error) {
+					if tc.settled {
+						store.settlePendingEnvelopeError(root, early, false, ErrInvalidExecutionPayloadEnvelope)
+					}
+					return tc.verified, nil
+				}
+
+				park(store, late)
+
+				want := early
+				if tc.parked {
+					want = late
+				}
+				parked, _ := store.pendingEnvelopes.Peek(root)
+				require.Same(t, want, parked)
+				woken := false
+				select {
+				case <-store.emitters.PendingEnvelopeRetryWake():
+					woken = true
+				default:
+				}
+				require.Equal(t, tc.parked, woken, "the retry must wake for a copy that takes the slot")
+			})
+		}
+	}
+}
+
+func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0)
+	for name, park := range map[string]func(*ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+		"gossip": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			store.QueuePendingExecutionPayloadEnvelope(envelope, receivedAt)
+		},
+		"import": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, true, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
+		},
 		"import without payload validation": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
-			require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, false), ErrExecutionPayloadEnvelopeStateUnavailable)
+			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, false, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -841,7 +897,7 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 			require.Equal(t, 1, verified)
 			parked, _ := store.pendingEnvelopes.Peek(root)
 			require.Same(t, signed, parked)
-			require.False(t, store.pendingEnvelopeReceivedAt(signed, time.Time{}).IsZero(), "the arrival time of the signed copy is lost")
+			require.Equal(t, receivedAt, store.pendingEnvelopeReceivedAt(signed, time.Time{}))
 		})
 	}
 }

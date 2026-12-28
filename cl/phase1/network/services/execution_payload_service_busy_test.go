@@ -148,7 +148,8 @@ func TestExecutionPayloadServiceIgnoresBusyEnvelopeWhenHeadMapsBuilderIndexToAno
 	head.GetBuilders().Get(builder).Pubkey = testEnvelopePubkey(testEnvelopeKey("builder", builder+1))
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	service := NewExecutionPayloadService(t.Context(), newSyncedDataWithHead(t, head), fcu, newTestEnvelopeClock(testEnvelopeSlot), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil)
-	service.(*executionPayloadService).pending.stopAndWait()
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
 	fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 		return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
 	}
@@ -156,4 +157,31 @@ func TestExecutionPayloadServiceIgnoresBusyEnvelopeWhenHeadMapsBuilderIndexToAno
 	fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, blockRoot, builder)), ErrIgnore)
+	require.Zero(t, impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceRejectsBusyEnvelopeThatDoesNotMatchItsBlock(t *testing.T) {
+	const builder = 1
+	for name, change := range map[string]func(*cltypes.ExecutionPayloadEnvelope){
+		"slot":        func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.SlotNumber-- },
+		"block hash":  func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.BlockHash = common.Hash{9} },
+		"parent root": func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.ParentBeaconBlockRoot = common.Hash{9} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			impl := service.(*executionPayloadService)
+			impl.pending.stopAndWait()
+			blockRoot := common.Hash{1}
+			fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
+			fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+				return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+			}
+			envelope := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, builder)
+			change(envelope.Message)
+			signEnvelope(envelope, testEnvelopeKey("builder", builder))
+
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.Zero(t, impl.pending.count.Load())
+		})
+	}
 }
