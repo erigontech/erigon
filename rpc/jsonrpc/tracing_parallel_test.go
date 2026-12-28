@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/u256"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -204,7 +209,7 @@ func TestStructLoggerTracesTxnsInParallel(t *testing.T) {
 var loopAddr = common.HexToAddress("0x00000000000000000000000000000000000088ff")
 
 // createLargeTraceTestModule builds a one-block chain of 12 transactions whose struct logs span
-// many chunks: every call counts down from its call data.
+// many chunks: every call counts down from its call data, then reads a storage slot.
 func createLargeTraceTestModule(t *testing.T) *execmoduletester.ExecModuleTester {
 	t.Helper()
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -213,7 +218,8 @@ func createLargeTraceTestModule(t *testing.T) *execmoduletester.ExecModuleTester
 	loop := []byte{
 		byte(vm.PUSH1), 0, byte(vm.CALLDATALOAD),
 		byte(vm.JUMPDEST), byte(vm.PUSH1), 1, byte(vm.SWAP1), byte(vm.SUB),
-		byte(vm.DUP1), byte(vm.PUSH1), 3, byte(vm.JUMPI), byte(vm.STOP),
+		byte(vm.DUP1), byte(vm.PUSH1), 3, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.STOP),
 	}
 	gspec := &types.Genesis{
 		Config:   chain.TestChainBerlinConfig,
@@ -252,4 +258,138 @@ func TestTraceBlockTimeoutEndsStructLoggerOnAnyCores(t *testing.T) {
 		err := newDebugApiForTest(m).TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), &tracersConfig.TraceConfig{Timeout: &timeout}, jsonstream.New(io.Discard))
 		require.ErrorIs(t, err, transactions.ErrTraceTimeout, "cpus=%d", cpus)
 	}
+}
+
+// historyHookDB runs hook before every history read of its txs and fails the read with its error.
+type historyHookDB struct {
+	kv.TemporalRoDB
+	hook func(name kv.Domain, txNum uint64) error
+}
+
+type historyHookTx struct {
+	kv.TemporalTx
+	hook func(name kv.Domain, txNum uint64) error
+}
+
+func (db *historyHookDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the caller owns and rolls back the tx
+	if err != nil {
+		return nil, err
+	}
+	return &historyHookTx{TemporalTx: tx, hook: db.hook}, nil
+}
+
+func (tx *historyHookTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *historyHookTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if err := tx.hook(name, ts); err != nil {
+		return nil, false, err
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestTraceBlockParallelReturnsReceiptReadError(t *testing.T) {
+	m := createClearSlotTestModule(t)
+	withReplayCPUs(t, 16)
+	errRead := errors.New("read failed")
+	api := newDebugApiForTest(m)
+	api.db = &historyHookDB{TemporalRoDB: m.DB, hook: func(name kv.Domain, _ uint64) error {
+		if name == kv.ReceiptDomain {
+			return errRead
+		}
+		return nil
+	}}
+	require.ErrorIs(t, api.TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), nil, jsonstream.New(io.Discard)), errRead)
+}
+
+func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
+	m := createLargeTraceTestModule(t)
+	errGone := errors.New("client is gone")
+	for _, cpus := range []int{1, 16} {
+		withReplayCPUs(t, cpus)
+		db := &openTxCountingDB{TemporalRoDB: m.DB}
+		db.left.Store(100)
+		api := newDebugApiForTest(m)
+		api.db = db
+		written := 0
+		stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
+			if written += len(p); written > 1<<20 {
+				return 0, errGone
+			}
+			return len(p), nil
+		}))
+		require.ErrorIs(t, api.TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), nil, stream), errGone, "cpus=%d", cpus)
+		require.Zero(t, db.open.Load(), "cpus=%d", cpus)
+	}
+}
+
+// TestTraceBlockParallelCancelAfterReplay cancels the request when every transaction is traced
+// and only the first one is written.
+func TestTraceBlockParallelCancelAfterReplay(t *testing.T) {
+	m := createClearSlotTestModule(t)
+	withReplayCPUs(t, 16)
+	db := &openTxCountingDB{TemporalRoDB: m.DB}
+	db.left.Store(100)
+	api := newDebugApiForTest(m)
+	api.db = db
+	ctx, cancel := context.WithCancel(m.Ctx)
+	defer cancel()
+	stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
+		require.Eventually(t, func() bool { return db.open.Load() == 1 }, time.Minute, time.Millisecond, "the workers must finish")
+		cancel()
+		return len(p), nil
+	}))
+	require.ErrorIs(t, api.TraceBlockByNumber(ctx, rpc.BlockNumber(1), nil, stream), context.Canceled)
+}
+
+// TestTraceBlockParallelCancelInLastTransaction cancels the request when a part of the last
+// transaction is already written: its object must still end, and the request must fail.
+func TestTraceBlockParallelCancelInLastTransaction(t *testing.T) {
+	m := createLargeTraceTestModule(t)
+	withReplayCPUs(t, 16)
+	api := newDebugApiForTest(m)
+
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	block, err := m.BlockReader.BlockByNumber(m.Ctx, tx, 1)
+	require.NoError(t, err)
+	minTxNum, err := api._txNumReader.Min(m.Ctx, tx, 1)
+	require.NoError(t, err)
+	last := block.Transactions().Len() - 1
+	lastTxNum := minTxNum + 1 + uint64(last)
+	lastHash := []byte(block.Transactions()[last].Hash().Hex())
+
+	ctx, cancel := context.WithCancel(m.Ctx)
+	defer cancel()
+	lastWritten := make(chan struct{})
+	markWritten := sync.OnceFunc(func() { close(lastWritten) })
+	api.db = &historyHookDB{TemporalRoDB: m.DB, hook: func(name kv.Domain, txNum uint64) error {
+		if name == kv.StorageDomain && txNum == lastTxNum {
+			select {
+			case <-lastWritten:
+			case <-time.After(time.Minute):
+				return errors.New("no part of the last transaction was written")
+			}
+			cancel()
+		}
+		return nil
+	}}
+	var got bytes.Buffer
+	stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, lastHash) {
+			markWritten()
+		}
+		return got.Write(p)
+	}))
+	require.ErrorIs(t, api.TraceBlockByNumber(ctx, rpc.BlockNumber(1), nil, stream), context.Canceled)
+	var traces []json.RawMessage
+	require.NoError(t, json.Unmarshal(append(got.Bytes(), ']'), &traces))
+	require.Len(t, traces, last+1)
 }

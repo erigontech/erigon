@@ -113,7 +113,11 @@ func TestBlockTraceOutputCancel(t *testing.T) {
 		synctest.Wait()
 		cancel()
 		synctest.Wait()
-		_, err = first.Write([]byte(`b"`))
+		for range 50 {
+			_, err = first.Write([]byte("b"))
+			require.NoError(t, err)
+		}
+		_, err = first.Write([]byte(`"`))
 		require.NoError(t, err)
 		first.finish()
 		wg.Wait()
@@ -122,7 +126,7 @@ func TestBlockTraceOutputCancel(t *testing.T) {
 		require.False(t, out.writeTxn(ctx, 1, stream))
 		stream.WriteArrayEnd()
 		require.NoError(t, stream.Flush())
-		require.Equal(t, `["ab"]`, got.String())
+		require.Equal(t, `["a`+strings.Repeat("b", 50)+`"]`, got.String())
 	})
 }
 
