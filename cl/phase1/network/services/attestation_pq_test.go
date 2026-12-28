@@ -269,6 +269,42 @@ func TestIzarGossipVoteChangesTheHeadAfterItsSlot(t *testing.T) {
 	}
 }
 
+func TestIzarVoteWithHezeHead(t *testing.T) {
+	f := newIzarForkHead(t)
+	first := f.cfg.IzarForkEpoch * f.cfg.SlotsPerEpoch
+	root := f.syncedData.HeadRoot()
+	target := solid.Checkpoint{Epoch: f.cfg.IzarForkEpoch, Root: root}
+	fixture := pqGossipFixture{
+		cfg: f.cfg, syncedData: f.syncedData,
+		clock: eth_clock.NewEthereumClock(uint64(time.Now().Unix())-(first+2)*f.cfg.SecondsPerSlot, common.Hash{}, f.cfg),
+		fc: &mock_services.ForkChoiceStorageMock{
+			Headers:                map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: f.head.Slot()}},
+			Ancestors:              map[uint64]forkchoice.ForkChoiceNode{first: {Root: root}},
+			FinalizedCheckpointVal: target,
+		},
+	}
+	for _, slot := range []uint64{first, first + 1} {
+		t.Run(fmt.Sprintf("slot %d", slot), func(t *testing.T) {
+			service, _, votes := fixture.attestationService(t)
+			service.batchSignatureVerifier.Start()
+			data := &solid.AttestationData{Slot: slot, BeaconBlockRoot: root, Target: target}
+			sig := f.sign(t, data, f.cfg.DomainBeaconAttester, target.Epoch)
+			subnet := uint64(0)
+			err := service.ProcessMessage(t.Context(), &subnet, &AttestationForGossip{
+				SingleAttestation: &solid.SingleAttestation{AttesterIndex: f.index, Data: data, XMSSSignature: sig},
+			})
+			require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
+			if slot == first {
+				require.NoError(t, err)
+				require.Equal(t, [][]uint64{{f.index}}, votes.calls())
+			} else {
+				require.Empty(t, votes.calls())
+				require.ErrorContains(t, err, "attester is not a member")
+			}
+		})
+	}
+}
+
 func TestAttestationServicePQ(t *testing.T) {
 	f := newPQGossipFixture(t)
 	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
