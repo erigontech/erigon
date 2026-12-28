@@ -45,6 +45,14 @@ func anchoredManifest(proofRoot string) *downloader.ChainTomlV2 {
 	}
 }
 
+// A step boundary rarely lands on a block's edge, so a block-aligned entry is
+// the uncommon one — and the only one a header can speak to.
+func alignedManifest(proofRoot string) *downloader.ChainTomlV2 {
+	m := anchoredManifest(proofRoot)
+	m.Domains["commitment"].Files[0].IsPartialBlock = false
+	return m
+}
+
 // Without the anchor on the peer entry, the download-time re-verification
 // hook never fires on this path: it runs only for an entry that carries one.
 func TestV2ToPeerManifestCarriesAnchors(t *testing.T) {
@@ -75,12 +83,26 @@ func TestAnchorValidatorDropsAnEntryContradictingTheChain(t *testing.T) {
 
 	claimed := "11" + "00000000000000000000000000000000000000000000000000000000000000"[:62]
 	validate := AnchorValidator(headerRoot, log.New())
-	got := validate(anchoredManifest(claimed))
+	got := validate(alignedManifest(claimed))
 	require.NotNil(t, got)
 	require.Empty(t, got.Domains["commitment"].Files)
 
 	matching := "22" + "00000000000000000000000000000000000000000000000000000000000000"[:62]
-	got = validate(anchoredManifest(matching))
+	got = validate(alignedManifest(matching))
+	require.Len(t, got.Domains["commitment"].Files, 1)
+}
+
+// A header records the state after a whole block, so it says nothing about a
+// root taken part-way through one. Reading that silence as a contradiction
+// withholds every commitment file a step boundary cut mid-block, which is
+// nearly all of them.
+func TestAnchorValidatorKeepsAPartialBlockEntryAHeaderCannotRecord(t *testing.T) {
+	var chainRoot [32]byte
+	chainRoot[0] = 0x22
+	headerRoot := func(uint64) ([32]byte, error) { return chainRoot, nil }
+
+	claimed := "11" + "00000000000000000000000000000000000000000000000000000000000000"[:62]
+	got := AnchorValidator(headerRoot, log.New())(anchoredManifest(claimed))
 	require.Len(t, got.Domains["commitment"].Files, 1)
 }
 

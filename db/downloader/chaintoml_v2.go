@@ -1621,8 +1621,12 @@ func describeTomlError(err error) string {
 // A header this node does not have yet is not a disagreement: a consumer
 // behind the claim's block cannot judge it, and treating "cannot check" as
 // "wrong" would reject every claim during a fresh sync.
+//
+// A partial-block root is the same kind of unjudgeable. A header records the
+// state after the whole block, so a root taken mid-block is not a claim about
+// it, and a step boundary lands inside a block far more often than on its edge.
 func anchorContradictsChain(f *DomainFileEntry, root [32]byte, headerRoot HeaderStateRootFn) (MismatchedAnchor, bool) {
-	if headerRoot == nil {
+	if headerRoot == nil || f.IsPartialBlock {
 		return MismatchedAnchor{}, false
 	}
 	chainRoot, err := headerRoot(f.AtBlock)

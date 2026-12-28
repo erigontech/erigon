@@ -526,11 +526,19 @@ func TestApplyV2AnchorsToInventory(t *testing.T) {
 	require.Empty(t, mismatches2)
 	require.Equal(t, 0, applied2, "second pass with same values is a no-op")
 
-	// Mismatch: chain reports a different stateRoot — entry rejected.
+	// Mismatch: chain reports a different stateRoot — entry rejected. Only a
+	// block-aligned root is a claim about the header, so the publisher entry
+	// is rebuilt as one.
+	alignedPublisher := snapshotinv.NewInventory()
+	require.NoError(t, alignedPublisher.AddFile(newCommitmentEntry(snapshotinv.Anchors{
+		Root: publisherRoot, AtBlock: 12345, AtTxNum: 99999,
+	})))
+	alignedManifest := GenerateV2(alignedPublisher)
+
 	consumer2 := snapshotinv.NewInventory()
 	require.NoError(t, consumer2.AddFile(newCommitmentEntry(snapshotinv.Anchors{})))
 	chainRoot := [32]byte{0xff, 0xff, 0xff, 0xff}
-	applied3, mismatches3, err := ApplyV2AnchorsToInventory(consumer2, manifest, func(b uint64) ([32]byte, error) {
+	applied3, mismatches3, err := ApplyV2AnchorsToInventory(consumer2, alignedManifest, func(b uint64) ([32]byte, error) {
 		return chainRoot, nil
 	})
 	require.NoError(t, err)
@@ -643,9 +651,15 @@ func TestApplyV2Manifest(t *testing.T) {
 	})
 
 	t.Run("mismatched_anchor_rejected", func(t *testing.T) {
+		alignedPublisher := snapshotinv.NewInventory()
+		require.NoError(t, alignedPublisher.AddFile(newCommitmentEntry(snapshotinv.Anchors{
+			Root: publisherRoot, AtBlock: 25049601, AtTxNum: 99,
+		})))
+		aligned := GenerateV2(alignedPublisher)
+
 		consumer := snapshotinv.NewInventory()
 		require.NoError(t, consumer.AddFile(newCommitmentEntry(snapshotinv.Anchors{})))
-		res, err := ApplyV2Manifest(consumer, manifestWithCoverage, func(uint64) ([32]byte, error) {
+		res, err := ApplyV2Manifest(consumer, aligned, func(uint64) ([32]byte, error) {
 			return [32]byte{0xff}, nil
 		})
 		require.NoError(t, err)
@@ -1233,4 +1247,35 @@ func TestGenerateV2_ListsAFileOnceWhateverItsSpelling(t *testing.T) {
 	require.NotNil(t, acc)
 	require.Len(t, acc.Files, 1, "one file, one manifest entry")
 	require.Equal(t, "domain/"+base, acc.Files[0].Name)
+}
+
+// A step boundary lands inside a block far more often than on its edge,
+// so a commitment file's last record is usually the state after part of
+// a block. That root is not what any header records, and the chain has
+// nothing to contradict it with.
+func TestApplyV2AnchorsToInventory_KeepsAPartialBlockRootTheHeaderCannotRecord(t *testing.T) {
+	t.Parallel()
+
+	publisher := snapshotinv.NewInventory()
+	partialRoot := [32]byte{0xcf, 0x5b, 0x01, 0x98}
+	require.NoError(t, publisher.AddFile(newCommitmentEntry(snapshotinv.Anchors{
+		Root: partialRoot, AtBlock: 4262685, AtTxNum: 160546874, IsPartialBlock: true,
+	})))
+	manifest := GenerateV2(publisher)
+
+	consumer := snapshotinv.NewInventory()
+	require.NoError(t, consumer.AddFile(newCommitmentEntry(snapshotinv.Anchors{})))
+
+	applied, mismatches, err := ApplyV2AnchorsToInventory(consumer, manifest, func(uint64) ([32]byte, error) {
+		return [32]byte{0x8c, 0x3d, 0x5f, 0x89}, nil
+	})
+	require.NoError(t, err)
+	require.Empty(t, mismatches,
+		"a mid-block root makes no claim about the header's stateRoot")
+	require.Equal(t, 1, applied)
+
+	files := consumer.AllDomainFiles(snapshotinv.DomainCommitment)
+	require.Len(t, files, 1)
+	require.True(t, files[0].Anchors.IsPartialBlock,
+		"the entry stays marked unverifiable against a header")
 }

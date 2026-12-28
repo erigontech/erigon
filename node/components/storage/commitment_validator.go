@@ -556,15 +556,11 @@ func extractBootstrapCommitmentAnchors(ctx context.Context, inv *snapshot.Invent
 			continue
 		}
 		inv.RegisterStepBlockBoundary(entry.ToStep, info.BlockNum)
-		// Phase A doesn't know PartialBlock (needs body for txnum range)
-		// — leave IsPartialBlock=false. Historical bootstrap files are
-		// block-aligned by retire convention; partial-block files only
-		// appear at the tip and the lifecycle path runs full validation
-		// on those (including PartialBlock detection via Phase C).
 		inv.SetAnchors(entry.Name, snapshot.Anchors{
-			Root:    info.RootHash,
-			AtBlock: info.BlockNum,
-			AtTxNum: info.TxNum,
+			Root:           info.RootHash,
+			AtBlock:        info.BlockNum,
+			AtTxNum:        info.TxNum,
+			IsPartialBlock: info.PartialBlock(),
 		})
 		extracted++
 	}

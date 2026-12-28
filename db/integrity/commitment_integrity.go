@@ -207,7 +207,15 @@ type CommitmentRootInfo struct {
 	BlockMaxTxNum uint64
 }
 
+// PartialBlock reports whether this root is beyond a header's reach: taken
+// mid-block, or taken without the block's txnum range to place it. An info
+// that never learned the range has not established alignment, and offering an
+// unplaced root as one a header can check is how a publisher ends up
+// contradicted by every consumer.
 func (info CommitmentRootInfo) PartialBlock() bool {
+	if info.BlockMaxTxNum == 0 {
+		return true
+	}
 	return v2.IsPartialBlock(info.TxNum, info.BlockMaxTxNum)
 }
 
@@ -223,10 +231,8 @@ func (info CommitmentRootInfo) PartialBlock() bool {
 //
 // Returns an info struct populated with RootHash / BlockNum / TxNum.
 // BlockMinTxNum / BlockMaxTxNum are NOT set (those are Phase C — see
-// LoadCommitmentRoot). Caller must use PartialBlock() with care: it
-// returns true unconditionally for an info with BlockMaxTxNum=0; the
-// publisher-side bootstrap path should use the manifest's
-// IsPartialBlock flag instead.
+// LoadCommitmentRoot), so PartialBlock() on the result reports true: Phase A
+// cannot place the root at a block's end.
 //
 // Failures here are ErrCommitmentRecordInvalid (file format / record
 // content invariants). Genuine corruption — caller should quarantine.
