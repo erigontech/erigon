@@ -259,6 +259,30 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountAt","params":["0x123456.
 | ------ | ----------------------------------------------------- |
 | Object | `balance`, `nonce`, `code` and `codeHash` of the account; zero values for an account that does not exist. `null` if the block hash is not known; an error if the block is not canonical |
 
+### debug\_accountInfoAt
+
+Returns the balance, nonce and code of an account immediately after a transaction, before any end-of-block rewards. `debug_accountAt` reads the state before the transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --------- | ---- | ----------- |
+| block | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
+| txIndex | Integer or QUANTITY | Zero-based index of a transaction in the block. An out-of-range index returns `-32602`. |
+| address | DATA, 20 Bytes | Account address |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_accountInfoAt","params":["0x123456","0x0","0x0000000000000000000000000000000000000001"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| ---- | ----------- |
+| Object | `balance` and `nonce` as hex quantities and `code` as hex bytes. A missing account returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. Pruned history returns error `4444`. |
+
 ### debug\_getModifiedAccountsByNumber
 
 Returns the accounts modified in a block, or in a range of blocks, selected by number. With one parameter, the accounts modified in that block. With two, the accounts modified in the blocks after `startNumber` up to and including `endNumber`, as in Geth. `startNumber` must be lower than `endNumber`, and neither can be above the latest executed block.

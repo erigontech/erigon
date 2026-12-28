@@ -173,7 +173,7 @@ func readCode(reader state.StateReader, addr accounts.Address, acc *accounts.Acc
 	return reader.ReadAccountCode(addr)
 }
 
-// AccountInfo is eth_getAccountInfo's answer.
+// AccountInfo is returned by eth_getAccountInfo and debug_accountInfoAt.
 type AccountInfo struct {
 	Balance hexutil.U256   `json:"balance"`
 	Nonce   hexutil.Uint64 `json:"nonce"`
@@ -189,7 +189,10 @@ func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, 
 		return nil, err
 	}
 	defer tx.Rollback()
+	return readAccountInfo(reader, address)
+}
 
+func readAccountInfo(reader state.StateReader, address common.Address) (*AccountInfo, error) {
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
 	if err != nil {
