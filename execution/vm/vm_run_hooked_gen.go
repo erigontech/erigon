@@ -147,6 +147,9 @@ frames:
 							break run
 						}
 
+						if pos.Uint64()-1+1 < pc {
+							gasLeft = selfLoopGasLeft(jt, callContext.Contract.Code, pos.Uint64()-1+1, pc, gasLeft, stack.len())
+						}
 						pc = pos.Uint64() - 1
 						skip := min(gasLeft, params.JumpdestGas) / params.JumpdestGas
 						gasLeft -= skip * params.JumpdestGas

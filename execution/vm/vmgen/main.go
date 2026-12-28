@@ -400,6 +400,9 @@ func inlineReturns(body string, o fastOp) string {
 			step = "pc++\nn := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
+		case o.name == "JUMP":
+			step = "if " + next + "+1 < pc {\ngasLeft = selfLoopGasLeft(jt, callContext.Contract.Code, " + next + "+1, pc, gasLeft, stack.len())\n}\n" +
+				"pc = " + next + "\nskip := min(gasLeft, params.JumpdestGas) / params.JumpdestGas\ngasLeft -= skip * params.JumpdestGas\npc += skip + 1\ncontinue run"
 		case o.jump:
 			// A valid destination holds a JUMPDEST: charge it here and step over it.
 			// min instead of an if: the if costs every jump a taken branch.
