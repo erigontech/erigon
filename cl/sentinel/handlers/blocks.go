@@ -111,27 +111,25 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return nil
 	}
 	code := byte(ResourceUnavailablePrefix)
-	if req.StartSlot > 0 {
-		blocks, empty, err := c.readRangeOfHead(tx, nextSlot, endSlot)
-		if err != nil {
-			log.Debug("[Sentinel] beaconBlocksByRange: cannot read the range of the head", "start", nextSlot, "end", endSlot, "err", err)
-			code = ServerErrorPrefix
+	blocks, empty, err := c.readRangeOfHead(tx, nextSlot, endSlot)
+	if err != nil {
+		log.Debug("[Sentinel] beaconBlocksByRange: cannot read the range of the head", "start", nextSlot, "end", endSlot, "err", err)
+		code = ServerErrorPrefix
+	}
+	if empty && !blockNotHeld && req.StartSlot > 0 {
+		return nil
+	}
+	for _, block := range blocks {
+		if written >= limit || c.responseBudgetSpent(start, written) {
+			break
 		}
-		if empty && !blockNotHeld {
-			return nil
+		if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
+			return err
 		}
-		for _, block := range blocks {
-			if written >= limit || c.responseBudgetSpent(start, written) {
-				break
-			}
-			if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
-				return err
-			}
-			written++
-		}
-		if written > 0 {
-			return nil
-		}
+		written++
+	}
+	if written > 0 {
+		return nil
 	}
 	if err := c.renewChunkWriteDeadline(s, start); err != nil {
 		return err
