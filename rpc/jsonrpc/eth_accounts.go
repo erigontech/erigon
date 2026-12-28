@@ -104,7 +104,7 @@ func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, bloc
 func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ *hexutil.Uint64, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	if blockNrOrHash.IsPending() {
+	if blockNrOrHash.IsPending() && api.txPool != nil {
 		reply, err := api.txPool.Nonce(ctx, &txpoolproto.NonceRequest{
 			Address: gointerfaces.ConvertAddressToH160(address),
 		}, &grpc.EmptyCallOption{})

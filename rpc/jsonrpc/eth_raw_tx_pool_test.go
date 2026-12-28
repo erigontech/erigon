@@ -116,12 +116,13 @@ func TestPendingTransactionCountWithoutPool(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, *want)
 
-	for name, err := range map[string]error{
-		"direct client": txpool.ErrPoolDisabled,
-		"remote client": status.Error(codes.Unknown, txpool.ErrPoolDisabled.Error()),
+	for name, pool := range map[string]txpoolproto.TxpoolClient{
+		"no pool client":               nil,
+		"pool disabled, direct client": failingTxPool{err: txpool.ErrPoolDisabled},
+		"pool disabled, remote client": failingTxPool{err: status.Error(codes.Unknown, txpool.ErrPoolDisabled.Error())},
 	} {
-		t.Run("pool disabled, "+name, func(t *testing.T) {
-			api := newEthApiForTest(base, m.DB, failingTxPool{err: err}, nil)
+		t.Run(name, func(t *testing.T) {
+			api := newEthApiForTest(base, m.DB, pool, nil)
 			got, err := api.GetTransactionCount(t.Context(), m.Address, &pending)
 			require.NoError(t, err)
 			require.Equal(t, want, got)
