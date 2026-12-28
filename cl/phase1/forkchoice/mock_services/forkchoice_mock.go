@@ -895,6 +895,9 @@ func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 func (f *ForkChoiceStorageMock) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
 	f.envelopesMu.Lock()
 	defer f.envelopesMu.Unlock()
+	if f.GossipEnvelopes == nil {
+		f.GossipEnvelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	}
 	f.GossipEnvelopes[signedEnvelope.Message.BeaconBlockRoot] = signedEnvelope
 }
 
