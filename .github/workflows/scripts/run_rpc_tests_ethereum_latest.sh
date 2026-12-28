@@ -31,7 +31,6 @@ DISABLED_TEST_LIST=(
    eth_fillTransaction/test_13.json # Geth returns -32000 for differing data/input, Erigon -32602 (invalid params)
    ots_
    parity_
-   trace_
 )
 
 # Transform the array into a comma-separated string

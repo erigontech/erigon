@@ -177,7 +177,7 @@ func (emptyBlobStore) ReadBlobSidecars(context.Context, uint64, common.Hash) ([]
 func (b *BlobArchiveStoreFill) fill(ctx context.Context, db kv.RoDB, blocks freezeblocks.BeaconSnapshotReader, store blob_storage.BlobStorage, segments []*snapshotsync.VisibleSegment) error {
 	ranges := hotBlobRanges(segments, b.FromSlot, b.ToSlot)
 	if len(ranges) == 0 {
-		return errors.New("all requested slots are served from blob segments, which this command does not repair")
+		return errors.New("all requested slots are covered by blob segments, which this command does not repair")
 	}
 	if err := db.View(ctx, func(tx kv.Tx) error { return checkRangeIndexed(ctx, tx, b.FromSlot, b.ToSlot) }); err != nil {
 		return err

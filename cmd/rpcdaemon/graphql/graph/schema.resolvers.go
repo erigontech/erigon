@@ -11,7 +11,6 @@ import (
 	"math"
 	"math/big"
 	"strconv"
-	"strings"
 
 	"github.com/99designs/gqlgen/graphql"
 
@@ -31,7 +30,7 @@ func (r *accountResolver) Storage(ctx context.Context, obj *model.Account, slot 
 		return "", fmt.Errorf("slot must be a 0x-prefixed 32-byte hex string, got %q", slot)
 	}
 	addr := common.HexToAddress(obj.Address)
-	return r.GraphQLAPI.GetAccountStorage(ctx, addr, slot, rpc.BlockNumber(obj.BlockNum))
+	return r.GraphQLAPI.GetAccountStorage(ctx, addr, slot, obj.StateBlock())
 }
 
 // Parent is the resolver for the parent field.
@@ -50,7 +49,7 @@ func (r *blockResolver) Miner(ctx context.Context, obj *model.Block, block *uint
 	if obj.Miner == nil || obj.Miner.Address == "" {
 		return nil, fmt.Errorf("block %d has no miner", obj.Number)
 	}
-	return r.resolveAccountAtBlock(ctx, obj.Miner.Address, obj.Number, block)
+	return r.resolveAccount(ctx, obj.Miner.Address, obj.Miner.BlockNum, obj.Miner.BlockHash, block)
 }
 
 // TransactionAt is the resolver for the transactionAt field.
@@ -88,7 +87,7 @@ func (r *blockResolver) Account(ctx context.Context, obj *model.Block, address s
 	if !common.IsHexAddress(address) {
 		return nil, fmt.Errorf("invalid address %q", address)
 	}
-	return r.resolveAccountAtBlock(ctx, address, obj.Number, nil)
+	return r.resolveAccount(ctx, address, obj.Number, obj.Hash, nil)
 }
 
 // Call is the resolver for the call field.
@@ -97,7 +96,7 @@ func (r *blockResolver) Call(ctx context.Context, obj *model.Block, data model.C
 	if err != nil {
 		return nil, err
 	}
-	res, err := r.GraphQLAPI.Call(ctx, rpc.BlockNumber(obj.Number), args)
+	res, err := r.GraphQLAPI.Call(ctx, obj.StateBlock(), args)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +113,7 @@ func (r *blockResolver) EstimateGas(ctx context.Context, obj *model.Block, data 
 	if err != nil {
 		return 0, err
 	}
-	return r.GraphQLAPI.EstimateGas(ctx, rpc.BlockNumber(obj.Number), args)
+	return r.GraphQLAPI.EstimateGas(ctx, obj.StateBlock(), args)
 }
 
 // Account is the resolver for the account field.
@@ -125,7 +124,7 @@ func (r *logResolver) Account(ctx context.Context, obj *model.Log, block *uint64
 	if obj.Account == nil || obj.Account.Address == "" {
 		return nil, fmt.Errorf("log has no account address")
 	}
-	return r.resolveAccountAtBlock(ctx, obj.Account.Address, obj.Account.BlockNum, block)
+	return r.resolveAccount(ctx, obj.Account.Address, obj.Account.BlockNum, obj.Account.BlockHash, block)
 }
 
 // SendRawTransaction is the resolver for the sendRawTransaction field.
@@ -146,19 +145,8 @@ func (r *pendingResolver) Account(ctx context.Context, obj *model.Pending, addre
 	if !common.IsHexAddress(address) {
 		return nil, fmt.Errorf("invalid address %q", address)
 	}
-	addr := common.HexToAddress(address)
-	balance, nonce, code, err := r.GraphQLAPI.GetAccountInfo(ctx, addr, rpc.PendingBlockNumber)
-	if err != nil {
-		return nil, err
-	}
-	pendingBlockNum := rpc.PendingBlockNumber
-	return &model.Account{
-		Address:          strings.ToLower(address),
-		Balance:          balance,
-		TransactionCount: nonce,
-		Code:             code,
-		BlockNum:         uint64(pendingBlockNum),
-	}, nil
+	pending := rpc.PendingBlockNumber
+	return r.resolveAccount(ctx, address, uint64(pending), "", nil)
 }
 
 // Call is the resolver for the call field.
@@ -167,7 +155,7 @@ func (r *pendingResolver) Call(ctx context.Context, obj *model.Pending, data mod
 	if err != nil {
 		return nil, err
 	}
-	res, err := r.GraphQLAPI.Call(ctx, rpc.PendingBlockNumber, args)
+	res, err := r.GraphQLAPI.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), args)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +172,7 @@ func (r *pendingResolver) EstimateGas(ctx context.Context, obj *model.Pending, d
 	if err != nil {
 		return 0, err
 	}
-	return r.GraphQLAPI.EstimateGas(ctx, rpc.PendingBlockNumber, args)
+	return r.GraphQLAPI.EstimateGas(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), args)
 }
 
 // Block is the resolver for the block field.
@@ -260,7 +248,11 @@ func (r *queryResolver) Transaction(ctx context.Context, hash string) (*model.Tr
 		return nil, err
 	}
 	if !ok {
-		return nil, nil
+		txn, ok, err := r.GraphQLAPI.GetPoolTransaction(ctx, txHash)
+		if err != nil || !ok {
+			return nil, err
+		}
+		return buildPendingTransaction(txn), nil
 	}
 
 	blockNumberStr := strconv.FormatUint(blockNum, 10)
@@ -335,7 +327,7 @@ func (r *transactionResolver) From(ctx context.Context, obj *model.Transaction, 
 	if obj.From == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.From.BlockNum, block)
+	return r.resolveAccount(ctx, obj.From.Address, obj.From.BlockNum, obj.From.BlockHash, block)
 }
 
 // To is the resolver for the to field.
@@ -343,7 +335,7 @@ func (r *transactionResolver) To(ctx context.Context, obj *model.Transaction, bl
 	if obj.To == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.To.BlockNum, block)
+	return r.resolveAccount(ctx, obj.To.Address, obj.To.BlockNum, obj.To.BlockHash, block)
 }
 
 // CreatedContract is the resolver for the createdContract field.
@@ -351,7 +343,7 @@ func (r *transactionResolver) CreatedContract(ctx context.Context, obj *model.Tr
 	if obj.CreatedContract == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.CreatedContract.BlockNum, block)
+	return r.resolveAccount(ctx, obj.CreatedContract.Address, obj.CreatedContract.BlockNum, obj.CreatedContract.BlockHash, block)
 }
 
 // Account returns AccountResolver implementation.

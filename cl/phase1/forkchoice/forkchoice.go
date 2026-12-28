@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	statelru "github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -218,9 +220,9 @@ type ForkChoiceStore struct {
 	voteTally         voteTally
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
-	eth2Roots           *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
-	validatedHead       common.Hash
-	unverifiedFinalized sync.Map
+	eth2Roots             *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
+	validatedHead         common.Hash
+	verifiedFinalizedSlot atomic.Uint64
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
@@ -576,6 +578,7 @@ func NewForkChoiceStore(
 	}
 	f.justifiedCheckpoint.Store(anchorCheckpoint)
 	f.finalizedCheckpoint.Store(anchorCheckpoint)
+	f.verifiedFinalizedSlot.Store(slot)
 	f.unrealizedFinalizedCheckpoint.Store(anchorCheckpoint)
 	f.unrealizedJustifiedCheckpoint.Store(anchorCheckpoint)
 	// Store anchor root in per-block unrealized maps so filter_block_tree
@@ -674,41 +677,10 @@ func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash c
 // IsBlobDataAvailable returns the local node's assessment of blob data availability
 // for a given block. Used by the payload_attestation_data beacon API so PTC validators
 // can independently determine the blob_data_available flag.
-// Returns true when: (a) the envelope exists and the committed bid has zero blob
-// commitments (trivially available), or (b) PeerDAS confirms custody columns are present.
 // [New in Gloas:EIP7732]
-func (f *ForkChoiceStore) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
-	// Envelope must exist locally
-	if !f.forkGraph.HasEnvelope(blockRoot) {
-		return false
-	}
-
-	// Get the block to inspect its committed bid's blob commitments
+func (f *ForkChoiceStore) IsBlobDataAvailable(blockRoot common.Hash) bool {
 	block, ok := f.forkGraph.GetBlock(blockRoot)
-	if !ok || block == nil {
-		return false
-	}
-
-	committedBid := block.Block.Body.GetSignedExecutionPayloadBid()
-	if committedBid == nil || committedBid.Message == nil {
-		// No bid → no blobs → trivially available
-		return true
-	}
-
-	if committedBid.Message.BlobKzgCommitments.Len() == 0 {
-		// No blob commitments → trivially available
-		return true
-	}
-
-	// Has blob commitments — check PeerDAS
-	if f.peerDas == nil {
-		return false
-	}
-	available, err := f.peerDas.IsDataAvailable(slot, blockRoot)
-	if err != nil {
-		return false
-	}
-	return available
+	return ok && block != nil && f.envelopeColumnsAvailable(blockRoot, block)
 }
 
 // Highest seen returns highest seen slot
@@ -1518,20 +1490,46 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		if hasValidated && root == validatedRoot {
 			break
 		}
-		coversFinalized = coversFinalized || root == finalized.Root
+		if root == finalized.Root {
+			coversFinalized = true
+			f.verifiedFinalizedSlot.Store(block.Block.Slot)
+		}
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			f.validateInlinePayloadLocked(root, payload.BlockHash)
 		}
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
-	if coversFinalized {
-		f.unverifiedFinalized.Clear()
-		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
-			_, retained := f.forkGraph.GetHeader(root)
-			return !retained
-		})
+	if !coversFinalized {
+		f.advanceVerifiedFinalizedSlotLocked()
+		return
 	}
+	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		_, retained := f.forkGraph.GetHeader(root)
+		return !retained
+	})
+}
+
+func (f *ForkChoiceStore) advanceVerifiedFinalizedSlotLocked() {
+	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
+	for root := finalized.Root; ; {
+		block, ok := f.forkGraph.GetBlock(root)
+		if !ok || block == nil || block.Block.Slot <= f.verifiedFinalizedSlot.Load() {
+			return
+		}
+		status, _ := f.payloadStatusAuthority(root)
+		beforeMerge := block.Version() < clparams.GloasVersion && !hasInlinePayload(block)
+		if status == execution_client.PayloadStatusValidated || beforeMerge {
+			f.verifiedFinalizedSlot.Store(block.Block.Slot)
+			return
+		}
+		root = block.Block.ParentRoot
+	}
+}
+
+func hasInlinePayload(block *cltypes.SignedBeaconBlock) bool {
+	payload := block.Block.Body.ExecutionPayload
+	return payload != nil && payload.BlockHash != (common.Hash{})
 }
 
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
@@ -1540,7 +1538,6 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
-		f.unverifiedFinalized.Delete(root)
 	}
 	f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 }
@@ -1625,7 +1622,6 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		case execution_client.PayloadStatusValidated:
 			f.forkGraph.MarkPayloadAvailable(blockRoot)
 			f.forkGraph.MarkPayloadAccepted(blockRoot, true)
-			f.unverifiedFinalized.Delete(blockRoot)
 		case execution_client.PayloadStatusInvalidated:
 			f.invalidatePayloadRoot(blockRoot, location)
 		}
@@ -1873,12 +1869,27 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated {
 		return false
 	}
+	verifiedSlot := f.verifiedFinalizedSlot.Load()
 	block, ok := f.forkGraph.GetBlock(root)
-	if !ok || block == nil {
-		_, unverified := f.unverifiedFinalized.Load(root)
-		return unverified
+	if ok && block != nil {
+		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
 	}
-	return block.Block.Body.ExecutionPayload != nil && block.Block.Body.ExecutionPayload.BlockHash != (common.Hash{})
+	if f.db == nil || root == f.forkGraph.AnchorRoot() {
+		return false
+	}
+	var slot *uint64
+	var blockHash common.Hash
+	err := f.db.View(kv.WithNonBlockingAcquire(context.Background()), func(tx kv.Tx) (err error) {
+		if slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, root); err != nil {
+			return err
+		}
+		blockHash, err = beacon_indicies.ReadExecutionBlockHash(tx, root)
+		return err
+	})
+	if err != nil {
+		return true
+	}
+	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {

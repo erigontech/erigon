@@ -263,7 +263,7 @@ func TestNewCaplinRetention(t *testing.T) {
 }
 
 func TestCaplinColumnOverrideOnRestart(t *testing.T) {
-	columns := clparams.CaplinConfig{ColumnKeepSlots: 1, RetentionAdvice: "use no new flag"}
+	columns := clparams.CaplinConfig{ColumnKeepSlots: 1, RetentionAdvice: "use no new flag; the default column window can turn lazy blob storage back on for supernodes"}
 	minimal := clparams.CaplinRetention{}
 
 	t.Run("pending", func(t *testing.T) {
@@ -289,7 +289,7 @@ func TestCaplinColumnOverrideOnRestart(t *testing.T) {
 }
 
 func TestNewCaplinOverrideFlags(t *testing.T) {
-	const advice = "use --caplin.prune.sidecars=131072"
+	const advice = "use --caplin.prune.sidecars=131072; forward sync waits for missing beacon blocks back to the start of the blob serving window"
 	minimal := clparams.CaplinRetention{}
 	window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
 	override := clparams.CaplinConfig{ImmediateBlobsBackfilling: true, RetentionAdvice: advice, AdvisedRetention: window}
@@ -343,7 +343,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		indexPath := stack.Config().Dirs.CaplinIndexing
 		logs := runCaplinWithRetention(t, stack, clparams.CaplinConfig{
 			EnableEngineAPI: true, ImmediateBlobsBackfilling: true,
-			RetentionAdvice: "the --caplin.prune.* flags are ignored when engine API is enabled",
+			RetentionAdvice: "the --caplin.prune.* flags are ignored when engine API is enabled; --caplin.blobs-immediate-backfill still applies and has no replacement in this mode",
 		})
 		requireCaplinRetention(t, indexPath, nil, &minimal)
 		require.Empty(t, logs)
@@ -535,10 +535,11 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		name        string
 		first       *clparams.CaplinConfig
 		replacement clparams.CaplinRetention
+		blocksNote  string
 	}{
-		{"long column override needs a new database", nil, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}},
-		{"longer columns after immediate backfill", &override, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}},
-		{"longer columns after plain start", &clparams.CaplinConfig{}, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}},
+		{"long column override needs a new database", nil, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}, "this also downloads and keeps all beacon blocks"},
+		{"longer columns after immediate backfill", &override, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}, "forward sync waits for missing beacon blocks back to the start of the blob serving window"},
+		{"longer columns after plain start", &clparams.CaplinConfig{}, clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}, "forward sync waits for missing beacon blocks back to the start of the blob serving window"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := newStackWithTmpFile(t)
@@ -548,7 +549,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 			replacement := tc.replacement
 			logs := runCaplinWithRetention(t, stack, clparams.CaplinConfig{
 				ColumnKeepSlots: replacement.Sidecars.Distance, AdvisedRetention: replacement,
-				RetentionAdvice: "use " + replacement.Flags() + "; --caplin.prune.sidecars also takes all data columns and stores whole blobs",
+				RetentionAdvice: "use " + replacement.Flags() + "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; " + tc.blocksNote,
 			})
 			require.Contains(t, logs, "need a new Caplin database")
 			require.Contains(t, logs, replacement.Flags())
@@ -560,7 +561,8 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		replacement := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}
 		runCaplinWithRetention(t, stack, clparams.CaplinConfig{
-			ColumnKeepSlots: 2_000_000, AdvisedRetention: replacement, RetentionAdvice: "use " + replacement.Flags(),
+			ColumnKeepSlots: 2_000_000, AdvisedRetention: replacement,
+			RetentionAdvice: "use " + replacement.Flags() + "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; this also downloads and keeps all beacon blocks",
 		})
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
 		cfg.CaplinConfig = caplinPruneConfig(blocks)

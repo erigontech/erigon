@@ -1105,7 +1105,7 @@ var (
 	}
 	CaplinPruneSidecarsFlag = cli.StringFlag{
 		Name:  "caplin.prune.sidecars",
-		Usage: "A slot count keeps blobs and data column sidecars for that many slots. The minimum is one serving window. Caplin backfills only one window for a slot count. from:<slot> keeps blobs from that slot. keep-all keeps all blobs. Both need --caplin.prune.distance=keep-all and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.",
+		Usage: "A slot count keeps blobs and data column sidecars for that many slots behind the current slot. The minimum is one serving window. Caplin backfills only one window for a slot count. from:<slot> keeps blobs from that slot. keep-all keeps all blobs. Both need --caplin.prune.distance=keep-all and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.",
 	}
 	CaplinPruneStatesFlag = cli.StringFlag{
 		Name:  "caplin.prune.states",
@@ -1113,32 +1113,32 @@ var (
 	}
 	CaplinArchiveBlocksFlag = cli.BoolFlag{
 		Name:  "caplin.blocks-archive",
-		Usage: "sets whether backfilling is enabled for caplin",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all) Download and keep all beacon blocks.",
 		Value: false,
 	}
 	CaplinArchiveStatesFlag = cli.BoolFlag{
 		Name:  "caplin.states-archive",
-		Usage: "enables archival node for historical states in caplin (it will enable block archival as well)",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all) Keep all beacon states and blocks.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "Enable blob backfill. Switching from a bounded archive to a full blob archive requires a reset. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. Switching from a bounded archive to a full blob archive requires a reset. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-immediate-backfill",
-		Usage: "sets whether caplin should immediately backfill blobs (4096 epochs)",
+		Usage: "(DEPRECATED: Use --caplin.prune.sidecars with the chain's sidecar window) Backfill one blob serving window.",
 		Value: false,
 	}
 	CaplinBlobsBackfillEndpointFlag = cli.StringSliceFlag{
 		Name:  "caplin.blobs-backfill-endpoint",
-		Usage: "beacon API endpoint that the blob backfill asks for a block's blobs before peers; repeat for fallback endpoints. Blobs are verified against the block before they are stored. Without --caplin.blobs-archive only the blob retention window is backfilled",
+		Usage: "beacon API endpoint that the blob backfill asks for a block's blobs before peers; repeat for fallback endpoints. Blobs are verified against the block before they are stored. Without a blob archive, Caplin backfills only the blob serving window.",
 	}
 	CaplinBlobsBackfillEndpointWorkersFlag = cli.IntFlag{
 		Name:  "caplin.blobs-backfill-endpoint-workers",
@@ -1147,12 +1147,12 @@ var (
 	}
 	CaplinDisableBlobPruningFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-no-pruning",
-		Usage: "disable blob pruning in caplin",
+		Usage: "(DEPRECATED: No replacement) Disable blob pruning in Caplin.",
 		Value: false,
 	}
 	CaplinColumnKeepSlotsFlag = cli.Uint64Flag{
 		Name:  "caplin.columns-keep-slots",
-		Usage: "number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
+		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
 		Value: 0,
 	}
 	CaplinDisableCheckpointSyncFlag = cli.BoolFlag{
@@ -1984,10 +1984,10 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's state backfilling is disabled when engine API is enabled")
 		}
 		if ctx.IsSet(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name) {
-			log.Warn("Caplin's blob backfilling is disabled when engine API is enabled")
+			log.Warn("Caplin's blob archive flags are ignored when engine API is enabled")
 		}
-		if ctx.IsSet(CaplinImmediateBlobBackfillFlag.Name) {
-			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
+		if ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) {
+			log.Warn("Caplin still backfills one blob serving window when engine API is enabled")
 		}
 	}
 	cfg.CaplinConfig.RetentionAdvice, cfg.CaplinConfig.AdvisedRetention = warnDeprecatedCaplinRetentionFlags(ctx, cfg)
