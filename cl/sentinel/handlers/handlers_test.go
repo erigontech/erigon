@@ -157,9 +157,8 @@ func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
 	server.SetStreamHandler(protocol.ID(communication.PingProtocolV1), c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
 		return ErrResourceUnavailable
 	}))
-	stream, err := client.NewStream(t.Context(), server.ID(), protocol.ID(communication.PingProtocolV1))
-	require.NoError(t, err)
-	require.NoError(t, stream.CloseWrite())
+	stream := openPing(t, client, server)
+	defer stream.Close()
 
 	response, err := io.ReadAll(stream)
 
