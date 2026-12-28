@@ -1302,6 +1302,10 @@ func TestPostExecutionPayloadEnvelopePreservesConcurrentStoredDuplicateResponses
 	var reads atomic.Int32
 	fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 		reads.Add(1)
+		// The first lookup must keep its claim until it records the arrival.
+		if _, err := fcu.EnvelopeGossipAdmissions.TryClaim(envelope.Message.BeaconBlockRoot, envelope.Message.BuilderIndex); !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+			t.Errorf("claim released before stored receipt was recorded: %v", err)
+		}
 		return envelope, nil
 	}
 	body, err := json.Marshal(envelope)

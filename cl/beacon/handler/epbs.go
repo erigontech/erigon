@@ -1130,7 +1130,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	gossipWithContents := canonical && validation == BlockPublishingValidationGossip && contents != nil
-	admissionToken, err := a.forkchoiceStore.ClaimExecutionPayloadEnvelopeForGossip(
+	admissionToken, err := a.forkchoiceStore.ClaimExecutionPayloadEnvelopeForPost(
 		r.Context(),
 		signedEnvelope.Message.BeaconBlockRoot,
 		signedEnvelope.Message.BuilderIndex,
@@ -1149,6 +1149,14 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		return true
 	}
+	// Do not wake the waiter until the matching receipt is visible. Otherwise
+	// both requests can read the same stored envelope before either records it.
+	if err == nil && a.forkchoiceStore.HasEnvelope(gossipKey.BeaconBlockRoot) {
+		err = forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
+	} else if err == nil && r.Context().Err() != nil {
+		a.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(admissionToken, false)
+		err = r.Context().Err()
+	}
 	claimed := err == nil
 	retry := executionPayloadEnvelopeRetry{}
 	retrying := false
@@ -1158,7 +1166,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			lookupRequired := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired)
 			// The anchor envelope is stored at checkpoint sync without data availability, the state transition or a broadcast by this node.
 			answerFromState := gossipWithContents && signedEnvelope.Message.BeaconBlockRoot != a.forkchoiceStore.AnchorRoot()
-			matched := lookupRequired && recordStoredArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
+			matched := false
+			if lookupRequired {
+				persisted := a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot)
+				matched = recordStoredArrival(persisted)
+				a.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(admissionToken, persisted != nil)
+			}
 			if lookupRequired && !matched {
 				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
 					w.WriteHeader(http.StatusAccepted)
@@ -1173,9 +1186,10 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 			retry, retrying, retryClaimed = a.claimExecutionPayloadEnvelopeRetry(gossipKey, requestRoot)
-			// A plain AlreadySeen can also race a store. A non-owner must leave admission intact on a miss.
+			// A plain AlreadySeen can also race a store. Do not clear admission on a miss.
+			// Only read for timing if this request can improve the stored receipt.
 			if !matched && !retryClaimed &&
-				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
+				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt.Add(time.Nanosecond))) {
 				matched = recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 			}
 			if !retrying {
@@ -1356,10 +1370,14 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// the import returned: an ignored or interrupted import does not recheck it.
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadInvalidated).WriteTo(w)
 			return
-		case canonical && validation != BlockPublishingValidationGossip && errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending):
-			recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-			return
+		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending):
+			if !envelopeFirst { // Contents-first gossip already recorded the receipt.
+				recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+			}
+			if canonical && validation != BlockPublishingValidationGossip {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				return
+			}
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):

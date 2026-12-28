@@ -659,6 +659,17 @@ func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.H
 	}
 }
 
+func (f *ForkChoiceStorageMock) ClaimExecutionPayloadEnvelopeForPost(
+	ctx context.Context,
+	beaconBlockRoot common.Hash,
+	builderIndex uint64,
+) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+	if f.ClaimExecutionPayloadEnvelopeForGossipFunc != nil {
+		return f.ClaimExecutionPayloadEnvelopeForGossipFunc(ctx, beaconBlockRoot, builderIndex)
+	}
+	return f.EnvelopeGossipAdmissions.Claim(ctx, beaconBlockRoot, builderIndex)
+}
+
 func (f *ForkChoiceStorageMock) ClaimExecutionPayloadEnvelopeForGossip(
 	ctx context.Context,
 	beaconBlockRoot common.Hash,

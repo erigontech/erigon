@@ -1455,6 +1455,14 @@ func (f *ForkChoiceStore) QueuePendingExecutionPayloadEnvelope(signedEnvelope *c
 	f.queuePendingEnvelope(signedEnvelope, queueMissingEnvelope, receivedAt)
 }
 
+func (f *ForkChoiceStore) ClaimExecutionPayloadEnvelopeForPost(
+	ctx context.Context,
+	beaconBlockRoot common.Hash,
+	builderIndex uint64,
+) (ExecutionPayloadEnvelopeAdmissionToken, error) {
+	return f.envelopeGossipAdmissions.Claim(ctx, beaconBlockRoot, builderIndex)
+}
+
 func (f *ForkChoiceStore) ClaimExecutionPayloadEnvelopeForGossip(
 	ctx context.Context,
 	beaconBlockRoot common.Hash,

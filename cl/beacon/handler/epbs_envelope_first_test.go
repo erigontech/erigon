@@ -754,6 +754,47 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 	}
 }
 
+func TestPostBareEnvelopePendingIndices(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		legacy, mismatch, invalidated bool
+	}{
+		{name: "gossip"},
+		{name: "legacy", legacy: true},
+		{name: "different signature", mismatch: true},
+		{name: "invalidated", invalidated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				f.expirePendingLocal()
+				f.storeCustodyColumns()
+				stored := f.signedEnvelope
+				if tc.mismatch {
+					stored = f.differentEnvelope()
+				}
+				deadline := time.Now().Add(time.Millisecond)
+				f.wrapImport(func(context.Context, func() error) error {
+					time.Sleep(2 * time.Millisecond)
+					f.forkchoice.SetEnvelope(f.root, stored)
+					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+					f.payloadInvalidated = tc.invalidated
+					return forkchoice.ErrExecutionPayloadEnvelopeIndicesPending
+				})
+				if tc.legacy {
+					// Pending indices must never be reported as a completed import.
+					require.NotEqual(t, http.StatusOK, f.postLegacy(t.Context()).Code)
+				} else {
+					response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+					require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+					require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
+				}
+				require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			})
+		})
+	}
+}
+
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 1)
 	var bodyDone, gossipEntry, arrival time.Time
