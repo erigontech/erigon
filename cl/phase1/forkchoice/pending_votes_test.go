@@ -17,7 +17,9 @@
 package forkchoice
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -217,5 +219,38 @@ func TestHezeVotesAtIzarFork(t *testing.T) {
 			message, has := f.getLatestMessage(0)
 			require.False(t, has, "counted Heze vote at Izar: %+v", message)
 		})
+	}
+}
+
+func TestVotesOfOneAttestationAreNotSplitAtTheIzarFork(t *testing.T) {
+	const validators = 20_000
+	indices := make([]uint64, validators)
+	for i := range indices {
+		indices[i] = uint64(i)
+	}
+	for round := range 40 {
+		f := newPendingVotesTestStore(true)
+		f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 3
+		f.beaconCfg.InitializeForkSchedule()
+		first := f.beaconCfg.IzarForkEpoch * f.beaconCfg.SlotsPerEpoch
+		f.setTimeWithSlotStartsRun((first - 1) * f.beaconCfg.SecondsPerSlot * 1000)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			time.Sleep(time.Duration(round) * 50 * time.Microsecond)
+			f.timeMs.Store(first * f.beaconCfg.SecondsPerSlot * 1000)
+		})
+		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+			Slot: first - 2, BeaconBlockRoot: common.Hash{1}, Target: solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch - 1},
+		}}, indices)
+		wg.Wait()
+
+		counted := 0
+		for _, index := range indices {
+			if _, has := f.getLatestMessage(index); has {
+				counted++
+			}
+		}
+		require.Contains(t, []int{0, validators}, counted, "round %d", round)
 	}
 }
