@@ -62,7 +62,7 @@ const (
 	maxQueuedMessagesPerPeer = maxQueuedMessages / 4
 	maxQueuedBytesPerPeer    = maxQueuedBytes / 4
 
-	maxQueuedFeedback = maxQueuedMessages // one result for each message
+	maxQueuedFeedback = maxQueuedMessages // room for one result for each queued message
 )
 
 var (

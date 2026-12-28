@@ -727,6 +727,7 @@ func TestExchangeStopsPublishingOldBlocks(t *testing.T) {
 		n := newTestNetwork(t)
 		a := n.add("a", 1)
 		require.NoError(t, a.addColumn(testColumn(1)))
+		synctest.Wait()
 		n.slot.Add(1)
 		a.openStream("b")
 		wait(refreshInterval)
