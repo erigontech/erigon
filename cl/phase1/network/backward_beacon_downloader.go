@@ -646,13 +646,7 @@ func (b *BackwardBeaconDownloader) blockByRoot(ctx context.Context, root common.
 		b.banPeerOnError(peerId, err, start, count)
 		return nil
 	}
-	if blk := blockWithRoot(blocks, root); blk != nil {
-		return []*cltypes.SignedBeaconBlock{blk}
-	}
-	if len(blocks) > 0 && peerId != "" && b.rpc != nil {
-		b.rpc.BanPeer(peerId)
-	}
-	return nil
+	return blocks
 }
 
 // processResponses processes downloaded blocks in reverse order.

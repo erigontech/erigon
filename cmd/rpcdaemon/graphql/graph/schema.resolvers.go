@@ -260,7 +260,11 @@ func (r *queryResolver) Transaction(ctx context.Context, hash string) (*model.Tr
 		return nil, err
 	}
 	if !ok {
-		return nil, nil
+		txn, ok, err := r.GraphQLAPI.GetPoolTransaction(ctx, txHash)
+		if err != nil || !ok {
+			return nil, err
+		}
+		return buildPendingTransaction(txn), nil
 	}
 
 	blockNumberStr := strconv.FormatUint(blockNum, 10)

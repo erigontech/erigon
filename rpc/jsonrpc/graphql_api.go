@@ -114,6 +114,7 @@ type GraphQLAPI interface {
 	MaxPriorityFeePerGas(ctx context.Context) (string, error)
 	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
 	GetPendingTransactions(ctx context.Context) ([]types.Transaction, error)
+	GetPoolTransaction(ctx context.Context, hash common.Hash) (txn types.Transaction, ok bool, err error)
 }
 
 type GraphQLAPIImpl struct {
@@ -507,4 +508,17 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		result = append(result, txn)
 	}
 	return result, nil
+}
+
+// GetPoolTransaction returns ok=false when the pool does not hold the transaction or is not available.
+func (api *GraphQLAPIImpl) GetPoolTransaction(ctx context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	raw, err := poolRawTransaction(ctx, api.txPool, hash)
+	if err != nil || raw == nil {
+		return nil, false, err
+	}
+	txn, err := types.DecodeWrappedTransaction(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding pool transaction %x: %w", hash, err)
+	}
+	return txn, true, nil
 }
