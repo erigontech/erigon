@@ -797,7 +797,7 @@ func rpcToolCalls() []toolCall {
 		{
 			name: "trace_filter", desc: "Search Parity-style traces by block range and addresses",
 			params: []param{
-				{name: "fromBlock", desc: "Start block (default: latest executed; earliest scans from genesis)", kind: pString},
+				{name: "fromBlock", desc: "Start block (default: latest executed; earliest scans from the lowest block the node keeps)", kind: pString},
 				{name: "toBlock", desc: "End block (default: latest executed)", kind: pString},
 				{name: "blockHash", desc: "Single block hash, instead of fromBlock and toBlock", kind: pString},
 				{name: "fromAddress", desc: "Sender address(es), single or JSON array", kind: pString},

@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -60,8 +62,10 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -134,6 +138,31 @@ type delayedSealEngine struct {
 	rules.Engine
 	started chan struct{}
 	release chan struct{}
+}
+
+// waitStopTxnProvider is behind the parent block until the wait for that block is stopped.
+type waitStopTxnProvider struct{ fetches int }
+
+func (p *waitStopTxnProvider) ProvideTxns(ctx context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
+	select {
+	case <-txnprovider.ApplyProvideOptions(opts...).ParentBlockWaitStop:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type delayedInitializeEngine struct {
+	rules.Engine
+	delay time.Duration
+}
+
+func (e *delayedInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+) error {
+	time.Sleep(e.delay)
+	return e.Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
 type doneObservedContext struct {
@@ -1177,26 +1206,25 @@ func TestReorgBackAndForwardIntoCanonicalChain(t *testing.T) {
 }
 
 func addTwoTxnsToPool(ctx context.Context, startingNonce uint64, t *testing.T, m *execmoduletester.ExecModuleTester, txpool txpoolproto.TxpoolServer, baseFee uint64) {
+	t.Helper()
 	tx2, err := types.SignTx(types.NewTransaction(startingNonce, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
 	tx3, err := types.SignTx(types.NewTransaction(startingNonce+1, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
-	rlpTxs := make([][]byte, 2)
-	for i, tx := range []types.Transaction{tx2, tx3} {
-		var buf bytes.Buffer
-		err = tx.EncodeRLP(&buf)
-		require.NoError(t, err)
-		rlpTxs[i] = buf.Bytes()
-	}
-	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{
-		RlpTxs: rlpTxs,
-	})
+	addTxnsToPool(ctx, t, txpool, tx2, tx3)
+}
+
+func addTxnsToPool(ctx context.Context, t *testing.T, txpool txpoolproto.TxpoolServer, txns ...types.Transaction) {
+	t.Helper()
+	raw, err := types.MarshalTransactionsBinary(txns)
 	require.NoError(t, err)
-	require.Len(t, r.Errors, 2)
+	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{RlpTxs: raw})
+	require.NoError(t, err)
+	require.Len(t, r.Errors, len(txns))
 	for _, err := range r.Errors {
 		require.Equal(t, "success", err)
 	}
-	require.Len(t, r.Imported, 2)
+	require.Len(t, r.Imported, len(txns))
 	for _, res := range r.Imported {
 		require.Equal(t, txpoolproto.ImportResult_SUCCESS, res)
 	}
@@ -1345,9 +1373,13 @@ type orderedTxnProvider struct {
 	ordered []types.Transaction
 	want    types.Transaction
 	served  chan struct{}
+	delay   time.Duration
+	fetches int
 }
 
 func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
+	time.Sleep(p.delay)
 	o := txnprovider.ApplyProvideOptions(opts...)
 	var out []types.Transaction
 	for _, txn := range p.ordered {
@@ -1365,6 +1397,232 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 		}
 	}
 	return out, nil
+}
+
+func genesisBuildRequest(m *execmoduletester.ExecModuleTester, provider txnprovider.TxnProvider) *builder.Parameters {
+	request := &builder.Parameters{
+		ParentHash:            m.Genesis.Hash(),
+		Timestamp:             m.Genesis.Time() + 1,
+		Withdrawals:           []*types.Withdrawal{},
+		ParentBeaconBlockRoot: &common.Hash{},
+		CustomTxnProvider:     provider,
+	}
+	if m.ChainConfig.IsAmsterdam(request.Timestamp) {
+		request.SlotNumber = syntheticSlotNumber(m.Genesis)
+	}
+	return request
+}
+
+func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	reader := storageReader(512).Bytes()
+	alloc := func(balance int64) types.GenesisAlloc {
+		return types.GenesisAlloc{
+			sender: {Balance: big.NewInt(balance)},
+			{1}:    {Code: reader},
+			{2}:    {Code: reader},
+		}
+	}
+
+	// The pool deducts only intrinsic gas and cannot predict storage reads.
+	// The first call leaves too little gas for the second call's declared
+	// limit, or the second call's declared cost leaves too little predicted
+	// balance for the successor although its actual cost is low.
+	for _, tc := range []struct {
+		name               string
+		genesis            *types.Genesis
+		replaceFirstInPool bool
+	}{
+		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc(common.Ether)}, false},
+		{"predicted balance", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 20_000_000, Alloc: alloc(0.033 * common.Ether)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := execmoduletester.New(t,
+				execmoduletester.WithGenesisSpec(tc.genesis),
+				execmoduletester.WithKey(key),
+				execmoduletester.WithTxPool(),
+			)
+			signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+			sign := func(nonce uint64, to common.Address, gas, price uint64) types.Transaction {
+				return types.MustSignNewTx(key, *signer, types.NewTransaction(nonce, to, new(uint256.Int), gas, uint256.NewInt(price), nil))
+			}
+			firstCall := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
+			rejectedCall := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
+			successor := sign(2, common.Address{3}, 1_000_000, 2*common.GWei)
+			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
+
+			provider := &observingTxnProvider{TxnProvider: m.TxPool, txnCounts: make(chan int, 16)}
+			id, err := m.AssembleBlock(ctx, genesisBuildRequest(m, provider))
+			require.NoError(t, err)
+
+			submitBatch := func(txns ...types.Transaction) {
+				t.Helper()
+				addTxnsToPool(ctx, t, m.TxPoolGrpcServer, txns...)
+				waitForProvidedTxnCount(t, provider.txnCounts, len(txns))
+				waitForProvidedTxnCount(t, provider.txnCounts, 0)
+			}
+			firstInPool := firstCall
+			if tc.replaceFirstInPool {
+				submitBatch(firstCall)
+				// The block already includes the first call. The pool reserves
+				// less for its replacement, so it can offer a successor that
+				// looks unaffordable to the builder.
+				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
+			}
+			submitBatch(firstInPool, rejectedCall, successor)
+			wantSecond := replacement
+			if tc.replaceFirstInPool {
+				// The second call executes cheaply, so the deferred successor
+				// is affordable once the pool offers it again.
+				wantSecond = rejectedCall
+			} else {
+				submitBatch(replacement)
+			}
+
+			block, err := m.GetAssembledBlock(ctx, id)
+			require.NoError(t, err)
+			txns := block.Transactions()
+			require.Len(t, txns, 3)
+			require.Equal(t, firstCall.Hash(), txns[0].Hash())
+			require.Equal(t, wantSecond.Hash(), txns[1].Hash())
+			require.Equal(t, successor.Hash(), txns[2].Hash())
+			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
+		})
+	}
+}
+
+func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	genesis := &types.Genesis{
+		Config:   chain.TestChainOsakaConfig,
+		GasLimit: 10_000_000,
+		Alloc: types.GenesisAlloc{
+			crypto.PubkeyToAddress(key.PublicKey):   {Balance: big.NewInt(common.Ether)},
+			crypto.PubkeyToAddress(other.PublicKey): {Balance: big.NewInt(common.Ether)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(key),
+		execmoduletester.WithTxPool(),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	sign := func(sender *ecdsa.PrivateKey, nonce, gas, price uint64) types.Transaction {
+		return types.MustSignNewTx(sender, *signer, types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), gas, uint256.NewInt(price), nil))
+	}
+
+	// After the highest-priced transfer, the pool skips the large transaction
+	// but offers its successor. Filtering out that successor leaves one more
+	// transfer ready in the next batch.
+	const batchSize = 50
+	transfers := []types.Transaction{sign(key, 0, params.TxGas, 6*common.GWei)}
+	for nonce := uint64(1); nonce < batchSize; nonce++ {
+		transfers = append(transfers, sign(key, nonce, params.TxGas, 2*common.GWei))
+	}
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer, transfers...)
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer,
+		sign(other, 0, genesis.GasLimit, 4*common.GWei),
+		sign(other, 1, params.TxGas, 4*common.GWei))
+
+	var interrupted atomic.Bool
+	interrupted.Store(true)
+	for _, tc := range []struct {
+		name      string
+		interrupt *atomic.Bool
+	}{
+		{"no interrupt", nil},
+		{"interrupted", &interrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, nil), tc.interrupt)
+			require.NoError(t, err)
+			txns := built.Block.Transactions()
+			require.Len(t, txns, batchSize)
+			for i, transfer := range transfers {
+				require.Equal(t, transfer.Hash(), txns[i].Hash())
+			}
+		})
+	}
+}
+
+func TestBuildInterruptWithSlowFirstFetch(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.TestChainOsakaConfig))
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	// A full batch would normally trigger another fetch.
+	const batchSize = 50
+	txns := make([]types.Transaction, batchSize+1)
+	for i := range txns {
+		tx := types.MustSignNewTx(m.Key, *signer, types.NewTransaction(uint64(i), common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil))
+		tx.SetSender(accounts.InternAddress(m.Address))
+		txns[i] = tx
+	}
+
+	for _, tc := range []struct {
+		name        string
+		direct      bool
+		stopAfter   time.Duration
+		wantFetches int
+		wantTxns    int
+	}{
+		{"interrupt before fetch", true, 0, 1, batchSize},
+		{"interrupt during fetch", true, time.Millisecond, 1, batchSize},
+		{"stop early in fetch", false, time.Millisecond, 1, batchSize},
+		{"stop near end of fetch", false, 550 * time.Millisecond, 2, batchSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider := &orderedTxnProvider{ordered: txns, delay: 600 * time.Millisecond}
+				request := genesisBuildRequest(m, provider)
+				var built *types.BlockWithReceipts
+				var err error
+				if tc.direct {
+					var interrupted atomic.Bool
+					if tc.stopAfter == 0 {
+						interrupted.Store(true)
+					} else {
+						time.AfterFunc(tc.stopAfter, func() { interrupted.Store(true) })
+					}
+					built, err = m.BlockBuilder.Build(t.Context(), request, &interrupted)
+				} else {
+					payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, request, time.Minute, time.Minute)
+					synctest.Wait()
+					time.Sleep(tc.stopAfter)
+					provider.delay = 0
+					built, err = payload.Stop(t.Context())
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantFetches, provider.fetches)
+				require.Len(t, built.Block.Transactions(), tc.wantTxns)
+			})
+		})
+	}
+}
+
+func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	// Without nonce zero, both full batches are filtered out before execution.
+	provider := &orderedTxnProvider{delay: 250 * time.Millisecond}
+	for nonce := uint64(1); nonce <= 100; nonce++ {
+		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil)
+		tx.SetSender(accounts.InternAddress(m.Address))
+		provider.ordered = append(provider.ordered, tx)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var interrupted atomic.Bool
+		interrupted.Store(true)
+		started := time.Now()
+		built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, provider), &interrupted)
+		require.NoError(t, err)
+		require.Empty(t, built.Block.Transactions())
+		require.Equal(t, 500*time.Millisecond, time.Since(started), "the grace period should end before a third fetch")
+	})
 }
 
 func TestBuildDoesNotWaitBetweenFullBatchesOfNonceTooHighTxns(t *testing.T) {
@@ -1655,6 +1913,39 @@ func TestGetAssembledBlockIncludesTxnsOnceTxPoolCatchesUpSoonAfterStop(t *testin
 		require.NoError(t, got.err)
 		require.NotNil(t, got.result.Block)
 		require.Len(t, got.result.Block.Block.Transactions(), 2)
+	})
+}
+
+func TestBuildStartsLate(t *testing.T) {
+	engine := &delayedInitializeEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges), execmoduletester.WithEngine(engine))
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(10_000), params.TxGas, m.Genesis.BaseFee(), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	txn.SetSender(accounts.InternAddress(m.Address))
+
+	// Every delay is longer than a stopped build waits for its provider to see the parent block.
+	build := func(t *testing.T, delay time.Duration, provider txnprovider.TxnProvider) (txns int) {
+		synctest.Test(t, func(t *testing.T) {
+			engine.delay = delay
+			payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, genesisBuildRequest(m, provider), time.Minute, time.Minute)
+			started := time.Now()
+			built, err := payload.Stop(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, delay, time.Since(started))
+			txns = len(built.Block.Transactions())
+		})
+		return txns
+	}
+	t.Run("includes ready transactions", func(t *testing.T) {
+		require.Equal(t, 1, build(t, 700*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("executes nothing past the limit of a build that started on time", func(t *testing.T) {
+		require.Zero(t, build(t, 1100*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("does not wait for the parent block", func(t *testing.T) {
+		provider := &waitStopTxnProvider{}
+		require.Zero(t, build(t, 700*time.Millisecond, provider))
+		require.Equal(t, 1, provider.fetches)
 	})
 }
 
@@ -2423,6 +2714,43 @@ func TestGetPayloadBodiesServeBinaryTransactions(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, byRange, 1)
 		require.Equal(t, want.Transactions, byRange[0].Transactions, "byRange block %d", block.NumberU64())
+	}
+}
+
+// Unavailable bodies below the latest known block are served as null, also at the end of the
+// range; only the part of the range past the latest known block is left out.
+func TestGetBodiesByRangeUnavailableBodies(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	chainPack, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack))
+	err = m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chainPack.Blocks[:2] {
+			rawdb.DeleteBody(tx, block.Hash(), block.NumberU64())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		start, count uint64
+		want         []bool // whether each served entry holds a body
+	}{
+		{start: 1, count: 2, want: []bool{false, false}},
+		{start: 1, count: 5, want: []bool{false, false, true}},
+		{start: 4, count: 2, want: []bool{}},
+	} {
+		raw, err := m.ExecModule.GetBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		payload, err := m.ExecModule.GetPayloadBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		require.Len(t, raw, len(tc.want), "raw bodies %d+%d", tc.start, tc.count)
+		require.Len(t, payload, len(tc.want), "payload bodies %d+%d", tc.start, tc.count)
+		for i, present := range tc.want {
+			require.Equal(t, present, raw[i] != nil, "raw body %d", tc.start+uint64(i))
+			require.Equal(t, present, payload[i] != nil, "payload body %d", tc.start+uint64(i))
+		}
 	}
 }
 

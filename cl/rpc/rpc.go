@@ -55,6 +55,7 @@ const maxChunkBytes = int(clparams.MaxPayloadSize)
 
 var (
 	ErrInvalidResponse             = errors.New("invalid peer response")
+	ErrIncompleteResponse          = errors.New("response ended before the expected data")
 	errTooManyChunks               = errors.New("response contains more chunks than requested")
 	errChunkTooLarge               = errors.New("response chunk is larger than the requested item")
 	errBlockForkSchemaSlotMismatch = errors.New("block schema fork disagrees with the fork implied by its slot")
@@ -111,21 +112,26 @@ func (b *BeaconRpcP2P) MaxRequestPayloads() uint64 {
 	return min(b.beaconConfig.MaxRequestPayloadsLimit(), httpreqresp.MaxResponseChunks)
 }
 
-func (b *BeaconRpcP2P) sendBlocksRequest(ctx context.Context, topic string, reqData []byte, rangeStart *uint64, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
-	responses, pid, err := b.sendRequest(ctx, topic, reqData, maxChunkBytes, count)
+type blockRequest struct {
+	start, count uint64
+	roots        map[[32]byte]int
+}
+
+func (b *BeaconRpcP2P) sendBlocksRequest(ctx context.Context, topic string, reqData []byte, req blockRequest) ([]*cltypes.SignedBeaconBlock, string, error) {
+	responses, pid, err := b.sendRequest(ctx, topic, reqData, maxChunkBytes, req.count)
 	b.banOversizedResponse(ctx, pid, err)
 	if err != nil {
 		return nil, pid, err
 	}
-	blocks, err := b.decodeBlocks(ctx, responses, pid, rangeStart, count)
+	blocks, err := b.decodeBlocks(ctx, responses, pid, req)
 	return blocks, pid, err
 }
 
-func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseData, pid string, rangeStart *uint64, count uint64) ([]*cltypes.SignedBeaconBlock, error) {
+func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseData, pid string, req blockRequest) ([]*cltypes.SignedBeaconBlock, error) {
 	responsePacket := make([]*cltypes.SignedBeaconBlock, len(responses))
 	for i, data := range responses {
 		responseChunk := cltypes.NewSignedBeaconBlock(b.beaconConfig, data.version)
-		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
+		if err := responseChunk.DecodeSSZStrict(data.raw, int(data.version)); err != nil {
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, err
 		}
@@ -134,14 +140,27 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, fmt.Errorf("%w: slot %d, decoded version %s", errBlockForkSchemaSlotMismatch, slot, responseChunk.Version())
 		}
+		if err := b.checkForkDigest(ctx, pid, data.forkDigest, slot); err != nil {
+			return nil, err
+		}
 		// By-root requests can list roots in any slot order.
-		if rangeStart != nil {
+		if req.roots != nil {
+			root, err := responseChunk.Block.HashSSZ()
+			if err != nil {
+				return nil, err
+			}
+			if req.roots[root] == 0 {
+				b.banPeer(ctx, pid)
+				return nil, fmt.Errorf("%w: unexpected block root %x", ErrInvalidResponse, root)
+			}
+			req.roots[root]--
+		} else {
 			// Compare offsets because start + count can overflow uint64.
-			if slot < *rangeStart || slot-*rangeStart >= count {
+			if slot < req.start || slot-req.start >= req.count {
 				// Some peers fill empty slots with later blocks. Let Sentinel keep
 				// them connected when few peers are available.
 				b.banPeer(ctx, pid)
-				return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
+				return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, req.start, req.count)
 			}
 			if i > 0 && slot <= responsePacket[i-1].Block.Slot {
 				b.banPeer(ctx, pid)
@@ -152,6 +171,18 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 	}
 	b.rewardPeer(ctx, pid, len(responsePacket))
 	return responsePacket, nil
+}
+
+func (b *BeaconRpcP2P) checkForkDigest(ctx context.Context, pid string, digest common.Bytes4, slot uint64) error {
+	expected, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	if digest != expected {
+		b.BanPeerForInvalidData(ctx, pid)
+		return fmt.Errorf("%w: fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, digest, slot, expected)
+	}
+	return nil
 }
 
 func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqData []byte, maxChunks uint64) ([]*cltypes.BlobSidecar, string, error) {
@@ -228,13 +259,8 @@ func (b *BeaconRpcP2P) SendColumnSidecarsByRootIdentifierReqWithSnapshot(
 			}
 			slot = columnSidecar.SignedBlockHeader.Header.Slot
 		}
-		expectedForkDigest, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
-		if err != nil {
+		if err := b.checkForkDigest(ctx, pid, data.forkDigest, slot); err != nil {
 			return nil, pid, filteredReq, err
-		}
-		if data.forkDigest != expectedForkDigest {
-			b.BanPeerForInvalidData(ctx, pid)
-			return nil, pid, filteredReq, fmt.Errorf("column sidecar fork digest %x disagrees with slot %d fork digest %x", data.forkDigest, slot, expectedForkDigest)
 		}
 		ColumnSidecars[i] = columnSidecar
 	}
@@ -319,6 +345,14 @@ func (b *BeaconRpcP2P) decodeExecutionPayloadEnvelopes(ctx context.Context, requ
 		if err := envelope.ValidateForConfig(b.beaconConfig); err != nil {
 			return envelopes, fmt.Errorf("%w: execution payload envelope %s validation: %w", ErrInvalidResponse, requestKind, err)
 		}
+		slot := envelope.Message.Payload.SlotNumber
+		expectedForkDigest, err := b.ethClock.ComputeForkDigest(slot / b.beaconConfig.SlotsPerEpoch)
+		if err != nil {
+			return envelopes, err
+		}
+		if data.forkDigest != expectedForkDigest {
+			return envelopes, fmt.Errorf("%w: execution payload envelope %s fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, requestKind, data.forkDigest, slot, expectedForkDigest)
+		}
 		envelopes = append(envelopes, envelope)
 	}
 	if responseErr == nil {
@@ -367,7 +401,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, co
 	if err != nil {
 		return nil, "", err
 	}
-	return b.sendBlocksRequest(ctx, blocksByRangeTopic, data, &start, count)
+	return b.sendBlocksRequest(ctx, blocksByRangeTopic, data, blockRequest{start: start, count: count})
 }
 
 // SendBeaconBlocksByRangeReqToPeer requests blocks in the given slot range from the specified peer.
@@ -381,7 +415,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReqToPeer(ctx context.Context, pid
 	if err != nil {
 		return nil, err
 	}
-	return b.decodeBlocks(ctx, responses, pid, &start, count)
+	return b.decodeBlocks(ctx, responses, pid, blockRequest{start: start, count: count})
 }
 
 func encodeBlocksByRangeRequest(start, count uint64) ([]byte, error) {
@@ -399,9 +433,11 @@ func encodeBlocksByRangeRequest(start, count uint64) ([]byte, error) {
 
 // SendBeaconBlocksByRootReq retrieves blocks by root from beacon chain.
 func (b *BeaconRpcP2P) SendBeaconBlocksByRootReq(ctx context.Context, roots [][32]byte) ([]*cltypes.SignedBeaconBlock, string, error) {
-	var req solid.HashListSSZ = solid.NewHashList(69696969) // The number is used for hashing, it is innofensive here.
+	req := solid.NewHashList(len(roots))
+	requested := make(map[[32]byte]int, len(roots))
 	for _, root := range roots {
 		req.Append(root)
+		requested[root]++
 	}
 	var buffer buffer.Buffer
 	if err := ssz_snappy.EncodeAndWrite(&buffer, req); err != nil {
@@ -410,7 +446,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRootReq(ctx context.Context, roots [][3
 	data := buffer.Bytes()
 	// Prefer v2 but accept v1 for peers that haven't upgraded yet.
 	blocksByRootTopic := communication.BeaconBlocksByRootProtocolV2 + "," + communication.BeaconBlocksByRootProtocolV1
-	return b.sendBlocksRequest(ctx, blocksByRootTopic, data, nil, uint64(len(roots)))
+	return b.sendBlocksRequest(ctx, blocksByRootTopic, data, blockRequest{count: uint64(len(roots)), roots: requested})
 }
 
 // Peers retrieves peer count.
@@ -423,12 +459,7 @@ func (b *BeaconRpcP2P) Peers() (uint64, error) {
 }
 
 func (b *BeaconRpcP2P) SetStatus(finalizedRoot common.Hash, finalizedEpoch uint64, headRoot common.Hash, headSlot uint64) error {
-	forkDigest, err := b.ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
-	_, err = b.sentinel.SetStatus(b.ctx, &sentinelproto.Status{
-		ForkDigest:     utils.Bytes4ToUint32(forkDigest),
+	_, err := b.sentinel.SetStatus(b.ctx, &sentinelproto.Status{
 		FinalizedRoot:  gointerfaces.ConvertHashToH256(finalizedRoot),
 		FinalizedEpoch: finalizedEpoch,
 		HeadRoot:       gointerfaces.ConvertHashToH256(headRoot),
@@ -469,6 +500,8 @@ func (b *BeaconRpcP2P) rewardPeer(ctx context.Context, pid string, items int) {
 }
 
 func (b *BeaconRpcP2P) BanPeerForInvalidData(ctx context.Context, pid string) {
+	ctx, cancel := boundReqRespContext(ctx)
+	defer cancel()
 	if _, err := b.sentinel.BanPeerForInvalidData(ctx, &sentinelproto.Peer{Pid: pid}); err != nil {
 		log.Debug("failed to ban peer for invalid data", "pid", pid, "err", err)
 	}
@@ -479,6 +512,28 @@ type responseData struct {
 	version    clparams.StateVersion
 	forkDigest common.Bytes4
 	raw        []byte
+}
+
+// eofTracker records whether the wrapped reader ran out of input. The snappy reader reports a frame cut
+// short as snappy.ErrCorrupt, so the read error alone cannot tell a cut stream from a corrupt one.
+type eofTracker struct {
+	io.Reader
+	hitEOF bool
+}
+
+func (t *eofTracker) Read(p []byte) (int, error) {
+	n, err := t.Reader.Read(p)
+	if err == io.EOF {
+		t.hitEOF = true
+	}
+	return n, err
+}
+
+func invalidResponseReadError(msg string, err error, truncated bool) error {
+	if truncated {
+		return fmt.Errorf("%w: %w: %s: %w", ErrInvalidResponse, ErrIncompleteResponse, msg, err)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrInvalidResponse, msg, err)
 }
 
 // parseResponseData parses the response data from a sentinel message and returns the parsed response data.
@@ -498,6 +553,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 	r := bytes.NewReader(message.Data)
 	sr := snappypool.Reader(r)
 	defer snappypool.PutReader(sr)
+	tracker := &eofTracker{Reader: r}
 	expectChunk := false
 	for {
 		forkDigest := make([]byte, 4)
@@ -505,7 +561,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 			if err == io.EOF && !expectChunk {
 				break
 			}
-			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: incomplete response fork digest: %w", ErrInvalidResponse, err)
+			return responsePacket, message.Peer.Pid, invalidResponseReadError("incomplete response fork digest", err, true)
 		}
 		if uint64(len(responsePacket)) >= maxChunks {
 			b.banPeer(ctx, message.Peer.Pid)
@@ -514,7 +570,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 		// Read varint for length of message.
 		encodedLn, err := ssz_snappy.ReadUvarint(r)
 		if err != nil {
-			return responsePacket, message.Peer.Pid, fmt.Errorf("%w: unable to read varint from message prefix: %w", ErrInvalidResponse, err)
+			return responsePacket, message.Peer.Pid, invalidResponseReadError("unable to read varint from message prefix", err, errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
 		}
 		if encodedLn > min(uint64(itemBytes), clparams.MaxPayloadSize) {
 			b.banPeer(ctx, message.Peer.Pid)
@@ -523,12 +579,12 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 
 		// Read bytes using snappy into a new raw buffer of side encodedLn.
 		raw := make([]byte, encodedLn)
-		sr.Reset(io.LimitReader(r, int64(snappy.MaxEncodedLen(int(encodedLn)))))
+		sr.Reset(io.LimitReader(tracker, int64(snappy.MaxEncodedLen(int(encodedLn)))))
 		bytesRead := 0
 		for bytesRead < int(encodedLn) {
 			n, err := sr.Read(raw[bytesRead:])
 			if err != nil {
-				return responsePacket, message.Peer.Pid, fmt.Errorf("%w: read error: %w", ErrInvalidResponse, err)
+				return responsePacket, message.Peer.Pid, invalidResponseReadError("read error", err, tracker.hitEOF)
 			}
 			bytesRead += n
 		}

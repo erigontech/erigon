@@ -23,7 +23,7 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -81,7 +81,7 @@ func (v TxnInclusionVerifier) VerifyTxnsInclusion(
 	err := errors.New("txns not found in block")
 	inclusionHashes.Each(func(txnHash common.Hash) bool {
 		err = fmt.Errorf("%w: %s", err, txnHash)
-		return true // continue
+		return false
 	})
 	return err
 }

@@ -59,12 +59,8 @@ import (
 
 type unavailableExecutionBlockReader struct{}
 
-func (unavailableExecutionBlockReader) Transactions(uint64, common.Hash) (*solid.TransactionsSSZ, error) {
-	return nil, snapshot_format.ErrExecutionBodyNotFound
-}
-
-func (unavailableExecutionBlockReader) Withdrawals(uint64, common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
-	panic("Withdrawals should not be called after transactions are unavailable")
+func (unavailableExecutionBlockReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, snapshot_format.ErrExecutionBodyNotFound
 }
 
 func (unavailableExecutionBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {}
@@ -223,7 +219,6 @@ func TestCaplinWatermarks(t *testing.T) {
 	require.Equal(t, uint64(2*limit-1), sn.SegmentsMax())
 	require.Equal(t, uint64(2*limit-1), sn.IndicesMax())
 	require.Equal(t, uint64(2*limit-1), sn.BlocksAvailable())
-	// visible-backed, exclusive To — cl/beacon/handler/blobs.go compares slot < FrozenBlobs().
 	require.Equal(t, uint64(limit), sn.FrozenBlobs())
 }
 
@@ -1521,6 +1516,29 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
 		return nil
 	}))
+}
+
+func TestReadBlockBySlotWithCoverage(t *testing.T) {
+	const from = snaptype.CaplinMergeLimit
+	stored := rangeBlock(from + 5)
+	reader, db := readerWithBeaconSegment(t, from, stored)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	for slot, want := range map[uint64]bool{
+		0:                                    false,
+		from - 1:                             false,
+		from:                                 true,
+		from + 5:                             true,
+		from + snaptype.CaplinMergeLimit - 1: true,
+		from + snaptype.CaplinMergeLimit:     false,
+	} {
+		block, frozen, err := reader.ReadBlockBySlotWithCoverage(t.Context(), tx, slot)
+		require.NoError(t, err)
+		require.Equal(t, want, frozen, "slot %d", slot)
+		require.Equal(t, slot == stored.Block.Slot, block != nil, "slot %d", slot)
+	}
 }
 
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {

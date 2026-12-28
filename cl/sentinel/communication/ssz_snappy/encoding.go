@@ -69,9 +69,24 @@ func (r *compressedPayloadReader) Read(p []byte) (int, error) {
 }
 
 func EncodeAndWrite(w io.Writer, val ssz.Marshaler, prefix ...byte) error {
-	enc := make([]byte, 0, val.EncodingSizeSSZ())
-	var err error
-	enc, err = val.EncodeSSZ(enc)
+	return NewEncoder(w).Encode(val, prefix...)
+}
+
+type Encoder struct {
+	dst io.Writer
+	buf []byte
+	wr  *bufio.Writer
+}
+
+func NewEncoder(w io.Writer) *Encoder {
+	return &Encoder{dst: w}
+}
+
+func (e *Encoder) Encode(val ssz.Marshaler, prefix ...byte) error {
+	if size := val.EncodingSizeSSZ(); cap(e.buf) < size {
+		e.buf = make([]byte, 0, size)
+	}
+	enc, err := val.EncodeSSZ(e.buf)
 	if err != nil {
 		return err
 	}
@@ -82,7 +97,12 @@ func EncodeAndWrite(w io.Writer, val ssz.Marshaler, prefix ...byte) error {
 	// Sized to hold the whole frame: with a smaller buffer bufio writes chunks
 	// straight to w, and there it loops forever on a writer that keeps returning
 	// (0, nil) instead of reporting a short write.
-	wr := bufio.NewWriterSize(w, 10+len(enc))
+	if size := 10 + len(enc); e.wr == nil || e.wr.Size() < size {
+		e.wr = bufio.NewWriterSize(e.dst, size)
+	} else {
+		e.wr.Reset(e.dst)
+	}
+	wr := e.wr
 	// Write length of packet
 	if _, err := wr.Write(prefix); err != nil {
 		return err

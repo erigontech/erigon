@@ -344,6 +344,7 @@ func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 				{"debug_getRawHeader", func() (any, error) { return debugAPI.GetRawHeader(ctx, sel) }},
 				{"debug_getRawBlock", func() (any, error) { return debugAPI.GetRawBlock(ctx, sel) }},
 				{"debug_getRawReceipts", func() (any, error) { return debugAPI.GetRawReceipts(ctx, sel) }},
+				{"debug_getRawTransactions", func() (any, error) { return debugAPI.GetRawTransactions(ctx, sel) }},
 				{"ots_getBlockDetails", func() (any, error) { return ots.GetBlockDetails(ctx, number) }},
 			}
 			for _, c := range nullCalls {
@@ -360,6 +361,14 @@ func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 			}{
 				{"eth_getBalance", -39001, func() error {
 					_, err := eth.GetBalance(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccountInfo", -39001, func() error {
+					_, err := eth.GetAccountInfo(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccount", -39001, func() error {
+					_, err := eth.GetAccount(ctx, common.Address{}, &sel)
 					return err
 				}},
 				{"debug_getRawBlockAccessList", -32001, func() error {

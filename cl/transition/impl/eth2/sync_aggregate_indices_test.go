@@ -57,6 +57,9 @@ func syncAggregateTestState(t testing.TB, count int) *state.CachingBeaconState {
 	}
 	s.SetValidators(validators)
 	s.SetBalances(solid.NewUint64ListSSZFromSlice(int(cfg.ValidatorRegistryLimit), balances))
+	s.SetInactivityScores(make([]uint64, len(balances)))
+	s.SetPreviousEpochParticipation(solid.NewParticipationBitList(len(balances), int(cfg.ValidatorRegistryLimit)))
+	s.SetCurrentEpochParticipation(solid.NewParticipationBitList(len(balances), int(cfg.ValidatorRegistryLimit)))
 	require.NoError(t, s.InitBeaconState())
 	return s
 }

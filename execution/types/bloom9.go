@@ -25,6 +25,8 @@ import (
 	"math/big"
 	"unsafe"
 
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 )
@@ -73,16 +75,8 @@ func (b *Bloom) SetBytes(d []byte) {
 
 // Add adds d to the filter. Future calls of Test(d) will return true.
 func (b *Bloom) Add(d []byte) {
-	var buf [6]byte
-	b.add(d, &buf)
-}
-
-// add is internal version of Add, which takes a scratch buffer for reuse (needs to be at least 6 bytes)
-func (b *Bloom) add(d []byte, buf *[6]byte) {
-	i1, v1, i2, v2, i3, v3 := bloomValues(d, buf)
-	b[i1] |= v1
-	b[i2] |= v2
-	b[i3] |= v3
+	h := crypto.Keccak256Hash(d)
+	b.setHashBits((*[32]byte)(&h))
 }
 
 // Big converts b to a big integer.
@@ -99,8 +93,8 @@ func (b Bloom) Bytes() []byte {
 
 // Test checks if the given topic is present in the bloom filter
 func (b Bloom) Test(topic []byte) bool {
-	var buf [6]byte
-	i1, v1, i2, v2, i3, v3 := bloomValues(topic, &buf)
+	h := crypto.Keccak256Hash(topic)
+	i1, v1, i2, v2, i3, v3 := bloomValues((*[32]byte)(&h))
 	return v1 == v1&b[i1] &&
 		v2 == v2&b[i2] &&
 		v3 == v3&b[i3]
@@ -140,20 +134,63 @@ func (rs Receipts) MergedBloom() Bloom {
 	return bin
 }
 
+// CreateBloom hashes the address and topics of every log that the keccak cache misses in batches,
+// so a four-lane keccak kernel takes four inputs per permutation. An input equal to the same field of the previous
+// log sets the same bits and is skipped, as when one contract emits one event repeatedly.
 func CreateBloom(receipts Receipts) Bloom {
-	var (
-		bin Bloom
-		buf [6]byte
-	)
+	var bb bloomBatch
+	var prev *Log
 	for _, receipt := range receipts {
 		for _, log := range receipt.Logs {
-			bin.add(log.Address[:], &buf)
-			for i := range log.Topics {
-				bin.add(log.Topics[i][:], &buf)
+			if prev == nil || log.Address != prev.Address {
+				bb.add(log.Address[:])
 			}
+			for i := range log.Topics {
+				if prev == nil || i >= len(prev.Topics) || log.Topics[i] != prev.Topics[i] {
+					bb.add(log.Topics[i][:])
+				}
+			}
+			prev = log
 		}
 	}
-	return bin
+	bb.flush()
+	return bb.bloom
+}
+
+// bloomBatch collects bloom inputs and hashes them with one SumMany256 call per batch.
+type bloomBatch struct {
+	bloom  Bloom
+	n      int
+	msgs   [16][]byte
+	hashes [16][32]byte
+}
+
+func (bb *bloomBatch) add(d []byte) {
+	if h, ok := crypto.Keccak256Cached(d); ok {
+		bb.bloom.setHashBits((*[32]byte)(&h))
+		return
+	}
+	bb.msgs[bb.n] = d
+	if bb.n++; bb.n == len(bb.msgs) {
+		bb.flush()
+	}
+}
+
+func (bb *bloomBatch) flush() {
+	keccak.SumMany256(bb.msgs[:bb.n], bb.hashes[:bb.n])
+	for i := range bb.n {
+		bb.bloom.setHashBits(&bb.hashes[i])
+		crypto.Keccak256CachePut(bb.msgs[i], bb.hashes[i])
+	}
+	bb.n = 0
+}
+
+// setHashBits sets the three bits that the keccak hash of an input selects.
+func (b *Bloom) setHashBits(hash *[32]byte) {
+	i1, v1, i2, v2, i3, v3 := bloomValues(hash)
+	b[i1] |= v1
+	b[i2] |= v2
+	b[i3] |= v3
 }
 
 // Bloom9 returns the bloom filter for the given data
@@ -163,18 +200,16 @@ func Bloom9(data []byte) []byte {
 	return b.Bytes()
 }
 
-// bloomValues returns the bytes (index-value pairs) to set for the given data
-func bloomValues(data []byte, hashbuf *[6]byte) (uint, byte, uint, byte, uint, byte) {
-	hash := crypto.Keccak256Hash(data)
-	copy(hashbuf[:], hash[:6])
+// bloomValues returns the bytes (index-value pairs) to set for the keccak hash of an input
+func bloomValues(hash *[32]byte) (uint, byte, uint, byte, uint, byte) {
 	// The actual bits to flip
-	v1 := byte(1 << (hashbuf[1] & 0x7))
-	v2 := byte(1 << (hashbuf[3] & 0x7))
-	v3 := byte(1 << (hashbuf[5] & 0x7))
+	v1 := byte(1 << (hash[1] & 0x7))
+	v2 := byte(1 << (hash[3] & 0x7))
+	v3 := byte(1 << (hash[5] & 0x7))
 	// The indices for the bytes to OR in
-	i1 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[:])&0x7ff)>>3) - 1
-	i2 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[2:])&0x7ff)>>3) - 1
-	i3 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[4:])&0x7ff)>>3) - 1
+	i1 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[:])&0x7ff)>>3) - 1
+	i2 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[2:])&0x7ff)>>3) - 1
+	i3 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[4:])&0x7ff)>>3) - 1
 
 	return i1, v1, i2, v2, i3, v3
 }

@@ -18,6 +18,7 @@ package raw
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -26,6 +27,18 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateDecodeRejectsUnimplementedVersions(t *testing.T) {
+	encoded, err := newTestState(clparams.GloasVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []int{-1, int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion)} {
+		want := fmt.Sprintf("unknown state version %d", version)
+		state := newTestState(clparams.GloasVersion)
+		require.EqualError(t, state.DecodeSSZ(encoded, version), want)
+		require.EqualError(t, state.DecodeCanonicalSSZFrom(bytes.NewReader(encoded), len(encoded), version), want)
+		require.Equal(t, clparams.GloasVersion, state.Version())
+	}
+}
 
 // newTestState creates a properly initialized BeaconState for the given version
 // that can be safely encoded/decoded without nil pointer panics.

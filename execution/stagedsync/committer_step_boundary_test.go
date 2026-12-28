@@ -1053,6 +1053,8 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 	roots := reference()
 	db, tx, doms := setupStepTest(t)
 	doms.SetDeferCommitmentUpdates(true)
+	handOffs := make(chan kv.BufferedWrites, 1)
+	doms.SetBufferedOut(nil, handOffs, 0)
 	changesets := [2]*changeset.StateChangeSet{{}, {}}
 	for i := range changesets {
 		doms.SavePastChangesetAccumulator(hashes[i], uint64(i+1), changesets[i])
@@ -1075,12 +1077,16 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hashes[0], 1, &chain.Rules{}, nonceBalanceWrites(addrs[0], 1, values[0])))
 	require.True(t, cc.computedAhead[1])
+	require.Len(t, handOffs, 1, "a computed-ahead block hands off its commitment writes")
+	(<-handOffs).Close()
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hashes[0], StateRoot: common.BytesToHash(roots[0]), lastTxNum: 1})
 	require.False(t, cc.computedAhead[2])
 	cc.handleMessage(ctx, recordTx(newRawViewVM(2), 2, hashes[1], 2, &chain.Rules{}, nonceBalanceWrites(addrs[1], 2, values[1])))
 	require.True(t, cc.computedAhead[2])
 	require.Equal(t, roots[1], cc.balRoots[2])
 	require.Empty(t, out)
+	require.Len(t, handOffs, 1)
+	(<-handOffs).Close()
 
 	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: hashes[1], StateRoot: common.BytesToHash(roots[1]), lastTxNum: 2})
 	require.Equal(t, uint64(2), cc.lastComputedBlock)
@@ -1088,6 +1094,72 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 	require.NoError(t, doms.FlushPendingUpdates(tx))
 	require.NotEmpty(t, changesets[0].Diffs[kv.CommitmentDomain].GetDiffSet())
 	require.NotEmpty(t, changesets[1].Diffs[kv.CommitmentDomain].GetDiffSet())
+}
+
+// A block computed ahead from its access list hands off its branch updates after its root is accepted and flushed,
+// and hands off nothing when its root is wrong.
+func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
+	setAheadFlags(t, true)
+	dbg.BatchCommitments = false
+
+	ctx := context.Background()
+	hash := common.Hash{0x91}
+	addr := accounts.InternAddress([20]byte{0x92})
+	value := *uint256.NewInt(11)
+	// A block in the changeset window computes into its changeset; one before it computes isolated and flushes its
+	// own updates once the root is accepted.
+	setup := func(t *testing.T, inWindow bool) (*commitmentCalculator, chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
+		db, tx, doms := setupStepTest(t)
+		handOffs := make(chan kv.BufferedWrites, 1)
+		doms.SetBufferedOut(nil, handOffs, 0)
+		perBlockFrom := uint64(1 << 62)
+		if inWindow {
+			perBlockFrom = 1
+			doms.SavePastChangesetAccumulator(hash, 1, &changeset.StateChangeSet{})
+		}
+		putSeedAccount(t, doms, tx, addr, 1)
+		cc, out := newAheadCalculator(t, doms, db, perBlockFrom)
+		return cc, out, handOffs, tx, doms
+	}
+	tx1 := func() applyResult {
+		return recordTx(newRawViewVM(1), 1, hash, 1, &chain.Rules{}, nonceBalanceWrites(addr, 1, value))
+	}
+	accepted := func() common.Hash {
+		cc, out, _, _, _ := setup(t, true)
+		cc.handleMessage(ctx, tx1())
+		cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hash, lastTxNum: 1})
+		require.Len(t, out, 1)
+		res := <-out
+		require.ErrorIs(t, res.err, ErrWrongTrieRoot)
+		return common.BytesToHash(res.rootHash)
+	}()
+
+	for _, tc := range []struct {
+		name     string
+		inWindow bool
+		root     common.Hash
+		handsOff bool
+	}{
+		{name: "accepted root", inWindow: true, root: accepted, handsOff: true},
+		{name: "accepted root before the window", root: accepted, handsOff: true},
+		{name: "wrong root", inWindow: true, root: common.Hash{0x93}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc, out, handOffs, tx, doms := setup(t, tc.inWindow)
+			cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hash, firstTxNum: 1, lastTxNum: 1, stateRoot: tc.root, bal: oneAccountBAL(addr, value)})
+			cc.handleMessage(ctx, tx1())
+			require.Equal(t, tc.handsOff, cc.computedAhead[1])
+			if !tc.handsOff {
+				require.Len(t, out, 1)
+				require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+				require.Empty(t, handOffs)
+				return
+			}
+			require.Len(t, handOffs, 1)
+			require.NoError(t, (<-handOffs).Flush(ctx, tx))
+			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the block's branch updates")
+		})
+	}
 }
 
 func TestComputeAhead_AfterIncrementalBlock(t *testing.T) {
@@ -1592,15 +1664,8 @@ func isolatedCommitmentBranchCount(t *testing.T, checkRoot bool) (int, []commitm
 	}
 
 	pending := doms.GetCommitmentContext().HasPendingUpdate()
-	var branches int
 	require.NoError(t, doms.Flush(ctx, tx))
-	require.NoError(t, doms.GetMemBatch().IteratePrefix(kv.CommitmentDomain, nil, tx, func(k, v []byte) (bool, error) {
-		if len(v) > 0 && !commitment.IsCommitmentStateKey(k) {
-			branches++
-		}
-		return true, nil
-	}))
-	return branches, published, pending
+	return commitmentBranchCount(t, doms, tx), published, pending
 }
 
 func TestHandleMessage_WrongRootDiscardsIsolatedBranchWrites(t *testing.T) {
@@ -2019,4 +2084,73 @@ func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
 			require.ErrorIs(t, third.err, context.Canceled)
 		})
 	}
+}
+
+// The calculator hands off the commitment writes after every compute without a root mismatch: a step checkpoint, a
+// partial block end and a block end whose root it checked.
+func TestComputeHandsOffCommitmentWrites(t *testing.T) {
+	const stepEdgeTxNum = uint64(15)
+	run := func(t *testing.T, txs uint64, blockEnd *blockResult) (chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
+		ctx := context.Background()
+		db, tx, doms := setupStepTest(t)
+		handOffs := make(chan kv.BufferedWrites, 1)
+		doms.SetBufferedOut(nil, handOffs, 0)
+		cc, out := newAheadCalculator(t, doms, db, 1<<62)
+		cc.forcePerBlockCompute = true
+
+		vm := newRawViewVM(1)
+		for txNum := uint64(1); txNum <= txs; txNum++ {
+			addr := accounts.InternAddress([20]byte{byte(txNum)})
+			putSeedAccount(t, doms, tx, addr, txNum)
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{1}, txNum, &chain.Rules{}, nonceBalanceWrites(addr, txNum, *uint256.NewInt(txNum))))
+		}
+		if blockEnd != nil {
+			cc.handleMessage(ctx, blockEnd)
+		}
+		return out, handOffs, tx, doms
+	}
+	refOut, _, _, _ := run(t, 5, newTestBlockResult(1, common.Hash{1}, 5, false))
+	require.Len(t, refOut, 1)
+	root := common.BytesToHash((<-refOut).rootHash)
+	checked := newTestBlockResult(1, common.Hash{1}, 5, false)
+	checked.StateRoot = root
+
+	for _, tc := range []struct {
+		name     string
+		txs      uint64
+		blockEnd *blockResult
+		handsOff bool
+	}{
+		{name: "step checkpoint", txs: stepEdgeTxNum, handsOff: true},
+		{name: "partial block end", txs: 5, blockEnd: newTestBlockResult(1, common.Hash{1}, 5, true), handsOff: true},
+		{name: "checked root", txs: 5, blockEnd: checked, handsOff: true},
+		{name: "wrong root", txs: 5, blockEnd: newTestBlockResult(1, common.Hash{1}, 5, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			out, handOffs, tx, doms := run(t, tc.txs, tc.blockEnd)
+			if !tc.handsOff {
+				require.Len(t, out, 1)
+				require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+				require.Empty(t, handOffs)
+				return
+			}
+			require.Empty(t, out)
+			require.Len(t, handOffs, 1)
+			require.NoError(t, (<-handOffs).Flush(ctx, tx))
+			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the compute's branch updates")
+		})
+	}
+}
+
+func commitmentBranchCount(t *testing.T, doms *execctx.SharedDomains, tx kv.TemporalRwTx) int {
+	t.Helper()
+	var branches int
+	require.NoError(t, doms.GetMemBatch().IteratePrefix(kv.CommitmentDomain, nil, tx, func(k, v []byte) (bool, error) {
+		if len(v) > 0 && !commitment.IsCommitmentStateKey(k) {
+			branches++
+		}
+		return true, nil
+	}))
+	return branches
 }

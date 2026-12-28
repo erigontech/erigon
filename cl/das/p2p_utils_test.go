@@ -17,6 +17,7 @@
 package das
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -95,6 +96,50 @@ func TestVerifyKZGProofsBatch(t *testing.T) {
 		columns, _ := kzgBatchTestColumns(t)
 		require.False(t, verifyKZGProofsBatch(columns, solid.NewStaticListSSZ[*cltypes.KZGCommitment](1, length.Bytes48)))
 	})
+}
+
+func partialCells(columns []*cltypes.DataColumnSidecar) []PartialCell {
+	var cells []PartialCell
+	for _, column := range columns {
+		for blob := range column.Column.Len() {
+			cells = append(cells, PartialCell{
+				Column: column.Index,
+				Blob:   blob,
+				Cell:   column.Column.Get(blob),
+				Proof:  column.KzgProofs.Get(blob),
+			})
+		}
+	}
+	return cells
+}
+
+func TestVerifyPartialCells(t *testing.T) {
+	columns, commitments := kzgBatchTestColumns(t)
+	cells := partialCells(columns)
+	last := commitments.Len() - 1
+	require.Positive(t, last)
+	require.NotEqual(t, *cells[0].Cell, *cells[last].Cell)
+
+	require.NoError(t, VerifyPartialCells(nil, commitments))
+	require.NoError(t, VerifyPartialCells(cells, commitments))
+	require.NoError(t, VerifyPartialCells([]PartialCell{cells[last], cells[last+1]}, commitments), "sparse cells of two columns")
+
+	for name, change := range map[string]func(c *PartialCell){
+		"another column":                 func(c *PartialCell) { c.Column++ },
+		"a column out of range":          func(c *PartialCell) { c.Column = 128 },
+		"the commitment of another blob": func(c *PartialCell) { c.Blob = 0 },
+		"the cell of another blob":       func(c *PartialCell) { c.Cell = cells[0].Cell },
+		"the proof of another blob":      func(c *PartialCell) { c.Proof = cells[0].Proof },
+		"no commitment":                  func(c *PartialCell) { c.Blob = commitments.Len() },
+		"a negative blob index":          func(c *PartialCell) { c.Blob = -1 },
+		"no cell":                        func(c *PartialCell) { c.Cell = nil },
+		"no proof":                       func(c *PartialCell) { c.Proof = nil },
+	} {
+		changed := slices.Clone(cells)
+		change(&changed[last])
+		require.Error(t, VerifyPartialCells(changed, commitments), name)
+		require.Error(t, VerifyPartialCells(changed[last:last+1], commitments), name)
+	}
 }
 
 func TestSplitByKZGProofs(t *testing.T) {

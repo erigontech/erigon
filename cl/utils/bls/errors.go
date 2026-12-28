@@ -15,4 +15,5 @@ var (
 	ErrDeserializeSignature    = errors.New("bls(signature): could not deserialize")
 	ErrNotGroupSignature       = errors.New("bls(signature): signature is not in group")
 	ErrNoSignaturesToAggregate = errors.New("bls(signature): no signatures to aggregate")
+	ErrInfiniteAggregate       = errors.New("bls(signature): aggregate is the point at infinity")
 )

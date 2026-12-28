@@ -33,11 +33,11 @@ const privateMarkerName = "caplin-private.txt"
 
 func caplinArchiveFlag(config clparams.CaplinConfig) string {
 	switch {
-	case config.ArchiveStates:
+	case config.Retention.States:
 		return "--caplin.states-archive"
-	case config.ArchiveBlobs:
+	case config.Retention.Sidecars.Archive:
 		return "--caplin.blobs-archive or --caplin.blobs-archive-from-slot"
-	case config.ArchiveBlocks:
+	case config.Retention.Blocks:
 		return "--caplin.blocks-archive"
 	default:
 		return ""

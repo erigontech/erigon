@@ -2,7 +2,6 @@ package checkpoint_sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -27,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/datadir"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -50,6 +50,60 @@ func newMockHttpServer(expectedState *state.CachingBeaconState, sent *bool) *htt
 	return mockServer
 }
 
+func TestRemoteCheckpointSyncChecksStateVersion(t *testing.T) {
+	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
+	encoded, err := fixture.PreState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		header string
+		pq     bool
+	}{
+		{name: "no header", pq: true},
+		{name: "gloas header at PQ", header: "gloas", pq: true},
+		{name: "glamsterdam header at PQ", header: "glamsterdam", pq: true},
+		{name: "gloas", header: "gloas"},
+		{name: "glamsterdam", header: "glamsterdam"},
+		{name: "pq", header: "pq"},
+		{name: "PQ", header: "PQ"},
+		{name: "eip8483", header: "eip8483"},
+		{name: "unknown-fork", header: "unknown-fork"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc(beaconStatePath, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				if tc.header != "" {
+					w.Header().Set("Eth-Consensus-Version", tc.header)
+				}
+				_, _ = w.Write(encoded)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			setCheckpointURLs(t, server.URL)
+
+			cfg := *fixture.Config
+			if tc.pq {
+				cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0
+				require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(fixture.PreState.Slot()/cfg.SlotsPerEpoch))
+			}
+			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID, fixture.PreState.GenesisValidatorsRoot())
+			got, err := syncer.GetLatestBeaconState(t.Context())
+			switch {
+			case tc.pq:
+				require.EqualError(t, err, fmt.Sprintf("checkpoint sync decode failed unknown state version %d", clparams.PQVersion))
+				require.Nil(t, got)
+			case tc.header == "gloas" || tc.header == "glamsterdam":
+				require.NoError(t, err)
+				assertSameRoot(t, fixture.PreState, got)
+			default:
+				require.ErrorContains(t, err, "unsupported fork version")
+				require.Nil(t, got)
+			}
+		})
+	}
+}
+
 func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
@@ -65,7 +119,7 @@ func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 
 	syncer := &RemoteCheckpointSync{beaconConfig: &cfg, net: chainspec.MainnetChainID, timeout: CheckpointHttpTimeout}
 	_, err = syncer.fetchEnvelope(context.Background(), server.URL+"/eth/v2/debug/beacon/states/finalized")
-	require.ErrorContains(t, err, "builder deposits")
+	require.ErrorContains(t, err, "list too big")
 }
 
 // newMockFailingHttpServer creates a mock HTTP server that always fails with 500 so remote
@@ -123,7 +177,7 @@ func TestRemoteCheckpointSync(t *testing.T) {
 
 	// Only 1 OK HTTP server, so we must get the expected state
 	setCheckpointURLs(t, mockServer.URL)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, expectedState.GenesisValidatorsRoot())
 	actualState, err := syncer.GetLatestBeaconState(context.Background())
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -146,7 +200,7 @@ func TestRemoteCheckpointSyncTimeout(t *testing.T) {
 
 	// Only slow HTTP servers, so we must get a timeout
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond, nil}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 50 * time.Millisecond, common.Hash{}}
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 	require.Nil(t, currentState)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -157,7 +211,7 @@ func TestRemoteCheckpointSyncCancel(t *testing.T) {
 	cancel()
 
 	setCheckpointURLs(t, "http://127.0.0.1:1")
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, common.Hash{})
 	currentState, err := syncer.GetLatestBeaconState(ctx)
 
 	require.Nil(t, currentState)
@@ -183,7 +237,7 @@ func TestRemoteCheckpointSyncPossiblyAfterTimeout(t *testing.T) {
 
 	// 3 slow + 1 OK HTTP servers, so we may get some timeout(s) with probability 0.75 but will eventually succeed
 	setCheckpointURLs(t, mockSlowServer.URL, mockSlowServer.URL, mockSlowServer.URL, mockServer.URL)
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second, nil}
+	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, 1 * time.Second, expectedState.GenesisValidatorsRoot()}
 	actualState, err := syncer.GetLatestBeaconState(ctx)
 	assert.True(t, rec)
 	require.NoError(t, err)
@@ -233,6 +287,47 @@ func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {
 	require.NotNil(t, got)
 }
 
+func TestFetchFinalizedEnvelopeSkipsDefaultEndpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	encoded, err := (&cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}).EncodeSSZ(nil)
+	require.NoError(t, err)
+	newServer := func(requests *int) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			*requests++
+			_, _ = w.Write(encoded)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+
+	for _, tc := range []struct {
+		name   string
+		custom bool
+	}{
+		{name: "no custom URL"},
+		{name: "custom URL", custom: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var defaultRequests, customRequests int
+			net := clparams.NetworkType(chainspec.MainnetChainID)
+			prev := clparams.CheckpointSyncEndpoints[net]
+			t.Cleanup(func() { clparams.CheckpointSyncEndpoints[net] = prev })
+			clparams.CheckpointSyncEndpoints[net] = []string{newServer(&defaultRequests).URL + beaconStatePath}
+			setCheckpointURLs(t)
+			if tc.custom {
+				setCheckpointURLs(t, newServer(&customRequests).URL)
+			}
+
+			got := FetchFinalizedEnvelope(t.Context(), &cfg, clparams.CaplinConfig{NetworkId: net})
+
+			require.Zero(t, defaultRequests)
+			require.Equal(t, tc.custom, got != nil)
+			require.Equal(t, tc.custom, customRequests == 1)
+		})
+	}
+}
+
 func TestRemoteCheckpointSyncRejectsOversizedEnvelopeResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(make([]byte, clparams.MaxChunkSize+1))
@@ -244,21 +339,32 @@ func TestRemoteCheckpointSyncRejectsOversizedEnvelopeResponse(t *testing.T) {
 	require.ErrorContains(t, err, "too large")
 }
 
-func TestRemoteCheckpointSyncRejectsPreGloasEnvelopeVersion(t *testing.T) {
+func TestRemoteCheckpointSyncRejectsUnsupportedEnvelopeVersions(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{
 		Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig),
 	}
 	encoded, err := envelope.EncodeSSZ(nil)
 	require.NoError(t, err)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Eth-Consensus-Version", clparams.FuluVersion.String())
-		_, _ = w.Write(encoded)
-	}))
-	defer server.Close()
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second, nil}
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/eth/v1/beacon/execution_payload_envelopes/finalized", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Eth-Consensus-Version", version.String())
+				_, _ = w.Write(encoded)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second, common.Hash{}}
 
-	_, err = syncer.fetchEnvelope(context.Background(), server.URL+beaconStatePath)
-	require.ErrorContains(t, err, "consensus version")
+			got, err := syncer.fetchEnvelope(t.Context(), server.URL+beaconStatePath)
+			if version == clparams.FuluVersion {
+				require.EqualError(t, err, "finalized envelope consensus version: execution payload envelope consensus version fulu predates Gloas")
+			} else {
+				require.EqualError(t, err, fmt.Sprintf("finalized envelope consensus version: unsupported fork version %s", version))
+			}
+			require.Nil(t, got)
+		})
+	}
 }
 
 func TestRemoteCheckpointSyncRejectsHTML(t *testing.T) {
@@ -269,7 +375,7 @@ func TestRemoteCheckpointSyncRejectsHTML(t *testing.T) {
 	defer mockHTMLServer.Close()
 
 	setCheckpointURLs(t, mockHTMLServer.URL+beaconStatePath)
-	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, nil)
+	syncer := NewRemoteCheckpointSync(&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, common.Hash{})
 	st, err := syncer.GetLatestBeaconState(context.Background())
 	require.Nil(t, st)
 	require.Error(t, err)
@@ -311,7 +417,7 @@ func TestReadLocalFinalizedState_RoundTrip(t *testing.T) {
 	statePath := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 	require.NoError(t, os.WriteFile(statePath, enc, 0o644))
 
-	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig)
+	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, st.GenesisValidatorsRoot())
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
@@ -320,11 +426,16 @@ func TestReadLocalFinalizedState_RoundTrip(t *testing.T) {
 	gotRoot, err := got.HashSSZ()
 	require.NoError(t, err)
 	assert.Equal(t, wantRoot, gotRoot)
+
+	foreign := st.GenesisValidatorsRoot()
+	foreign[0] ^= 1
+	got, err = ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, foreign)
+	requireCheckpointMismatch(t, got, err)
 }
 
 func TestReadLocalFinalizedState_Absent(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig)
+	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, common.Hash{})
 	require.Error(t, err)
 	require.Nil(t, got)
 }
@@ -558,6 +669,19 @@ func TestLocalCheckpointSyncFallsBackToGenesisWhenAbsent(t *testing.T) {
 	assert.Equal(t, wantRoot, haveRoot)
 }
 
+type unreadableFs struct{ afero.Fs }
+
+func (unreadableFs) Open(name string) (afero.File, error) {
+	return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
+}
+
+func TestLocalCheckpointSyncReturnsUnreadableFinalizedFileError(t *testing.T) {
+	_, st, _ := tests.GetPhase0Random()
+	got, err := NewLocalCheckpointSyncer(st, unreadableFs{afero.NewMemMapFs()}).GetLatestBeaconState(context.Background())
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, got)
+}
+
 func TestCycleDetectVersion(t *testing.T) {
 	version, ok := cycleDetectVersion("Heze")
 	require.True(t, ok)
@@ -570,12 +694,6 @@ func TestCycleDetectVersion(t *testing.T) {
 func checkpointStateEndpoint(t *testing.T, st *state.CachingBeaconState) *atomic.Int32 {
 	t.Helper()
 	var count atomic.Int32
-	setCheckpointURLs(t, checkpointStateServer(t, st, &count))
-	return &count
-}
-
-func checkpointStateServer(t *testing.T, st *state.CachingBeaconState, count *atomic.Int32) string {
-	t.Helper()
 	body, err := st.EncodeSSZ(nil)
 	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -588,7 +706,8 @@ func checkpointStateServer(t *testing.T, st *state.CachingBeaconState, count *at
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
-	return server.URL
+	setCheckpointURLs(t, server.URL)
+	return &count
 }
 
 func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err error) {
@@ -598,7 +717,8 @@ func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err 
 	}
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
-	require.ErrorContains(t, err, "remove the caplin folder and resync")
+	require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
+	require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
 }
 
 func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
@@ -706,7 +826,7 @@ func requireRemoteMismatch(t *testing.T, got *state.CachingBeaconState, err erro
 	for _, want := range []string{endpoint, expected.String(), actual.String()} {
 		require.Contains(t, err.Error(), want)
 	}
-	require.NotContains(t, err.Error(), "remove the caplin folder")
+	require.NotContains(t, err.Error(), "remove <datadir>/caplin")
 }
 
 func legacyGloasCheckpoint(t *testing.T, local, foreign bool, slot uint64) {
@@ -786,6 +906,10 @@ func TestForeignFinalizedStateWithDifferentForkLayout(t *testing.T) {
 			got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, genesis)
 			assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs with foreign finalized state")
 			requireCheckpointMismatch(t, got, err)
+			var mismatch *raw.GenesisValidatorsRootMismatchError
+			require.ErrorAs(t, err, &mismatch)
+			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
+			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
 		})
 	}
 }
@@ -820,7 +944,7 @@ func TestForeignFinalizedFileAppearsDuringCheckpointFetch(t *testing.T) {
 				t.Fatalf("accepted fallback slot %d, root %s", got.Slot(), got.GenesisValidatorsRoot())
 			}
 			require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign finalized root after checkpoint failure")
-			require.ErrorContains(t, err, "remove the caplin folder and resync")
+			require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
 		})
 	}
 }
@@ -873,27 +997,14 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(2), calls.Load())
 	assertSameRoot(t, want, got)
-}
 
-func TestIntactForeignFinalizedStateError(t *testing.T) {
-	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-	foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
-	require.NoError(t, err)
-	for _, local := range []bool{false, true} {
-		t.Run(fmt.Sprintf("local_%t", local), func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			writeFinalizedStateForTest(t, dirs, foreign)
-			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: local}
-			_, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, genesis)
-			mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err)
-			require.True(t, ok, "expected a typed network mismatch, got %v", err)
-			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
-			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
-			require.ErrorContains(t, err, "remove the caplin folder and resync")
-			require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
-		})
-	}
+	calls.Store(0)
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)))
+	got, err = ReadOrFetchLatestBeaconState(t.Context(), dirs, local.BeaconConfig(), cfg, genesisState)
+	require.Nil(t, got)
+	require.Equal(t, int32(2), calls.Load())
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, err, &mismatch, "the mismatch must outlive the failure of a later endpoint")
 }
 
 func TestTruncatedFinalizedPrefixRetainsFileError(t *testing.T) {

@@ -36,10 +36,12 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 
+	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/testutil"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	_ "github.com/erigontech/erigon/execution/tracing/tracers/js"
@@ -629,5 +631,123 @@ func TestZeroValueToNotExitCall(t *testing.T) {
 	wantStr := `{"from":"0x682a80a6f560eec50d54e63cbeda1c324c5f8d1b","gas":"0xc350","gasUsed":"0x54d8","to":"0x00000000000000000000000000000000deadbeef","input":"0x","calls":[{"from":"0x00000000000000000000000000000000deadbeef","gas":"0x6cbf","gasUsed":"0x0","to":"0x00000000000000000000000000000000000000ff","input":"0x","value":"0x0","type":"CALL"}],"value":"0x0","type":"CALL"}`
 	if string(res) != wantStr {
 		t.Fatalf("trace mismatch\n have: %v\n want: %v\n", string(res), wantStr)
+	}
+}
+
+// TestCallTracerNestedStateGasAmsterdam checks the execution and net state gas reported on
+// nested frames: a frame that clears a slot its caller created, a frame that creates a slot,
+// and frames that revert or run out of gas after a write.
+func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
+	var (
+		to     = common.HexToAddress("0x00000000000000000000000000000000000c0ffe")
+		clear  = common.HexToAddress("0x00000000000000000000000000000000000000dd")
+		create = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		revert = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		oog    = common.HexToAddress("0x00000000000000000000000000000000000000ee")
+		config = chain.AllProtocolChanges
+	)
+	privkey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	signer := types.LatestSigner(config)
+	tx, err := types.SignNewTx(privkey, *signer, &types.DynamicFeeTransaction{
+		ChainID:  *config.ChainID,
+		FeeCap:   *uint256.NewInt(1),
+		CommonTx: types.CommonTx{GasLimit: 0x100000, To: &to},
+	})
+	require.NoError(t, err)
+	origin, err := signer.Sender(tx)
+	require.NoError(t, err)
+	context := evmtypes.BlockContext{
+		CanTransfer: protocol.CanTransfer,
+		Transfer:    misc.Transfer,
+		Coinbase:    accounts.ZeroAddress,
+		BlockNumber: 1,
+		GasLimit:    60_000_000,
+		PrevRanDao:  &common.Hash{},
+	}
+	alloc := types.GenesisAlloc{
+		origin.Value(): {Balance: big.NewInt(1e18)},
+		// SSTORE(1, 1), DELEGATECALL clear, CALL create, CALL revert, CALL oog
+		to: {Code: common.FromHex("60016001555f5f5f5f60dd5af4505f5f5f5f5f60bb5af1505f5f5f5f5f60cc5af1505f5f5f5f5f60ee62020000f15000")},
+		// SSTORE(1, 0)
+		clear: {Code: common.FromHex("5f60015500")},
+		// SSTORE(1, 1)
+		create: {Code: common.FromHex("600160015500")},
+		// SSTORE(1, 1), REVERT
+		revert: {Code: common.FromHex("60016001555f5ffd")},
+		// The forwarded 0x20000 gas covers the first SSTORE but not the second.
+		oog: {Code: common.FromHex("6001600155600160025500")},
+	}
+	rules := context.Rules(config)
+	require.True(t, rules.IsAmsterdam)
+
+	for _, tracerName := range []string{"callTracer", "flatCallTracer"} {
+		t.Run(tracerName, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			dbTx, err := m.DB.BeginTemporalRw(m.Ctx)
+			require.NoError(t, err)
+			defer dbTx.Rollback()
+			statedb, err := testutil.MakePreState(rules, m.DB, dbTx, alloc, context.BlockNumber)
+			require.NoError(t, err)
+			tracer, err := tracers.New(tracerName, &tracers.Context{}, json.RawMessage("{}"))
+			require.NoError(t, err)
+			statedb.SetHooks(tracer.Hooks)
+			evm := vm.NewEVM(context, evmtypes.TxContext{Origin: origin}, statedb, config, vm.Config{Tracer: tracer.Hooks})
+			msg, err := tx.AsMessage(*signer, nil, rules)
+			require.NoError(t, err)
+			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
+			st := protocol.NewTxnExecutor(evm, msg, new(protocol.GasPool).AddGas(context.GasLimit))
+			vmRet, err := st.Execute(true /* refunds */, false /* gasBailout */)
+			require.NoError(t, err)
+			tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, nil)
+			res, err := tracer.GetResult()
+			require.NoError(t, err)
+
+			type gasUsage struct {
+				GasUsed        string `json:"gasUsed"`
+				RegularGasUsed string `json:"regularGasUsed"`
+				StateGasUsed   string `json:"stateGasUsed"`
+			}
+			var root gasUsage
+			var calls []gasUsage
+			if tracerName == "callTracer" {
+				var frame struct {
+					gasUsage
+					Calls []gasUsage `json:"calls"`
+				}
+				require.NoError(t, json.Unmarshal(res, &frame))
+				root, calls = frame.gasUsage, frame.Calls
+			} else {
+				var frames []struct {
+					Result *gasUsage `json:"result"`
+					Action struct {
+						Gas string `json:"gas"`
+					} `json:"action"`
+				}
+				require.NoError(t, json.Unmarshal(res, &frames))
+				require.NotEmpty(t, frames)
+				root = *frames[0].Result
+				for _, frame := range frames[1:] {
+					if frame.Result == nil {
+						// A failed call has no result in the flat trace.
+						calls = append(calls, gasUsage{})
+						continue
+					}
+					calls = append(calls, *frame.Result)
+				}
+			}
+			slot := hexutil.EncodeUint64(params.StateGasPerStorageSet)
+			want := []gasUsage{
+				{"0x69", "0x69", "-" + slot},
+				{"0x1adca", "0x2f4a", slot},
+				{"0x2f4e", "0x2f4e", "0x0"},
+				{"0x20000", "0x20000", "0x0"},
+			}
+			if tracerName == "flatCallTracer" {
+				want[3] = gasUsage{}
+			}
+			require.Equal(t, want, calls, "%s", res)
+			require.Equal(t, slot, root.StateGasUsed)
+		})
 	}
 }

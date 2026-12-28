@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -642,7 +643,7 @@ func newManifestStage(t *testing.T, dirs datadir.Dirs, freezing ethconfig.Blocks
 	retire := freezeblocks.NewBlockRetire(t.Context(), 1, dirs, reader, nil, db, cc, &cfg, nil, nil, logger)
 	t.Cleanup(retire.Close)
 	return StageSnapshotsCfg(db, cc, ethconfig.Sync{}, dirs, retire, downloader, reader,
-		shards.NewNotifications(nil), false, false, 0, false, prune.ArchiveMode, nil, nil)
+		shards.NewNotifications(nil), clparams.CaplinRetention{}, prune.ArchiveMode, nil, nil)
 }
 
 func runManifestStage(t *testing.T, cfg SnapshotsCfg) {
@@ -908,7 +909,7 @@ func TestSnapshotStageBlobWindowUsesPublicName(t *testing.T) {
 			t.Run(tc.config.ChainName+"/public="+tc.public, func(t *testing.T) {
 				d := &manifestDownloader{}
 				cfg := newManifestStage(t, datadir.New(t.TempDir()), ethconfig.BlocksFreezing{ChainName: tc.public}, tc.config.Copy(), d)
-				cfg.caplin, cfg.blobs, cfg.blobsFromSlot = true, true, 9_000_000
+				cfg.caplinRetention = clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}}
 				got := snapshotBlobRetention(cfg).ServeWindowSlots
 				assert.Equal(t, tc.window, got, "public %q blob window = %d slots", tc.public, got)
 				runManifestStage(t, cfg)

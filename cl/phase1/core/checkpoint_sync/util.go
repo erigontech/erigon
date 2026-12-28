@@ -26,7 +26,6 @@ func RemoteCheckpointSyncEnabled(caplinConfig clparams.CaplinConfig) bool {
 // ReadOrFetchLatestBeaconState reads the latest beacon state from disk or fetches it from the network.
 // If remote checkpoint sync fails, it falls back to the local finalized state on disk.
 // If no local finalized state is available, it returns an error.
-// A genesis validators root mismatch in the local file returns at once with no fallback; a remote endpoint mismatch counts as a failed endpoint.
 func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, genesisState *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	expectedRoot := genesisState.GenesisValidatorsRoot()
 	latest := afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest)
@@ -38,7 +37,7 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 			return localFinalized, err
 		}
 
-		syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, &expectedRoot)
+		syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, expectedRoot)
 		st, err := syncer.GetLatestBeaconState(ctx)
 		if err == nil {
 			return st, nil
@@ -56,7 +55,7 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 		// foreign-network file — a remote outage must not let a different network's state anchor
 		// the node. Staleness is tolerated here: a same-network finalized anchor beats failing to
 		// start when remote is unreachable.
-		localState, localErr := readFinalizedState(latest, beaconCfg, &expectedRoot)
+		localState, localErr := readFinalizedState(latest, beaconCfg, expectedRoot)
 		if localErr == nil {
 			log.Info("[Checkpoint Sync] Successfully loaded local finalized state", "slot", localState.Slot())
 			return localState, nil
@@ -71,17 +70,12 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 }
 
 // ReadLocalFinalizedState reads the node's own most-recently-finalized state directly from disk.
-func ReadLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
-	return readFinalizedState(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest), beaconCfg, nil)
+func ReadLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
+	return readFinalizedState(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest), beaconCfg, expectedRoot)
 }
 
-// tryResumeFromLocalFinalizedState returns the node's own most-recently-finalized state when it is a
-// safe local resume anchor, or nil to fall through to remote checkpoint sync. It is safe when the file
-// is present, its GenesisValidatorsRoot matches the configured genesis (same network), and it is within
-// the data-availability resume horizon. A genesis validators root mismatch is returned; any other failure
-// is logged and yields nil (non-fatal fall-through).
 func tryResumeFromLocalFinalizedState(latest afero.Fs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
-	localFinalized, err := readFinalizedState(latest, beaconCfg, &expectedRoot)
+	localFinalized, err := readFinalizedState(latest, beaconCfg, expectedRoot)
 	if err != nil {
 		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
 			return nil, err
@@ -106,7 +100,7 @@ func tryResumeFromLocalFinalizedState(latest afero.Fs, beaconCfg *clparams.Beaco
 	return localFinalized, nil
 }
 
-func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, expectedRoot *common.Hash) (*state.CachingBeaconState, error) {
+func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
 	snappyEncoded, err := afero.ReadFile(dir, clparams.LatestFinalizedStateFileName)
 	if err != nil {
 		return nil, fmt.Errorf("could not read local finalized state file: %w", err)
@@ -115,13 +109,11 @@ func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, exp
 	if err != nil {
 		return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
 	}
-	if expectedRoot != nil {
-		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedRoot, decompressed, ""); err != nil {
-			if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
-				return nil, err
-			}
-			return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
+	if err := raw.ValidateGenesisValidatorsRootSSZ(expectedRoot, decompressed, ""); err != nil {
+		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+			return nil, err
 		}
+		return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
 	}
 	slot, err := utils.ExtractSlotFromSerializedBeaconState(decompressed)
 	if err != nil {
@@ -186,7 +178,7 @@ func FetchFinalizedEnvelope(ctx context.Context, beaconCfg *clparams.BeaconChain
 		return nil
 	}
 
-	syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, nil).(*RemoteCheckpointSync)
+	syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, common.Hash{}).(*RemoteCheckpointSync)
 	envelope, err := syncer.FetchFinalizedEnvelope(ctx)
 	if err != nil {
 		log.Warn("[Checkpoint Sync] Could not fetch finalized envelope (non-fatal)", "err", err)

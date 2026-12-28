@@ -151,7 +151,7 @@ func (u *ParticipationBitList) HashSSZ() ([32]byte, error) {
 	if err := u.checkLimit(u.l); err != nil {
 		return [32]byte{}, err
 	}
-	depth := GetDepth((uint64(u.c) + 31) / 32)
+	depth := merkle_tree.GetDepth((uint64(u.c) + 31) / 32)
 	baseRoot := [32]byte{}
 	if u.l == 0 {
 		copy(baseRoot[:], merkle_tree.ZeroHashes[depth][:])

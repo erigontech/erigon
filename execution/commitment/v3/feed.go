@@ -23,7 +23,11 @@ import (
 	"slices"
 	"strings"
 
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -37,16 +41,59 @@ type feedEntry struct {
 }
 
 func hashFeed(items []feedEntry, workers int) {
-	if workers <= 1 || len(items) < hashParallelMin {
+	if len(items) < hashParallelMin {
 		workers = 1
 	}
-	chunk := (len(items) + workers - 1) / workers
-	parallelFor(workers, workers, 1, func(w int) {
-		var cache commitment.AddrHashCache
-		for i := w * chunk; i < min((w+1)*chunk, len(items)); i++ {
-			items[i].hashedKey = commitment.KeyToHexNibbleHashCached(common.ToBytesZeroCopy(items[i].plainKey), &cache)
-		}
+	parallelFor((len(items)+hashBatch-1)/hashBatch, workers, 1, func(b int) {
+		hashFeedBatch(items[b*hashBatch : min((b+1)*hashBatch, len(items))])
 	})
+}
+
+const hashBatch = 64
+
+// hashFeedBatch hashes the keys of up to hashBatch items. Inputs the keccak cache misses are hashed in one
+// keccak.SumMany256 call.
+func hashFeedBatch(items []feedEntry) {
+	var (
+		hashes         [2 * hashBatch]common.Hash
+		misses         [2 * hashBatch][]byte
+		missAt         [2 * hashBatch]int
+		missHashes     [2 * hashBatch][32]byte
+		addrAt, slotAt [hashBatch]int
+		n, m           int
+	)
+	hash := func(d []byte) int {
+		if h, ok := crypto.Keccak256Cached(d); ok {
+			hashes[n] = h
+		} else {
+			misses[m], missAt[m] = d, n
+			m++
+		}
+		n++
+		return n - 1
+	}
+	for i := range items {
+		key := common.ToBytesZeroCopy(items[i].plainKey)
+		addrAt[i] = hash(key[:min(len(key), length.Addr)])
+		if len(key) > length.Addr {
+			slotAt[i] = hash(key[length.Addr:])
+		}
+	}
+	keccak.SumMany256(misses[:m], missHashes[:m])
+	for j := range m {
+		hashes[missAt[j]] = missHashes[j]
+		crypto.Keccak256CachePut(misses[j], missHashes[j])
+	}
+	for i := range items {
+		if len(items[i].plainKey) <= length.Addr {
+			items[i].hashedKey = make([]byte, 64)
+			nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
+			continue
+		}
+		items[i].hashedKey = make([]byte, 128)
+		nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
+		nibbles.Expand(hashes[slotAt[i]][:], items[i].hashedKey[64:])
+	}
 }
 
 func compareFeed(a, b feedEntry) int {

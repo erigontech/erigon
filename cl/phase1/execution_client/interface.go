@@ -97,3 +97,8 @@ type ExecutionEngine interface {
 	// Client identification
 	GetClientVersionV1(ctx context.Context, callerVersion *engine_types.ClientVersionV1) ([]engine_types.ClientVersionV1, error)
 }
+
+// OfflineReporter is implemented by execution engines that can lose the connection to their EL.
+type OfflineReporter interface {
+	IsOffline() bool
+}

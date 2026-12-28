@@ -307,11 +307,11 @@ func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvel
 	}
 
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])
+	if fault := eth2.EnvelopeSignatureFault(valid, err); fault != nil {
+		return fmt.Errorf("invalid signature: %w", fault)
+	}
 	if err != nil {
 		return fmt.Errorf("signature verification error: %w", err)
-	}
-	if !valid {
-		return errors.New("invalid signature")
 	}
 
 	return nil
@@ -740,6 +740,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
+		f.validateAncestorsLocked(root)
 	case execution_client.PayloadStatusInvalidated:
 		f.invalidateGloasPayloadLocked(payload, validationErr)
 	}
@@ -831,12 +832,19 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 		childrenByParent[parent] = append(childrenByParent[parent], hash.(common.Hash))
 		return true
 	})
+	var invalid []common.Hash
 	for len(pending) != 0 {
 		hash := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
+		if _, optimistic := f.optimisticPayloads.Load(hash); optimistic {
+			invalid = append(invalid, hash)
+		}
 		pending = append(pending, childrenByParent[hash]...)
 		delete(childrenByParent, hash)
+	}
+	f.recordInvalidHashesLocked(invalid)
+	for _, hash := range invalid {
+		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusInvalidated)
 	}
 }
 
@@ -848,8 +856,6 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
-		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
-		// applies after the block or its cached status is pruned.
 		if source != payloadInBeaconBlock {
 			continue
 		}
@@ -904,7 +910,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		keepChain(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
-	f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
+	f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
@@ -1041,15 +1047,18 @@ func (f *ForkChoiceStore) invalidatePreGloasPayloadLocked(newPayloadErr error, i
 		return nil
 	}
 	justifiedChain := f.justifiedChainDownTo(ancestors[len(ancestors)-1].block.Slot)
-	for _, a := range ancestors {
+	for i, a := range ancestors {
 		if _, onJustifiedChain := justifiedChain[a.root]; onJustifiedChain {
 			log.Error("[OnBlock] EL reports the justified checkpoint chain as invalid, keeping its blocks optimistic",
 				"justifiedRoot", f.JustifiedCheckpoint().Root, "invalidAncestor", a.root, "latestValidHash", invalidPayload.LatestValidHash)
+			ancestors = ancestors[:i]
 			break
 		}
-		hash := a.block.Body.ExecutionPayload.BlockHash
-		invalidHashes = append(invalidHashes, hash)
-		f.markPayloadStatusLocked(a.root, hash, execution_client.PayloadStatusInvalidated)
+		invalidHashes = append(invalidHashes, a.block.Body.ExecutionPayload.BlockHash)
+	}
+	f.recordInvalidHashesLocked(invalidHashes[1:])
+	for _, a := range ancestors {
+		f.markPayloadStatusLocked(a.root, a.block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusInvalidated)
 		if err := f.optimisticStore.InvalidateBlock(a.root, a.block); err != nil {
 			return fmt.Errorf("failed to remove block from optimistic store: %w", err)
 		}

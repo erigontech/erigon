@@ -95,8 +95,6 @@ type CallContext struct {
 	// the generation at which the entry was populated. An entry is valid only
 	// when its gen equals cacheGen, giving the gas phase and execute phase of
 	// the same opcode a shared interned value without a second intern lookup.
-	// Placed before Stack so these fields stay in L1D rather than being pushed
-	// out by Stack.data (32 KB).
 	cacheGen      uint64
 	cachedKeyGen  uint64
 	cachedAddrGen uint64
@@ -108,9 +106,6 @@ type CallContext struct {
 	mulmodModulus    uint256.Int
 	mulmodReciprocal [5]uint64
 
-	// Contract carries pointers, so it must precede the pointer-free Stack:
-	// the GC scans a struct only up to its last pointer word (PtrBytes), and
-	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
 	slots           frameSlots
@@ -239,6 +234,13 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 		}
 	}
 
+	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
+		ctx.Memory.store, ctx.Memory.zeroed, o.lent = o.lent, 0, nil
+	}
+	if evm.frameStacks == nil {
+		evm.frameStacks = frameStacksPool.Get().(*frameStacks)
+	}
+	evm.frameStacks.push(&ctx.Stack)
 	ctx.gas = gas.Execution
 	ctx.stateGas = gas.State
 	ctx.stateGasSpill = 0
@@ -248,11 +250,17 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	ctx.input = input
 	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
 	ctx.Contract = *contract
-	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
-		ctx.Contract.analysis = prevAnalysis
+	if !ctx.Contract.CodeHash.IsZero() {
+		if prevHash == ctx.Contract.CodeHash && prevAnalysis != nil {
+			ctx.Contract.analysis = prevAnalysis
+		} else {
+			ctx.Contract.analysis = evm.jumpDests[ctx.Contract.CodeHash]
+		}
 	}
 	return ctx
 }
+
+const maxJumpDests = 128
 
 // putCallContext parks one nested frame's context on the EVM so the next nested
 // frame takes it without the pool; the spare is not tied to the depth that left
@@ -260,6 +268,10 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.frameContext = nil
 	ctx.Memory.reset()
+	if evm.frameStacks.pop() {
+		frameStacksPool.Put(evm.frameStacks)
+		evm.frameStacks = nil
+	}
 	ctx.Stack.Reset()
 	ctx.cacheGen = 0
 	ctx.stateGasSpill = 0
@@ -277,8 +289,18 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedKey = accounts.NilKey
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
-	// Keep the code hash and its JUMPDEST analysis: a frame that calls the same code again reuses them.
-	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
+	// A later call with the same hash can reuse the verified bitmap.
+	if evm.depth > 1 && ctx.Contract.analysisLookedUp && len(evm.jumpDests) < maxJumpDests {
+		if evm.jumpDests == nil {
+			evm.jumpDests = make(map[accounts.CodeHash]bitvec)
+		}
+		evm.jumpDests[ctx.Contract.CodeHash] = ctx.Contract.analysis
+	}
+	if ctx.Contract.analysisFrameLocal {
+		ctx.Contract = Contract{}
+	} else {
+		ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
+	}
 	if evm.depth > 1 && evm.spareFrame == nil {
 		evm.spareFrame = ctx
 		return
@@ -287,6 +309,9 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	if evm.depth == 1 && evm.spareFrame != nil {
 		contextPool.Put(evm.spareFrame)
 		evm.spareFrame = nil
+	}
+	if evm.depth == 1 && evm.outputs != nil {
+		evm.outputs.lent = nil
 	}
 }
 
@@ -381,6 +406,9 @@ func (ctx *CallContext) MemoryData() []byte {
 // StackData returns the stack data. Callers must not modify the contents
 // of the returned data.
 func (ctx *CallContext) StackData() []uint256.Int {
+	if ctx.Stack.data == nil {
+		return nil
+	}
 	return ctx.Stack.data[:ctx.Stack.top]
 }
 
@@ -632,13 +660,10 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
 			evm.reportCreateError(callContext, err)
 		}
-		// EIP-8037: snapshot the spilled portion and derive the frame's net
-		// state-gas usage from the reservoir delta before callContext.put()
-		// clears them. A state charge lowers stateGas (or raises stateGasSpill
-		// on spill) and a refill reverses it, so the net used (signed) is
-		// (initialReservoir - stateGas) + stateGasSpill. gasUsed.Execution is
-		// derived uniformly by evm.call/evm.create's defer from the final
-		// gasRemaining (covers precompile/no-code paths and the revert burn).
+		// Under EIP-8037, state gas can spill into execution gas and refills
+		// can make net usage negative. Record both the spill and the net usage
+		// before evm.putCallContext resets the spill counter. The caller computes
+		// execution gas after accounting for any gas burned on failure.
 		gasUsed.StateSpill = callContext.stateGasSpill
 		gasUsed.State = int64(gas.State) - int64(callContext.Gas().State) + int64(callContext.stateGasSpill)
 		evm.putCallContext(callContext)
@@ -648,8 +673,8 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		evm.depth--
 	}()
 
-	// Registered after the cleanup defer so LIFO runs it first: the tracer needs
-	// the stacks before callContext.put() returns them to the pool.
+	// Register this defer last so the tracer sees the stack and memory
+	// before evm.putCallContext resets them.
 	if anyTrace && debug {
 		defer func() {
 			if err == nil {
@@ -670,7 +695,11 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// parent context.
 
 	// Hoist to locals so the compiler sees them as loop-invariant.
-	stack := &callContext.Stack
+	stack := callContext.Stack.view()
+	// Checked once here, so Go drops the nil checks on stack.data inside the loop.
+	if stack.data == nil {
+		panic("frame without an operand stack")
+	}
 	jt := evm.jt
 	// The fast path keeps gas in a register. It is stored back before the generic
 	// path and after the loop, and reloaded after each generic op.

@@ -590,6 +590,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			checkpoint := solid.Checkpoint{Root: anchor.Root}
 			graph.currentJustified = checkpoint
 			store.finalizedCheckpoint.Store(checkpoint)
+			store.justifiedCheckpoint.Store(checkpoint)
 			store.unrealizedJustifiedCheckpoint.Store(checkpoint)
 			store.latestMessages = newLatestMessagesStore(4)
 			parent, child := common.Hash{4}, common.Hash{5}

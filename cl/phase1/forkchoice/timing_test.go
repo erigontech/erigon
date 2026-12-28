@@ -1280,16 +1280,19 @@ func TestSlotTickDuringAdmissionRunsThatSlotStartFirst(t *testing.T) {
 	checkVote(slot + 1)
 }
 
-// queueVoteForSlotStart enables fast confirmation and queues a vote of voteSlot, which only the next slot start
-// applies. The returned check requires the slot starts to have run through slot and the vote to be applied.
+// queueVoteForSlotStart queues a vote of voteSlot, which only the next slot start applies. The returned check requires
+// the slot starts to have run through slot and the vote to be applied.
 func queueVoteForSlotStart(t *testing.T, f *ForkChoiceStore, voteSlot uint64) func(slot uint64) {
 	t.Helper()
-	f.EnableFastConfirmation(f.FinalizedCheckpoint())
 	vote := LatestMessage{Epoch: f.computeEpochAtSlot(voteSlot), Slot: voteSlot, Root: f.HighestSeenRoot()}
 	const voter = 3
+	f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+		Slot: voteSlot, BeaconBlockRoot: vote.Root, Target: solid.Checkpoint{Epoch: vote.Epoch},
+	}}, []uint64{voter})
 	f.mu.Lock()
-	f.fastConfirmation.queueVotes(vote, []uint64{voter})
+	pending, _ := f.getLatestMessage(voter)
 	f.mu.Unlock()
+	require.NotEqual(t, vote, pending)
 	return func(slot uint64) {
 		t.Helper()
 		f.mu.Lock()

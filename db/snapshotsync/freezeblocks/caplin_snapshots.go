@@ -99,6 +99,13 @@ func (s *CaplinSnapshots) Close() {
 	s.BaseRoSnapshots.Close()
 }
 
+func (s *CaplinSnapshots) RemoveOverlaps(onDelete func(l []string) error) error {
+	if s == nil {
+		return nil
+	}
+	return s.BaseRoSnapshots.RemoveOverlaps(onDelete)
+}
+
 func (s *CaplinSnapshots) SegmentsMax() uint64 { return s.IndicesMax() }
 
 func (s *CaplinSnapshots) LogStat(str string) {
@@ -149,6 +156,10 @@ func (s *CaplinSnapshots) OpenBeaconBlocks() error {
 	return s.openFolder(false, func(f snaptype.FileInfo) bool {
 		return f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks
 	})
+}
+
+func (s *CaplinSnapshots) OpenFolderOptimistically() error {
+	return s.openFolder(true, nil)
 }
 
 func (s *CaplinSnapshots) openFolder(optimistic bool, fileFilter func(snaptype.FileInfo) bool) error {
@@ -530,6 +541,9 @@ func PayloadSkipped(ctx context.Context, tx kv.Tx, sn *CaplinSnapshots, r Beacon
 		}
 		return child.Block.ParentRoot == root && child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, nil
 	}
+	if finalized == 0 {
+		return false, errors.New("the finalized slot is not known yet; run the node until fork choice stores one")
+	}
 	return false, nil
 }
 
@@ -590,7 +604,7 @@ func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Lo
 	if s == nil {
 		return nil
 	}
-	if err := s.openFolder(true, nil); err != nil {
+	if err := s.OpenFolderOptimistically(); err != nil {
 		return err
 	}
 	return s.IndexMissed(ctx, "caplin", s.tmpdir, nil, logger)
@@ -711,8 +725,26 @@ func (s *CaplinSnapshots) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar,
 	return sidecars, nil
 }
 
-// FrozenBlobs is exclusive - the first slot NOT frozen - because its consumers compare
-// with `slot < FrozenBlobs()` and resume dumping at it. Do not swap in a To-1 accessor.
+type BlobSegmentReader interface {
+	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
+}
+
+func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) (sidecars []*cltypes.BlobSidecar, decoded bool, err error) {
+	if segments == nil {
+		return nil, false, nil
+	}
+	sidecars, err = segments.ReadBlobSidecars(slot)
+	if err != nil || len(sidecars) == 0 {
+		return nil, false, err
+	}
+	root, err := sidecars[0].SignedBlockHeader.Header.HashSSZ()
+	if err != nil || root != blockRoot {
+		return nil, true, err
+	}
+	return sidecars, true, nil
+}
+
+// Do not swap in a To-1 accessor.
 func (s *CaplinSnapshots) FrozenBlobs() uint64 {
 	if s.beaconCfg.DenebForkEpoch == math.MaxUint64 {
 		return 0

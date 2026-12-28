@@ -3,6 +3,7 @@ package btindex
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,8 +22,12 @@ type seekResult struct {
 	tail  [][]byte
 }
 
+func (r seekResult) equal(o seekResult) bool {
+	return r.found == o.found && r.errS == o.errS && r.di == o.di &&
+		bytes.Equal(r.key, o.key) && bytes.Equal(r.value, o.value) && slices.EqualFunc(r.tail, o.tail, bytes.Equal)
+}
+
 func seekWith(t *testing.T, bt *BtIndex, g *seg.Reader, interp bool, budget uint64, k []byte) seekResult {
-	t.Helper()
 	BtInterp, BtInterpBudget = interp, budget
 	cur, err := bt.bplus.Seek(g, k)
 	if err != nil {
@@ -50,7 +55,9 @@ func requireSeekEquiv(t *testing.T, bt *BtIndex, g *seg.Reader, budgets []uint64
 		want := seekWith(t, bt, g, false, 0, k)
 		for _, budget := range budgets {
 			got := seekWith(t, bt, g, true, budget, k)
-			require.Equalf(t, want, got, "%s %d budget %d", what, i, budget)
+			if !want.equal(got) {
+				require.Equalf(t, want, got, "%s %d budget %d", what, i, budget)
+			}
 			if got.found && bytes.Compare(got.key, k) < 0 {
 				t.Fatalf("%s %d budget %d: Seek landed before the probe", what, i, budget)
 			}

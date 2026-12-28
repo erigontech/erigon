@@ -212,6 +212,7 @@ func TestIndexedStateReadUsesPinnedCanonicalBlock(t *testing.T) {
 				api := NewPrivateDebugAPI(newBaseApiForTest(m), db, nil, &rpccfg.DebugApiConfig{})
 				api._pruneMode.Store(&prune.ArchiveMode)
 				api._blockReader = reader
+				api.remoteBlocks = true
 				api._txNumReader = reader.TxnumReader()
 				read := func(hash common.Hash) (any, error) {
 					switch endpoint {
@@ -314,6 +315,7 @@ func TestIndexedTraceBlockHashUsesPinnedView(t *testing.T) {
 			api := NewPrivateDebugAPI(newBaseApiForTest(m), historyViewDB{TemporalRoDB: db, tx: tx}, nil, &rpccfg.DebugApiConfig{})
 			api._pruneMode.Store(&prune.ArchiveMode)
 			api._blockReader = reader
+			api.remoteBlocks = true
 			api._txNumReader = reader.TxnumReader()
 			contract := common.HexToAddress("0xc0ffee30")
 			// Return BLOCKHASH(NUMBER - 1), the parent of the selected block.
@@ -505,6 +507,7 @@ func TestTraceBlockHashDoesNotRenewStateView(t *testing.T) {
 				api := NewPrivateDebugAPI(newBaseApiForTest(m), historyViewDB{TemporalRoDB: db, tx: view}, nil, &rpccfg.DebugApiConfig{})
 				api._pruneMode.Store(&prune.ArchiveMode)
 				api._blockReader = reader
+				api.remoteBlocks = true
 				api._txNumReader = reader.TxnumReader()
 				api.evmCallTimeout = 2 * remotedbserver.MaxTxTTL
 				config := &tracersConfig.TraceConfig{Tracer: new("callTracer")}
@@ -745,6 +748,8 @@ func TestRemoteDBMethodsNeedingDomainsReturnError(t *testing.T) {
 	}{
 		{"eth_getProof", []any{testAddr, []string{}, "latest"}},
 		{"eth_getProof", []any{testAddr, []string{}, "0x1"}},
+		{"eth_getAccount", []any{testAddr, "latest"}},
+		{"eth_getAccount", []any{testAddr, "0x1"}},
 		{"eth_simulateV1", []any{simulate, "latest"}},
 		{"eth_simulateV1", []any{simulate, "0x1"}},
 		{"eth_getWitness", []any{"0x2"}},

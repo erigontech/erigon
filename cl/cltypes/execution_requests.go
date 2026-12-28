@@ -78,22 +78,22 @@ func (e *ExecutionRequests) ensureLists() {
 		e.Deposits = solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
 	}
 	if e.Withdrawals == nil && progressive {
-		e.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)
+		e.Withdrawals = solid.NewStaticProgressiveListSSZ[*solid.WithdrawalRequest](limitToInt(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
 	} else if e.Withdrawals == nil {
 		e.Withdrawals = solid.NewStaticListSSZ[*solid.WithdrawalRequest](int(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
 	}
 	if e.Consolidations == nil && progressive {
-		e.Consolidations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ConsolidationRequest](progressiveRequestDecodeLimit(solid.SizeConsolidationRequest), solid.SizeConsolidationRequest)
+		e.Consolidations = solid.NewStaticProgressiveListSSZ[*solid.ConsolidationRequest](limitToInt(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	} else if e.Consolidations == nil {
 		e.Consolidations = solid.NewStaticListSSZ[*solid.ConsolidationRequest](int(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	}
 	if e.BuilderDeposits == nil && progressive {
-		e.BuilderDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderDepositRequest](progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest), solid.SizeBuilderDepositRequest)
+		e.BuilderDeposits = solid.NewStaticProgressiveListSSZ[*solid.BuilderDepositRequest](limitToInt(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	} else if e.BuilderDeposits == nil {
 		e.BuilderDeposits = solid.NewStaticListSSZ[*solid.BuilderDepositRequest](int(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	}
 	if e.BuilderExits == nil && progressive {
-		e.BuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
+		e.BuilderExits = solid.NewStaticProgressiveListSSZ[*solid.BuilderExitRequest](limitToInt(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	} else if e.BuilderExits == nil {
 		e.BuilderExits = solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
@@ -109,72 +109,65 @@ func (e *ExecutionRequests) ensureLists() {
 }
 
 func newValidatorPQRegistrationRequests(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](int(cfg.MaxValidatorPQRegistrationRequestsPerPayload), solid.SizeValidatorPQRegistrationRequest)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](limitToInt(cfg.MaxValidatorPQRegistrationRequestsPerPayload), solid.SizeValidatorPQRegistrationRequest)
 }
 
 func newBuilderPQRegistrationRequests(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](int(cfg.MaxBuilderPQRegistrationRequestsPerPayload), solid.SizeBuilderPQRegistrationRequest)
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](limitToInt(cfg.MaxBuilderPQRegistrationRequestsPerPayload), solid.SizeBuilderPQRegistrationRequest)
 }
 
 func progressiveRequestDecodeLimit(bytesPerElement int) int {
 	return int(clparams.MaxChunkSize) / bytesPerElement
 }
 
+// getSchema returns the request lists in container position order. A fork has the first width() of them.
+func (e *ExecutionRequests) getSchema() []any {
+	return []any{
+		e.Deposits,
+		e.Withdrawals,
+		e.Consolidations,
+		e.BuilderDeposits,
+		e.BuilderExits,
+		e.ValidatorPQRegistrations,
+		e.BuilderPQRegistrations,
+	}[:e.width()]
+}
+
+func (e *ExecutionRequests) width() int {
+	if e.effectiveVersion() < clparams.GloasVersion {
+		return 3
+	}
+	if !e.isHeze() {
+		return 5
+	}
+	return 7
+}
+
 func (e *ExecutionRequests) EncodingSizeSSZ() int {
 	e.ensureLists()
 	// Every field is a dynamic list, so each contributes a 4-byte offset.
 	const dynamicOffsetSize = 4
-	size := 3*dynamicOffsetSize +
-		e.Deposits.EncodingSizeSSZ() +
-		e.Withdrawals.EncodingSizeSSZ() +
-		e.Consolidations.EncodingSizeSSZ()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return size
+	size := 0
+	for _, field := range e.getSchema() {
+		size += dynamicOffsetSize + field.(solid.EncodableHashableSSZ).EncodingSizeSSZ()
 	}
-	size += 2*dynamicOffsetSize +
-		e.BuilderDeposits.EncodingSizeSSZ() +
-		e.BuilderExits.EncodingSizeSSZ()
-	if !e.isHeze() {
-		return size
-	}
-	return size +
-		2*dynamicOffsetSize +
-		e.ValidatorPQRegistrations.EncodingSizeSSZ() +
-		e.BuilderPQRegistrations.EncodingSizeSSZ()
+	return size
 }
 
 func (e *ExecutionRequests) EncodeSSZ(buf []byte) ([]byte, error) {
 	e.ensureLists()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.MarshalSSZ(buf, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) DecodeSSZ(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.UnmarshalSSZ(buf, version, e.getSchema()...)
 }
 
 // DecodeSSZStrict decodes execution requests using canonical SSZ rules.
 func (e *ExecutionRequests) DecodeSSZStrict(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.UnmarshalSSZStrict(buf, version, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) initializeDecodeLists(version int) {
@@ -297,40 +290,18 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	e.ensureLists()
 	if e.effectiveVersion() < clparams.GloasVersion {
-		return merkle_tree.HashTreeRoot(e.Deposits, e.Withdrawals, e.Consolidations)
+		return merkle_tree.HashTreeRoot(e.getSchema()...)
 	}
-	deposits, err := e.Deposits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
+	fields := e.getSchema()
+	var roots [7]any
+	for i, field := range fields {
+		root, err := field.(interface{ ProgressiveHashSSZ() ([32]byte, error) }).ProgressiveHashSSZ()
+		if err != nil {
+			return [32]byte{}, err
+		}
+		roots[i] = root[:]
 	}
-	withdrawals, err := e.Withdrawals.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	consolidations, err := e.Consolidations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderDeposits, err := e.BuilderDeposits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderExits, err := e.BuilderExits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	if !e.isHeze() {
-		return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
-	}
-	validatorPQRegistrations, err := e.ValidatorPQRegistrations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderPQRegistrations, err := e.BuilderPQRegistrations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:], validatorPQRegistrations[:], builderPQRegistrations[:])
+	return merkle_tree.ProgressiveContainerRootAll(roots[:len(fields)]...)
 }
 
 func (e *ExecutionRequests) Static() bool {
@@ -423,16 +394,16 @@ func (e *ExecutionRequests) validateForPersistence(cfg *clparams.BeaconChainConf
 	if err := e.Deposits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeDepositRequest)); err != nil {
 		return fmt.Errorf("deposits exceed decoder resource limit: %w", err)
 	}
-	if err := e.Withdrawals.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest)); err != nil {
+	if err := e.Withdrawals.ValidateBounds(limitToInt(cfg.MaxWithdrawalRequestsPerPayload)); err != nil {
 		return fmt.Errorf("withdrawals exceed decoder resource limit: %w", err)
 	}
-	if err := e.Consolidations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeConsolidationRequest)); err != nil {
+	if err := e.Consolidations.ValidateBounds(limitToInt(cfg.MaxConsolidationRequestsPerPayload)); err != nil {
 		return fmt.Errorf("consolidations exceed decoder resource limit: %w", err)
 	}
-	if err := e.BuilderDeposits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest)); err != nil {
+	if err := e.BuilderDeposits.ValidateBounds(limitToInt(cfg.MaxBuilderDepositRequestsPerPayload)); err != nil {
 		return fmt.Errorf("builder deposits exceed decoder resource limit: %w", err)
 	}
-	if err := e.BuilderExits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest)); err != nil {
+	if err := e.BuilderExits.ValidateBounds(limitToInt(cfg.MaxBuilderExitRequestsPerPayload)); err != nil {
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
 	}
 	if e.isHeze() {
@@ -456,6 +427,9 @@ func rejectNilRequest[T solid.EncodableHashableSSZ](name string, isNil func(T) b
 }
 
 func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
+	if e.cfg == nil {
+		return errors.New("execution requests are not part of this fork")
+	}
 	e.ensureLists()
 	newDeposits := solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
 	newWithdrawals := solid.NewStaticListSSZ[*solid.WithdrawalRequest](int(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
@@ -466,10 +440,10 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	newBuilderPQRegistrations := newBuilderPQRegistrationRequests(e.cfg)
 	if e.effectiveVersion() >= clparams.GloasVersion {
 		newDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.DepositRequest](progressiveRequestDecodeLimit(solid.SizeDepositRequest), solid.SizeDepositRequest)
-		newWithdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)
-		newConsolidations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ConsolidationRequest](progressiveRequestDecodeLimit(solid.SizeConsolidationRequest), solid.SizeConsolidationRequest)
-		newBuilderDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderDepositRequest](progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest), solid.SizeBuilderDepositRequest)
-		newBuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
+		newWithdrawals = solid.NewStaticProgressiveListSSZ[*solid.WithdrawalRequest](limitToInt(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
+		newConsolidations = solid.NewStaticProgressiveListSSZ[*solid.ConsolidationRequest](limitToInt(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
+		newBuilderDeposits = solid.NewStaticProgressiveListSSZ[*solid.BuilderDepositRequest](limitToInt(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
+		newBuilderExits = solid.NewStaticProgressiveListSSZ[*solid.BuilderExitRequest](limitToInt(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
 	c := struct {
 		Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`

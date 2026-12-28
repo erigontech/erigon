@@ -112,7 +112,7 @@ func (v *fcrView) rangeWeights(b *fcrBalances, start, end uint64) fcrRangeWeight
 			v.seen[index] = v.generation
 			balance := b.balances[index]
 			weights.total += balance
-			if isEquivocating(v.equivocating, uint64(index)) {
+			if isBitSet(v.equivocating, uint64(index)) {
 				weights.equivocating += balance
 				continue
 			}
@@ -153,7 +153,7 @@ func (v *fcrView) attestationScores(b *fcrBalances) map[common.Hash]uint64 {
 		if v.invalidFullNode(vote.root, vote.status) {
 			continue
 		}
-		if i < len(b.balances) && b.active[i] && !b.slashed[i] && !isEquivocating(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
+		if i < len(b.balances) && b.active[i] && !b.slashed[i] && !isBitSet(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
 			scores[vote.root] += b.balances[i]
 		}
 	}
@@ -286,7 +286,7 @@ func (v *fcrView) honestFFGSupport() uint64 {
 	target := v.checkpoint(v.head, epoch)
 	balanceByRoot := make(map[common.Hash]uint64)
 	for i, vote := range v.votes {
-		if vote.epoch == epoch && i < len(b.balances) && b.active[i] && !b.slashed[i] && !isEquivocating(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
+		if vote.epoch == epoch && i < len(b.balances) && b.active[i] && !b.slashed[i] && !isBitSet(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
 			balanceByRoot[vote.root] += b.balances[i]
 		}
 	}

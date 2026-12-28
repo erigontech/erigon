@@ -67,7 +67,12 @@ func (eri *ErigonNode) Serve() error {
 	case <-eri.stack.Done():
 	}
 
-	return nil
+	select {
+	case err := <-eri.caplinErr:
+		return err
+	default:
+		return nil
+	}
 }
 
 func (eri *ErigonNode) Close() {

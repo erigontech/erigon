@@ -105,17 +105,13 @@ See Tx and RwTx for transaction and cursor ownership rules.
 Lifetime: read data valid until end of transaction.
 Example:
 
-	tx, err := db.BeginRo()
+	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // it's safe to Rollback after `tx.Commit()`
+	defer tx.Rollback()
 
 	... application logic using `tx`
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 */
 type RoDB interface {
 	Closer
@@ -217,8 +213,6 @@ type RwTx interface {
 	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
 	Commit() error // Commit all the operations of a transaction into the database.
-
-	ApplyRw(ctx context.Context, f func(tx RwTx) error) error
 }
 
 /*
@@ -699,6 +693,13 @@ type TemporalMemBatch interface {
 	InMemHistoryReads() bool
 }
 
+// BufferedWrites are writes detached from a TemporalMemBatch. Flush them before the batch's own Flush: the batch holds
+// newer values. Flush releases the writes, also when it fails; Close releases writes that are not flushed.
+type BufferedWrites interface {
+	Flush(ctx context.Context, tx RwTx) error
+	Close()
+}
+
 type WithFreezeInfo interface {
 	FreezeInfo() FreezeInfo
 }
@@ -902,8 +903,9 @@ var ErrAttemptToDeleteNonDeprecatedBucket = errors.New("only buckets from dbutil
 //DbGcSelfPnlMergeVolume = metrics.NewCounter(`db_gc_pnl{phase="self_merge_volume"}`)               //nolint
 //DbGcSelfPnlMergeCalls  = metrics.NewCounter(`db_gc_pnl{phase="slef_merge_calls"}`)                //nolint
 
-// ErrReadTxLimitExceeded is returned by BeginRo when the read-tx semaphore is full and no slot is
-// available for a new concurrent read transaction. The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
+// ErrReadTxLimitExceeded is returned by a non-blocking BeginRo that gets no read-tx permit: the limit
+// is reached, another caller waits, or a free permit moved between shards during the scan.
+// The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
 var ErrReadTxLimitExceeded = errors.New("read-tx limit exceeded: too many concurrent read transactions")
 
 // ErrPrefetchIncomplete reports a batch prefetch that stopped with key lookups still pending.
@@ -917,8 +919,8 @@ var ErrInMemHistoryDisabled = errors.New("GetAsOf called on TemporalMemBatch wit
 type nonBlockingAcquireKey struct{}
 
 // WithNonBlockingAcquire tags ctx to request fail-fast semaphore acquisition in BeginRo.
-// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if the
-// read-tx semaphore is full, instead of blocking until a slot is available.
+// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if it gets
+// no read-tx permit, instead of blocking until one is free.
 func WithNonBlockingAcquire(ctx context.Context) context.Context {
 	return context.WithValue(ctx, nonBlockingAcquireKey{}, struct{}{})
 }
@@ -926,6 +928,20 @@ func WithNonBlockingAcquire(ctx context.Context) context.Context {
 // IsNonBlockingAcquire reports whether ctx was tagged by WithNonBlockingAcquire.
 func IsNonBlockingAcquire(ctx context.Context) bool {
 	return ctx.Value(nonBlockingAcquireKey{}) != nil
+}
+
+type requestAcquireKey struct{}
+
+// WithRequestAcquire tags the ctx of a served request. At the read-tx limit a local database refuses it with
+// ErrReadTxLimitExceeded; a remote one, whose limit is about one per core, lets it wait. A request that already holds
+// a read tx must open another one with WithNonBlockingAcquire: requests that wait for each other never end.
+func WithRequestAcquire(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestAcquireKey{}, struct{}{})
+}
+
+// IsRequestAcquire reports whether ctx was tagged by WithRequestAcquire.
+func IsRequestAcquire(ctx context.Context) bool {
+	return ctx.Value(requestAcquireKey{}) != nil
 }
 
 type Closer interface {

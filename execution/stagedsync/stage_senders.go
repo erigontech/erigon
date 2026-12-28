@@ -141,13 +141,13 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 
 		batch.add(cfg, header, blockHash, body, cached)
 		if len(batch.txns) >= sendersBatchTxs || len(batch.blocks) >= sendersBatchBlocks {
-			if bad, err = batch.flush(ctx, collectorSenders); err != nil {
+			if bad, err = batch.flush(ctx, cfg.readAheader.SenderCache(), collectorSenders); err != nil {
 				return err
 			}
 		}
 	}
 	if bad == nil {
-		if bad, err = batch.flush(ctx, collectorSenders); err != nil {
+		if bad, err = batch.flush(ctx, cfg.readAheader.SenderCache(), collectorSenders); err != nil {
 			return err
 		}
 	}
@@ -232,9 +232,9 @@ func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Has
 	b.blocks = append(b.blocks, blk)
 }
 
-func (b *sendersBatch) flush(ctx context.Context, collector *etl.Collector) (*badSendersBlock, error) {
+func (b *sendersBatch) flush(ctx context.Context, senderCache *types.SenderCache, collector *etl.Collector) (*badSendersBlock, error) {
 	defer func() { b.blocks, b.txns, b.signers = b.blocks[:0], b.txns[:0], b.signers[:0] }()
-	recovery := exec.StartBatchSendersRecovery(ctx, b.signers, b.txns)
+	recovery := exec.StartBatchSendersRecovery(ctx, senderCache, b.signers, b.txns)
 	recovered, batchErr := recovery.Wait(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -246,7 +246,7 @@ func (b *sendersBatch) flush(ctx context.Context, collector *etl.Collector) (*ba
 		switch {
 		case blk.registered != nil:
 			if senders, err = blk.registered.Wait(ctx); err != nil || len(senders) != n {
-				senders, err = exec.StartSendersRecovery(ctx, blk.signer, blk.body.Transactions).Wait(ctx)
+				senders, err = exec.StartSendersRecovery(ctx, senderCache, blk.signer, blk.body.Transactions).Wait(ctx)
 			}
 		case batchErr != nil:
 			if failed := recovery.FailedTx(); failed >= blk.first && failed < blk.first+n {

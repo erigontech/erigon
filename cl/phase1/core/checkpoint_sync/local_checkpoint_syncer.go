@@ -26,8 +26,7 @@ func NewLocalCheckpointSyncer(genesisState *state.CachingBeaconState, dir afero.
 
 func (l *LocalCheckpointSyncer) GetLatestBeaconState(ctx context.Context) (*state.CachingBeaconState, error) {
 	// Resume from the node's own most-recently-finalized state (reorg-immune), or genesis when absent.
-	expectedRoot := l.genesisState.GenesisValidatorsRoot()
-	beaconState, err := readFinalizedState(l.dir, l.genesisState.BeaconConfig(), &expectedRoot)
+	beaconState, err := readFinalizedState(l.dir, l.genesisState.BeaconConfig(), l.genesisState.GenesisValidatorsRoot())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			log.Warn("Could not read local finalized state, starting sync from genesis.", "file", clparams.LatestFinalizedStateFileName, "err", err)

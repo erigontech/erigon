@@ -407,6 +407,13 @@ func TestValidateBALResponse(t *testing.T) {
 		require.NotContains(t, out, h0)
 	})
 
+	t.Run("hash-matching BAL within the Bogota allowance is returned", func(t *testing.T) {
+		reqs := []BALRequest{{Hash: h0, Number: 1, GasLimit: types.BalItemCost - 1, Bogota: true, ExpectedHash: balHash}}
+		out, err := validateBALResponse(reqs, []rlp.RawValue{bal})
+		require.NoError(t, err)
+		require.Contains(t, out, h0)
+	})
+
 	t.Run("hash-matching malformed BAL is discarded without a penalty", func(t *testing.T) {
 		malformed := []byte{0xc2, 0x01, 0x02}
 		reqs := []BALRequest{{Hash: h0, Number: 1, GasLimit: validGasLimit, ExpectedHash: crypto.Keccak256Hash(malformed)}}
@@ -425,9 +432,9 @@ func TestValidateBALResponse(t *testing.T) {
 	t.Run("hash-matching invalid BAL is discarded while valid entries are kept", func(t *testing.T) {
 		invalid := encodeBALWithOverlappingStorageSlot(t)
 		gasLimit := uint64(3 * types.BalItemCost)
-		decoded, err := types.DecodeBlockAccessListSidecarForHeader(invalid, gasLimit)
+		decoded, err := types.DecodeBlockAccessListSidecarForHeader(invalid, gasLimit, false)
 		require.NoError(t, err)
-		require.ErrorContains(t, decoded.ValidateForHeader(gasLimit), "in both changes and reads")
+		require.ErrorContains(t, decoded.ValidateForHeader(gasLimit, false), "in both changes and reads")
 		reqs := []BALRequest{
 			{Hash: h0, Number: 1, GasLimit: gasLimit, ExpectedHash: crypto.Keccak256Hash(invalid)},
 			{Hash: h1, Number: 2, GasLimit: validGasLimit, ExpectedHash: balHash},
@@ -496,12 +503,16 @@ func TestBALRequestsForHeaders(t *testing.T) {
 	preFork := &types.Header{Number: *uint256.NewInt(11)}                                   // BlockAccessListHash == nil
 	emptyBAL := &types.Header{Number: *uint256.NewInt(12), BlockAccessListHash: &emptyHash} // genuinely empty BAL
 
-	reqs := balRequestsForHeaders([]*types.Header{preFork, withBAL, emptyBAL})
+	reqs := balRequestsForHeaders([]*types.Header{preFork, withBAL, emptyBAL}, func(uint64) bool { return false })
 	require.Len(t, reqs, 1) // pre-fork and empty-BAL headers are not requested
 	require.Equal(t, withBAL.Hash(), reqs[0].Hash)
 	require.Equal(t, balHash, reqs[0].ExpectedHash)
 	require.Equal(t, uint64(10), reqs[0].Number)
 	require.Equal(t, withBAL.GasLimit, reqs[0].GasLimit)
+	require.False(t, reqs[0].Bogota)
+
+	reqs = balRequestsForHeaders([]*types.Header{withBAL}, func(uint64) bool { return true })
+	require.True(t, reqs[0].Bogota)
 }
 
 func TestFetchAcrossPeers(t *testing.T) {
