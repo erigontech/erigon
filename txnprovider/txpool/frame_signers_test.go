@@ -43,7 +43,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			cfg.BogotaTime = common.NewUint64(0)
 			ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true, Canonical: tc.canonical}
-			backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+			backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			pool.ethBackend = backend
 			add := func(senderID int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
 				sender := common.Address{1, byte(senderID)}
@@ -109,7 +109,7 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 			address := common.Address{9}
 			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(address), CodeAllowed: tc.initialCodeAllowed}
-			backend := &frameValidationBackend{payer: sender, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+			backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			if tc.helper {
 				backend.dependencies = append(backend.dependencies, signer.Address)
 			}
@@ -154,7 +154,7 @@ func TestFramePoolSignerRevalidationLimit(t *testing.T) {
 	ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 	full, changing := common.Address{9}, common.Address{10}
 	dependency := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(full), CodeAllowed: true}
-	backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{dependency}}
+	backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{dependency}}
 	pool.ethBackend = backend
 	var last *TxnSlot
 	for i := 0; i <= frameSignerOtherLimit; i++ {

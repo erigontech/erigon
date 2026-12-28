@@ -324,9 +324,6 @@ func (v *frameValidationTracer) afterFrame() error {
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 	ctx := v.evm.FrameContext
-	if addr.Value() == ctx.Transaction.SenderAddress {
-		return
-	}
 	code, err := v.evm.TransactionState().GetCode(addr)
 	if err != nil {
 		v.fail(err)

@@ -398,7 +398,7 @@ func TestRestoredFramePromotesAfterAdmissionBeforeCommit(t *testing.T) {
 	for _, cache := range []string{"coherent", "latest-batch"} {
 		t.Run(cache, func(t *testing.T) {
 			ctx, pool, sender := framePoolEnv(t)
-			pool.ethBackend = &frameValidationBackend{payer: sender, balance: common.Ether, valid: true}
+			pool.ethBackend = &frameValidationBackend{balance: common.Ether, valid: true}
 			if cache == "latest-batch" {
 				pool._stateCache = kvcache.NewLatestBatchCache()
 			}

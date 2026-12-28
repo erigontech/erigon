@@ -37,12 +37,6 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
-// frameReservation prevents pooled transactions from promising the same payer
-// balance more than once. Reservations are protected by the pool lock.
-type frameReservation struct {
-	cost uint256.Int
-}
-
 // Rejections without a blocker expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
@@ -409,6 +403,9 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		PayerBalance: *gointerfaces.ConvertH256ToUint256Int(reply.PayerBalance),
 		Deadline:     reply.Deadline,
 	}
+	if v.Payer != txn.Txn.(*types.FrameTransaction).SenderAddress {
+		return frameValidationResult{}, errors.New("frame validation reply names a payer other than the sender")
+	}
 	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
 	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
 	for _, dependency := range reply.Dependencies {
@@ -477,25 +474,26 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 	return &txn.Txn.(*types.FrameTransaction).Fees.MaxFee
 }
 
+// frameReserved returns the fee that the sender's validated frame transaction
+// may still charge, so ordinary transactions cannot spend the same balance.
+func (p *TxPool) frameReserved(senderID uint64) uint256.Int {
+	if mt := p.all.senderIDFrameTxn[senderID]; mt != nil && mt.TxnSlot.frameValidation != nil {
+		return *frameMaxFee(mt.TxnSlot)
+	}
+	return uint256.Int{}
+}
+
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse signer slots they still depend on. If the payer is unchanged,
-// its existing fee reservation counts toward the new one.
+// reuse signer slots they still depend on. The fee of the frame being replaced
+// is not counted, because the pool keeps one frame per sender.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
 		// Retry after the next state update, even if a signer slot becomes free sooner.
 		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: reason})
 		return reason
 	}
-	var old *protocol.FrameValidation
-	if previous != nil {
-		old = previous.TxnSlot.frameValidation
-	}
-	reserved := p.frameReservations[v.Payer]
-	if old != nil && old.Payer == v.Payer {
-		reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
-	}
-	var total uint256.Int
-	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
+	total := *frameMaxFee(txn)
+	if total.Gt(&v.PayerBalance) {
 		return txpoolcfg.InsufficientFunds
 	}
 	// Ordinary transactions spend the same balance. Include their pooled costs,
@@ -567,12 +565,6 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 		return
 	}
 	p.reserveFrameSigners(v)
-	if p.frameReservations == nil {
-		p.frameReservations = make(map[common.Address]frameReservation)
-	}
-	r := p.frameReservations[v.Payer]
-	r.cost.Add(&r.cost, frameMaxFee(txn))
-	p.frameReservations[v.Payer] = r
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
 
@@ -582,13 +574,6 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 		return
 	}
 	p.releaseFrameSigners(v)
-	r := p.frameReservations[v.Payer]
-	r.cost.Sub(&r.cost, frameMaxFee(txn))
-	if r.cost.IsZero() {
-		delete(p.frameReservations, v.Payer)
-	} else {
-		p.frameReservations[v.Payer] = r
-	}
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
 
