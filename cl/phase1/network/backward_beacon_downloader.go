@@ -586,9 +586,14 @@ func (b *BackwardBeaconDownloader) banPeerOnError(peerId string, err error, star
 	if !errors.Is(err, context.Canceled) {
 		log.Debug("[Caplin] backward beacon block request failed", "err", err, "peer", peerId, "start", start, "count", count)
 	}
-	if peerId != "" && b.rpc != nil {
+	if peerId != "" && b.rpc != nil && !isResourceUnavailable(err) {
 		b.rpc.BanPeer(peerId)
 	}
+}
+
+func isResourceUnavailable(err error) bool {
+	peerErr, ok := errors.AsType[*httpreqresp.PeerResponseError](err)
+	return ok && peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
 }
 
 // sendBlockRequest sends a block range request and writes the result to the channel.
@@ -604,9 +609,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 		return
 	}
 	blocks, peerId, err := b.requestBlocksByRange(ctx, start, count)
-	var peerErr *httpreqresp.PeerResponseError
-	rangeUnavailable := errors.As(err, &peerErr) && peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
-	if err != nil && !rangeUnavailable {
+	if err != nil && !isResourceUnavailable(err) {
 		b.banPeerOnError(peerId, err, start, count)
 		requestSent.Store(false)
 		return
@@ -614,7 +617,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 	deliver := received
 	if len(blocks) == 0 {
 		// An empty response is protocol-legal: the peer may have pruned the range.
-		log.Debug("[Caplin] empty backward beacon block response", "peer", peerId, "start", start, "count", count)
+		log.Debug("[Caplin] empty backward beacon block response", "err", err, "peer", peerId, "start", start, "count", count)
 		blocks = b.blockByRoot(ctx, root, start, count)
 		deliver = receivedByRoot
 	}
