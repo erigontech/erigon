@@ -612,7 +612,7 @@ func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
 
 func TestHeadStateHasTargetShufflingAtTheIzarFork(t *testing.T) {
 	const forkEpoch = 3
-	common0, left, right, leftIzar := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	parent, left, right, leftIzar := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
 	for _, tc := range []struct {
 		name       string
 		izarEpoch  uint64
@@ -631,12 +631,16 @@ func TestHeadStateHasTargetShufflingAtTheIzarFork(t *testing.T) {
 			f := newPendingVotesTestStore(true)
 			f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, tc.izarEpoch
 			f.beaconCfg.InitializeForkSchedule()
-			f.forkGraph = &getFinalizedExecutionHashForkGraph{headers: map[common.Hash]*cltypes.BeaconBlockHeader{
-				common0:  {Slot: 40},
-				left:     {Slot: 90, ParentRoot: common0},
-				right:    {Slot: 91, ParentRoot: common0},
-				leftIzar: {Slot: 97, ParentRoot: left},
-			}}
+			graph := &getFinalizedExecutionHashForkGraph{
+				headers: map[common.Hash]*cltypes.BeaconBlockHeader{parent: {Slot: 40}, left: {Slot: 90}, right: {Slot: 91}, leftIzar: {Slot: 97}},
+				blocks: map[common.Hash]*cltypes.SignedBeaconBlock{
+					left:     testSignedBeaconBlock(f.beaconCfg, 90, parent),
+					right:    testSignedBeaconBlock(f.beaconCfg, 91, parent),
+					leftIzar: testSignedBeaconBlock(f.beaconCfg, 97, left),
+				},
+			}
+			linkHeadersToBlocks(graph)
+			f.forkGraph = graph
 			head := state.New(f.beaconCfg)
 			require.NoError(t, head.SetSlot(tc.headSlot))
 
