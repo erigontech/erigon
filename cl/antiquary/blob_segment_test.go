@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -170,6 +171,34 @@ func writeEmptyBlobSegment(t *testing.T, dirs datadir.Dirs, from uint64) string 
 	require.NoError(t, c.Compress())
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 	return f.Path
+}
+
+func TestRetireBlobSnapshotsBelowNotifiesDownloaderWithoutBlockRetention(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	first := writeEmptyBlobSegment(t, dirs, 0)
+	second := writeEmptyBlobSegment(t, dirs, limit)
+	name := filepath.Base(first)
+
+	freeze := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
+	previous := append([]byte{}, snapcfg.GetToml(freeze.ChainName)...)
+	original, _ := snapcfg.KnownCfg(freeze.ChainName)
+	t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(freeze.ChainName, previous, original.Local)) })
+	require.NoError(t, snapcfg.SetToml(freeze.ChainName, []byte(fmt.Sprintf(`%q = "aa"`, name)), false))
+
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	sn := freezeblocks.NewCaplinSnapshots(freeze, &cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	d := &recordingDownloader{}
+	a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, d, nil, nil, sn, nil, nil, log.New(), false, false, false, false, 0, nil, nil)
+
+	require.NoError(t, a.RetireBlobSnapshotsBelow(limit-1, true))
+	require.Empty(t, d.deletedNames())
+	require.NoError(t, a.RetireBlobSnapshotsBelow(limit, true))
+	require.NoFileExists(t, first)
+	require.FileExists(t, second)
+	require.Contains(t, d.deletedNames(), name)
 }
 
 func TestRetireBlobSnapshotsBelowBacksOffAfterAFailedOpen(t *testing.T) {
