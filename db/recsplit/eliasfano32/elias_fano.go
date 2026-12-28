@@ -258,7 +258,7 @@ func (ef *EliasFano) build() bool {
 	return true
 }
 
-func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
+func (ef *EliasFano) lower(i uint64) (lower uint64) {
 	if ef.l != 0 {
 		lowerPos := i * ef.l
 		idx64, shift := lowerPos/64, lowerPos%64
@@ -268,6 +268,11 @@ func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord
 		}
 	}
 
+	return lower
+}
+
+func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
+	lower = ef.lower(i)
 	jumpSuperQ := (i / superQ) * superQSize
 	jumpInsideSuperQ := (i % superQ) / q
 	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
@@ -290,41 +295,72 @@ func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord
 	return
 }
 
-// getProbe is get with pr touching the pages it reads; a separate copy keeps get free of the touches.
-func (ef *EliasFano) getProbe(i uint64, pr *mmap.Probe) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
+func (ef *EliasFano) touchLower(i uint64, pr *mmap.Probe) {
 	if ef.l != 0 {
 		lowerPos := i * ef.l
 		idx64, shift := lowerPos/64, lowerPos%64
 		pr.Touch(unsafe.Pointer(&ef.lowerBits[idx64]))
-		lower = ef.lowerBits[idx64] >> shift
 		if shift > 0 {
-			lower |= ef.lowerBits[idx64+1] << (64 - shift)
+			pr.Touch(unsafe.Pointer(&ef.lowerBits[idx64+1]))
 		}
 	}
+}
 
+func (ef *EliasFano) jumpProbe(i uint64, pr *mmap.Probe) uint64 {
 	jumpSuperQ := (i / superQ) * superQSize
 	jumpInsideSuperQ := (i % superQ) / q
 	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
 	mask := uint64(0xffffffff) << shift
 	pr.Touch(unsafe.Pointer(&ef.jump[jumpSuperQ]))
 	pr.Touch(unsafe.Pointer(&ef.jump[idx64]))
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	return ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+}
 
-	currWord = jump / 64
-	pr.Touch(unsafe.Pointer(&ef.upperBits[currWord]))
-	window = ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
-	d := int(i & qMask)
+func (ef *EliasFano) upperWord(w uint64, pr *mmap.Probe) uint64 {
+	pr.Touch(unsafe.Pointer(&ef.upperBits[w]))
+	return ef.upperBits[w]
+}
 
-	for bitCount := bits.OnesCount64(window); bitCount <= d; bitCount = bits.OnesCount64(window) {
-		currWord++
-		window = ef.upperBits[currWord]
-		d -= bitCount
+type Block struct {
+	ef                       *EliasFano
+	pr                       *mmap.Probe
+	base, word, rank, window uint64
+}
+
+func (ef *EliasFano) Block(pr *mmap.Probe) Block {
+	return Block{ef: ef, pr: pr, base: math.MaxUint64}
+}
+
+func (b *Block) Get(i uint64) uint64 {
+	ef, pr := b.ef, b.pr
+	if pr != nil {
+		ef.touchLower(i, pr)
 	}
-
-	sel = bitutil.Select64(window, d)
-	val = (currWord*64+uint64(sel)-i)<<ef.l | (lower & ef.lowerBitsMask)
-
-	return
+	lower := ef.lower(i)
+	word, rank, window := b.word, b.rank, b.window
+	base := i &^ qMask
+	if base != b.base {
+		jump := ef.jumpProbe(i, pr)
+		word = jump / 64
+		window = ef.upperWord(word, pr)
+		rank = base - uint64(bits.OnesCount64(window&((1<<(jump%64))-1)))
+	}
+	if i < rank {
+		for i < rank {
+			word--
+			window = ef.upperWord(word, pr)
+			rank -= uint64(bits.OnesCount64(window))
+		}
+	} else {
+		for n := uint64(bits.OnesCount64(window)); i-rank >= n; n = uint64(bits.OnesCount64(window)) {
+			rank += n
+			word++
+			window = ef.upperWord(word, pr)
+		}
+	}
+	b.base, b.word, b.rank, b.window = base, word, rank, window
+	sel := bitutil.Select64(window, int(i-rank))
+	return (word*64+uint64(sel)-i)<<ef.l | (lower & ef.lowerBitsMask)
 }
 
 // GetProbe is Get with pr touching the pages it reads.
@@ -332,8 +368,8 @@ func (ef *EliasFano) GetProbe(i uint64, pr *mmap.Probe) uint64 {
 	if pr == nil {
 		return ef.Get(i)
 	}
-	val, _, _, _, _ := ef.getProbe(i, pr)
-	return val
+	block := ef.Block(pr)
+	return block.Get(i)
 }
 
 func (ef *EliasFano) Get(i uint64) uint64 {

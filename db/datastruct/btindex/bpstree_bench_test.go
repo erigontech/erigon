@@ -64,6 +64,33 @@ func BenchmarkBucketSeed(b *testing.B) {
 	}
 }
 
+func BenchmarkLeafGet(b *testing.B) {
+	const compression = seg.CompressKeys
+	logger := log.New()
+	path := generateSkewedKV(b, b.TempDir(), 32771, logger, compression)
+	for _, m := range []uint64{64, 256} {
+		b.Run(fmt.Sprintf("M%d", m), func(b *testing.B) {
+			index := filepath.Join(b.TempDir(), "leaf.bt")
+			buildBtreeIndexWithM(b, path, index, compression, m, logger)
+			d, bt, err := OpenBtreeIndexAndDataFile(index, path, compression)
+			require.NoError(b, err)
+			defer d.Close()
+			defer bt.Close()
+			keys := sampleKeysAcrossRange(b, bt, d, compression, 4096)
+			g := seg.NewReader(d.MakeGetter(), compression)
+			i := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				key := keys[i%len(keys)]
+				if _, _, _, ok, err := bt.Get(key, nil, g); !ok || err != nil {
+					b.Fatalf("Get(%x) = %v, %v", key, ok, err)
+				}
+				i++
+			}
+		})
+	}
+}
+
 func BenchmarkBpsTreeSeek(t *testing.B) {
 	tmp := t.TempDir()
 	logger := log.New()
