@@ -401,7 +401,7 @@ func inlineReturns(body string, o fastOp) string {
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.name == "JUMP":
-			step = "if " + next + "+1 < pc {\ngasLeft = selfLoopGasLeft(jt, callContext.Contract.Code, " + next + "+1, pc, gasLeft, stack.len())\n}\n" +
+			step = "if " + next + "+1 < pc && uint32(pc)+1 != callContext.Contract.notSelfLoop {\ngasLeft = callContext.Contract.selfLoopGasLeft(jt, " + next + "+1, pc, gasLeft, stack.len())\n}\n" +
 				"pc = " + next + "\nskip := min(gasLeft, params.JumpdestGas) / params.JumpdestGas\ngasLeft -= skip * params.JumpdestGas\npc += skip + 1\ncontinue run"
 		case o.jump:
 			// A valid destination holds a JUMPDEST: charge it here and step over it.

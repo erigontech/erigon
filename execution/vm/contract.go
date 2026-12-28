@@ -53,6 +53,8 @@ type Contract struct {
 	analysisFrameLocal   bool // the bitmap has no verified code hash
 	analysisLookedUp     bool // this frame took the bitmap from the shared cache or put it there
 	isInitCode           bool
+	// notSelfLoop is one more than the pc of a JUMP whose loop selfLoopGasLeft cannot skip.
+	notSelfLoop uint32
 }
 
 // around 64MB cache in the worst case.

@@ -5,7 +5,16 @@ package vm
 // one block of constant-gas ops whose values all die in it, ended by a PUSH of dest. Such
 // a loop runs until it is out of gas, so skipping whole iterations does not change the
 // result: the caller runs the last partial iteration, which fails like it would anyway.
-// sLen is the stack length at dest. Otherwise it returns gasLeft.
+// sLen is the stack length at dest. Otherwise it returns gasLeft and marks the JUMP in
+// c.notSelfLoop, so the next iteration of a loop that does more does not scan it again.
+func (c *Contract) selfLoopGasLeft(jt *JumpTable, dest, pc, gasLeft uint64, sLen int) uint64 {
+	if left := selfLoopGasLeft(jt, c.Code, dest, pc, gasLeft, sLen); left != gasLeft {
+		return left
+	}
+	c.notSelfLoop = uint32(pc) + 1
+	return gasLeft
+}
+
 func selfLoopGasLeft(jt *JumpTable, code []byte, dest, pc, gasLeft uint64, sLen int) uint64 {
 	cost := jt[JUMPDEST].constantGas + jt[JUMP].constantGas
 	height, peak := 0, 0 // stack items the iteration has pushed so far, and their maximum

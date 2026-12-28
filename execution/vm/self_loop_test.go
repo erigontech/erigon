@@ -39,5 +39,8 @@ func TestSelfLoopGasLeft(t *testing.T) {
 		require.Less(t, got, uint64(1000), tc.name)
 	}
 	require.Equal(t, uint64(1000%loopGas), selfLoopGasLeft(&pragueInstructionSet, loop, 0, uint64(len(loop)-1), 1000, 0))
+	c := &Contract{Code: []byte{byte(JUMPDEST), byte(MSIZE), byte(POP), byte(PUSH0), byte(JUMP)}}
+	require.Equal(t, uint64(1000), c.selfLoopGasLeft(&pragueInstructionSet, 0, 4, 1000, 0))
+	require.Equal(t, uint32(5), c.notSelfLoop, "a loop that cannot be skipped is not scanned again")
 	require.Equal(t, uint64(1000), selfLoopGasLeft(&frontierInstructionSet, []byte{byte(JUMPDEST), byte(PUSH0), byte(JUMP)}, 0, 2, 1000, 0), "PUSH0 before Shanghai")
 }
