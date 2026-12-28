@@ -181,7 +181,11 @@ func (c *ConsensusHandlers) readRangeOfHead(tx kv.Tx, startSlot, endSlot uint64)
 		}
 		root = header.ParentRoot
 		if header, ok = c.forkChoiceReader.GetHeader(root); !ok {
-			return nil, false, nil
+			linked, err := c.isLastRootBefore(tx, root, startSlot)
+			if err != nil || !linked {
+				return nil, false, err
+			}
+			break
 		}
 	}
 	slices.Reverse(blocks)
