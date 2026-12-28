@@ -1016,6 +1016,27 @@ func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
 	return &hits
 }
 
+func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
+	f, _, _ := newAnchorGateFixture(t)
+	hits := countCheckpointRequests(t, f.cfg)
+	require.NoError(t, f.graph.parentState.SetSlot(f.cfg.beaconCfg.GenesisSlot))
+
+	require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
+
+	require.Zero(t, f.sentinel.calls)
+	require.Zero(t, hits.Load())
+}
+
+func TestChainTipBatchDoesNotRejectKnownBlockWithUnknownParent(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	known := f.childOf(f.full, f.full.Block.Slot+1, false)
+	f.graph.parents[rootOf(t, known)] = known
+
+	_, rejected := f.run(t, 5*time.Second, known)
+
+	require.Empty(t, rejected)
+}
+
 func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
 	hits := countCheckpointRequests(t, f.cfg)
