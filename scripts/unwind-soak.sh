@@ -570,6 +570,15 @@ scenario_test() {
     # download advance credits its own duration back. A download that
     # stops advancing stops earning credit and the budget applies again.
     local dl_last=-1 dl_credit=0 recovery_advancing=0 soft_wedge_polls=0
+    # A growing log is not progress. A node refusing every forkchoice update
+    # writes hundreds of lines a minute with the head frozen, which held this
+    # gate open for 2h36m on 2026-12-28 before the hard deadline caught it.
+    # The files on disk are the work, so they decide; log growth still buys
+    # time for a phase that moves nothing else, but a bounded amount of it.
+    # The longest such phase measured is a 26-minute commitment fold.
+    local LOG_STALL_CREDIT_MAX_POLLS="${LOG_STALL_CREDIT_MAX_POLLS:-80}"
+    local log_stall_polls=0 last_work dl_prev
+    last_work=$(liveness_work_count "$SNAP_DIR")
     local last_rpc_gap_report=0
     while true; do
         sleep 5
@@ -662,19 +671,29 @@ scenario_test() {
             else
                 recovery_advancing=0
             fi
+            dl_prev=$dl_last
             if [[ -n "${dl_now:-}" ]]; then
                 dl_last=$dl_now
             fi
-            if [[ $post_head -gt $last_head || $log_progress_now -gt $last_log_progress ]]; then
+            local work_now
+            work_now=$(liveness_work_count "$SNAP_DIR")
+            if liveness_recovery_progressing "$dl_prev" "${dl_now:-}" \
+                   "$last_head" "$post_head" "$last_work" "$work_now"; then
                 stagnation_polls=0
+                log_stall_polls=0
+            elif [[ $log_progress_now -gt $last_log_progress \
+                    && $log_stall_polls -lt $LOG_STALL_CREDIT_MAX_POLLS ]]; then
+                stagnation_polls=0
+                log_stall_polls=$((log_stall_polls + 1))
             else
                 stagnation_polls=$((stagnation_polls + 1))
             fi
-            echo "  t+${elapsed}s head=$post_head log_bytes=${log_progress_now} stagnation=${stagnation_polls}/${STAGNATION_POLL_LIMIT} cl_dl=${dl_last}/+${dl_credit}s $( [[ $require_forward -eq 1 ]] && echo "pre_head+${FORWARD_PROGRESS_MARGIN}=$((pre_head + FORWARD_PROGRESS_MARGIN))" || echo "target+1000=$((target + RECOVERY_WINDOW_BLOCKS))")"
+            echo "  t+${elapsed}s head=$post_head log_bytes=${log_progress_now} stagnation=${stagnation_polls}/${STAGNATION_POLL_LIMIT} files=${work_now} log_only=${log_stall_polls}/${LOG_STALL_CREDIT_MAX_POLLS} cl_dl=${dl_last}/+${dl_credit}s $( [[ $require_forward -eq 1 ]] && echo "pre_head+${FORWARD_PROGRESS_MARGIN}=$((pre_head + FORWARD_PROGRESS_MARGIN))" || echo "target+1000=$((target + RECOVERY_WINDOW_BLOCKS))")"
             last_head=$post_head
             last_log_progress=$log_progress_now
+            last_work=$work_now
             if [[ $stagnation_polls -ge $STAGNATION_POLL_LIMIT ]]; then
-                echo "  STAGNATION: head + log file both stopped for $((STAGNATION_POLL_LIMIT * 30))s — declaring stuck"
+                echo "  STAGNATION: head, refetch and files all stopped for $((STAGNATION_POLL_LIMIT * 30))s (log-only credit ${log_stall_polls}/${LOG_STALL_CREDIT_MAX_POLLS}) — declaring stuck"
                 break
             fi
             # Soft-wedge check: forbidden error patterns during

@@ -90,6 +90,15 @@ printf 'no total difficulty for parent\n' >> "$wedge_log"
 check 1 "$(liveness_wedge_lines_since "$wedge_log" "$latched_offset" 'no total difficulty')" "a signal still being emitted keeps counting"
 rm -f "$wedge_log"
 
+# liveness_recovery_progressing — the recovery gate's reset. A refusal spin
+# keeps the log growing while nothing moves, so the gate reads measured
+# signals only: the head, the refetch counter, and the files on disk.
+liveness_recovery_progressing 100 140 5000 5000 7 7 || check progressing stalled "refetch advancing counts"
+liveness_recovery_progressing 140 140 5000 5200 7 7 || check progressing stalled "head advancing counts"
+liveness_recovery_progressing 140 140 5000 5000 7 9 || check progressing stalled "files landing counts when head and refetch are still"
+liveness_recovery_progressing 140 140 5000 5000 9 7 || check progressing stalled "a merge deleting files is still work"
+liveness_recovery_progressing 140 140 5000 5000 7 7 && check stalled progressing "head, refetch and files all still is a stall"
+
 if [[ $fails -gt 0 ]]; then
     echo "$fails failure(s)"
     exit 1

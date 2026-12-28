@@ -83,3 +83,19 @@ liveness_wedge_lines_since() {
     local log="$1" offset="$2" patterns="$3"
     tail -c +"$((offset + 1))" "$log" 2>/dev/null | grep -cE "$patterns" || true
 }
+
+# True while a post-unwind recovery is still doing work, reading only signals
+# that are measured rather than parsed. liveness_recovery_advancing answers for
+# the head and the refetch; a commitment fold moves neither for many minutes
+# while it writes files, and a node refusing every forkchoice update moves
+# neither while it writes nothing but log lines. The file count separates them.
+# Any change counts, in either direction: a merge deletes files.
+# Args: prev_refetch cur_refetch prev_head cur_head prev_work cur_work.
+liveness_recovery_progressing() {
+    local prev_refetch="$1" cur_refetch="$2" prev_head="$3" cur_head="$4"
+    local prev_work="$5" cur_work="$6"
+    if liveness_recovery_advancing "$prev_refetch" "$cur_refetch" "$prev_head" "$cur_head"; then
+        return 0
+    fi
+    [[ "$cur_work" -ne "$prev_work" ]]
+}
