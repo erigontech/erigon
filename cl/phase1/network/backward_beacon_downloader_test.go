@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -696,6 +697,56 @@ func TestSendBlockRequestDoesNotBanOnEmptyResponse(t *testing.T) {
 	}
 	assert.False(t, requestSent.Load(), "an empty response must release the in-flight flag so the request retries")
 	assert.Empty(t, received, "an empty response must not be delivered as a batch")
+}
+
+func TestSendBlockRequestWithoutBlocksInTheRange(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 105
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	unavailable := &httpreqresp.PeerResponseError{Code: httpreqresp.ResponseCodeResourceUnavailable}
+	for _, tc := range []struct {
+		name       string
+		rangeErr   error
+		byRoot     []*cltypes.SignedBeaconBlock
+		wantBlocks []*cltypes.SignedBeaconBlock
+		wantEmpty  uint32
+		wantBanned bool
+	}{
+		{name: "empty, block by root", byRoot: []*cltypes.SignedBeaconBlock{block}, wantBlocks: []*cltypes.SignedBeaconBlock{block}},
+		{name: "empty, no block by root", wantEmpty: 1},
+		{name: "unavailable, block by root", rangeErr: unavailable, byRoot: []*cltypes.SignedBeaconBlock{block}, wantBlocks: []*cltypes.SignedBeaconBlock{block}},
+		{name: "unavailable, no block by root", rangeErr: unavailable, wantEmpty: 1},
+		{name: "server error", rangeErr: &httpreqresp.PeerResponseError{Code: httpreqresp.ResponseCodeServerError}, byRoot: []*cltypes.SignedBeaconBlock{block}, wantBanned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
+			rpcClient, cfg := newContextBlockingBeaconRPC(t.Context(), sentinel)
+			b := NewBackwardBeaconDownloader(t.Context(), rpcClient, nil, nil, nil, cfg)
+			b.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				return nil, "peer", tc.rangeErr
+			}
+			b.requestBlocksByRoot = func(_ context.Context, roots [][32]byte) ([]*cltypes.SignedBeaconBlock, string, error) {
+				require.Equal(t, [][32]byte{root}, roots)
+				return tc.byRoot, "peer", nil
+			}
+			var requestSent atomic.Bool
+			requestSent.Store(true)
+			received := make(chan []*cltypes.SignedBeaconBlock, 1)
+			receivedByRoot := make(chan []*cltypes.SignedBeaconBlock, 1)
+			b.sendBlockRequest(t.Context(), 100, 10, root, received, receivedByRoot, &requestSent)
+
+			var got []*cltypes.SignedBeaconBlock
+			if len(receivedByRoot) > 0 {
+				got = <-receivedByRoot
+			}
+			require.Equal(t, tc.wantBlocks, got)
+			require.Empty(t, received)
+			require.Equal(t, tc.wantBlocks != nil, requestSent.Load())
+			require.Equal(t, tc.wantEmpty, b.emptyResponses.Load())
+			require.Equal(t, tc.wantBanned, len(sentinel.banned) == 1)
+		})
+	}
 }
 
 // An empty BeaconBlocksByRange response is legal, so it is not a ban, but it is
