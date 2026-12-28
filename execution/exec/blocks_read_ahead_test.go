@@ -19,6 +19,7 @@ package exec
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1186,6 +1187,55 @@ func TestBlockReadAheaderWaitForRunningWarmupWaitsForBodyWarmup(t *testing.T) {
 	}
 	bra.CancelWarmup()
 	<-waited
+}
+
+func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	oldReadAhead := dbg.ReadAhead
+	dbg.SetReadAhead(true)
+	t.Cleanup(func() { dbg.SetReadAhead(oldReadAhead) })
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	stateCache := newTestStateCache()
+	t.Cleanup(stateCache.Close)
+	credited := []common.Address{{19: 1}, {19: 2}, {19: 3}}
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.BindStateCache(stateCache)
+	domains.SetTxNum(10)
+	for i, address := range credited {
+		account := accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(uint64(i + 1))})
+		require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, address[:], account, 10, nil))
+	}
+	require.NoError(t, domains.Commit(t.Context(), rwTx))
+	stateCache.Applier().Clear()
+	var branchReads atomic.Int64
+	tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{
+		TemporalRoDB: db,
+		domain:       kv.CommitmentDomain,
+		onRead:       func([]byte, kv.GetLatestOptions) { branchReads.Add(1) },
+	}}
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: credited[0]}
+	body := &types.Body{Withdrawals: types.Withdrawals{{Address: credited[1]}, {Address: credited[2]}, {Address: credited[1]}}}
+
+	bra := NewBlockReadAheader()
+	bra.SetStateCache(stateCache)
+	bra.AddHeaderAndBody(t.Context(), tracked, struct{ kv.Getter }{}, header, body)
+	bra.WaitForRunningWarmup(t.Context())
+
+	for i, address := range credited {
+		cached, ok := stateCache.View(nil).Get(kv.AccountsDomain, address[:])
+		require.True(t, ok, "the warmup must read credited account %d", i)
+		require.Equal(t, accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(uint64(i + 1))}), cached)
+	}
+	require.Positive(t, branchReads.Load(), "the warmup must walk the trie branches of the credited accounts")
+}
+
+func TestBlockCreditsNamesEachAccountOnce(t *testing.T) {
+	header := &types.Header{Coinbase: common.Address{19: 1}}
+	withdrawals := types.Withdrawals{{Address: common.Address{19: 2}}, {Address: common.Address{19: 1}}, {Address: common.Address{19: 2}}}
+	credits := blockCredits(header, withdrawals)
+	require.Len(t, credits, 2)
+	require.Equal(t, common.Address{19: 1}, credits[0].Address)
+	require.Equal(t, common.Address{19: 2}, credits[1].Address)
 }
 
 func TestPerKeyWarmupKeepsSlotsTheBatchDidNotRead(t *testing.T) {
