@@ -6,10 +6,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/erigontech/erigon/cl/blobfetch"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/das"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -124,10 +124,14 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 	served := uint64(0)
 	refuse := func() error {
 		if served == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 		}
 		return nil
 	}
+	nextSlot := max(startSlot, windowStart, 1)
 	for slot := startSlot; slot < endSlot && served < limit && ctx.Err() == nil; slot++ {
 		if slot > curSlot {
 			// slot is in the future
@@ -148,12 +152,22 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			}
 			return err
 		}
-		if blockRoot == (common.Hash{}) {
-			if low {
-				if skipped, err := c.rangeIsEmpty(tx, slot, slot+1, false); err != nil || !skipped {
+		if low {
+			gapEnd := slot
+			if blockRoot == (common.Hash{}) {
+				if slot+1 < min(endSlot, earliest) && slot < curSlot {
+					continue
+				}
+				gapEnd++
+			}
+			if nextSlot < gapEnd {
+				if skipped, err := c.rangeIsEmpty(tx, nextSlot, gapEnd, false); err != nil || !skipped {
 					return refuse()
 				}
 			}
+			nextSlot = slot + 1
+		}
+		if blockRoot == (common.Hash{}) {
 			continue
 		}
 
@@ -225,8 +239,8 @@ func (c *ConsensusHandlers) blockHasNoBlobs(ctx context.Context, tx kv.Tx, slot 
 	if err != nil || block == nil {
 		return false
 	}
-	commitments, err := das.BlobCommitmentsForColumns(tx, blockRoot, block)
-	return err == nil && commitments == nil
+	n, unresolved, err := blobfetch.ExpectedBlobs(ctx, tx, c.beaconDB, blockRoot, block)
+	return err == nil && !unresolved && n == 0
 }
 
 func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) error {

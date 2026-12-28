@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blobstoragemock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -799,6 +800,106 @@ func TestDataColumnSidecarsByRangeWithEmptyStore(t *testing.T) {
 	})
 }
 
+func newLowColumnRange(t *testing.T, start, count uint64) (*columnHandlerFixture, *mock_services.ForkChoiceStorageMock) {
+	t.Helper()
+	f := newColumnHandlerFixture(t, 0, 1)
+	state := peerdasstate.NewPeerDasState(f.handlers.beaconConfig, &clparams.NetworkConfig{})
+	state.SetEarliestAvailableSlot(start + count)
+	f.handlers.peerdasStateReader = state
+	f.handlers.me = new(enode.LocalNode)
+	fc := &mock_services.ForkChoiceStorageMock{HeadSlotVal: start + count}
+	f.handlers.forkChoiceReader = fc
+	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: start, Count: count, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
+	return f, fc
+}
+
+func TestDataColumnSidecarsByRangeCanceledDuringSkipProof(t *testing.T) {
+	f, fc := newLowColumnRange(t, 1, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.handlers.ctx = ctx
+	fc.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
+		cancel()
+		return forkchoice.ForkChoiceNode{}, 0, ctx.Err()
+	}
+
+	err := f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
+	require.ErrorIs(t, err, context.Canceled, "reply %x", f.stream.response.Bytes())
+	require.Empty(t, f.stream.response.Bytes())
+}
+
+func TestDataColumnSidecarsByRangeProvesSkippedSlotsOnce(t *testing.T) {
+	f, fc := newLowColumnRange(t, 1, 5)
+	require.NoError(t, f.db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 0, common.Hash{1}))
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 5, common.Hash{2}))
+		return beacon_indicies.WriteParentBlockRoot(tx, common.Hash{2}, common.Hash{1})
+	}))
+
+	require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+	require.Equal(t, 1, f.store.writes)
+	require.Equal(t, int64(1), fc.AncestorCalls.Load())
+}
+
+func TestDataColumnSidecarsByRangeSkipsUnindexedGenesis(t *testing.T) {
+	f, _ := newLowColumnRange(t, 0, 2)
+	require.NoError(t, f.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, 1, common.Hash{1})
+	}))
+	require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes())
+	require.Equal(t, []uint64{0}, columns)
+}
+
+func TestDataColumnSidecarsByRangeForkChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		slot uint64
+	}{
+		{"skipped slot", 1},
+		{"block at the requested slot", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, fc := newLowColumnRange(t, 2, 1)
+			root := common.Hash{1}
+			fc.Ancestors = map[uint64]forkchoice.ForkChoiceNode{2: {Root: root}}
+			fc.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: tc.slot}}
+			require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+			require.Equal(t, int64(1), fc.AncestorCalls.Load())
+			if tc.slot == 2 {
+				requireColumnResourceUnavailable(t, f.stream.response.Bytes())
+			} else {
+				require.Empty(t, f.stream.response.Bytes())
+			}
+		})
+	}
+}
+
+type failedCanonicalRootTx struct{ kv.Tx }
+
+func (failedCanonicalRootTx) GetOne(string, []byte) ([]byte, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestDataColumnSidecarsByRangeReturnsReadErrors(t *testing.T) {
+	t.Run("canonical root", func(t *testing.T) {
+		f := newColumnHandlerFixture(t, 0, 1)
+		req := &cltypes.ColumnSidecarsByRangeRequest{StartSlot: 1, Count: 1, Columns: f.columns}
+		err := f.handlers.writeColumnsByRange(t.Context(), f.stream, failedCanonicalRootTx{}, req, f.clock.now(), 1, 2, 2, 1)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "reply %x", f.stream.response.Bytes())
+		require.Empty(t, f.stream.response.Bytes())
+	})
+	t.Run("column", func(t *testing.T) {
+		f := newColumnHandlerFixture(t, 0, 1)
+		store := blobstoragemock.NewMockDataColumnStorage(gomock.NewController(t))
+		store.EXPECT().ColumnSidecarExists(gomock.Any(), uint64(0), common.Hash{1}, int64(0)).Return(false, io.ErrUnexpectedEOF)
+		f.handlers.dataColumnStorage = store
+		err := f.serveByRange(t)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "reply %x", f.stream.response.Bytes())
+		require.Empty(t, f.stream.response.Bytes())
+	})
+}
+
 func TestDataColumnSidecarsByRangeRefusesMissingHistoryAfterHead(t *testing.T) {
 	f := newColumnHandlerFixture(t, 0, 1)
 	state := peerdasstate.NewPeerDasState(f.handlers.beaconConfig, &clparams.NetworkConfig{})
@@ -980,11 +1081,15 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 		version     clparams.StateVersion
 		missingBody bool
 		missingRoot bool
+		revealed    bool
+		noChild     bool
 	}{
 		{name: "Fulu without blobs", version: clparams.FuluVersion},
 		{name: "missing body", version: clparams.FuluVersion, missingBody: true},
 		{name: "missing history", version: clparams.FuluVersion, missingRoot: true},
 		{name: "Gloas without a payload", version: clparams.GloasVersion},
+		{name: "Gloas with a revealed payload", version: clparams.GloasVersion, revealed: true},
+		{name: "Gloas without an indexed child", version: clparams.GloasVersion, noChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock, cfg := columnRangeClock(tc.version)
@@ -998,7 +1103,11 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 			tx, err := db.BeginRw(ctx)
 			require.NoError(t, err)
 			defer tx.Rollback()
+			var parentRoot, parentHash common.Hash
 			for slot := first; slot <= first+2; slot++ {
+				if slot == first+2 && tc.noChild {
+					break
+				}
 				if slot == first+1 && tc.missingRoot {
 					continue
 				}
@@ -1012,13 +1121,16 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 					block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{1})
 				}
 				if tc.version == clparams.GloasVersion {
+					block.Block.ParentRoot = parentRoot
 					bid := block.Block.Body.SignedExecutionPayloadBid.Message
 					bid.Slot = slot
+					bid.ParentBlockRoot = parentRoot
+					bid.ParentBlockHash = parentHash
 					bid.BlockHash = common.Hash{byte(slot - first + 1)}
-					if slot != first+1 {
-						root, err := block.Block.HashSSZ()
-						require.NoError(t, err)
-						require.NoError(t, beacon_indicies.WriteExecutionBlockHash(tx, root, bid.BlockHash))
+					parentRoot, err = block.Block.HashSSZ()
+					require.NoError(t, err)
+					if slot != first+1 || tc.revealed {
+						parentHash = bid.BlockHash
 					}
 				}
 				require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
@@ -1028,7 +1140,7 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 			}
 			require.NoError(t, tx.Commit())
 
-			unavailable := tc.missingBody || tc.missingRoot
+			unavailable := tc.missingBody || tc.missingRoot || tc.revealed || tc.noChild
 			if unavailable {
 				t.Run("only slot", func(t *testing.T) {
 					reply := columnsByRangeReply(t, server, client, cfg, first+1, 1, []uint64{0})
@@ -1051,7 +1163,7 @@ func TestDataColumnSidecarsByRangeSkipsBlocksWithoutColumns(t *testing.T) {
 				}
 				require.Equal(t, []uint64{first, first + 2}, columnReplySlots(t, reply, tc.version))
 			})
-			if tc.version == clparams.GloasVersion {
+			if tc.revealed {
 				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 					root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, first+1)
 					require.NoError(t, err)

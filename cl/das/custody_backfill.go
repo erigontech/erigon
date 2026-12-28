@@ -215,14 +215,6 @@ func (d *peerdas) backfillBlock(ctx context.Context, slot uint64) (*backfillColu
 // processed (a Gloas block commits to blobs in its bid, but its columns exist only if the payload
 // was revealed).
 func newBackfillColumnBlock(tx kv.Tx, slot uint64, root common.Hash, block *cltypes.SignedBeaconBlock) (*backfillColumnBlock, error) {
-	commitments, err := BlobCommitmentsForColumns(tx, root, block)
-	if err != nil || commitments == nil {
-		return nil, err
-	}
-	return &backfillColumnBlock{version: block.Version(), slot: slot, root: root, commitments: commitments, signature: block.BlockSignature()}, nil
-}
-
-func BlobCommitmentsForColumns(tx kv.Tx, root common.Hash, block *cltypes.SignedBeaconBlock) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
 	if block.Version() < clparams.FuluVersion {
 		return nil, nil
 	}
@@ -237,7 +229,7 @@ func BlobCommitmentsForColumns(tx kv.Tx, root common.Hash, block *cltypes.Signed
 			return nil, err
 		}
 	}
-	return commitments, nil
+	return &backfillColumnBlock{version: block.Version(), slot: slot, root: root, commitments: commitments, signature: block.BlockSignature()}, nil
 }
 
 // backfillSideBranchBlocks queues, newest slot first, the stored blocks that are not canonical at
