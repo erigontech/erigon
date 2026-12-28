@@ -19,12 +19,14 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -42,8 +44,6 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/p2p/enode"
 )
-
-var ErrResourceUnavailable = errors.New("resource unavailable")
 
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
@@ -194,7 +194,8 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			_ = s.Close() // graceful close so the peer reads the error response
 			return
 		}
-		s = &acceptedStream{s, time.Now()}
+		accepted := &acceptedStream{Stream: s, accepted: time.Now()}
+		s = accepted
 
 		l := log.Ctx{
 			"name": name,
@@ -211,6 +212,7 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			if _, _, err := c.consumeRateLimit(s, 1); err != nil {
 				return err
 			}
+			defer accepted.finish()
 			return fn(s)
 		}()
 		if err != nil {
@@ -218,12 +220,6 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 				ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix) == nil {
 				_ = s.Close()
 				return
-			}
-			if errors.Is(err, ErrResourceUnavailable) {
-				// write resource unavailable prefix
-				if _, err := s.Write([]byte{ResourceUnavailablePrefix}); err != nil {
-					log.Debug("failed to write resource unavailable prefix", "err", err)
-				}
 			}
 			log.Trace("[pubsubhandler] stream handler returned error", "protocol", name, "peer", s.Conn().RemotePeer().String(), "err", err)
 			_ = s.Reset()
@@ -253,6 +249,13 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 type acceptedStream struct {
 	network.Stream
 	accepted time.Time
+	running  *semaphore.Weighted
+}
+
+func (s *acceptedStream) finish() {
+	if s.running != nil {
+		s.running.Release(1)
+	}
 }
 
 func (s *acceptedStream) Stat() network.Stats {
@@ -275,6 +278,26 @@ func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit 
 		return 1, waited, nil
 	}
 	return cost + 1, waited, nil
+}
+
+func (c *ConsensusHandlers) startDBRequest(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
+	accepted, ok := s.(*acceptedStream)
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot limit the DB requests of a %T", s)
+	}
+	limit, waited, err = c.consumeRateLimit(s, cost)
+	if err != nil {
+		return limit, waited, err
+	}
+	running, slotWait, err := c.rateLimiter.startRequest(c.ctx, s.Conn().RemotePeer().String(), string(s.Protocol()))
+	if err != nil {
+		return 0, waited, err
+	}
+	accepted.running = running
+	if slotWait > 0 {
+		err = s.SetDeadline(time.Now().Add(StreamDeadline))
+	}
+	return limit, waited + slotWait, err
 }
 
 func (c *ConsensusHandlers) responseBudgetSpent(start time.Time, served int) bool {

@@ -414,3 +414,30 @@ func TestPostSyncCommitteeRewards(t *testing.T) {
 		})
 	}
 }
+
+func TestPostRewardsWhitespaceBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+
+	for _, path := range []string{
+		"/eth/v1/beacon/rewards/sync_committee/head",
+		"/eth/v1/beacon/rewards/attestations/3",
+	} {
+		t.Run(path, func(t *testing.T) {
+			post := func(body string) string {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body)))
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				return recorder.Body.String()
+			}
+			all := post("")
+			require.Contains(t, all, `"validator_index":"255"`)
+			require.Equal(t, all, post(" \n"))
+		})
+	}
+}
