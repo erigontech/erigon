@@ -392,7 +392,7 @@ func singleBlockBeaconAPI(t *testing.T, slot uint64) (string, *clparams.BeaconCh
 	block.Block.Slot = slot
 	encoded, err := block.EncodeSSZ(nil)
 	require.NoError(t, err)
-	beaconAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	beaconAPI := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != fmt.Sprintf("/eth/v2/beacon/blocks/%d", slot) {
 			http.NotFound(w, r)
 			return
@@ -400,8 +400,10 @@ func singleBlockBeaconAPI(t *testing.T, slot uint64) (string, *clparams.BeaconCh
 		w.Header().Set("Eth-Consensus-Version", "phase0")
 		_, _ = w.Write(encoded)
 	}))
-	t.Cleanup(beaconAPI.Close)
-	return beaconAPI.URL, &cfg
+	previousClient := beaconAPIClient
+	beaconAPIClient = beaconAPI.Client()
+	t.Cleanup(func() { beaconAPIClient = previousClient })
+	return "http://example.com", &cfg
 }
 
 func TestBackwardBeaconDownloaderHTTPFastPathCancelsPrefetches(t *testing.T) {
@@ -426,29 +428,31 @@ func TestBackwardBeaconDownloaderHTTPFastPathCancelsPrefetches(t *testing.T) {
 }
 
 func TestBackwardBeaconDownloaderHTTPFallbackCancelsPrefetches(t *testing.T) {
-	url, cfg := singleBlockBeaconAPI(t, 100)
-	downloader := &BackwardBeaconDownloader{
-		reqInterval:     time.NewTicker(time.Hour),
-		httpFallbackURL: url,
-		beaconCfg:       cfg,
-	}
-	defer downloader.reqInterval.Stop()
-	downloader.slotToDownload.Store(127)
-	takenCtx, cancelTaken := context.WithCancel(t.Context())
-	defer cancelTaken()
-	queuedCtx, cancelQueued := context.WithCancel(t.Context())
-	defer cancelQueued()
-	downloader.prefetched = []prefetchedRange{
-		{lo: 64, hi: 127, blocks: make(chan []*cltypes.SignedBeaconBlock, 1), cancel: cancelTaken},
-		{lo: 0, hi: 63, blocks: make(chan []*cltypes.SignedBeaconBlock, 1), cancel: cancelQueued},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		url, cfg := singleBlockBeaconAPI(t, 100)
+		downloader := &BackwardBeaconDownloader{
+			reqInterval:     time.NewTicker(time.Hour),
+			httpFallbackURL: url,
+			beaconCfg:       cfg,
+		}
+		defer downloader.reqInterval.Stop()
+		downloader.slotToDownload.Store(127)
+		takenCtx, cancelTaken := context.WithCancel(t.Context())
+		defer cancelTaken()
+		queuedCtx, cancelQueued := context.WithCancel(t.Context())
+		defer cancelQueued()
+		downloader.prefetched = []prefetchedRange{
+			{lo: 64, hi: 127, blocks: make(chan []*cltypes.SignedBeaconBlock, 1), cancel: cancelTaken},
+			{lo: 0, hi: 63, blocks: make(chan []*cltypes.SignedBeaconBlock, 1), cancel: cancelQueued},
+		}
 
-	blocks, err := downloader.fetchBlockRange(t.Context())
-	require.NoError(t, err)
-	require.Len(t, blocks, 1)
-	require.ErrorIs(t, takenCtx.Err(), context.Canceled)
-	require.ErrorIs(t, queuedCtx.Err(), context.Canceled)
-	require.Empty(t, downloader.prefetched)
+		blocks, err := downloader.fetchBlockRange(t.Context())
+		require.NoError(t, err)
+		require.Len(t, blocks, 1)
+		require.ErrorIs(t, takenCtx.Err(), context.Canceled)
+		require.ErrorIs(t, queuedCtx.Err(), context.Canceled)
+		require.Empty(t, downloader.prefetched)
+	})
 }
 
 func TestBackwardBeaconDownloaderByRootAnswerDoesNotRecordRange(t *testing.T) {

@@ -18,7 +18,6 @@ package handler
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -534,9 +533,8 @@ func (a *ApiHandler) PostEthV1BeaconValidatorsBalances(w http.ResponseWriter, r 
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	validatorIds := []string{}
-	// read from request body
-	if err := readJSONBody(w, r, maxValidatorListRequestSize, &validatorIds); err != nil {
+	validatorIds, err := readOptionalValidatorIDs(w, r)
+	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
@@ -850,15 +848,9 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 }
 
 func (a *ApiHandler) PostEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	body, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
+	ids, err := readOptionalValidatorIDs(w, r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
-	var ids []string
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := json.Unmarshal(body, &ids); err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
 	}
 	return a.validatorIdentities(r, ids)
 }

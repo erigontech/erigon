@@ -29,6 +29,10 @@ type PartialDataColumnGroupID struct {
 	version clparams.StateVersion
 }
 
+func NewPartialDataColumnGroupID(version clparams.StateVersion) *PartialDataColumnGroupID {
+	return &PartialDataColumnGroupID{version: version}
+}
+
 func (g *PartialDataColumnGroupID) getSchema() []any {
 	if g.version >= clparams.GloasVersion {
 		return []any{g.BeaconBlockRoot[:], &g.Slot}
@@ -57,7 +61,7 @@ func (g *PartialDataColumnGroupID) HashSSZ() ([32]byte, error) {
 }
 
 func (g *PartialDataColumnGroupID) Clone() clonable.Clonable {
-	return &PartialDataColumnGroupID{version: g.version}
+	return NewPartialDataColumnGroupID(g.version)
 }
 
 func (*PartialDataColumnGroupID) Static() bool { return true }
