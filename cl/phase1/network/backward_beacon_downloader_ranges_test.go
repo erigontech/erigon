@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -64,6 +65,7 @@ type slowRangeServer struct {
 	held        func(start uint64) bool
 	badPeer     string
 	badStart    uint64
+	badErr      error
 	emptyStart  uint64
 	sent        atomic.Int32
 	inFlight    atomic.Int32
@@ -96,7 +98,7 @@ func (s *slowRangeServer) requestBlocksByRange(ctx context.Context, start, count
 	firstCall := s.calls[start] == 1
 	s.mu.Unlock()
 	if firstCall && s.badPeer != "" && start == s.badStart {
-		return nil, s.badPeer, errors.New("bad response")
+		return nil, s.badPeer, s.badErr
 	}
 	if firstCall && s.emptyStart != 0 && start == s.emptyStart {
 		return nil, "peer", nil
@@ -185,17 +187,27 @@ func TestBackwardBeaconDownloaderKeepsSeveralRangesInFlight(t *testing.T) {
 
 func TestBackwardBeaconDownloaderBansPeerOnPrefetchError(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
-	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, badPeer: "bad", badStart: 512, calls: map[uint64]int{}}
-	sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
-	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
-	downloader.rpc, _ = newContextBlockingBeaconRPC(t.Context(), sentinel)
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantBanned string
+	}{
+		{name: "bad response", err: errors.New("bad response"), wantBanned: "bad"},
+		{name: "range unavailable", err: &httpreqresp.PeerResponseError{Code: httpreqresp.ResponseCodeResourceUnavailable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, badPeer: "bad", badStart: 512, badErr: tc.err, calls: map[uint64]int{}}
+				sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
+				downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
+				downloader.rpc, _ = newContextBlockingBeaconRPC(t.Context(), sentinel)
 
-	require.Equal(t, descending(blocks), walkBackward(t, downloader))
-	select {
-	case pid := <-sentinel.banned:
-		require.Equal(t, "bad", pid)
-	default:
-		t.Fatal("peer that failed a prefetched range was not banned")
+				require.Equal(t, descending(blocks), walkBackward(t, downloader))
+				require.Equal(t, 2, server.calls[512])
+				close(sentinel.banned)
+				require.Equal(t, tc.wantBanned, <-sentinel.banned)
+			})
+		})
 	}
 }
 
@@ -509,7 +521,7 @@ func TestBackwardBeaconDownloaderFetchesParentByRootBelowEmptyRange(t *testing.T
 
 func TestBackwardBeaconDownloaderRetriesFailedPrefetch(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
-	server := &slowRangeServer{blocks: blocks, badPeer: "bad", badStart: 512, calls: map[uint64]int{}}
+	server := &slowRangeServer{blocks: blocks, badPeer: "bad", badStart: 512, badErr: errors.New("bad response"), calls: map[uint64]int{}}
 	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
 
 	downloader.prefetchRange(t.Context(), 576)
