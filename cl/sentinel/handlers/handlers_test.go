@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -148,4 +149,26 @@ func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	require.False(t, handlerCalled)
 	require.Equal(t, []int{0}, stream.deadlineAfterBytes, "SetDeadline must run once, before the error response is written")
 	require.NotZero(t, stream.written)
+}
+
+func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
+	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	client, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	c := &ConsensusHandlers{ctx: t.Context(), host: server, rateLimiter: newPeerRateLimiter()}
+	server.SetStreamHandler(communication.PingProtocolV1, c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
+		return ErrResourceUnavailable
+	}))
+	require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	stream, err := client.NewStream(t.Context(), server.ID(), communication.PingProtocolV1)
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
+
+	response, err := io.ReadAll(stream)
+
+	require.NoError(t, err)
+	require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), response)
 }
