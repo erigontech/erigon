@@ -374,8 +374,10 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			d.patArena.allocTable(i, int(width))
 		}
 		d.dict = &d.patArena.tables[0]
-		if _, err = buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, patternMaxDepth, d.patArena); err != nil {
+		if n, err := buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, patternMaxDepth, d.patArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
+		} else if n != len(patterns) {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing pattern dictionary entries"}
 		}
 	}
 
@@ -435,8 +437,10 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			d.posArena.allocTable(i, int(width))
 		}
 		d.posDict = &d.posArena.tables[0]
-		if _, err = buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, posMaxDepth, d.posArena); err != nil {
+		if n, err := buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, posMaxDepth, d.posArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
+		} else if n != len(poss) {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing position dictionary entries"}
 		}
 	}
 	d.wordsStart = pos + dictSize

@@ -1506,3 +1506,30 @@ func TestHuffmanSubtableWidths(t *testing.T) {
 	require.Equal(t, slots, cap(d.patArena.slots))
 	require.Equal(t, slots, cap(d.posArena.entriesArr))
 }
+
+func TestDecompressorRejectsTrailingLeaves(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		patterns, positions []byte
+	}{
+		{"patterns", []byte{0, 1, 'a', 1, 1, 'b'}, nil},
+		{"positions", nil, []byte{0, 1, 1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var header [24]byte
+			binary.BigEndian.PutUint64(header[:], 1)
+			binary.BigEndian.PutUint64(header[16:], uint64(len(tc.patterns)))
+			data := append(header[:], tc.patterns...)
+			data = binary.BigEndian.AppendUint64(data, uint64(len(tc.positions)))
+			data = append(data, tc.positions...)
+			path := filepath.Join(t.TempDir(), "trailing.seg")
+			require.NoError(t, os.WriteFile(path, append(data, 0), 0o644))
+			d, err := NewDecompressor(path)
+			if d != nil {
+				d.Close()
+			}
+			require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+			require.Nil(t, d)
+		})
+	}
+}
