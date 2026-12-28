@@ -984,7 +984,8 @@ func copyN(r io.Reader, w io.Writer, uncoveredCount int, buf []byte) error {
 var saisBufPool = sync.Pool{New: func() any { return new([]int32) }}
 
 func countRepeats(positions, scratch []int32, length int) int {
-	if len(positions) < (len(scratch)+31)/32 {
+	words := scratch[:(len(scratch)+31)/32]
+	if len(positions) < len(words)/16 {
 		sorted := scratch[:len(positions)]
 		copy(sorted, positions)
 		slices.Sort(sorted)
@@ -999,7 +1000,6 @@ func countRepeats(positions, scratch []int32, length int) int {
 		return repeats
 	}
 
-	words := scratch[:(len(scratch)+31)/32]
 	clear(words)
 	for _, p := range positions {
 		words[p>>5] |= 1 << (p & 31)

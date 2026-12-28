@@ -35,7 +35,7 @@ import (
 
 func TestCountRepeats(t *testing.T) {
 	positions := []int32{63, 32, 1, 64, 31, 0, 39}
-	for _, size := range []int{67, 224, 225} {
+	for _, size := range []int{67, 4064, 4065} {
 		scratch := make([]int32, size)
 		for i := range scratch {
 			scratch[i] = -1
