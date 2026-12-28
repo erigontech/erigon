@@ -46,6 +46,30 @@ func BenchmarkVerifyAggregate(b *testing.B) {
 	}
 }
 
+// With the cache off every call decodes every key.
+func BenchmarkVerifyAggregateColdKeys(b *testing.B) {
+	message := aggregateMessage
+	sizes := aggregateBenchmarkSizes(1, 128, 2048)
+	_, publicKeys, signatures := generateAggregateInputs(b, slices.Max(sizes))
+
+	bls.SetEnabledCaching(false)
+	for _, size := range sizes {
+		b.Run(fmt.Sprintf("keys=%d", size), func(b *testing.B) {
+			signature, err := bls.AggregateSignatures(signatures[:size])
+			require.NoError(b, err)
+			keys := publicKeys[:size]
+
+			b.ReportAllocs()
+			for b.Loop() {
+				valid, err := bls.VerifyAggregate(signature, message, keys)
+				if err != nil || !valid {
+					b.Fatalf("VerifyAggregate() = %v, %v", valid, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSignatureVerifyAggregate(b *testing.B) {
 	message := aggregateMessage
 	sizes := aggregateBenchmarkSizes(1, 128, 513, 2048)
