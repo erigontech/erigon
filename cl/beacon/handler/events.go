@@ -231,7 +231,7 @@ func (a *ApiHandler) EventSourceGetV1Events(w http.ResponseWriter, r *http.Reque
 
 func writeEventStream(w http.ResponseWriter, q *eventStreamQueue, stop <-chan struct{}) error {
 	rc := http.NewResponseController(w)
-	if err := rc.Flush(); err != nil {
+	if err := writeEvent(w, rc, nil, stop); err != nil {
 		return err
 	}
 	for {
@@ -259,8 +259,10 @@ func writeEvent(w http.ResponseWriter, rc *http.ResponseController, msg []byte, 
 		return nil
 	default:
 	}
-	if _, err := w.Write(msg); err != nil {
-		return err
+	if len(msg) > 0 {
+		if _, err := w.Write(msg); err != nil {
+			return err
+		}
 	}
 	if err := rc.Flush(); err != nil {
 		return err
