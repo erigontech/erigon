@@ -40,19 +40,28 @@ func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commit
 // balKeys holds the keccak of every BAL account and slot in BAL order, so the branch prefetch and the
 // compute-ahead folds of a block hash each key once.
 type balKeys struct {
-	accounts  [][32]byte
+	accounts  [][32]byte // zero for an account the BAL only reads
 	slots     [][32]byte // every account's StorageChanges, concatenated
 	slotStart []int      // account i's slots are slots[slotStart[i]:slotStart[i+1]]
 }
 
 func hashBALKeys(list types.BlockAccessList) *balKeys {
 	k := &balKeys{accounts: make([][32]byte, len(list)), slotStart: make([]int, len(list)+1)}
-	msgs := make([][]byte, len(list))
+	changed := make([]int, 0, len(list))
+	msgs := make([][]byte, 0, len(list))
 	for i := range list {
-		msgs[i] = list[i].Address[:]
-		k.slotStart[i+1] = k.slotStart[i] + len(list[i].StorageChanges)
+		ac := &list[i]
+		if len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges)+len(ac.StorageChanges) > 0 {
+			changed = append(changed, i)
+			msgs = append(msgs, ac.Address[:])
+		}
+		k.slotStart[i+1] = k.slotStart[i] + len(ac.StorageChanges)
 	}
-	keccak.SumMany256(msgs, k.accounts)
+	hashed := make([][32]byte, len(msgs))
+	keccak.SumMany256(msgs, hashed)
+	for n, i := range changed {
+		k.accounts[i] = hashed[n]
+	}
 	slots := make([]common.Hash, k.slotStart[len(list)])
 	msgs = make([][]byte, len(slots))
 	for i := range list {
