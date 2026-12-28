@@ -63,6 +63,7 @@ type slowLinkStream struct {
 	reset         bool
 	closed        bool
 	ended         time.Duration
+	streamEnd     time.Duration
 }
 
 func (s *slowLinkStream) Read(p []byte) (int, error) {
@@ -83,6 +84,7 @@ func (s *slowLinkStream) Write(p []byte) (int, error) {
 
 func (s *slowLinkStream) SetDeadline(t time.Time) error {
 	s.deadline = t
+	s.streamEnd = t.Sub(s.start)
 	return nil
 }
 
@@ -115,6 +117,10 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	_, indiciesDB := setupStore(t)
 	store := tests.NewMockBlockReader()
 	_, cfg := getGloasEthClockAndConfig(t)
+	if clparams.GetBeaconConfig() == nil {
+		_, mainnetCfg := clparams.GetConfigsByNetwork(1)
+		clparams.InitGlobalStaticConfig(mainnetCfg)
+	}
 	tx, err := indiciesDB.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()

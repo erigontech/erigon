@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -412,10 +413,11 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 		began          []time.Duration
 		laterChunks    int
 		laterEnd       time.Duration
+		laterDeadline  time.Duration
 	}{
-		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime},
-		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
-		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait},
+		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime, later + StreamDeadline},
+		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
+		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, 2*time.Second + StreamDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -441,6 +443,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
 				ping := f.start(t, &wg, slowLinkCase{"ping", communication.PingProtocolV1, &cltypes.Ping{}}, "peer", 0)
+				lightClient := f.start(t, &wg, slowLinkCase{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{Count: 1}}, "peer", 0)
 				wg.Wait()
 
 				require.Equal(t, tc.began, began)
@@ -451,6 +454,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				for _, stream := range second {
 					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
 					require.Equal(t, tc.laterEnd, stream.ended)
+					require.Equal(t, tc.laterDeadline, stream.streamEnd)
 					require.Equal(t, tc.laterChunks == 0, stream.reset)
 					require.True(t, stream.closed)
 				}
@@ -458,7 +462,121 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				require.Zero(t, otherPeer.ended, "another peer must not wait")
 				require.Equal(t, byte(SuccessfulResponsePrefix), ping.response.Bytes()[0])
 				require.Zero(t, ping.ended, "a ping must not wait for a slot")
+				require.Zero(t, lightClient.ended, "light client updates are in memory, so they need no slot")
+				require.False(t, lightClient.reset)
 				require.Empty(t, f.handlers.rateLimiter.peers)
+			})
+		})
+	}
+}
+
+func (f *slowLinkFixture) takeAllSlots(t *testing.T) *semaphore.Weighted {
+	t.Helper()
+	f.reset(t)
+	rl, peerID := f.handlers.rateLimiter, peer.ID("peer").String()
+	require.True(t, rl.acquireConcurrency(peerID, "another protocol"))
+	running, _ := rl.startRequest(t.Context(), peerID, time.Now())
+	require.True(t, running.TryAcquire(maxRunningRequestsPerPeer-1))
+	require.False(t, running.TryAcquire(1), "no slot must be left")
+	return running
+}
+
+func (f *slowLinkFixture) serveWithoutFreeSlot(t *testing.T, tc slowLinkCase) (stream *slowLinkStream) {
+	t.Helper()
+	db := f.handlers.indiciesDB
+	defer func() { f.handlers.indiciesDB = db }()
+	began := false
+	f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() { began = true }}
+	synctest.Test(t, func(t *testing.T) {
+		f.takeAllSlots(t)
+		var wg sync.WaitGroup
+		stream = f.start(t, &wg, tc, "peer", 0)
+		wg.Wait()
+	})
+	require.False(t, began, "no read transaction without a slot")
+	return stream
+}
+
+func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	blobs := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	blobs.Append(&cltypes.BlobIdentifier{BlockRoot: f.roots[0]})
+	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
+	columnRoots := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](1)
+	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: columns})
+	for _, tc := range append(f.cases(),
+		slowLinkCase{"blobs by range", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
+		slowLinkCase{"blobs by root", communication.BlobSidecarByRootProtocolV1, blobs},
+		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		slowLinkCase{"columns by root", communication.DataColumnSidecarsByRootProtocolV1, columnRoots},
+	) {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := f.serveWithoutFreeSlot(t, tc)
+
+			require.Equal(t, maxRateLimitWait, stream.ended)
+			require.True(t, stream.reset)
+			require.Zero(t, stream.response.Len())
+		})
+	}
+}
+
+func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
+	const future = 5000
+	f := newSlowLinkFixture(t)
+	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
+	for _, tc := range []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := f.serveWithoutFreeSlot(t, tc)
+
+			require.Zero(t, stream.ended)
+			require.False(t, stream.reset)
+			require.Zero(t, stream.response.Len())
+		})
+	}
+}
+
+func TestEnvelopeRangePrunedDuringTheSlotWaitIsUnavailable(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.fc.LowestAvailableSlotVal = new(uint64)
+	synctest.Test(t, func(t *testing.T) {
+		running := f.takeAllSlots(t)
+		var wg sync.WaitGroup
+		stream := f.start(t, &wg, slowLinkCase{"envelopes by range", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}}, "peer", 0)
+
+		*f.fc.LowestAvailableSlotVal = slowLinkStartSlot + 1
+		running.Release(1)
+		wg.Wait()
+
+		require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Next(1))
+	})
+}
+
+func TestStreamHandlersReadTheCurrentSlotAfterTheSlotWait(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	db, cfg := f.handlers.indiciesDB, f.handlers.beaconConfig
+	columns := solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0})
+	for _, tc := range []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				running := f.takeAllSlots(t)
+				began := false
+				f.handlers.indiciesDB = beginHookDB{RoDB: db, onBegin: func() { began = true }}
+				var wg sync.WaitGroup
+				stream := f.start(t, &wg, tc, "peer", 0)
+
+				f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-(slowLinkStartSlot-1)*cfg.SecondsPerSlot, common.Hash{}, cfg)
+				running.Release(1)
+				wg.Wait()
+
+				require.False(t, began, "no read transaction for a future range")
+				require.False(t, stream.reset)
+				require.Zero(t, stream.response.Len())
 			})
 		})
 	}
