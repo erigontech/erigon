@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"slices"
+	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -226,4 +228,23 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	header, err := block.SignedBeaconBlockHeader().EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Len(t, header, 112+clparams.XMSSSignatureSize)
+}
+
+func TestDecodedPQBlockIsReadByManyGoroutines(t *testing.T) {
+	enc, err := newPQTestBlock(t).EncodeSSZ(nil)
+	require.NoError(t, err)
+	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
+	require.NoError(t, block.DecodeSSZ(enc, int(clparams.IzarVersion)))
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			got, err := block.EncodeSSZ(nil)
+			assert.NoError(t, err)
+			assert.Equal(t, enc, got)
+			_, err = block.HashSSZ()
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
 }
