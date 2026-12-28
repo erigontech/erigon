@@ -68,7 +68,8 @@ type BeaconSnapshotReader interface {
 	// ReadBlockBySlot reads the block at the given slot.
 	// If the block is not present, it returns nil.
 	ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error)
-	ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, frozen bool, err error)
+	ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, slotInSnapshot bool, err error)
+	ReadFrozenHeaderBySlot(slot uint64) (*cltypes.SignedBeaconBlockHeader, error)
 	ReadBlockByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlock, error)
 	ReadHeaderByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlockHeader, error)
 	// ReadBeaconBlockBodyBySlot reads a block without full execution payload data (no transactions/
@@ -114,7 +115,7 @@ func (r *beaconSnapshotReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, sl
 	return block, err
 }
 
-func (r *beaconSnapshotReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, frozen bool, err error) {
+func (r *beaconSnapshotReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, slotInSnapshot bool, err error) {
 	if r.eth1Getter == nil {
 		return nil, false, nil
 	}
@@ -284,6 +285,11 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 	}
 
 	h, _, _, err := r.sn.readHeader(seg, *slot, tx)
+	return h, err
+}
+
+func (r *beaconSnapshotReader) ReadFrozenHeaderBySlot(slot uint64) (*cltypes.SignedBeaconBlockHeader, error) {
+	h, _, _, err := r.sn.ReadHeader(slot, nil)
 	return h, err
 }
 
