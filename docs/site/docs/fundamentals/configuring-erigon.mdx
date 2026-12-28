@@ -73,7 +73,7 @@ These flags are mainly for dev networks, testing, or specialized block-productio
   * Default: `devnet`
 * `--dev-validator-count value`: Number of validators for PoS dev mode (`--chain dev`).
   * Default: `64`
-* `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`.
+* `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`. The maximum is `3600`.
   * Default: `6`
 * `--miner.gaslimit value`: Target gas limit for mined blocks.
   * Default: unset — the target falls back to the chain configuration's default block gas limit, or `60000000` where the chain config does not set one. An explicit `0` is ignored rather than applied as a zero limit, so the flag only takes effect when set to a positive value.
@@ -614,7 +614,7 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
   * Default: `false`
 * `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   * Default: `false`
-* `--caplin.custom-config value`: Sets a custom config for Caplin. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`.
+* `--caplin.custom-config value`: Sets a custom config for Caplin. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a positive multiple of `1000`, and it must agree with `SECONDS_PER_SLOT` if both are set.
 * `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 * `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   * Default: `false`
