@@ -194,7 +194,6 @@ type TxPool struct {
 	blobs                   *blobStore
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
-	frameReservations       map[common.Address]frameReservation
 	frameSignerReservations map[frameSignerShare]int
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
@@ -3179,9 +3178,9 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	// A frame awaiting restoration or revalidation cannot advance the account
 	// nonce. Keep its chain queued and defer gap eviction until it is usable or removed.
 	nonceChainBlocked := p.parkedFrame(senderID) != nil
-	reserved := p.frameReservations[sender]
-	if senderBalance.Gt(&reserved.cost) {
-		senderBalance.Sub(&senderBalance, &reserved.cost)
+	reserved := p.frameReserved(senderID)
+	if senderBalance.Gt(&reserved) {
+		senderBalance.Sub(&senderBalance, &reserved)
 	} else {
 		senderBalance.Clear()
 	}
@@ -3276,7 +3275,7 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		}
 
 		// Compare ordinary costs in account-nonce order with the unreserved balance.
-		// Frame fees are already reserved against the payer, which may differ from the sender.
+		// Frame fees are already reserved against the sender's balance.
 		mt.subPool &^= EnoughBalance
 		mt.cumulativeBalanceDistance = math.MaxUint64
 		if mt.TxnSlot.Nonce >= senderNonce {

@@ -1540,6 +1540,61 @@ func TestReadBlockBySlotWithCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, frozen, "slot %d", slot)
 		require.Equal(t, slot == stored.Block.Slot, block != nil, "slot %d", slot)
+
+		header, err := reader.ReadFrozenHeaderBySlot(slot)
+		require.NoError(t, err)
+		if block == nil {
+			require.Nil(t, header, "slot %d", slot)
+			continue
+		}
+		wantRoot, err := stored.Block.HashSSZ()
+		require.NoError(t, err)
+		root, err := header.Header.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, common.Hash(wantRoot), common.Hash(root))
+	}
+}
+
+func TestSnapshotReadsAfterTheIndexEnd(t *testing.T) {
+	const indexed = 1000
+	cfg := &clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	for _, segment := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		writeCaplinSegment(t, dirs, segment, 0, indexed, true, func(uint64) []byte { return nil })
+	}
+	files, err := filepath.Glob(filepath.Join(dirs.Snap, "*-000000-000001-*"))
+	require.NoError(t, err)
+	require.Len(t, files, 4)
+	for _, file := range files {
+		require.NoError(t, os.Rename(file, strings.Replace(file, "-000001-", "-000010-", 1)))
+	}
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Equal(t, uint64(snaptype.CaplinMergeLimit-1), snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	for name, read := range map[string]func(slot uint64) (found bool, err error){
+		"header": func(slot uint64) (bool, error) {
+			header, err := reader.ReadFrozenHeaderBySlot(slot)
+			return header != nil, err
+		},
+		"block body": func(slot uint64) (bool, error) {
+			block, err := snapshots.ReadFrozenBeaconBlockBodyForIntegrity(slot)
+			return block != nil, err
+		},
+		"blob sidecars": func(slot uint64) (bool, error) {
+			sidecars, err := snapshots.ReadBlobSidecars(slot)
+			return sidecars != nil, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			found, err := read(indexed - 1)
+			require.NoError(t, err)
+			require.False(t, found)
+			_, err = read(indexed)
+			require.ErrorContains(t, err, "slot 1000 is at or after the index end 1000")
+		})
 	}
 }
 

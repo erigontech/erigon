@@ -30,7 +30,7 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 * **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 * **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 * **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
-* **Seven old Caplin retention flags** are deprecated and will be removed in the next release. Use the following forms for embedded Caplin without `--caplin.use-engine-api`.
+* **Seven old Caplin retention flags** are deprecated and will be removed in the next release. Use the following forms for embedded Caplin without `--caplin.use-engine-api`. See [Caplin retention](../../fundamentals/caplin#retention) for what a slot count downloads and keeps.
   * Replace `--caplin.blocks-archive` with `--caplin.prune.distance=keep-all`.
   * Replace `--caplin.states-archive` with `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all`.
   * Replace `--caplin.blobs-archive` with `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`. For both states and blobs, use `--caplin.prune.mode=archive`.

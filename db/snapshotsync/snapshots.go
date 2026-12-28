@@ -186,7 +186,10 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	if idxSlot == nil {
 		return nil, nil
 	}
-	blockOffset := idxSlot.OrdinalLookup(globalId - idxSlot.BaseDataID())
+	blockOffset, err := SlotOffset(idxSlot, globalId)
+	if err != nil {
+		return nil, err
+	}
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
@@ -199,6 +202,16 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	}
 
 	return buf, nil
+}
+
+func SlotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+	if slot < idx.BaseDataID() {
+		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
+	}
+	if end := idx.BaseDataID() + idx.KeyCount(); slot >= end {
+		return 0, fmt.Errorf("slot %d is at or after the index end %d", slot, end)
+	}
+	return idx.OrdinalLookup(slot - idx.BaseDataID()), nil
 }
 
 func DirtySegmentLess(i, j *DirtySegment) bool {

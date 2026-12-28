@@ -73,7 +73,8 @@ type historyDownloader interface {
 	SetOnNewBlock(network.OnNewBlock)
 	SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error)
 	SetSlotToDownload(uint64)
-	SetStoredBlockFloor(uint64)
+	SetStoredBlockFloor(uint64, common.Hash)
+	IsGenesisChild(common.Hash) bool
 	SetThrottle(time.Duration)
 	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool
 }
@@ -121,7 +122,12 @@ func elBackfillFinished(slot, elBlock, destinationSlot, destinationBlock uint64)
 	return false
 }
 
-func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable bool) error {
+func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable, genesisChild bool) error {
+	if genesisChild {
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, 0, block.Block.Slot); err != nil {
+			return err
+		}
+	}
 	withEnvelope := block.Version() >= clparams.GloasVersion && envelope != nil
 	if inSnapshots && !withEnvelope {
 		return nil
@@ -141,8 +147,10 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
 			return err
 		}
-		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, block.Block.ParentRoot, block.Block.Slot); err != nil {
-			return err
+		if !genesisChild {
+			if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, block.Block.ParentRoot, block.Block.Slot); err != nil {
+				return err
+			}
 		}
 	}
 	if !withEnvelope {
@@ -202,7 +210,11 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			sidecarFloor = max(cfg.beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot), 1)
 		}
 		if !cfg.caplinConfig.Retention.Blocks {
-			cfg.downloader.SetStoredBlockFloor(sidecarFloor)
+			genesisRoot, err := cfg.antiquary.GenesisBlockRoot()
+			if err != nil {
+				return fmt.Errorf("genesis block root: %w", err)
+			}
+			cfg.downloader.SetStoredBlockFloor(sidecarFloor, genesisRoot)
 		}
 	}
 	cfg.downloader.SetExpectedRoot(blockRoot)
@@ -210,7 +222,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	cfg.downloader.SetBlockReader(cfg.blockReader)
 	cfg.downloader.SetOnInitialGloasBlock(blockRoot, func(block *cltypes.SignedBeaconBlock) error {
 		return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-			return writeDownloadedBlock(tx, block, nil, false, false)
+			return writeDownloadedBlock(tx, block, nil, false, false, cfg.downloader.IsGenesisChild(block.Block.ParentRoot))
 		})
 	})
 
@@ -269,7 +281,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		view := cfg.sn.View()
 		_, isInCLSnapshots := view.BeaconBlocksSegment(slot)
 		view.Close()
-		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable); err != nil {
+		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable, cfg.downloader.IsGenesisChild(blk.Block.ParentRoot)); err != nil {
 			return false, err
 		}
 		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, slot, cfg.downloader.Progress()+1); err != nil {

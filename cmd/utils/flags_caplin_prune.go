@@ -241,18 +241,24 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, cl
 	case retention.Sidecars.Archive && columns > columnWindow:
 		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
 	case retention.Sidecars.Distance > 0 && !immediate:
-		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
+		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; it backfills one blob serving window"
 	case !retention.Sidecars.Archive && slots == 0 && columns > 0:
 		message += "; the default column window can turn lazy blob storage back on for supernodes"
 	}
+	if columns > 0 && columns < columnWindow {
+		message += fmt.Sprintf("; this keeps data columns for %d slots instead of %d", max(columnWindow, slots), columns)
+	}
 	if slots > 0 && !cfg.CaplinConfig.Retention.Blocks {
-		if retention.Blocks {
-			message += "; this also downloads and keeps all beacon blocks"
+		if retention.Blocks && clparams.SupportBackfilling(beaconCfg.DepositNetworkID) {
+			message += "; this also downloads and keeps all beacon blocks; forward sync waits for missing beacon blocks back to Bellatrix or existing snapshots"
 		} else {
+			if retention.Blocks {
+				message += "; this network does not backfill all beacon blocks"
+			}
 			message += "; forward sync waits for missing beacon blocks back to the start of the blob serving window"
 		}
 	}
-	if immediate && slots > beaconCfg.MinSlotsForBlobsSidecarsRequest() && !cfg.CaplinConfig.BlobPruningDisabled {
+	if slots > beaconCfg.MinSlotsForBlobsSidecarsRequest() && !cfg.CaplinConfig.BlobPruningDisabled {
 		message += fmt.Sprintf("; this keeps blobs for %d slots instead of one serving window", slots)
 	}
 	if immediate && slots > 0 && cfg.CaplinConfig.Retention.Blocks && ctx.Bool(CaplinEnableSnapshotGeneration.Name) {

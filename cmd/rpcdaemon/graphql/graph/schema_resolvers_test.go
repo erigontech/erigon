@@ -1063,7 +1063,7 @@ func TestBlockResolver_Miner(t *testing.T) {
 		require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.accountInfoBlock)
 	})
 
-	t.Run("nil miner (ommer stub) returns an error without a state read", func(t *testing.T) {
+	t.Run("nil miner returns an error without a state read", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
 		got, err := r.Miner(context.Background(), &model.Block{Number: 10}, nil)
@@ -1241,6 +1241,7 @@ func TestStateIsReadAtTheLoadedBlock(t *testing.T) {
 			getLogsResult:  logs,
 			blockDetails: map[string]any{
 				"block":    ethapi.RPCMarshalBlock(block, false, false),
+				"ommers":   []*ethapi.RPCBlock{ethapi.RPCMarshalBlock(types.NewBlockWithHeader(ommer, nil), false, false)},
 				"receipts": []*jsonrpc.GraphQLReceipt{jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header)},
 			},
 		}
@@ -1279,7 +1280,9 @@ func TestStateIsReadAtTheLoadedBlock(t *testing.T) {
 	require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.storageBlock)
 
 	account := `account(address:"` + addr.Hex() + `")`
-	require.Equal(t, rpc.BlockNumberOrHashWithHash(ommerHash, true), query(t, `{block(number:7){ommers{`+account+`{balance}}}}`).accountInfoBlock)
+	for _, ommerAccount := range []string{account, "miner"} {
+		require.Equal(t, rpc.BlockNumberOrHashWithHash(ommerHash, true), query(t, `{block(number:7){ommers{`+ommerAccount+`{balance}}}}`).accountInfoBlock)
+	}
 	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), query(t, `{pending{`+account+`{balance}}}`).accountInfoBlock)
 	require.Zero(t, query(t, `{pending{`+account+`{address}}}`).accountInfoAddr)
 

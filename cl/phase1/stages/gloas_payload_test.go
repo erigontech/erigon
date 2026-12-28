@@ -1027,6 +1027,10 @@ func (c *gloasCollectorTest) HasBlock(uint64) bool {
 	return false
 }
 
+func (c *gloasCollectorTest) HasBlockHash(uint64, common.Hash) bool {
+	return false
+}
+
 func (c *gloasCollectorTest) Close() error {
 	return nil
 }
