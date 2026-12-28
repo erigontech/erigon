@@ -1056,9 +1056,14 @@ func (d *Downloader) ownTorrentNames() []string {
 }
 
 // publishInputsFingerprint digests what a publish would describe: every local
-// file with the torrent hash it is advertised under, plus the servable names
-// the manifest is filtered to. complete is false while any file still lacks a
-// hash.
+// file entry in full, plus the servable names the manifest is filtered to.
+// complete is false while any file still lacks a torrent hash.
+//
+// Whole entries, not chosen fields. What reaches the manifest is not only
+// which files exist: a file becoming advertisable, a trust promotion and a
+// stamped anchor each change the generation while leaving every name and hash
+// alone, and a field added later would be missed by any list written today.
+// A needless republish costs one pass; a missed one withholds data.
 func publishInputsFingerprint(inv *storagesnapshot.Inventory, servable []string) (fp [32]byte, complete bool) {
 	if inv == nil {
 		return fp, false
@@ -1073,7 +1078,7 @@ func publishInputsFingerprint(inv *storagesnapshot.Inventory, servable []string)
 		if e.TorrentHash == ([20]byte{}) {
 			complete = false
 		}
-		lines = append(lines, fmt.Sprintf("f %s %x", e.Name, e.TorrentHash))
+		lines = append(lines, fmt.Sprintf("f %+v", *e))
 	}
 	for _, name := range servable {
 		lines = append(lines, "s "+name)

@@ -278,3 +278,44 @@ func TestShouldPublishUntilTheV2PublishCanShip(t *testing.T) {
 	require.True(t, unnamed.shouldPublish(inv))
 	require.True(t, unnamed.shouldPublish(inv), "no fingerprint, no advertisement")
 }
+
+// What reaches the manifest is not only which files exist. A file becoming
+// advertisable, a trust promotion and a stamped anchor each change the
+// generation while leaving every name and torrent hash alone, so a gate that
+// digests only names withholds them until some unrelated file happens to move.
+func TestShouldPublishOnEntryStateTheManifestCarries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		what  string
+		touch func(*snapshotinv.Inventory)
+	}{
+		{"a file became advertisable", func(inv *snapshotinv.Inventory) {
+			require.True(t, inv.MarkAdvertisable("v1.0-accounts.0-2048.kv"))
+		}},
+		{"trust was promoted", func(inv *snapshotinv.Inventory) {
+			require.True(t, inv.PromoteTrust("v1.0-consensus.0-64.kv", snapshotinv.TrustVerified))
+		}},
+		{"an anchor was stamped", func(inv *snapshotinv.Inventory) {
+			require.True(t, inv.SetAnchors("v1.0-accounts.0-2048.kv", snapshotinv.Anchors{
+				Root: [32]byte{0x11}, AtBlock: 4262685, AtTxNum: 160546874, IsPartialBlock: true,
+			}))
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			d := &Downloader{}
+			d.SetSelfENRFingerprint(testENRFP)
+			inv := seedInventory(t)
+			require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+				Domain: snapshotinv.DomainAccounts, FromStep: 0, ToStep: 64,
+				Name: "v1.0-consensus.0-64.kv", TorrentHash: [20]byte{0x55},
+				Local: true, Trust: snapshotinv.TrustConsensus,
+			}))
+			require.True(t, d.shouldPublish(inv))
+			require.False(t, d.shouldPublish(inv))
+
+			tc.touch(inv)
+			require.True(t, d.shouldPublish(inv), tc.what)
+		})
+	}
+}
