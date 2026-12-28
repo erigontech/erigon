@@ -214,6 +214,9 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if canonicalRoot != blockRoot {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
 	}
+	if stateEpoch := slot / a.beaconChainCfg.SlotsPerEpoch; !committeeSeedAvailable(a.beaconChainCfg, stateEpoch, epoch) {
+		return nil, committeeSeedUnavailable(stateEpoch, epoch)
+	}
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
