@@ -206,15 +206,25 @@ func TestRunIsGenerated(t *testing.T) {
 // fast path slower than the compare tree. The second switch, over coldCase, is
 // meant to be one.
 func TestRunHasOneJumpTable(t *testing.T) {
+	src, err := os.ReadFile("vm_run_gen.go")
+	require.NoError(t, err)
+	coldSwitch := slices.IndexFunc(strings.Split(string(src), "\n"), func(l string) bool {
+		return strings.TrimSpace(l) == "switch c {"
+	}) + 1
+	require.Positive(t, coldSwitch)
 	// The test binary has no symbol table; the package archive keeps it.
 	pkg := filepath.Join(t.TempDir(), "vm.a")
-	out, err := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".").CombinedOutput()
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".")
+	// Flags such as -spectre=ret turn off jump tables.
+	build.Env = append(os.Environ(), "GOFLAGS=")
+	out, err := build.CombinedOutput()
 	require.NoError(t, err, string(out))
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
 	require.NoError(t, err)
-	require.Contains(t, string(out), "vm_run_gen.go")
-	tableJump := regexp.MustCompile(`(?m)\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
-	require.Len(t, tableJump.FindAllString(string(out), -1), 1, "run's jump tables")
+	tableJump := regexp.MustCompile(`(?m)^.*\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
+	jumps := tableJump.FindAllString(string(out), -1)
+	require.Len(t, jumps, 1, "run's jump tables")
+	require.Contains(t, jumps[0], fmt.Sprintf("vm_run_gen.go:%d\t", coldSwitch))
 }
 
 // TestRunLoopHeadStoresNothing fails when Go spills run's loop-carried registers at
@@ -262,8 +272,9 @@ func TestRunEmptyCodeReturnsBeforeTraceChoice(t *testing.T) {
 }
 
 // TestRunMatchesRunTraced runs each program through run and through runTraced,
-// which has no fast path, at every gas budget up to the program's full cost, so
-// every fast-path body must match its jump-table op in result, gas and error.
+// which has no fast path, at every gas budget up to the program's full cost (at
+// five budgets around it from 2000 gas on), so every fast-path body must match its
+// jump-table op in result, gas and error.
 // It also runs them through runHooked and runTraced with an opcode hook on every
 // op off the fast path, which must see the same events.
 // Programs end by returning their top four stack items. A failing op's gas is

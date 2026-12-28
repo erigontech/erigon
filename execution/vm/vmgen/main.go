@@ -102,7 +102,7 @@ func fastOps() []fastOp {
 	return ops
 }
 
-// coldOps are cheap constant-gas ops that run inline in a second switch after
+// coldOps are cheap ops that run inline in a second switch after
 // the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
 // as it was.
 func coldOps() []fastOp {
@@ -420,7 +420,6 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-// fastCases returns the case labels of ops and the code of each case.
 func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 	for i := range ops {
 		o := &ops[i]
@@ -460,7 +459,7 @@ func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 			stackCond = append(stackCond, "gasLeft >= "+gas)
 			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
 		}
-		// Ops with the same code share a case: each case deepens run's compare tree.
+		// Ops with the same code share a case: each case deepens the first switch's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
 			names[n-1] += ", " + o.name
 			continue
@@ -470,7 +469,6 @@ func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 	return names, codes
 }
 
-// fastSwitch switches on op over the cases of fastCases.
 func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 	names, codes := fastCases(srcs, ops)
 	var b strings.Builder

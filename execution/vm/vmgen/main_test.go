@@ -18,6 +18,7 @@ package main
 
 import (
 	"go/ast"
+	"strings"
 	"testing"
 )
 
@@ -44,5 +45,15 @@ func TestSaveAroundCallsReachesCaseBodies(t *testing.T) {
 	saveAroundCalls(body)
 	if n := len(body.List[0].(*ast.SwitchStmt).Body.List[0].(*ast.CaseClause).Body); n != 3 {
 		t.Fatalf("the case body has %d statements, want the save, the call and the load", n)
+	}
+}
+
+func TestColdCaseHasEveryColdOp(t *testing.T) {
+	srcs := map[string][]byte{"instructions.go": read("../instructions.go"), "eips.go": read("../eips.go")}
+	_, table := coldSwitch(srcs, coldOps())
+	for _, o := range coldOps() {
+		if !strings.Contains(table, "\n"+o.name+": cold") {
+			t.Errorf("%s has no coldCase entry and runs off the fast path", o.name)
+		}
 	}
 }
