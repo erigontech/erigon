@@ -18,7 +18,6 @@ package cache
 
 import (
 	"bytes"
-	"sync/atomic"
 
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -112,24 +111,6 @@ type ReadView struct {
 	c             *StateCache
 	frontier      Frontier
 	readViewEpoch uint64
-	fillsLeft     *atomic.Int64 // nil: no limit
-}
-
-// WithFillLimit returns v whose value fills count down left and stop at zero; reads are unchanged.
-func (v ReadView) WithFillLimit(left *atomic.Int64) ReadView {
-	v.fillsLeft = left
-	return v
-}
-
-// Fills reports whether fills through v can reach the cache.
-func (v ReadView) Fills() bool {
-	return v.c != nil && !v.c.disableFills && (v.fillsLeft == nil || v.fillsLeft.Load() > 0)
-}
-
-func (v ReadView) countFill() {
-	if v.fillsLeft != nil {
-		v.fillsLeft.Add(-1)
-	}
 }
 
 // View creates a ReadView vouched for by f. If the cache has a durable state
@@ -288,7 +269,7 @@ func (v ReadView) GetCodeByAddressHash(addr []byte) ([]byte, bool) {
 }
 
 func (v ReadView) fillCodeWithHash(addr, code, codeHash []byte, readTxNum uint64) {
-	if !v.Fills() || v.frontier == nil {
+	if v.c == nil || v.c.disableFills || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(kv.CodeDomain)
@@ -299,7 +280,6 @@ func (v ReadView) fillCodeWithHash(addr, code, codeHash []byte, readTxNum uint64
 	if !ok {
 		return
 	}
-	v.countFill()
 	v.c.fillCodeWithHashIfFresh(addr, code, codeHash, readTxNum, visibleEnd, accountsEnd, v.readViewEpoch)
 }
 
@@ -322,14 +302,13 @@ func (v ReadView) NeedsFrontier() bool { return v.c != nil && v.frontier == nil 
 // this bound for a writable view. Views without an exact frontier skip the fill;
 // code fills also require a current accounts frontier.
 func (v ReadView) Fill(domain kv.Domain, key []byte, value []byte, readTxNum uint64) {
-	if !v.Fills() || v.frontier == nil {
+	if v.c == nil || v.c.disableFills || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(domain)
 	if !ok {
 		return
 	}
-	v.countFill()
 	if domain == kv.CodeDomain {
 		accountsEnd, ok := v.frontier.DomainVisibleEnd(kv.AccountsDomain)
 		if !ok {
@@ -352,7 +331,7 @@ func (v ReadView) FillCode(addr, code, codeHash []byte, readTxNum uint64) []byte
 // record read from this view. The accounts frontier governs both admission and
 // the validity stamp, even though the mapping lives in the code cache.
 func (v ReadView) SeedAddrCodeHash(addr []byte, h [32]byte, txNum uint64) {
-	if !v.Fills() || v.frontier == nil {
+	if v.c == nil || v.c.disableFills || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(kv.AccountsDomain)
@@ -369,9 +348,9 @@ func (v ReadView) SeedAddrCodeHash(addr []byte, h [32]byte, txNum uint64) {
 
 // FillCodeSize records the code length for codeHash. Content-addressed and
 // immutable for a given hash, so it needs no admission and no frontier — but
-// it is still a reader write, so the fill limit covers it.
+// it is still a reader write, so the fills switch covers it.
 func (v ReadView) FillCodeSize(codeHash []byte, size int, txNum uint64) {
-	if !v.Fills() {
+	if v.c == nil || v.c.disableFills {
 		return
 	}
 	v.c.putCodeSizeByHash(codeHash, size, txNum)

@@ -207,24 +207,12 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 	if sd.stateCache == nil {
 		return cache.ReadView{}
 	}
-	return sd.withFillLimit(sd.stateCache.View(sd.cacheFrontierFor(tx)))
+	return sd.stateCache.View(sd.cacheFrontierFor(tx))
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
-// content-addressed fills follow the sd fill limit. Safe on a nil cache.
-func (sd *SharedDomains) cacheReader() cache.ReadView {
-	return sd.withFillLimit(sd.stateCache.View(nil))
-}
-
-func (sd *SharedDomains) withFillLimit(v cache.ReadView) cache.ReadView {
-	return v.WithFillLimit(sd.fillsLeft)
-}
-
-// LimitFills lets reads through sd fill at most about n values into the state cache.
-func (sd *SharedDomains) LimitFills(n int64) {
-	sd.fillsLeft = new(atomic.Int64)
-	sd.fillsLeft.Store(n)
-}
+// content-addressed fills still work. Safe on a nil cache.
+func (sd *SharedDomains) cacheReader() cache.ReadView { return sd.stateCache.View(nil) }
 
 func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.Logger) bool {
 	doms, err := NewSharedDomains(ctx, tx, logger)
@@ -293,7 +281,6 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
-	fillsLeft        *atomic.Int64 // nil: no limit
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
@@ -1596,7 +1583,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if useBranchCache && !sd.hasLocalCacheUnwind() {
 		getOpts = getOpts.WithBranchCache()
 	}
-	willFill := !opts.noFill && view.Fills() && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache.Caches(domain)
+	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
 	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)
