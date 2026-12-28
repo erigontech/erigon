@@ -94,6 +94,7 @@ var numOfBlobRecoveryWorkers = 8
 const (
 	blobRecoveryValidationRetryInterval = 500 * time.Millisecond
 	maxUnreadableColumnRetries          = 4
+	unreadableColumnRetryCap            = blobRecoveryValidationRetryInterval << (maxUnreadableColumnRetries - 1)
 	maxBlobRecoveryResultBytes          = 16 << 20
 
 	// A recovery scheduled by a stored column starts once the quiet period has passed since the first call that found
@@ -990,9 +991,10 @@ func (d *peerdas) retryUnreadableBlobRecovery(request recoverBlobsRequest, unrea
 		failures[column]++
 	}
 	if retries >= maxUnreadableColumnRetries {
-		for _, column := range unreadableColumns {
-			if failures[column] > retries {
-				persistentColumns = append(persistentColumns, column)
+		persistentColumns = unreadableColumns
+		for _, failed := range failures {
+			if failed <= retries {
+				persistentColumns = nil
 			}
 		}
 		d.recoveringMutex.Unlock()
@@ -1553,7 +1555,11 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 							return
 						}
 						if !errors.Is(err, os.ErrNotExist) {
-							retryScheduled = d.delayBlobRecovery(toRecover)
+							delay := blobRecoveryValidationRetryInterval
+							if len(unreadableColumns) > 0 {
+								delay = unreadableColumnRetryCap
+							}
+							retryScheduled = d.delayBlobRecoveryBy(toRecover, delay)
 							return
 						}
 						if errors.Is(err, blob_storage.ErrColumnUnreadable) {
@@ -1598,7 +1604,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 					log.Debug("[blobsRecover] not enough well-formed columns to recover", "slot", slot, "blockRoot", blockRoot, "acceptedColumns", len(acceptedColumns), "existingColumns", len(existingColumns))
 					if len(unreadableColumns) > 0 && ctx.Err() == nil {
 						if len(acceptedColumns) == 0 {
-							retryScheduled = d.delayBlobRecoveryBy(toRecover, blobRecoveryValidationRetryInterval<<(maxUnreadableColumnRetries-1))
+							retryScheduled = d.delayBlobRecoveryBy(toRecover, unreadableColumnRetryCap)
 						} else {
 							var persistentColumns []int64
 							retryScheduled, persistentColumns = d.retryUnreadableBlobRecovery(toRecover, unreadableColumns)

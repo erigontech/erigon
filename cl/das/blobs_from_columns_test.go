@@ -2167,7 +2167,7 @@ func TestBlobRecoveryKeepsAPackWithFewReadableColumns(t *testing.T) {
 	}
 }
 
-func TestBlobRecoveryRemovesOnlyColumnsThatFailedEveryAttempt(t *testing.T) {
+func TestBlobRecoveryRemovesNothingWhenTheUnreadableColumnsChangeBetweenAttempts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int32
 		fs := &faultyColumnFs{}
@@ -2188,8 +2188,8 @@ func TestBlobRecoveryRemovesOnlyColumnsThatFailedEveryAttempt(t *testing.T) {
 		g.schedule(t)
 		requireBlobRecoveryReleased(t, g.d, g.root)
 
-		g.requireListedColumns(t, 63)
-		require.EqualValues(t, 1, fs.removes.Load(), "removals")
+		g.requireListedColumns(t, 64)
+		require.Zero(t, fs.removes.Load(), "removals")
 	})
 }
 
@@ -2230,5 +2230,87 @@ func TestBlobRecoveryKeepsAnUnreadableColumnWhenTheBlobsAreStoredDuringTheRetryW
 		require.EqualValues(t, 1, fs.reads.Load(), "reads of the unreadable column")
 		require.Zero(t, fs.removes.Load(), "removals of the unreadable column")
 		g.requireListedColumns(t, 64)
+	})
+}
+
+type healingFrameFs struct {
+	afero.Fs
+	frames  [][]byte
+	heals   []time.Duration
+	started time.Time
+}
+
+func (f *healingFrameFs) Open(name string) (afero.File, error) {
+	fh, err := f.Fs.Open(name)
+	if err != nil || !strings.HasSuffix(name, ".pack") || f.started.IsZero() {
+		return fh, err
+	}
+	content, err := afero.ReadFile(f.Fs, name)
+	if err != nil {
+		return nil, errors.Join(err, fh.Close())
+	}
+	for i, frame := range f.frames {
+		if start := bytes.Index(content, frame); start >= 0 && time.Since(f.started) < f.heals[i] {
+			fh = unreadableFrameFile{fh, int64(start), int64(start + len(frame))}
+		}
+	}
+	return fh, nil
+}
+
+func TestBlobRecoveryKeepsAPackWhenOneOfItsUnreadableFramesHeals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := &healingFrameFs{Fs: afero.NewMemMapFs(), heals: []time.Duration{time.Second, 10 * time.Second}}
+		g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) {
+			for _, column := range []int{5, 6} {
+				var frame bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&frame, r.columns[column]))
+				fs.frames = append(fs.frames, frame.Bytes())
+			}
+			r.d.columnStorage = blob_storage.NewDataColumnStore(fs, r.d.beaconConfig, beaconevents.NewEventEmitter())
+			require.NoError(t, r.d.columnStorage.WriteColumnSidecarsBatch(t.Context(), r.root, r.columns[:64]))
+		})
+		fs.started = time.Now()
+
+		g.schedule(t)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+
+		g.requireListedColumns(t, 64)
+		time.Sleep(10 * time.Second)
+		g.schedule(t)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+		g.requireAllColumnsStored(t)
+		g.requireColumnsReadable(t)
+	})
+}
+
+func TestBlobRecoveryBacksOffWhenAColumnCannotBeOpenedBesideAnUnreadableOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var opens atomic.Int32
+		var recovered atomic.Bool
+		fs := &faultyColumnFs{}
+		g := startRecoveryOnFaultyColumns(t, 64, fs)
+		fs.openErr = func(name string) error {
+			if strings.HasSuffix(name, "_50") && !recovered.Load() {
+				opens.Add(1)
+				return syscall.EACCES
+			}
+			return nil
+		}
+		fs.readErr = func(name string) error {
+			if strings.HasSuffix(name, "_3") && !recovered.Load() {
+				return syscall.EIO
+			}
+			return nil
+		}
+
+		g.schedule(t)
+		time.Sleep(10 * unreadableColumnRetryCap)
+		synctest.Wait()
+
+		require.InDelta(t, 11, opens.Load(), 1, "attempts in ten capped intervals")
+		require.Zero(t, fs.removes.Load(), "removals while a column cannot be opened")
+		recovered.Store(true)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+		g.requireAllColumnsStored(t)
 	})
 }
