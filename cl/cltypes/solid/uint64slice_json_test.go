@@ -17,11 +17,13 @@
 package solid_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -224,4 +226,204 @@ func TestUint64VectorSSZUnmarshalJSONAfterClear(t *testing.T) {
 	expected := solid.NewUint64VectorSSZ(size)
 	require.NoError(t, expected.DecodeSSZ(uint64SSZ(values), 0))
 	requireSameUint64Iterable(t, expected, vector)
+}
+
+func digitBoundaryValues() []uint64 {
+	values := []uint64{0, 1, 2, 7, 8, 9}
+	for p := uint64(10); ; p *= 10 {
+		values = append(values, p-1, p, p+1)
+		if p > math.MaxUint64/10 {
+			break
+		}
+	}
+	for shift := uint(1); shift < 64; shift++ {
+		v := uint64(1) << shift
+		values = append(values, v-1, v, v+1)
+	}
+	values = append(values, math.MaxInt64, math.MaxUint64-1, math.MaxUint64)
+	return values
+}
+
+func realisticBalanceValues(n int) []uint64 {
+	values := make([]uint64, n)
+	for i := range values {
+		switch i % 16 {
+		case 0:
+			values[i] = 0
+		case 1:
+			values[i] = 2_048_000_000_000 + uint64(i)*13
+		default:
+			values[i] = 32_000_000_000 + uint64(i)*1_000_003
+		}
+	}
+	return values
+}
+
+func TestUint64MarshalJSONEquivalence(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []uint64
+	}{
+		{name: "empty", values: nil},
+		{name: "single_zero", values: []uint64{0}},
+		{name: "single_max", values: []uint64{math.MaxUint64}},
+		{name: "leaf_3", values: uint64JSONValues(3, 10)},
+		{name: "leaf_4", values: uint64JSONValues(4, 10)},
+		{name: "leaf_5", values: uint64JSONValues(5, 10)},
+		{name: "progressive_head_83", values: uint64JSONValues(83, 10)},
+		{name: "progressive_head_84", values: uint64JSONValues(84, 10)},
+		{name: "progressive_head_85", values: uint64JSONValues(85, 10)},
+		{name: "chunk_255", values: uint64JSONValues(255, 10)},
+		{name: "chunk_256", values: uint64JSONValues(256, 10)},
+		{name: "chunk_257", values: uint64JSONValues(257, 10)},
+		{name: "chunk_512", values: uint64JSONValues(512, 10)},
+		{name: "chunk_513", values: uint64JSONValues(513, 10)},
+		{name: "zeros_1024", values: make([]uint64, 1024)},
+		{name: "digit_boundaries", values: digitBoundaryValues()},
+		{name: "realistic_balances_1024", values: realisticBalanceValues(1024)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := uint64JSON(t, tc.values)
+			limit := max(len(tc.values), 16)
+
+			for _, progressive := range []bool{false, true} {
+				slice := solid.NewUint64Slice(limit)
+				slice.SetProgressiveHashing(progressive)
+				for _, v := range tc.values {
+					slice.Append(v)
+				}
+				direct, err := slice.MarshalJSON()
+				require.NoError(t, err)
+				require.Equal(t, expected, direct)
+
+				marshaled, err := json.Marshal(slice)
+				require.NoError(t, err)
+				require.Equal(t, expected, marshaled)
+			}
+
+			list := solid.NewUint64ListSSZFromSlice(limit, tc.values)
+			listDirect, err := list.MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, expected, listDirect)
+
+			listMarshaled, err := json.Marshal(list)
+			require.NoError(t, err)
+			require.Equal(t, expected, listMarshaled)
+
+			vector := solid.NewUint64VectorSSZ(len(tc.values))
+			require.NoError(t, vector.DecodeSSZ(uint64SSZ(tc.values), 0))
+			vecDirect, err := vector.MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, expected, vecDirect)
+
+			vecMarshaled, err := json.Marshal(vector)
+			require.NoError(t, err)
+			require.Equal(t, expected, vecMarshaled)
+
+			decodedList := solid.NewUint64ListSSZ(limit)
+			require.NoError(t, json.Unmarshal(listMarshaled, decodedList))
+			requireSameUint64Iterable(t, list, decodedList)
+
+			decodedVec := solid.NewUint64VectorSSZ(len(tc.values))
+			require.NoError(t, json.Unmarshal(vecMarshaled, decodedVec))
+			requireSameUint64Iterable(t, vector, decodedVec)
+		})
+	}
+}
+
+func nilTyped[T any](*T) *T { return nil }
+
+func TestUint64MarshalJSONNil(t *testing.T) {
+	var nilList solid.Uint64ListSSZ
+	data, err := json.Marshal(nilList)
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), data)
+
+	var nilVec solid.Uint64VectorSSZ
+	data, err = json.Marshal(nilVec)
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), data)
+
+	nilSlice := nilTyped(solid.NewUint64Slice(0))
+	data, err = json.Marshal(nilSlice)
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), data)
+}
+
+func TestUint64SliceMarshalJSONNilDirectAndExactCapacity(t *testing.T) {
+	nilSlice := nilTyped(solid.NewUint64Slice(0))
+	data, err := nilSlice.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), data)
+
+	for _, tc := range []struct {
+		name   string
+		values []uint64
+	}{
+		{name: "empty", values: nil},
+		{name: "zeros_1024", values: make([]uint64, 1024)},
+		{name: "balances_1024", values: realisticBalanceValues(1024)},
+		{name: "max_512", values: func() []uint64 {
+			v := make([]uint64, 512)
+			for i := range v {
+				v[i] = math.MaxUint64
+			}
+			return v
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slice := solid.NewUint64Slice(max(len(tc.values), 16))
+			for _, v := range tc.values {
+				slice.Append(v)
+			}
+			out, err := slice.MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, uint64JSON(t, tc.values), out)
+			require.Equal(t, len(out), cap(out))
+		})
+	}
+}
+
+func TestUint64ListMarshalJSONConcurrentCopy(t *testing.T) {
+	values := realisticBalanceValues(1024)
+	src := solid.NewUint64ListSSZFromSlice(2048, values)
+	expected := uint64JSON(t, values)
+
+	dst := solid.NewUint64ListSSZ(2048)
+	src.CopyTo(dst)
+
+	errCh := make(chan error, 4)
+	var wg sync.WaitGroup
+	wg.Add(5)
+	for range 4 {
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				out, err := src.MarshalJSON()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(expected, out) {
+					errCh <- fmt.Errorf("unexpected json output len=%d", len(out))
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		for iter := range 20 {
+			for i := 0; i < 1024; i += 17 {
+				dst.Set(i, uint64(iter*1000+i))
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
 }

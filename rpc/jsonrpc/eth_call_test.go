@@ -167,6 +167,27 @@ func TestEstimateGasBlockOverridesBlobBaseFeeSkipsZeroBlobFeeCap(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestEstimateGasBlobFeeOverflowIsInsufficientFunds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.AllProtocolChanges)
+	api := newTestEthAPIWithFilters(t, m)
+
+	callData := hexutil.Bytes(contractInvocationData(1))
+	// One blob takes 2^17 blob gas, so a fee cap of 2^239 makes the blob fee exactly 2^256.
+	blobFeeCap := new(uint256.Int).Lsh(uint256.NewInt(1), 239)
+	_, err := api.EstimateGas(context.Background(), &ethapi.CallArgs{
+		From:                &bankAddr,
+		To:                  &contractAddr,
+		Data:                &callData,
+		MaxFeePerGas:        (*hexutil.U256)(uint256.NewInt(1)),
+		MaxFeePerBlobGas:    (*hexutil.U256)(blobFeeCap),
+		BlobVersionedHashes: []common.Hash{{1}},
+	}, nil, nil, nil)
+	require.ErrorIs(t, err, protocol.ErrInsufficientFunds)
+}
+
 // TestEstimateGasEIP2780SubTxGasTransfers verifies that eth_estimateGas returns
 // the true EIP-2780 cost for transfers that are cheaper than the legacy 21000,
 // rather than clamping up to it: a self-transfer costs only TX_BASE (12000), and
@@ -749,7 +770,7 @@ func TestStateCallMethodsRejectPendingTag(t *testing.T) {
 	})
 
 	t.Run("graphql_call", func(t *testing.T) {
-		_, err := graphqlAPI.Call(ctx, rpc.PendingBlockNumber, ethapi.CallArgs{})
+		_, err := graphqlAPI.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), ethapi.CallArgs{})
 		require.ErrorIs(t, err, errPendingStateNotSupported)
 	})
 }
@@ -3253,7 +3274,7 @@ func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
 				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
 			},
 			"graphql": func(args ethapi.CallArgs) error {
-				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				_, err := graphqlApi.Call(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), args)
 				return err
 			},
 		}

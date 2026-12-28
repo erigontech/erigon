@@ -140,10 +140,6 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if v <= clparams.AltairVersion {
 		return blindedBlock.Full(nil, nil), nil
 	}
-	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
-	if executionReader == nil {
-		return blindedBlock.Full(nil, nil), nil
-	}
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
 	// Pre-Merge Bellatrix blocks carry a default (all-zero) execution payload header.
@@ -153,6 +149,10 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	// We don't have beacon state here, but a zero BlockHash is a reliable indicator that
 	// execution is not yet enabled for this block.
 	if blockHash == (common.Hash{}) {
+		return fullWithoutExecution(blindedBlock, v, cfg), nil
+	}
+	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
+	if executionReader == nil {
 		return blindedBlock.Full(nil, nil), nil
 	}
 	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
@@ -160,6 +160,14 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 		return nil, err
 	}
 	return blindedBlock.Full(txs, ws), nil
+}
+
+func fullWithoutExecution(blindedBlock *cltypes.SignedBlindedBeaconBlock, v clparams.StateVersion, cfg *clparams.BeaconChainConfig) *cltypes.SignedBeaconBlock {
+	var withdrawals *solid.ListSSZ[*cltypes.Withdrawal]
+	if v >= clparams.CapellaVersion {
+		withdrawals = cltypes.NewExecutionPayloadWithdrawals(v, cfg)
+	}
+	return blindedBlock.Full(&solid.TransactionsSSZ{}, withdrawals)
 }
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
@@ -319,13 +327,10 @@ func checkCanonicalBlockEncoding(encoded []byte, block ssz.Marshaler) error {
 }
 
 func hashStoredBlindedBody(body *cltypes.BlindedBeaconBody) (common.Hash, error) {
-	payload := body.ExecutionPayload
-	if payload != nil && payload.BlockHash == (common.Hash{}) && payload.TransactionsRoot == (common.Hash{}) {
-		emptyTransactionsRoot, err := solid.NewTransactionsSSZFromTransactions(nil).HashSSZ()
-		if err != nil {
+	if body.ExecutionPayload != nil {
+		if err := body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
 			return common.Hash{}, err
 		}
-		payload.TransactionsRoot = emptyTransactionsRoot
 	}
 	root, err := body.HashSSZ()
 	return common.Hash(root), err
@@ -438,10 +443,5 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 			return nil, errors.New("beacon snapshot body root does not match decoded body")
 		}
 	}
-	txs := &solid.TransactionsSSZ{}
-	var ws *solid.ListSSZ[*cltypes.Withdrawal]
-	if v >= clparams.CapellaVersion {
-		ws = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	}
-	return blindedBlock.Full(txs, ws), nil
+	return fullWithoutExecution(blindedBlock, v, cfg), nil
 }

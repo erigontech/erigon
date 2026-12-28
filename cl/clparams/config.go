@@ -48,15 +48,9 @@ type CaplinConfig struct {
 	EnableFastConfirmation  bool
 	AcceptAttesterSlashings bool
 	// Archive related config
-	ArchiveBlocks             bool
-	ArchiveBlobs              bool
-	ArchiveStates             bool
+	Retention                 CaplinRetention
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
-	// BlobsArchiveFromSlot bounds ArchiveBlobs: blob sidecars are kept from the lower of this
-	// slot and the spec serving-window floor, and dropped below it. Zero keeps the whole
-	// history since Deneb.
-	BlobsArchiveFromSlot uint64
 	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;
 	// BlobsBackfillEndpointWorkers bounds the missing KZG proofs computed at a time, and twice as many blocks are fetched.
 	BlobsBackfillEndpoints       []string
@@ -127,6 +121,10 @@ func (c CaplinConfig) IsDevnet() bool {
 	return c.CustomConfigPath != "" || c.CustomGenesisStatePath != "" || c.DevValidatorSeed != ""
 }
 
+func (c CaplinConfig) IsArchivedMode() bool {
+	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+}
+
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
 // sizes the serving window from the built-in config of the chain, so a custom beacon config,
 // whose window may be longer, downloads every blob segment and leaves the cut to pruning.
@@ -134,7 +132,7 @@ func (c CaplinConfig) SnapshotBlobsFromSlot() uint64 {
 	if c.IsDevnet() {
 		return 0
 	}
-	return c.BlobsArchiveFromSlot
+	return c.Retention.Sidecars.Slot
 }
 
 func (c CaplinConfig) HaveInvalidDevnetParams() bool {
@@ -203,8 +201,8 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 		return 0
 	}
 	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
-	if c.ArchiveBlobs {
-		return MinBlobRetentionFloor(c.BlobsArchiveFromSlot, serveFloor)
+	if c.Retention.Sidecars.Archive {
+		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
 	return serveFloor
 }
@@ -613,7 +611,6 @@ type BeaconChainConfig struct {
 	FarFutureSlot            uint64 `yaml:"FAR_FUTURE_SLOT" json:"FAR_FUTURE_SLOT,string"`                         // FarFutureSlot represents a slot extremely far away in the future.
 	BaseRewardsPerEpoch      uint64 `yaml:"BASE_REWARDS_PER_EPOCH" json:"BASE_REWARDS_PER_EPOCH,string"`           // BaseRewardsPerEpoch is used to calculate the per epoch rewards.
 	DepositContractTreeDepth uint64 `yaml:"DEPOSIT_CONTRACT_TREE_DEPTH" json:"DEPOSIT_CONTRACT_TREE_DEPTH,string"` // DepositContractTreeDepth depth of the Merkle trie of deposits in the validator deposit contract on the PoW chain.
-	JustificationBitsLength  uint64 `yaml:"JUSTIFICATION_BITS_LENGTH" json:"JUSTIFICATION_BITS_LENGTH,string"`     // JustificationBitsLength defines number of epochs to track when implementing k-finality in Casper FFG.
 
 	// Misc constants.
 	PresetBase                       string     `yaml:"PRESET_BASE" spec:"true" json:"PRESET_BASE"`                                                            // PresetBase represents the underlying spec preset this config is based on.
@@ -659,21 +656,20 @@ type BeaconChainConfig struct {
 	ETH1AddressWithdrawalPrefixByte ConfigByte `yaml:"ETH1_ADDRESS_WITHDRAWAL_PREFIX" spec:"true" json:"ETH1_ADDRESS_WITHDRAWAL_PREFIX"` // ETH1_ADDRESS_WITHDRAWAL_PREFIX is used for withdrawals and it's the first byte.
 
 	// Time parameters constants.
-	GenesisDelay                              uint64 `yaml:"GENESIS_DELAY" spec:"true" json:"GENESIS_DELAY,string"`                                             // GenesisDelay is the minimum number of seconds to delay starting the Ethereum Beacon Chain genesis. Must be at least 1 second.
-	MinAttestationInclusionDelay              uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY,string"`         // MinAttestationInclusionDelay defines how many slots validator has to wait to include attestation for beacon block.
-	SecondsPerSlot                            uint64 `yaml:"SECONDS_PER_SLOT" spec:"true" json:"SECONDS_PER_SLOT,string"`                                       // SecondsPerSlot is how many seconds are in a single slot.
-	SlotsPerEpoch                             uint64 `yaml:"SLOTS_PER_EPOCH" spec:"true" json:"SLOTS_PER_EPOCH,string"`                                         // SlotsPerEpoch is the number of slots in an epoch.
-	MinSeedLookahead                          uint64 `yaml:"MIN_SEED_LOOKAHEAD" spec:"true" json:"MIN_SEED_LOOKAHEAD,string"`                                   // MinSeedLookahead is the duration of randao look ahead seed.
-	MaxSeedLookahead                          uint64 `yaml:"MAX_SEED_LOOKAHEAD" spec:"true" json:"MAX_SEED_LOOKAHEAD,string"`                                   // MaxSeedLookahead is the duration a validator has to wait for entry and exit in epoch.
-	EpochsPerEth1VotingPeriod                 uint64 `yaml:"EPOCHS_PER_ETH1_VOTING_PERIOD" spec:"true" json:"EPOCHS_PER_ETH1_VOTING_PERIOD,string"`             // EpochsPerEth1VotingPeriod defines how often the merkle root of deposit receipts get updated in beacon node on per epoch basis.
-	SlotsPerHistoricalRoot                    uint64 `yaml:"SLOTS_PER_HISTORICAL_ROOT" spec:"true" json:"SLOTS_PER_HISTORICAL_ROOT,string"`                     // SlotsPerHistoricalRoot defines how often the historical root is saved.
-	MinValidatorWithdrawabilityDelay          uint64 `yaml:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY,string"` // MinValidatorWithdrawabilityDelay is the shortest amount of time a validator has to wait to withdraw.
-	ShardCommitteePeriod                      uint64 `yaml:"SHARD_COMMITTEE_PERIOD" spec:"true" json:"SHARD_COMMITTEE_PERIOD,string"`                           // ShardCommitteePeriod is the minimum amount of epochs a validator must participate before exiting.
-	MinEpochsToInactivityPenalty              uint64 `yaml:"MIN_EPOCHS_TO_INACTIVITY_PENALTY" spec:"true" json:"MIN_EPOCHS_TO_INACTIVITY_PENALTY,string"`       // MinEpochsToInactivityPenalty defines the minimum amount of epochs since finality to begin penalizing inactivity.
-	Eth1FollowDistance                        uint64 `yaml:"ETH1_FOLLOW_DISTANCE" spec:"true" json:"ETH1_FOLLOW_DISTANCE,string"`                               // Eth1FollowDistance is the number of eth1.0 blocks to wait before considering a new deposit for voting. This only applies after the chain as been started.
-	SafeSlotsToUpdateJustified                uint64 `yaml:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED" spec:"true" json:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED,string"`           // SafeSlotsToUpdateJustified is the minimal slots needed to update justified check point.
-	DeprecatedSafeSlotsToImportOptimistically uint64 `yaml:"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY" spec:"true" json:"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,string"` // SafeSlotsToImportOptimistically is the minimal number of slots to wait before importing optimistically a pre-merge block
-	SecondsPerETH1Block                       uint64 `yaml:"SECONDS_PER_ETH1_BLOCK" spec:"true" json:"SECONDS_PER_ETH1_BLOCK,string"`                           // SecondsPerETH1Block is the approximate time for a single eth1 block to be produced.
+	GenesisDelay                     uint64 `yaml:"GENESIS_DELAY" spec:"true" json:"GENESIS_DELAY,string"`                                             // GenesisDelay is the minimum number of seconds to delay starting the Ethereum Beacon Chain genesis. Must be at least 1 second.
+	MinAttestationInclusionDelay     uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY,string"`         // MinAttestationInclusionDelay defines how many slots validator has to wait to include attestation for beacon block.
+	SecondsPerSlot                   uint64 `yaml:"SECONDS_PER_SLOT" spec:"true" json:"SECONDS_PER_SLOT,string"`                                       // SecondsPerSlot is how many seconds are in a single slot.
+	SlotsPerEpoch                    uint64 `yaml:"SLOTS_PER_EPOCH" spec:"true" json:"SLOTS_PER_EPOCH,string"`                                         // SlotsPerEpoch is the number of slots in an epoch.
+	MinSeedLookahead                 uint64 `yaml:"MIN_SEED_LOOKAHEAD" spec:"true" json:"MIN_SEED_LOOKAHEAD,string"`                                   // MinSeedLookahead is the duration of randao look ahead seed.
+	MaxSeedLookahead                 uint64 `yaml:"MAX_SEED_LOOKAHEAD" spec:"true" json:"MAX_SEED_LOOKAHEAD,string"`                                   // MaxSeedLookahead is the duration a validator has to wait for entry and exit in epoch.
+	EpochsPerEth1VotingPeriod        uint64 `yaml:"EPOCHS_PER_ETH1_VOTING_PERIOD" spec:"true" json:"EPOCHS_PER_ETH1_VOTING_PERIOD,string"`             // EpochsPerEth1VotingPeriod defines how often the merkle root of deposit receipts get updated in beacon node on per epoch basis.
+	SlotsPerHistoricalRoot           uint64 `yaml:"SLOTS_PER_HISTORICAL_ROOT" spec:"true" json:"SLOTS_PER_HISTORICAL_ROOT,string"`                     // SlotsPerHistoricalRoot defines how often the historical root is saved.
+	MinValidatorWithdrawabilityDelay uint64 `yaml:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY,string"` // MinValidatorWithdrawabilityDelay is the shortest amount of time a validator has to wait to withdraw.
+	ShardCommitteePeriod             uint64 `yaml:"SHARD_COMMITTEE_PERIOD" spec:"true" json:"SHARD_COMMITTEE_PERIOD,string"`                           // ShardCommitteePeriod is the minimum amount of epochs a validator must participate before exiting.
+	MinEpochsToInactivityPenalty     uint64 `yaml:"MIN_EPOCHS_TO_INACTIVITY_PENALTY" spec:"true" json:"MIN_EPOCHS_TO_INACTIVITY_PENALTY,string"`       // MinEpochsToInactivityPenalty defines the minimum amount of epochs since finality to begin penalizing inactivity.
+	Eth1FollowDistance               uint64 `yaml:"ETH1_FOLLOW_DISTANCE" spec:"true" json:"ETH1_FOLLOW_DISTANCE,string"`                               // Eth1FollowDistance is the number of eth1.0 blocks to wait before considering a new deposit for voting. This only applies after the chain as been started.
+	SafeSlotsToUpdateJustified       uint64 `yaml:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED" spec:"true" json:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED,string"`           // SafeSlotsToUpdateJustified is the minimal slots needed to update justified check point.
+	SecondsPerETH1Block              uint64 `yaml:"SECONDS_PER_ETH1_BLOCK" spec:"true" json:"SECONDS_PER_ETH1_BLOCK,string"`                           // SecondsPerETH1Block is the approximate time for a single eth1 block to be produced.
 
 	// Fork choice algorithm constants.
 	ProposerScoreBoost       uint64 `yaml:"PROPOSER_SCORE_BOOST" spec:"true" json:"PROPOSER_SCORE_BOOST,string"` // ProposerScoreBoost defines a value that is a % of the committee weight for fork-choice boosting.
@@ -738,7 +734,6 @@ type BeaconChainConfig struct {
 	DomainApplicationMask             common.Bytes4 `yaml:"DOMAIN_APPLICATION_MASK" spec:"true" json:"DOMAIN_APPLICATION_MASK"`                             // DomainApplicationMask defines the BLS signature domain for application mask.
 	DomainApplicationBuilder          common.Bytes4 `json:"-"`                                                                                              // DomainApplicationBuilder defines the BLS signature domain for application builder.
 	DomainBLSToExecutionChange        common.Bytes4 `json:"DOMAIN_BLS_TO_EXECUTION_CHANGE"`                                                                 // DomainBLSToExecutionChange defines the BLS signature domain to change withdrawal addresses to ETH1 prefix
-	DomainBlobSideCar                 common.Bytes4 `yaml:"DOMAIN_BLOB_SIDECAR" spec:"true" json:"DOMAIN_BLOB_SIDECAR"`                                     // DomainBlobSideCar defines the BLS signature domain for blob sidecar verification
 	DomainBeaconBuilder               common.Bytes4 `json:"DOMAIN_BEACON_BUILDER"`                                                                          // DomainBeaconBuilder defines the BLS signature domain for beacon builder.
 	DomainPtcAttester                 common.Bytes4 `json:"DOMAIN_PTC_ATTESTER"`                                                                            // DomainPtcAttester defines the BLS signature domain for proto-danksharding attestation verification.
 	DomainProposerPreferences         common.Bytes4 `json:"DOMAIN_PROPOSER_PREFERENCES"`                                                                    // DomainProposerPreferences defines the BLS signature domain for proposer preferences.
@@ -770,6 +765,8 @@ type BeaconChainConfig struct {
 	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
 	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
 	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
+
+	AttesterSlashingsDisabledEpoch uint64 `yaml:"ATTESTER_SLASHINGS_DISABLED_EPOCH" spec:"true" json:"ATTESTER_SLASHINGS_DISABLED_EPOCH,string"` // EIP-8560
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -913,7 +910,7 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 
 // AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
 func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
-	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+	return slot/b.SlotsPerEpoch >= b.AttesterSlashingsDisabledEpoch
 }
 
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
@@ -1264,6 +1261,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	PQForkVersion:        0xe0000000,
 	PQForkEpoch:          math.MaxUint64,
 
+	AttesterSlashingsDisabledEpoch: math.MaxUint64,
+
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
 	TimelySourceFlagIndex: 0,
@@ -1385,6 +1384,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 501248
 	cfg.GloasForkEpoch = 505600
 	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
 		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
@@ -1400,6 +1400,12 @@ func (b *BeaconChainConfig) CheckForkSupport() error {
 	return nil
 }
 
+const (
+	maxSecondsPerSlot  = 3600
+	maxEpochsPerTimer  = 100
+	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / maxEpochsPerTimer
+)
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
 	b, err := os.ReadFile(configFile) // just pass the file name
@@ -1407,16 +1413,34 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 
+	var rawCfg map[string]any
+	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS", "SLOTS_PER_EPOCH"} {
+		value, ok := rawCfg[key]
+		if _, isFloat := value.(float64); isFloat || ok && value == nil {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
+		}
+	}
+
 	// Detect PRESET_BASE to use the correct base config.
 	// The minimal preset has different SSZ vector sizes, committee sizes, etc.
 	var presetProbe struct {
-		PresetBase string `yaml:"PRESET_BASE"`
+		PresetBase     string  `yaml:"PRESET_BASE"`
+		SlotDurationMs *uint64 `yaml:"SLOT_DURATION_MS"`
 	}
 	if err := yaml.Unmarshal(b, &presetProbe); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	if presetProbe.PresetBase == "minimal" {
 		ApplyMinimalPreset(beaconCfg)
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil {
+		if *ms%1000 != 0 {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, want a multiple of 1000", *ms)
+		}
+		beaconCfg.SecondsPerSlot = *ms / 1000
 	}
 
 	// setup beacon chain config
@@ -1427,16 +1451,21 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.SlotsPerEpoch == 0 {
 		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
 	}
+	if beaconCfg.SlotsPerEpoch > maxSecondsPerEpoch {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_EPOCH is %d, want at most %d", beaconCfg.SlotsPerEpoch, maxSecondsPerEpoch)
+	}
+	if maxSeconds := min(maxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("a slot has %d seconds, want 1 to %d: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH", beaconCfg.SecondsPerSlot, maxSeconds)
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, but SECONDS_PER_SLOT is %d", *ms, beaconCfg.SecondsPerSlot)
+	}
 	if beaconCfg.GasLimitSchedule == nil {
 		beaconCfg.GasLimitSchedule = []GasLimitScheduleEntry{}
 	}
 
 	// Forks absent from a custom config are unscheduled (far-future), as in other
 	// clients, rather than inheriting the mainnet base config's finite epochs.
-	var rawCfg map[string]any
-	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
-		return BeaconChainConfig{}, NetworkConfig{}, err
-	}
 	forkEpochs := []struct {
 		key     string
 		epoch   *uint64
@@ -1479,6 +1508,11 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s and %s use the same fork version %#08x at different epochs", other.key, fork.key, uint32(fork.version))
 		}
 		versionUses[fork.version] = versionUse{fork.key, *fork.epoch}
+	}
+
+	// A network without the key disables attester slashings from Gloas, not from mainnet's epoch.
+	if rawCfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"] == nil {
+		beaconCfg.AttesterSlashingsDisabledEpoch = beaconCfg.GloasForkEpoch
 	}
 
 	beaconCfg.InitializeForkSchedule()
@@ -1550,6 +1584,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 func sepoliaConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 373880
 	cfg.MinGenesisTime = 1655647200
 	cfg.GenesisDelay = 86400
 	cfg.MinGenesisActiveValidatorCount = 1300
@@ -1590,6 +1625,7 @@ func sepoliaConfig() BeaconChainConfig {
 
 func hoodiConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 148672
 	cfg.ConfigName = "hoodi"
 	cfg.MinGenesisActiveValidatorCount = 16384
 	cfg.MinGenesisTime = 1742212800

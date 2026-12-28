@@ -67,7 +67,7 @@ func readSegmentWords(t *testing.T, path string) [][]byte {
 	t.Helper()
 	d, err := seg.NewDecompressor(path)
 	require.NoError(t, err)
-	t.Cleanup(d.Close)
+	defer d.Close()
 	getter := d.MakeGetter()
 	var words [][]byte
 	for getter.HasNext() {

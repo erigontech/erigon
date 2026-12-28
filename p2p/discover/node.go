@@ -85,16 +85,6 @@ type nodeType interface {
 	ID() enode.ID
 }
 
-// containsID reports whether ns contains a node with the given ID.
-func containsID[N nodeType](ns []N, id enode.ID) bool {
-	for _, n := range ns {
-		if n.ID() == id {
-			return true
-		}
-	}
-	return false
-}
-
 // deleteNode removes a node from the list.
 func deleteNode[N nodeType](list []N, id enode.ID) []N {
 	return slices.DeleteFunc(list, func(n N) bool {

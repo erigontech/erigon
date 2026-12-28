@@ -1997,7 +1997,12 @@ func TestPostEnvelopeContentsRepostNotAnsweredFromStateKeepsItsStatus(t *testing
 }
 
 func TestStoredDuplicateNeedsCustodyBeforePublication(t *testing.T) {
-	for _, route := range []string{"legacy", "late block"} {
+	for route, firstErr := range map[string]error{
+		"legacy":       forkchoice.ErrIgnore,
+		"late block":   forkchoice.ErrIgnore,
+		"indices":      forkchoice.ErrExecutionPayloadEnvelopeIndicesPending,
+		"custody read": errors.New("custody read"),
+	} {
 		t.Run(route, func(t *testing.T) {
 			f := newEnvelopeContentsFixture(t, 0, 2)
 			f.expirePendingLocal()
@@ -2007,9 +2012,11 @@ func TestStoredDuplicateNeedsCustodyBeforePublication(t *testing.T) {
 			}
 			f.wrapImport(func(context.Context, func() error) error {
 				f.forkchoice.Blocks[f.root] = block
-				return forkchoice.ErrIgnore
+				f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+				err := firstErr
+				firstErr = forkchoice.ErrIgnore
+				return err
 			})
-			f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) { return f.signedEnvelope, nil }
 			post := func() *httptest.ResponseRecorder {
 				if route == "legacy" {
 					return f.postLegacy(t.Context())
@@ -2052,23 +2059,36 @@ func TestConsensusPostKeepsOriginalArrival(t *testing.T) {
 
 func TestConsensusPostEarlierThanStoredDuplicate(t *testing.T) {
 	for _, same := range []bool{false, true} {
-		f := newEnvelopeContentsFixture(t, 0, 0)
-		var deadline time.Time
-		f.duringConsensusValidation = func() {
-			deadline = time.Now().Add(time.Millisecond)
-			f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, deadline.Add(time.Second))
-		}
-		f.failImport(forkchoice.ErrIgnore)
-		f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 0)
+			var deadline time.Time
+			stored := f.signedEnvelope
 			if !same {
-				return f.differentEnvelope(), nil
+				stored = f.differentEnvelope()
 			}
-			return f.signedEnvelope, nil
-		}
-		response := f.postAllBlobs(true, "?broadcast_validation=consensus")
-		require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
-		require.Empty(t, f.eventsOf(eventEnvelopePublish))
-		require.NotZero(t, deadline)
-		require.Equal(t, same, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			f.duringConsensusValidation = func() {
+				f.forkchoice.SetEnvelope(f.root, stored)
+				time.Sleep(time.Millisecond)
+				deadline = time.Now()
+				f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, deadline.Add(time.Second))
+			}
+			f.failImport(forkchoice.ErrIgnore)
+			response := f.postAllBlobs(true, "?broadcast_validation=consensus")
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			require.Empty(t, f.eventsOf(eventEnvelopePublish))
+			require.NotZero(t, deadline)
+			require.Equal(t, same, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+		})
 	}
+}
+
+func TestConsensusPostFinalizedDuringImport(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	f.wrapImport(func(_ context.Context, next func() error) error {
+		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
+		return next()
+	})
+	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Empty(t, f.eventsOf(eventEnvelopePublish))
 }

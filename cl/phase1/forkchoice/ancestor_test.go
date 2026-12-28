@@ -190,6 +190,7 @@ func TestFinalizedPayloadEmptyRequiresFinalizedChildAndBothBids(t *testing.T) {
 	store, graph, roots := ancestorChain(clparams.GloasVersion, 6, 3)
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: roots[2]})
 	require.False(t, store.IsFinalizedPayloadEmpty(roots[2], 12), "a skipped epoch boundary does not settle the checkpoint's payload")
+	require.Zero(t, graph.getHeaderCalls, "the checkpoint itself has no finalized child to look up")
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: roots[5]})
 	// Skip a slot before the child. Its bid still decides the parent's payload.
 	for _, root := range roots[3:] {

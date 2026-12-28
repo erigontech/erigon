@@ -367,6 +367,7 @@ func TestBlockTimelineOfABlockImportedByAnotherPathHasNoImportTimes(t *testing.T
 	service.timelines = newBlockTimelines(timelineClock(t, block.Block.Slot), logger)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	waitForGossipImports(t, service)
 	require.Empty(t, service.timelines.lines, "the block waits for its columns")
 	processing.headers.Store(common.Hash(root), block.SignedBeaconBlockHeader().Header)
 	accepted, err := service.processAndStoreBlock(t.Context(), block, false)

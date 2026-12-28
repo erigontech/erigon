@@ -17,6 +17,8 @@
 package rpchelper
 
 import (
+	"math"
+	"math/big"
 	"slices"
 	"sync"
 
@@ -45,6 +47,8 @@ type LogsFilter struct {
 	allTopics       int
 	topics          *concurrent.SyncMap[common.Hash, int]
 	topicsOriginal  [][]common.Hash // Original topic filters to be applied before distributing to individual subscribers
+	fromBlock       uint64          // Lowest block of the logs to send; 0 when fromBlock is absent or a tag
+	toBlock         uint64          // Highest block of the logs to send; math.MaxUint64 when toBlock is absent or a tag
 	pollingCriteria *filters.FilterCriteria
 	sender          Sub[*types.Log] // nil for aggregate subscriber, for appropriate stream server otherwise
 }
@@ -84,6 +88,8 @@ func newLogsFilter(sender Sub[*types.Log], criteria filters.FilterCriteria, poll
 		}
 	}
 	filter.topicsOriginal = criteria.Topics
+	filter.fromBlock = blockBound(criteria.FromBlock, 0)
+	filter.toBlock = blockBound(criteria.ToBlock, math.MaxUint64)
 	anyTopic := true
 	for _, topics := range criteria.Topics {
 		for _, topic := range topics {
@@ -95,6 +101,16 @@ func newLogsFilter(sender Sub[*types.Log], criteria filters.FilterCriteria, poll
 		filter.allTopics = 1
 	}
 	return filter
+}
+
+// blockBound returns the block number that bounds the range of new logs, or open when
+// the range has no bound on that side. A tag (latest, safe, earliest...) is a negative
+// number and leaves the side open, as in geth's filterLogs.
+func blockBound(n *big.Int, open uint64) uint64 {
+	if n == nil || !n.IsUint64() {
+		return open
+	}
+	return n.Uint64()
 }
 
 func (a *LogsFilterAggregator) insertLogsFilter(filter *LogsFilter) LogsSubID {
@@ -284,21 +300,26 @@ func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogs
 	// The same log instance is sent to every matching subscriber, each reading it from
 	// its own goroutine, so it must not be mutated after the first Send.
 	lg := ethutils.RPCLogFromProto(eventLog)
-	addr, topics := lg.Address, lg.Topics
+	addr, topics, blockNum := lg.Address, lg.Topics, uint64(lg.BlockNumber)
 
 	a.logsFilterLock.RLock()
 	defer a.logsFilterLock.RUnlock()
 
 	for _, filter := range a.anyAddrFilters {
-		if a.chooseTopics(filter, topics) {
+		if filter.inBlockRange(blockNum) && a.chooseTopics(filter, topics) {
 			filter.sender.Send(lg)
 		}
 	}
 	for _, filter := range a.filtersByAddr[addr] {
-		if a.chooseTopics(filter, topics) {
+		if filter.inBlockRange(blockNum) && a.chooseTopics(filter, topics) {
 			filter.sender.Send(lg)
 		}
 	}
+}
+
+// inBlockRange checks if a log of the given block is inside the filter's block range.
+func (l *LogsFilter) inBlockRange(blockNum uint64) bool {
+	return l.fromBlock <= blockNum && blockNum <= l.toBlock
 }
 
 // chooseTopics checks if the log topics match the filter's topics.

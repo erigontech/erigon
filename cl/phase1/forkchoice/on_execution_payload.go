@@ -63,6 +63,7 @@ var (
 	ErrInvalidExecutionPayloadEnvelope           = errors.New("invalid execution payload envelope")
 	ErrExecutionPayloadEnvelopeStateUnavailable  = fmt.Errorf("%w: execution payload envelope state unavailable", ErrIgnore)
 	ErrExecutionPayloadEnvelopeStateReplayFailed = fmt.Errorf("%w: execution payload envelope state replay failed", ErrIgnore)
+	errBeforeFinalizedSlot                       = errors.New("before finalized slot")
 	errPendingEnvelopeAgeBounded                 = errors.New("pending execution payload envelope is age bounded")
 )
 
@@ -370,7 +371,7 @@ func (f *ForkChoiceStore) validatePayloadWithEL(
 	envelope *cltypes.ExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
 	beaconBlockRoot common.Hash,
-	beforeSend func() error,
+	checkFinality bool,
 ) (execution_client.PayloadStatus, error) {
 	if f.engine == nil {
 		return execution_client.PayloadStatusNone, nil
@@ -392,7 +393,7 @@ func (f *ForkChoiceStore) validatePayloadWithEL(
 
 	// Call NewPayload to validate execution payload with EL
 	parentBlockRoot := block.Block.ParentRoot
-	payloadStatus, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, envelope.Payload, &parentBlockRoot, versionedHashes, executionRequestsList, beforeSend)
+	payloadStatus, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, envelope.Payload, &parentBlockRoot, versionedHashes, executionRequestsList, checkFinality)
 	log.Trace("[validatePayloadWithEL] NewPayload", "status", payloadStatus, "beaconBlockRoot", beaconBlockRoot)
 	return payloadStatus, err
 }
@@ -411,14 +412,14 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	parentBlockRoot *common.Hash,
 	versionedHashes []common.Hash,
 	executionRequestsList []hexutil.Bytes,
-	beforeSend func() error,
+	checkFinality bool,
 ) (execution_client.PayloadStatus, error) {
 	f.mu.Unlock()
 	defer f.mu.Lock()
 	return f.withPayloadValidationAdmission(ctx, func() (execution_client.PayloadStatus, error) {
 		// Consensus POST validation may have waited behind another payload.
-		if beforeSend != nil {
-			if err := beforeSend(); err != nil {
+		if checkFinality {
+			if err := f.checkEnvelopeFinality(payload.SlotNumber); err != nil {
 				return execution_client.PayloadStatusNone, err
 			}
 		}
@@ -748,6 +749,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
 		f.validateOptimisticPayloadChainLocked(payload)
+		f.validateAncestorsLocked(root)
 	case execution_client.PayloadStatusInvalidated:
 		f.invalidateGloasPayloadLocked(payload, validationErr)
 	}
@@ -863,8 +865,6 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
-		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
-		// applies after the block or its cached status is pruned.
 		if source != payloadInBeaconBlock {
 			continue
 		}
@@ -1149,7 +1149,7 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 	validationErr error,
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
-	missingMode missingEnvelopeMode,
+	mode envelopeImportMode,
 	enqueue func(common.Hash, *cltypes.SignedExecutionPayloadEnvelope) bool,
 	caller string,
 ) (bool, error) {
@@ -1157,7 +1157,7 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 	root := envelope.BeaconBlockRoot
 	if errors.Is(validationErr, ErrPayloadValidationInterrupted) {
 		// Cancellation gives no verdict. A new import queues the envelope if it still needs storing.
-		if missingMode == queueMissingEnvelope && !f.forkGraph.HasEnvelope(root) {
+		if mode != retryQueuedEnvelope && !f.forkGraph.HasEnvelope(root) {
 			enqueue(root, signedEnvelope)
 		}
 		return false, validationErr
@@ -1166,7 +1166,7 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 		return false, err
 	}
 	if err := f.authenticatePayloadHashBeforeStatusProjectionLocked(payloadStatus, signedEnvelope, block); err != nil {
-		if missingMode == queueMissingEnvelope && errors.Is(err, ErrIgnore) {
+		if mode != retryQueuedEnvelope && errors.Is(err, ErrIgnore) {
 			enqueue(root, signedEnvelope)
 		}
 		return false, fmt.Errorf("%s: payload hash authentication failed: %w", caller, err)
@@ -1177,7 +1177,7 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 		return false, nil
 	}
 	err := f.applyPayloadValidationResultLocked(payloadStatus, validationErr, envelope)
-	if errors.Is(err, ErrNewPayloadNoStatus) && missingMode == queueMissingEnvelope && !f.forkGraph.HasEnvelope(root) {
+	if errors.Is(err, ErrNewPayloadNoStatus) && mode != retryQueuedEnvelope && !f.forkGraph.HasEnvelope(root) {
 		enqueue(root, signedEnvelope)
 	}
 	return true, err
@@ -1194,11 +1194,12 @@ func (f *ForkChoiceStore) refreshEnvelopeBlockLocked(beaconBlockRoot common.Hash
 	return block, nil
 }
 
-type missingEnvelopeMode bool
+type envelopeImportMode uint8
 
 const (
-	retryQueuedEnvelope  missingEnvelopeMode = false
-	queueMissingEnvelope missingEnvelopeMode = true
+	retryQueuedEnvelope envelopeImportMode = iota
+	queueMissingEnvelope
+	consensusPost
 )
 
 // applyEnvelope processes envelope mutations under f.mu and yields it during validation.
@@ -1209,7 +1210,7 @@ func (f *ForkChoiceStore) applyEnvelope(
 	checkBlobData bool,
 	validatePayload bool,
 	commitmentsValidated bool,
-	missingMode missingEnvelopeMode,
+	mode envelopeImportMode,
 	receivedAt time.Time,
 ) (bool, error) {
 	if signedEnvelope.Message == nil {
@@ -1223,7 +1224,7 @@ func (f *ForkChoiceStore) applyEnvelope(
 	root := signedEnvelope.Message.BeaconBlockRoot
 	stored := signedEnvelope.Message.Payload != nil && f.forkGraph.HasEnvelope(root)
 	var admissionErr error
-	if validatePayload && missingMode == queueMissingEnvelope {
+	if validatePayload && mode != retryQueuedEnvelope {
 		if stored {
 			return false, nil
 		}
@@ -1250,7 +1251,7 @@ func (f *ForkChoiceStore) applyEnvelope(
 				func() {
 					f.mu.RLock()
 					defer f.mu.RUnlock()
-					f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
+					f.queuePendingEnvelope(signedEnvelope, mode, receivedAt)
 				}()
 			}
 			return false, err
@@ -1260,7 +1261,7 @@ func (f *ForkChoiceStore) applyEnvelope(
 	releaseValidation()
 	defer f.mu.Unlock()
 
-	return f.applyEnvelopeCoordinated(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, missingMode, receivedAt, replayedState, verifiedOffLock, admissionErr)
+	return f.applyEnvelopeCoordinated(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, mode, receivedAt, replayedState, verifiedOffLock, admissionErr)
 }
 
 func (f *ForkChoiceStore) replayAndVerifyEnvelopeOffLock(
@@ -1476,8 +1477,8 @@ func (f *ForkChoiceStore) envelopeValidationSemaphore() chan struct{} {
 	return f.executionPayloadValidation
 }
 
-func (f *ForkChoiceStore) queuePendingEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, receivedAt time.Time) {
-	if missingMode != queueMissingEnvelope {
+func (f *ForkChoiceStore) queuePendingEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, mode envelopeImportMode, receivedAt time.Time) {
+	if mode == retryQueuedEnvelope {
 		return
 	}
 	root := signedEnvelope.Message.BeaconBlockRoot
@@ -1553,18 +1554,19 @@ func (f *ForkChoiceStore) claimEnvelopeApply(ctx context.Context, root common.Ha
 	return token, err
 }
 
+func (f *ForkChoiceStore) checkEnvelopeFinality(slot uint64) error {
+	if finalized := f.FinalizedSlot(); slot < finalized {
+		return fmt.Errorf("envelope slot %d is %w %d", slot, errBeforeFinalizedSlot, finalized)
+	}
+	return nil
+}
+
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error {
 	if err := f.validateExecutionPayloadEnvelopeInput(signedEnvelope); err != nil {
 		return err
 	}
 
-	checkFinality := func() error {
-		finalizedSlot := f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch)
-		if signedEnvelope.Message.Payload.SlotNumber < finalizedSlot {
-			return fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot)
-		}
-		return nil
-	}
+	checkFinality := func() error { return f.checkEnvelopeFinality(signedEnvelope.Message.Payload.SlotNumber) }
 	root := signedEnvelope.Message.BeaconBlockRoot
 	f.mu.RLock()
 	blockState, err := f.copyStateAtBlockRootLocked(root)
@@ -1584,7 +1586,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 		return fmt.Errorf("execution payload envelope failed gossip validation: %w", err)
 	}
 	// Even a stored envelope needs a fresh EL verdict for consensus.
-	// Claim only after authenticating the candidate.
+	// Claim only after verifying the candidate.
 	token, err := f.claimEnvelopeApply(ctx, root)
 	if err != nil {
 		return err
@@ -1610,7 +1612,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 			return err
 		}
 	}
-	payloadStatus, err := f.validatePayloadWithEL(ctx, signedEnvelope.Message, block, root, checkFinality)
+	payloadStatus, err := f.validatePayloadWithEL(ctx, signedEnvelope.Message, block, root, true)
 	if err != nil {
 		return fmt.Errorf("execution payload envelope EL validation failed: %w", err)
 	}
@@ -1691,7 +1693,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	checkBlobData bool,
 	validatePayload bool,
 	commitmentsValidated bool,
-	missingMode missingEnvelopeMode,
+	mode envelopeImportMode,
 	receivedAt time.Time,
 	replayedState *state.CachingBeaconState,
 	verifiedOffLock bool,
@@ -1727,7 +1729,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 	}
 	if blockState == nil {
-		f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
+		f.queuePendingEnvelope(signedEnvelope, mode, receivedAt)
 		log.Trace("OnExecutionPayload: block state not found", "beaconBlockRoot", common.Hash(beaconBlockRoot))
 		return false, fmt.Errorf("%w: block state not found for beacon_block_root %v", ErrExecutionPayloadEnvelopeStateUnavailable, common.Hash(beaconBlockRoot))
 	}
@@ -1735,7 +1737,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	// Get the block to verify it exists
 	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)
 	if !ok || block == nil {
-		f.queuePendingEnvelope(signedEnvelope, missingMode, receivedAt)
+		f.queuePendingEnvelope(signedEnvelope, mode, receivedAt)
 		log.Trace("OnExecutionPayload: block not found in fork graph", "beaconBlockRoot", common.Hash(beaconBlockRoot))
 		return false, fmt.Errorf("%w: block not found in fork graph for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
 	}
@@ -1745,7 +1747,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 		block, err = f.refreshEnvelopeBlockLocked(beaconBlockRoot)
 		if err != nil {
-			if missingMode == queueMissingEnvelope {
+			if mode != retryQueuedEnvelope {
 				f.addPendingEnvelope(beaconBlockRoot, signedEnvelope)
 			}
 			return false, fmt.Errorf("OnExecutionPayload: failed to refresh block after commitment validation: %w", err)
@@ -1755,7 +1757,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 			return false, fmt.Errorf("%w: OnExecutionPayload: failed to refresh block state: %w", errPendingEnvelopeAgeBounded, err)
 		}
 		if blockState == nil {
-			if missingMode == queueMissingEnvelope {
+			if mode != retryQueuedEnvelope {
 				f.addPendingEnvelope(beaconBlockRoot, signedEnvelope)
 			}
 			return false, fmt.Errorf("%w: block state disappeared during commitment validation for beacon_block_root %v", ErrIgnore, beaconBlockRoot)
@@ -1798,7 +1800,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	if checkBlobData {
 		if err := f.checkDataAvailability(block, common.Hash(beaconBlockRoot)); err != nil {
 			// A local read error also needs a paced retry. Preserve the error for the caller.
-			if missingMode == queueMissingEnvelope {
+			if mode != retryQueuedEnvelope {
 				f.addPendingEnvelope(beaconBlockRoot, signedEnvelope)
 				f.emitters.WakePendingEnvelopeRetry()
 			}
@@ -1812,10 +1814,13 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 
 	// Validate payload with EL
 	if validatePayload && f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), nil)
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), mode == consensusPost)
+		if errors.Is(validationErr, errBeforeFinalizedSlot) {
+			return false, validationErr
+		}
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
-			missingMode, f.addPendingEnvelope, "OnExecutionPayload",
+			mode, f.addPendingEnvelope, "OnExecutionPayload",
 		)
 		if err != nil {
 			return false, err
@@ -1841,7 +1846,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 
 	// Persist envelope to disk — this marks the root as "has payload" in store.payloads
 	if err := f.forkGraph.DumpEnvelopeOnDisk(beaconBlockRoot, signedEnvelope); err != nil {
-		if missingMode == queueMissingEnvelope {
+		if mode != retryQueuedEnvelope {
 			f.addPendingEnvelope(beaconBlockRoot, signedEnvelope)
 		}
 		return false, fmt.Errorf("%w: OnExecutionPayload: failed to dump envelope: %w", ErrExecutionPayloadEnvelopePersistenceFailed, err)
@@ -2073,6 +2078,14 @@ func (*ForkChoiceStore) EmitsExecutionPayloadIntegrationEvents() bool {
 }
 
 func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error {
+	return f.onExecutionPayloadAt(ctx, signedEnvelope, checkBlobData, validatePayload, queueMissingEnvelope, receivedAt)
+}
+
+func (f *ForkChoiceStore) ImportConsensusEnvelope(ctx context.Context, signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+	return f.onExecutionPayloadAt(ctx, signed, true, true, consensusPost, receivedAt)
+}
+
+func (f *ForkChoiceStore) onExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, mode envelopeImportMode, receivedAt time.Time) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {
 		return errors.New("nil execution payload envelope")
 	}
@@ -2092,7 +2105,7 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 
 	// Process envelope under f.mu; DB index write happens after unlock to avoid
 	// deadlock with postForkchoiceOperations (which holds MDBX tx then needs f.mu.RLock).
-	applied, err := f.applyEnvelope(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, queueMissingEnvelope, receivedAt)
+	applied, err := f.applyEnvelope(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, mode, receivedAt)
 	if err != nil {
 		return err
 	}
@@ -2387,13 +2400,13 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 }
 
 // applyLocalSelfBuildEnvelope coordinates fork-choice ownership around local envelope processing.
-func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (bool, error) {
+func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, mode envelopeImportMode) (bool, error) {
 	if signedEnvelope.Message == nil {
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
 	}
 
 	var admissionErr error
-	if missingMode == queueMissingEnvelope {
+	if mode != retryQueuedEnvelope {
 		root := signedEnvelope.Message.BeaconBlockRoot
 		if f.forkGraph.HasEnvelope(root) {
 			return false, nil
@@ -2408,11 +2421,11 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signe
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.applyLocalSelfBuildEnvelopeCoordinated(ctx, signedEnvelope, missingMode, admissionErr)
+	return f.applyLocalSelfBuildEnvelopeCoordinated(ctx, signedEnvelope, mode, admissionErr)
 }
 
 // applyLocalSelfBuildEnvelopeCoordinated starts with f.mu held and releases it during payload validation.
-func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, admissionErr error) (bool, error) {
+func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, mode envelopeImportMode, admissionErr error) (bool, error) {
 	if signedEnvelope.Message == nil {
 		return false, errors.New("signed envelope has nil message")
 	}
@@ -2432,7 +2445,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 		return false, fmt.Errorf("%w: applyLocalSelfBuildEnvelopeCoordinated: failed to get block state: %w", errPendingEnvelopeAgeBounded, err)
 	}
 	if blockState == nil {
-		if missingMode == queueMissingEnvelope {
+		if mode != retryQueuedEnvelope {
 			f.addPendingLocalEnvelope(beaconBlockRoot, signedEnvelope)
 		}
 		log.Trace("applyLocalSelfBuildEnvelopeCoordinated: block state not found", "beaconBlockRoot", common.Hash(beaconBlockRoot))
@@ -2441,7 +2454,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 
 	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)
 	if !ok || block == nil {
-		if missingMode == queueMissingEnvelope {
+		if mode != retryQueuedEnvelope {
 			f.addPendingLocalEnvelope(beaconBlockRoot, signedEnvelope)
 		}
 		log.Trace("applyLocalSelfBuildEnvelopeCoordinated: block not found in fork graph", "beaconBlockRoot", common.Hash(beaconBlockRoot))
@@ -2470,10 +2483,10 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 
 	// Validate payload with EL (NewPayload).
 	if f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), nil)
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), false)
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
-			missingMode, f.addPendingLocalEnvelope, "applyLocalSelfBuildEnvelopeCoordinated",
+			mode, f.addPendingLocalEnvelope, "applyLocalSelfBuildEnvelopeCoordinated",
 		)
 		if err != nil {
 			return false, err
@@ -2505,7 +2518,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 			return false, nil
 		}
 		if _, err := f.refreshEnvelopeBlockLocked(beaconBlockRoot); err != nil {
-			if missingMode == queueMissingEnvelope {
+			if mode != retryQueuedEnvelope {
 				f.addPendingLocalEnvelope(beaconBlockRoot, signedEnvelope)
 			}
 			return false, fmt.Errorf("applyLocalSelfBuildEnvelopeCoordinated: failed to refresh block after local payload hash validation: %w", err)
@@ -2513,7 +2526,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 	}
 
 	if err := f.forkGraph.DumpEnvelopeOnDisk(beaconBlockRoot, signedEnvelope); err != nil {
-		if missingMode == queueMissingEnvelope {
+		if mode != retryQueuedEnvelope {
 			f.addPendingLocalEnvelope(beaconBlockRoot, signedEnvelope)
 		}
 		return false, fmt.Errorf("%w: applyLocalSelfBuildEnvelopeCoordinated: failed to dump envelope: %w", ErrExecutionPayloadEnvelopePersistenceFailed, err)

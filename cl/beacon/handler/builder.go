@@ -346,7 +346,7 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 		if blockRoot == (common.Hash{}) {
 			continue
 		}
-		blk, err := a.readBlockByRoot(ctx, tx, blockRoot)
+		blk, _, err := a.readBlockByRoot(ctx, tx, blockRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -401,7 +401,7 @@ func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r 
 		a.logger.Debug("[Caplin] Registered new validator", "fee_recipient", v.Message.FeeRecipient)
 	}
 	log.Info("Registered new validator", "count", len(registerReq))
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 // forkchoiceStateAtBlockSlot returns the fork choice state of blockRoot. For a

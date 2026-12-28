@@ -172,7 +172,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         common.Bytes48(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})
@@ -310,10 +310,7 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
 
 	// Check blob data availability independently via PeerDAS.
-	// blob_data_available is true when the envelope exists AND either:
-	// (a) the block has no blob commitments (trivially available), or
-	// (b) all local custody columns are present per PeerDAS.
-	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(slot, headRoot)
+	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(headRoot)
 
 	return newBeaconResponse(&cltypes.PayloadAttestationData{
 		BeaconBlockRoot:   headRoot,
@@ -824,7 +821,10 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 		var genesisValidatorsRoot common.Hash
 		err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			var err error
-			pubkey, err = headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			pubkeyBytes, err := headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			if err == nil {
+				pubkey = common.Bytes48(pubkeyBytes)
+			}
 			genesisValidatorsRoot = headState.GenesisValidatorsRoot()
 			return err
 		})
@@ -1329,12 +1329,21 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			contentsIntegrationFailed = true
 		}
 	}
-	if validation != BlockPublishingValidationGossip {
-		finalizedSlot := a.forkchoiceStore.FinalizedCheckpoint().Epoch * a.beaconChainCfg.SlotsPerEpoch
-		if signedEnvelope.Message.Payload.SlotNumber < finalizedSlot {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot)).WriteTo(w)
-			return
+	consensus := validation != BlockPublishingValidationGossip
+	rejectFinalized := func() bool {
+		if !consensus {
+			return false
 		}
+		slot := signedEnvelope.Message.Payload.SlotNumber
+		finalizedSlot := a.forkchoiceStore.FinalizedCheckpoint().Epoch * a.beaconChainCfg.SlotsPerEpoch
+		if slot >= finalizedSlot {
+			return false
+		}
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("envelope slot %d is before finalized slot %d", slot, finalizedSlot)).WriteTo(w)
+		return true
+	}
+	if rejectFinalized() {
+		return
 	}
 
 	status := http.StatusOK
@@ -1348,7 +1357,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	// Set when the EL verdict is pending, or when fork choice ignored an envelope that this request already
 	// published. The claim is then not marked as seen.
 	integrationPending := false
-	if err := a.processExecutionPayloadEnvelope(workCtx, signedEnvelope, receivedAt); err != nil {
+	err = a.processExecutionPayloadEnvelope(workCtx, signedEnvelope, receivedAt, consensus)
+	if rejectFinalized() {
+		return
+	}
+	if err != nil {
 		switch {
 		case validation != BlockPublishingValidationGossip &&
 			a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash):
@@ -1359,9 +1372,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy),
-			errors.Is(err, forkchoice.ErrPayloadValidationInterrupted):
-			integrationPending = true
-		case errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
+			errors.Is(err, forkchoice.ErrPayloadValidationInterrupted),
+			errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
 			integrationPending = true
 		case validation != BlockPublishingValidationGossip && columnWriteFailed && errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			// Consensus validation saw the blob data, so this local write failure remains repairable.
@@ -1430,10 +1442,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			if (block != nil || errors.Is(err, forkchoice.ErrIgnore)) && !a.envelopeCustodyAvailable(block, gossipKey.BeaconBlockRoot) {
 				// A stored duplicate will fail normal admission on the retry. Allow
 				// only the matching signed envelope to resume its missing publication.
-				if errors.Is(err, forkchoice.ErrIgnore) {
-					if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
-						a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{EnvelopeRoot: envelopeRoot, GossipRequired: true})
-					}
+				if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
+					a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{EnvelopeRoot: envelopeRoot, GossipRequired: true})
 				}
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("custody columns unavailable")).WriteTo(w)
 				return
@@ -1822,9 +1832,12 @@ func (a *ApiHandler) envelopeCustodyAvailable(block *cltypes.SignedBeaconBlock, 
 	return err == nil && available
 }
 
-func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, consensus bool) error {
 	finishBlockWork := a.payloadPreparationGate.beginBlockWork()
 	defer finishBlockWork()
+	if consensus {
+		return a.forkchoiceStore.ImportConsensusEnvelope(ctx, signedEnvelope, receivedAt)
+	}
 	if store, ok := a.forkchoiceStore.(interface {
 		OnExecutionPayloadAt(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error
 	}); ok {

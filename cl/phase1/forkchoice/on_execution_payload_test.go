@@ -328,8 +328,8 @@ func (dataAvailabilityForkGraph) IsBlockInvalid(common.Hash) bool { return false
 
 func (dataAvailabilityForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
 
-func (g dataAvailabilityForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g dataAvailabilityForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (g dataAvailabilityForkGraph) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) {
@@ -522,8 +522,8 @@ func (g *persistingEnvelopeForkGraph) MarkHeaderAsInvalid(common.Hash) {
 	g.ClearPayloadAccepted(common.Hash{})
 }
 
-func (g blockRefreshForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g blockRefreshForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (blockRefreshForkGraph) CurrentStateLocked(common.Hash) *state2.CachingBeaconState {
@@ -3456,7 +3456,7 @@ func TestValidatePayloadWithEL_NoEngine(t *testing.T) {
 		},
 	}
 
-	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, nil)
+	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, false)
 	require.NoError(t, err)
 }
 
@@ -3527,7 +3527,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			go func() {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, nil)
+				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, false)
 				done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 			}()
 
@@ -3595,7 +3595,7 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 	go func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, nil)
+		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, false)
 		done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 	}()
 	<-engineStarted
@@ -3870,7 +3870,7 @@ func TestValidatePayloadWithELDoesNotWaitForUnrelatedForkChoiceWriter(t *testing
 		defer f.mu.Unlock()
 		close(validationLocked)
 		<-startValidation
-		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), nil)
+		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), false)
 		close(done)
 	}()
 	<-validationLocked
@@ -3912,7 +3912,7 @@ func TestValidatePayloadWithELReportsAdmissionCancellation(t *testing.T) {
 	cancel()
 
 	f.mu.Lock()
-	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, nil)
+	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, false)
 	f.mu.Unlock()
 
 	require.EqualValues(t, execution_client.PayloadStatusNone, status)

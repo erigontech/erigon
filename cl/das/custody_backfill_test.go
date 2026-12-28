@@ -123,7 +123,7 @@ func newBackfillFixture(t *testing.T, currentSlot uint64, blocks map[uint64]*clt
 	return &backfillFixture{d: &peerdas{
 		beaconConfig:  &cfg,
 		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:  &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		columnStorage: columnStorage,
 		blobStorage:   blobStorage,
 		indiciesDB:    db,
@@ -707,15 +707,22 @@ func TestColumnSyncGivesUpBackfillRootsAtTheMaximumBackoff(t *testing.T) {
 	f.d.blocksToCheckSync.add(f.roots[12], live, time.Time{})
 	require.Equal(t, []uint64{10, 12}, f.queuedSlots())
 
+	q := &f.d.blocksToCheckSync
+	backfill := q.entries[f.roots[10]].block.(*backfillColumnBlock)
 	fail := func() {
-		f.d.columnSyncRoundFailed(t.Context(), f.roots[10], 10, time.Now())
-		f.d.columnSyncRoundFailed(t.Context(), f.roots[12], 12, time.Now())
+		f.d.columnSyncRoundFailed(t.Context(), f.roots[10], backfill, time.Now())
+		f.d.columnSyncRoundFailed(t.Context(), f.roots[12], live, time.Now())
 	}
 	for range f.d.beaconConfig.SlotsPerEpoch - 1 {
 		fail()
 	}
 	require.Equal(t, []uint64{10, 12}, f.queuedSlots(), "a backfill root is kept below the maximum backoff")
 
+	replacement := *backfill
+	q.add(f.roots[10], &replacement, time.Now())
+	fail()
+	require.Equal(t, []uint64{10, 12}, f.queuedSlots(), "the last scan used the old custody set")
+	backfill = &replacement
 	fail()
 	require.Equal(t, []uint64{12}, f.queuedSlots())
 }

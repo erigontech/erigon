@@ -47,6 +47,10 @@ func NewNoContentResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true}
 }
 
+func NewOKResponse() *BeaconResponse {
+	return &BeaconResponse{noContent: true, statusCode: http.StatusOK}
+}
+
 func NewAcceptedResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true, statusCode: http.StatusAccepted}
 }
@@ -110,7 +114,25 @@ func (r *BeaconResponse) WithVersion(version clparams.StateVersion) (out *Beacon
 	return out
 }
 
-func (r *BeaconResponse) MarshalJSON() ([]byte, error) {
+type beaconResponseJSON struct {
+	Data                any    `json:"data"`
+	ExecutionOptimistic *bool  `json:"execution_optimistic,omitempty"`
+	Finalized           *bool  `json:"finalized,omitempty"`
+	Version             string `json:"version,omitempty"`
+}
+
+func (r *BeaconResponse) jsonFields() any {
+	if len(r.Extra) == 0 {
+		out := beaconResponseJSON{
+			Data:                r.Data,
+			ExecutionOptimistic: r.ExecutionOptimistic,
+			Finalized:           r.Finalized,
+		}
+		if r.Version != nil {
+			out.Version = r.Version.String()
+		}
+		return out
+	}
 	o := map[string]any{
 		"data": r.Data,
 	}
@@ -124,7 +146,11 @@ func (r *BeaconResponse) MarshalJSON() ([]byte, error) {
 		o["execution_optimistic"] = *r.ExecutionOptimistic
 	}
 	maps.Copy(o, r.Extra)
-	return json.Marshal(o)
+	return o
+}
+
+func (r *BeaconResponse) MarshalJSON() ([]byte, error) {
+	return json.Marshal(r.jsonFields())
 }
 
 func (r *BeaconResponse) EncodeSSZ(xs []byte) ([]byte, error) {

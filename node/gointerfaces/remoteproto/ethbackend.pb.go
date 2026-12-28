@@ -1535,6 +1535,7 @@ type BlockRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockHeight   uint64                 `protobuf:"varint,2,opt,name=block_height,json=blockHeight,proto3" json:"block_height,omitempty"`
 	BlockHash     *typesproto.H256       `protobuf:"bytes,3,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
+	TxnHashesOnly bool                   `protobuf:"varint,4,opt,name=txn_hashes_only,json=txnHashesOnly,proto3" json:"txn_hashes_only,omitempty"` // ask Block to send the txn hashes and the block size in place of the txns and senders
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1583,10 +1584,19 @@ func (x *BlockRequest) GetBlockHash() *typesproto.H256 {
 	return nil
 }
 
+func (x *BlockRequest) GetTxnHashesOnly() bool {
+	if x != nil {
+		return x.TxnHashesOnly
+	}
+	return false
+}
+
 type BlockReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BlockRlp      []byte                 `protobuf:"bytes,1,opt,name=block_rlp,json=blockRlp,proto3" json:"block_rlp,omitempty"`
 	Senders       []byte                 `protobuf:"bytes,2,opt,name=senders,proto3" json:"senders,omitempty"`
+	TxnHashes     []byte                 `protobuf:"bytes,3,opt,name=txn_hashes,json=txnHashes,proto3" json:"txn_hashes,omitempty"`
+	Size          uint64                 `protobuf:"varint,4,opt,name=size,proto3" json:"size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1633,6 +1643,20 @@ func (x *BlockReply) GetSenders() []byte {
 		return x.Senders
 	}
 	return nil
+}
+
+func (x *BlockReply) GetTxnHashes() []byte {
+	if x != nil {
+		return x.TxnHashes
+	}
+	return nil
+}
+
+func (x *BlockReply) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
 }
 
 type TxnLookupRequest struct {
@@ -2960,15 +2984,19 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\x06status\x18\x01 \x01(\x04R\x06status\x12,\n" +
 	"\x12execution_gas_used\x18\x02 \x01(\x04R\x10executionGasUsed\x12$\n" +
 	"\x0estate_gas_used\x18\x03 \x01(\x04R\fstateGasUsed\x12.\n" +
-	"\x04logs\x18\x04 \x03(\v2\x1a.remote.SubscribeLogsReplyR\x04logs\"]\n" +
+	"\x04logs\x18\x04 \x03(\v2\x1a.remote.SubscribeLogsReplyR\x04logs\"\x85\x01\n" +
 	"\fBlockRequest\x12!\n" +
 	"\fblock_height\x18\x02 \x01(\x04R\vblockHeight\x12*\n" +
 	"\n" +
-	"block_hash\x18\x03 \x01(\v2\v.types.H256R\tblockHash\"C\n" +
+	"block_hash\x18\x03 \x01(\v2\v.types.H256R\tblockHash\x12&\n" +
+	"\x0ftxn_hashes_only\x18\x04 \x01(\bR\rtxnHashesOnly\"v\n" +
 	"\n" +
 	"BlockReply\x12\x1b\n" +
 	"\tblock_rlp\x18\x01 \x01(\fR\bblockRlp\x12\x18\n" +
-	"\asenders\x18\x02 \x01(\fR\asenders\":\n" +
+	"\asenders\x18\x02 \x01(\fR\asenders\x12\x1d\n" +
+	"\n" +
+	"txn_hashes\x18\x03 \x01(\fR\ttxnHashes\x12\x12\n" +
+	"\x04size\x18\x04 \x01(\x04R\x04size\":\n" +
 	"\x10TxnLookupRequest\x12&\n" +
 	"\btxn_hash\x18\x01 \x01(\v2\v.types.H256R\atxnHash\"P\n" +
 	"\x0eTxnLookupReply\x12!\n" +

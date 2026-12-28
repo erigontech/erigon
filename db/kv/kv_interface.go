@@ -105,17 +105,13 @@ See Tx and RwTx for transaction and cursor ownership rules.
 Lifetime: read data valid until end of transaction.
 Example:
 
-	tx, err := db.BeginRo()
+	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // it's safe to Rollback after `tx.Commit()`
+	defer tx.Rollback()
 
 	... application logic using `tx`
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 */
 type RoDB interface {
 	Closer
@@ -697,6 +693,13 @@ type TemporalMemBatch interface {
 	InMemHistoryReads() bool
 }
 
+// BufferedWrites are writes detached from a TemporalMemBatch. Flush them before the batch's own Flush: the batch holds
+// newer values. Flush releases the writes, also when it fails; Close releases writes that are not flushed.
+type BufferedWrites interface {
+	Flush(ctx context.Context, tx RwTx) error
+	Close()
+}
+
 type WithFreezeInfo interface {
 	FreezeInfo() FreezeInfo
 }
@@ -925,6 +928,20 @@ func WithNonBlockingAcquire(ctx context.Context) context.Context {
 // IsNonBlockingAcquire reports whether ctx was tagged by WithNonBlockingAcquire.
 func IsNonBlockingAcquire(ctx context.Context) bool {
 	return ctx.Value(nonBlockingAcquireKey{}) != nil
+}
+
+type requestAcquireKey struct{}
+
+// WithRequestAcquire tags the ctx of a served request. At the read-tx limit a local database refuses it with
+// ErrReadTxLimitExceeded; a remote one, whose limit is about one per core, lets it wait. A request that already holds
+// a read tx must open another one with WithNonBlockingAcquire: requests that wait for each other never end.
+func WithRequestAcquire(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestAcquireKey{}, struct{}{})
+}
+
+// IsRequestAcquire reports whether ctx was tagged by WithRequestAcquire.
+func IsRequestAcquire(ctx context.Context) bool {
+	return ctx.Value(requestAcquireKey{}) != nil
 }
 
 type Closer interface {

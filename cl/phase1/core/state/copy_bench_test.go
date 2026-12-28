@@ -88,10 +88,10 @@ func BenchmarkBeaconStateCopyInto(b *testing.B) {
 
 func BenchmarkValidatorIndexLookup(b *testing.B) {
 	state := benchmarkBeaconState(b, clparams.FuluVersion)
-	keys := [][48]byte{
-		activeValidatorWithIndex(0).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKey(),
+	keys := [][]byte{
+		activeValidatorWithIndex(0).PublicKeyBytes(),
+		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKeyBytes(),
+		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKeyBytes(),
 	}
 
 	b.ReportAllocs()
