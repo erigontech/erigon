@@ -126,7 +126,7 @@ func committeeCount(cfg *clparams.BeaconChainConfig, idxs []uint64) uint64 {
 func (r *HistoricalStatesReader) readHistoricalBlockRoot(kvGetter state_accessors.GetValFn, slot, index uint64) (common.Hash, error) {
 	slotSubIndex := slot % r.cfg.SlotsPerHistoricalRoot
 	var distance uint64
-	if index <= slotSubIndex {
+	if index < slotSubIndex {
 		distance = slotSubIndex - index
 	} else {
 		distance = slotSubIndex + r.cfg.SlotsPerHistoricalRoot - index
