@@ -883,7 +883,7 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 - **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 - **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
-- **Seven old Caplin retention flags** are deprecated and will be removed in the next release. Use the following forms for embedded Caplin without `--caplin.use-engine-api`.
+- **Seven old Caplin retention flags** are deprecated and will be removed in the next release. Use the following forms for embedded Caplin without `--caplin.use-engine-api`. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention) for what a slot count downloads and keeps.
   - Replace `--caplin.blocks-archive` with `--caplin.prune.distance=keep-all`.
   - Replace `--caplin.states-archive` with `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all`.
   - Replace `--caplin.blobs-archive` with `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`. For both states and blobs, use `--caplin.prune.mode=archive`.
@@ -1865,7 +1865,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 - **Storage filter memory.** To copy only recent storage filters to the Go heap, set `ERIGON_DOMAIN_EXISTENCE_MEM=storage` and `ERIGON_DOMAIN_EXISTENCE_MEM_FROM_STEP=8192`. The second variable sets a fixed start step for the domains in the first variable. It defaults to zero. Erigon keeps standalone `.kvei` fuse filters mapped if the file starts before that step, even if a merge extends the file past it. Filters inside `.kvi` indexes and commitment hashes keep their existing memory policy. Heap use can grow as new files arrive.
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
-- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon uses it as given. Lower `--exec.workers` instead.
+- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon with `--datadir` uses it as given. Lower `--exec.workers` instead.
 - **Symlinks for tiered storage.** Place `chaindata/` and `snapshots/domain/` on fast NVMe, leave `snapshots/idx/` and `snapshots/history/` on cheaper SATA. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for the recipe.
 
 ## Safe-to-delete subdirectories
@@ -2251,42 +2251,24 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`.
-
-Without retention flags, Caplin uses the stored setting. In a new data directory, a first start without flags stores `minimal`. If an older version ran Caplin here and there is no setting or pending marker, only `--caplin.prune.*` flags store a setting.
-
-Standalone Caplin and nodes that use `--caplin.use-engine-api` support only `minimal` retention. Both refuse to start if the stored setting in the data directory keeps more history.
-
-- To keep the stored setting, start Erigon without `--caplin.use-engine-api`. To switch to `minimal`, first start Erigon once with `--caplin.prune.mode=minimal` and without `--caplin.use-engine-api`.
-- For standalone Caplin, reset the Caplin data or run Caplin inside Erigon.
-
-The deprecated overrides `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` and `--caplin.blobs-no-pruning` apply only to the current run. On the first start in a new data directory, an active override without `--caplin.prune.*` leaves a pending marker. It records the retention used for that run, including any old archive flags. An override alone records `minimal`.
-
-The same limits apply to pending and stored retention. Caplin refuses a request for more history, even with deprecated flags. While retention is pending, another override without `--caplin.prune.*` updates the marker to the retention used for that run. Otherwise Caplin stores the requested setting and removes the marker. A plain start while pending stores `minimal`. If the replacement flags require more history, the warning says they need a new Caplin database.
-
-Any `--caplin.prune.*` flag sets the whole retention setting. In `pruned` mode, each part you omit returns to its default, even if the stored setting keeps more. For example, on a mainnet archive node, passing only `--caplin.prune.sidecars=131072` turns off block and state archiving.
-
-Caplin saves changes that keep less history. If the data directory kept the default sidecar windows, the retention check accepts a distance up to the smaller of the blob and data column windows. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, reset first. Stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain>`. This also removes `chaindata`. Delete `<datadir>/caplin`, then start with the new flags.
+Four flags set what Caplin keeps. Without them Caplin keeps the serving windows of the chain (`minimal`).
 
 | Flag | Values | Meaning |
 | --- | --- | --- |
-| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` | `minimal` keeps the serving windows of the chain. `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
+| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
 | `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 - One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
-- `--caplin.prune.sidecars=<slots>` must cover both serving windows. The minimum is 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
+- `--caplin.prune.sidecars=<slots>` must be at least the sidecar window of the chain: 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
 - `--caplin.prune.states=keep-all` needs `--caplin.prune.distance=keep-all`.
 - Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
 - `minimal` does not prune inside the serving windows. A new node does not download the block window: it starts with the blocks of its first sync and reaches the window as the head advances.
-- With `--caplin.prune.sidecars=<slots>`, forward sync waits for Caplin to download missing beacon blocks back to the start of the blob serving window at the checkpoint. On restart, Caplin can use blocks already on disk without asking peers. Caplin backfills one window of blobs and neither downloads nor builds blob snapshots. Peers only have to serve that window. A larger slot count keeps sidecars longer as the current slot advances. It does not fetch older sidecars on startup.
+- With `--caplin.prune.sidecars=<slots>`, forward sync waits for missing beacon blocks back to the start of the blob serving window at the checkpoint, or further back if the execution layer needs older blocks. On networks that support backfill, adding `--caplin.prune.distance=keep-all` makes forward sync wait back to Bellatrix or existing snapshots. In that case Caplin downloads blocks before Bellatrix in the background. On restart, Caplin can use blocks already on disk without asking peers. Caplin backfills one window of blobs and neither downloads nor builds blob snapshots. A larger slot count keeps sidecars longer as the current slot advances. It does not fetch older sidecars on startup.
 - You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags. In this mode, `--caplin.columns-keep-slots` and `--caplin.blobs-immediate-backfill` still work and have no replacement.
-- If the data directory has a stored setting, Erigon refuses to start when a nonzero `--caplin.columns-keep-slots` is below what that setting keeps: the stored `--caplin.prune.sidecars` distance, or the column serving window if no distance is stored.
 
-The older retention flags still work and print a warning. Erigon will remove them in the next release.
-
-If you have a stored setting, remove `--caplin.columns-keep-slots`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning`. They affect only the current run. To keep more than the stored setting, reset first.
+The older retention flags still work, print a deprecation warning and will be removed in the next release:
 
 | Old flag | New form |
 | --- | --- |
@@ -2294,7 +2276,7 @@ If you have a stored setting, remove `--caplin.columns-keep-slots`, `--caplin.bl
 | `--caplin.states-archive` | `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all` |
 | `--caplin.blobs-archive` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`; together with `--caplin.states-archive`: `--caplin.prune.mode=archive` |
 | `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
-| `--caplin.columns-keep-slots=K` | If `K` is at or below the column serving window, omit the flag. This can turn lazy blob storage back on for supernodes. For `K` above the window, use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
+| `--caplin.columns-keep-slots=K` | If `K` is at or below the column serving window, omit the flag. Caplin keeps columns for the full window (131072 slots on mainnet). This can turn lazy blob storage back on for supernodes. For `K` above the window, use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. Caplin takes all data columns, keeps whole blobs for `N` slots and backfills one blob serving window. The new flags cannot combine a blob archive with a longer column window. |
 | `--caplin.blobs-immediate-backfill` | With a blob archive, omit the flag. Otherwise, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado). With `--caplin.columns-keep-slots` above this window, use the larger count for both blobs and columns. |
 | `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history. A bounded archive keeps no expired folders as history. |
 
@@ -2303,7 +2285,7 @@ The older flags:
 - `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 - `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 - `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
-- `--caplin.blobs-archive-from-slot <slot>` keeps blobs from this beacon slot onward. It also keeps all beacon blocks. Caplin always keeps the serving window (about 18 days), even if the slot is newer. On first sync it downloads only blob snapshots that reach the slot or that window. With `--caplin.custom-config` or `--caplin.custom-genesis`, it downloads every blob snapshot and then prunes older ones. It always keeps the newest blob snapshot. On Ethereum, a rollup can compute the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Peers do not have to serve blobs older than the serving window. To backfill older blobs, set `--caplin.blobs-backfill-endpoint` to an archive-capable endpoint. Raising the slot drops older blob snapshots. Omitting all retention flags keeps the stored slot. To lower the slot or switch to a full blob archive, follow the reset steps above.
+- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint.
 
 If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
 
@@ -2311,7 +2293,7 @@ To get the repaired files on other nodes, stop each node. By default, [`erigon s
 
 In addition, Caplin can backfill recent blobs for an op-node or other uses:
 
-- Use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill one window of blobs, about 18 days on mainnet. This also works if the pending or stored setting is `minimal`.
+- `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado): Backfills the blobs of the sidecar window, about 18 days on mainnet, and keeps them. It replaces the deprecated `--caplin.blobs-immediate-backfill`.
 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
@@ -2324,7 +2306,7 @@ With state archival enabled, Caplin's indexing database (`<datadir>/caplin/index
 
 For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sidecars for a configurable window:
 
-- The deprecated `--caplin.columns-keep-slots` flag sets the number of slots to keep for this run. The default `0` uses the sidecar distance if set, or the chain's serving window otherwise. The window is `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH` (131072 slots, about 18 days on mainnet). On a supernode, a nonzero value also turns off [lazy blob mode](https://docs.erigon.tech/fundamentals/caplin#lazy-blob-mode).
+- `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history. On a supernode, a non-zero value also turns off [lazy blob mode](https://docs.erigon.tech/fundamentals/caplin#lazy-blob-mode).
 
 ### Lazy Blob Mode
 
@@ -2332,7 +2314,7 @@ From Fulu on, a supernode (a node that has every data column in custody) can reb
 
 A supernode uses lazy mode for the blocks from the slot at which it became a supernode, when all of these hold:
 
-- the active retention setting has no sidecar distance or blob archive, and both `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` are off,
+- none of `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
 - `--caplin.columns-keep-slots` is `0`,
 - the retention windows of the data columns and of the blocks cover the blob retention window (they do on Ethereum mainnet).
 
@@ -2448,7 +2430,7 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--dev-validator-count value`: Number of validators for PoS dev mode (`--chain dev`).
   - Default: `64`
 
-- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`.
+- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). `0` and `1` are raised to `2`. The maximum is `3600`.
   - Default: `6`
 
 - `--miner.gaslimit value`: Target gas limit for mined blocks.
@@ -2480,7 +2462,7 @@ These flags control database performance and memory usage. See [Database](https:
   - Default: `true`
   - When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
 
-- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon with `--datadir` uses the value as given; without `--datadir` its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   - Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 
 - `--database.verbosity value`: Enables internal database logs.
@@ -3173,7 +3155,9 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.adaptable-maximum-traffic-requirements`: Makes the node adaptable to traffic based on the number of validators.
   - Default: `true`
 
-- `--caplin.prune.mode value`: `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `minimal` keeps the chain's serving windows. `pruned` applies the other `--caplin.prune.*` flags to `minimal`. Any `--caplin.prune.*` flag sets the whole retention setting. Without retention flags, embedded Caplin uses the stored setting. In a new data directory, deprecated overrides without `--caplin.prune.*` leave the active retention pending. Pending and stored settings both prevent a change that keeps more history. If the data directory kept the default sidecar windows, the retention check accepts a distance up to the shorter window. A plain start stores `minimal` if the setting is pending or the data directory is new. In an older data directory without a setting or marker, only `--caplin.prune.*` flags store a setting. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+- `--caplin.prune.mode value`: `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `minimal` (default) keeps the chain's serving windows. `pruned` applies the other `--caplin.prune.*` flags to `minimal`. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+  - Default: `minimal`
+
 - `--caplin.prune.distance value`: Beacon blocks to keep beyond the block serving window: `keep-all`. A number is not available yet.
 - `--caplin.prune.sidecars value`: A slot count keeps blobs and data column sidecars for that many slots behind the current slot. The minimum is one serving window (131072 slots on mainnet, 262144 on Gnosis and Chiado). Caplin backfills only one window for a slot count. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both need `--caplin.prune.distance=keep-all` and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.
 - `--caplin.prune.states value`: Historical beacon states to keep: `0` or `keep-all` (needs `--caplin.prune.distance=keep-all`).
@@ -3185,24 +3169,24 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.blobs-archive`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`. Archive blobs and beacon blocks. Removing the flag later does not delete old blob history: Caplin keeps it as described for `--caplin.blobs-no-pruning`. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`.
   - Default: `false`
 
-- `--caplin.blobs-archive-from-slot value`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>`. Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint. With `--caplin.snapgen` and a start slot after Deneb, while the node has no blob snapshot yet, the first one that it builds starts at the first 10,000-slot boundary at or above this slot; the slots from this slot to that boundary stay in the hot store and are served from there. If the node's blob snapshots end before the range it keeps and the blobs after them are gone, it builds no new ones and logs an error that says how to fix it. Without retention flags, embedded Caplin keeps the stored slot. Erigon refuses to start if you lower the slot or switch to a full blob archive. To make either change, follow the reset steps in [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+- `--caplin.blobs-archive-from-slot value`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>`. Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint. While the node has no blob snapshot yet, the first one that it builds starts at the first 10,000-slot boundary at or above this slot; the slots from this slot to that boundary stay in the hot store and are served from there. If the node's blob snapshots end before the range it keeps and the blobs after them are gone, it builds no new ones and logs an error that says how to fix it.
   - Default: `0` — keeps all history since Deneb
 
 - `--caplin.states-archive`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all`. Keep all beacon states and blocks.
   - Default: `false`
 
-- `--caplin.blobs-immediate-backfill`: Deprecated. Use `--caplin.prune.sidecars` with the sidecar window. Backfill one blob serving window. Remove this flag if Caplin has a stored setting. Otherwise, check the startup warning before switching to the replacement flags. They may need a new Caplin database. You cannot combine the old flag with any `--caplin.prune.*` flag. To keep more history, follow the reset steps in [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+- `--caplin.blobs-immediate-backfill`: Deprecated. Use `--caplin.prune.sidecars` with the sidecar window. Backfill one blob serving window. You cannot combine the old flag with any `--caplin.prune.*` flag.
   - Default: `false`
 
 - `--caplin.blobs-backfill-endpoint value`: Beacon API endpoint that the blob backfill asks for a block's blobs before peers. Repeat it for fallback endpoints. The blobs are verified against the block before they are stored. Without a blob archive, Caplin backfills only the blob serving window. For a blob archive that extends beyond the serving window, use an endpoint that serves older slots.
 - `--caplin.blobs-backfill-endpoint-workers value`: Number of KZG proofs the blob backfill computes at a time, one CPU each, for blobs from `--caplin.blobs-backfill-endpoint` whose proof the endpoint left out; up to twice as many blocks are fetched at a time, and verifying them, about 2% of the proof cost, is not limited. Set it to the number of CPUs the node can spare: fewer on a validator node, more on a dedicated archive node. The node logs the setting and the CPU core count once at startup.
   - Default: `0` — a quarter of the CPUs the process may use (`GOMAXPROCS`, which follows a container's CPU limit), at least 1
 
-- `--caplin.blobs-no-pruning`: Deprecated, without a new form. Disables blob pruning for this run only. Remove it if Caplin has a stored setting. You can still combine it with `--caplin.prune.*` flags. On the first start with pruning on and no blob archive, Caplin keeps the blob folders that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. Caplin stores where this history ends, and later starts keep the same history. Folders that a stop of more than about one window left behind before that first start are kept too. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or any blob archive clears the stored end. This includes `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.prune.sidecars=keep-all`, `--caplin.prune.sidecars=from:<slot>` and `--caplin.prune.mode=archive`. With `--caplin.use-engine-api`, Caplin ignores these flags. An older Erigon version, `capcli blob-archive-store-fill` and `capcli dump-blobs-snapshots-to-store` do not clear it: blob folders that they add above it are deleted when they expire. With blob pruning on and a non-zero start slot (`--caplin.blobs-archive-from-slot` or `--caplin.prune.sidecars=from:<slot>`), Caplin deletes whole folders older than both the start slot and the serving window.
+- `--caplin.blobs-no-pruning`: Deprecated, without a new form. Disables blob pruning. You can still combine it with `--caplin.prune.*` flags. On the first start with pruning on and no blob archive, Caplin keeps the blob folders that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. Caplin stores where this history ends, and later starts keep the same history. Folders that a stop of more than about one window left behind before that first start are kept too. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or any blob archive clears the stored end. This includes `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.prune.sidecars=keep-all`, `--caplin.prune.sidecars=from:<slot>` and `--caplin.prune.mode=archive`. With `--caplin.use-engine-api`, Caplin ignores these flags. An older Erigon version, `capcli blob-archive-store-fill` and `capcli dump-blobs-snapshots-to-store` do not clear it: blob folders that they add above it are deleted when they expire. With blob pruning on and a non-zero start slot (`--caplin.blobs-archive-from-slot` or `--caplin.prune.sidecars=from:<slot>`), Caplin deletes whole folders older than both the start slot and the serving window.
   - Default: `false`
 
-- `--caplin.columns-keep-slots value`: Deprecated. Omit the flag for the column serving window or less. Above it, set `--caplin.prune.sidecars` to the larger of this count and the sidecar window. Add `--caplin.prune.distance=keep-all` above the block window. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention). Number of slots to retain PeerDAS data column sidecars for this run. Increase for data availability (DA) oracle or rollup nodes that need longer column history. Remove this flag if Caplin has a stored setting. Erigon refuses a nonzero value below the stored `--caplin.prune.sidecars` distance. To keep more history, follow the reset steps in [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
-  - Default: `0` — uses the sidecar distance if set, or the chain's spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, otherwise
+- `--caplin.columns-keep-slots value`: Deprecated. Omit the flag for the column serving window or less. Above it, set `--caplin.prune.sidecars` to the larger of this count and the sidecar window. Add `--caplin.prune.distance=keep-all` above the block window. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention). Number of slots to retain PeerDAS data column sidecars. Increase for data availability (DA) oracle or rollup nodes that need longer column history.
+  - Default: `0` — uses the chain's spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`
 
 - `--caplin.checkpoint-sync.disable`: Disables checkpoint sync.
   - Default: `false`
@@ -3226,7 +3210,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
-- `--caplin.custom-config value`: Sets a custom config for Caplin. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`.
+- `--caplin.custom-config value`: Sets a custom config for Caplin. It has no default bootnodes: set them with `--sentinel.bootnodes`. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a multiple of `1000` from `1000` to `3600000`, and it must agree with `SECONDS_PER_SLOT` if both are set. `SLOTS_PER_HISTORICAL_ROOT` must be 2 or more whole epochs.
 - `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
@@ -3464,9 +3448,7 @@ URL: https://docs.erigon.tech/fundamentals/layer-2-networks
 
 To run an op-node alongside Erigon, follow these steps:
 
-1. **Start Erigon with Caplin enabled**. Remove `--caplin.blobs-immediate-backfill`. If Caplin has a stored setting, omit the prune flags to keep it. The example below would replace a stored archive. To keep more history than the pending or stored setting, follow the reset steps in [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
-
-   If you start from a snapshot, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep one serving window of blobs for the op-node (about 18 days on mainnet). Caplin accepts this distance if the data directory kept the default window. A larger number keeps blobs longer but does not backfill older blobs.
+1. **Start Erigon with Caplin enabled**. If you start from a snapshot, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep one serving window of blobs for the op-node (about 18 days on mainnet). A larger number keeps blobs longer but does not backfill older blobs. Remove `--caplin.blobs-immediate-backfill` before you use any `--caplin.prune.*` flag.
 
    ```bash
    ./build/bin/erigon --caplin.prune.sidecars=131072
@@ -4972,7 +4954,7 @@ Usage:
 
 Flags:
       --datadir string                              path to Erigon working directory
-      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon uses the value as given. To actually reduce read concurrency, lower --exec.workers instead
+      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead
       --graphql                                     enables graphql endpoint (disabled by default)
       --grpc                                        Enable GRPC server
       --grpc.addr string                            GRPC server listening interface (default "localhost")
@@ -5843,7 +5825,7 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
-`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block.
+`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block. `commitment trie for block ... is at block ...` means the commitment history does not reach the parent block. These errors, except the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth_fillTransaction
 
@@ -6623,6 +6605,30 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountAt","params":["0x123456.
 | --- | --- |
 | Object | `balance`, `nonce`, `code` and `codeHash` of the account; zero values for an account that does not exist. `null` if the block hash is not known; an error if the block is not canonical |
 
+### debug_accountInfoAt
+
+Returns the balance, nonce and code of an account immediately after a transaction, before any end-of-block rewards. `debug_accountAt` reads the state before the transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
+| txIndex | Integer or QUANTITY | Zero-based index of a transaction in the block. An out-of-range index returns `-32602`. |
+| address | DATA, 20 Bytes | Account address |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_accountInfoAt","params":["0x123456","0x0","0x0000000000000000000000000000000000000001"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Object | `balance` and `nonce` as hex quantities and `code` as hex bytes. A missing account returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. Pruned history returns error `4444`. |
+
 ### debug_getModifiedAccountsByNumber
 
 Returns the accounts modified in a block, or in a range of blocks, selected by number. With one parameter, the accounts modified in that block. With two, the accounts modified in the blocks after `startNumber` up to and including `endNumber`, as in Geth. `startNumber` must be lower than `endNumber`, and neither can be above the latest executed block.
@@ -6937,6 +6943,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+Without `--witness.cache.head-capture`, the call fails with `4444` (`Pruned history unavailable`) when the commitment history of the block is not kept and its witness is not in the cache.
 
 ### debug_intermediateRoots
 

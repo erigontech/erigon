@@ -28,7 +28,7 @@ This starts a node that:
 | `--beacon.api=beacon,validator,node,config` | —        | **Required.** Enables the Beacon API endpoints used by the embedded validator.   |
 | `--dev-validator-seed`                      | `devnet` | Deterministic seed for BLS key derivation. Change to run independent dev chains. |
 | `--dev-validator-count`                     | `64`     | Number of genesis validators.                                                    |
-| `--dev.slot-time`                           | `6`      | Seconds per slot (minimum: 2). Lower values produce blocks faster.               |
+| `--dev.slot-time`                           | `6`      | Seconds per slot (2 to 3600). Lower values produce blocks faster.                |
 | `--datadir`                                 | `dev`    | Data directory. Each run creates fresh state (ephemeral mode).                   |
 
 ### Optional flags

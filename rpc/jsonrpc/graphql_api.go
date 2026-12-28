@@ -264,6 +264,22 @@ func (api *GraphQLAPIImpl) buildBlockDetailsResponse(ctx context.Context, tx kv.
 
 	response["block"] = getBlockRes
 
+	ommers := make([]*ethapi.RPCBlock, 0, len(block.Uncles()))
+	for _, header := range block.Uncles() {
+		ommer := ethapi.RPCMarshalBlock(types.NewBlockWithHeader(header, nil), false, false)
+		// The database may not have the ommer itself, but its parent is an ancestor of the block.
+		parentTd, err := rawdb.ReadTd(tx, header.ParentHash, header.Number.Uint64()-1)
+		if err != nil {
+			return nil, err
+		}
+		ommer.TotalDifficulty = new(hexutil.U256)
+		if parentTd != nil {
+			ommer.TotalDifficulty = (*hexutil.U256)(parentTd.Add(parentTd, &header.Difficulty))
+		}
+		ommers = append(ommers, ommer)
+	}
+	response["ommers"] = ommers
+
 	response["withdrawals"] = marshalWithdrawals(block.Withdrawals())
 
 	return response, nil
