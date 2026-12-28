@@ -668,6 +668,7 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 			require.Equal(t, test.want, response.Data.PayloadPresent)
+			require.True(t, response.Data.BlobDataAvailable, "the blob data flag must not depend on the envelope")
 		})
 	}
 }
