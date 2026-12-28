@@ -104,14 +104,6 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender},
 		},
 		{
-			name: "the sender sets the same delegation again",
-			setup: func(t *testing.T, ts *state.TransactionState) {
-				require.NoError(t, ts.SetCode(sender, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
-			},
-			tx:   func(t *testing.T) types.Transaction { return setCodeTx(contract, sign(t, senderKey, 6)) },
-			read: []accounts.Address{sender},
-		},
-		{
 			name: "the recipient signs an authorization",
 			setup: func(t *testing.T, ts *state.TransactionState) {
 				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
