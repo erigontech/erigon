@@ -318,7 +318,7 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 	if err == nil {
 		log.Warn("[peerdas] removing malformed column sidecar", "slot", slot, "blockRoot", blockRoot, "column", column)
 	}
-	// Recovery never rebuilds an indexed column, so an unreadable one is removed when every column is listed. A
+	// An unreadable column is removed only when every column is listed, as lazy recovery then normally skips the reads. A
 	// column that a concurrent recovery rebuilt after the read is removed too, and the next request schedules its rebuild.
 	if err == nil || indexed && (!errors.Is(err, blob_storage.ErrColumnUnreadable) || d.everyColumnListed(ctx, slot, blockRoot)) {
 		if errors.Is(err, blob_storage.ErrColumnUnreadable) {
@@ -329,7 +329,7 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 			return nil, ErrBlobsUnavailable
 		}
 	}
-	if err := d.scheduleRepair(slot, blockRoot); err != nil {
+	if err := d.scheduleRepair(slot, blockRoot, errors.Is(err, blob_storage.ErrColumnUnreadable)); err != nil {
 		log.Warn("[peerdas] failed to schedule blob recovery for a column that cannot serve blobs", "slot", slot, "blockRoot", blockRoot, "column", column, "err", err)
 	}
 	return nil, ErrBlobsUnavailable
