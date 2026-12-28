@@ -1128,6 +1128,27 @@ func TestMarkerStaysWhenFirstPrivateSegmentIsGoneAndLaterSegmentRemains(t *testi
 	}
 }
 
+func TestFreezeKeepsMarkerForEmptyOrUnparseableBlockSegments(t *testing.T) {
+	name := snaptype.BeaconBlocks.FileName(version.ZeroVersion, 40_000, 50_000)
+	for _, tc := range []struct {
+		name, file string
+		data       []byte
+	}{
+		{"empty", name, nil},
+		{"unparseable prefix", "backup-" + name, []byte{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 30_000))
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, tc.file), tc.data, 0o600))
+			a := openLocalRangeNode(t, dirs, mdbxtest.NewTestDB(t, dbcfg.ChainDB), false)
+
+			require.NoError(t, a.antiquate())
+			require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+		})
+	}
+}
+
 func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
@@ -1146,6 +1167,17 @@ func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
 	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
 
+func TestFreezeSkipsRangeDiscoveredOnReopen(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 61_999, 500), common.Hash{1}, 80_000)
+	dumpLocalRange(t, a, 20_000, 30_000)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 40_000, 50_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
+	deleteLocalCanonicalBody(t, a, 44_999)
+	require.Equal(t, uint64(29_999), a.sn.BlocksAvailable())
+
+	require.NoError(t, a.antiquate())
+	require.Equal(t, uint64(59_999), a.sn.BlocksAvailable())
+}
+
 func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(12_000, 52_000, 500), common.Hash{37}, 70_000)
 	dumpLocalRange(t, a, 20_000, 30_000)
@@ -1155,6 +1187,24 @@ func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 	require.ErrorContains(t, a.antiquate(), "at slot 34500 has no body")
 	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "marker left by a dump that published nothing")
 	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}))
+}
+
+func TestFailedDumpKeepsMarkerWhenSegmentRemainsOnDisk(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000)
+	renamed := filepath.Join(a.dirs.Snap, "v1.1-000020000-000030000-beaconblocks.seg")
+	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "[Snapshot BeaconBlocks] Compress" {
+			require.NoError(t, os.Rename(segment.Path, renamed))
+		}
+		return false
+	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+
+	err := a.antiquate()
+	require.ErrorContains(t, err, "idx:")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, renamed)
+	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
 
 func TestAntiquateFirstRangeWaitsForCanonicalSuccessor(t *testing.T) {
