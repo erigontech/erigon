@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -152,16 +151,6 @@ func (f *pqGossipFixture) attestationServiceWith(t *testing.T, store forkchoice.
 	service := NewAttestationService(ctx, store, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
 		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false)
 	return service.(*attestationService), pqPool
-}
-
-type blockedAttestingIndicesRecorder struct {
-	*attestingIndicesRecorder
-	release chan struct{}
-}
-
-func (f *blockedAttestingIndicesRecorder) ProcessAttestingIndicies(attestation *solid.Attestation, indices []uint64) {
-	<-f.release
-	f.attestingIndicesRecorder.ProcessAttestingIndicies(attestation, indices)
 }
 
 type importedBlocksForkGraph struct {
@@ -351,30 +340,38 @@ func TestAttestationServicePQ(t *testing.T) {
 			require.Equal(t, tc.calls, votes.calls())
 			for _, voted := range votes.data {
 				require.Equal(t, data, voted)
+				require.Equal(t, tc.payloadIndex, voted.CommitteeIndex)
 			}
 		})
 	}
-	t.Run("relay does not wait for fork choice, a flush does", func(t *testing.T) {
-		votes := &blockedAttestingIndicesRecorder{&attestingIndicesRecorder{ForkChoiceStorageMock: f.fc}, make(chan struct{})}
-		release := sync.OnceFunc(func() { close(votes.release) })
-		defer release()
-		service, pqPool := f.attestationServiceWith(t, votes)
-		service.batchSignatureVerifier.Start()
-		zero := uint64(0)
-		att := newAttestation(f.sign(t, attester, message))
-		att.ImmediateProcess = false
-		var relayed atomic.Bool
-		go func() { relayed.Store(service.ProcessMessage(t.Context(), &zero, att) == nil) }()
-		require.Eventually(t, relayed.Load, 5*time.Second, time.Millisecond)
-		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
+	for _, immediate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("relay does not wait for fork choice, a flush does, immediate %t", immediate), func(t *testing.T) {
+			service, pqPool, votes := f.attestationService(t)
+			service.batchSignatureVerifier.Start()
+			votes.mu.Lock()
+			release := sync.OnceFunc(votes.mu.Unlock)
+			defer release()
+			zero := uint64(0)
+			att := newAttestation(f.sign(t, attester, message))
+			att.ImmediateProcess = immediate
+			result := make(chan error, 1)
+			go func() { result <- service.ProcessMessage(t.Context(), &zero, att) }()
+			select {
+			case err := <-result:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("relay waited for fork choice")
+			}
+			require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
-		require.ErrorIs(t, service.batchSignatureVerifier.FlushAttestations(ctx), context.DeadlineExceeded)
-		release()
-		require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
-		require.Equal(t, [][]uint64{{attester}}, votes.calls())
-	})
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, service.batchSignatureVerifier.FlushAttestations(ctx), context.DeadlineExceeded)
+			release()
+			require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
+			require.Equal(t, [][]uint64{{attester}}, votes.calls())
+		})
+	}
 	t.Run("vote waits for a full queue after its context ends", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			service, _, votes := f.attestationService(t)
