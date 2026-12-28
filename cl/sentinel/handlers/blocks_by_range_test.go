@@ -120,7 +120,7 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
+				beaconDB: tests.NewMockBlockReader(), ethClock: getEthClock(t), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
 					HeadSlotVal: 99,
 				},
 				rateLimiter: newPeerRateLimiter(), now: time.Now,
