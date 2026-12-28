@@ -70,7 +70,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 					txnOut.finish()
 				}
 			}()
-			usages[txnIndex], err = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
+			usages[txnIndex], err = api.writeTxnTrace(transactions.WithPausableTimeout(ctx, &txnOut.timeout), s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
 			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
 			// say so, so it is not written.
 			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {

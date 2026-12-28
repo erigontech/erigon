@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"math/big"
 	"runtime"
 	"testing"
@@ -41,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 // withReplayCPUs makes the block replays of this test see n cores: one core keeps the
@@ -240,4 +242,14 @@ func createLargeTraceTestModule(t *testing.T) *execmoduletester.ExecModuleTester
 func TestTraceBlockParallelMatchesSequentialOnLargeTraces(t *testing.T) {
 	m := createLargeTraceTestModule(t)
 	requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig { return nil })
+}
+
+func TestTraceBlockTimeoutEndsStructLoggerOnAnyCores(t *testing.T) {
+	m := createLargeTraceTestModule(t)
+	timeout := "1ns"
+	for _, cpus := range []int{1, 16} {
+		withReplayCPUs(t, cpus)
+		err := newDebugApiForTest(m).TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), &tracersConfig.TraceConfig{Timeout: &timeout}, jsonstream.New(io.Discard))
+		require.ErrorIs(t, err, transactions.ErrTraceTimeout, "cpus=%d", cpus)
+	}
 }

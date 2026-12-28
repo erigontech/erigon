@@ -20,14 +20,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
+	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 func quoted(c string, n int) string { return `"` + strings.Repeat(c, n) + `"` }
@@ -144,5 +149,44 @@ func TestBlockTraceOutputStopsWhenClientIsGone(t *testing.T) {
 		if writeErr != nil {
 			require.ErrorIs(t, writeErr, errTraceWriterGone)
 		}
+	})
+}
+
+// TestBlockTraceOutputWaitPausesTimeout checks that a transaction keeps its trace time while it
+// waits for its turn, and that the time left still ends its trace afterwards.
+func TestBlockTraceOutputWaitPausesTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := newBlockTraceOutput(2, 1)
+		first, second := out.txn(t.Context(), 0), out.txn(t.Context(), 1)
+		timeout := "1s"
+		_, _, traceCtx, cancel, err := transactions.AssembleTracer(transactions.WithPausableTimeout(t.Context(), &second.timeout),
+			&tracersConfig.TraceConfig{Timeout: &timeout}, common.Hash{}, nil, common.Hash{}, 1, jsonstream.New(second), time.Hour)
+		require.NoError(t, err)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			time.Sleep(600 * time.Millisecond)
+			_, err := second.Write(make([]byte, 2*traceChunkSize))
+			require.NoError(t, err)
+			second.finish()
+		})
+		time.Sleep(time.Minute)
+		require.NoError(t, traceCtx.Err())
+
+		wg.Go(func() {
+			_, err := first.Write([]byte("1"))
+			require.NoError(t, err)
+			first.finish()
+		})
+		stream := jsonstream.New(io.Discard)
+		require.True(t, out.writeTxn(t.Context(), 0, stream))
+		require.True(t, out.writeTxn(t.Context(), 1, stream))
+		wg.Wait()
+
+		time.Sleep(300 * time.Millisecond)
+		require.NoError(t, traceCtx.Err())
+		time.Sleep(200 * time.Millisecond)
+		require.ErrorIs(t, context.Cause(traceCtx), context.DeadlineExceeded)
 	})
 }

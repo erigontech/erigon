@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 const (
@@ -57,6 +58,8 @@ type txnTraceOutput struct {
 	ctx   context.Context // ends when the replay fails
 	turn  chan struct{}   // closed when the writer gets to this transaction
 	ready chan struct{}   // signals the writer that chunks or finished changed
+
+	timeout transactions.PausableTimeout
 
 	mu       sync.Mutex
 	chunks   []traceChunk
@@ -124,17 +127,8 @@ func (t *txnTraceOutput) Write(p []byte) (int, error) {
 }
 
 func (t *txnTraceOutput) acquireSlot() (chan struct{}, error) {
-	select {
-	case t.block.waiting <- struct{}{}:
-		return t.block.waiting, nil
-	case <-t.turn:
-	case <-t.ctx.Done():
-		// In turn, part of the object may be out already: the rest must follow to keep the JSON valid.
-		select {
-		case <-t.turn:
-		default:
-			return nil, t.ctx.Err()
-		}
+	if taken, err := t.takeWaitingSlot(); taken || err != nil {
+		return t.block.waiting, err
 	}
 	select {
 	case t.block.waiting <- struct{}{}:
@@ -143,6 +137,27 @@ func (t *txnTraceOutput) acquireSlot() (chan struct{}, error) {
 		return t.block.inTurn, nil
 	case <-t.block.writerGone:
 		return nil, errTraceWriterGone
+	}
+}
+
+// takeWaitingSlot waits for a waiting slot or for the turn, and reports whether it took the slot.
+func (t *txnTraceOutput) takeWaitingSlot() (bool, error) {
+	if t.timeout.Pause() {
+		defer t.timeout.Resume()
+	}
+	select {
+	case t.block.waiting <- struct{}{}:
+		return true, nil
+	case <-t.turn:
+		return false, nil
+	case <-t.ctx.Done():
+		// In turn, part of the object may be out already: the rest must follow to keep the JSON valid.
+		select {
+		case <-t.turn:
+			return false, nil
+		default:
+			return false, t.ctx.Err()
+		}
 	}
 }
 
