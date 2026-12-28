@@ -406,8 +406,8 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	if v.Payer != txn.Txn.(*types.FrameTransaction).SenderAddress {
 		return frameValidationResult{}, errors.New("frame validation reply names a payer other than the sender")
 	}
-	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
-	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
+	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+1)
+	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress)
 	for _, dependency := range reply.Dependencies {
 		if dependency.GetHi() == nil {
 			return frameValidationResult{}, errors.New("invalid frame validation dependency")
@@ -499,16 +499,14 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	// Ordinary transactions spend the same balance. Include their pooled costs,
 	// except for the transaction being replaced, before reserving a frame's fees.
 	funded := true
-	if senderID, ok := p.senders.getID(v.Payer); ok {
-		p.all.ascend(senderID, func(mt *metaTxn) bool {
-			if mt == previous {
-				return true
-			}
-			_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
-			funded = !overflow && !total.Gt(&v.PayerBalance)
-			return funded
-		})
-	}
+	p.all.ascend(txn.SenderID, func(mt *metaTxn) bool {
+		if mt == previous {
+			return true
+		}
+		_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
+		funded = !overflow && !total.Gt(&v.PayerBalance)
+		return funded
+	})
 	if !funded {
 		return txpoolcfg.InsufficientFunds
 	}
@@ -651,10 +649,10 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		// Helpers depend on every code change; signers depend only on whether their
 		// code is allowed. Keep these dependencies separate so an address used in both
 		// roles still triggers revalidation on every code change.
-		// Sender and payer state can also affect approval or funding.
+		// Sender state can also affect approval or funding.
 		for _, dependency := range previous.Dependencies {
 			var changed bool
-			if dependency == frame.SenderAddress || dependency == previous.Payer {
+			if dependency == frame.SenderAddress {
 				_, changed = touched[dependency]
 			} else {
 				_, changed = codeAllowedAfterChange[dependency]
