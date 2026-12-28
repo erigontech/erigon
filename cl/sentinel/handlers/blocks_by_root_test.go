@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -73,7 +74,7 @@ func TestBeaconBlocksByRootRequestLimit(t *testing.T) {
 			clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(forkClock.ComputeForkDigest).AnyTimes()
 			c := &ConsensusHandlers{
 				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-				ethClock: clock, rateLimiter: newPeerRateLimiter(),
+				ethClock: clock, rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			req := solid.NewHashList(tc.count)
 			for _, block := range blocks {
@@ -108,12 +109,12 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	for _, tc := range []struct {
 		start, responses int
-		tokensLeft       float64
-	}{{0, 96, 32}, {96, 32, 0}} {
+		charged          float64
+	}{{0, 96, 96}, {96, 32, 128}} {
 		req := solid.NewHashList(len(blocks) - tc.start)
 		for _, block := range blocks[tc.start:] {
 			root, err := block.Block.HashSSZ()
@@ -125,7 +126,7 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 		require.NoError(t, c.beaconBlocksByRootHandler(stream))
 		stream.request = bytes.NewReader(stream.response.Bytes())
 		require.Len(t, readBlocksByRangeSlots(t, stream, c.ethClock), tc.responses)
-		require.Equal(t, tc.tokensLeft, bucket.tokens)
+		require.Equal(t, tc.charged, bucket.maxTokens-bucket.tokens)
 	}
 	require.Equal(t, 128, store.readBlockByRootCalls)
 }
@@ -141,7 +142,7 @@ func TestBeaconBlocksByRootReturnsWriteError(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -163,7 +164,7 @@ func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	req := solid.NewHashList(6)
 	req.Append(common.Hash{0xff})
