@@ -112,9 +112,6 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
 	blobBackfilled.Store(false)
-	if !blocks {
-		downloaderClient = nil
-	}
 	return &Antiquary{
 		mainDB:          mainDB,
 		blobStorage:     blobStorage,
@@ -157,7 +154,7 @@ func (s *Antiquary) Loop() error {
 		}
 		return nil
 	}
-	if s.downloader != nil {
+	if s.blocks && s.downloader != nil {
 		reCheckTicker := time.NewTicker(3 * time.Second)
 		defer reCheckTicker.Stop()
 
@@ -614,13 +611,13 @@ func (s *Antiquary) mergeBlocks() error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	var onMerge func([]string) error
+	onMerge := func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
 	var onDelete func(context.Context, []string) error
 	if s.downloader != nil {
-		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		if s.blocks {
+			onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		}
 		onDelete = s.downloader.Delete
-	} else {
-		onMerge = func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
 	}
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err

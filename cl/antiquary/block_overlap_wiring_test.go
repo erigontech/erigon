@@ -96,12 +96,10 @@ func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 	require.NoFileExists(t, subIdx)
 }
 
-func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
-	const tier = snaptype.Erigon2MergeLimit
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
+func writeBlobSegments(t *testing.T, dirs datadir.Dirs, to uint64, logger log.Logger) []string {
+	t.Helper()
 	var blobSegs []string
-	for from := uint64(0); from < tier; from += snaptype.CaplinMergeLimit {
+	for from := uint64(0); from < to; from += snaptype.CaplinMergeLimit {
 		f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+snaptype.CaplinMergeLimit))
 		require.True(t, ok)
 		c, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
@@ -112,6 +110,27 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, logger))
 		blobSegs = append(blobSegs, f.Path)
 	}
+	return blobSegs
+}
+
+func TestPrunedNodeTellsDownloaderWhenItRetiresBlobSnapshots(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	d := &recordingDownloader{}
+	a := newFreezeLoop(t, datadir.New(t.TempDir()), nil, d, false, false)
+	blobs := writeBlobSegments(t, a.dirs, 2*limit, a.logger)
+	require.NoError(t, a.sn.OpenFolder())
+
+	require.NoError(t, a.RetireBlobSnapshotsBelow(limit))
+	require.NoFileExists(t, blobs[0])
+	require.FileExists(t, blobs[1])
+	require.ElementsMatch(t, append(snaptype.BlobSidecars.IdxFileNames(0, limit), filepath.Base(blobs[0])), d.deletedNames())
+}
+
+func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
+	const tier = snaptype.Erigon2MergeLimit
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+	blobSegs := writeBlobSegments(t, dirs, tier, logger)
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -256,7 +275,7 @@ func TestMergeBlocksRollsBackAMergeItCouldNotSeed(t *testing.T) {
 
 func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
-	a, _ := antiquaryWithBlockSegments(t, 0, tier)
+	a, d := antiquaryWithBlockSegments(t, 0, tier)
 	a.blocks = false
 
 	require.NoError(t, a.mergeBlocks())
@@ -265,6 +284,8 @@ func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
 	require.NoError(t, a.mergeBlocks())
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
+	require.ElementsMatch(t, blockSegmentFiles(0, tier), d.deletedNames())
+	require.Empty(t, d.seededNames())
 }
 
 func TestMergeBlocksNeedsSnapgen(t *testing.T) {
@@ -1471,13 +1492,11 @@ func testFreezeRange(t *testing.T, check func(*testing.T, *Antiquary, *recording
 	}
 }
 
-func TestPrunedLoopMarksFirstFreezeWithoutDownloader(t *testing.T) {
+func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 	testFreezeRange(t, func(t *testing.T, a *Antiquary, d *recordingDownloader, from, to uint64) {
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")
 		before := localRangeBodies(t, a)
-		if a.downloader != nil {
-			t.Errorf("NewAntiquary retained downloader %T with blocks=false", a.downloader)
-		}
+		require.Same(t, d, a.downloader)
 		var atDump, atCompress bool
 		a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 			switch r.Msg {
