@@ -152,17 +152,11 @@ func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 }
 
 func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
-	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, server.Close()) })
-	client, err := libp2p.New(libp2p.NoListenAddrs)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	server, client := connectedHosts(t)
 	c := &ConsensusHandlers{ctx: t.Context(), host: server, rateLimiter: newPeerRateLimiter()}
 	server.SetStreamHandler(protocol.ID(communication.PingProtocolV1), c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
 		return ErrResourceUnavailable
 	}))
-	require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
 	stream, err := client.NewStream(t.Context(), server.ID(), protocol.ID(communication.PingProtocolV1))
 	require.NoError(t, err)
 	require.NoError(t, stream.CloseWrite())
