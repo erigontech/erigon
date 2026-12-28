@@ -4075,6 +4075,13 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 			wantErr: "fulu beacon body contains signed_execution_payload_bid",
 		},
 		{
+			name:    "Gloas block as Fulu without signed_block",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion),
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
+		},
+		{
 			name:    "Fulu block as Gloas",
 			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion),
 			header:  clparams.GloasVersion,
@@ -4094,6 +4101,20 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 			header:  clparams.FuluVersion,
 			publish: h.postBeaconBlocks,
 			wantErr: "fulu beacon body contains execution_payload_header",
+		},
+		{
+			name:    "blinded Fulu block as full without signed_block",
+			block:   cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.FuluVersion),
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
+		},
+		{
+			name:    "null signed_block",
+			block:   map[string]any{"signed_block": nil},
+			header:  clparams.DenebVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
 		},
 		{
 			name:    "full Fulu block as blinded",

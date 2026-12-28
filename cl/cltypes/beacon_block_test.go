@@ -944,7 +944,7 @@ func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
 	}
 	var kinds []bodyKind
 	allFields := map[string]json.RawMessage{}
-	for version := clparams.Phase0Version; version <= clparams.HezeVersion; version++ {
+	for version := clparams.Phase0Version; version <= clparams.PQVersion; version++ {
 		kinds = append(kinds, bodyKind{name: version.String() + " beacon body", newBody: func() any { return NewBeaconBody(cfg, version) }})
 		if version < clparams.GloasVersion {
 			kinds = append(kinds, bodyKind{name: version.String() + " blinded beacon body", newBody: func() any { return NewBlindedBeaconBody(cfg, version) }})
@@ -979,7 +979,7 @@ func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
 }
 
 func TestBeaconBodyJSONUnknownFields(t *testing.T) {
-	for version := clparams.Phase0Version; version <= clparams.HezeVersion; version++ {
+	for version := clparams.Phase0Version; version <= clparams.PQVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
 			err := json.Unmarshal([]byte(`{"no_such_field":1}`), NewBeaconBody(&clparams.MainnetBeaconConfig, version))
 			if version < clparams.GloasVersion {
