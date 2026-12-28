@@ -186,3 +186,28 @@ func TestVoteBeforeTheDeferredFirstGloasSlotStart(t *testing.T) {
 	message, _ := f.getLatestMessage(0)
 	require.Equal(t, LatestMessage{Slot: last - 1, Root: common.Hash{1}}, message)
 }
+
+func TestHezeVotesAtIzarFork(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		t.Run(map[bool]string{true: "pending", false: "late"}[pending], func(t *testing.T) {
+			f := newPendingVotesTestStore(true)
+			f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 3
+			f.beaconCfg.InitializeForkSchedule()
+			first := f.beaconCfg.IzarForkEpoch * f.beaconCfg.SlotsPerEpoch
+			f.setTimeWithSlotStartsRun((first - 1) * f.beaconCfg.SecondsPerSlot * 1000)
+			if !pending {
+				f.tickToSlot(first)
+			}
+			f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+				Slot: first - 1, BeaconBlockRoot: common.Hash{1}, Target: solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch - 1},
+			}}, []uint64{0})
+			if pending {
+				require.Contains(t, f.pendingVotes, first-1)
+				f.tickToSlot(first)
+			}
+			require.Empty(t, f.pendingVotes)
+			message, has := f.getLatestMessage(0)
+			require.False(t, has, "counted Heze vote at Izar: %+v", message)
+		})
+	}
+}
