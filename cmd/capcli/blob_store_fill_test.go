@@ -989,7 +989,7 @@ func TestBlobArchiveStoreFillRefusesSlotsBelowTheFrozenFrontier(t *testing.T) {
 		Endpoints:    []string{url},
 	}
 	err := cmd.Run(t.Context())
-	require.ErrorContains(t, err, "served from blob segments")
+	require.ErrorContains(t, err, "covered by blob segments")
 	n := 0
 	requests.Range(func(any, any) bool { n++; return true })
 	require.Zero(t, n)

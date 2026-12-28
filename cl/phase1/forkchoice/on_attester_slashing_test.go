@@ -60,6 +60,10 @@ func (g slashingStateGraph) ReplayState(common.Hash) (*state.CachingBeaconState,
 	return g.replay(), nil
 }
 
+func (g slashingStateGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return nil, false
+}
+
 func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
 	store := &ForkChoiceStore{
 		beaconCfg:         s.BeaconConfig(),
