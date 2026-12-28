@@ -505,13 +505,12 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	blobs := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
 	blobs.Append(&cltypes.BlobIdentifier{BlockRoot: f.roots[0]})
-	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
 	columnRoots := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](1)
-	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: columns})
+	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: f.columns})
 	for _, tc := range append(f.cases(),
 		slowLinkCase{"blobs by range", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
 		slowLinkCase{"blobs by root", communication.BlobSidecarByRootProtocolV1, blobs},
-		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: f.columns}},
 		slowLinkCase{"columns by root", communication.DataColumnSidecarsByRootProtocolV1, columnRoots},
 	) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -534,13 +533,8 @@ func TestStartDBRequestRefusesAStreamWithoutTheWrapper(t *testing.T) {
 }
 
 func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
-	const future = 5000
 	f := newSlowLinkFixture(t)
-	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
-	for _, tc := range []slowLinkCase{
-		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}},
-		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}},
-	} {
+	for _, tc := range f.rangeCases(5000) {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := f.serveWithoutFreeSlot(t, tc)
 
@@ -570,11 +564,7 @@ func TestEnvelopeRangePrunedDuringTheSlotWaitIsUnavailable(t *testing.T) {
 func TestStreamHandlersReadTheCurrentSlotAfterTheSlotWait(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	db, cfg := f.handlers.indiciesDB, f.handlers.beaconConfig
-	columns := solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0})
-	for _, tc := range []slowLinkCase{
-		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
-		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
-	} {
+	for _, tc := range f.rangeCases(slowLinkStartSlot) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				running := f.takeAllSlots(t)
