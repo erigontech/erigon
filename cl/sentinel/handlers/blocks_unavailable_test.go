@@ -104,7 +104,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByRangeHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRangeHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 
@@ -114,7 +114,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		request.Append(common.Hash{0x42})
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, request))
 
-		require.NoError(t, handlers.beaconBlocksByRootHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRootHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 
@@ -122,7 +122,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: common.Hash{0x42}, Count: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByHeadHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByHeadHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 }

@@ -215,7 +215,7 @@ func TestRateLimitedColumnResponseDoesNotLookUpRootsAfterTheLimit(t *testing.T) 
 		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, f.handlers.beaconConfig)
 		setTokens(f.handlers.rateLimiter, f.stream, 0, 0.1)
 
-		require.NoError(t, f.handlers.dataColumnSidecarsByRootHandler(f.stream))
+		require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRootHandler))
 	})
 
 	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes())
@@ -318,7 +318,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 				c.rateLimiter = newPeerRateLimiter()
 				c.indiciesDB = db
 				full := newHandlerTestStream(t, tc.protocol, tc.request)
-				require.NoError(t, tc.handler(full))
+				require.NoError(t, runHandler(t, c, full, tc.handler))
 				require.Len(t, responseChunkEnds(t, full.response.Bytes()), tc.full)
 				stream := newExpiringTestStream(t, tc.protocol, tc.request)
 				setTokens(c.rateLimiter, stream, 0, 0.1)
@@ -326,7 +326,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 					require.Equal(t, maxRateLimitWait, time.Since(stream.start), "no read transaction may be open during the wait")
 				}}
 
-				require.NoError(t, tc.handler(stream))
+				require.NoError(t, runHandler(t, c, stream, tc.handler))
 
 				require.Equal(t, maxRateLimitWait+time.Duration(tc.cut)*stream.chunkTime, time.Since(stream.start))
 				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.cut)
