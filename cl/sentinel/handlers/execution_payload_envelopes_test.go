@@ -766,6 +766,23 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *test
 	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
 }
 
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeSlotIndex(t *testing.T) {
+	c, cfg, _, rebuilder := newRootHistoryHandler(t)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	envelope.Message.BeaconBlockRoot = common.Hash{0xff}
+	envelope.Message.BuilderIndex = 7
+	envelope.Message.Payload.SlotNumber = c.ethClock.GetCurrentSlot()
+	roots := []common.Hash{envelope.Message.BeaconBlockRoot}
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots))
+
+	c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock).RecordGossipEnvelope(envelope)
+	require.Equal(t, []uint64{7}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots), cfg))
+	require.Empty(t, rebuilder.called)
+
+	envelope.Message.Payload.SlotNumber = 0
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots), "the slot is outside the serve window")
+}
+
 func TestExecutionPayloadEnvelopesByRootDoesNotRebuildRejectedRoot(t *testing.T) {
 	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
 	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
