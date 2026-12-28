@@ -62,9 +62,9 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-// maxPayloadCacheFills covers the cache misses of almost every mainnet block (p99.9 is about 5,200), so calls that read the same
-// thousands of slots every few hundred blocks hit the state cache. A block made of cold reads
-// goes over it and stops paying for inserts of keys that are read once.
+// maxPayloadCacheFills is above the cache misses of almost every mainnet block. Some contracts read
+// the same thousands of slots every few hundred blocks, and only a payload's reads can cache them.
+// A block made of cold reads stops at the limit: its keys are read once, so most inserts are waste.
 const maxPayloadCacheFills = 8_192
 
 var ErrMissingChainSegment = errors.New("missing chain segment")
