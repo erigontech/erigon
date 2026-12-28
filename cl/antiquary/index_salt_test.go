@@ -209,20 +209,13 @@ func stateIndexBuild(t *testing.T, dirs datadir.Dirs, to uint64, merge bool) cap
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, stateSn, sn, nil, nil, log.New(), true, true, false, true, 0, nil, nil)
 	a.currentState = state.New(cfg)
+	require.NoError(t, a.currentState.SetSlot(safetyMargin+50_000+to))
 	return caplinIndexBuild{
 		idxs: filepath.Join(dirs.SnapCaplin, "*.idx"),
 		build: func() error {
 			defer stateSn.Close()
-			for end := uint64(snaptype.CaplinMergeLimit); end <= to; end += snaptype.CaplinMergeLimit {
-				if err := a.currentState.SetSlot(safetyMargin + snaptype.CaplinMergeLimit + end); err != nil {
-					return err
-				}
-				if _, err := a.dumpCaplinStateIfDue(t.Context()); err != nil {
-					return err
-				}
-			}
-			if !merge {
-				return nil
+			if _, err := a.dumpCaplinStateIfDue(t.Context()); err != nil || !merge {
+				return err
 			}
 			return a.mergeStates()
 		},
@@ -255,13 +248,13 @@ var caplinIndexBuilds = []struct {
 	}},
 	{"blob sidecar dump", blobIndexBuild},
 	{"state dump", func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
-		return stateIndexBuild(t, dirs, snaptype.CaplinMergeLimit, false)
+		return stateIndexBuild(t, dirs, 50_000, false)
 	}},
 	{"block merge", func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 		return blockIndexBuild(t, dirs, snaptype.Erigon2MergeLimit, true)
 	}},
 	{"state merge", func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
-		return stateIndexBuild(t, dirs, snaptype.Erigon2MergeLimit, true)
+		return stateIndexBuild(t, dirs, snaptype.CaplinStateMergeLimit, true)
 	}},
 }
 

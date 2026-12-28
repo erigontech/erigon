@@ -215,23 +215,6 @@ func TestDumpCaplinStateContinuesWithOtherTablesAfterRefusingARange(t *testing.T
 	}
 }
 
-func TestDumpCaplinStateStopsAtARefusedPartOfAWideRange(t *testing.T) {
-	s, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
-		if slot == 95_000 {
-			return nil, nil, nil
-		}
-		return slotRootGetter(slot)
-	})
-	output := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 10_000, 20_000)
-	require.NoError(t, os.MkdirAll(filepath.Join(output.Path+".torrent", "occupied"), 0o755))
-
-	err := s.DumpCaplinState(t.Context(), 110_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New())
-	require.NoFileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 100_000, 110_000).Path)
-	require.NoError(t, err)
-	require.NoError(t, s.OpenFolder())
-	require.Equal(t, []Range{{0, 10_000}}, s.coveredRangesForType(kv.BlockRoot))
-}
-
 func openSegmentCount(s *CaplinStateSnapshots, table, segName string) int {
 	count := 0
 	countOpen := func(sn *DirtySegment) {

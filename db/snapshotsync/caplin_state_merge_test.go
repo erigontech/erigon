@@ -120,21 +120,21 @@ func writeBlockRootWords(t *testing.T, dirs datadir.Dirs, path string, from, to 
 
 func writeShortBlockRootFile(t *testing.T, dirs datadir.Dirs) {
 	t.Helper()
-	f, _, ok := snaptype.ParseFileName(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+".seg")
+	f, _, ok := snaptype.ParseFileName(dirs.SnapCaplin, "v1.1-000000-000100-"+kv.BlockRoot+".seg")
 	require.True(t, ok)
-	writeBlockRootWords(t, dirs, f.Path, 0, 9_999)
+	writeBlockRootWords(t, dirs, f.Path, 0, 99_999)
 	require.NoError(t, simpleIdx(t.Context(), f, 0, nil, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
 func firstMergedStateFile(dirs datadir.Dirs, table string) string {
-	return filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+table+".seg")
+	return filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-"+table+".seg")
 }
 
 func openBlockRootsWithUnindexedOutput(t *testing.T, dirs datadir.Dirs, firstSlot uint64) *CaplinStateSnapshots {
 	t.Helper()
-	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 50_000).Path, 0, 50_000)
-	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 50_000, 100_000)
-	writeBlockRootWords(t, dirs, firstMergedStateFile(dirs, kv.BlockRoot), firstSlot, 100_000)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 500_000).Path, 0, 500_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 500_000, 500_000, 1_000_000)
+	writeBlockRootWords(t, dirs, firstMergedStateFile(dirs, kv.BlockRoot), firstSlot, 1_000_000)
 	noRow := func(uint64) ([]byte, []byte, error) { return nil, nil, nil }
 	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: noRow}}
 	return openTestCaplinStateSnapshotsWithTypes(t, dirs, types, log.New())
@@ -151,7 +151,7 @@ func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := newMergeTestDirs(t)
 			s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
-			dumpAndReopen(t, s, dirs, 100_000, 10_000)
+			dumpAndReopen(t, s, dirs, 1_000_000, 100_000)
 			require.NoError(t, s.RemoveOverlaps(nil))
 			short, ok := FindOpenSegment(s.dirty[snaptype.BlockRoot.Enum()], filepath.Base(firstMergedStateFile(dirs, kv.BlockRoot)))
 			require.True(t, ok)
@@ -168,7 +168,7 @@ func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
 			}
 			require.NoError(t, s.OpenFolder())
 			require.NoError(t, s.RemoveOverlaps(nil))
-			require.Equal(t, []Range{{0, 100_000}}, s.visibleRangesForType(kv.BlockRoot))
+			require.Equal(t, []Range{{0, 1_000_000}}, s.visibleRangesForType(kv.BlockRoot))
 			requireStateRows(t, s, kv.BlockRoot, 0, 1, 1)
 		})
 	}
@@ -177,7 +177,7 @@ func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
 func TestMergeCaplinStateKeepsShortOutputWhenDeleteFails(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
-	dumpAndReopen(t, s, dirs, 100_000, 10_000)
+	dumpAndReopen(t, s, dirs, 1_000_000, 100_000)
 	output := firstMergedStateFile(dirs, kv.BlockRoot)
 	before, err := os.ReadFile(output)
 	require.NoError(t, err)
@@ -200,7 +200,7 @@ func TestMergeCaplinStateKeepsShortOutputWhenDeleteFails(t *testing.T) {
 
 func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 200_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 500_000, 1_000_000, 2_000_000)
 	s := openBlockRootsWithUnindexedOutput(t, dirs, 0)
 	wide := firstMergedStateFile(dirs, kv.BlockRoot)
 	builds := 0
@@ -211,7 +211,7 @@ func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
 		}
 		return simpleIdx(ctx, info, salt, cfg, tmpDir, p, lvl, logger)
 	}))
-	dumpAndReopen(t, s, dirs, 200_000, 10_000)
+	dumpAndReopen(t, s, dirs, 2_000_000, 100_000)
 	require.NoError(t, s.RemoveOverlaps(nil))
 	require.Equal(t, 1, builds)
 	require.FileExists(t, wide)
@@ -220,7 +220,7 @@ func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
 	assert.FileExists(t, wide)
 	assert.Equal(t, 1, builds)
 	require.NoError(t, err)
-	require.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}, {100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+	require.Equal(t, []Range{{0, 500_000}, {500_000, 1_000_000}, {1_000_000, 2_000_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 
 func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
@@ -230,13 +230,13 @@ func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
 	require.NoError(t, s.RemoveOverlaps(nil))
 
 	assert.FileExists(t, firstMergedStateFile(dirs, kv.BlockRoot))
-	assert.NoFileExists(t, filepath.Join(dirs.SnapCaplin, snaptype.BlockRoot.IdxFileNames(0, 100_000)[0]))
-	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 50_000).Path)
-	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 50_000, 100_000).Path)
+	assert.NoFileExists(t, filepath.Join(dirs.SnapCaplin, snaptype.BlockRoot.IdxFileNames(0, 1_000_000)[0]))
+	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 500_000).Path)
+	assert.FileExists(t, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 500_000, 1_000_000).Path)
 	_, want, err := slotRootGetter(0)
 	require.NoError(t, err)
 	for _, sn := range []*CaplinStateSnapshots{s, openTestCaplinStateSnapshots(t, dirs, kv.BlockRoot, log.New())} {
-		assert.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}}, sn.visibleRangesForType(kv.BlockRoot))
+		assert.Equal(t, []Range{{0, 500_000}, {500_000, 1_000_000}}, sn.visibleRangesForType(kv.BlockRoot))
 		got, err := sn.Get(kv.BlockRoot, 0)
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
@@ -245,11 +245,11 @@ func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
 
 func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 50_000)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 50_000, 100_000)
-	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 500_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 500_000, 1_000_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
-	require.EqualValues(t, 100_000, s.ContiguousCoverageEnd(kv.BlockRoot))
+	require.EqualValues(t, 1_000_000, s.ContiguousCoverageEnd(kv.BlockRoot))
 
 	for range 3 {
 		require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
@@ -257,13 +257,13 @@ func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 
 	direct := newMergeTestDirs(t)
 	for table := range mergeTestGetters {
-		require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(table), table)
-		require.EqualValues(t, 100_000, s.ContiguousCoverageEnd(table), table)
+		require.Equal(t, []Range{{from: 0, to: 1_000_000}}, s.visibleRangesForType(table), table)
+		require.EqualValues(t, 1_000_000, s.ContiguousCoverageEnd(table), table)
 		require.Len(t, stateFiles(t, dirs, table), 2, table)
-		requireStateRows(t, s, table, 0, 100_000, 1)
+		requireStateRows(t, s, table, 0, 1_000_000, 1)
 
-		writeStateRanges(t, direct, table, 100_000, 0, 100_000)
-		name := "v1.1-000000-000100-" + table + ".seg"
+		writeStateRanges(t, direct, table, 1_000_000, 0, 1_000_000)
+		name := "v1.1-000000-001000-" + table + ".seg"
 		want, err := os.ReadFile(filepath.Join(direct.SnapCaplin, name))
 		require.NoError(t, err)
 		got, err := os.ReadFile(filepath.Join(dirs.SnapCaplin, name))
@@ -287,14 +287,30 @@ func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 
 func TestMergeCaplinStateMergesTheOddPublishedFile(t *testing.T) {
 	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 15_000_000, 15_800_000)
 	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 15_800_000, 15_850_000)
 	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 15_850_000, 15_900_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 15_900_000, 16_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
 
-	require.Equal(t, []Range{{from: 15_800_000, to: 15_900_000}}, s.visibleRangesForType(kv.BlockRoot))
-	requireStateRows(t, s, kv.BlockRoot, 15_800_000, 15_900_000, 1)
+	require.Equal(t, []Range{{from: 15_000_000, to: 16_000_000}}, s.visibleRangesForType(kv.BlockRoot))
+	requireStateRows(t, s, kv.BlockRoot, 15_000_000, 16_000_000, 1)
+}
+
+func TestMergeCaplinStateMergesTwentyFiftyThousandSlotFiles(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 1_000_000)
+	s := openMergeTestSnapshots(t, dirs)
+	require.Len(t, s.visibleRangesForType(kv.BlockRoot), 20)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+
+	require.Equal(t, []Range{{0, 1_000_000}}, s.visibleRangesForType(kv.BlockRoot))
+	require.Len(t, stateFiles(t, dirs, kv.BlockRoot), 2)
+	requireStateRows(t, s, kv.BlockRoot, 0, 1_000_000, 50_000)
+	requireStateRows(t, s, kv.BlockRoot, 999_999, 1_000_000, 1)
 }
 
 func TestMergeCaplinStateBuildsTheFinalTier(t *testing.T) {
@@ -318,13 +334,13 @@ func TestMergeCaplinStateBuildsTheFinalTier(t *testing.T) {
 func TestMergeCaplinStateRefusesAShortInput(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	writeShortBlockRootFile(t, dirs)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 10_000, 100_000)
-	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 100_000, 1_000_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	before := stateFiles(t, dirs, kv.BlockRoot)
 
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
-	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BalancesDump), "the next table still merges")
+	require.Equal(t, []Range{{from: 0, to: 1_000_000}}, s.visibleRangesForType(kv.BalancesDump), "the next table still merges")
 
 	records := make(chan *log.Record, 10_000)
 	s.logger.SetHandler(log.ChannelHandler(records))
@@ -337,13 +353,13 @@ func TestMergeCaplinStateRefusesAShortInput(t *testing.T) {
 		}
 	}
 	require.Len(t, reported, 1)
-	require.Contains(t, reported[0], "v1.1-000000-000010-"+kv.BlockRoot+".seg holds 9999 words, want 10000")
+	require.Contains(t, reported[0], "v1.1-000000-000100-"+kv.BlockRoot+".seg holds 99999 words, want 100000")
 }
 
 func TestMergeCaplinStateLeavesFilesAroundAGap(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 50_000)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 60_000, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 500_000, 0, 500_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 600_000, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	before := stateFiles(t, dirs, kv.BlockRoot)
 
@@ -352,37 +368,37 @@ func TestMergeCaplinStateLeavesFilesAroundAGap(t *testing.T) {
 	require.Equal(t, before, stateFiles(t, dirs, kv.BlockRoot))
 }
 
-func TestMergeCaplinStateMergesASmallerRangeBeforeAGap(t *testing.T) {
+func TestMergeCaplinStateKeepsSmallerRangesBeforeAGap(t *testing.T) {
 	for _, span := range []uint64{10_000, 100_000} {
 		t.Run(fmt.Sprintf("target=%d", 10*span), func(t *testing.T) {
 			dirs := newMergeTestDirs(t)
 			writeStateRanges(t, dirs, kv.BlockRoot, span, span, 5*span)
 			writeStateRanges(t, dirs, kv.BlockRoot, span, 6*span, 10*span)
-			kept := stateFiles(t, dirs, kv.BlockRoot)
 			writeStateRanges(t, dirs, kv.BlockRoot, span/10, 0, span)
+			kept := stateFiles(t, dirs, kv.BlockRoot)
 			s := openMergeTestSnapshots(t, dirs)
+			before := s.visibleRangesForType(kv.BlockRoot)
 
 			require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+			require.Equal(t, kept, stateFiles(t, dirs, kv.BlockRoot))
+
+			merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, log.New())
+			require.NoError(t, merger.Merge(t.Context(), s.BaseRoSnapshots, []snaptype.Type{snaptype.BlockRoot}, []Range{{0, 10 * span}}, s.Dir(), true, nil, nil))
 			require.NoError(t, s.OpenFolder())
-			view := s.View()
-			defer view.Close()
-			merged, ok := view.VisibleSegment(0, kv.BlockRoot)
-			require.True(t, ok)
-			require.Equal(t, NewRange(0, span), merged.Range)
-			require.EqualValues(t, span, merged.Src().Count())
+			require.Equal(t, before, s.visibleRangesForType(kv.BlockRoot))
+			require.Equal(t, kept, stateFiles(t, dirs, kv.BlockRoot))
 			requireStateRows(t, s, kv.BlockRoot, 0, span, 2)
-			require.ElementsMatch(t, append(kept, merged.Src().FilePath(), merged.Src().Index().FilePath()), stateFiles(t, dirs, kv.BlockRoot))
 		})
 	}
 }
 
 func TestMergeCaplinStateDownloaderNamesAndFailedSeed(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	before := stateFiles(t, dirs, kv.BlockRoot)
 	inputKeys := stateDownloaderKeys(t, dirs, kv.BlockRoot)
-	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+kv.BlockRoot+".seg")
+	output := firstMergedStateFile(dirs, kv.BlockRoot)
 	outputKey := "caplin/" + filepath.Base(output)
 
 	var seeded, deleted []string
@@ -407,14 +423,14 @@ func TestMergeCaplinStateDownloaderNamesAndFailedSeed(t *testing.T) {
 
 	require.Equal(t, []string{output}, seeded)
 	require.ElementsMatch(t, append(inputKeys, outputKey), deleted)
-	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BlockRoot))
+	require.Equal(t, []Range{{from: 0, to: 1_000_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 
 func TestMergeCaplinStateKeepsInputsForAPinnedView(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
-	input := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+".seg")
+	input := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+kv.BlockRoot+".seg")
 	view := s.View()
 	defer view.Close()
 
@@ -422,7 +438,7 @@ func TestMergeCaplinStateKeepsInputsForAPinnedView(t *testing.T) {
 
 	segment, ok := view.VisibleSegment(5_000, kv.BlockRoot)
 	require.True(t, ok)
-	require.Equal(t, Range{from: 0, to: 10_000}, segment.Range)
+	require.Equal(t, Range{from: 0, to: 100_000}, segment.Range)
 	root, err := segment.Get(5_000)
 	require.NoError(t, err)
 	_, want, err := slotRootGetter(5_000)
@@ -436,11 +452,11 @@ func TestMergeCaplinStateKeepsInputsForAPinnedView(t *testing.T) {
 
 func TestMergeCaplinStateInputsLeftByACrashAreRemoved(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_000_000)
 	inputKeys := stateDownloaderKeys(t, dirs, kv.BlockRoot)
-	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 1_000_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
-	requireStateRows(t, s, kv.BlockRoot, 0, 100_000, 1)
+	requireStateRows(t, s, kv.BlockRoot, 0, 1_000_000, 1)
 
 	var deleted []string
 	require.NoError(t, s.RemoveOverlaps(func(names []string) error {
@@ -450,7 +466,7 @@ func TestMergeCaplinStateInputsLeftByACrashAreRemoved(t *testing.T) {
 
 	require.ElementsMatch(t, inputKeys, deleted)
 	require.Len(t, stateFiles(t, dirs, kv.BlockRoot), 2)
-	requireStateRows(t, s, kv.BlockRoot, 0, 100_000, 1)
+	requireStateRows(t, s, kv.BlockRoot, 0, 1_000_000, 1)
 }
 
 func TestMergeCaplinStateReportsACoveredFileItDidNotMerge(t *testing.T) {
@@ -476,8 +492,8 @@ func TestMergeCaplinStateReportsACoveredFileItDidNotMerge(t *testing.T) {
 
 func TestMergeCaplinStateMakesOneAttemptPerCall(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
-	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_000_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	rootOutput, dumpOutput := firstMergedStateFile(dirs, kv.BlockRoot), firstMergedStateFile(dirs, kv.BalancesDump)
 	var seeded []string
@@ -499,8 +515,8 @@ func TestMergeCaplinStateMakesOneAttemptPerCall(t *testing.T) {
 
 func TestMergeCaplinStateReportsAFailedTableAndMovesOn(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
-	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_000_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 100_000, 0, 1_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	seedErr := errors.New("cannot seed this table")
 	onMerge := func(names []string) error {
@@ -512,13 +528,13 @@ func TestMergeCaplinStateReportsAFailedTableAndMovesOn(t *testing.T) {
 
 	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
 	require.NoError(t, s.MergeCaplinState(t.Context(), onMerge, nil))
-	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BalancesDump))
+	require.Equal(t, []Range{{from: 0, to: 1_000_000}}, s.visibleRangesForType(kv.BalancesDump))
 	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
 }
 
 func TestMergeCaplinStateTakesTheRangesAfterAFailedRange(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 300_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 3_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 	seedErr := errors.New("cannot seed this range")
 	var built []string
@@ -536,7 +552,7 @@ func TestMergeCaplinStateTakesTheRangesAfterAFailedRange(t *testing.T) {
 	}
 
 	name := func(bounds string) string { return "v1.1-" + bounds + "-" + kv.BlockRoot + ".seg" }
-	require.Equal(t, []string{name("000000-000100"), name("000100-000200"), name("000200-000300"), name("000000-000100")}, built)
+	require.Equal(t, []string{name("000000-001000"), name("001000-002000"), name("002000-003000"), name("000000-001000")}, built)
 	require.ErrorIs(t, errs[0], seedErr)
 	require.NoError(t, errs[1])
 	require.NoError(t, errs[2])
@@ -546,12 +562,12 @@ func TestMergeCaplinStateTakesTheRangesAfterAFailedRange(t *testing.T) {
 func TestMergeCaplinStateTakesTheFirstRangeThatPasses(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	writeShortBlockRootFile(t, dirs)
-	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 10_000, 200_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 100_000, 2_000_000)
 	s := openMergeTestSnapshots(t, dirs)
 
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
 
 	ranges := s.visibleRangesForType(kv.BlockRoot)
 	require.Len(t, ranges, 11)
-	require.Equal(t, Range{from: 100_000, to: 200_000}, ranges[10])
+	require.Equal(t, Range{from: 1_000_000, to: 2_000_000}, ranges[10])
 }

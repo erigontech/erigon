@@ -267,7 +267,12 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 			}
 		}
 	}()
+	base := v.s.baseSegType
+	state := base.Enum() >= snaptype.MinCaplinStateEnum && base.Enum() < snaptype.MaxCaplinEnum
 	for _, r := range mergeRanges {
+		if state && (r.From()%snaptype.CaplinStateMergeLimit != 0 || r.To()-r.From() != snaptype.CaplinStateMergeLimit) {
+			continue
+		}
 		ok := true
 		for i, t := range snapTypes {
 			if !v.s.TryAcquireRange(t.Enum(), r.From(), r.To()) {
@@ -306,7 +311,6 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 		in = make(map[snaptype.Enum][]*DirtySegment)
 		out := make(map[snaptype.Enum][]*DirtySegment)
 		toMerge := m.filesByRange(v, snapTypes, r.From(), r.To())
-		base := v.s.baseSegType
 		hasBase := slices.ContainsFunc(snapTypes, func(t snaptype.Type) bool { return t.Enum() == base.Enum() })
 		if hasBase && len(toMerge[base.Enum()]) == 0 {
 			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())

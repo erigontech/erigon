@@ -702,7 +702,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if !s.snapgen || s.stateSn == nil {
 		return 0, nil
 	}
-	const blocksPerStatefulFile uint64 = snaptype.CaplinMergeLimit
+	blocksPerStatefulFile := uint64(snaptype.CaplinMergeLimit * 5)
 	from := s.stateSn.BlocksAvailable() + 1
 	if from+blocksPerStatefulFile+safetyMargin > s.currentState.Slot() {
 		return 0, nil

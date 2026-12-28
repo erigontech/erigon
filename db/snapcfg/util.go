@@ -579,7 +579,7 @@ func MergeLimitFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) uint6
 
 var (
 	oldMergeSteps         = append([]uint64{snaptype.Erigon2OldMergeLimit}, snaptype.MergeSteps...)
-	caplinStateMergeSteps = append([]uint64{snaptype.CaplinStateMergeLimit}, snaptype.MergeSteps...)
+	caplinStateMergeSteps = []uint64{snaptype.CaplinStateMergeLimit}
 )
 
 func MergeStepsFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) []uint64 {

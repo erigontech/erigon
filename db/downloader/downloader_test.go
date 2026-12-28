@@ -216,9 +216,13 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 				require.NoError(t, s.DumpCaplinStateWithDelete(ctx, to, step, 0, dirs, 1, log.LvlDebug, log.New(), client.Delete))
 				require.NoError(t, s.OpenFolder())
 			}
-			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 10_000)
+			width := uint64(10_000)
+			if op == "merge" {
+				width = 1_000_000
+			}
+			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, width)
 			name := "caplin/" + f.Name()
-			dump(10_000, 10_000)
+			dump(width, width)
 			require.NoError(t, client.Seed(ctx, []string{f.Path}))
 			require.NoError(t, s.OpenList(nil, false))
 			require.NoError(t, dir.RemoveFile(f.Path))
@@ -228,8 +232,7 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 
 			root[0] = 1
 			if op == "merge" {
-				dump(5_000, 5_000)
-				dump(10_000, 5_000)
+				dump(width, 100_000)
 				require.NoError(t, s.MergeCaplinState(ctx, func(paths []string) error {
 					return client.Seed(ctx, paths)
 				}, client.Delete))

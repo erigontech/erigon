@@ -680,12 +680,6 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 		for _, gap := range missingRanges(coverage[name], toSlot) {
 			for from := gap.from; from < gap.to; {
 				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
-				for _, step := range snaptype.MergeSteps {
-					if step%blocksPerFile == 0 && from%step == 0 && from+step <= gap.to {
-						end = from + step
-						break
-					}
-				}
 				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
 				from = end
 			}
@@ -768,14 +762,6 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 				continue
 			}
 			if errors.Is(err, errIncompleteStateRange) {
-				if job.to-job.from > blocksPerFile {
-					parts := make([]caplinStateDumpJob, 0, (job.to-job.from)/blocksPerFile)
-					for from := job.from; from < job.to; from += blocksPerFile {
-						parts = append(parts, caplinStateDumpJob{name: job.name, from: from, to: from + blocksPerFile})
-					}
-					jobs = slices.Insert(jobs, i+1, parts...)
-					continue
-				}
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
