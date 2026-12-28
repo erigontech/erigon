@@ -79,6 +79,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithAppSpecificRpcInspector(newEnvelopeInspector(forkDigests)),
 		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil
