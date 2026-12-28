@@ -511,10 +511,10 @@ func (r domainRecorder) PrefetchLatest(_ context.Context, domain kv.Domain, keys
 	return 0, nil
 }
 
-func TestPrefetchBALStateReadsTheCodeOfColdCode(t *testing.T) {
+func TestPrefetchBALCodeReadsTheCodeOfEachAccount(t *testing.T) {
 	bal := types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}}
 	rec := domainRecorder{mu: &sync.Mutex{}, keys: map[kv.Domain][][]byte{}}
-	prefetchBALState(context.Background(), prefetcherDB{p: rec}, bal, coldState{code: true})
+	prefetchBALCode(context.Background(), prefetcherDB{p: rec}, bal)
 	require.ElementsMatch(t, [][]byte{bal[0].Address[:], bal[1].Address[:]}, rec.keys[kv.CodeDomain])
 	require.Empty(t, rec.keys[kv.AccountsDomain])
 }
