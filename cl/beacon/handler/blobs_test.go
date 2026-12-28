@@ -603,7 +603,7 @@ func TestBlobsOfAFuluBlockAreNotRefusedUnderAnExplicitSidecarRetention(t *testin
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	require.NotEqual(t, http.StatusBadRequest, resp.StatusCode, string(body))
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
 }
 
 // blobSidecarsEnvelope captures the full response shape for blob_sidecars.

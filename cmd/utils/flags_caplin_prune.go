@@ -195,9 +195,8 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
 	columnWindow := beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForDataColumnSidecarsRequests
-	blobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-	fromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
-	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
+	retention := cfg.CaplinConfig.Retention
+	blobs, fromSlot := retention.Sidecars.Archive, retention.Sidecars.Slot
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
 	immediate := ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	var slots uint64
@@ -206,13 +205,13 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) string {
 	}
 
 	var forms []string
-	if states && blobs && fromSlot == 0 {
+	if retention.States && blobs && fromSlot == 0 {
 		forms = []string{"--caplin.prune.mode=archive"}
 	} else {
-		if ctx.Bool(CaplinArchiveBlocksFlag.Name) || states || blobs || slots > caplinBlockWindow(beaconCfg) {
+		if retention.Blocks || slots > caplinBlockWindow(beaconCfg) {
 			forms = append(forms, "--caplin.prune.distance=keep-all")
 		}
-		if states {
+		if retention.States {
 			forms = append(forms, "--caplin.prune.states=keep-all")
 		}
 		switch {

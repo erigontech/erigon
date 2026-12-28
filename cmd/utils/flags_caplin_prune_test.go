@@ -140,6 +140,7 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 		{args: "--caplin.prune.mode=tip", want: "--caplin.prune.mode=tip is not available yet"},
 		{args: "--caplin.prune.mode=full", want: `invalid --caplin.prune.mode "full": want archive, pruned or minimal`},
 		{args: "--caplin.prune.mode=archive --caplin.prune.sidecars=131072", want: "--caplin.prune.mode=archive does not take"},
+		{args: "--caplin.prune.mode=minimal --caplin.prune.distance=keep-all", want: "--caplin.prune.mode=minimal does not take"},
 		{args: "--caplin.prune.mode=minimal --caplin.prune.states=0", want: "--caplin.prune.mode=minimal does not take"},
 		{args: "--caplin.prune.distance=1000000", want: "a block distance is not available yet"},
 		{args: "--caplin.prune.distance=all", want: `invalid --caplin.prune.distance "all": want keep-all`},
