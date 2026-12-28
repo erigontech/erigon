@@ -63,7 +63,7 @@ func (g *GossipManager) PartialColumnTopic(slot, column uint64) (string, bool) {
 }
 
 func (g *GossipManager) offerPartialColumn(topic string, digest common.Bytes4, encoded []byte) {
-	if g.partialColumns == nil || !g.subscriptions.isPartial(topic) {
+	if g.partialColumns == nil || !gossip.IsTopicDataColumnSidecar(gossip.ExtractTopicName(topic)) || !g.subscriptions.isPartial(topic) {
 		return
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)

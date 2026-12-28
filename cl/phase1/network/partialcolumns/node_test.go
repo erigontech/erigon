@@ -140,10 +140,11 @@ type caplinNode struct {
 	storage    blob_storage.DataColumnStorage
 	gossip     *gossip.GossipManager
 
-	mu      sync.Mutex
-	custody map[uint64]bool
-	full    int // full columns from peers
-	useful  []peer.ID
+	mu        sync.Mutex
+	custody   map[uint64]bool
+	published *cltypes.SignedBeaconBlock // waits for its import
+	full      int                        // full columns from peers
+	useful    []peer.ID
 }
 
 // countingTracer counts the full messages in the RPCs of peers.
@@ -204,7 +205,11 @@ func newCaplinNode(t *testing.T, network mocknet.Mocknet, clock eth_clock.Ethere
 	peerDas.EXPECT().StateReader().Return(custody).AnyTimes()
 	n.forkChoice.MockPeerDas = peerDas
 	blocks := servicesmock.NewMockBlockService(ctrl)
-	blocks.EXPECT().PublishedBlock(gomock.Any()).Return(nil, false).AnyTimes()
+	blocks.EXPECT().PublishedBlock(gomock.Any()).DoAndReturn(func(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.published, n.published != nil
+	}).AnyTimes()
 
 	networkConfig := clparams.NetworkConfigs[1]
 	n.gossip = gossip.NewGossipManager(t.Context(), manager, beacon, &networkConfig, clock, false, 0, datasize.GB, datasize.GB, false)
@@ -249,6 +254,12 @@ func (n *caplinNode) raiseCustody(columns ...uint64) {
 	}
 }
 
+func (n *caplinNode) importBlock(block *cltypes.SignedBeaconBlock, root common.Hash) {
+	n.forkChoice.Blocks[root] = block
+	n.forkChoice.Headers[root] = block.SignedBeaconBlockHeader().Header
+	n.events.State().SendBlock(&beaconevents.BlockData{Slot: block.Block.Slot, Block: root})
+}
+
 func (n *caplinNode) stored(root common.Hash) []uint64 {
 	columns, err := n.storage.GetSavedColumnIndex(n.t.Context(), testSlot, root)
 	require.NoError(n.t, err)
@@ -276,7 +287,7 @@ func TestNodesExchangeColumns(t *testing.T) {
 	beacon.ElectraForkEpoch, beacon.FuluForkEpoch, beacon.GloasForkEpoch = 0, 0, 0
 	beacon.InitializeForkSchedule()
 
-	synctest.Test(t, func(t *testing.T) {
+	exchange := func(t *testing.T, sourceImported bool) {
 		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-testSlot*beacon.SecondsPerSlot, common.Hash{}, &beacon)
 		network := mocknet.New()
 		defer func() { require.NoError(t, network.Close()) }()
@@ -297,11 +308,15 @@ func TestNodesExchangeColumns(t *testing.T) {
 		wait(time.Second)
 		require.Equal(t, uint64(testSlot), clock.GetCurrentSlot())
 
-		for _, n := range []*caplinNode{source, partial, plain} {
-			n.forkChoice.Blocks[root] = block
-			n.forkChoice.Headers[root] = block.SignedBeaconBlockHeader().Header
-			n.events.State().SendBlock(&beaconevents.BlockData{Slot: testSlot, Block: root})
+		if sourceImported {
+			source.importBlock(block, root)
+		} else {
+			source.mu.Lock()
+			source.published = block
+			source.mu.Unlock()
 		}
+		partial.importBlock(block, root)
+		plain.importBlock(block, root)
 		source.columns.PublishColumns(t.Context(), columns) // built from its own blobs
 		wait(requestDelay / 2)
 		require.Empty(t, partial.stored(root), "it waits for its execution client")
@@ -313,5 +328,11 @@ func TestNodesExchangeColumns(t *testing.T) {
 		require.Zero(t, source.full)
 		require.Equal(t, 2, plain.full)
 		require.Equal(t, []peer.ID{source.host.ID(), source.host.ID()}, partial.useful)
+	}
+	t.Run("imported block", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { exchange(t, true) })
+	})
+	t.Run("own block before its import", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { exchange(t, false) })
 	})
 }
