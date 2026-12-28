@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	btree2 "github.com/tidwall/btree"
 
@@ -190,11 +191,12 @@ type FilesItem struct {
 
 	canDelete atomic.Bool
 
-	// unusableSeen records that this file was already unusable inside
-	// covered range at the previous visibility recompute. A file whose
-	// accessor is still being built is unreadable in the same way, so one
-	// sighting says nothing.
-	unusableSeen atomic.Bool
+	// unusableSince is when this file was first seen unusable inside covered
+	// range, as UnixNano; zero once it is readable again. A file whose
+	// accessor is still being built is unreadable in the same way, and
+	// visibility is recomputed on every arrival, so counting recomputes
+	// cannot tell a download burst from a file that is stuck.
+	unusableSince atomic.Int64
 }
 
 func newFilesItem(startTxNum, endTxNum uint64) *FilesItem {
@@ -1312,6 +1314,12 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 		from, filesEnd, strings.Join(refused, "; "))
 }
 
+// unusableGrace is how long a file must stay unusable before it is named.
+// Long enough that a file arriving with its accessor still being built is
+// never reported, short enough that the soak's disk-clean assertion, which
+// re-measures six times twenty seconds apart, still sees a stuck one.
+const unusableGrace = 30 * time.Second
+
 // unusableReport names files inside the range the node already covers that it
 // cannot read and nothing wider supersedes. A file above the coverage end is
 // not reached yet and one a wider file contains is hidden on purpose; a file
@@ -1321,9 +1329,9 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 // so neither touches it. gapReport is silent here because coverage does not
 // stop.
 //
-// Reported only once a file has been unusable across two recomputes: an
-// accessor still being built is unreadable in exactly the same way, and that
-// is a moment rather than a condition.
+// Reported only once a file has been unusable for unusableGrace: an accessor
+// still being built is unreadable in exactly the same way, and that is a
+// moment rather than a condition.
 func unusableReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, visible visibleFiles) string {
 	end := contiguousEnd(visible)
 	shown := make(map[*FilesItem]struct{}, len(visible))
@@ -1331,20 +1339,24 @@ func unusableReport(files *DirtyFiles, l statecfg.Accessors, checker func(startT
 		shown[f.src] = struct{}{}
 	}
 	unusable := make([]string, 0, files.Len())
+	now := time.Now().UnixNano()
 	files.Scan(func(item *FilesItem) bool {
 		if item.endTxNum > end {
-			item.unusableSeen.Store(false)
+			item.unusableSince.Store(0)
 			return true
 		}
 		if _, ok := shown[item]; ok {
-			item.unusableSeen.Store(false)
+			item.unusableSince.Store(0)
 			return true
 		}
 		if gapRefusalFallback(item, files) == subsumedRefusal {
-			item.unusableSeen.Store(false)
+			item.unusableSince.Store(0)
 			return true
 		}
-		if !item.unusableSeen.Swap(true) {
+		if item.unusableSince.CompareAndSwap(0, now) {
+			return true
+		}
+		if now-item.unusableSince.Load() < int64(unusableGrace) {
 			return true
 		}
 		refusal := visibilityRefusal(item, l, checker)

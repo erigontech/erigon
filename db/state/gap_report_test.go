@@ -111,7 +111,10 @@ func TestUnusableReport_NamesAFileInsideCoverageThatCannotBeRead(t *testing.T) {
 	require.Empty(t, gapReport(d.dirtyFiles, d.Accessors, nil, 3*alignStepSize, visible),
 		"coverage is whole: the gap report has nothing to say, which is why this case went unseen")
 
-	// OpenFolder's own recompute was this file's first sighting.
+	// OpenFolder's own recompute was this file's first sighting; carry it
+	// back past the grace interval so the condition is settled.
+	unusableReport(d.dirtyFiles, d.Accessors, nil, visible)
+	backdateUnusableSince(d.dirtyFiles)
 	report := unusableReport(d.dirtyFiles, d.Accessors, nil, visible)
 	require.Contains(t, report, "accounts.0-2.kv", "the file the node holds and cannot use")
 	require.Contains(t, report, "btindex", "why it cannot be read")
@@ -141,10 +144,11 @@ func TestUnusableReport_SaysNothingAboutASupersededOrUnreachedFile(t *testing.T)
 	require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, at.d[kv.AccountsDomain].files))
 }
 
-// An accessor still being built is unreadable in exactly the way a stranded
-// file is, so the first sighting must say nothing and the file must drop out
-// again once it becomes readable.
-func TestUnusableReport_StaysSilentOnAFirstSighting(t *testing.T) {
+// Visibility is recomputed on every file arrival, so during a download burst
+// two recomputes land a fraction of a second apart. Two sightings that close
+// together are two moments, not the condition this report exists to name:
+// a run of arriving files produced 21 warnings in four and a half seconds.
+func TestUnusableReport_StaysSilentWhileFilesAreStillArriving(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
@@ -163,13 +167,25 @@ func TestUnusableReport_StaysSilentOnAFirstSighting(t *testing.T) {
 	defer at.Close()
 	visible := at.d[kv.AccountsDomain].files
 
-	d.dirtyFiles.Scan(func(item *FilesItem) bool {
-		item.unusableSeen.Store(false)
+	for i := range 20 {
+		require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
+			"recompute %d: an accessor may still be being built for this file", i)
+	}
+
+	// Carry the first sighting back past the grace interval; nothing else
+	// about the file has changed, so now it is a condition.
+	backdateUnusableSince(d.dirtyFiles)
+	require.Contains(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
+		"accounts.0-2.kv", "unusable for longer than a file takes to arrive is a condition")
+}
+
+// backdateUnusableSince ages every recorded first sighting past the grace
+// interval, so a test can reach the settled condition without waiting.
+func backdateUnusableSince(files *DirtyFiles) {
+	files.Scan(func(item *FilesItem) bool {
+		if since := item.unusableSince.Load(); since != 0 {
+			item.unusableSince.Store(since - int64(unusableGrace) - 1)
+		}
 		return true
 	})
-
-	require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
-		"a file seen unusable once may simply be waiting for the accessor being built for it")
-	require.Contains(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
-		"accounts.0-2.kv", "unusable across two recomputes is a condition, not a moment")
 }
