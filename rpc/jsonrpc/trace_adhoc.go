@@ -1700,7 +1700,6 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if gasBudget == 0 {
 			return nil, nil, clientLimitExceededError("the calls of the request used all of --rpc.gascap")
 		}
-		msg.ChangeGas(gasBudget, msg.Gas())
 
 		args := callParams[txIndex]
 		traceTypeTrace, traceTypeStateDiff, traceTypeVmTrace, err := parseTraceTypes(args.traceTypes)
@@ -1772,7 +1771,8 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
 
-		gasBudget -= execResult.ReceiptGasUsed
+		// The last call may overrun the budget: lowering its gas limit would report a false out of gas.
+		gasBudget -= min(gasBudget, execResult.ReceiptGasUsed)
 
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
