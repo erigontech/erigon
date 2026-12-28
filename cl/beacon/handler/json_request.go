@@ -48,13 +48,13 @@ func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) er
 	return json.Unmarshal(body, v)
 }
 
-// A body with only whitespace counts as no body.
+// A body with only JSON whitespace counts as no body.
 func readOptionalValidatorIDs(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	body, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
+	if len(bytes.Trim(body, " \t\r\n")) == 0 {
 		return nil, nil
 	}
 	var ids []string

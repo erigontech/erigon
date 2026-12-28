@@ -417,3 +417,23 @@ func TestResponseValidatorsBalancesUsesTypedFastPathAndStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "null", string(marshaledNil))
 }
+
+func TestReadOptionalValidatorIDsBlankBody(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		wantErr bool
+	}{
+		{"", false},
+		{" \t\r\n", false},
+		{"\f", true},
+		{"\v", true},
+		{"\u00a0", true},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.body), func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			ids, err := readOptionalValidatorIDs(httptest.NewRecorder(), req)
+			require.Equal(t, tc.wantErr, err != nil, err)
+			require.Empty(t, ids)
+		})
+	}
+}
