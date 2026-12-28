@@ -127,7 +127,7 @@ func (f *Fetch) waitingForConnect(r *fetchRequest, now time.Time, disconnectedOn
 			continue
 		}
 		// A repeat can predate the loss by the entire wait for retry room.
-		if gone && (now.Sub(d.at) < txFetchTimeout || now.Sub(r.at) < 2*txFetchTimeout) {
+		if gone && (now.Sub(d.since) < txFetchTimeout || now.Sub(r.at) < 2*txFetchTimeout) {
 			return true
 		}
 		if now.Sub(first) < txFetchTimeout {
@@ -143,7 +143,8 @@ type replayAnnouncement struct {
 }
 
 type disconnectedPeer struct {
-	at       time.Time
+	since    time.Time
+	lastLoss time.Time
 	inferred bool // an empty send result can precede the corresponding Disconnect
 }
 
@@ -754,7 +755,7 @@ func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) 
 	if r.replay == nil {
 		r.replay = &pendingReplay{peers: make(map[fetchPeer]time.Time)}
 	}
-	if !exists || prev.request != r.replay || prev.at.Before(d.at) {
+	if !exists || prev.request != r.replay || prev.at.Before(d.lastLoss) {
 		r.replay.peers[peer] = now
 	}
 	entries[key] = replayAnnouncement{request: r.replay, at: now}
@@ -1692,7 +1693,7 @@ func (f *Fetch) dropAlternateLocked(peer fetchPeer, inferred bool) {
 	if _, alreadyGone := f.disconnected[peer]; alreadyGone {
 		f.finishReplay(peer, false)
 	}
-	f.disconnected[peer] = disconnectedPeer{at: now, inferred: inferred}
+	f.disconnected[peer] = disconnectedPeer{since: now, lastLoss: now, inferred: inferred}
 	delete(f.connected, peer)
 	f.revokeConnection(peer, false)
 	count := f.alternatesOf[peer]
@@ -1706,9 +1707,13 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 	defer f.requestedLock.Unlock()
 	now := f.disconnectTime()
 	awaitReplay := func(peer fetchPeer) {
-		if _, known := f.disconnected[peer]; !known {
-			f.disconnected[peer] = disconnectedPeer{at: now}
+		d, known := f.disconnected[peer]
+		if !known {
+			d.since = now
 		}
+		// A new stream loss only extends the wait for hashes announced again.
+		d.lastLoss = now
+		f.disconnected[peer] = d
 	}
 	// A buffered announcement may be an idle peer's first request.
 	// Treat it as unconfirmed until the new stream reports Connect.
@@ -1771,7 +1776,7 @@ func (f *Fetch) pruneDisconnected(now time.Time) {
 		}
 	}
 	for peer, d := range f.disconnected {
-		if now.Sub(d.at) >= disconnectedPeerMemory && len(f.replays[peer]) == 0 {
+		if now.Sub(d.since) >= disconnectedPeerMemory && len(f.replays[peer]) == 0 {
 			delete(f.disconnected, peer)
 		}
 	}

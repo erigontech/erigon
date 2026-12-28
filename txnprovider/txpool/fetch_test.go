@@ -3475,6 +3475,31 @@ func TestPeerReplayAcrossRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestPeerReplayInterruptedTwice(t *testing.T) {
+	a := newAnnounceFetchTest(t)
+	from, to := [64]byte{1}, [64]byte{2}
+	fresh, silent := [32]byte{1}, [32]byte{2}
+	a.announce(t, from, fresh, silent)
+	a.announce(t, to, fresh, silent)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	a.announce(t, to, fresh, silent)
+	a.timeoutSweep()
+
+	*a.now = a.now.Add(time.Second)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	*a.now = a.now.Add(txFetchTimeout - 2*time.Second)
+	a.announce(t, to, fresh)
+	*a.now = a.now.Add(time.Second)
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Equal(t, [][64]byte{from}, a.requestedFrom)
+
+	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Equal(t, [][64]byte{from, to}, a.requestedFrom)
+	require.Equal(t, []Hashes{fresh[:]}, a.sentHashes[1:])
+	require.Zero(t, a.fetch.replayAnnouncements)
+}
+
 func TestMissingConnectDoesNotRetainRequest(t *testing.T) {
 	a := newAnnounceFetchTest(t)
 	hash := [32]byte{1}
