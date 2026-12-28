@@ -550,18 +550,38 @@ func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
 }
 
 func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
-	f, store, _ := newAnchorGateFixture(t)
-	hits := countCheckpointRequests(t, f.cfg)
-	require.NoError(t, f.graph.parentState.SetSlot(f.cfg.beaconCfg.GenesisSlot))
-	f.graph.current = store.AnchorRoot()
-	anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
-	require.NoError(t, err)
-	require.Equal(t, f.cfg.beaconCfg.GenesisSlot, anchor.Slot())
+	for _, emptySlots := range []uint64{0, 3} {
+		t.Run(fmt.Sprintf("empty slots %d", emptySlots), func(t *testing.T) {
+			f, store, _ := newAnchorGateFixture(t)
+			hits := countCheckpointRequests(t, f.cfg)
+			genesisSlot := f.cfg.beaconCfg.GenesisSlot
+			header := f.graph.parentState.LatestBlockHeader()
+			header.Slot = genesisSlot
+			f.graph.parentState.SetLatestBlockHeader(&header)
+			require.NoError(t, f.graph.parentState.SetSlot(genesisSlot+emptySlots))
+			f.graph.current = store.AnchorRoot()
+			anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
+			require.NoError(t, err)
+			require.Equal(t, genesisSlot+emptySlots, anchor.Slot())
+			require.Equal(t, genesisSlot, anchor.LatestBlockHeader().Slot)
 
-	require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
+			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
-	require.Zero(t, f.sentinel.calls)
-	require.Zero(t, hits.Load())
+			require.Zero(t, f.sentinel.calls)
+			require.Zero(t, hits.Load())
+		})
+	}
+}
+
+func TestFirstBlockWithMissingParentSkipsKnownBlock(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	known := f.childOf(f.full, f.full.Block.Slot+1, false)
+	f.graph.parents[rootOf(t, known)] = known
+	missing := f.childOf(known, known.Block.Slot+1, false)
+	orphan := f.childOf(missing, missing.Block.Slot+1, false)
+
+	require.Nil(t, firstBlockWithMissingParent(f.cfg, []*cltypes.SignedBeaconBlock{known}, nil))
+	require.Same(t, orphan, firstBlockWithMissingParent(f.cfg, []*cltypes.SignedBeaconBlock{known, orphan}, nil))
 }
 
 func TestChainTipBatchDoesNotRejectKnownBlockWithUnknownParent(t *testing.T) {
