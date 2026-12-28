@@ -167,7 +167,7 @@ func TestAwaitPendingParentPayloadRetriesUntilTheEnvelopeIsApplied(t *testing.T)
 		}
 
 		require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
-		require.Less(t, time.Since(start), 2*time.Second)
+		require.Equal(t, proposalWaitPollInterval, time.Since(start))
 		require.True(t, applied.Load())
 		require.Equal(t, 20*time.Millisecond, secondAttempt)
 		require.Equal(t, int32(2), attempts.Load())
@@ -370,12 +370,16 @@ func TestAwaitHeadStateAfterChangeGivesUpAtTheCutoff(t *testing.T) {
 // A published state that is not the fork-choice head would fail the same way: the head moved from
 // A to B to C and only B's state is published.
 func TestAwaitHeadStateAfterChangeWaitsForTheForkChoiceHeadState(t *testing.T) {
-	handler, forkchoiceStore, postState, _, _ := pendingParentWaitFixture(t, 100*time.Millisecond)
-	handler.syncedData = synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
-	require.NoError(t, handler.syncedData.OnHeadStateWithBlockRoot(postState, common.Hash{0x42}))
-	forkchoiceStore.HeadVal = common.Hash{0x43}
+	synctest.Test(t, func(t *testing.T) {
+		handler, forkchoiceStore, postState, _, _ := pendingParentWaitFixture(t, 100*time.Millisecond)
+		handler.syncedData = synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
+		require.NoError(t, handler.syncedData.OnHeadStateWithBlockRoot(postState, common.Hash{0x42}))
+		forkchoiceStore.HeadVal = common.Hash{0x43}
 
-	require.False(t, handler.awaitHeadStateAfterChange(t.Context(), postState.Slot()+1))
+		start := time.Now()
+		require.False(t, handler.awaitHeadStateAfterChange(t.Context(), postState.Slot()+1))
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+	})
 }
 
 // After the cutoff the second attempt does not start, even when the new head state is published.
