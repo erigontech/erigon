@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -45,8 +46,6 @@ import (
 )
 
 var ErrResourceUnavailable = errors.New("resource unavailable")
-
-var errTooManyRunningRequests = errors.New("too many running requests")
 
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
@@ -237,11 +236,10 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 				_ = s.Close()
 				return
 			}
-			if errors.Is(err, ErrResourceUnavailable) {
-				// write resource unavailable prefix
-				if _, err := s.Write([]byte{ResourceUnavailablePrefix}); err != nil {
-					log.Debug("failed to write resource unavailable prefix", "err", err)
-				}
+			if errors.Is(err, ErrResourceUnavailable) &&
+				ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix) == nil {
+				_ = s.Close()
+				return
 			}
 			log.Trace("[pubsubhandler] stream handler returned error", "protocol", name, "peer", s.Conn().RemotePeer().String(), "err", err)
 			_ = s.Reset()
@@ -303,14 +301,19 @@ func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit 
 }
 
 func (c *ConsensusHandlers) startDBRequest(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
-	limit, waited, err = c.consumeRateLimit(s, cost)
 	accepted, ok := s.(*acceptedStream)
-	if err != nil || !ok {
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot limit the DB requests of a %T", s)
+	}
+	limit, waited, err = c.consumeRateLimit(s, cost)
+	if err != nil {
 		return limit, waited, err
 	}
-	running, slotWait := c.rateLimiter.startRequest(c.ctx, s.Conn().RemotePeer().String(), s.Stat().Opened.Add(maxRateLimitWait))
+	peerID := s.Conn().RemotePeer().String()
+	running, slotWait := c.rateLimiter.startRequest(c.ctx, peerID, s.Stat().Opened.Add(maxRateLimitWait))
 	if running == nil {
-		return 0, waited, errTooManyRunningRequests
+		log.Debug("[pubsubhandler] too many running requests", "protocol", s.Protocol(), "peer", peerID)
+		return 0, waited, ErrResourceUnavailable
 	}
 	accepted.running = running
 	if slotWait > 0 {

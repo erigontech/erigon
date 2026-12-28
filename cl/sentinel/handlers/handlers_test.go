@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -148,4 +149,19 @@ func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	require.False(t, handlerCalled)
 	require.Equal(t, []int{0}, stream.deadlineAfterBytes, "SetDeadline must run once, before the error response is written")
 	require.NotZero(t, stream.written)
+}
+
+func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
+	server, client := connectedHosts(t)
+	c := &ConsensusHandlers{ctx: t.Context(), host: server, rateLimiter: newPeerRateLimiter()}
+	server.SetStreamHandler(protocol.ID(communication.PingProtocolV1), c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
+		return ErrResourceUnavailable
+	}))
+	stream := openPing(t, client, server)
+	defer stream.Close()
+
+	response, err := io.ReadAll(stream)
+
+	require.NoError(t, err)
+	require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), response)
 }

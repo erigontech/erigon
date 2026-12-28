@@ -108,6 +108,7 @@ type slowLinkFixture struct {
 	fc        *mock_services.ForkChoiceStorageMock
 	roots     []common.Hash
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	columns   solid.Uint64ListSSZ
 	tokens    float64
 	refill    float64
 }
@@ -145,6 +146,7 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 		fc:        fc,
 		roots:     roots,
 		envelopes: envelopes,
+		columns:   solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0}),
 	}
 }
 
@@ -174,6 +176,13 @@ func (f *slowLinkFixture) envelopeCases() []slowLinkCase {
 	return []slowLinkCase{
 		{"envelopes by range", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: slowLinkChunks}},
 		{"envelopes by root", communication.ExecutionPayloadEnvelopesByRootProtocolV1, f.requestedRoots()},
+	}
+}
+
+func (f *slowLinkFixture) rangeCases(startSlot uint64) []slowLinkCase {
+	return []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: startSlot, Count: 1, Columns: f.columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: startSlot, Count: 1}},
 	}
 }
 

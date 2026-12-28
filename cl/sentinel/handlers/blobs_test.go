@@ -72,7 +72,7 @@ func TestBlobsByRangeRequestCost(t *testing.T) {
 			stream := newHandlerTestStream(t, proto, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: tc.count})
 			bucket := admitHandlerTestRequest(t, c, stream)
 
-			require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 			require.Empty(t, stream.response.Bytes())
 			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
 		})
@@ -94,7 +94,7 @@ func TestBlobsByIdentifiersRequestCost(t *testing.T) {
 			}
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
 			bucket := admitHandlerTestRequest(t, c, stream)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			require.Empty(t, stream.response.Bytes())
 			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
 		})
@@ -107,7 +107,7 @@ func TestBlobsByRangeRejectsOverflow(t *testing.T) {
 	c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, rateLimiter: newPeerRateLimiter()}
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1,
 		&cltypes.BlobsByRangeRequest{StartSlot: math.MaxUint64 - 1, Count: 2})
-	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 	code, err := stream.response.ReadByte()
 	require.NoError(t, err)
 	require.Equal(t, byte(InvalidRequestPrefix), code)
@@ -150,7 +150,7 @@ func TestBlobsByIdentifiersSkipsDuplicatesAndUnavailable(t *testing.T) {
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 1})
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			var indices []uint64
 			for stream.response.Len() > 0 {
 				code, err := stream.response.ReadByte()
@@ -192,7 +192,7 @@ func TestBlobsByIdentifiersRequestLimit(t *testing.T) {
 						req.Append(&cltypes.BlobIdentifier{BlockRoot: common.Hash{0xff}})
 					}
 					stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-					require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+					require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 					if count > tc.limit {
 						code, err := stream.response.ReadByte()
 						require.NoError(t, err)

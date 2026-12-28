@@ -215,7 +215,7 @@ func TestRateLimitedColumnResponseDoesNotLookUpRootsAfterTheLimit(t *testing.T) 
 		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, f.handlers.beaconConfig)
 		setTokens(f.handlers.rateLimiter, f.stream, 0, 0.1)
 
-		require.NoError(t, f.handlers.dataColumnSidecarsByRootHandler(f.stream))
+		require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRootHandler))
 	})
 
 	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes())
@@ -318,7 +318,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 				c.rateLimiter = newPeerRateLimiter()
 				c.indiciesDB = db
 				full := newHandlerTestStream(t, tc.protocol, tc.request)
-				require.NoError(t, tc.handler(full))
+				require.NoError(t, runHandler(t, c, full, tc.handler))
 				require.Len(t, responseChunkEnds(t, full.response.Bytes()), tc.full)
 				stream := newExpiringTestStream(t, tc.protocol, tc.request)
 				setTokens(c.rateLimiter, stream, 0, 0.1)
@@ -326,7 +326,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 					require.Equal(t, maxRateLimitWait, time.Since(stream.start), "no read transaction may be open during the wait")
 				}}
 
-				require.NoError(t, tc.handler(stream))
+				require.NoError(t, runHandler(t, c, stream, tc.handler))
 
 				require.Equal(t, maxRateLimitWait+time.Duration(tc.cut)*stream.chunkTime, time.Since(stream.start))
 				require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.cut)
@@ -452,10 +452,14 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 					require.Equal(t, slowLinkChunks*tc.firstChunkTime, stream.ended)
 				}
 				for _, stream := range second {
-					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
+					if tc.laterChunks == 0 {
+						require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), stream.response.Bytes())
+					} else {
+						require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
+					}
 					require.Equal(t, tc.laterEnd, stream.ended)
 					require.Equal(t, tc.laterDeadline, stream.streamEnd)
-					require.Equal(t, tc.laterChunks == 0, stream.reset)
+					require.False(t, stream.reset)
 					require.True(t, stream.closed)
 				}
 				require.Len(t, responseChunkEnds(t, otherPeer.response.Bytes()), slowLinkChunks)
@@ -501,33 +505,36 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	blobs := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
 	blobs.Append(&cltypes.BlobIdentifier{BlockRoot: f.roots[0]})
-	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
 	columnRoots := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](1)
-	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: columns})
+	columnRoots.Append(&cltypes.DataColumnsByRootIdentifier{BlockRoot: f.roots[0], Columns: f.columns})
 	for _, tc := range append(f.cases(),
 		slowLinkCase{"blobs by range", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
 		slowLinkCase{"blobs by root", communication.BlobSidecarByRootProtocolV1, blobs},
-		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
+		slowLinkCase{"columns by range", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: f.columns}},
 		slowLinkCase{"columns by root", communication.DataColumnSidecarsByRootProtocolV1, columnRoots},
 	) {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := f.serveWithoutFreeSlot(t, tc)
 
 			require.Equal(t, maxRateLimitWait, stream.ended)
-			require.True(t, stream.reset)
-			require.Zero(t, stream.response.Len())
+			require.False(t, stream.reset)
+			require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), stream.response.Bytes())
 		})
 	}
 }
 
+func TestStartDBRequestRefusesAStreamWithoutTheWrapper(t *testing.T) {
+	c := &ConsensusHandlers{ctx: t.Context(), rateLimiter: newPeerRateLimiter()}
+	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, &cltypes.BeaconBlocksByRangeRequest{Count: 1, Step: 1})
+
+	_, _, err := c.startDBRequest(stream, 0)
+
+	require.ErrorContains(t, err, "cannot limit the DB requests")
+}
+
 func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
-	const future = 5000
 	f := newSlowLinkFixture(t)
-	columns := solid.NewUint64ListSSZFromSlice(int(f.handlers.beaconConfig.NumberOfColumns), []uint64{0})
-	for _, tc := range []slowLinkCase{
-		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: future, Count: 1, Columns: columns}},
-		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: future, Count: 1}},
-	} {
+	for _, tc := range f.rangeCases(5000) {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := f.serveWithoutFreeSlot(t, tc)
 
@@ -557,11 +564,7 @@ func TestEnvelopeRangePrunedDuringTheSlotWaitIsUnavailable(t *testing.T) {
 func TestStreamHandlersReadTheCurrentSlotAfterTheSlotWait(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	db, cfg := f.handlers.indiciesDB, f.handlers.beaconConfig
-	columns := solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0})
-	for _, tc := range []slowLinkCase{
-		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1, Columns: columns}},
-		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: slowLinkStartSlot, Count: 1}},
-	} {
+	for _, tc := range f.rangeCases(slowLinkStartSlot) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				running := f.takeAllSlots(t)

@@ -83,7 +83,7 @@ func TestBeaconBlocksByRootRequestLimit(t *testing.T) {
 				req.Append(root)
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
-			require.NoError(t, c.beaconBlocksByRootHandler(stream))
+			require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 			if tc.count > tc.limit {
 				code, err := stream.response.ReadByte()
 				require.NoError(t, err)
@@ -123,7 +123,7 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 		}
 		stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
 		bucket := admitHandlerTestRequest(t, c, stream)
-		require.NoError(t, c.beaconBlocksByRootHandler(stream))
+		require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 		stream.request = bytes.NewReader(stream.response.Bytes())
 		require.Len(t, readBlocksByRangeSlots(t, stream, c.ethClock), tc.responses)
 		require.Equal(t, tc.charged, bucket.maxTokens-bucket.tokens)
@@ -150,7 +150,7 @@ func TestBeaconBlocksByRootReturnsWriteError(t *testing.T) {
 	req.Append(root)
 	stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
 	stream.expired = true
-	require.ErrorIs(t, c.beaconBlocksByRootHandler(stream), os.ErrDeadlineExceeded)
+	require.ErrorIs(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler), os.ErrDeadlineExceeded)
 }
 
 func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
@@ -176,7 +176,7 @@ func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
 		req.Append(root)
 	}
 	stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
-	require.NoError(t, c.beaconBlocksByRootHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 	require.Equal(t, 3, store.readBlockByRootCalls)
 	stream.request = bytes.NewReader(stream.response.Bytes())
 	require.Equal(t, []uint64{100, 101}, readBlocksByRangeSlots(t, stream, c.ethClock))

@@ -100,10 +100,10 @@ func TestBeaconBlocksByRangeResponseBytes(t *testing.T) {
 	}
 	req := &cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: 3, Step: 1}
 	broken := &interruptedRangeStream{newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, req), cut}
-	require.ErrorIs(t, c.beaconBlocksByRangeHandler(broken), io.ErrClosedPipe)
+	require.ErrorIs(t, runHandler(t, c, broken, c.beaconBlocksByRangeHandler), io.ErrClosedPipe)
 	require.Equal(t, want.Bytes()[:cut], broken.response.Bytes())
 	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, req)
-	require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRangeHandler))
 	require.Equal(t, want.Bytes(), stream.response.Bytes())
 	stream.request = bytes.NewReader(stream.response.Bytes())
 	require.Equal(t, []uint64{start, start + 1, start + 2}, readBlocksByRangeSlots(t, stream, c.ethClock))
@@ -127,7 +127,7 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: tc.count, Step: 1})
 			bucket := admitHandlerTestRequest(t, c, stream)
-			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+			require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRangeHandler))
 			require.Empty(t, stream.response.Bytes())
 			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
 		})
@@ -464,7 +464,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
 
-			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+			require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRangeHandler))
 
 			if tc.start > forkChoice.HeadSlotVal {
 				require.Zero(t, forkChoice.AncestorCalls.Load(), "the range starts after the head")

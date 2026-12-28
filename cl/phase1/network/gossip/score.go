@@ -206,7 +206,7 @@ func (g *GossipManager) operationTopicParams(weight float64) *pubsub.TopicScoreP
 		TimeInMeshQuantum:               g.oneSlotDuration(),
 		TimeInMeshCap:                   g.inMeshCap(),
 		FirstMessageDeliveriesWeight:    2,
-		FirstMessageDeliveriesDecay:     g.scoreDecay(100 * g.oneEpochDuration()),
+		FirstMessageDeliveriesDecay:     g.scoreDecay(clparams.MaxEpochsPerTimer * g.oneEpochDuration()),
 		FirstMessageDeliveriesCap:       5,
 		MeshMessageDeliveriesWeight:     0,
 		MeshMessageDeliveriesDecay:      0,
@@ -388,7 +388,7 @@ func (g *GossipManager) oneEpochDuration() time.Duration {
 
 // the cap for `inMesh` time scoring.
 func (g *GossipManager) inMeshCap() float64 {
-	return float64((3600 * time.Second) / g.oneSlotDuration())
+	return float64((clparams.MaxSecondsPerSlot * time.Second) / g.oneSlotDuration())
 }
 
 // determines the decay rate from the provided time period till
