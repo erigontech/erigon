@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -260,6 +261,23 @@ func TestBlockAndEnvelopeResponsesStopBetweenChunksOnceTheBudgetIsSpent(t *testi
 			})
 		}
 	}
+}
+
+func TestBlockRangeOfForkChoiceStopsOnceTheBudgetIsSpent(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.handlers.beaconDB = tests.NewMockBlockReader()
+	for root, block := range f.fc.Blocks {
+		f.fc.Headers[root] = block.SignedBeaconBlockHeader().Header
+	}
+	f.fc.Ancestors[slowLinkStartSlot+slowLinkChunks-1] = forkchoice.ForkChoiceNode{Root: f.roots[slowLinkChunks-1]}
+	stream := &slowLinkStream{chunkTime: 9 * time.Second}
+
+	f.serve(t, f.blockCases()[0], stream)
+
+	require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 4)
+	require.Len(t, stream.renewals, 4)
+	require.True(t, stream.closed)
+	require.False(t, stream.reset)
 }
 
 func TestBlockAndEnvelopeResponsesAreCutAtTheHardStop(t *testing.T) {

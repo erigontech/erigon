@@ -323,24 +323,6 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 	}
 }
 
-func TestBeaconBlocksByRangeAnswersServerErrorWithoutAHead(t *testing.T) {
-	_, db := setupStore(t)
-	forkChoice := mock_services.NewForkChoiceStorageMock(t)
-	forkChoice.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
-		return forkchoice.ForkChoiceNode{}, 0, errors.New("no justified state")
-	}
-	cfg := clparams.MainnetBeaconConfig
-	c := &ConsensusHandlers{
-		ctx: t.Context(), beaconDB: tests.NewMockBlockReader(), indiciesDB: db, beaconConfig: &cfg,
-		forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
-	}
-	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
-		&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: 1, Step: 1})
-	require.NoError(t, c.beaconBlocksByRangeHandler(stream))
-	stream.request = bytes.NewReader(stream.response.Bytes())
-	requireResponseCode(t, stream, ServerErrorPrefix)
-}
-
 func slotRange(start, n uint64) []uint64 {
 	slots := make([]uint64, n)
 	for i := range slots {
@@ -385,6 +367,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		indexedFrom     uint64
 		headChainSlots  []uint64
 		headBlockSlots  []uint64
+		headErr         error
 		missingBodies   []uint64
 		start           uint64
 		count           uint64
@@ -404,6 +387,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "held blocks after the indexed ones", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115, 117}, headBlockSlots: []uint64{112, 113, 115, 117}, start: 111, count: 5, want: []uint64{112, 113, 115}},
 		{name: "a later block after the indexed ones is not held", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115}, headBlockSlots: []uint64{112, 115}, start: 111, count: 5, want: []uint64{112}},
 		{name: "the first block after the indexed ones is not held", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
+		{name: "held first block with an unknown parent", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, start: 112, count: 5, want: []uint64{112, 113}},
 		{name: "held blocks with an unknown parent", blockSlots: slots, headChainSlots: []uint64{113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
 		{name: "more held blocks than the response limit", blockSlots: slots, headChainSlots: slotRange(110, 120), headBlockSlots: slotRange(111, 119), start: 111, count: 128, want: slotRange(111, MaxRequestsBlocks)},
 		{name: "indexed block without a body that fork choice holds", blockSlots: slots, headBlockSlots: []uint64{101}, missingBodies: []uint64{101}, start: 101, count: 1, want: []uint64{101}},
@@ -443,8 +427,11 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "empty range after a last snapshot that is not indexed", frozenTo: 106, indexedFrom: 106, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
 		{name: "last snapshot ends before the parent of the first block", frozenTo: 103, indexedFrom: 106, blockSlots: slots, start: 104, count: 7, wantUnavailable: true},
 		{name: "last snapshot has more empty slots than the search limit", frozenTo: 300, indexedFrom: 300, blockSlots: []uint64{100, 310}, start: 300, count: 20, wantUnavailable: true},
+		{name: "range starts after a block of another chain above the last snapshot", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, frozenTo: 101, start: 102, count: 2, wantUnavailable: true},
+		{name: "empty slot after a block of another chain above the last snapshot", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, frozenTo: 101, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
+		{name: "no head", headErr: errors.New("no justified state"), start: 1, count: 5},
 		{name: "after a genesis head", headChainSlots: []uint64{0}, start: 1, count: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -480,6 +467,11 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 				}
 				forkChoice.HeadVal, forkChoice.HeadSlotVal = root, slot
 			}
+			if tc.headErr != nil {
+				forkChoice.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
+					return forkchoice.ForkChoiceNode{}, 0, tc.headErr
+				}
+			}
 			forkChoice.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 				require.Equal(t, forkChoice.HeadVal, root)
 				var ancestor forkchoice.ForkChoiceNode
@@ -508,6 +500,10 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 				require.Zero(t, forkChoice.AncestorCalls.Load(), "the range starts after the head")
 			}
 			stream.request = bytes.NewReader(stream.response.Bytes())
+			if tc.headErr != nil {
+				requireResponseCode(t, stream, ServerErrorPrefix)
+				return
+			}
 			if tc.wantUnavailable {
 				requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
 				return
