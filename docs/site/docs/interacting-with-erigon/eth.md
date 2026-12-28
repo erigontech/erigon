@@ -447,9 +447,10 @@ listed in `{"transactionHashes": [...]}`.
 Each subscription buffers its events. Except for `syncing`, a client that does not read
 its notifications fast enough loses the events that arrive while its buffer is full; for
 example, `newHeads` buffers 32 block headers and `newPendingTransactions` buffers 256
-groups of transactions, where a group holds the transactions that entered the pool together.
+groups of transactions, where a group holds transactions that entered the pool at about the
+same time.
 
-Notifications start only after the client has been sent the subscription ID. In a batch the
+Notifications start only after the server has answered the `eth_subscribe` request. In a batch the
 answers are sent together, so a slow call next to `eth_subscribe` delays them, and events
 can be lost in the same way. Send `eth_subscribe` outside a batch to avoid this.
 

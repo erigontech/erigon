@@ -436,9 +436,7 @@ func (c *jsonCodec) coalesce(send func()) (err error) {
 		// would re-arm the deadline mid-flush.
 		c.encMu.Lock()
 		defer c.encMu.Unlock()
-		if err = c.held.release(time.Now().Add(c.writeTimeout)); err != nil {
-			_ = c.held.Conn.Close()
-		}
+		err = c.held.release(time.Now().Add(c.writeTimeout))
 	}()
 	send()
 	return nil

@@ -20,10 +20,12 @@
 package rpc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strings"
@@ -628,8 +630,10 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 // eventsService sends count notifications to each subscriber and counts those Notify took.
 type eventsService struct {
 	count    int
+	padding  string // sent with each event
 	coalesce bool
 	notified atomic.Int64
+	ended    atomic.Bool
 }
 
 func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
@@ -640,13 +644,18 @@ func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
 	sub := notifier.CreateSubscription()
 	send := func() {
 		for i := range s.count {
-			if notifier.Notify(sub.ID, i) != nil {
+			var event any = i
+			if s.padding != "" {
+				event = s.padding
+			}
+			if notifier.Notify(sub.ID, event) != nil {
 				return
 			}
 			s.notified.Add(1)
 		}
 	}
 	go func() {
+		defer s.ended.Store(true)
 		if s.coalesce {
 			_ = CoalesceNotifications(notifier, send)
 		} else {
@@ -708,12 +717,14 @@ func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 				require.NoError(t, in.Decode(&answer))
 				answers, _, err := parseMessage(answer, 0)
 				require.NoError(t, err)
+				require.Equal(t, "1", string(answers[0].ID))
 				var id string
 				require.NoError(t, json.Unmarshal(answers[0].Result, &id))
 				require.NotEmpty(t, id)
 				for i := range count {
 					var msg jsonrpcMessage
 					require.NoError(t, in.Decode(&msg))
+					require.Empty(t, msg.ID)
 					var event subscriptionResult
 					require.NoError(t, json.Unmarshal(msg.Params, &event))
 					require.Equal(t, id, event.ID)
@@ -740,4 +751,57 @@ func TestWaitingNotificationsDoNotHoldOtherAnswers(t *testing.T) {
 		require.NoError(t, json.NewDecoder(conn).Decode(&msg))
 		require.Equal(t, "3", string(msg.ID))
 	})
+}
+
+// A client that misses a notification must not stay connected and wait for events that never come.
+func TestFailedNotificationClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		size     int
+		coalesce bool
+	}{
+		"held until the last flush": {size: 100, coalesce: true},
+		"too large to hold":         {size: heldWriteLimit, coalesce: true},
+		"sent alone":                {size: 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				service, conn := serveEvents(t, 1, test.coalesce, func(c net.Conn) Conn { return &heldConn{Conn: c} })
+				service.padding = strings.Repeat("x", test.size)
+				_, err := conn.Write([]byte(subscribeEvents))
+				require.NoError(t, err)
+				answer, err := bufio.NewReaderSize(conn, 16).ReadString('\n')
+				require.NoError(t, err)
+				require.Contains(t, answer, `"result"`)
+
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(defaultWriteTimeout+2*time.Second)))
+				time.Sleep(defaultWriteTimeout + time.Second)
+				require.True(t, service.ended.Load())
+				_, err = io.ReadAll(conn)
+				require.NoError(t, err, "the connection is still open")
+			})
+		})
+	}
+}
+
+func TestDisconnectReleasesWaitingNotifications(t *testing.T) {
+	t.Parallel()
+	for name, coalesce := range map[string]bool{"coalesced": true, "one by one": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				service, conn := serveEvents(t, 1, coalesce, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+				require.NoError(t, err)
+				synctest.Wait()
+				require.False(t, service.ended.Load())
+
+				conn.Close()
+				synctest.Wait()
+				require.True(t, service.ended.Load(), "the sender still waits for the slow call")
+				require.Zero(t, service.notified.Load())
+			})
+		})
+	}
 }

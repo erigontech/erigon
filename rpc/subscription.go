@@ -95,8 +95,8 @@ func ContextWithNotifier(ctx context.Context, n Notifier) context.Context {
 // Notifier is used by Server callbacks to send notifications.
 type Notifier interface {
 	CreateSubscription() *Subscription
-	// Notify may block until the callback that creates the subscription has returned and the client
-	// has been sent the subscription ID, so that callback must not call it.
+	// Notify may block until the callback that creates the subscription has returned and its request
+	// has been answered, so that callback must not call it.
 	Notify(id ID, data any) error
 	Closed() <-chan any
 }
@@ -104,7 +104,10 @@ type Notifier interface {
 // CoalesceNotifications runs send so the notifications it sends leave the socket together.
 func CoalesceNotifications(n Notifier, send func()) error {
 	if rn, ok := n.(*RemoteNotifier); ok {
-		<-rn.activated // while the socket is held, a wait would hold back the other answers on it too
+		// While the socket is held, a wait would hold back the other answers on it too.
+		if err := rn.waitActivated(); err != nil {
+			return err
+		}
 		if c, ok := rn.h.conn.(interface{ coalesce(func()) error }); ok {
 			return c.coalesce(send)
 		}
@@ -176,7 +179,7 @@ type RemoteNotifier struct {
 	sub          *Subscription
 	callReturned bool
 
-	activated chan struct{} // closed once the subscription ID was sent to the client
+	activated chan struct{} // closed by activate
 }
 
 func newRemoteNotifier(h *handler, namespace string) *RemoteNotifier {
@@ -201,14 +204,16 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 }
 
 // Notify sends a notification to the client with the given data as payload.
-// It waits until the client has been sent the subscription ID.
+// It waits until the subscribe request has been answered, and fails when the connection ends first.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
 	n.mu.Lock()
 	sub := n.sub
 	n.mu.Unlock()
 	sub.check(id)
 	// Wait before encoding: an event waits as the value its subscribers share, not as a copy of its own.
-	<-n.activated
+	if err := n.waitActivated(); err != nil {
+		return err
+	}
 
 	// The whole notification is encoded into one pooled stream: a result of its own would be
 	// allocated and copied once per subscriber.
@@ -260,10 +265,25 @@ func (n *RemoteNotifier) takeSubscription() *Subscription {
 	return n.sub
 }
 
-// activate is called after the subscription ID was sent to the client, and lets the
-// notifications through. The client could not match an earlier one to its subscription.
+// activate lets the notifications through. It is called once the subscribe request is done: its
+// answer was sent, could not be sent, or was not asked for. The client could not match a
+// notification that comes before the answer to its subscription.
 func (n *RemoteNotifier) activate() {
 	close(n.activated)
+}
+
+func (n *RemoteNotifier) waitActivated() error {
+	select {
+	case <-n.activated: // every notification but the first ones: cheaper than the select below
+		return nil
+	default:
+	}
+	select {
+	case <-n.activated:
+		return nil
+	case <-n.h.rootCtx.Done():
+		return errDead
+	}
 }
 
 // notificationPrefix is the part of a notification before its result, fixed for a subscription.
@@ -282,7 +302,6 @@ type Subscription struct {
 	err       chan error // closed on unsubscribe
 }
 
-// check panics unless s, the subscription of a notifier, was created with id.
 func (s *Subscription) check(id ID) {
 	if s == nil {
 		panic("can't Notify before subscription is created")

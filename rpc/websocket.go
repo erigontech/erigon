@@ -328,7 +328,7 @@ func (c *heldConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.batches == 0 {
-		return c.Conn.Write(p)
+		return c.writeOrClose(p)
 	}
 	if len(p) >= heldWriteLimit { // holding it saves no socket write, only copies it
 		if c.held != nil {
@@ -336,7 +336,7 @@ func (c *heldConn) Write(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		return c.Conn.Write(p)
+		return c.writeOrClose(p)
 	}
 	if c.held == nil {
 		c.held = pool.GetBuffer()
@@ -370,8 +370,18 @@ func (c *heldConn) release(deadline time.Time) error {
 	return c.flushLocked()
 }
 
+// writeOrClose closes the connection when a write fails: the client can have received a part of a
+// message, and would otherwise wait for messages that were never sent.
+func (c *heldConn) writeOrClose(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.Conn.Close()
+	}
+	return n, err
+}
+
 func (c *heldConn) flushLocked() error {
-	_, err := c.Conn.Write(c.held.Bytes())
+	_, err := c.writeOrClose(c.held.Bytes())
 	pool.PutBuffer(c.held)
 	c.held = nil
 	return err

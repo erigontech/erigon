@@ -87,8 +87,8 @@ func (api *DebugAPIImpl) ExecutionWitnesses(ctx context.Context, opts *WitnessSu
 			ch := api.witnessCache.subscribe()
 			return ch, func() { api.witnessCache.unsubscribe(ch) }, nil
 		},
-		func(emit func(payload any), p witnessPush) {
-			emit(WitnessNotification{
+		func(emit func(payload any) error, p witnessPush) error {
+			return emit(WitnessNotification{
 				BlockNumber: hexutil.Uint64(p.num),
 				BlockHash:   p.hash,
 				Witness:     p.result,
