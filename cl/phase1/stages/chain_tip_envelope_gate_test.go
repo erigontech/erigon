@@ -1038,11 +1038,10 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 			f.graph.parentState.SetLatestBlockHeader(&header)
 			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
 			bid.Slot = test.blockSlot
-			childBid := f.full.Block.Body.GetSignedExecutionPayloadBid().Message
-			require.Equal(t, bid.BlockHash, childBid.ParentBlockHash)
+			child, childParentHash := f.full, bid.BlockHash
 			if test.blockSlot == 0 {
-				bid.BlockHash, bid.ParentBlockHash = common.Hash{}, common.Hash{0x71}
-				childBid.ParentBlockHash = bid.ParentBlockHash
+				bid.BlockHash = common.Hash{}
+				child, childParentHash = f.empty, f.graph.parentState.GetLatestBlockHash()
 			}
 			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
 			require.NoError(t, f.graph.parentState.SetSlot(test.stateSlot))
@@ -1052,12 +1051,13 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 			require.Equal(t, test.stateSlot, anchor.Slot())
 			require.Equal(t, test.blockSlot, anchor.LatestBlockHeader().Slot)
 			require.Equal(t, test.blockSlot, anchor.GetLatestExecutionPayloadBid().Slot)
+			require.Equal(t, childParentHash, child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash)
 
 			recover := func(context.Context) error {
 				t.Error("the anchor has no envelope to recover")
 				return nil
 			}
-			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, f.full))
+			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, child))
 			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
 			require.Zero(t, f.sentinel.calls)
