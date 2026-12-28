@@ -61,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/gasprice"
+	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -134,7 +135,7 @@ type EthAPI interface {
 	EstimateGas(ctx context.Context, argsOrNil *ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Uint64, error)
 
 	// Simulation related (see ./eth_simulation.go)
-	SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error)
+	SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (SimulationResult, error)
 	SendRawTransaction(ctx context.Context, encodedTx hexutil.Bytes) (common.Hash, error)
 	SendRawTransactionSync(ctx context.Context, encodedTx hexutil.Bytes, timeoutMs *uint64) (*ethutils.RPCReceipt, error)
 	SendTransaction(_ context.Context, txObject any) (common.Hash, error)
@@ -442,6 +443,30 @@ func (api *BaseAPI) resolveCommittedBlockNumber(ctx context.Context, tx kv.Tx, b
 	// Execution progress alone is insufficient after an overlay reorg because tx
 	// still exposes state for the previously committed canonical block.
 	return 0, fmt.Errorf("block %s is not available in the committed view", blockNrOrHash.String())
+}
+
+func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
+	if api.remoteBlocks {
+		return canonicalViewReader{api._blockReader}
+	}
+	return api._blockReader
+}
+
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.TemporalTx, view txView, number uint64, hash common.Hash) error {
+	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
+		return err
+	}
+	canonicalHash, ok, err := api.viewReader().CanonicalHash(ctx, tx, number)
+	if err != nil {
+		return err
+	}
+	if !ok || canonicalHash != hash {
+		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
+	}
+	if currentTxView(tx) != view {
+		return errTxViewChanged
+	}
+	return nil
 }
 
 func (api *BaseAPI) engine() rules.EngineReader {
@@ -889,6 +914,18 @@ func historyFloorCacheKey(tx kv.TemporalTx, head uint64) (pruneFloorCacheKey, bo
 		historyFilesGeneration: generation,
 		blockFilesGeneration:   blockFilesGeneration(tx),
 	}, true
+}
+
+var errTxViewChanged = errors.New("database view changed during the request; retry it")
+
+type txView struct {
+	id, historyFilesGeneration uint64
+	hasGeneration              bool
+}
+
+func currentTxView(tx kv.TemporalTx) txView {
+	generation, ok := historyFilesGeneration(tx)
+	return txView{id: tx.ViewID(), historyFilesGeneration: generation, hasGeneration: ok}
 }
 
 func historyFilesGeneration(tx kv.TemporalTx) (uint64, bool) {
@@ -1396,6 +1433,7 @@ type APIImpl struct {
 	txPool                      txpoolproto.TxpoolClient
 	mining                      txpoolproto.MiningClient
 	gasCache                    gasprice.Cache
+	gasPriceOracle              *gaspricecfg.Config // nil: ethconfig.Defaults.GPO
 	feeHistoryCache             *gasprice.FeeHistoryCache
 	db                          kv.TemporalRoDB
 	GasCap                      uint64
@@ -1429,6 +1467,7 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 		txPool:                      txPool,
 		mining:                      mining,
 		gasCache:                    NewGasPriceCache(),
+		gasPriceOracle:              cfg.GasPriceOracle,
 		feeHistoryCache:             gasprice.NewFeeHistoryCache(),
 		GasCap:                      gascap,
 		FeeCap:                      cfg.FeeCap,

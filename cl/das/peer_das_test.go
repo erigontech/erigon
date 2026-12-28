@@ -60,6 +60,8 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
+var archiveBlobsRetention = clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}
+
 // initTestBeaconConfig installs cfg as the global config if no test has done so
 // yet. InitGlobalStaticConfig panics on a second call, so tests in this package
 // must agree on every global-only field; they may differ only in fork epochs,
@@ -398,7 +400,7 @@ func TestColumnsToStore(t *testing.T) {
 	}{
 		{name: "custody", peerDas: withCaplinConfig(clparams.CaplinConfig{}), custodyOnly: true},
 		{name: "supernode", peerDas: withCgc(cfg.NumberOfCustodyGroups)},
-		{name: "archive", peerDas: withCaplinConfig(clparams.CaplinConfig{ArchiveBlobs: true})},
+		{name: "archive", peerDas: withCaplinConfig(clparams.CaplinConfig{Retention: archiveBlobsRetention})},
 		{name: "immediate backfill", peerDas: withCaplinConfig(clparams.CaplinConfig{ImmediateBlobsBackfilling: true})},
 		{name: "no local node", peerDas: func(*testing.T) PeerDas {
 			return &peerdas{state: peerdasstate.NewPeerDasState(&cfg, &networkConfig), beaconConfig: &cfg, caplinConfig: &clparams.CaplinConfig{}}
@@ -429,7 +431,7 @@ func TestBlobRecoveryEnabled(t *testing.T) {
 	fuluScheduled := clparams.MainnetBeaconConfig
 	fuluNever := fuluScheduled
 	fuluNever.FuluForkEpoch = math.MaxUint64
-	archive := clparams.CaplinConfig{ArchiveBlobs: true}
+	archive := clparams.CaplinConfig{Retention: archiveBlobsRetention}
 	for _, tc := range []struct {
 		name         string
 		cfg          *clparams.BeaconChainConfig
@@ -891,7 +893,7 @@ func assertDownloadColumnsOverwritesBlobStorage(t *testing.T, initialSidecars fu
 	t.Cleanup(cancel)
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       notifying,
@@ -944,7 +946,7 @@ func TestDownloadColumnsAndRecoverBlobsRetriesTransientInitialRecoveryRead(t *te
 	blobStorage := &writeNotifyingBlobStorage{BlobStorage: baseBlobStorage, written: make(chan struct{})}
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1013,7 +1015,7 @@ func TestDownloadColumnsAndRecoverBlobsDoesNotRetryCanceledInitialRecoveryRead(t
 	blobStorage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1098,7 +1100,7 @@ func TestDownloadColumnsAndRecoverBlobsRetriesTransientColumnReadWithoutRemoving
 	blobStorage := &writeNotifyingBlobStorage{BlobStorage: baseBlobStorage, written: make(chan struct{})}
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             state,
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1165,7 +1167,7 @@ func TestDownloadColumnsAndRecoverBlobsRemovesMissingColumnAndReleasesOwner(t *t
 	blobStorage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1230,7 +1232,7 @@ func TestDownloadColumnsAndRecoverBlobsDoesNotRetryCanceledColumnRead(t *testing
 	blobStorage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1291,7 +1293,7 @@ func TestBlobRecoveryRetriesTransientFinalWrite(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       blobStorage,
@@ -1339,7 +1341,7 @@ func TestDownloadColumnsAndRecoverBlobsRetainsAllDelayedRootsAndAdmitsHealthyRoo
 
 	d := &peerdas{
 		beaconConfig:      &cfg,
-		caplinConfig:      &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig:      &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		state:             peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		columnStorage:     columnStorage,
 		blobStorage:       unavailable,
@@ -2570,7 +2572,7 @@ func publishedColumnIndices(sidecars []*cltypes.DataColumnSidecar) []uint64 {
 // An archive node subscribes to every column subnet, so it publishes every column that recovery reconstructs. The
 // publish runs on a context bounded in time and detached from the worker, and does not hold up the worker.
 func TestBlobRecoveryPublishesReconstructedColumnsOnSubscribedSubnets(t *testing.T) {
-	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true}})
+	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention}})
 
 	call := receiveRecoveredColumnsPublish(t, r.published)
 
@@ -2610,7 +2612,7 @@ func TestBlobRecoveryPublishesOnlyColumnsOnSubscribedSubnets(t *testing.T) {
 // still store it.
 func TestBlobRecoveryDoesNotPublishCustodyColumnsItFailedToWrite(t *testing.T) {
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument:   func(r *recoveryRun) { r.d.columnStorage = failingColumnWrites{r.d.columnStorage} },
 	})
 
@@ -2914,7 +2916,7 @@ func (s *dropCachedResultStorage) KzgCommitmentsCount(ctx context.Context, block
 func TestBlobRecoveryKeepsRecoveryInputsUntilBlobSidecarsAreWritten(t *testing.T) {
 	saved := make(chan []uint64, 1)
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			firstWrite := &failFirstBlobWriteStorage{BlobStorage: r.d.blobStorage, onFail: r.sendSavedColumns(t, saved)}
 			r.d.blobStorage = &dropCachedResultStorage{BlobStorage: firstWrite, d: r.d, root: r.root}
@@ -3028,7 +3030,7 @@ func (s *removalRecordingColumnStorage) RemoveColumnSidecars(ctx context.Context
 func TestBlobRecoveryRemovesEachNonCustodyColumnOnceAfterARetry(t *testing.T) {
 	var columns *removalRecordingColumnStorage
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			healthy := r.d.columnStorage
 			columns = &removalRecordingColumnStorage{DataColumnStorage: failingColumnWrites{healthy}}
@@ -3054,7 +3056,7 @@ func TestBlobRecoveryRemovesEachNonCustodyColumnOnceAfterARetry(t *testing.T) {
 // A failed custody column write does not keep the recovery inputs on disk once the blob sidecars are stored.
 func TestBlobRecoveryRemovesNonCustodyColumnsAfterACustodyColumnWriteFailed(t *testing.T) {
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			r.d.columnStorage = failingColumnWrites{r.d.columnStorage}
 		},
@@ -3074,7 +3076,7 @@ func TestBlobRecoveryRemovesNonCustodyColumnsStoredBeforeTheBlobWrite(t *testing
 	var late []*cltypes.DataColumnSidecar
 	var lateErr error
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			custody, err := r.d.state.GetMyCustodyColumns()
 			require.NoError(t, err)
@@ -3103,7 +3105,7 @@ func TestBlobRecoveryRemovesNonCustodyColumnsStoredBeforeTheBlobWrite(t *testing
 // Recovery inputs that enter custody before the blob sidecars are written are kept.
 func TestBlobRecoveryKeepsRecoveryInputsThatEnterCustodyBeforeTheBlobWrite(t *testing.T) {
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			r.d.blobStorage = &failFirstBlobWriteStorage{BlobStorage: r.d.blobStorage, onFail: func() {
 				r.d.state.SetCustodyGroupCount(r.d.beaconConfig.NumberOfCustodyGroups, func() uint64 { return 0 })
@@ -3445,7 +3447,7 @@ func TestBlobRecoveryKeepsStoredColumnsWhenRereadFails(t *testing.T) {
 func TestBlobRecoveryRemovesNonCustodyColumnsStoredDuringMatrixRecovery(t *testing.T) {
 	var late *lateColumns
 	r := startRecoveryWithPublisher(t, recoveryOptions{
-		caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: true},
+		caplinConfig: &clparams.CaplinConfig{Retention: archiveBlobsRetention},
 		instrument: func(r *recoveryRun) {
 			custody, err := r.d.state.GetMyCustodyColumns()
 			require.NoError(t, err)
@@ -4169,28 +4171,30 @@ func (s *dropColumnStorage) WriteColumnSidecars(ctx context.Context, blockRoot c
 func TestLazyBlobRecoveryEndsAfterOneStoreAttempt(t *testing.T) {
 	for _, silent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("silent=%t", silent), func(t *testing.T) {
-			var columns *dropColumnStorage
-			r := startRecoveryWithPublisher(t, recoveryOptions{
-				caplinConfig: &clparams.CaplinConfig{},
-				supernode:    true,
-				unscheduled:  true,
-				instrument: func(r *recoveryRun) {
-					atFuluFromGenesis(r)
-					columns = &dropColumnStorage{DataColumnStorage: r.d.columnStorage, column: r.d.beaconConfig.NumberOfColumns - 1, silent: silent}
-					r.d.columnStorage = columns
-				},
+			synctest.Test(t, func(t *testing.T) {
+				var columns *dropColumnStorage
+				r := startRecoveryWithPublisher(t, recoveryOptions{
+					caplinConfig: &clparams.CaplinConfig{},
+					supernode:    true,
+					unscheduled:  true,
+					instrument: func(r *recoveryRun) {
+						atFuluFromGenesis(r)
+						columns = &dropColumnStorage{DataColumnStorage: r.d.columnStorage, column: r.d.beaconConfig.NumberOfColumns - 1, silent: silent}
+						r.d.columnStorage = columns
+					},
+				})
+				r.scheduleWithoutMetadata(t)
+
+				requireBlobRecoveryReleased(t, r.d, r.root)
+
+				require.Never(t, func() bool { return columns.batches.Load() != 1 }, 2*blobRecoveryValidationRetryInterval+100*time.Millisecond, 10*time.Millisecond, "column batch writes by the worker")
+				saved, err := r.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, r.root)
+				require.NoError(t, err)
+				require.Len(t, saved, int(r.d.beaconConfig.NumberOfColumns)-1)
+				require.NotContains(t, saved, columns.column)
+				r.requireNoBlobSidecars(t)
+				r.requireNoCachedRecoveryResult(t)
 			})
-			r.scheduleWithoutMetadata(t)
-
-			requireBlobRecoveryReleased(t, r.d, r.root)
-
-			require.Never(t, func() bool { return columns.batches.Load() != 1 }, 2*blobRecoveryValidationRetryInterval+100*time.Millisecond, 10*time.Millisecond, "column batch writes by the worker")
-			saved, err := r.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, r.root)
-			require.NoError(t, err)
-			require.Len(t, saved, int(r.d.beaconConfig.NumberOfColumns)-1)
-			require.NotContains(t, saved, columns.column)
-			r.requireNoBlobSidecars(t)
-			r.requireNoCachedRecoveryResult(t)
 		})
 	}
 }
@@ -4263,7 +4267,7 @@ func TestRecoveryDone(t *testing.T) {
 		},
 		{name: "supernode outside lazy mode with no count row", caplinConfig: clparams.CaplinConfig{BlobPruningDisabled: true}, supernode: true},
 		{
-			name: "archive custody node with a blob file missing", caplinConfig: clparams.CaplinConfig{ArchiveBlobs: true}, want: true,
+			name: "archive custody node with a blob file missing", caplinConfig: clparams.CaplinConfig{Retention: archiveBlobsRetention}, want: true,
 			prepare: func(t *testing.T, r *recoveryRun, removeFile func(uint64) error) {
 				require.NoError(t, r.d.blobStorage.WriteBlobSidecars(t.Context(), r.root, r.blobs))
 				require.NoError(t, removeFile(1))
@@ -4293,8 +4297,8 @@ func TestBlobRecoveryWritesBlobSidecarsOutsideLazyMode(t *testing.T) {
 		caplinConfig clparams.CaplinConfig
 		supernode    bool
 	}{
-		"archive supernode":           {clparams.CaplinConfig{ArchiveBlobs: true}, true},
-		"archive custody node":        {clparams.CaplinConfig{ArchiveBlobs: true}, false},
+		"archive supernode":           {clparams.CaplinConfig{Retention: archiveBlobsRetention}, true},
+		"archive custody node":        {clparams.CaplinConfig{Retention: archiveBlobsRetention}, false},
 		"immediate blobs backfilling": {clparams.CaplinConfig{ImmediateBlobsBackfilling: true}, true},
 		"column keep slots":           {clparams.CaplinConfig{ColumnKeepSlots: 1}, true},
 		"blob pruning disabled":       {clparams.CaplinConfig{BlobPruningDisabled: true}, true},
@@ -4326,7 +4330,7 @@ func TestLazyBlobSidecars(t *testing.T) {
 		{name: "fulu supernode", slot: fuluSlot, want: true},
 		{name: "gloas supernode", slot: gloasSlot, want: true},
 		{name: "slot before fulu", slot: electraSlot},
-		{name: "archive blobs", slot: fuluSlot, mutate: func(_ *clparams.BeaconChainConfig, c *clparams.CaplinConfig) { c.ArchiveBlobs = true }},
+		{name: "archive blobs", slot: fuluSlot, mutate: func(_ *clparams.BeaconChainConfig, c *clparams.CaplinConfig) { c.Retention = archiveBlobsRetention }},
 		{name: "immediate blobs backfilling", slot: fuluSlot, mutate: func(_ *clparams.BeaconChainConfig, c *clparams.CaplinConfig) { c.ImmediateBlobsBackfilling = true }},
 		{name: "not a supernode", slot: fuluSlot, custodyNode: true},
 		{name: "custody raised after the slot", slot: fuluSlot, raiseSlot: fuluSlot + 1},
@@ -4361,6 +4365,37 @@ func TestLazyBlobSidecars(t *testing.T) {
 			d.state.SetCustodyRaiseSlot(tc.raiseSlot)
 
 			require.Equal(t, tc.want, d.lazyBlobSidecars(tc.slot))
+		})
+	}
+}
+
+func TestArchivedAvailabilityReadErrors(t *testing.T) {
+	readErr := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name               string
+		columnErr, blobErr error
+		immediate          bool
+		recovered          uint32
+	}{
+		{name: "column index", columnErr: readErr},
+		{name: "blob count", blobErr: readErr, immediate: true},
+		{name: "recovered blobs", columnErr: readErr, recovered: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			columns := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+			blobs := blob_storage_mock_services.NewMockBlobStorage(ctrl)
+			root := common.Hash{1}
+			columns.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(64), root).Return(nil, tc.columnErr)
+			blobs.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(tc.recovered, tc.blobErr)
+			d := &peerdas{columnStorage: columns, blobStorage: blobs, beaconConfig: &clparams.MainnetBeaconConfig, caplinConfig: &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: !tc.immediate}}, ImmediateBlobsBackfilling: tc.immediate}}
+			available, err := d.IsDataAvailable(64, root)
+			require.Equal(t, tc.recovered > 0, available)
+			if available {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, readErr)
+			}
 		})
 	}
 }

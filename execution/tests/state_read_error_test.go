@@ -170,7 +170,7 @@ func TestStateReadErrorIsNotInvalidBlock(t *testing.T) {
 		storeUnexecutedBlocks(t, m, transferInBlock2(t, m, to))
 		corruptAccountRecord(t, m, to)
 		err := executeStoredBlocks(t, m, m.Engine, 2)
-		require.ErrorContains(t, err, "deserialse2")
+		require.ErrorContains(t, err, "invalid account encoding at byte 3")
 		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 	})
 	t.Run("finalize", func(t *testing.T) {
@@ -179,7 +179,7 @@ func TestStateReadErrorIsNotInvalidBlock(t *testing.T) {
 		beneficiary := common.Address{19: 0x42}
 		corruptAccountRecord(t, m, beneficiary)
 		err := executeStoredBlocks(t, m, creditingEngine{Engine: m.Engine, beneficiary: beneficiary}, 2)
-		require.ErrorContains(t, err, "deserialse2")
+		require.ErrorContains(t, err, "invalid account encoding at byte 3")
 		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 	})
 }
@@ -247,6 +247,6 @@ func TestStateReadErrorInCallIsNotInvalidBlock(t *testing.T) {
 	storeUnexecutedBlocks(t, m, chainPack)
 	corruptAccountRecord(t, m, corrupt)
 	err = executeStoredBlocks(t, m, m.Engine, 2)
-	require.ErrorContains(t, err, "deserialse2")
+	require.ErrorContains(t, err, "invalid account encoding at byte 3")
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 }

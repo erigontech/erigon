@@ -264,15 +264,19 @@ func (br *BlockRetire) buildFiles(
 	return ok || merged, err
 }
 
+func (br *BlockRetire) newMerger(lvl log.Lvl) *snapshotsync.Merger {
+	return snapshotsync.NewMerger(br.tmpDir, int(br.workers.Load()), lvl, br.db, br.chainConfig, br.snapshotConfig(), br.logger)
+}
+
 func (br *BlockRetire) MergeBlocks(
 	ctx context.Context,
 	lvl log.Lvl,
 	seeder dbservices.SeederClient,
 ) (merged bool, err error) {
-	notifier, logger, _, tmpDir, db, workers := br.notifier, br.logger, br.blockReader, br.tmpDir, br.db, br.workers.Load()
+	notifier := br.notifier
 	snapshots := br.snapshots()
 
-	merger := snapshotsync.NewMerger(tmpDir, int(workers), lvl, db, br.chainConfig, br.snapshotConfig(), logger)
+	merger := br.newMerger(lvl)
 	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snaptype.Unknown)
 	if len(rangesToMerge) == 0 {
 		//TODO: enable, but optimize to reduce chain-tip impact
@@ -281,8 +285,8 @@ func (br *BlockRetire) MergeBlocks(
 		//}
 		return false, nil
 	}
-	merged = true
 	onMerge := func(mergedFileNames []string) error {
+		merged = true
 		if notifier != nil && !reflect.ValueOf(notifier).IsNil() { // notify about new snapshots of any size
 			notifier.OnNewSnapshot()
 		}
@@ -291,6 +295,9 @@ func (br *BlockRetire) MergeBlocks(
 	}
 	if err := merger.Merge(ctx, &snapshots.BaseRoSnapshots, snapshots.Types(), rangesToMerge, snapshots.Dir(), true /* doIndex */, onMerge, seeder.Delete); err != nil {
 		return false, err
+	}
+	if !merged {
+		return false, nil
 	}
 
 	// remove old garbage files

@@ -52,7 +52,7 @@ func (e *GenesisValidatorsRootMismatchError) Error() string {
 	if e.Endpoint != "" {
 		return fmt.Sprintf("caplin genesis validators root mismatch: endpoint %s serves a state of another network: expected %s, got %s", e.Endpoint, e.Expected, e.Actual)
 	}
-	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; remove the caplin folder and resync", e.Expected, e.Actual)
+	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; check --chain, --datadir or the custom genesis first; remove <datadir>/caplin and resync only if they are correct", e.Expected, e.Actual)
 }
 
 func GenesisValidatorsRootFromSSZ(encoded []byte) (common.Hash, error) {
@@ -138,13 +138,6 @@ type BeaconState struct {
 	// Heze
 	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]
 	builderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistration]   // ProgressiveList[BuilderPQRegistration]
-
-	// Position of each validator in validatorPQRegistrations (-1 if absent); nil until the second
-	// removal, because the first one scans the list. Every change of the list other than
-	// RemoveValidatorPQRegistration must be followed by SetValidatorPQRegistrations, which drops
-	// the index.
-	validatorPQPositions []int32
-	validatorPQRemoved   bool // a removal has already scanned the list
 
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.

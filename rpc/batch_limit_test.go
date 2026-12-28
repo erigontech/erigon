@@ -84,7 +84,7 @@ func TestBatchLimitWebsocketBudgetHeldUntilAnswered(t *testing.T) {
 			return
 		}
 		hw.conn.Conn = &blockedWriteConn{Conn: hw.conn.Conn, writing: writing, unblock: unblock}
-		srv.ServeCodecWithContext(r.Context(), newWebsocketCodec(conn, hw.conn, &srv.ingress, r.Host, r.Header, r.RemoteAddr))
+		srv.ServeCodecWithContext(r.Context(), newWebsocketCodec(conn, hw.conn, &srv.ingress, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr))
 	}))
 	defer httpsrv.Close()
 

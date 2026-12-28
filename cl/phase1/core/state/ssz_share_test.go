@@ -59,7 +59,7 @@ func touchValidators(t testing.TB, st *CachingBeaconState, indexes ...int) {
 func appendValidators(t testing.TB, st *CachingBeaconState, from, count uint64) {
 	t.Helper()
 	for i := from; i < from+count; i++ {
-		require.NoError(t, st.AddValidator(activeValidatorWithIndex(i), 32_000_000_000))
+		require.NoError(t, addValidator(st, activeValidatorWithIndex(i), 32_000_000_000))
 	}
 }
 
@@ -72,10 +72,10 @@ func mustCopy(t testing.TB, st *CachingBeaconState) *CachingBeaconState {
 
 func requireSameLookups(t testing.TB, want, got *CachingBeaconState, probes ...*CachingBeaconState) {
 	t.Helper()
-	keys := [][48]byte{activeValidatorWithIndex(1 << 40).PublicKey()}
+	keys := [][]byte{activeValidatorWithIndex(1 << 40).PublicKeyBytes()}
 	for _, st := range append([]*CachingBeaconState{want, got}, probes...) {
 		for _, validator := range st.ValidatorSet().All(0, st.ValidatorLength()) {
-			keys = append(keys, validator.PublicKey())
+			keys = append(keys, validator.PublicKeyBytes())
 		}
 	}
 	for _, key := range keys {
@@ -279,7 +279,7 @@ func TestInitBeaconStateSharingConcurrentWithReferenceUse(t *testing.T) {
 					refMu.Lock()
 					err := ref.SetEffectiveBalanceForValidatorAtIndex(round*70, 3)
 					if err == nil {
-						err = ref.AddValidator(activeValidatorWithIndex(uint64(100_000+round)), 32_000_000_000)
+						err = addValidator(ref, activeValidatorWithIndex(uint64(100_000+round)), 32_000_000_000)
 					}
 					refMu.Unlock()
 					if err != nil {

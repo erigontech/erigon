@@ -18,6 +18,7 @@ package handler
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -35,25 +36,30 @@ type syncDutyResponse struct {
 	ValidatorSyncCommitteeIndicies []string       `json:"validator_sync_committee_indices"`
 }
 
+var errSyncCommitteeDisabled = errors.New("sync committees are disabled")
+
 func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointError {
 	if !a.beaconChainCfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
-		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync committees are disabled at epoch %d", epoch))
+		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("%w at epoch %d", errSyncCommitteeDisabled, epoch))
 	}
 	return nil
 }
 
 func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	if err := a.refuseLaggingHead(); err != nil {
-		return nil, err
-	}
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(a.refuseLaggingHead(), err)
+	}
+	currentEpoch := a.ethClock.GetCurrentEpoch()
+	forkErr := cmp.Or(a.requireSyncCommittee(currentEpoch), a.requireSyncCommittee(epoch))
+	if forkErr == nil {
+		if err := a.refuseLaggingHead(); err != nil {
+			return nil, err
+		}
 	}
 
 	// compute the sync committee period
 	period := epoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
-	currentEpoch := a.ethClock.GetCurrentEpoch()
 	if period > currentEpoch/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync duties: epoch %d is too far in the future", epoch))
 	}
@@ -62,11 +68,8 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
 	}
-	if err := a.requireSyncCommittee(currentEpoch); err != nil {
-		return nil, err
-	}
-	if err := a.requireSyncCommittee(epoch); err != nil {
-		return nil, err
+	if forkErr != nil {
+		return nil, forkErr
 	}
 	if len(idxsStr) == 0 {
 		return newBeaconResponse([]string{}).WithOptimistic(a.forkchoiceStore.IsHeadOptimistic()), nil

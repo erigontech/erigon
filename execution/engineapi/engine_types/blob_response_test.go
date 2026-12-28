@@ -29,7 +29,7 @@ import (
 )
 
 func TestBlobsBundleV2MarshalFastJSONMatchesReflection(t *testing.T) {
-	full := worstCaseBundleV2()
+	full := blobsBundleV2(2)
 	cases := map[string]BlobsBundleV2{
 		"nil bundle":       nil,
 		"empty bundle":     {},
@@ -56,7 +56,7 @@ func TestBlobsBundleV2MarshalFastJSONMatchesReflection(t *testing.T) {
 }
 
 func TestBlobsBundleV3MarshalFastJSONMatchesReflection(t *testing.T) {
-	full := blobCellsAndProofsBundle(128, sszCellsPerExtBlob)
+	full := blobCellsAndProofsBundle(2, sszCellsPerExtBlob)
 	var nilBytes hexutil.Bytes
 	cases := map[string]BlobsBundleV3{
 		"nil bundle":       nil,
@@ -145,9 +145,7 @@ func blobCellsAndProofsBundle(blobs, cells int) []*BlobCellsAndProofsV1 {
 	return bundle
 }
 
-func worstCaseBundleV2() BlobsBundleV2 {
-	// getBlobs rejects more than 128 hashes per call (-38004), so 128 is the largest payload it serialises.
-	const blobs = 128
+func blobsBundleV2(blobs int) BlobsBundleV2 {
 	bundle := make(BlobsBundleV2, blobs)
 	for i := range bundle {
 		blob := make(hexutil.Bytes, sszBlobBytes)

@@ -60,9 +60,11 @@ func (g *genesisDB) ReadGenesisState() (*state.CachingBeaconState, error) {
 }
 
 func DecodeGenesisState(beaconConfig *clparams.BeaconChainConfig, decompressedEnc []byte) (*state.CachingBeaconState, error) {
+	// Ensure decompressedEnc has enough bytes to safely slice
 	if len(decompressedEnc) < raw.SlotOffsetSSZ+8 {
 		return nil, fmt.Errorf("decompressedEnc is too short: expected at least %d bytes, got %d", raw.SlotOffsetSSZ+8, len(decompressedEnc))
 	}
+	// get slot from the state
 	slot := ssz.Uint64SSZDecode(decompressedEnc[raw.SlotOffsetSSZ : raw.SlotOffsetSSZ+8])
 	version := beaconConfig.GetCurrentStateVersion(slot / beaconConfig.SlotsPerEpoch)
 	st := state.New(beaconConfig)

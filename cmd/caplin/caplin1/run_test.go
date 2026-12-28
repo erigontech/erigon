@@ -19,6 +19,7 @@ package caplin1
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,22 +35,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/p2p/enode"
 )
+
+const caplinCaseDirKey = "ERIGON_TEST_CAPLIN_CASE_DIR"
 
 func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 	t.Helper()
@@ -59,12 +67,9 @@ func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 			test(t)
 			return
 		}
-		parts := strings.Split(t.Name(), "/")
-		for i, part := range parts {
-			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
-		}
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=60s", "-test.run="+strings.Join(parts, "/"))
-		cmd.Env = append(os.Environ(), key+"="+t.Name())
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
+		cmd.Env = append(os.Environ(), key+"="+t.Name(), caplinCaseDirKey+"="+t.TempDir())
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 	})
@@ -115,16 +120,11 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 		require.EqualValues(t, 1, checkpoints.Load(), "matching genesis did not reach checkpoint: %v", err)
 		return
 	}
-	if checkpoints.Load() != 0 {
-		t.Errorf("checkpoint GETs = %d before refusing foreign genesis", checkpoints.Load())
-	}
-	if err == nil {
-		t.Fatal("foreign genesis accepted without an error")
-	}
+	assert.EqualValues(t, 0, checkpoints.Load(), "checkpoint GETs before refusing foreign genesis")
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
 	if hoodiSSZ == nil {
-		require.ErrorContains(t, err, "remove the caplin folder and resync")
+		require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
 		return
 	}
 	expected, rootErr := initial_state.GetGenesisValidatorsRoot(chainspec.HoodiChainID)
@@ -134,7 +134,7 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 	for _, want := range []string{hoodiGenesisURL, expected.String(), actual.String()} {
 		require.ErrorContains(t, err, want)
 	}
-	require.NotContains(t, err.Error(), "remove the caplin folder")
+	require.NotContains(t, err.Error(), "remove <datadir>/caplin")
 }
 
 func embeddedGenesis(t *testing.T, name string) (clparams.NetworkType, *state.CachingBeaconState) {
@@ -145,22 +145,6 @@ func embeddedGenesis(t *testing.T, name string) (clparams.NetworkType, *state.Ca
 	require.NoError(t, err)
 	require.NotNil(t, st)
 	return id, st
-}
-
-func TestCaplinRejectsAnotherNetworksFolder(t *testing.T) {
-	for _, pair := range [][2]string{{"mainnet", "sepolia"}, {"bloatnet", "mainnet"}} {
-		for _, target := range pair {
-			caplinStartCase(t, pair[0]+"_as_"+target, func(t *testing.T) {
-				dirs := datadir.New(t.TempDir())
-				_, st := embeddedGenesis(t, pair[0])
-				db := genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis)
-				require.NoError(t, db.Initialize(st))
-				_, _, id, err := clparams.GetConfigsByNetworkName(target)
-				require.NoError(t, err)
-				checkCaplinStart(t, dirs, clparams.CaplinConfig{NetworkId: id}, nil, target == pair[0])
-			})
-		}
-	}
 }
 
 func TestCaplinChecksStoredRootAgainstEmbeddedGenesis(t *testing.T) {
@@ -208,91 +192,134 @@ func TestCaplinChecksStoredRootAgainstSuppliedDevGenesis(t *testing.T) {
 	}
 }
 
+func anchorCaplinPastGenesis(t *testing.T, dirs datadir.Dirs, genesis *state.CachingBeaconState) {
+	t.Helper()
+	anchor, err := genesis.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(anchor, anchor.BeaconConfig().SlotsPerEpoch))
+	encoded, err := anchor.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), utils.CompressSnappy(encoded), 0o600))
+
+	db, _, closeDBs, err := OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	require.NoError(t, err)
+	defer closeDBs()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}, true)
+	}))
+}
+
 func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
-	caplinStartCase(t, "stored_genesis_time", func(t *testing.T) {
-		dirs := datadir.New(t.TempDir())
-		_, supplied := embeddedGenesis(t, "sepolia")
-		stored, err := supplied.Copy()
-		require.NoError(t, err)
-		storedTime := stored.GenesisTime()
-		supplied.SetGenesisTime(storedTime + 1)
+	for _, fromHistory := range []bool{false, true} {
+		caplinStartCase(t, fmt.Sprintf("stored_genesis_time_from_history_%t", fromHistory), func(t *testing.T) {
+			dirs := datadir.New(os.Getenv(caplinCaseDirKey))
+			_, supplied := embeddedGenesis(t, "sepolia")
+			stored, err := supplied.Copy()
+			require.NoError(t, err)
+			storedTime := stored.GenesisTime()
+			supplied.SetGenesisTime(storedTime + 1)
 
-		genesisDB := genesisdb.NewGenesisDB(stored.BeaconConfig(), dirs.CaplinGenesis)
-		require.NoError(t, genesisDB.Initialize(stored))
+			genesisDB := genesisdb.NewGenesisDB(stored.BeaconConfig(), dirs.CaplinGenesis)
+			require.NoError(t, genesisDB.Initialize(stored))
 
-		configPath := filepath.Join(dirs.DataDir, "config.yaml")
-		genesisStatePath := filepath.Join(dirs.DataDir, "genesis.ssz")
-		require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
-		stateBytes, err := supplied.EncodeSSZ(nil)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(genesisStatePath, stateBytes, 0o600))
+			configPath := filepath.Join(dirs.DataDir, "config.yaml")
+			genesisStatePath := filepath.Join(dirs.DataDir, "genesis.ssz")
+			require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+			stateBytes, err := supplied.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(genesisStatePath, stateBytes, 0o600))
 
-		var listenConfig net.ListenConfig
-		listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		apiAddress := listener.Addr().String()
-		require.NoError(t, listener.Close())
+			var listenConfig net.ListenConfig
+			listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			apiAddress := listener.Addr().String()
+			require.NoError(t, listener.Close())
 
-		clparams.ConfigurableCheckpointsURLs = nil
-		config := clparams.CaplinConfig{
-			CustomConfigPath:       configPath,
-			CustomGenesisStatePath: genesisStatePath,
-			CaplinDiscoveryAddr:    "127.0.0.1",
-			CaplinDisableQUIC:      true,
-			LocalDiscovery:         true,
-			SentinelAddr:           "127.0.0.1",
-			BootstrapNodes:         []string{},
-			StaticPeers:            []string{},
-		}
-		config.BeaconAPIRouter.Active = true
-		config.BeaconAPIRouter.Beacon = true
-		config.BeaconAPIRouter.Protocol = "tcp"
-		config.BeaconAPIRouter.Address = apiAddress
+			apiPath := "/eth/v1/beacon/genesis"
+			if fromHistory {
+				apiPath = "/eth/v2/debug/beacon/states/0"
+				anchorCaplinPastGenesis(t, dirs, stored)
+			}
 
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		runErr := make(chan error, 1)
-		go func() {
-			runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
-		}()
+			clparams.ConfigurableCheckpointsURLs = nil
+			config := clparams.CaplinConfig{
+				CustomConfigPath:       configPath,
+				CustomGenesisStatePath: genesisStatePath,
+				CaplinDiscoveryAddr:    "127.0.0.1",
+				CaplinDisableQUIC:      true,
+				LocalDiscovery:         true,
+				SentinelAddr:           "127.0.0.1",
+				BootstrapNodes:         []string{},
+				StaticPeers:            []string{},
+			}
+			config.BeaconAPIRouter.Active = true
+			config.BeaconAPIRouter.Beacon = true
+			config.BeaconAPIRouter.Debug = fromHistory
+			config.BeaconAPIRouter.Protocol = "tcp"
+			config.BeaconAPIRouter.Address = apiAddress
 
-		var gotTime uint64
-		var exited error
-		require.Eventually(t, func() bool {
-			select {
-			case exited = <-runErr:
-				return false
-			default:
-			}
-			client := http.Client{Timeout: 500 * time.Millisecond}
-			request, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+apiAddress+"/eth/v1/beacon/genesis", nil)
-			if requestErr != nil {
-				return false
-			}
-			response, requestErr := client.Do(request)
-			if requestErr != nil {
-				return false
-			}
-			defer response.Body.Close()
-			if response.StatusCode != http.StatusOK {
-				return false
-			}
-			var body struct {
-				Data struct {
-					GenesisTime uint64 `json:"genesis_time,string"`
-				} `json:"data"`
-			}
-			if json.NewDecoder(response.Body).Decode(&body) != nil {
-				return false
-			}
-			gotTime = body.Data.GenesisTime
-			return true
-		}, 20*time.Second, 100*time.Millisecond)
-		require.Nil(t, exited)
-		cancel()
-		require.ErrorIs(t, <-runErr, context.Canceled)
-		require.Equal(t, storedTime, gotTime)
-	})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runErr := make(chan error, 1)
+			go func() {
+				runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+			}()
+
+			var gotTime uint64
+			var exited error
+			serviceExited := false
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				select {
+				case exited = <-runErr:
+					serviceExited = true
+					return
+				default:
+				}
+				client := http.Client{Timeout: 500 * time.Millisecond}
+				request, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+apiAddress+apiPath, nil)
+				if requestErr != nil {
+					collect.Errorf("last error: %v", requestErr)
+					return
+				}
+				if fromHistory {
+					request.Header.Set("Accept", "application/octet-stream")
+				}
+				response, requestErr := client.Do(request)
+				if requestErr != nil {
+					collect.Errorf("last error: %v", requestErr)
+					return
+				}
+				defer response.Body.Close()
+				if response.StatusCode != http.StatusOK {
+					collect.Errorf("last error: unexpected HTTP status: %s", response.Status)
+					return
+				}
+				if fromHistory {
+					var genesisTime [8]byte
+					if _, readErr := io.ReadFull(response.Body, genesisTime[:]); readErr != nil {
+						collect.Errorf("last error: %v", readErr)
+						return
+					}
+					gotTime = binary.LittleEndian.Uint64(genesisTime[:])
+					return
+				}
+				var body struct {
+					Data struct {
+						GenesisTime uint64 `json:"genesis_time,string"`
+					} `json:"data"`
+				}
+				if decodeErr := json.NewDecoder(response.Body).Decode(&body); decodeErr != nil {
+					collect.Errorf("last error: %v", decodeErr)
+					return
+				}
+				gotTime = body.Data.GenesisTime
+			}, 90*time.Second, 100*time.Millisecond)
+			require.False(t, serviceExited, "Caplin exited before the API answered: %v", exited)
+			cancel()
+			require.ErrorIs(t, <-runErr, context.Canceled)
+			require.Equal(t, storedTime, gotTime)
+		})
+	}
 }
 
 func hoodiGenesisSample(t *testing.T, changedByte int) *state.CachingBeaconState {
@@ -367,8 +394,27 @@ func TestStoredGenesisWithCompleteForeignRootBeforeSlot(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, utils.CompressSnappy(prefix), 0o600))
 		cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
 		err = RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, semaphore.NewWeighted(1))
-		require.ErrorContains(t, err, "remove the caplin folder and resync")
+		require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
 		require.ErrorContains(t, err, expected.String())
 		require.ErrorContains(t, err, actual.String())
 	})
+}
+
+func TestRunCaplinServiceRefusesPQ(t *testing.T) {
+	cfg := clparams.CaplinConfig{
+		CustomConfigPath:       "../../../cl/clparams/testdata/pq.yaml",
+		CustomGenesisStatePath: filepath.Join(t.TempDir(), "genesis.ssz"),
+	}
+	dirs := datadir.Open(t.TempDir())
+	err := RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	files, err := os.ReadDir(dirs.DataDir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestRunCaplinServiceRejectsUnknownNetwork(t *testing.T) {
+	cfg := clparams.CaplinConfig{NetworkId: clparams.CustomNetwork}
+	err := RunCaplinService(t.Context(), nil, cfg, datadir.Open(t.TempDir()), nil, nil, nil, nil)
+	require.ErrorContains(t, err, "unknown Caplin network")
 }

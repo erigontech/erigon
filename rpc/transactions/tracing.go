@@ -62,7 +62,7 @@ type BlockGetter interface {
 
 // ComputeBlockContext returns the execution environment of a certain block.
 func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, cfg *chain.Config,
-	headerReader dbservices.HeaderReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
+	canonicalReader dbservices.CanonicalReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
 	txIndex int,
 ) (*state.TransactionState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
 	var reader state.StateReader
@@ -85,14 +85,32 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 
 	statedb := state.New(reader)
 
-	getHeader := func(hash common.Hash, n uint64) (*types.Header, error) {
-		return headerReader.HeaderByNumber(ctx, dbtx, n)
+	hashes := make(map[uint64]common.Hash)
+	getHash := func(n uint64) (common.Hash, error) {
+		blockNumber := header.Number.Uint64()
+		if n >= blockNumber {
+			return common.Hash{}, nil
+		}
+		if n == blockNumber-1 {
+			return header.ParentHash, nil
+		}
+		if hash, ok := hashes[n]; ok {
+			return hash, nil
+		}
+		hash, ok, err := canonicalReader.CanonicalHash(ctx, dbtx, n)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if !ok {
+			return common.Hash{}, fmt.Errorf("canonical hash of block %d not found", n)
+		}
+		hashes[n] = hash
+		return hash, nil
 	}
 
-	blockContext := protocol.NewEVMBlockContext(header, protocol.GetHashFn(header, getHeader), engine, accounts.NilAddress, cfg)
+	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
 	rules := blockContext.Rules(cfg)
 
-	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
 
 	return statedb, blockContext, reader, rules, signer, nil
@@ -166,7 +184,7 @@ func traceTimeout(serverTimeout time.Duration, clientTimeout *string) (time.Dura
 	}
 	timeout, err := time.ParseDuration(*clientTimeout)
 	if err != nil {
-		return 0, err
+		return 0, &rpc.InvalidParamsError{Message: err.Error()}
 	}
 	return min(timeout, serverTimeout), nil
 }
@@ -181,15 +199,19 @@ func AssembleTracer(
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
 ) (*tracers.Tracer, bool, context.Context, context.CancelFunc, error) {
-	// Assemble the structured logger or the JavaScript tracer
-	switch {
-	case config != nil && config.Tracer != nil:
-		// Define a meaningful timeout of a single transaction trace
-		timeout, err := traceTimeout(callTimeout, config.Timeout)
-		if err != nil {
+	// Define a meaningful timeout of a single transaction trace
+	timeout := callTimeout
+	var logConfig *logger.LogConfig
+	if config != nil {
+		logConfig = config.LogConfig
+		var err error
+		if timeout, err = traceTimeout(callTimeout, config.Timeout); err != nil {
 			return nil, false, nil, func() {}, err
 		}
+	}
 
+	// Assemble the structured logger or the JavaScript tracer
+	if config != nil && config.Tracer != nil {
 		// Construct the JavaScript tracer to execute with
 		cfg := json.RawMessage("{}")
 		if config.TracerConfig != nil {
@@ -212,16 +234,13 @@ func AssembleTracer(
 		}()
 
 		return tracer, false, deadlineCtx, cancel, nil
-	case config == nil:
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, ctx, cancel, nil
-	default:
-		if config.LogConfig != nil && config.LogConfig.Limit < 0 {
-			return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
-		}
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 	}
+
+	if logConfig != nil && logConfig.Limit < 0 {
+		return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	return logger.NewJsonStreamLogger(logConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 }
 
 // ExecuteTraceTx runs the transaction under the tracer AssembleTracer built, until ctx, the context it returned, ends.

@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -73,7 +74,7 @@ func TestBeaconBlocksByRootRequestLimit(t *testing.T) {
 			clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(forkClock.ComputeForkDigest).AnyTimes()
 			c := &ConsensusHandlers{
 				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-				ethClock: clock, rateLimiter: newPeerRateLimiter(),
+				ethClock: clock, rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			req := solid.NewHashList(tc.count)
 			for _, block := range blocks {
@@ -82,7 +83,7 @@ func TestBeaconBlocksByRootRequestLimit(t *testing.T) {
 				req.Append(root)
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
-			require.NoError(t, c.beaconBlocksByRootHandler(stream))
+			require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 			if tc.count > tc.limit {
 				code, err := stream.response.ReadByte()
 				require.NoError(t, err)
@@ -108,12 +109,12 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	for _, tc := range []struct {
 		start, responses int
-		tokensLeft       float64
-	}{{0, 96, 32}, {96, 32, 0}} {
+		charged          float64
+	}{{0, 96, 96}, {96, 32, 128}} {
 		req := solid.NewHashList(len(blocks) - tc.start)
 		for _, block := range blocks[tc.start:] {
 			root, err := block.Block.HashSSZ()
@@ -122,10 +123,10 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 		}
 		stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
 		bucket := admitHandlerTestRequest(t, c, stream)
-		require.NoError(t, c.beaconBlocksByRootHandler(stream))
+		require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 		stream.request = bytes.NewReader(stream.response.Bytes())
 		require.Len(t, readBlocksByRangeSlots(t, stream, c.ethClock), tc.responses)
-		require.Equal(t, tc.tokensLeft, bucket.tokens)
+		require.Equal(t, tc.charged, bucket.maxTokens-bucket.tokens)
 	}
 	require.Equal(t, 128, store.readBlockByRootCalls)
 }
@@ -141,7 +142,7 @@ func TestBeaconBlocksByRootReturnsWriteError(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -149,7 +150,7 @@ func TestBeaconBlocksByRootReturnsWriteError(t *testing.T) {
 	req.Append(root)
 	stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
 	stream.expired = true
-	require.ErrorIs(t, c.beaconBlocksByRootHandler(stream), os.ErrDeadlineExceeded)
+	require.ErrorIs(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler), os.ErrDeadlineExceeded)
 }
 
 func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
@@ -163,7 +164,7 @@ func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	c := &ConsensusHandlers{
 		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 	}
 	req := solid.NewHashList(6)
 	req.Append(common.Hash{0xff})
@@ -175,7 +176,7 @@ func TestBeaconBlocksByRootDeduplicates(t *testing.T) {
 		req.Append(root)
 	}
 	stream := newHandlerTestStream(t, communication.BeaconBlocksByRootProtocolV2, req)
-	require.NoError(t, c.beaconBlocksByRootHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRootHandler))
 	require.Equal(t, 3, store.readBlockByRootCalls)
 	stream.request = bytes.NewReader(stream.response.Bytes())
 	require.Equal(t, []uint64{100, 101}, readBlocksByRangeSlots(t, stream, c.ethClock))
@@ -222,7 +223,7 @@ func TestBlocksByRangeHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	var req solid.HashListSSZ = solid.NewHashList(len(expBlocks))
@@ -360,7 +361,7 @@ func setupBlocksByRootHandler(t *testing.T, denebForkEpoch uint64) *blocksByRoot
 	beaconCfg := *mainnetCfg
 	beaconCfg.DenebForkEpoch = denebForkEpoch
 	c := NewConsensusHandlers(ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil, &beaconCfg, getEthClock(t),
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil)
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, nil, true, nil)
 	c.Start()
 
 	requestRaw := func(payload []byte) []byte {

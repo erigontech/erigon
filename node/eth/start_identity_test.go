@@ -38,13 +38,11 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
-	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	erigond "github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common"
@@ -73,6 +71,7 @@ import (
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 	ethproto "github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
@@ -91,7 +90,7 @@ func isolatedStartIn(t *testing.T, name, dataDir string, run func(*testing.T)) s
 		const key = "ERIGON_START_IDENTITY_CASE"
 		if os.Getenv(key) == t.Name() {
 			transport := http.DefaultTransport
-			http.DefaultTransport = startTransport(func(req *http.Request) (*http.Response, error) {
+			http.DefaultTransport = roundTrip(func(req *http.Request) (*http.Response, error) {
 				if !net.ParseIP(req.URL.Hostname()).IsLoopback() && req.URL.Hostname() != "localhost" {
 					return nil, fmt.Errorf("unexpected non-loopback request %s", req.URL)
 				}
@@ -141,7 +140,7 @@ func startStored(t *testing.T, dirs datadir.Dirs, effective string, explicit boo
 			c.CaplinConfig, c.TxPool = caplin, pool
 			c.InternalCL = false
 			c.KeepStoredChainConfig = true
-			c.CaplinConfig.BlobsArchiveFromSlot = cutoff
+			c.CaplinConfig.Retention.Sidecars.Slot = cutoff
 		},
 	})
 }
@@ -369,10 +368,6 @@ func TestHarnessEmptyDatadirWritesDefaultGenesis(t *testing.T) {
 	}
 }
 
-type startTransport func(*http.Request) (*http.Response, error)
-
-func (f startTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
-
 func loopbackBootnodes(t *testing.T) []string {
 	t.Helper()
 	key, err := crypto.GenerateKey()
@@ -425,7 +420,7 @@ func recordStartSources(t *testing.T) *startSources {
 	require.NoError(t, err)
 	s.url = server.URL
 	transport := server.Client().Transport
-	http.DefaultClient = &http.Client{Transport: startTransport(func(req *http.Request) (*http.Response, error) {
+	http.DefaultClient = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == u.Host {
 			if strings.HasPrefix(req.URL.Path, "/checkpoint/") {
 				s.slotSeconds.Store(clparams.GetBeaconConfig().SecondsPerSlot)
@@ -979,7 +974,7 @@ func TestForeignGenesisOverridePreservesBlobCutoff(t *testing.T) {
 		require.Equal(t, chainspec.Sepolia.GenesisHash, eth.SeedIdentityForTest(t, dirs, chainspec.Sepolia.Genesis(), 17))
 		cfg := eth.DiskConfigForTest(dirs)
 		eth.ParseStartFlagsForTest(t, cfg, "mainnet", false, eth.GenesisFileFlagForTest(t, dirs, chainspec.Hoodi.Genesis()), "--downloader.api.addr=127.0.0.1:1")
-		cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+		cfg.CaplinConfig.Retention.Sidecars.Slot = 83
 		_, err := startFromDisk(t, cfg, nil)
 		var mismatch *genesiswrite.GenesisMismatchError
 		require.ErrorAs(t, err, &mismatch)
@@ -1072,7 +1067,7 @@ func TestOverrideWithSharedHashUsesStoredNameForPublicSources(t *testing.T) {
 	}
 }
 
-func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string, cfg *ethconfig.Config) <-chan error {
+func serveWithStoredIdentity(t *testing.T, ctx context.Context, chainName string, cfg *ethconfig.Config) <-chan error {
 	t.Helper()
 	spec, err := chainspec.ChainSpecByName(chainName)
 	require.NoError(t, err)
@@ -1081,26 +1076,12 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string
 	cfg.InternalCL = true
 	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
 	cfg.CaplinConfig.StaticPeers = []string{}
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	nc := &nodecfg.Config{
-		Dirs: cfg.Dirs, MdbxDBSizeLimit: datasize.GB, DisableSentry: true,
-		P2P: p2p.Config{PrivateKey: key, ListenAddr: "127.0.0.1:0", NoDiscovery: true, NoDial: true, MaxPeers: 1, ProtocolVersion: []uint{direct.ETH68}},
-	}
-	nc.Http.JWTSecretPath = filepath.Join(cfg.Dirs.DataDir, "jwt.hex")
-	nc.Http.AuthRpcHTTPListenAddress = "127.0.0.1"
-	stopped := make(chan error, 1)
-	go func() {
-		n, err := erigond.New(ctx, nc, cfg, nil, log.New(), nil)
-		if err == nil {
-			err = n.Serve()
-		}
-		stopped <- err
-	}()
-	return stopped
+	return serveWithEmbeddedCaplin(t, ctx, cfg.Dirs, log.New(), func(c *ethconfig.Config) {
+		*c = *cfg
+	}, nil)
 }
 
-func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
+func TestEmbeddedCaplinStoredIdentityStartupErrorEndsServeWithCause(t *testing.T) {
 	for _, tc := range []struct {
 		chain  string
 		status int
@@ -1112,7 +1093,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 			want := fmt.Sprint(tc.status)
 			request := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.status == 0 || r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
+				if tc.status == 0 || r.URL.Path != checkpointStatePath {
 					t.Errorf("unexpected checkpoint request %s", r.URL)
 					w.WriteHeader(http.StatusNotFound)
 					return
@@ -1130,7 +1111,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 				cfg.CaplinConfig.CustomConfigPath = filepath.Join(cfg.Dirs.DataDir, want)
 				cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(cfg.Dirs.DataDir, "genesis.ssz")
 			}
-			stopped := serveWithEmbeddedCaplin(t, ctx, tc.chain, cfg)
+			stopped := serveWithStoredIdentity(t, ctx, tc.chain, cfg)
 			if tc.status != 0 {
 				select {
 				case <-request:
@@ -1160,7 +1141,7 @@ func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
 		defer cancel()
 		request := make(chan struct{}, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
+			if r.URL.Path != checkpointStatePath {
 				t.Errorf("unexpected checkpoint request %s", r.URL)
 			}
 			request <- struct{}{}
@@ -1169,7 +1150,7 @@ func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
 		defer server.Close()
 		defer server.CloseClientConnections()
 		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-		stopped := serveWithEmbeddedCaplin(t, ctx, "sepolia", eth.DiskConfigForTest(datadir.New(t.TempDir())))
+		stopped := serveWithStoredIdentity(t, ctx, "sepolia", eth.DiskConfigForTest(datadir.New(t.TempDir())))
 		select {
 		case <-request:
 		case err := <-stopped:
@@ -1246,7 +1227,7 @@ func TestRejectedGenesisKeepsStoredIdentity(t *testing.T) {
 			require.Equal(t, stored.GenesisHash, eth.SeedIdentityForTest(t, dirs, stored.Genesis(), 17))
 			cfg := eth.DiskConfigForTest(dirs)
 			dl := eth.ParseStartArgsForTest(t, cfg, eth.GenesisFileFlagForTest(t, dirs, eth.NamedGenesisForTest(file, file.Name)), "--downloader.api.addr=127.0.0.1:1")
-			cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+			cfg.CaplinConfig.Retention.Sidecars.Slot = 83
 			_, err := startFromDisk(t, cfg, dl)
 			var mismatch *genesiswrite.GenesisMismatchError
 			require.ErrorAs(t, err, &mismatch)
@@ -1378,7 +1359,7 @@ func TestMissingConfigRequiresMatchingGenesisSpec(t *testing.T) {
 			db.Close()
 			require.NoError(t, err)
 			cfg := eth.DiskConfigForTest(dirs)
-			cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+			cfg.CaplinConfig.Retention.Sidecars.Slot = 83
 			_, err = startBackend(t, cfg, nil)
 			require.ErrorContains(t, err, "remove the chaindata directory and run again with --chain")
 			require.EqualValues(t, 17, storedCutoff(t, dirs))
@@ -1418,7 +1399,11 @@ func offlineELTree(t *testing.T, label string) string {
 	key, _, ok := strings.Cut(chainspec.Mainnet.DNSNetwork, "@")
 	require.True(t, ok)
 	domain := label + "..localhost."
-	_, err := new(dns.Msg).SetQuestion(domain, dns.TypeTXT).Pack()
+	resolver := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		t.Error("the discovery TXT query reached the network")
+		return nil, errors.New("offline")
+	}}
+	_, err := resolver.LookupTXT(t.Context(), domain)
 	require.Error(t, err, "the discovery TXT query can be sent")
 	return key + "@" + domain
 }
@@ -1544,7 +1529,15 @@ func TestELKnownChainDialsItsBootnode(t *testing.T) {
 			key, err := crypto.GenerateKey()
 			require.NoError(t, err)
 			addr := listener.Addr().(*net.TCPAddr)
-			spec.Bootnodes = []string{enode.NewV4(&key.PublicKey, addr.IP, addr.Port, 1).URLv4()}
+			var record enr.Record
+			record.Set(enr.IP(addr.IP))
+			record.Set(enr.TCP(addr.Port))
+			record.Set(enr.UDP(1))
+			record.Set(enr.WithEntry(ethproto.ProtocolName, []uint{}))
+			require.NoError(t, enode.SignV4(&record, key))
+			boot, err := enode.New(enode.ValidSchemes, &record)
+			require.NoError(t, err)
+			spec.Bootnodes = []string{boot.String()}
 			spec.DNSNetwork = ""
 			chainspec.RegisterChainSpec(spec.Name, spec)
 			var seed *types.Genesis
@@ -1559,7 +1552,7 @@ func TestELKnownChainDialsItsBootnode(t *testing.T) {
 			conn, err := listener.AcceptTCP()
 			require.NoError(t, err, "no TCP dial to %s bootnode %s", spec.Name, addr)
 			require.NoError(t, conn.Close())
-			checkELDiscovery(t, srv, spec.Bootnodes, chainspec.StaticPeerURLsOfChain(spec.Name), nil)
+			checkELDiscovery(t, srv, []string{boot.URLv4()}, chainspec.StaticPeerURLsOfChain(spec.Name), nil)
 			checkELNetworkID(t, backend, 1)
 		})
 	}
@@ -1910,7 +1903,7 @@ func TestCustomRestartWithUnrepresentableNetworkID(t *testing.T) {
 				require.Empty(t, chainspec.ChainSpecsByGenesisHash(hash))
 				cfg := eth.DiskConfigForTest(dirs)
 				eth.ParseStartFlagsForTest(t, cfg, "mainnet", false, "--downloader.api.addr=127.0.0.1:1", "--caplin.blobs-archive-from-slot=83")
-				require.EqualValues(t, 83, cfg.CaplinConfig.BlobsArchiveFromSlot)
+				require.EqualValues(t, 83, cfg.CaplinConfig.Retention.Sidecars.Slot)
 				cfg.InternalCL = false
 				cfg.TxPool.Disable = true
 				cfg.Snapshot.NoDownloader = true
@@ -1966,7 +1959,7 @@ func TestRejectedGenesisChainIDPreservesBlobCutoff(t *testing.T) {
 		g.Config.ChainID = uint256.NewInt(2)
 		cfg := eth.DiskConfigForTest(dirs)
 		eth.ParseStartArgsForTest(t, cfg, eth.GenesisFileFlagForTest(t, dirs, g), "--keep.stored.chain.config", "--downloader.api.addr=127.0.0.1:1")
-		cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+		cfg.CaplinConfig.Retention.Sidecars.Slot = 83
 		_, err := startBackend(t, cfg, nil)
 		require.ErrorContains(t, err, "genesis chain ID mismatch")
 		require.EqualValues(t, 17, storedCutoff(t, dirs))
@@ -2063,7 +2056,7 @@ func TestNewReleasesChaindataAfterDiscoveryError(t *testing.T) {
 			if input == "webseed" {
 				client := http.DefaultClient
 				t.Cleanup(func() { http.DefaultClient = client })
-				http.DefaultClient = &http.Client{Transport: startTransport(func(*http.Request) (*http.Response, error) {
+				http.DefaultClient = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 					return nil, errors.New("offline")
 				})}
 				old := snapcfg.EmbeddedWebseeds[spec.Name]

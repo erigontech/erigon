@@ -20,6 +20,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -394,22 +395,28 @@ func (l *Log) encodingSize() int {
 	return rlp.ListLen(l.payloadSize())
 }
 
+// encodeRLP builds the log in b, because one write per log costs much less than one write per field.
+// Data that does not fit in b is written on its own, so it is neither copied nor allocated for.
 func (l *Log) encodeRLP(w io.Writer, b []byte) error {
-	if err := rlp.EncodeListPrefix(l.payloadSize(), w, b); err != nil {
-		return err
-	}
-	if err := rlp.EncodeString(l.Address[:], w, b); err != nil {
-		return err
-	}
-	if err := rlp.EncodeListPrefix((1+length.Hash)*len(l.Topics), w, b); err != nil {
-		return err
-	}
+	payloadSize := l.payloadSize()
+	headSize := rlp.ListLen(payloadSize) - len(l.Data)
+	b = slices.Grow(b[:0], headSize)[:headSize]
+	n := rlp.EncodeListPrefixToBuf(payloadSize, b)
+	n += rlp.EncodeStringToBuf(l.Address[:], b[n:])
+	n += rlp.EncodeListPrefixToBuf((1+length.Hash)*len(l.Topics), b[n:])
 	for i := range l.Topics {
-		if err := rlp.EncodeString(l.Topics[i][:], w, b); err != nil {
-			return err
-		}
+		n += rlp.EncodeStringToBuf(l.Topics[i][:], b[n:])
 	}
-	return rlp.EncodeString(l.Data, w, b)
+	rlp.EncodeStringPrefixToBuf(l.Data, b[n:])
+	if len(l.Data) <= cap(b)-headSize {
+		_, err := w.Write(append(b, l.Data...))
+		return err
+	}
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	_, err := w.Write(l.Data)
+	return err
 }
 
 // DecodeRLP implements rlp.Decoder.
@@ -443,7 +450,14 @@ func (logs Logs) encodeRLP(payloadSize int, w io.Writer, b []byte) error {
 	if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
 		return err
 	}
+	buf, direct := w.(*bytes.Buffer)
+	if direct {
+		buf.Grow(payloadSize)
+	}
 	for _, l := range logs {
+		if direct {
+			b = buf.AvailableBuffer()
+		}
 		if err := l.encodeRLP(w, b); err != nil {
 			return err
 		}

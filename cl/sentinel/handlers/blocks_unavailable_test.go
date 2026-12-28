@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -42,11 +43,11 @@ type unavailableBlocksReader struct {
 	blocksBySlot map[uint64]*cltypes.SignedBeaconBlock
 }
 
-func (r *unavailableBlocksReader) ReadBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r *unavailableBlocksReader) ReadBlockBySlotWithCoverage(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
 	if slot == 42 {
-		return nil, snapshot_format.ErrExecutionBodyNotFound
+		return nil, false, snapshot_format.ErrExecutionBodyNotFound
 	}
-	return r.blocksBySlot[slot], nil
+	return r.blocksBySlot[slot], false, nil
 }
 
 func (r *unavailableBlocksReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -65,6 +66,10 @@ type memoryConn struct {
 func (s *memoryStream) Conn() network.Conn {
 	return &memoryConn{}
 }
+
+func (s *memoryStream) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *memoryStream) Stat() network.Stats { return network.Stats{Opened: time.Now()} }
 
 func (s *memoryStream) Protocol() protocol.ID {
 	return protocol.ID(communication.BeaconBlocksByRangeProtocolV2)
@@ -92,14 +97,26 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		beaconConfig: &clparams.MainnetBeaconConfig,
 		ethClock:     getEthClock(t),
 		rateLimiter:  newPeerRateLimiter(),
+		now:          time.Now,
 	}
 
 	t.Run("range", func(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByRangeHandler(stream))
-		require.Zero(t, stream.buffer.Len())
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRangeHandler))
+		requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
+	})
+
+	t.Run("range after a served block", func(t *testing.T) {
+		served, _ := makeBlocksByHeadChain(t, 41, 1)
+		partial := *handlers
+		partial.beaconDB = &unavailableBlocksReader{blocksBySlot: map[uint64]*cltypes.SignedBeaconBlock{41: served[0], 43: blocks[0]}}
+		stream := &memoryStream{}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 41, Count: 3, Step: 1}))
+
+		require.NoError(t, runHandler(t, &partial, stream, partial.beaconBlocksByRangeHandler))
+		require.Equal(t, []uint64{41}, readBlocksByRangeSlots(t, stream, partial.ethClock))
 	})
 
 	t.Run("root", func(t *testing.T) {
@@ -108,7 +125,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		request.Append(common.Hash{0x42})
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, request))
 
-		require.NoError(t, handlers.beaconBlocksByRootHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRootHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 
@@ -116,7 +133,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: common.Hash{0x42}, Count: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByHeadHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByHeadHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 }

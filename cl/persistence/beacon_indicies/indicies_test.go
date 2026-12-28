@@ -338,6 +338,34 @@ func TestReadParentBlockRoot(t *testing.T) {
 	require.Equal(t, mockParentRoot, retrieveParentRoot)
 }
 
+func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	tx, err := db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	slots := []uint64{5, 6, 8, 10}
+	for _, slot := range slots {
+		require.NoError(t, MarkRootCanonical(tx, slot, common.Hash{byte(slot)}))
+	}
+	remaining := func() []uint64 {
+		var got []uint64
+		for _, slot := range slots {
+			root, err := ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			if root != (common.Hash{}) {
+				got = append(got, slot)
+			}
+		}
+		return got
+	}
+
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 6))
+	require.Equal(t, slots, remaining(), "adjacent slots leave no gap")
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 10))
+	require.Equal(t, []uint64{5, 10}, remaining())
+}
+
 func TestTruncateCanonicalChain(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -828,11 +856,6 @@ func (c pruneSeekCursor) Seek(key []byte) ([]byte, []byte, error) {
 	return c.RwCursor.Seek(key)
 }
 
-func (c pruneSeekCursor) First() ([]byte, []byte, error) {
-	c.tx.starts = append(c.tx.starts, nil)
-	return c.RwCursor.First()
-}
-
 func TestPruneBlocksLimitSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T) {
 	for _, tc := range []struct {
 		from, first uint64
@@ -886,6 +909,29 @@ func TestPruneBlocksLimitSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T)
 				suffix, found := bytes.CutPrefix(trace.starts[0], dbutils.EncodeBlockNumber(tc.from))
 				require.Truef(t, found && len(bytes.TrimRight(suffix, "\x00")) == 0, "first cursor position %x, want slot %d", trace.starts[0], tc.from)
 			}
+		})
+	}
+}
+
+func TestReadLastCanonicalBlockRootBefore(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	require.NoError(t, MarkRootCanonical(tx, 5, common.Hash{5}))
+	require.NoError(t, MarkRootCanonical(tx, 7, common.Hash{7}))
+	for _, tc := range []struct {
+		slot uint64
+		want common.Hash
+	}{
+		{slot: 0},
+		{slot: 5},
+		{slot: 6, want: common.Hash{5}},
+		{slot: 7, want: common.Hash{5}},
+		{slot: 8, want: common.Hash{7}},
+		{slot: 1<<32 + 3, want: common.Hash{7}},
+	} {
+		t.Run(fmt.Sprint(tc.slot), func(t *testing.T) {
+			got, err := ReadLastCanonicalBlockRootBefore(tx, tc.slot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }

@@ -183,7 +183,7 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 	publicKey := deposit.Data.PubKey
 	amount := deposit.Data.Amount
 	// Check if pub key is in validator set
-	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey)
+	validatorIndex, has := s.ValidatorIndexByPubkey(publicKey[:])
 	if !has {
 		// Check if the deposit is valid
 		if valid, err := statechange.IsValidDepositSignature(deposit.Data, s.BeaconConfig()); err != nil {
@@ -805,11 +805,11 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 	// Verify signature
 	if imp.FullValidation {
 		valid, err := verifyExecutionPayloadEnvelopeSignature(s, signedEnvelope)
+		if fault := EnvelopeSignatureFault(valid, err); fault != nil {
+			return fmt.Errorf("ProcessExecutionPayloadEnvelope: %w", fault)
+		}
 		if err != nil {
 			return fmt.Errorf("ProcessExecutionPayloadEnvelope: failed to verify signature: %w", err)
-		}
-		if !valid {
-			return errors.New("ProcessExecutionPayloadEnvelope: invalid envelope signature")
 		}
 	}
 
@@ -1483,8 +1483,8 @@ func verifyAttestations(
 ) (bool, error) {
 	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
 	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
-		idxAttestations := state.GetIndexedAttestation(a, attestingIndicies[idx])
-		indexedAttestations = append(indexedAttestations, idxAttestations)
+		// Unsorted but unique: committees of one slot are disjoint.
+		indexedAttestations = append(indexedAttestations, state.GetUnsortedIndexedAttestation(a, attestingIndicies[idx]))
 		return true
 	})
 
@@ -1505,7 +1505,7 @@ func batchVerifyAttestations(
 
 	for idx := range indexedAttestations {
 		go func(idx int) {
-			valid, err := state.IsValidIndexedAttestation(s, indexedAttestations[idx])
+			valid, err := state.IsValidUniqueIndexedAttestation(s, indexedAttestations[idx])
 			c <- indexedAttestationVerificationResult{
 				valid: valid,
 				err:   err,
@@ -1728,7 +1728,7 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 		return nil
 	}
 	// Verify pubkey exists (check validators first, then builders)
-	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey)
+	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey[:])
 	if !exist {
 		return nil
 	}
@@ -1821,41 +1821,61 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 	return nil
 }
 
+// pqRegistrationPlan is a request that passed the checks that read only the validator registry,
+// which a batch never changes.
+type pqRegistrationPlan struct {
+	validatorIndex uint64
+	targetIndex    uint64
+	consolidation  bool
+	req            *solid.ValidatorPQRegistrationRequest
+}
+
 // ProcessValidatorPQRegistrations applies the requests in order. The registration list holds at
-// most one entry per validator and per first 36 bytes of PQ data, so it is indexed only by the
-// validators and prefixes the batch names.
+// most one entry per validator, and registrations (not consolidations, whose PQ data is zero) at
+// most one per first 40 bytes of PQ data, so it is indexed only by the validators, prefixes and
+// consolidation targets the batch names.
 func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest]) error {
 	if requests.Len() == 0 {
 		return nil
 	}
 	cfg := s.BeaconConfig()
+	plans := make([]*pqRegistrationPlan, 0, requests.Len())
 	named := make(map[uint64]struct{}, requests.Len())
-	namedPrefixes := make(map[common.Bytes36]struct{}, requests.Len())
+	namedPrefixes := make(map[common.Bytes40]struct{}, requests.Len())
+	selfRegistered := make(map[uint64]bool)
 	if err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
 		if req == nil {
 			return errors.New("ProcessValidatorPQRegistrations: nil request")
 		}
-		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
-		if err != nil || !ok {
+		plan, err := planValidatorPQRegistration(s, cfg, req)
+		if err != nil || plan == nil {
 			return err
 		}
-		named[validatorIndex] = struct{}{}
-		namedPrefixes[common.Bytes36(req.PQData[:36])] = struct{}{}
+		plans = append(plans, plan)
+		named[plan.validatorIndex] = struct{}{}
+		if plan.consolidation {
+			selfRegistered[plan.targetIndex] = false
+		} else {
+			namedPrefixes[common.Bytes40(req.PQData[:40])] = struct{}{}
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	if len(named) == 0 {
+	if len(plans) == 0 {
 		return nil
 	}
 	registrations := s.GetValidatorPQRegistrations()
 	position := make(map[uint64]int, len(named))
-	prefixOwner := make(map[common.Bytes36]uint64, len(namedPrefixes))
+	prefixOwner := make(map[common.Bytes40]uint64, len(namedPrefixes))
 	registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
 		if _, ok := named[registration.ValidatorIndex]; ok {
 			position[registration.ValidatorIndex] = i
 		}
-		prefix := common.Bytes36(registration.PQData[:36])
+		if _, ok := selfRegistered[registration.ValidatorIndex]; ok {
+			selfRegistered[registration.ValidatorIndex] = registration.TargetIndex == registration.ValidatorIndex
+		}
+		prefix := common.Bytes40(registration.PQData[:40])
 		if _, ok := namedPrefixes[prefix]; ok {
 			prefixOwner[prefix] = registration.ValidatorIndex
 		}
@@ -1863,49 +1883,82 @@ func ProcessValidatorPQRegistrations(s abstract.BeaconState, requests *solid.Lis
 	})
 
 	changed := false
-	err := solid.RangeErr[*solid.ValidatorPQRegistrationRequest](requests, func(_ int, req *solid.ValidatorPQRegistrationRequest, _ int) error {
-		validatorIndex, ok, err := eligibleValidatorForPQRegistration(s, cfg, req)
-		if err != nil || !ok {
-			return err
+	for _, plan := range plans {
+		req := plan.req
+		prefix := common.Bytes40(req.PQData[:40])
+		if plan.consolidation {
+			if !selfRegistered[plan.targetIndex] {
+				continue
+			}
+		} else if owner, taken := prefixOwner[prefix]; taken && owner != plan.validatorIndex {
+			continue
 		}
-		prefix := common.Bytes36(req.PQData[:36])
-		if owner, taken := prefixOwner[prefix]; taken && owner != validatorIndex {
-			return nil
+		registration := &solid.ValidatorPQRegistration{
+			ValidatorIndex: plan.validatorIndex,
+			TargetIndex:    plan.targetIndex,
+			SweepThreshold: req.SweepThreshold,
+			Slot:           s.Slot(),
 		}
-		registration := &solid.ValidatorPQRegistration{ValidatorIndex: validatorIndex, PQData: req.PQData}
-		if overwrite, ok := position[validatorIndex]; ok {
-			delete(prefixOwner, common.Bytes36(registrations.Get(overwrite).PQData[:36]))
+		if !plan.consolidation {
+			registration.PQData = req.PQData
+		}
+		if overwrite, ok := position[plan.validatorIndex]; ok {
+			delete(prefixOwner, common.Bytes40(registrations.Get(overwrite).PQData[:40]))
 			registrations.Set(overwrite, registration)
 		} else {
-			position[validatorIndex] = registrations.Len()
+			position[plan.validatorIndex] = registrations.Len()
 			registrations.Append(registration)
 		}
-		prefixOwner[prefix] = validatorIndex
 		changed = true
-		return nil
-	})
+		if !plan.consolidation {
+			prefixOwner[prefix] = plan.validatorIndex
+		}
+		if _, ok := selfRegistered[plan.validatorIndex]; ok {
+			selfRegistered[plan.validatorIndex] = !plan.consolidation
+		}
+	}
 	if changed {
 		s.SetValidatorPQRegistrations(registrations)
 	}
-	return err
+	return nil
 }
 
-// eligibleValidatorForPQRegistration applies the spec checks that read only the validator
-// registry, which a batch never changes.
-func eligibleValidatorForPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconChainConfig, req *solid.ValidatorPQRegistrationRequest) (uint64, bool, error) {
-	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+// planValidatorPQRegistration applies the spec checks that read only the validator registry. It
+// returns nil for a request the spec ignores.
+func planValidatorPQRegistration(s abstract.BeaconState, cfg *clparams.BeaconChainConfig, req *solid.ValidatorPQRegistrationRequest) (*pqRegistrationPlan, error) {
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey[:])
 	if !exist {
-		return 0, false, nil
+		return nil, nil
 	}
 	validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	if validator.ExitEpoch() != cfg.FarFutureEpoch || !state.HasExecutionWithdrawalCredential(validator, cfg) {
-		return 0, false, nil
+		return nil, nil
 	}
 	withdrawalCredentials := validator.WithdrawalCredentials()
-	return validatorIndex, bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]), nil
+	if !bytes.Equal(withdrawalCredentials[12:], req.SourceAddress[:]) {
+		return nil, nil
+	}
+	plan := &pqRegistrationPlan{validatorIndex: validatorIndex, targetIndex: validatorIndex, req: req}
+	if common.Hash(req.PQData[:32]) != (common.Hash{}) {
+		return plan, nil
+	}
+	plan.consolidation = true
+	targetIndex, exist := s.ValidatorIndexByPubkey(req.PQData[32:])
+	if !exist || targetIndex == validatorIndex || req.SweepThreshold != 0 {
+		return nil, nil
+	}
+	target, err := s.ValidatorForValidatorIndex(int(targetIndex))
+	if err != nil {
+		return nil, err
+	}
+	if !target.Active(state.Epoch(s)) || target.ExitEpoch() != cfg.FarFutureEpoch {
+		return nil, nil
+	}
+	plan.targetIndex = targetIndex
+	return plan, nil
 }
 
 // ProcessBuilderPQRegistrations is the builder counterpart: at most one entry per builder pubkey
@@ -1941,7 +1994,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		builder, ok := requestedBuilders[req.BuilderPubkey]
 		return ok && builder.WithdrawableEpoch == s.BeaconConfig().FarFutureEpoch && builder.ExecutionAddress == req.SourceAddress
 	}
-	namedData := make(map[common.Bytes36]struct{}, requests.Len())
+	namedData := make(map[common.Bytes40]struct{}, requests.Len())
 	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
 		if eligible(req) {
 			namedData[req.PQData] = struct{}{}
@@ -1953,7 +2006,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 	}
 	registrations := s.GetBuilderPQRegistrations()
 	position := make(map[common.Bytes48]int, len(requestedBuilders))
-	registeredData := make(map[common.Bytes36]struct{}, len(namedData))
+	registeredData := make(map[common.Bytes40]struct{}, len(namedData))
 	registrations.Range(func(i int, registration *solid.BuilderPQRegistration, _ int) bool {
 		if _, ok := requestedBuilders[registration.BuilderPubkey]; ok {
 			position[registration.BuilderPubkey] = i
@@ -1971,7 +2024,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		if _, duplicate := registeredData[req.PQData]; duplicate {
 			return true
 		}
-		registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData}
+		registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData, Slot: s.Slot()}
 		if overwrite, ok := position[req.BuilderPubkey]; ok {
 			delete(registeredData, registrations.Get(overwrite).PQData)
 			registrations.Set(overwrite, registration)
@@ -1989,7 +2042,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error {
 	if isValidSwitchToCompoundingRequest(s, consolidationRequest) {
 		// source index
-		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 		if !exist {
 			log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 			return nil
@@ -2012,12 +2065,12 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		return nil
 	}
 	// source/target index and validator
-	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
+	sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for source pubkey", "pubkey", consolidationRequest.SourcePubKey)
 		return nil
 	}
-	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey)
+	targetIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.TargetPubKey[:])
 	if !exist {
 		log.Debug("Validator index not found for target pubkey", "pubkey", consolidationRequest.TargetPubKey)
 		return nil
@@ -2076,7 +2129,6 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		SourceIndex: sourceIndex,
 		TargetIndex: targetIndex,
 	})
-	s.RemoveValidatorPQRegistration(sourceIndex)
 	return nil
 }
 
@@ -2086,7 +2138,7 @@ func isValidSwitchToCompoundingRequest(s abstract.BeaconState, request *solid.Co
 		return false
 	}
 	// Verify pubkey exists
-	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey)
+	vindex, exist := s.ValidatorIndexByPubkey(request.SourcePubKey[:])
 	if !exist {
 		return false
 	}

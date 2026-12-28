@@ -252,11 +252,6 @@ func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
 	return !codeWritten && !ts.wroteAccountLifecycle(addr)
 }
 
-// readCore drives the type-independent part of a versionMap-aware read
-// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
-// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
-// miss, for callers that resolve the value themselves. Result is written into *r
-// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
@@ -264,15 +259,29 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	return created || destructed || recorded
 }
 
+// readCore drives the type-independent part of a versionMap-aware read
+// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
+// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
+// miss, for callers that resolve the value themselves. Result is written into *r
+// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
 	// re-resolved version against itself and miss the divergence. Per-cell, not per-address:
-	// only the tx's own write to this exact cell takes precedence (via writeHit below).
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) {
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
-			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
+	// only the tx's own write to this exact cell takes precedence. An own write needs no
+	// version-map lookup: the reads behind it are recorded, and seal validation checks them.
+	if !commited {
+		if s.writeHit(addr, path, key, r) {
+			if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
+				fmt.Printf("%d (%d.%d) RD (%s) %x %s\n", s.blockNum, s.txIndex, s.version, WriteSetRead, addr, AccountKey{path, key})
+			}
+			r.outcome = outcomeWriteSetHit
+			r.source = WriteSetRead
+			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
+			return
+		}
+		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && !s.hasWrite(addr, path, key) && warmSource(prHeader.Source) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
 			r.version = prHeader.Version
@@ -280,7 +289,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 	}
 
-	var destructedVersion Version
 	destructed, sdRes, ok := s.readSelfDestructMemo(addr)
 	// An in-flight self-destruct may burn a field whose own cell already reads as Done.
 	if ok && sdRes.Status() == MVReadResultDependency {
@@ -288,15 +296,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	}
 	if ok && sdRes.resolved() && destructed {
 		destructTxIndex := sdRes.DepIdx()
-		// A tx always observes its own same-tx write, even after a prior tx's self-destruct.
-		if !commited {
-			if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-				r.outcome = outcomeWriteSetHit
-				r.source = WriteSetRead
-				r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-				return
-			}
-		}
 		// Per-path revival: the field is revived only if a write to THIS path exists at a
 		// strictly higher TxIndex, so a field with no post-SD write reads as the fresh zero.
 		revived := false
@@ -360,9 +359,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					r.version = sdVersion
 					return
 				}
-				// Revived (SelfDestructPath=false): fall through, recording
-				// destructedVersion for the stale-readSet dependency check.
-				destructedVersion = Version{TxIndex: destructTxIndex}
 			}
 		}
 	}
@@ -399,35 +395,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	}
 
 	hdr := ReadHeader{Version: Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}, accSource: res.accSource()}
-
-	if !commited {
-		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-			if res.Status() == MVReadResultDone {
-				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
-						s.recordDep(hdr.Version.TxIndex)
-						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
-								s.blockNum, s.txIndex, s.version,
-								prHeader.Version.TxIndex, prHeader.Version.Incarnation,
-								hdr.Version.TxIndex, hdr.Version.Incarnation,
-								addr, AccountKey{path, key})
-						}
-						s.reads.SetHeader(addr, path, key, hdr)
-					}
-				}
-			}
-			if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-				fmt.Printf("%d (%d.%d) RD (%s) %x %s\n",
-					s.blockNum, s.txIndex, s.version, WriteSetRead,
-					addr, AccountKey{path, key})
-			}
-			r.outcome = outcomeWriteSetHit
-			r.source = WriteSetRead
-			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-			return
-		}
-	}
 
 	switch res.Status() {
 	case MVReadResultDone, MVReadResultValidated:
@@ -793,10 +760,8 @@ func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.
 	}
 }
 
-// SeedOrigin publishes acc as addr's committed origin (at originIndex) for the one
-// write path that obtains a committed account outside the read path: calcFees credits
-// the fee recipients' Balance via a versionedStateReader with no seeding read, so
-// without this their whole-account base is absent and the apply compose wipes it.
+// SeedOrigin publishes the account base for writes computed outside the
+// execution read path, so account composition preserves the other fields.
 func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 	if vm == nil || acc == nil {
 		return
@@ -819,7 +784,10 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 		return
 	}
 	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
-		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+		// A read at originIndex survives a revert, also one of fresh storage that collected no origin.
+		if tr, ok := s.reads.GetStorage(addr, key); !ok || tr.Version.TxIndex != originIndex || !s.origins.hasSlot(addr, key) {
+			s.recordStorageOrigin(addr, key, val) // origin set, published at flush (not a mid-read versionMap write)
+		}
 	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
@@ -854,7 +822,7 @@ func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Accou
 		return nil, UnknownSource, UnknownVersion, false, nil
 	}
 	origin := *committed
-	s.recordAddressOrigin(addr, &origin) // origin write-set, published to the origin map at flush
+	s.recordAddressOrigin(addr, &origin) // origin set, published to the origin map at flush
 	ver = Version{TxIndex: originIndex}
 	// A destructed origin reads absent and is NOT recorded as an AddressPath read (its
 	// SD dependency travels on the field reads). Only an alive origin is recorded, so its
@@ -1425,6 +1393,10 @@ func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash acc
 	case outcomeReturnEmpty:
 		return accounts.EmptyCodeHash, r.source, r.version, nil
 	case outcomeReturnDefault:
+		// currentHash is the stored hash of an existing account: normalize it as readCodeHash does.
+		if currentHash.IsEmpty() {
+			currentHash = accounts.EmptyCodeHash
+		}
 		if r.recordVR {
 			s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{r.hdr, currentHash})
 		}

@@ -459,3 +459,22 @@ func TestElementRootCacheSwapAndPopRehashesOneElement(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyWithoutRootsKeepsSourceElementRootsPrivate(t *testing.T) {
+	src := newCachedList(sequence(8)...)
+	srcRoot, err := src.HashSSZProgressive(func(e *countedElem) ([32]byte, error) { return e.HashSSZ() })
+	require.NoError(t, err)
+	elements := src.ownedProgressiveRoot().elements
+
+	cpy := src.CopyWithoutRoots()
+	require.False(t, elements.shared)
+	require.Equal(t, 8, cpy.Len())
+	require.Equal(t, srcRoot, explicitRoot(t, cpy))
+
+	cpy.Set(0, &countedElem{V: 100})
+	src.Set(1, &countedElem{V: 200})
+	require.Equal(t, uint64(200), src.Get(1).V)
+	require.Equal(t, uint64(0), src.Get(0).V)
+	require.Equal(t, uint64(1), cpy.Get(1).V)
+	require.Same(t, elements, src.ownedProgressiveRoot().elements)
+}
