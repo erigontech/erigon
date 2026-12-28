@@ -490,9 +490,12 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		return
 	}
 	var credits errgroup.Group
-	credits.Go(func() error {
-		return bra.warmBAL(ctx, db, blockCredits(header, body.Withdrawals), nil, balCodeWarmupNone, workers)
-	})
+	if accounts := blockCredits(header, body); len(accounts) > 0 {
+		// warmTxns holds the read transactions that the workers count allows, so this pass does not wait for more.
+		credits.Go(func() error {
+			return bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, accounts, nil, balCodeWarmupNone, min(workers, len(accounts)))
+		})
+	}
 	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
@@ -501,12 +504,15 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 	}
 }
 
-// blockCredits returns the accounts that the block credits without a transaction naming them: the coinbase and the
-// withdrawal recipients.
-func blockCredits(header *types.Header, withdrawals types.Withdrawals) types.BlockAccessList {
-	addresses := make([]common.Address, 0, 1+len(withdrawals))
-	addresses = append(addresses, header.Coinbase)
-	for _, w := range withdrawals {
+// blockCredits returns the accounts that a block can credit outside its transactions: the coinbase of a block that
+// pays fees or a block reward, and the withdrawal recipients. A transaction can name the same account. On Gnosis the
+// block does not credit the withdrawal recipients, so their reads are wasted.
+func blockCredits(header *types.Header, body *types.Body) types.BlockAccessList {
+	addresses := make([]common.Address, 0, 1+len(body.Withdrawals))
+	if len(body.Transactions) > 0 || !header.Difficulty.IsZero() {
+		addresses = append(addresses, header.Coinbase)
+	}
+	for _, w := range body.Withdrawals {
 		addresses = append(addresses, w.Address)
 	}
 	slices.SortFunc(addresses, common.Address.Cmp)

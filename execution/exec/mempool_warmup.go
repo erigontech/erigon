@@ -103,6 +103,9 @@ func (bra *BlockReadAheader) warmSystemCalls(ctx context.Context, db kv.Temporal
 	err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		reader := state.NewReaderV3(readAheadGetter(tx, bra.stateCache, false))
 		for i := range calls {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			data, err := reader.ReadAccountData(accounts.InternAddress(calls[i].Address))
 			if err != nil {
 				return err
@@ -200,7 +203,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		case <-ticker.C:
 		}
 	}
-	lastErr = cmp.Or(lastErr, systemCalls.Wait())
+	lastErr = firstFailure(lastErr, systemCalls.Wait())
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)

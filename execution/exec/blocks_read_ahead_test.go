@@ -1191,9 +1191,7 @@ func TestBlockReadAheaderWaitForRunningWarmupWaitsForBodyWarmup(t *testing.T) {
 
 func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	oldReadAhead := dbg.ReadAhead
-	dbg.SetReadAhead(true)
-	t.Cleanup(func() { dbg.SetReadAhead(oldReadAhead) })
+	enableSystemCallWarmup(t)
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
 	stateCache := newTestStateCache()
 	t.Cleanup(stateCache.Close)
@@ -1213,7 +1211,7 @@ func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
 		domain:       kv.CommitmentDomain,
 		onRead:       func([]byte, kv.GetLatestOptions) { branchReads.Add(1) },
 	}}
-	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: credited[0]}
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: credited[0], Difficulty: *uint256.NewInt(1)}
 	body := &types.Body{Withdrawals: types.Withdrawals{{Address: credited[1]}, {Address: credited[2]}, {Address: credited[1]}}}
 
 	bra := NewBlockReadAheader()
@@ -1229,13 +1227,30 @@ func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
 	require.Positive(t, branchReads.Load(), "the warmup must walk the trie branches of the credited accounts")
 }
 
-func TestBlockCreditsNamesEachAccountOnce(t *testing.T) {
-	header := &types.Header{Coinbase: common.Address{19: 1}}
-	withdrawals := types.Withdrawals{{Address: common.Address{19: 2}}, {Address: common.Address{19: 1}}, {Address: common.Address{19: 2}}}
-	credits := blockCredits(header, withdrawals)
-	require.Len(t, credits, 2)
-	require.Equal(t, common.Address{19: 1}, credits[0].Address)
-	require.Equal(t, common.Address{19: 2}, credits[1].Address)
+func TestBlockCredits(t *testing.T) {
+	coinbase, recipient := common.Address{19: 1}, common.Address{19: 2}
+	txns := types.Transactions{&types.LegacyTx{}}
+	for _, test := range []struct {
+		name        string
+		difficulty  uint64
+		txns        types.Transactions
+		withdrawals types.Withdrawals
+		want        []common.Address
+	}{
+		{name: "each account once", txns: txns, withdrawals: types.Withdrawals{{Address: recipient}, {Address: coinbase}, {Address: recipient}}, want: []common.Address{coinbase, recipient}},
+		{name: "empty block after the merge", withdrawals: types.Withdrawals{{Address: recipient}}, want: []common.Address{recipient}},
+		{name: "empty block before the merge", difficulty: 1, want: []common.Address{coinbase}},
+		{name: "nothing to credit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			header := &types.Header{Coinbase: coinbase, Difficulty: *uint256.NewInt(test.difficulty)}
+			var got []common.Address
+			for _, account := range blockCredits(header, &types.Body{Transactions: test.txns, Withdrawals: test.withdrawals}) {
+				got = append(got, account.Address)
+			}
+			require.Equal(t, test.want, got)
+		})
+	}
 }
 
 func TestPerKeyWarmupKeepsSlotsTheBatchDidNotRead(t *testing.T) {
