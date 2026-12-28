@@ -3535,10 +3535,26 @@ func anyCommonKey[K comparable, A, B any](a map[K]A, b map[K]B) bool {
 	return false
 }
 
-// DependsOn reports whether a write of h can invalidate a read in s: a read of the same
-// cell, or any read of the address when h changes the account lifecycle.
+// A balance or nonce write can revive an account without writing its code hash.
+// A wiped hash then changes from NilCodeHash to EmptyCodeHash.
+const codeHashRevivalPaths uint16 = 1<<BalancePath | 1<<NoncePath
+
+// DependencyMask includes the paths to index for this read. Whole-account
+// writes already match every path at the address.
+func (h ReadHeader) DependencyMask(path AccountPath) uint16 {
+	mask := uint16(1) << path
+	if h.wiped && path == CodeHashPath {
+		mask |= codeHashRevivalPaths
+	}
+	return mask
+}
+
+// DependsOn reports whether a write of h can invalidate a read in s.
 func (s ReadSet) DependsOn(h WriteHeader) bool {
 	if _, ok := s.getHeader(h.Address, h.Path, h.Key); ok {
+		return true
+	}
+	if codeHashRevivalPaths&(1<<h.Path) != 0 && s.codeHash[h.Address].wiped {
 		return true
 	}
 	return h.Path.AffectsAccountLifecycle() && s.hasAnyReadAt(h.Address)
