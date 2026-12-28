@@ -2261,7 +2261,6 @@ type FrameValidationReply struct {
 	Payer          *typesproto.H160       `protobuf:"bytes,2,opt,name=payer,proto3" json:"payer,omitempty"`
 	MaxCost        *typesproto.H256       `protobuf:"bytes,3,opt,name=max_cost,json=maxCost,proto3" json:"max_cost,omitempty"`
 	PayerBalance   *typesproto.H256       `protobuf:"bytes,4,opt,name=payer_balance,json=payerBalance,proto3" json:"payer_balance,omitempty"`
-	Paymaster      bool                   `protobuf:"varint,5,opt,name=paymaster,proto3" json:"paymaster,omitempty"`
 	Deadline       uint64                 `protobuf:"varint,6,opt,name=deadline,proto3" json:"deadline,omitempty"`
 	Dependencies   []*typesproto.H160     `protobuf:"bytes,7,rep,name=dependencies,proto3" json:"dependencies,omitempty"`
 	CreationNonces []*FrameCreationNonce  `protobuf:"bytes,8,rep,name=creation_nonces,json=creationNonces,proto3" json:"creation_nonces,omitempty"`
@@ -2328,13 +2327,6 @@ func (x *FrameValidationReply) GetPayerBalance() *typesproto.H256 {
 		return x.PayerBalance
 	}
 	return nil
-}
-
-func (x *FrameValidationReply) GetPaymaster() bool {
-	if x != nil {
-		return x.Paymaster
-	}
-	return false
 }
 
 func (x *FrameValidationReply) GetDeadline() uint64 {
@@ -2761,7 +2753,6 @@ type FrameSignerDependency struct {
 	Address       *typesproto.H160       `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
 	CodeAllowed   bool                   `protobuf:"varint,2,opt,name=code_allowed,json=codeAllowed,proto3" json:"code_allowed,omitempty"`
 	Canonical     bool                   `protobuf:"varint,3,opt,name=canonical,proto3" json:"canonical,omitempty"`
-	Paymaster     bool                   `protobuf:"varint,4,opt,name=paymaster,proto3" json:"paymaster,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2813,13 +2804,6 @@ func (x *FrameSignerDependency) GetCodeAllowed() bool {
 func (x *FrameSignerDependency) GetCanonical() bool {
 	if x != nil {
 		return x.Canonical
-	}
-	return false
-}
-
-func (x *FrameSignerDependency) GetPaymaster() bool {
-	if x != nil {
-		return x.Paymaster
 	}
 	return false
 }
@@ -3027,13 +3011,12 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\x05count\x18\x02 \x01(\x04R\x05count\"w\n" +
 	"\x16FrameValidationRequest\x12 \n" +
 	"\vtransaction\x18\x01 \x01(\fR\vtransaction\x12;\n" +
-	"\x13expected_block_hash\x18\x02 \x01(\v2\v.types.H256R\x11expectedBlockHash\"\xbc\x04\n" +
+	"\x13expected_block_hash\x18\x02 \x01(\v2\v.types.H256R\x11expectedBlockHash\"\xaf\x04\n" +
 	"\x14FrameValidationReply\x12\x14\n" +
 	"\x05valid\x18\x01 \x01(\bR\x05valid\x12!\n" +
 	"\x05payer\x18\x02 \x01(\v2\v.types.H160R\x05payer\x12&\n" +
 	"\bmax_cost\x18\x03 \x01(\v2\v.types.H256R\amaxCost\x120\n" +
-	"\rpayer_balance\x18\x04 \x01(\v2\v.types.H256R\fpayerBalance\x12\x1c\n" +
-	"\tpaymaster\x18\x05 \x01(\bR\tpaymaster\x12\x1a\n" +
+	"\rpayer_balance\x18\x04 \x01(\v2\v.types.H256R\fpayerBalance\x12\x1a\n" +
 	"\bdeadline\x18\x06 \x01(\x04R\bdeadline\x12/\n" +
 	"\fdependencies\x18\a \x03(\v2\v.types.H160R\fdependencies\x12C\n" +
 	"\x0fcreation_nonces\x18\b \x03(\v2\x1a.remote.FrameCreationNonceR\x0ecreationNonces\x12W\n" +
@@ -3041,8 +3024,8 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\asigners\x18\v \x03(\v2\x1d.remote.FrameSignerDependencyR\asigners\"5\n" +
 	"\x0fRejectionReason\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\x11\n" +
-	"\rNONCE_TOO_LOW\x10\x01J\x04\b\n" +
-	"\x10\vR\x12proxy_dependencies\",\n" +
+	"\rNONCE_TOO_LOW\x10\x01J\x04\b\x05\x10\x06J\x04\b\n" +
+	"\x10\vR\tpaymasterR\x12proxy_dependencies\",\n" +
 	"\x14BlockForTxNumRequest\x12\x14\n" +
 	"\x05txnum\x18\x01 \x01(\x04R\x05txnum\"T\n" +
 	"\x15BlockForTxNumResponse\x12!\n" +
@@ -3062,12 +3045,11 @@ const file_remote_ethbackend_proto_rawDesc = "" +
 	"\x12FrameCreationNonce\x12%\n" +
 	"\aaddress\x18\x01 \x01(\v2\v.types.H160R\aaddress\x12\x1b\n" +
 	"\tmin_nonce\x18\x02 \x01(\x04R\bminNonce\x12\x1b\n" +
-	"\tmax_nonce\x18\x03 \x01(\x04R\bmaxNonce\"\x9d\x01\n" +
+	"\tmax_nonce\x18\x03 \x01(\x04R\bmaxNonce\"\x90\x01\n" +
 	"\x15FrameSignerDependency\x12%\n" +
 	"\aaddress\x18\x01 \x01(\v2\v.types.H160R\aaddress\x12!\n" +
 	"\fcode_allowed\x18\x02 \x01(\bR\vcodeAllowed\x12\x1c\n" +
-	"\tcanonical\x18\x03 \x01(\bR\tcanonical\x12\x1c\n" +
-	"\tpaymaster\x18\x04 \x01(\bR\tpaymaster*W\n" +
+	"\tcanonical\x18\x03 \x01(\bR\tcanonicalJ\x04\b\x04\x10\x05R\tpaymaster*W\n" +
 	"\x05Event\x12\n" +
 	"\n" +
 	"\x06HEADER\x10\x00\x12\x10\n" +
