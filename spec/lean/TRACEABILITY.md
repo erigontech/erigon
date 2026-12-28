@@ -299,6 +299,14 @@ advertisement itself, so the offer does not *confer* quorum yet every vote *is*
 an offer. A rule can be locally satisfied and globally undone, and only the
 prose caught it.
 
+Section 4c's model is cleaner than the code it claims, in one way worth naming.
+`claimOf` reads the block's end as an `Option`, so "never read" is a state of
+its own; `CommitmentRootInfo` carries a bare `BlockMaxTxNum` and spells that
+state as zero. The rule holds of both, and the sentinel is safe because txnum
+zero is genesis alone — but a model that cannot express the absent case is the
+reason the absent case answered *aligned* for as long as it did, and a reader
+checking the rule against the code has to supply that step.
+
 Unmapped in this increment: `Quorum.strictMajority`, `Quorum.at_most_one_quorum_per_coord`,
 `Quorum.split_vote_promotes_nothing`, `mayRetire`, `Quorum.held_set_survives_a_transition`,
 `Quorum.no_retirement_without_quorum`, `floorAtHighWater`,
