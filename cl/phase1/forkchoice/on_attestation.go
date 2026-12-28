@@ -359,9 +359,9 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 		f.queueVotes(message, indices)
 		return
 	}
-	version := f.prepareVoteUpdate(f.slotStartsRunThrough)
+	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
 	for _, index := range indices {
-		f.applyLatestMessage(index, message, version)
+		f.applyLatestMessage(index, message, gloas)
 	}
 }
 
@@ -390,32 +390,31 @@ func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
 	if !ok {
 		return
 	}
-	version := f.prepareVoteUpdate(currentSlot)
+	gloas := f.prepareVoteUpdate(currentSlot)
 	for index, message := range pending {
-		f.applyLatestMessage(index, message, version)
+		f.applyLatestMessage(index, message, gloas)
 	}
 	delete(f.pendingVotes, slot)
 	clear(pending)
 	f.drainedVotes = pending
 }
 
-func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) clparams.StateVersion {
-	version := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot))
-	if version >= clparams.GloasVersion {
+func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
+	gloas := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot)) >= clparams.GloasVersion
+	if gloas {
 		f.voteTally = voteTally{}
 	}
-	return version
+	return gloas
 }
 
-func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage, version clparams.StateVersion) {
-	if version >= clparams.IzarVersion && message.Epoch < f.beaconCfg.IzarForkEpoch {
+func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage, gloas bool) {
+	if message.Epoch < f.beaconCfg.IzarForkEpoch && f.computeEpochAtSlot(f.Slot()) >= f.beaconCfg.IzarForkEpoch {
 		return
 	}
 	if f.isUnequivocating(index) {
 		return
 	}
 	previous, has := f.getLatestMessage(index)
-	gloas := version >= clparams.GloasVersion
 	if gloas {
 		if has && message.Slot <= previous.Slot {
 			return
