@@ -757,7 +757,6 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 // checkpoints so the two can't drift. The BAL supplies the touched-key set; every value
 // (and the seeded EIP-161 removal) is read from the version map view over base, the
 // state before the block: the map holds every in-block write, so a later base adds nothing.
-// keys may be nil; the feed path then hashes the BAL keys itself.
 func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) ([]byte, func() error, error) {
 	reader := &asOfStateReader{sd: cc.doms, roTx: cc.roTx, txNum: t.lastTxNum + 1, dr: cc.asOfReader.dr, prefetched: cc.branchPrefetch, cur: vm, curTxNum: t.lastTxNum}
 	if cc.balUpdates == nil {
@@ -779,9 +778,6 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 	cc.balBlock = true
 	var err error
 	if cc.branchPrefetch != nil {
-		if keys == nil {
-			keys = hashBALKeys(req.bal)
-		}
 		err = cc.emitBALFeed(cc.foldView(vm, t.lastTxNum, base), req.bal, keys, afterTxIndex, maxTxIndex)
 	} else {
 		cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
