@@ -494,15 +494,17 @@ func linkedAncestors(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, missing comm
 	}
 }
 
-// firstBlockWithMissingParent returns the first block whose parent is neither known, in the
-// batch, nor rejected for a cause of its own.
 func firstBlockWithMissingParent(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, rejected map[common.Hash]error) *cltypes.SignedBeaconBlock {
+	roots := make([]common.Hash, len(blocks))
 	inBatch := make(map[common.Hash]struct{}, len(blocks))
-	for _, block := range blocks {
-		root, _ := block.Block.HashSSZ()
-		inBatch[root] = struct{}{}
+	for i, block := range blocks {
+		roots[i], _ = block.Block.HashSSZ()
+		inBatch[roots[i]] = struct{}{}
 	}
-	for _, block := range blocks {
+	for i, block := range blocks {
+		if _, ok := cfg.forkChoice.GetHeader(roots[i]); ok {
+			continue
+		}
 		parentRoot := block.Block.ParentRoot
 		if _, ok := inBatch[parentRoot]; ok || rejected[parentRoot] != nil && !errors.Is(rejected[parentRoot], errUnexpectedProposerSignature) {
 			continue
@@ -583,16 +585,16 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, cause.Error(), cause)
 			continue
 		}
-		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
-			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
-			time.Sleep(time.Millisecond)
-			continue
-		}
-
 		if _, ok := cfg.forkChoice.GetHeader(blockRoot); ok {
 			if block.Block.Slot >= args.targetSlot {
 				return true
 			}
+			continue
+		}
+
+		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
+			time.Sleep(time.Millisecond)
 			continue
 		}
 
@@ -1072,6 +1074,16 @@ type anchorEnvelopeStore interface {
 
 type anchorEnvelopeRecoverer func(context.Context) error
 
+// A checkpoint can cross the fork on skipped slots. Its state then contains
+// a bid copied from the last inline payload, which has no envelope.
+func anchorHasNoEnvelope(anchor *state.CachingBeaconState) bool {
+	cfg := anchor.BeaconConfig()
+	if bid := anchor.GetLatestExecutionPayloadBid(); bid != nil && bid.Slot == cfg.GenesisSlot {
+		return true
+	}
+	return state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
+}
+
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
 // Only children that build on the anchor's FULL payload require envelope recovery.
 func ensureAnchorEnvelopeForChild(
@@ -1093,14 +1105,19 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
+	var noEnvelope bool
 	var anchorBid *cltypes.ExecutionPayloadBid
 	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
+		noEnvelope = anchorHasNoEnvelope(s)
 		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
 			anchorBid = bid.Copy()
 		}
 		return nil
 	}); err != nil {
 		return false
+	}
+	if noEnvelope {
+		return true
 	}
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
 	if anchorBid == nil || childBid == nil || childBid.Message == nil {
