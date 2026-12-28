@@ -1423,9 +1423,9 @@ func mainnetConfig() BeaconChainConfig {
 }
 
 const (
-	maxSecondsPerSlot  = 3600
-	maxEpochsPerTimer  = 100
-	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / maxEpochsPerTimer
+	MaxSecondsPerSlot  = 3600
+	MaxEpochsPerTimer  = 100
+	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / MaxEpochsPerTimer
 )
 
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
@@ -1477,7 +1477,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.SlotsPerEpoch > maxSecondsPerEpoch {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_EPOCH is %d, want at most %d", beaconCfg.SlotsPerEpoch, maxSecondsPerEpoch)
 	}
-	if maxSeconds := min(maxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
+	if maxSeconds := min(MaxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("a slot has %d seconds, want 1 to %d: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH", beaconCfg.SecondsPerSlot, maxSeconds)
 	}
 	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {

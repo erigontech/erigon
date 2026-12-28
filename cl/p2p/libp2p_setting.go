@@ -62,7 +62,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		BehaviourPenaltyDecay:       scoreDecay(10*oneEpochDuration, beaconConfig), // 10 epochs
 		DecayInterval:               oneSlotDuration,
 		DecayToZero:                 gossip.DecayToZero,
-		RetainScore:                 100 * oneEpochDuration, // Retain for 100 epochs
+		RetainScore:                 clparams.MaxEpochsPerTimer * oneEpochDuration, // Retain for 100 epochs
 		SeenMsgTTL:                  seenTTL,
 	}
 	pubsubQueueSize := 600
