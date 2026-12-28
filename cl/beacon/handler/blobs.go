@@ -37,14 +37,10 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 var blobSidecarSSZLenght = (*cltypes.BlobSidecar)(nil).EncodingSizeSSZ()
-
-type caplinBlobSnapshotReader interface {
-	FrozenBlobs() uint64
-	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
-}
 
 func parseSelector[K comparable](r *http.Request, name string, parse func(string) (K, error)) (map[K]struct{}, error) {
 	values, err := beaconhttp.StringListFromQueryParams(r, name)
@@ -110,7 +106,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 	}
 	tx.Rollback()
 
-	out, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot == blockRoot)
+	out, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -144,13 +140,15 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 		WithOptimistic(isOptimistic), nil
 }
 
-func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot common.Hash, canonical bool) ([]*cltypes.BlobSidecar, bool, error) {
-	if canonical && a.caplinSnapshots != nil && slot < a.caplinSnapshots.FrozenBlobs() {
-		sidecars, err := a.caplinSnapshots.ReadBlobSidecars(slot)
+func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot, canonicalRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
+	if canonicalRoot == blockRoot || canonicalRoot == (common.Hash{}) {
+		frozen, _, err := freezeblocks.ReadFrozenBlobSidecars(a.caplinSnapshots, slot, blockRoot)
 		if err != nil {
 			return nil, false, err
 		}
-		return sidecars, len(sidecars) != 0, nil
+		if len(frozen) > 0 {
+			return frozen, true, nil
+		}
 	}
 	return a.blobStoage.ReadBlobSidecars(ctx, slot, blockRoot)
 }
@@ -315,11 +313,15 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 		})
 		indicies = filtered
 	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
 	tx.Rollback()
 
 	// collect the blobs
 	blobs := solid.NewStaticListSSZ[*cltypes.Blob](int(a.beaconChainCfg.MaxBlobCommittmentsPerBlock), int(cltypes.BYTES_PER_BLOB))
-	blobSidecars, found, err := a.readBlobSidecars(ctx, slot, blockRoot, canonical)
+	blobSidecars, found, err := a.readBlobSidecars(ctx, slot, blockRoot, canonicalRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}

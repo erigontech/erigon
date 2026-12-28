@@ -33,16 +33,21 @@ import (
 	"time"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto/kzg"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -51,6 +56,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
@@ -94,6 +101,42 @@ func TestBlobHistoryDownloadStartsOnlyAfterBlockHistoryFinishes(t *testing.T) {
 	require.True(t, downloader.started)
 	require.Equal(t, uint64(99), downloader.headSlot)
 	require.NotNil(t, downloader.notify)
+}
+
+func historyAntiquary(t *testing.T, cfg *clparams.BeaconChainConfig, caplin clparams.CaplinConfig) *antiquary.Antiquary {
+	t.Helper()
+	r := caplin.Retention
+	return antiquary.NewAntiquary(t.Context(), nil, nil, nil, cfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), r.States, r.Blocks, r.Sidecars.Archive, caplin.SnapshotGenerationEnabled, r.Sidecars.Slot, nil, nil)
+}
+
+func TestHistoryDownloadDoesNotEnableBlobSnapshotsForSidecarDistance(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sidecars   clparams.CaplinFloor
+		immediate  bool
+		wantNotify bool
+	}{
+		{"distance", clparams.CaplinFloor{Distance: 200_000}, false, false},
+		{"immediate", clparams.CaplinFloor{}, true, true},
+		{"archive", clparams.CaplinFloor{Archive: true}, false, true},
+		{"bounded archive", clparams.CaplinFloor{Archive: true, Slot: 9_000_000}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beacon := &clparams.MainnetBeaconConfig
+			caplin := clparams.CaplinConfig{
+				Retention:                 clparams.CaplinRetention{Blocks: true, Sidecars: tc.sidecars},
+				ImmediateBlobsBackfilling: tc.immediate,
+				SnapshotGenerationEnabled: true,
+			}
+			blobs := &recordingBlobHistoryDownloader{}
+			require.NoError(t, SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg: beacon, caplinConfig: caplin, antiquary: historyAntiquary(t, beacon, caplin),
+				downloader: &failingHistoryDownloader{finished: true}, blobDownloader: blobs, logger: log.New(),
+			}, t.Context(), log.New()))
+			require.True(t, blobs.started)
+			require.Equal(t, tc.wantNotify, blobs.notify != nil)
+		})
+	}
 }
 
 func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
@@ -259,8 +302,9 @@ func (*failingHistoryDownloader) SetNeverSkip(bool)                            {
 func (*failingHistoryDownloader) SetOnNewBlock(network.OnNewBlock)             {}
 func (*failingHistoryDownloader) SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error) {
 }
-func (*failingHistoryDownloader) SetSlotToDownload(uint64)  {}
-func (*failingHistoryDownloader) SetThrottle(time.Duration) {}
+func (*failingHistoryDownloader) SetSlotToDownload(uint64)   {}
+func (*failingHistoryDownloader) SetStoredBlockFloor(uint64) {}
+func (*failingHistoryDownloader) SetThrottle(time.Duration)  {}
 func (d *failingHistoryDownloader) GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool {
 	return d.gloasEnvelopeSignatureVerifiable
 }
@@ -455,13 +499,25 @@ func TestHistoryDownloadPersistsInitialGloasBlockWithoutPayloadClassification(t 
 	}))
 }
 
-func TestHistoryDownloadStoresOnlyVerifiableEnvelopeSignatures(t *testing.T) {
+func TestWriteDownloadedBlockWritesEnvelopeSignature(t *testing.T) {
+	stored := common.Bytes96{1}
 	for _, test := range []struct {
-		name       string
-		verifiable bool
+		name         string
+		inSnapshots  bool
+		stored       []byte
+		verifiable   bool
+		wantReceived bool
 	}{
-		{name: "verifiable signature is stored", verifiable: true},
-		{name: "unverifiable signature is not stored"},
+		{name: "snapshot block, unverifiable copy is stored", inSnapshots: true, wantReceived: true},
+		{name: "snapshot block, verified copy is stored", inSnapshots: true, verifiable: true, wantReceived: true},
+		{name: "database block, unverifiable copy keeps it", stored: stored[:]},
+		{name: "snapshot block, unverifiable copy keeps it", inSnapshots: true, stored: stored[:]},
+		{name: "database block, verified copy replaces it", stored: stored[:], verifiable: true, wantReceived: true},
+		{name: "snapshot block, verified copy replaces it", inSnapshots: true, stored: stored[:], verifiable: true, wantReceived: true},
+		{name: "database block, unverifiable copy repairs a wrong length", stored: stored[:95], wantReceived: true},
+		{name: "snapshot block, unverifiable copy repairs a wrong length", inSnapshots: true, stored: stored[:95], wantReceived: true},
+		{name: "database block, verified copy repairs a wrong length", stored: stored[:95], verifiable: true, wantReceived: true},
+		{name: "snapshot block, verified copy repairs a wrong length", inSnapshots: true, stored: stored[:95], verifiable: true, wantReceived: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
@@ -471,160 +527,44 @@ func TestHistoryDownloadStoresOnlyVerifiableEnvelopeSignatures(t *testing.T) {
 			blockRoot, err := block.Block.HashSSZ()
 			require.NoError(t, err)
 			envelope.Message.BeaconBlockRoot = blockRoot
-
-			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			dirs := datadir.New(t.TempDir())
-			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
-			t.Cleanup(snapshots.Close)
-			stop := errors.New("stop after downloaded block")
-			downloader := &oneBlockHistoryDownloader{
-				failingHistoryDownloader: failingHistoryDownloader{err: stop, gloasEnvelopeSignatureVerifiable: test.verifiable},
-				block:                    block,
-				envelope:                 envelope,
+			require.NotEqual(t, stored, envelope.Signature)
+			want := stored
+			if test.wantReceived {
+				want = envelope.Signature
 			}
-
-			err = SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
-				beaconCfg:    cfg,
-				downloader:   downloader,
-				startingRoot: blockRoot,
-				startingSlot: block.Block.Slot,
-				indiciesDB:   db,
-				sn:           snapshots,
-				logger:       log.New(),
-			}, t.Context(), log.New())
-			require.ErrorIs(t, err, stop)
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				storedBlock, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
-				require.NoError(t, err)
-				require.NotEmpty(t, storedBlock)
-				blockNumber, err := beacon_indicies.ReadExecutionBlockNumber(tx, blockRoot)
-				require.NoError(t, err)
-				require.NotNil(t, blockNumber)
-				require.Equal(t, envelope.Message.Payload.BlockNumber, *blockNumber)
-				blockHash, err := beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
-				require.NoError(t, err)
-				require.Equal(t, envelope.Message.Payload.BlockHash, blockHash)
-				signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-				require.NoError(t, err)
-				require.Equal(t, test.verifiable, found)
-				if found {
-					require.Equal(t, envelope.Signature, signature)
-				}
-				return nil
-			}))
-		})
-	}
-}
-
-func TestWriteDownloadedBlockStoresOnlyVerifiableSignaturesForSnapshottedBlock(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		verifiable bool
-	}{
-		{name: "verifiable signature is stored", verifiable: true},
-		{name: "unverifiable signature is not stored"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-			block.Block.Slot = bid.Slot
-			block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
-			envelope.Message.BeaconBlockRoot = blockRoot
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 
+			if test.stored != nil {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), test.stored)
+				}))
+			}
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return writeDownloadedBlock(tx, block, envelope, true, test.verifiable)
+				return writeDownloadedBlock(tx, block, envelope, test.inSnapshots, test.verifiable)
 			}))
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				storedBlock, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
 				require.NoError(t, err)
-				require.Empty(t, storedBlock)
-				signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-				require.NoError(t, err)
-				require.Equal(t, test.verifiable, found)
-				if found {
-					require.Equal(t, envelope.Signature, signature)
+				if test.inSnapshots {
+					require.Empty(t, storedBlock)
+				} else {
+					require.NotEmpty(t, storedBlock)
+					executionBlockNumber, err := beacon_indicies.ReadExecutionBlockNumber(tx, blockRoot)
+					require.NoError(t, err)
+					require.NotNil(t, executionBlockNumber)
+					require.Equal(t, envelope.Message.Payload.BlockNumber, *executionBlockNumber)
+					executionHash, err := beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
+					require.NoError(t, err)
+					require.Equal(t, envelope.Message.Payload.BlockHash, executionHash)
 				}
-				return nil
-			}))
-		})
-	}
-}
-
-func TestWriteDownloadedBlockPreservesExistingEnvelopeSignature(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		inSnapshots bool
-	}{
-		{name: "database block"},
-		{name: "snapshot block", inSnapshots: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-			block.Block.Slot = bid.Slot
-			block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
-			envelope.Message.BeaconBlockRoot = blockRoot
-			existingSignature := common.Bytes96{1}
-			require.NotEqual(t, existingSignature, envelope.Signature)
-			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot, existingSignature)
-			}))
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return writeDownloadedBlock(tx, block, envelope, test.inSnapshots, true)
-			}))
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				signature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
 				require.NoError(t, err)
 				require.True(t, found)
-				require.Equal(t, existingSignature, signature)
+				require.Equal(t, want, signature)
 				return nil
 			}))
 		})
 	}
-}
-
-func TestWriteDownloadedBlockReplacesMalformedExistingEnvelopeSignature(t *testing.T) {
-	cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	block.Block.Slot = bid.Slot
-	block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
-	blockRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	envelope.Message.BeaconBlockRoot = blockRoot
-	malformedSignature := make([]byte, 95)
-	malformedSignature[0] = 1
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), malformedSignature)
-	}))
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return writeDownloadedBlock(tx, block, envelope, false, true)
-	}))
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		storedBlock, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
-		require.NoError(t, err)
-		require.NotEmpty(t, storedBlock)
-		executionBlockNumber, err := beacon_indicies.ReadExecutionBlockNumber(tx, blockRoot)
-		require.NoError(t, err)
-		require.NotNil(t, executionBlockNumber)
-		require.Equal(t, envelope.Message.Payload.BlockNumber, *executionBlockNumber)
-		executionHash, err := beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
-		require.NoError(t, err)
-		require.Equal(t, envelope.Message.Payload.BlockHash, executionHash)
-		storedSignature, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
-		require.NoError(t, err)
-		require.True(t, found)
-		require.Equal(t, envelope.Signature, storedSignature)
-		return nil
-	}))
 }
 
 func TestHistoryDownloadEmptyGloasBlockStoresNoEnvelopeSignature(t *testing.T) {
@@ -661,6 +601,198 @@ func TestHistoryDownloadEmptyGloasBlockStoresNoEnvelopeSignature(t *testing.T) {
 		require.False(t, found)
 		return nil
 	}))
+}
+
+type storedHistoryEngine struct{ testExecutionEngine }
+
+func (*storedHistoryEngine) HasBlock(context.Context, common.Hash) (bool, error) { return true, nil }
+
+func denebHistory(t *testing.T, denseFrom, head uint64) (*clparams.BeaconChainConfig, []*cltypes.SignedBeaconBlock) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.MinEpochsForBlobSidecarsRequests = 4
+	cfg.InitializeForkSchedule()
+	blocks := make([]*cltypes.SignedBeaconBlock, head+1)
+	var parent common.Hash
+	for slot := uint64(0); slot <= head; slot++ {
+		if slot < denseFrom && slot%500 != 0 {
+			continue
+		}
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		block.Block.Body.ExecutionPayload.BlockNumber = slot
+		block.Block.Body.ExecutionPayload.BlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(slot + 1))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		parent = root
+		blocks[slot] = block
+	}
+	return &cfg, blocks
+}
+
+func runStoredHistory(t *testing.T, cfg *clparams.BeaconChainConfig, caplin clparams.CaplinConfig, db kv.RwDB, sn *freezeblocks.CaplinSnapshots, blocks []*cltypes.SignedBeaconBlock, insert bool) []ancestorRequest {
+	t.Helper()
+	var requests []ancestorRequest
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+		peer := &chainTipAncestorSentinel{t: t, clock: clock, cfg: cfg, serve: servingChain(0, blocks...)}
+		client := rpc.NewBeaconRpcP2P(ctx, forwardSyncAncestorSentinel{chainTipAncestorSentinel: peer}, cfg, clock)
+		engine := &storedHistoryEngine{testExecutionEngine{supportInsertion: insert}}
+		d := network.NewBackwardBeaconDownloader(ctx, client, sn, engine, db, cfg)
+		head := blocks[len(blocks)-1].Block
+		root, err := head.HashSSZ()
+		require.NoError(t, err)
+		err = SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+			beaconCfg: cfg, caplinConfig: caplin, antiquary: historyAntiquary(t, cfg, caplin),
+			downloader: d, engine: engine, indiciesDB: db, sn: sn, startingSlot: head.Slot, startingRoot: root,
+			blockReader: freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg), logger: log.New(),
+			waitForAllRoutines: true, backfillingThrottling: time.Second,
+		}, ctx, log.New())
+		synctest.Wait()
+		requests = peer.requests
+		assert.True(t, d.Finished(), "progress %d, ranges %v", d.Progress(), requests)
+		assert.NoError(t, err)
+	})
+	return requests
+}
+
+func TestHistoryDownloadRestartsWithStoredBlocks(t *testing.T) {
+	cfg, chain := denebHistory(t, 0, 400)
+	require.Equal(t, uint64(256), cfg.BlobSidecarServeRangeStartSlot(400))
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	for _, tc := range []struct {
+		name               string
+		distance           uint64
+		immediate, keepAll bool
+		peerFrom, missing  int
+		wantRequests       int
+	}{
+		{"default", 0, false, false, 104, 0, 1},
+		{"immediate", 0, true, false, 104, 0, 1},
+		{"distance", 192, false, false, 104, 0, 0},
+		{"distance with full peer", 192, false, false, 0, 0, 0},
+		{"missing inside window", 192, false, false, 104, 300, 1},
+		{"missing near head", 192, false, false, 104, 360, 1},
+		{"block archive", 192, false, true, 0, 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range chain[100:] {
+					if block.Block.Slot != uint64(tc.missing) {
+						require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+					}
+				}
+				return nil
+			}))
+			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
+			caplin.Retention.Blocks = tc.keepAll
+			caplin.Retention.Sidecars.Distance = tc.distance
+			requests := runStoredHistory(t, cfg, caplin, db, sn, chain[tc.peerFrom:], true)
+			require.Len(t, requests, tc.wantRequests)
+			if tc.missing != 0 || tc.keepAll {
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					stored, err := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg).ReadBeaconBlockBodyBySlot(t.Context(), tx, uint64(tc.missing))
+					require.NoError(t, err)
+					require.NotNil(t, stored)
+					return nil
+				}))
+			}
+		})
+	}
+}
+
+func TestHistoryDownloadReusesStoredHeadWithoutExecutionHistory(t *testing.T) {
+	for _, insert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("insertion=%t", insert), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+			block.Block.Slot = 100
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+			}))
+			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(sn.Close)
+			var caplin clparams.CaplinConfig
+			caplin.Retention.Sidecars.Distance = 200_000
+			require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, []*cltypes.SignedBeaconBlock{block}, insert))
+		})
+	}
+}
+
+func TestHistoryDownloadReusesBlocksInSnapshots(t *testing.T) {
+	const end = snaptype.CaplinMergeLimit
+	const from = end - 160
+	cfg, chain := denebHistory(t, from, end+63)
+	sn := historySegment(t, cfg, 0, func(slot uint64, _ common.Hash) *cltypes.SignedBeaconBlock {
+		return chain[slot]
+	})
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chain[from:end] {
+			header, _, _, err := sn.ReadHeader(block.Block.Slot, tx)
+			require.NoError(t, err)
+			require.Equal(t, block.SignedBeaconBlockHeader(), header)
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+		}
+		return beacon_indicies.PruneBlocks(tx, end)
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 192
+	for _, head := range []uint64{end + 63, end + 10, end - 1} {
+		t.Run(fmt.Sprint(head), func(t *testing.T) {
+			blocks := chain[from : head+1]
+			runStoredHistory(t, cfg, caplin, db, sn, blocks, true)
+			for _, req := range runStoredHistory(t, cfg, caplin, db, sn, blocks, true) {
+				require.GreaterOrEqual(t, req.start, uint64(end))
+			}
+		})
+	}
+}
+
+func TestHistoryDownloadReusesAnEmptyGloasBlockInSnapshots(t *testing.T) {
+	const head = snaptype.CaplinMergeLimit - 1
+	cfg, _, _, _, _ := validAnchorEnvelopeFixture(t, 1)
+	cfg.MinEpochsForBlobSidecarsRequests = 1
+	floor := cfg.BlobSidecarServeRangeStartSlot(head)
+	var blocks []*cltypes.SignedBeaconBlock
+	sn := historySegment(t, cfg, 0, func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		if slot%500 != 0 && slot != floor && slot != head-1 && slot != head {
+			return nil
+		}
+		b := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		b.Block.Slot, b.Block.ParentRoot = slot, parent
+		bid := b.Block.Body.GetSignedExecutionPayloadBid().Message
+		bid.BlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(slot))
+		if slot > floor {
+			bid.ParentBlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(floor))
+		}
+		if slot >= floor {
+			blocks = append(blocks, b)
+		}
+		return b
+	})
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, b := range blocks {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true))
+			if b.Block.Slot != head-1 {
+				root, err := b.Block.HashSSZ()
+				require.NoError(t, err)
+				require.NoError(t, beacon_indicies.WriteExecutionBlockNumber(tx, root, b.Block.Slot))
+				require.NoError(t, beacon_indicies.WriteExecutionBlockHash(tx, root, b.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash))
+			}
+		}
+		return beacon_indicies.PruneBlocks(tx, head+1)
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 200_000
+	require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, blocks[len(blocks)-1:], true))
 }
 
 type descendingHistoryDownloader struct {
@@ -728,6 +860,128 @@ func TestHistoryDownloadFetchesOneWindowOfBlocksForSidecarDistance(t *testing.T)
 
 			require.ErrorIs(t, err, stop)
 			require.Equal(t, tc.wantFloor, downloader.finishedAt)
+		})
+	}
+}
+
+type keyedHistoryDownloader struct {
+	oneBlockHistoryDownloader
+	keys *network.BackwardBeaconDownloader
+}
+
+func (d *keyedHistoryDownloader) GloasEnvelopeSignatureVerifiable(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	return d.keys.GloasEnvelopeSignatureVerifiable(block, envelope)
+}
+
+type envelopeHistoryEngine struct {
+	header *types.Header
+	bal    hexutil.Bytes
+}
+
+func (e envelopeHistoryEngine) GetHeaderByHash(context.Context, common.Hash) (*types.Header, error) {
+	return e.header, nil
+}
+
+func (e envelopeHistoryEngine) GetPayloadBodiesByHash(context.Context, []common.Hash) ([]*engine_types.ExecutionPayloadBodyV2, error) {
+	return []*engine_types.ExecutionPayloadBodyV2{{Transactions: []hexutil.Bytes{}, Withdrawals: types.Withdrawals{}, BlockAccessList: &e.bal}}, nil
+}
+
+func TestHistoryDownloadServesBackfilledEnvelopeSignature(t *testing.T) {
+	stored := common.Bytes96{1}
+	signer, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name           string
+		builderIndex   uint64
+		unknownBuilder bool
+		stored         []byte
+		wantStored     bool
+	}{
+		{name: "unknown builder, nothing stored", unknownBuilder: true},
+		{name: "unknown builder keeps a stored signature", unknownBuilder: true, stored: stored[:], wantStored: true},
+		{name: "unknown builder repairs a wrong length", unknownBuilder: true, stored: stored[:95]},
+		{name: "known builder, nothing stored"},
+		{name: "known builder replaces a stored signature", stored: stored[:]},
+		{name: "self build replaces a stored signature", builderIndex: clparams.BuilderIndexSelfBuild, stored: stored[:]},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, anchorState, bid, envelope, _ := validAnchorEnvelopeFixture(t, test.builderIndex)
+			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			block.Block.Slot = bid.Slot
+			block.Block.ParentRoot = bid.ParentBlockRoot
+			block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
+			if test.unknownBuilder {
+				anchorState.SetBuilders(solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ()))
+			}
+			blockRoot, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			envelope.Message.BeaconBlockRoot = blockRoot
+			signAnchorEnvelope(t, anchorState, signer, envelope, bid.Slot)
+
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			if test.stored != nil {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), test.stored)
+				}))
+			}
+			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(snapshots.Close)
+			keys := network.NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, cfg)
+			keys.SetGloasEnvelopeSignatureValidator(anchorState)
+			stop := errors.New("stop after downloaded block")
+			downloader := &keyedHistoryDownloader{
+				oneBlockHistoryDownloader: oneBlockHistoryDownloader{failingHistoryDownloader: failingHistoryDownloader{err: stop}, block: block, envelope: envelope},
+				keys:                      keys,
+			}
+
+			err = SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg: cfg, downloader: downloader, startingRoot: blockRoot, startingSlot: block.Block.Slot,
+				indiciesDB: db, sn: snapshots, logger: log.New(),
+			}, t.Context(), log.New())
+			require.ErrorIs(t, err, stop)
+
+			child := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			child.Block.Slot = block.Block.Slot + 1
+			child.Block.ParentRoot = blockRoot
+			child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
+			child.Block.Body.ParentExecutionRequests = envelope.Message.ExecutionRequests
+			requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
+			header, err := envelope.Message.Payload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil)
+			require.NoError(t, err)
+			rebuilder := envelope_history.NewRebuilder(cfg, nil, envelopeHistoryEngine{header: header, bal: envelope.Message.Payload.BlockAccessList.Bytes()})
+			var prepared *envelope_history.PreparedRebuild
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				storedBlock, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
+				require.NoError(t, err)
+				require.NotEmpty(t, storedBlock)
+				blockNumber, err := beacon_indicies.ReadExecutionBlockNumber(tx, blockRoot)
+				require.NoError(t, err)
+				require.NotNil(t, blockNumber)
+				require.Equal(t, envelope.Message.Payload.BlockNumber, *blockNumber)
+				blockHash, err := beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
+				require.NoError(t, err)
+				require.Equal(t, envelope.Message.Payload.BlockHash, blockHash)
+				prepared, err = rebuilder.PrepareFromBlocks(tx, block.Block.Slot, blockRoot, block, child.Block.Slot, child)
+				return err
+			}))
+			require.NotNil(t, prepared, "the envelope cannot be served")
+			if !test.unknownBuilder {
+				require.NoError(t, verifyAnchorEnvelopeSignature(cfg, anchorState, envelope, bid.Slot))
+			}
+			served, err := rebuilder.Rebuild(t.Context(), prepared)
+			require.NoError(t, err)
+			require.NotNil(t, served)
+
+			want := *envelope
+			if test.wantStored {
+				want.Signature = stored
+			}
+			require.Equal(t, want.Signature, served.Signature)
+			wantSSZ, err := want.EncodeSSZ(nil)
+			require.NoError(t, err)
+			servedSSZ, err := served.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, wantSSZ, servedSSZ)
 		})
 	}
 }

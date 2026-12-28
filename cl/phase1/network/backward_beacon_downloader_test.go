@@ -2387,6 +2387,18 @@ func TestBackwardBeaconDownloaderSkipsGloasPayloadProvenEmptyBySuccessor(t *test
 	require.Equal(t, stored.Block.ParentRoot, downloader.expectedRoot)
 	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
 	require.Zero(t, downloader.Processed())
+
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(0))
+	downloader.engine = engine
+	downloader.SetExpectedRoot(storedRoot)
+	downloader.SetSlotToDownload(stored.Block.Slot)
+	downloader.SetStoredBlockFloor(stored.Block.Slot)
+	downloader.prevBatchTopBlock = successor
+	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
+	require.False(t, downloader.Finished())
 }
 
 func TestBackwardBeaconDownloaderSkipRetainsDirectGloasSuccessor(t *testing.T) {
@@ -3682,6 +3694,11 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
+
+			downloader.SetStoredBlockFloor(segmentEnd - 1)
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.Equal(t, frozenRoot, downloader.expectedRoot)
+			require.False(t, downloader.Finished())
 		})
 	}
 }

@@ -2906,7 +2906,7 @@ func TestGraphQLCall_PublishCycleDuringTxAcquisition(t *testing.T) {
 		&rpccfg.GraphQLApiConfig{GasCap: 50_000_000})
 
 	to := common.HexToAddress("0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e")
-	_, err := api.Call(h.m.Ctx, rpc.BlockNumber(h.overlayHeader.Number.Uint64()),
+	_, err := api.Call(h.m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(h.overlayHeader.Number.Uint64())),
 		ethapi.CallArgs{From: &h.m.Address, To: &to})
 	require.NoError(t, err,
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")

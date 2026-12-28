@@ -151,12 +151,12 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []hexutil.Bytes{make([]byte, 32)}, values[testAddr])
 
-			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, blockNumber)
+			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 			require.NoError(t, err)
 			require.Equal(t, wantBalance.String(), graphqlBalance)
 			require.Equal(t, uint64(pruneGatingChainLen-1), graphqlNonce)
 
-			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", blockNumber)
+			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 			require.NoError(t, err)
 		})
 	}
@@ -172,10 +172,10 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 		_, err = apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, belowFloor)
+		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", belowFloor)
+		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 	})
 }

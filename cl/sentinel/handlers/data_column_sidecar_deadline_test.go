@@ -80,9 +80,8 @@ func (s *columnResponseStream) Write(p []byte) (int, error) {
 	return s.envelopeHandlerStream.Write(p)
 }
 
-func (s *columnResponseStream) SetDeadline(time.Time) error { return nil }
-func (s *columnResponseStream) Reset() error                { s.reset = true; return nil }
-func (s *columnResponseStream) Close() error                { s.closed = true; return nil }
+func (s *columnResponseStream) Reset() error { s.reset = true; return nil }
+func (s *columnResponseStream) Close() error { s.closed = true; return nil }
 
 func (s *columnResponseStream) SetWriteDeadline(t time.Time) error {
 	s.writeDeadlines = append(s.writeDeadlines, t)
@@ -370,7 +369,7 @@ func TestDataColumnSidecarsByRootStopsWhenProbeSpendsBudget(t *testing.T) {
 	f := newColumnHandlerFixture(t, 0, 5)
 	f.store.onProbe = func(probe int) {
 		if probe == 2 {
-			f.clock.advance(columnByRootResponseBudget)
+			f.clock.advance(responseBudget)
 		}
 	}
 
@@ -408,7 +407,7 @@ func TestStreamHandlerClosesNormallyWithoutLookingUpRootsAfterColumnResponseBudg
 	lookups := &slotLookupDB{RwDB: f.db, failRoot: failingRoot, lookups: map[common.Hash]int{}}
 	f.handlers.indiciesDB = lookups
 	f.handlers.host = h
-	f.stream.beforeFirstRead = func() { f.clock.advance(columnByRootResponseBudget) }
+	f.stream.beforeFirstRead = func() { f.clock.advance(responseBudget) }
 	f.prepareByRoots(t, servedRoot, failingRoot)
 	var handlerErr error
 
@@ -434,11 +433,11 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	f.handlers.host = h
 	f.prepareByRoot(t)
 	start := f.clock.now()
-	slotKey := f.stream.conn.RemotePeer().String()
+	slotKey := peerProtocolKey{peerID: f.stream.conn.RemotePeer().String(), protocol: communication.DataColumnSidecarsByRootProtocolV1}
 	f.store.onWrite = func(write int) {
 		if write == 2 {
 			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")
-			f.clock.advance(columnChunkWriteDeadline)
+			f.clock.advance(chunkWriteDeadline)
 		}
 	}
 	var handlerErr error
