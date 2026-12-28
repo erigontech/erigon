@@ -264,7 +264,7 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 	return nil
 }
 
-func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, checkLinks bool) error {
+func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, private bool, dropDownloads func(from, to uint64) error) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, fromSlot, toSlot)
@@ -275,15 +275,17 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		return err
 	}
 	defer tx.Rollback()
-	if checkLinks {
+	output := f.Path
+	if private {
 		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
 			return err
 		}
+		output += ".tmp"
 	}
 
 	compressCfg := seg.DefaultCfg
 	compressCfg.Workers = workers
-	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", f.Path, tmpDir, compressCfg, lvl, logger)
+	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", output, tmpDir, compressCfg, lvl, logger)
 	if err != nil {
 		return err
 	}
@@ -336,6 +338,19 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	}
 	if err := sn.Compress(); err != nil {
 		return fmt.Errorf("compress: %w", err)
+	}
+	if private {
+		if dropDownloads != nil {
+			if err := dropDownloads(fromSlot, toSlot); err != nil {
+				return errors.Join(err, dir.RemoveFile(output))
+			}
+		}
+		if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BeaconBlocks); err != nil {
+			return errors.Join(err, dir.RemoveFile(output))
+		}
+		if err := os.Rename(output, f.Path); err != nil {
+			return errors.Join(fmt.Errorf("compress: %w", err), dir.RemoveFile(output))
+		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
@@ -434,7 +449,7 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 	if err := sn.Compress(); err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
-	if err := removeBlobIndexAndTorrents(snapDir, fromSlot, toSlot); err != nil {
+	if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BlobSidecars); err != nil {
 		return err
 	}
 	if err := os.Rename(stagingPath, f.Path); err != nil {
@@ -446,9 +461,9 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 	return snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
 }
 
-func removeBlobIndexAndTorrents(snapDir string, from, to uint64) error {
-	idx := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-	masks := []string{idx, idx + ".torrent", snaptype.SegmentFileMask(from, to, snaptype.CaplinEnums.BlobSidecars) + ".torrent"}
+func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapType) error {
+	idx := snaptype.IdxFileMask(from, to, typ.Indexes()[0].Name)
+	masks := []string{idx, idx + ".torrent", typ.FileMask(from, to) + ".torrent"}
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		return err
@@ -469,16 +484,16 @@ func removeBlobIndexAndTorrents(snapDir string, from, to uint64) error {
 	return nil
 }
 
-func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, dropDownloads func(from, to uint64) error) error {
 	logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
-	return dumpBeaconBlocksRange(ctx, db, fromSlot, toSlot, salt, dirs, workers, lvl, logger, true)
+	return dumpBeaconBlocksRange(ctx, db, fromSlot, toSlot, salt, dirs, workers, lvl, logger, true, dropDownloads)
 }
 
 func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	for i := fromSlot; i+snaptype.CaplinMergeLimit <= toSlot; i += snaptype.CaplinMergeLimit {
 		to := i + snaptype.CaplinMergeLimit
 		logger.Log(lvl, "Dumping beacon blocks", "from", i, "to", to)
-		if err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, false); err != nil {
+		if err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, false, nil); err != nil {
 			return err
 		}
 	}

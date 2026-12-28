@@ -23,7 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,10 +34,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	g "github.com/anacrolix/generics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +52,9 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -273,6 +281,15 @@ func TestMergeBlocksRollsBackAMergeItCouldNotSeed(t *testing.T) {
 	require.Contains(t, d.seededNames(), filepath.Base(merged))
 }
 
+func blockDownloadNames(from, to uint64) []string {
+	return []string{
+		snaptype.BeaconBlocks.FileName(version.V1_0, from, to),
+		snaptype.BeaconBlocks.IdxFileName(version.V1_0, from, to),
+		snaptype.BeaconBlocks.FileName(version.V1_1, from, to),
+		snaptype.BeaconBlocks.IdxFileName(version.V1_1, from, to),
+	}
+}
+
 func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a, d := antiquaryWithBlockSegments(t, 0, tier)
@@ -284,7 +301,9 @@ func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
 	require.NoError(t, a.mergeBlocks())
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
-	require.ElementsMatch(t, blockSegmentFiles(0, tier), d.deletedNames())
+	require.NotEmpty(t, d.deleted)
+	require.ElementsMatch(t, blockDownloadNames(0, tier), d.deleted[0])
+	require.ElementsMatch(t, append(blockDownloadNames(0, tier), blockSegmentFiles(0, tier)...), d.deletedNames())
 	require.Empty(t, d.seededNames())
 }
 
@@ -919,7 +938,7 @@ func requireRejectedLocalExtension(t *testing.T, a *Antiquary, slot uint64) {
 	require.NoFileExists(t, marker)
 	var compression bytes.Buffer
 	failedFile := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 30_000, 40_000).Name()
-	a.logger.SetHandler(log.MatchFilterHandler("file", failedFile, log.StreamHandler(&compression, log.LogfmtFormat())))
+	a.logger.SetHandler(log.MatchFilterHandler("file", failedFile+".tmp", log.StreamHandler(&compression, log.LogfmtFormat())))
 	err := a.antiquate()
 	if strings.Contains(compression.String(), "[Snapshot BeaconBlocks] Compress") {
 		t.Errorf("compressed %s before rejecting slot %d", failedFile, slot)
@@ -1045,7 +1064,7 @@ func TestAntiquateSkipsRangeWithInvalidGenesis(t *testing.T) {
 
 func TestDumpRejectsZeroParentAtNonGenesisSlotZeroRange(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(17, 10_500, 487), common.Hash{}, 70_000)
-	err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(t.Context(), a.mainDB, 0, snaptype.CaplinMergeLimit, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger)
+	err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(t.Context(), a.mainDB, 0, snaptype.CaplinMergeLimit, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger, nil)
 	require.ErrorContains(t, err, "first canonical block at slot 17 is not genesis")
 	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, snaptype.CaplinMergeLimit).Path)
 }
@@ -1149,6 +1168,196 @@ func TestFreezeKeepsMarkerForEmptyOrUnparseableBlockSegments(t *testing.T) {
 	}
 }
 
+func TestPrivateFreezeDropsPublishedDownloads(t *testing.T) {
+	const from, to = 20_000, 30_000
+	node := func(t *testing.T, step uint64) *Antiquary {
+		return localRangeNode(t, false, localRangeSlots(from-1, 32_000, step), common.Hash{1}, 50_000)
+	}
+	source := node(t, 250)
+	dumpLocalRange(t, source, from, to)
+	src := source.dirs.Snap
+	published := localRangeFiles(t, source)
+	local := node(t, 500)
+	dumpLocalRange(t, local, from, to)
+	private := localRangeFiles(t, local)
+	segName := snaptype.BeaconBlocks.FileName(version.V1_1, from, to)
+	idxName := snaptype.BeaconBlocks.IdxFileName(version.V1_1, from, to)
+	torrents := downloader.NewAtomicTorrentFS(src)
+	var pair []dbservices.DownloadRequest
+	for _, name := range []string{idxName, segName} {
+		require.False(t, bytes.Equal(private[name], published[name]))
+		_, err := downloader.BuildTorrentIfNeed(t.Context(), name, src, torrents)
+		require.NoError(t, err)
+		spec, err := torrents.LoadByName(name)
+		require.NoError(t, err)
+		pair = append(pair, dbservices.DownloadRequest{Path: name, TorrentHash: spec.InfoHash.HexString()})
+	}
+
+	for _, mode := range []string{"metainfo", "verify", "index transfer", "segment transfer", "no freeze"} {
+		t.Run(mode, func(t *testing.T) {
+			a := node(t, 500)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			started, release := make(chan struct{}), make(chan struct{})
+			signal := sync.OnceFunc(func() { close(started) })
+			items := pair[:1]
+			hold := "/" + idxName + ".torrent"
+			switch mode {
+			case "index transfer":
+				hold = "/" + idxName
+			case "segment transfer":
+				hold, items = "/"+segName, pair[1:]
+			case "no freeze":
+				items = pair
+			}
+			files := http.FileServer(http.Dir(src))
+			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == hold {
+					signal()
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return
+					}
+				}
+				files.ServeHTTP(w, r)
+			}))
+			t.Cleanup(webseed.Close)
+			require.NoError(t, os.MkdirAll(a.dirs.Log, 0o755))
+			cfg, err := downloadercfg.New(t.Context(), a.dirs, "", log.LvlInfo, 0, 0, nil, "testnet", false,
+				downloadercfg.NewCfgOpts{DisableTrackers: g.Some(true), Verify: mode == "verify"})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, cfg.CloseTorrentLogFile()) })
+			cfg.ClientConfig.DisableUTP = true
+			cfg.WebSeedUrls = []string{webseed.URL + "/"}
+			opened, indexed := make(chan struct{}, 1), make(chan struct{})
+			if mode == "verify" {
+				cfg.ClientConfig.Slogger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+					Level: slog.LevelDebug,
+					ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+						if a.Key == slog.MessageKey && a.Value.String() == "opened file torrent storage" {
+							opened <- struct{}{}
+							select {
+							case <-indexed:
+							case <-ctx.Done():
+							}
+						}
+						return a
+					},
+				}))
+			}
+			d, err := downloader.New(t.Context(), cfg, log.New())
+			require.NoError(t, err)
+			t.Cleanup(d.Close)
+			server, err := downloader.NewGrpcServer(d)
+			require.NoError(t, err)
+			a.downloader = downloader.NewRpcClient(downloader.DirectGrpcServerClient(server), a.dirs.Snap)
+			var downloadErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				downloadErr = snapshotsync.RequestSnapshotsDownload(ctx, items, a.downloader, "test")
+			}()
+			select {
+			case <-started:
+			case <-done:
+				t.Fatalf("download ended before %s: %v", hold, downloadErr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if mode == "no freeze" {
+				close(release)
+				<-done
+				require.NoError(t, downloadErr)
+				got := localRangeFiles(t, a)
+				for _, item := range pair {
+					require.True(t, bytes.Equal(published[item.Path], got[item.Path]), item.Path)
+				}
+				return
+			}
+
+			idx := filepath.Join(a.dirs.Snap, idxName)
+			var indexing bool
+			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Msg == "Generating idx for beaconblocks" && !indexing {
+					indexing = true
+					assert.FileExists(t, filepath.Join(a.dirs.Snap, segName))
+					assert.Zero(t, len(d.TorrentClient().Torrents()), "download still registered during indexing")
+					close(release)
+					select {
+					case <-done:
+					case <-opened:
+					case <-ctx.Done():
+						t.Error(ctx.Err())
+					}
+					assert.NoFileExists(t, idx)
+				}
+				return false
+			}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+			require.NoError(t, a.antiquate())
+			require.True(t, indexing)
+			close(indexed)
+			<-done
+			assert.ErrorContains(t, downloadErr, "torrent unexpectedly closed")
+			if mode == "metainfo" || mode == "verify" {
+				dst := downloader.NewAtomicTorrentFS(a.dirs.Snap)
+				require.Eventually(t, func() bool {
+					spec, err := dst.LoadByName(idxName)
+					return err == nil && spec.InfoHash.HexString() == pair[0].TorrentHash
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			require.NoFileExists(t, idx+".part")
+			got := localRangeFiles(t, a)
+			for _, item := range pair {
+				require.True(t, bytes.Equal(private[item.Path], got[item.Path]), "%s changed, matches published bytes: %t", item.Path, bytes.Equal(published[item.Path], got[item.Path]))
+			}
+		})
+	}
+}
+
+func TestPrivateFreezeClearsPublishedIndexesBeforeIndexing(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	var indexes []string
+	for _, v := range []version.Version{version.V1_0, version.V1_1} {
+		idx := filepath.Join(a.dirs.Snap, snaptype.BeaconBlocks.IdxFileName(v, 20_000, 30_000))
+		require.NoError(t, os.WriteFile(idx, []byte("published"), 0o600))
+		indexes = append(indexes, idx)
+	}
+	var indexing bool
+	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "Generating idx for beaconblocks" {
+			indexing = true
+			for _, idx := range indexes {
+				assert.NoFileExists(t, idx)
+			}
+		}
+		return false
+	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+	require.NoError(t, a.antiquate())
+	require.True(t, indexing)
+}
+
+func TestPrivateFreezeStopsWhenDroppingDownloadsFails(t *testing.T) {
+	injected := errors.New("drop failed")
+	t.Run("dump", func(t *testing.T) {
+		a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+		a.downloader = &recordingDownloader{deleteErr: injected}
+		require.ErrorIs(t, a.antiquate(), injected)
+		require.Empty(t, localRangeFiles(t, a))
+		require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+	})
+	t.Run("merge", func(t *testing.T) {
+		const tier = snaptype.Erigon2MergeLimit
+		a, d := antiquaryWithBlockSegments(t, 0, tier)
+		a.blocks = false
+		d.deleteErr = injected
+		require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
+		require.ErrorIs(t, a.mergeBlocks(), injected)
+		require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
+		require.ElementsMatch(t, blockSegmentFiles(0, tier), slices.Sorted(maps.Keys(localRangeFiles(t, a))))
+	})
+}
+
 func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
@@ -1195,7 +1404,8 @@ func TestFailedDumpKeepsMarkerWhenSegmentRemainsOnDisk(t *testing.T) {
 	renamed := filepath.Join(a.dirs.Snap, "v1.1-000020000-000030000-beaconblocks.seg")
 	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 		if r.Msg == "[Snapshot BeaconBlocks] Compress" {
-			require.NoError(t, os.Rename(segment.Path, renamed))
+			require.NoError(t, os.Link(segment.Path+".tmp", renamed))
+			require.NoError(t, os.Rename(a.dirs.Tmp, a.dirs.Tmp+".moved"))
 		}
 		return false
 	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
@@ -1578,7 +1788,9 @@ func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 			advanceRetirementTick()
 			require.Equal(t, next-1, a.sn.BlocksAvailable(), "next eligible range after finalization advanced")
 			requireFrozenBlockReads(t, a, before, from, next)
-			require.Empty(t, d.calls, "downloader calls: %v", d.calls)
+			require.Equal(t, []string{"delete", "delete"}, d.calls)
+			require.ElementsMatch(t, blockDownloadNames(from, to), d.deleted[0])
+			require.ElementsMatch(t, blockDownloadNames(to, next), d.deleted[1])
 		}))
 	})
 }

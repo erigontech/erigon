@@ -547,7 +547,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 		if err := snaptype.WritePrivateMarker(s.dirs.Snap, rangeFrom); err != nil {
 			return err
 		}
-		err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger)
+		err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
 		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
@@ -597,6 +597,19 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
 	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
 }
 
+func (s *Antiquary) dropBlockDownloads(from, to uint64) error {
+	if s.downloader == nil {
+		return nil
+	}
+	blocks := snaptype.BeaconBlocks
+	versions := blocks.Versions()
+	var names []string
+	for v := versions.Current; v.GreaterOrEqual(versions.MinSupported); v = v.Downgrade() {
+		names = append(names, blocks.FileName(v, from, to), blocks.IdxFileName(v, from, to))
+	}
+	return s.downloader.Delete(s.ctx, names)
+}
+
 func (s *Antiquary) mergeBlocks() error {
 	if !s.snapgen {
 		return nil
@@ -616,6 +629,8 @@ func (s *Antiquary) mergeBlocks() error {
 	if s.downloader != nil {
 		if s.blocks {
 			onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		} else if err := s.dropBlockDownloads(ranges[0].From(), ranges[0].To()); err != nil {
+			return err
 		}
 		onDelete = s.downloader.Delete
 	}
