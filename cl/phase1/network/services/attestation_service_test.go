@@ -1186,6 +1186,11 @@ func (t *attestationTestSuite) TestAttestationForBlockWithInvalidPayloadIsIgnore
 		SingleAttestation: &solid.SingleAttestation{Data: data},
 	})
 	t.Require().ErrorIs(err, ErrIgnore)
+	queue := t.attService.(*attestationService).awaitingBlock
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	t.Require().Zero(queue.replays)
+	t.Require().Empty(queue.byRoot)
 }
 
 func (t *attestationTestSuite) TestAttestationForUnseenBlockWithNilSubnetIsIgnored() {

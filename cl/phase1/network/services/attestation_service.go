@@ -342,14 +342,18 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	// [REJECT] The block being voted for passes validation.
-	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
+	_, stored := s.forkchoiceStore.GetHeader(root)
+	if !stored && s.forkchoiceStore.FailedStateTransition(root) {
 		return fmt.Errorf("block %v failed validation", root)
 	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
-	if targetEpoch != slot/s.beaconCfg.SlotsPerEpoch {
+	// A reject penalizes the peer, so gossip for an unseen block is left to the block-seen IGNORE.
+	// The pool API rejects at once: it would wait for the block, and no block can fix a wrong target.
+	targetMatches := targetEpoch == attEpoch
+	if !targetMatches && (att.ImmediateProcess || stored || s.forkchoiceStore.IsBlockInvalid(root)) {
 		return errors.New("epoch mismatch")
 	}
 
@@ -387,7 +391,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if s.forkchoiceStore.FailedStateTransition(root) {
 			return fmt.Errorf("block %v failed validation", root)
 		}
-		if !att.ImmediateProcess {
+		if !att.ImmediateProcess && targetMatches && !s.forkchoiceStore.IsBlockInvalid(root) {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
 				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
@@ -395,6 +399,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			})
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
+	}
+	// The block may have arrived while we waited for the head state.
+	if !targetMatches {
+		return errors.New("epoch mismatch")
 	}
 
 	var (
