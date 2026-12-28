@@ -1122,6 +1122,7 @@ func TestGetCommitteesMissingActiveIndicesReturns404(t *testing.T) {
 	fcu.LowestAvailableSlotVal = &lowest
 	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
 	epoch := slot/slotsPerEpoch + 1
+	requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), slot/slotsPerEpoch+3, http.StatusBadRequest)
 
 	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusNotFound)
 	require.Contains(t, rec.Body.String(), "active validator indices not found")
