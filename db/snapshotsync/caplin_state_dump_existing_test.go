@@ -148,6 +148,35 @@ func TestDumpCaplinStateContinuesWhenTheDownloaderCannotDropAShortFile(t *testin
 	require.True(t, bytes.Equal(before, after))
 }
 
+func TestDumpCaplinStateStopsWhenDeleteIsCancelled(t *testing.T) {
+	var lastSlot uint64
+	s, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		lastSlot = slot
+		return slotRootGetter(slot)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.DumpCaplinStateWithDelete(ctx, 20_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New(), func(ctx context.Context, _ []string) error {
+		cancel()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, uint64(9_999), lastSlot)
+}
+
+func TestDumpCaplinStateReturnsARefusedRangeOnCancellation(t *testing.T) {
+	s, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
+	f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 10_000)
+	require.NoError(t, os.MkdirAll(filepath.Join(f.Path+".torrent", "occupied"), 0o755))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.DumpCaplinStateWithDelete(ctx, 10_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New(), func(context.Context, []string) error {
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, errStateRangeRefused)
+}
+
 func TestDumpCaplinStateContinuesWithOtherTablesAfterRefusingARange(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

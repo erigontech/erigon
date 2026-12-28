@@ -196,6 +196,57 @@ func TestCaplinStateDumpReplacesARegisteredTorrentWithoutAnOpenSegment(t *testin
 	}
 }
 
+func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
+	for _, op := range []string{"dump", "merge"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			test := newDownloaderTest(t)
+			d, dirs := test.downloader, test.dirs
+			server, err := NewGrpcServer(d)
+			require.NoError(t, err)
+			client := NewRpcClient(DirectGrpcServerClient(server), dirs.Snap)
+			root := make([]byte, 32)
+			types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+				kv.BlockRoot: func(uint64) ([]byte, []byte, error) { return nil, root, nil },
+			}}
+			s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
+			t.Cleanup(s.Close)
+			dump := func(to, step uint64) {
+				t.Helper()
+				require.NoError(t, s.DumpCaplinStateWithDelete(ctx, to, step, 0, dirs, 1, log.LvlDebug, log.New(), client.Delete))
+				require.NoError(t, s.OpenFolder())
+			}
+			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 10_000)
+			name := "caplin/" + f.Name()
+			dump(10_000, 10_000)
+			require.NoError(t, client.Seed(ctx, []string{f.Path}))
+			require.NoError(t, s.OpenList(nil, false))
+			require.NoError(t, dir.RemoveFile(f.Path))
+			require.FileExists(t, f.Path+".torrent")
+			require.Contains(t, d.torrentsByName, name)
+			old := d.torrentsByName[name].InfoHash()
+
+			root[0] = 1
+			if op == "merge" {
+				dump(5_000, 5_000)
+				dump(10_000, 5_000)
+				require.NoError(t, s.MergeCaplinState(ctx, func(paths []string) error {
+					return client.Seed(ctx, paths)
+				}, client.Delete))
+			} else {
+				dump(20_000, 10_000)
+				next := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 10_000, 20_000)
+				files := s.SegFileNames(0, 20_000)
+				require.Equal(t, []string{f.Path, next.Path}, files)
+				assert.NoError(t, client.Seed(ctx, files))
+				require.Contains(t, d.torrentsByName, "caplin/"+next.Name())
+			}
+			require.Contains(t, d.torrentsByName, name)
+			require.NotEqual(t, old, d.torrentsByName[name].InfoHash())
+		})
+	}
+}
+
 const (
 	accountsFile = "v1.1-accounts.0-32.kv"
 	accountsName = "domain/" + accountsFile
