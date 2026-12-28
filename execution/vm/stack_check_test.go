@@ -205,7 +205,8 @@ func TestRunIsGenerated(t *testing.T) {
 
 // TestRunHasOnlyColdJumpTable fails when Go compiles run's hot opcode switch to a
 // jump table, which it does once the cases are dense enough: the indirect jump made
-// the fast path slower than the compare tree. The cold switch is a jump table by design.
+// the fast path slower than the compare tree. The cold switch is a jump table by design
+// on the targets where Go makes them.
 func TestRunHasOnlyColdJumpTable(t *testing.T) {
 	src, err := os.ReadFile("vm_run_gen.go")
 	require.NoError(t, err)
@@ -215,9 +216,9 @@ func TestRunHasOnlyColdJumpTable(t *testing.T) {
 	require.Positive(t, coldLine)
 	// The test binary has no symbol table; the package archive keeps it.
 	pkg := filepath.Join(t.TempDir(), "vm.a")
-	// Flags such as -gcflags=-N or -spectre=ret turn jump tables off.
+	// Flags such as -gcflags=-N or -spectre=ret turn jump tables off, from GOFLAGS or the go env file.
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".")
-	build.Env = append(os.Environ(), "GOFLAGS=")
+	build.Env = append(os.Environ(), "GOFLAGS=", "GOENV=off")
 	out, err := build.CombinedOutput()
 	require.NoError(t, err, string(out))
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
@@ -228,8 +229,8 @@ func TestRunHasOnlyColdJumpTable(t *testing.T) {
 	for _, j := range jumps {
 		require.Equal(t, strconv.Itoa(coldLine), j[1], "a jump table other than the cold switch")
 	}
-	// Go makes jump tables only on some targets; the pattern above matches these.
-	if runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" {
+	// The targets where Go makes jump tables; the pattern above matches them.
+	if slices.Contains([]string{"amd64", "arm64", "loong64"}, runtime.GOARCH) {
 		require.Len(t, jumps, 1, "the cold switch is not a jump table")
 	}
 }

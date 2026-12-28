@@ -482,8 +482,9 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 	return b.String()
 }
 
-// coldSwitch switches on the dense case number coldCase gives op, so Go compiles it
-// to a jump table and a generic op needs one lookup and one branch to skip it.
+// coldSwitch switches on the dense case number coldCase gives op, so on targets
+// with jump tables Go compiles it to one, and a generic op needs one lookup and
+// one branch to skip it.
 func coldSwitch(srcs map[string][]byte, ops []fastOp) (switches, table string) {
 	names, codes, caseOf := fastCases(srcs, ops)
 	var b, t strings.Builder
