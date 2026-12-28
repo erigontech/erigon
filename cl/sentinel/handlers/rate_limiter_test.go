@@ -360,7 +360,7 @@ func TestRateLimiter_Cleanup(t *testing.T) {
 
 func TestRateLimiter_ProtocolKeepsItsSlotsWhileAStreamIsOpen(t *testing.T) {
 	rl := newPeerRateLimiter()
-	const peer, protocol = "16Uiu2peer1", communication.BeaconBlocksByRangeProtocolV2
+	peer, protocol := "16Uiu2peer1", communication.BeaconBlocksByRangeProtocolV2
 	require.True(t, rl.acquireConcurrency(peer, protocol))
 	for range maxConcurrentRequests {
 		_, waited, err := rl.startRequest(t.Context(), peer, protocol)
