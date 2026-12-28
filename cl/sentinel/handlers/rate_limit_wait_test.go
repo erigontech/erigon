@@ -402,7 +402,6 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 func TestStreamHandlersServeTwoRequestsOfAProtocolAtATime(t *testing.T) {
 	const laterChunkTime = 9 * time.Second
 	f := newSlowLinkFixture(t)
-	f.handlers.me = testLocalNode(t)
 	db := f.handlers.indiciesDB
 	for _, envelope := range f.envelopes {
 		_, err := envelope.EncodeSSZ(nil)
@@ -444,8 +443,6 @@ func TestStreamHandlersServeTwoRequestsOfAProtocolAtATime(t *testing.T) {
 					}
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
-				ping := f.start(t, &wg, slowLinkCase{"ping", communication.PingProtocolV1, &cltypes.Ping{}}, "peer", 0)
-				lightClient := f.start(t, &wg, slowLinkCase{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{Count: 1}}, "peer", 0)
 				wg.Wait()
 
 				slotFree := slowLinkChunks * tc.chunkTime
@@ -469,10 +466,6 @@ func TestStreamHandlersServeTwoRequestsOfAProtocolAtATime(t *testing.T) {
 				}
 				require.Len(t, responseChunkEnds(t, otherPeer.response.Bytes()), slowLinkChunks)
 				require.Zero(t, otherPeer.ended, "another peer must not wait")
-				require.Equal(t, byte(SuccessfulResponsePrefix), ping.response.Bytes()[0])
-				require.Zero(t, ping.ended, "a ping must not wait for a slot")
-				require.Zero(t, lightClient.ended, "light client updates are in memory, so they need no slot")
-				require.False(t, lightClient.reset)
 				require.Empty(t, f.handlers.rateLimiter.concurrency)
 			})
 		})
@@ -529,6 +522,22 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 
 			require.Equal(t, time.Minute, stream.ended, "the request must wait until the node stops")
 			require.Zero(t, stream.response.Len())
+		})
+	}
+}
+
+func TestStreamHandlersThatDoNotReadTheDBNeedNoSlot(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.handlers.me = testLocalNode(t)
+	for _, tc := range []slowLinkCase{
+		{"ping", communication.PingProtocolV1, &cltypes.Ping{}},
+		{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{Count: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := f.serveWithoutFreeSlot(t, tc, time.Minute)
+
+			require.Zero(t, stream.ended)
+			require.False(t, stream.reset)
 		})
 	}
 }
