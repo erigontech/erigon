@@ -770,7 +770,7 @@ func TestStateCallMethodsRejectPendingTag(t *testing.T) {
 	})
 
 	t.Run("graphql_call", func(t *testing.T) {
-		_, err := graphqlAPI.Call(ctx, rpc.PendingBlockNumber, ethapi.CallArgs{})
+		_, err := graphqlAPI.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), ethapi.CallArgs{})
 		require.ErrorIs(t, err, errPendingStateNotSupported)
 	})
 }
@@ -3274,7 +3274,7 @@ func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
 				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
 			},
 			"graphql": func(args ethapi.CallArgs) error {
-				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				_, err := graphqlApi.Call(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), args)
 				return err
 			},
 		}

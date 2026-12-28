@@ -19,6 +19,7 @@ package graphql
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
@@ -37,8 +39,10 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func TestGraphQLRequestBodyLimit(t *testing.T) {
@@ -86,6 +90,114 @@ func TestGraphQLReadTxLimitIsServiceUnavailable(t *testing.T) {
 	require.Equal(t, "1", rec.Header().Get("Retry-After"))
 }
 
+func queryGraphQL(m *execmoduletester.ExecModuleTester, txPool txpoolproto.TxpoolClient) func(t *testing.T, q string) string {
+	h := CreateHandler(jsonrpc.APIList(m.DB, nil, txPool, nil, nil, m.StateCache, m.BlockReader,
+		&httpcfg.HttpCfg{GraphQLEnabled: true, Gascap: rpccfg.DefaultGasCap, Dirs: m.Dirs}, m.Engine, m.Log, nil, nil))
+	return func(t *testing.T, q string) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"query": q})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+}
+
+func byHash(b *types.Block, fields string) string {
+	return `{block(hash:"` + b.Hash().Hex() + `"){` + fields + `}}`
+}
+
+// State history exists only for the canonical chain, so reading the state of an orphaned block must
+// be an error, not the state of the canonical block at the same height.
+func TestGraphQLStateOfBlockByHash(t *testing.T) {
+	t.Parallel()
+
+	m, chain, orphans := rpcdaemontest.CreateTestExecModule(t)
+	query := queryGraphQL(m, nil)
+
+	// Block 3 of the canonical chain deploys a token; its minter is in slot 2.
+	canonical, orphan := chain.Blocks[2], orphans[0].Blocks[2]
+	require.Equal(t, canonical.NumberU64(), orphan.NumberU64())
+	token := types.CreateAddress(m.Address, 2).Hex()
+	storage := `storage(slot:"` + common.Hash{31: 2}.Hex() + `")`
+
+	for _, field := range []string{"balance", "transactionCount", "code", storage} {
+		fieldName, _, _ := strings.Cut(field, "(")
+		account := `account(address:"` + token + `"){` + field + `}`
+		for name, q := range map[string]string{
+			"account": byHash(orphan, account),
+			"miner":   byHash(orphan, `miner{`+field+`}`),
+			"parent":  byHash(orphans[0].Blocks[3], `parent{`+account+`}`),
+		} {
+			t.Run("orphan/"+name+"/"+fieldName, func(t *testing.T) {
+				got := query(t, q)
+				require.Contains(t, got, orphan.Hash().Hex()[2:]+" is not currently canonical")
+				require.Regexp(t, `"data":{"block":(null|{"parent":null})}`, got)
+			})
+		}
+	}
+
+	minter := `(data:{to:"` + token + `" data:"0x07546172"})` // minter()
+	for name, field := range map[string]string{"call": `call` + minter + `{data status}`, "estimateGas": `estimateGas` + minter} {
+		t.Run("orphan/"+name, func(t *testing.T) {
+			got := query(t, byHash(orphan, field))
+			require.Contains(t, got, orphan.Hash().Hex()[2:]+" is not currently canonical")
+			require.Regexp(t, `"data":{"block":(null|{"call":null})}`, got)
+		})
+	}
+
+	t.Run("orphan without a state read", func(t *testing.T) {
+		require.JSONEq(t, `{"data":{"block":{"number":"0x3","miner":{"address":"0x0000000000000000000000000000000000000000"},"account":{"address":"`+strings.ToLower(token)+`"}}}}`,
+			query(t, byHash(orphan, `number miner{address} account(address:"`+token+`"){address}`)))
+	})
+
+	t.Run("orphan with an explicit block", func(t *testing.T) {
+		require.JSONEq(t, `{"data":{"block":{"miner":{"transactionCount":"0x0"}}}}`, query(t, byHash(orphan, `miner(block:3){transactionCount}`)))
+	})
+
+	t.Run("canonical", func(t *testing.T) {
+		fields := `token:account(address:"` + token + `"){balance transactionCount code ` + storage + `} sender:account(address:"` + m.Address.Hex() + `"){balance transactionCount} miner{balance}
+			call` + minter + `{data status} estimateGas` + minter
+		got := query(t, byHash(canonical, fields))
+		require.Equal(t, query(t, `{block(number:3){`+fields+`}}`), got)
+		require.Contains(t, got, `"token":{"balance":"0x0","transactionCount":"0x1","code":"0x60`)
+		require.Contains(t, got, `"sender":{"balance":"0x7c`)
+		require.Contains(t, got, `"call":{"data":"0x0000000000000000000000000d3ab14bbad3d99f4203bd7a11acb94882050e7e","status":"0x1"},"estimateGas":"0x`)
+	})
+
+	t.Run("genesis", func(t *testing.T) {
+		account := `account(address:"` + m.Address.Hex() + `"){balance transactionCount}`
+		want := `{"balance":"0x7ce66c50e2840000","transactionCount":"0x0"}`
+		require.JSONEq(t, `{"data":{"block":{"account":`+want+`}}}`, query(t, byHash(m.Genesis, account)))
+		// The parent of the first orphan is canonical.
+		require.JSONEq(t, `{"data":{"block":{"parent":{"account":`+want+`}}}}`, query(t, byHash(orphans[0].Blocks[0], `parent{`+account+`}`)))
+	})
+}
+
+func TestGraphQLTransactionAccountsOfOrphanedBlock(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	to := common.Address{1}
+	txn, err := types.SignTx(types.NewTransaction(0, to, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	orphans, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(txn) })
+	require.NoError(t, err)
+	canonical, err := m.GenerateChain(2, func(_ int, b *blockgen.BlockGen) { b.SetExtra([]byte("canonical")) })
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(orphans))
+	require.NoError(t, m.InsertChain(canonical))
+	query, orphan := queryGraphQL(m, nil), orphans.Blocks[0]
+
+	require.JSONEq(t, `{"data":{"block":{"transactions":[{"from":{"address":"`+strings.ToLower(m.Address.Hex())+`"},"to":{"address":"`+to.Hex()+`"}}]}}}`,
+		query(t, byHash(orphan, `transactions{from{address} to{address}}`)))
+	for _, account := range []string{"from", "to"} {
+		require.Contains(t, query(t, byHash(orphan, `transactions{`+account+`{balance}}`)), orphan.Hash().Hex()[2:]+" is not currently canonical")
+	}
+}
+
 func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithTxPool())
 	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
@@ -100,26 +212,18 @@ func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(chain.Slice(0, 1))) // starts the txpool
 
-	h := CreateHandler(jsonrpc.APIList(m.DB, nil, direct.NewTxPoolClient(m.TxPoolGrpcServer), nil, nil, m.StateCache, m.BlockReader,
-		&httpcfg.HttpCfg{GraphQLEnabled: true, Dirs: m.Dirs}, m.Engine, m.Log, nil, nil))
-	send := func(query string) string {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(`{"query":"`+strings.ReplaceAll(query, `"`, `\"`)+`"}`))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Body.String()
-	}
+	query := queryGraphQL(m, direct.NewTxPoolClient(m.TxPoolGrpcServer))
 
 	hash := txn.Hash().Hex()
-	query := `{transaction(hash:"` + hash + `"){hash value from{address} block{number} index status}}`
+	byTxnHash := `{transaction(hash:"` + hash + `"){hash value from{address} block{number} index status}}`
 	want := func(minedFields string) string {
 		return `{"data":{"transaction":{"hash":"` + hash + `","value":"0x4d2","from":{"address":"` + hexutil.Encode(m.Address[:]) + `"},` + minedFields + `}}}`
 	}
 
-	require.JSONEq(t, `{"data":{"transaction":null}}`, send(query))
-	require.JSONEq(t, `{"data":{"sendRawTransaction":"`+hash+`"}}`, send(`mutation{sendRawTransaction(data:"`+hexutil.Encode(encoded.Bytes())+`")}`))
-	require.JSONEq(t, want(`"block":null,"index":null,"status":null`), send(query))
+	require.JSONEq(t, `{"data":{"transaction":null}}`, query(t, byTxnHash))
+	require.JSONEq(t, `{"data":{"sendRawTransaction":"`+hash+`"}}`, query(t, `mutation{sendRawTransaction(data:"`+hexutil.Encode(encoded.Bytes())+`")}`))
+	require.JSONEq(t, want(`"block":null,"index":null,"status":null`), query(t, byTxnHash))
 
 	require.NoError(t, m.InsertChain(chain.Slice(1, 2)))
-	require.JSONEq(t, want(`"block":{"number":"0x2"},"index":"0x0","status":"0x1"`), send(query))
+	require.JSONEq(t, want(`"block":{"number":"0x2"},"index":"0x0","status":"0x1"`), query(t, byTxnHash))
 }
