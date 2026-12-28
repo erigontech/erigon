@@ -810,8 +810,10 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	duplicate.Message.Payload.GasUsed++
 	signEnvelope(duplicate, testEnvelopeKey("builder", 7))
 
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	deadline := time.Unix(1_700_000_000, 0)
+	impl.now = func() time.Time { return deadline.Add(-time.Millisecond) }
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, duplicate), ErrIgnore)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	require.Equal(t, int32(2), impl.pending.count.Load())
 	tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
 	for i := range 1024 {
@@ -821,6 +823,7 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	}
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
 	fcu.SetEnvelope(blockRoot, envelope)
+	fcu.RecordExecutionPayloadArrival(blockRoot, 100, deadline)
 	var reads atomic.Int32
 	fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 		reads.Add(1)
@@ -830,6 +833,7 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	impl.pending.processPending(t.Context())
 
 	require.Zero(t, impl.pending.count.Load())
+	require.True(t, fcu.ExecutionPayloadReceivedBefore(blockRoot, deadline))
 	require.False(t, fcu.OnExecutionPayloadCalled)
 	require.Equal(t, int32(1), reads.Load())
 	for _, token := range tokens {
@@ -2702,6 +2706,46 @@ func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlo
 				_, ok := fcu.GetGossipExecutionPayloadGasLimit(blockHash)
 				require.True(t, ok)
 			})
+		})
+	}
+}
+
+func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mismatch bool
+		gossip   bool
+	}{
+		{name: "stored by sync"},
+		{name: "different signature", mismatch: true},
+		{name: "validated by gossip", gossip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			impl := service.(*executionPayloadService)
+			root := common.HexToHash("0xffff")
+			envelope := newTestSignedEnvelope(100, root, 7)
+			deadline := time.Unix(1_700_000_000, 0)
+			impl.now = func() time.Time { return deadline.Add(-time.Millisecond) }
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+			require.Equal(t, int32(1), impl.pending.count.Load())
+			stored := *envelope
+			if tc.mismatch {
+				stored.Signature[0] ^= 1
+			}
+			fcu.Blocks[root] = newTestGloasBlock(100, 7)
+			if tc.gossip {
+				impl.now = func() time.Time { return deadline }
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, &stored))
+				requireEnvelopeImportKeptSeen(t, fcu, root, 7)
+			} else {
+				fcu.SetEnvelope(root, &stored)
+				fcu.RecordExecutionPayloadArrival(root, 100, deadline)
+			}
+			impl.pending.processPending(t.Context())
+			require.Zero(t, impl.pending.count.Load())
+			require.Equal(t, tc.gossip, fcu.OnExecutionPayloadCalled)
+			require.Equal(t, !tc.mismatch, fcu.ExecutionPayloadReceivedBefore(root, deadline))
 		})
 	}
 }

@@ -361,6 +361,9 @@ func (s *executionPayloadService) processMessage(
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
 	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
+	if preclaimedAdmission == nil && s.pending.count.Load() > 0 {
+		s.recordQueuedArrival(beaconBlockRoot, block.Block.Slot, signedEnvelope)
+	}
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
@@ -669,6 +672,19 @@ func (s *executionPayloadService) releasePendingEnvelopeAccounting(job *pendingE
 	}
 }
 
+// Marking a builder seen drops all queued copies. Only the matching signed
+// envelope can contribute its earlier receipt.
+func (s *executionPayloadService) recordQueuedArrival(root common.Hash, slot uint64, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+	key, err := newPendingEnvelopeKey(root, envelope)
+	if err != nil {
+		return
+	}
+	if queued, ok := s.pending.jobs.Load(key); ok {
+		receivedAt := queued.(*pendingJob[*pendingEnvelopeJob]).msg.receivedAt
+		s.forkchoiceStore.RecordExecutionPayloadArrival(root, slot, receivedAt)
+	}
+}
+
 // tryProcessPendingEnvelope retains queue ownership until validation finishes or forkchoice takes over.
 func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context, key pendingEnvelopeKey, job *pendingEnvelopeJob) pendingJobDecision {
 	block, ok := s.forkchoiceStore.GetBlock(key.blockRoot)
@@ -710,6 +726,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
+				s.recordQueuedArrival(key.blockRoot, block.Block.Slot, persisted)
 				_ = s.validateDuplicate(block, job.envelope)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})

@@ -937,6 +937,8 @@ func TestQueuePendingExecutionPayloadEnvelopeParksEnvelopeAndPreservesArrival(t 
 	}
 	receivedAt := time.Unix(1_700_000_000, 250_000_000)
 
+	later := *envelope
+	f.QueuePendingExecutionPayloadEnvelope(&later, receivedAt.Add(time.Second))
 	f.QueuePendingExecutionPayloadEnvelope(envelope, receivedAt)
 
 	root := envelope.Message.BeaconBlockRoot
@@ -6195,4 +6197,33 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 		roots = append(roots, (<-events).Data.(*beaconevents.HeadV2Data).Data.Block)
 	}
 	require.Equal(t, []common.Hash{oldRoot, root, oldRoot}, roots, "head_v2 must announce a return to the old head after payload integration announced another head")
+}
+
+func TestParkedEnvelopeArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mismatch bool
+	}{
+		{"same envelope", false}, {"different signature", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, envelope := validAdmissionCancellationFixture(t)
+			root := envelope.Message.BeaconBlockRoot
+			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+			require.NoError(t, err)
+			graph := &pendingRetryForkGraph{}
+			f := &ForkChoiceStore{forkGraph: graph, pendingEnvelopes: pending}
+			deadline := time.Unix(1_700_000_000, 0)
+			f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(-time.Millisecond))
+			stored := *envelope
+			if tc.mismatch {
+				stored.Signature[0] ^= 1
+			}
+			graph.completed, graph.completedEnvelope = root, &stored
+			f.RecordExecutionPayloadArrival(root, envelope.Message.Payload.SlotNumber, deadline)
+			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, false)
+			require.False(t, f.HasPendingExecutionPayloadEnvelope(root))
+			require.Equal(t, !tc.mismatch, f.ExecutionPayloadReceivedBefore(root, deadline))
+		})
+	}
 }

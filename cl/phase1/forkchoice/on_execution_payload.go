@@ -1831,7 +1831,7 @@ func (f *ForkChoiceStore) recordExecutionPayloadArrival(blockRoot common.Hash, s
 	if f.executionPayloadFirstSeen == nil {
 		f.executionPayloadFirstSeen = make(map[common.Hash]executionPayloadArrival)
 	}
-	if _, ok := f.executionPayloadFirstSeen[blockRoot]; !ok {
+	if first, ok := f.executionPayloadFirstSeen[blockRoot]; !ok || receivedAt.Before(first.receivedAt) {
 		f.executionPayloadFirstSeen[blockRoot] = executionPayloadArrival{receivedAt: receivedAt, slot: slot}
 	}
 }
@@ -1858,7 +1858,7 @@ func (f *ForkChoiceStore) rememberPendingEnvelopeArrival(envelope *cltypes.Signe
 	f.initPendingEnvelopeArrival()
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
-	if !f.pendingEnvelopeArrival.Contains(key) {
+	if first, ok := f.pendingEnvelopeArrival.Peek(key); !ok || receivedAt.Before(first) {
 		f.pendingEnvelopeArrival.Add(key, receivedAt)
 	}
 }

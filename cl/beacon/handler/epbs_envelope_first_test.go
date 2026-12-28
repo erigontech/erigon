@@ -705,6 +705,52 @@ func (r eofRecorder) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func TestPostEnvelopeStoredArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		importErr error
+		mismatch  bool
+	}{
+		{"before claim", nil, false},
+		{"different signature before claim", nil, true},
+		{"indices pending", forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, false},
+		{"indices pending for another signature", forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, true},
+		{"stored during validation", forkchoice.ErrIgnore, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				stored := f.signedEnvelope
+				if tc.mismatch {
+					stored = f.differentEnvelope()
+				}
+				deadline := time.Now().Add(time.Millisecond)
+				store := func() {
+					time.Sleep(2 * time.Millisecond)
+					f.forkchoice.SetEnvelope(f.root, stored)
+					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+				}
+				want := http.StatusBadRequest
+				if tc.importErr == nil {
+					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+						store()
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
+					}
+					if tc.mismatch {
+						want = http.StatusServiceUnavailable
+					}
+				} else {
+					f.duringConsensusValidation = store
+					f.failImport(tc.importErr)
+				}
+				response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+				require.Equal(t, want, response.Code, response.Body.String())
+				require.Equal(t, !tc.mismatch, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			})
+		})
+	}
+}
+
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 1)
 	var bodyDone, gossipEntry, arrival time.Time
