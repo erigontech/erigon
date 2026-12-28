@@ -348,6 +348,7 @@ func (b *BeaconRpcP2P) decodeExecutionPayloadEnvelopes(ctx context.Context, requ
 			return envelopes, err
 		}
 		if data.forkDigest != expectedForkDigest {
+			b.BanPeerForInvalidData(ctx, pid)
 			return envelopes, fmt.Errorf("%w: execution payload envelope %s fork digest %x disagrees with slot %d fork digest %x", ErrInvalidResponse, requestKind, data.forkDigest, slot, expectedForkDigest)
 		}
 		envelopes = append(envelopes, envelope)
