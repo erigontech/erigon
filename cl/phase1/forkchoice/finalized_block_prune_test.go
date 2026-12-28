@@ -79,7 +79,7 @@ func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 		blockState, err := store.GetStateAtBlockRoot(root)
 		require.NoError(t, err)
 		require.NoError(t, store.DumpBeaconStateOnDisk(blockState))
-		require.True(t, store.forkGraph.HasBeaconStateOnDisk(root))
+		require.True(t, store.HasBeaconStateOnDisk(root))
 	}
 
 	store.mu.Lock()
