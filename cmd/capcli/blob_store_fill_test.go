@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,6 +109,13 @@ func (f *fillFixture) addBlockWithTransactions(slot uint64, blobs int, txs bool)
 	commitments := make([]goethkzg.KZGCommitment, blobs)
 	for i := range data {
 		data[i][0], data[i][1] = byte(slot), byte(i+1)
+		// Mostly-zero blobs make the snapshot compressor's pattern search very slow.
+		rng := rand.New(rand.NewPCG(uint64(data[i][0]), uint64(data[i][1])))
+		for fe := 32; fe < len(data[i]); fe += 32 {
+			for b := fe + 1; b < fe+32; b++ {
+				data[i][b] = byte(rng.Uint32())
+			}
+		}
 		var err error
 		commitments[i], err = kzg.Ctx().BlobToKZGCommitment(&data[i], 0)
 		require.NoError(t, err)
@@ -989,7 +997,7 @@ func TestBlobArchiveStoreFillRefusesSlotsBelowTheFrozenFrontier(t *testing.T) {
 		Endpoints:    []string{url},
 	}
 	err := cmd.Run(t.Context())
-	require.ErrorContains(t, err, "served from blob segments")
+	require.ErrorContains(t, err, "covered by blob segments")
 	n := 0
 	requests.Range(func(any, any) bool { n++; return true })
 	require.Zero(t, n)
