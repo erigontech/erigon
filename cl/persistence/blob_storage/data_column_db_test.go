@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -421,26 +422,31 @@ func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
 
 type openErrnoFs struct {
 	afero.Fs
-	errno error
+	errno  error
+	suffix string
 }
 
 func (f *openErrnoFs) Open(name string) (afero.File, error) {
-	if f.errno != nil {
+	if f.errno != nil && strings.HasSuffix(name, f.suffix) {
 		return nil, &os.PathError{Op: "open", Path: name, Err: f.errno}
 	}
 	return f.Fs.Open(name)
 }
 
-func TestReadColumnSidecarDoesNotCallAColumnUnreadableWhenNoFileDescriptorIsFree(t *testing.T) {
+func TestReadColumnSidecarDoesNotCallAColumnUnreadableWhenItCannotBeOpened(t *testing.T) {
 	const slot = 100
 	root := common.HexToHash("0x1234567890abcdef")
-	for name, columns := range map[string][]int64{"loose": {1}, "packed": {0, 1}} {
+	for name, tc := range map[string]struct {
+		columns []int64
+		suffix  string
+	}{"loose": {[]int64{1}, "_1"}, "packed": {[]int64{0, 1}, ".pack"}} {
 		t.Run(name, func(t *testing.T) {
-			fs := &openErrnoFs{Fs: afero.NewMemMapFs()}
+			columns := tc.columns
+			fs := &openErrnoFs{Fs: afero.NewMemMapFs(), suffix: tc.suffix}
 			storage := newBatchHarness(t, fs).storage
 			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, columns...)))
 
-			for _, errno := range []error{syscall.EMFILE, syscall.ENFILE} {
+			for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.EACCES, syscall.ENOMEM, syscall.ESTALE, syscall.EIO} {
 				fs.errno = errno
 
 				_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)

@@ -318,9 +318,12 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 	if err == nil {
 		log.Warn("[peerdas] removing malformed column sidecar", "slot", slot, "blockRoot", blockRoot, "column", column)
 	}
-	// Recovery never rebuilds an indexed column, so an unreadable one is removed if the other columns can rebuild it. A
+	// Recovery never rebuilds an indexed column, so an unreadable one is removed when every column is listed. A
 	// column that a concurrent recovery rebuilt after the read is removed too, and the next request schedules its rebuild.
-	if err == nil || indexed && (!errors.Is(err, blob_storage.ErrColumnUnreadable) || d.canRebuildListedColumn(ctx, slot, blockRoot)) {
+	if err == nil || indexed && (!errors.Is(err, blob_storage.ErrColumnUnreadable) || d.everyColumnListed(ctx, slot, blockRoot)) {
+		if errors.Is(err, blob_storage.ErrColumnUnreadable) {
+			log.Warn("[peerdas] removing unreadable column sidecar", "slot", slot, "blockRoot", blockRoot, "column", column, "err", err)
+		}
 		if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(column)); removeErr != nil {
 			log.Warn("[peerdas] failed to remove a column that cannot serve blobs", "slot", slot, "blockRoot", blockRoot, "column", column, "err", removeErr)
 			return nil, ErrBlobsUnavailable
@@ -332,9 +335,9 @@ func (d *peerdas) readBlockColumn(ctx context.Context, slot uint64, blockRoot co
 	return nil, ErrBlobsUnavailable
 }
 
-func (d *peerdas) canRebuildListedColumn(ctx context.Context, slot uint64, blockRoot common.Hash) bool {
+func (d *peerdas) everyColumnListed(ctx context.Context, slot uint64, blockRoot common.Hash) bool {
 	columns, err := d.columnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
-	return err == nil && len(columns) > int(d.beaconConfig.NumberOfColumns+1)/2
+	return err == nil && len(columns) == int(d.beaconConfig.NumberOfColumns)
 }
 
 func (d *peerdas) columnIsIndexed(ctx context.Context, slot uint64, blockRoot common.Hash, column uint64) bool {
