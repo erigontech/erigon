@@ -74,7 +74,7 @@ func TestBlobsByRangeRequestCost(t *testing.T) {
 			_, db := setupStore(t)
 			cfg := clparams.MainnetBeaconConfig
 			cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: 0, MaxBlobsPerBlock: 9}}
-			c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, rateLimiter: newPeerRateLimiter()}
+			c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter()}
 			proto := communication.BlobSidecarByRangeProtocolV1
 			stream := newHandlerTestStream(t, proto, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: tc.count})
 			bucket := admitHandlerTestRequest(t, c, stream)

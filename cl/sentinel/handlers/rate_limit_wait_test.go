@@ -397,8 +397,8 @@ func TestStreamHandlerServesAfterTheLongestAdmissionWait(t *testing.T) {
 	})
 }
 
-func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
-	const later, laterChunkTime = 3 * time.Second, 9 * time.Second
+func TestStreamHandlersServeTwoRequestsOfAProtocolAtATime(t *testing.T) {
+	const laterChunkTime = 9 * time.Second
 	f := newSlowLinkFixture(t)
 	f.handlers.me = testLocalNode(t)
 	db := f.handlers.indiciesDB
@@ -407,17 +407,13 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for _, tc := range []struct {
-		name           string
-		firstChunkTime time.Duration
-		tokenWait      time.Duration
-		began          []time.Duration
-		laterChunks    int
-		laterEnd       time.Duration
-		laterDeadline  time.Duration
+		name      string
+		chunkTime time.Duration
+		tokenWait time.Duration
 	}{
-		{"later requests wait for a free slot", later / slowLinkChunks, 0, []time.Duration{0, 0, 0, 0, 0, 0, later, later, later, later, later}, 4, later + 4*laterChunkTime, later + StreamDeadline},
-		{"later requests end after the longest wait", later, 0, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, StreamDeadline},
-		{"a wait for tokens is a part of the longest wait", later, 2 * time.Second, []time.Duration{0, 0, 0, 0, 0, 0}, 0, maxRateLimitWait, 2*time.Second + StreamDeadline},
+		{"short wait for a slot", 500 * time.Millisecond, 0},
+		{"slot wait longer than the longest wait for tokens", 3 * time.Second, 0},
+		{"slot wait after a wait for tokens", 3 * time.Second, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -433,32 +429,39 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				var wg sync.WaitGroup
 				var first, second []*slowLinkStream
 				for _, request := range f.cases() {
-					first = append(first, f.start(t, &wg, request, "peer", tc.firstChunkTime))
+					for range maxConcurrentRequests {
+						first = append(first, f.start(t, &wg, request, "peer", tc.chunkTime))
+					}
 				}
 				for _, request := range f.cases() {
 					if tc.tokenWait > 0 {
-						setTokens(f.handlers.rateLimiter, newPeerTestStream(t, request, "peer"), 1, (slowLinkChunks-1)/tc.tokenWait.Seconds())
+						setTokens(f.handlers.rateLimiter, newPeerTestStream(t, request, "peer"), maxConcurrentRequests, maxConcurrentRequests*(slowLinkChunks-1)/tc.tokenWait.Seconds())
 					}
-					second = append(second, f.start(t, &wg, request, "peer", laterChunkTime))
+					for range maxConcurrentRequests {
+						second = append(second, f.start(t, &wg, request, "peer", laterChunkTime))
+					}
 				}
 				otherPeer := f.start(t, &wg, f.cases()[0], "other-peer", 0)
 				ping := f.start(t, &wg, slowLinkCase{"ping", communication.PingProtocolV1, &cltypes.Ping{}}, "peer", 0)
 				lightClient := f.start(t, &wg, slowLinkCase{"light client updates", communication.LightClientUpdatesByRangeProtocolV1, &cltypes.LightClientUpdatesByRangeRequest{Count: 1}}, "peer", 0)
 				wg.Wait()
 
-				require.Equal(t, tc.began, began)
+				slotFree := slowLinkChunks * tc.chunkTime
+				wantBegan := make([]time.Duration, len(first)+1, len(first)+1+len(second))
+				for range second {
+					wantBegan = append(wantBegan, slotFree)
+				}
+				require.Equal(t, wantBegan, began)
 				for _, stream := range first {
 					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), slowLinkChunks)
-					require.Equal(t, slowLinkChunks*tc.firstChunkTime, stream.ended)
+					require.Equal(t, slotFree, stream.ended)
+					require.False(t, stream.reset)
+					require.True(t, stream.closed)
 				}
 				for _, stream := range second {
-					if tc.laterChunks == 0 {
-						require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), stream.response.Bytes())
-					} else {
-						require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
-					}
-					require.Equal(t, tc.laterEnd, stream.ended)
-					require.Equal(t, tc.laterDeadline, stream.streamEnd)
+					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 4)
+					require.Equal(t, slotFree+4*laterChunkTime, stream.ended)
+					require.Equal(t, slotFree+StreamDeadline, stream.streamEnd)
 					require.False(t, stream.reset)
 					require.True(t, stream.closed)
 				}
@@ -468,7 +471,7 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				require.Zero(t, ping.ended, "a ping must not wait for a slot")
 				require.Zero(t, lightClient.ended, "light client updates are in memory, so they need no slot")
 				require.False(t, lightClient.reset)
-				require.Empty(t, f.handlers.rateLimiter.peers)
+				require.Empty(t, f.handlers.rateLimiter.concurrency)
 			})
 		})
 	}
@@ -534,7 +537,11 @@ func TestStartDBRequestRefusesAStreamWithoutTheWrapper(t *testing.T) {
 
 func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
 	f := newSlowLinkFixture(t)
-	for _, tc := range f.rangeCases(5000) {
+	const futureSlot = 5000
+	for _, tc := range append(f.rangeCases(futureSlot),
+		slowLinkCase{"blocks", communication.BeaconBlocksByRangeProtocolV2, &cltypes.BeaconBlocksByRangeRequest{StartSlot: futureSlot, Count: 1, Step: 1}},
+		slowLinkCase{"blobs", communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: futureSlot, Count: 1}},
+	) {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := f.serveWithoutFreeSlot(t, tc)
 
