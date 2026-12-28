@@ -138,3 +138,39 @@ func TestScanCommitmentKVFilesReportsAnUnreadableDir(t *testing.T) {
 	_, err := scanCommitmentKVFiles(filepath.Join(t.TempDir(), "absent"), 1000)
 	require.Error(t, err)
 }
+
+// The four regimes choose a target by how the target step is stored, so none
+// of them deliberately lands in the step the node is still building. Every
+// campaign-ending defect in the week to 2026-12-28 sat on that boundary: the
+// walk range (410, 411], commitment step [410, 411) absent, and the file
+// partition's gap at 410→411. A regime that names it is what makes those
+// reproducible instead of waiting for a leg to roll into one.
+func TestFrontierTargetStep_LandsInTheStepBelowTheNewestBoundary(t *testing.T) {
+	step, ok := frontierTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 410}, [2]uint64{410, 411}))
+	require.True(t, ok)
+	require.Equal(t, uint64(410), step,
+		"the frontier is 411, so crossing it means unwinding into 410")
+}
+
+// The newest file being merged does not move the boundary: the step below the
+// frontier is still the one forward recovery has to rebuild across.
+func TestFrontierTargetStep_AMergedFrontierStillNamesTheStepBelowIt(t *testing.T) {
+	step, ok := frontierTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 408}))
+	require.True(t, ok)
+	require.Equal(t, uint64(407), step)
+}
+
+// Order is not guaranteed by the scan's caller, and the frontier is a maximum.
+func TestFrontierTargetStep_TakesTheMaximumWhateverTheOrder(t *testing.T) {
+	step, ok := frontierTargetStep(kvFiles([2]uint64{410, 411}, [2]uint64{0, 256}, [2]uint64{256, 410}))
+	require.True(t, ok)
+	require.Equal(t, uint64(410), step)
+}
+
+func TestFrontierTargetStep_RefusesWithNoStepBelowTheFrontier(t *testing.T) {
+	_, ok := frontierTargetStep(kvFiles([2]uint64{0, 1}))
+	require.False(t, ok, "frontier 1 leaves no step to unwind into")
+
+	_, ok = frontierTargetStep(nil)
+	require.False(t, ok)
+}

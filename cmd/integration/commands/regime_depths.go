@@ -239,6 +239,30 @@ with silent regime-coverage loss.`,
 		emit(3, r3Target, r3Lo+1, r3Hi, "per-step:"+perStepFile.name)
 		emit(4, r4Target, r4Lo+1, r4Hi, "multi-step:"+multiStepFile.name)
 
+		// The frontier regime, reported beside the four rather than inside
+		// DEPTHS: the soak sizes its iteration list from that CSV, so adding
+		// a fifth value there would silently change what every leg runs.
+		// A consumer that wants the boundary asks for it by name.
+		if fStep, ok := frontierTargetStep(commitmentFiles); ok {
+			fLo, loErr := blockAtStepEnd(fStep)
+			fHi, hiErr := blockAtStepEnd(fStep + 1)
+			switch {
+			case loErr != nil || hiErr != nil:
+				logger.Warn("frontier regime unavailable: step does not map to blocks",
+					"step", fStep, "loErr", loErr, "hiErr", hiErr)
+			case fLo >= fHi:
+				logger.Warn("frontier regime unavailable: step collapses to one block",
+					"step", fStep, "lo", fLo, "hi", fHi)
+			default:
+				fTarget := (fLo + fHi) / 2
+				fmt.Printf("regime=F depth=%d target=%d in=frontier-step:%d lo=%d hi=%d\n",
+					headBlock-fTarget, fTarget, fStep, fLo+1, fHi)
+				fmt.Printf("FRONTIER_DEPTH=%d\n", headBlock-fTarget)
+			}
+		} else {
+			logger.Warn("frontier regime unavailable: no step below the frontier")
+		}
+
 		fmt.Printf("DEPTHS=%d,%d,%d,%d\n",
 			headBlock-r1Target,
 			headBlock-r2Target,
@@ -284,6 +308,23 @@ func rebuildTargetStep(files []commitmentKV) (uint64, bool) {
 		return 0, false
 	}
 	return target, true
+}
+
+// frontierTargetStep names the step an unwind must land in to cross the newest
+// step boundary: the one immediately below the frontier. The four regimes pick
+// a target by how its step is stored, so none of them lands there on purpose,
+// and the node is still building that step while the unwind runs.
+func frontierTargetStep(files []commitmentKV) (uint64, bool) {
+	var frontier uint64
+	for _, f := range files {
+		if f.toStep > frontier {
+			frontier = f.toStep
+		}
+	}
+	if frontier < 2 {
+		return 0, false
+	}
+	return frontier - 1, true
 }
 
 func scanCommitmentKVFiles(domainDir string, stepSize uint64) ([]commitmentKV, error) {
