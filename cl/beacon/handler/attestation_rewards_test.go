@@ -404,7 +404,7 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 			require.Equal(t, want, got)
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				_, err := h.readHistoricalState(t.Context(), tx, head.Slot)
-				requireNotFoundError(t, err)
+				requireStatus(t, err, http.StatusNotFound)
 				return nil
 			}))
 		})

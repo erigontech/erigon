@@ -27,7 +27,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
@@ -49,7 +48,7 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 			epoch := headEpoch - 1
 			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, headEpoch*slotsPerEpoch, (headEpoch+1)*slotsPerEpoch, epoch-1)
 
-			requireStatus := func(want int) {
+			requireAnswers := func(want int) {
 				for _, r := range []struct{ method, path string }{
 					{http.MethodGet, fmt.Sprintf("/eth/v1/beacon/states/%d/committees?epoch=%d", head.Slot, epoch)},
 					{http.MethodPost, fmt.Sprintf("/eth/v1/beacon/rewards/attestations/%d", epoch)},
@@ -69,11 +68,11 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 				require.NotEmpty(t, activeIndicies)
 				return tx.Delete(kv.ActiveValidatorIndicies, key)
 			}))
-			requireStatus(http.StatusNotFound)
+			requireAnswers(http.StatusNotFound)
 			if version >= clparams.AltairVersion {
 				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 					_, err := h.readHistoricalState(t.Context(), tx, head.Slot)
-					requireNotFoundError(t, err)
+					requireStatus(t, err, http.StatusNotFound)
 					return nil
 				}))
 			}
@@ -81,20 +80,14 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				return tx.Put(kv.ActiveValidatorIndicies, key, activeIndicies)
 			}))
-			requireStatus(http.StatusOK)
+			requireAnswers(http.StatusOK)
 		})
 	}
 }
 
-func requireNotFoundError(t *testing.T, err error) {
-	var endpointErr *beaconhttp.EndpointError
-	require.ErrorAs(t, err, &endpointErr)
-	require.Equal(t, http.StatusNotFound, endpointErr.Code)
-}
-
 func TestMissingHistoryError(t *testing.T) {
-	requireNotFoundError(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrRandaoMixUnavailable)))
-	requireNotFoundError(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrActiveIndiciesUnavailable)))
+	requireStatus(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrRandaoMixUnavailable)), http.StatusNotFound)
+	requireStatus(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrActiveIndiciesUnavailable)), http.StatusNotFound)
 	other := errors.New("read failed")
 	require.Equal(t, other, missingHistoryError(other))
 }
