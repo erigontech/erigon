@@ -773,15 +773,17 @@ func linkedAncestors(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, missing comm
 	}
 }
 
-// firstBlockWithMissingParent returns the first block whose parent is neither known, in the
-// batch, nor rejected for a cause of its own.
 func firstBlockWithMissingParent(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, rejected map[common.Hash]error) *cltypes.SignedBeaconBlock {
+	roots := make([]common.Hash, len(blocks))
 	inBatch := make(map[common.Hash]struct{}, len(blocks))
-	for _, block := range blocks {
-		root, _ := block.Block.HashSSZ()
-		inBatch[root] = struct{}{}
+	for i, block := range blocks {
+		roots[i], _ = block.Block.HashSSZ()
+		inBatch[roots[i]] = struct{}{}
 	}
-	for _, block := range blocks {
+	for i, block := range blocks {
+		if _, ok := cfg.forkChoice.GetHeader(roots[i]); ok {
+			continue
+		}
 		parentRoot := block.Block.ParentRoot
 		if _, ok := inBatch[parentRoot]; ok || rejected[parentRoot] != nil && !errors.Is(rejected[parentRoot], errUnexpectedProposerSignature) {
 			continue
@@ -1367,7 +1369,8 @@ type anchorEnvelopeRecoverer func(context.Context) error
 // a bid copied from the last inline payload, which has no envelope.
 func anchorHasNoEnvelope(anchor *state.CachingBeaconState) bool {
 	cfg := anchor.BeaconConfig()
-	return anchor.Slot() == cfg.GenesisSlot || state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
+	blockSlot := anchor.LatestBlockHeader().Slot
+	return blockSlot == cfg.GenesisSlot || state.GetEpochAtSlot(cfg, blockSlot) < cfg.GloasForkEpoch
 }
 
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
