@@ -43,6 +43,14 @@ CHECKPOINT_URL="${CHECKPOINT_URL:-https://checkpoint-sync.hoodi.ethpandaops.io}"
 
 export USE_STATE_CACHE="${USE_STATE_CACHE:-true}"
 
+# The soak ran with assertions off, so a broken invariant travelled until it
+# surfaced as a wedge or as file residue hours later, by which point the state
+# that caused it is gone. On converts that into a crash at the point of the
+# break, which is the whole difference between a cause and a symptom.
+# Only the consumer: the publisher launchers are left alone so one leg changes
+# one thing.
+export ERIGON_ASSERT="${ERIGON_ASSERT:-true}"
+
 # ERIGON_MERGE_MIN_AGE_STEPS delays merges of newly-built files until
 # they're N steps behind the current frontier. This is the same knob
 # chain.toml publishers use to give peers time to download per-step
