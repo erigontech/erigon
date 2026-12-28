@@ -163,7 +163,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		if needsCanonicalParent {
 			needsCanonicalParent = false
 			if slot > startSlot {
-				if linked, readErr := isLastRootBefore(tx, block.Block.ParentRoot, startSlot); readErr != nil || !linked {
+				if linked, readErr := c.isLastRootBefore(tx, block.Block.ParentRoot, startSlot); readErr != nil || !linked {
 					canonicalUnavailable = true
 					return false
 				}
