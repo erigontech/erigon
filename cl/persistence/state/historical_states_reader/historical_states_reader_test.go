@@ -49,11 +49,11 @@ import (
 
 func setupGloasReplay(t *testing.T, fixture string) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
 	t.Helper()
-	db, blocks, expected, newReader, reader := replayGloasFixture(t, tests.GetGloasFixture(fixture, false, 0), true)
+	db, blocks, expected, newReader, reader := replayGloasFixture(t, tests.GetGloasFixture(fixture, false, 0), true, true)
 	return db, blocks, expected, newReader(reader), reader
 }
 
-func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation bool) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, func(freezeblocks.BeaconSnapshotReader) *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
+func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation, keepStates bool) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, func(freezeblocks.BeaconSnapshotReader) *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
 	t.Helper()
 	blocks, preState, cfg := gloas.Blocks, gloas.PreState, gloas.Config
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -61,11 +61,16 @@ func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation b
 
 	live, err := preState.Copy()
 	require.NoError(t, err)
-	expected := make(map[uint64]*state.CachingBeaconState, len(blocks))
+	var expected map[uint64]*state.CachingBeaconState
+	if keepStates {
+		expected = make(map[uint64]*state.CachingBeaconState, len(blocks))
+	}
 	for _, block := range blocks {
 		require.NoError(t, transition.TransitionState(live, block, nil, fullValidation))
-		expected[block.Block.Slot], err = live.Copy()
-		require.NoError(t, err)
+		if keepStates {
+			expected[block.Block.Slot], err = live.Copy()
+			require.NoError(t, err)
+		}
 	}
 
 	sn := synced_data.NewSyncedDataManager(cfg, true)
@@ -109,7 +114,7 @@ func TestReadHistoricalStateGloasWithoutExecutionBodies(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			gloas := tests.GetGloasFixture(fixture.name, fixture.transition, fixture.forkEpoch)
-			db, blocks, _, newReader, stored := replayGloasFixture(t, gloas, !fixture.transition)
+			db, blocks, _, newReader, stored := replayGloasFixture(t, gloas, !fixture.transition, false)
 			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, gloas.Config, datadir.New(t.TempDir()), log.Root())
 			t.Cleanup(snapshots.Close)
 
