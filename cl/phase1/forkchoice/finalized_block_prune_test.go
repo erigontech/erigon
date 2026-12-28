@@ -90,3 +90,22 @@ func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 	_, _, err = store.GetHead(nil)
 	require.NoError(t, err)
 }
+
+func TestFinalityWithoutGapKeepsThreeEpochs(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockAttestationStore(t, blocks, anchor, false)
+	anchorRoot, err := anchor.BlockRoot()
+	require.NoError(t, err)
+	finalized := solid.Checkpoint{Epoch: state.Epoch(anchor) + 4}
+	finalized.Root = importEmptyBlock(t, store, anchorRoot, store.computeStartSlotAtEpoch(finalized.Epoch))
+	finalizedState, err := store.GetStateAtBlockRoot(finalized.Root)
+	require.NoError(t, err)
+	require.NoError(t, store.DumpBeaconStateOnDisk(finalizedState))
+
+	store.mu.Lock()
+	store.updateCheckpoints(finalized, finalized)
+	store.mu.Unlock()
+	store.drainQueuedWork()
+
+	require.Equal(t, store.computeStartSlotAtEpoch(finalized.Epoch-3), store.forkGraph.LowestAvailableSlot())
+}
