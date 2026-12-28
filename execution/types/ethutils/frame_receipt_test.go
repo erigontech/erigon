@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -152,22 +153,38 @@ func TestMarshalReceiptWithoutLogs(t *testing.T) {
 	}
 }
 
+// The receipt reports the EIP-8141 GASPRICE: base fee plus the priority fee
+// reserved at the declared gas limit, divided by that limit. Gas used does not
+// change it.
 func TestFrameReceiptEffectiveGasPrice(t *testing.T) {
-	for _, blobs := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unused gas backs tip", true: "blob fee uses budget"}[blobs], func(t *testing.T) {
-			tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 100_000}}}, Fees: types.FrameFees{TipCap: uint256.Int{2}}}
-			header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(10)}
-			used, want := uint64(25_000), uint64(12)
-			if blobs {
+	const gwei = 1_000_000_000
+	for _, tc := range []struct {
+		name   string
+		maxFee uint64
+		blobs  bool
+		want   uint64
+	}{
+		{"full tip", 1_200_000 * gwei, false, 12 * gwei},
+		{"budget binds", 1_100_000 * gwei, false, 11 * gwei},
+		{"budget binds after blob fee", 1_150_000*gwei + params.GasPerBlob, true, 11*gwei + gwei/2},
+		{"budget covers only base fees", 1_000_000 * gwei, false, 10 * gwei},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 100_000}}}, Fees: types.FrameFees{TipCap: *uint256.NewInt(2 * gwei)}}
+			tx.Frames[0].Limits.Execution -= tx.GetGasLimit() - 100_000 // exclude intrinsic gas
+			require.Equal(t, uint64(100_000), tx.GetGasLimit())
+			tx.Fees.MaxFee.SetUint64(tc.maxFee)
+			header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(10 * gwei)}
+			if tc.blobs {
 				tx.BlobVersionedHashes = []common.Hash{{1}}
 				header.ExcessBlobGas = common.NewUint64(0)
-				used = tx.GetGasLimit()
-				want = 10
 			}
-			tx.Fees.MaxFee.SetUint64(tx.GetGasLimit()*10 + tx.GetBlobGas())
-			receipt := &types.Receipt{Type: types.FrameTxType, BlockNumber: uint256.NewInt(1), GasUsed: used}
+			receipt := &types.Receipt{Type: types.FrameTxType, BlockNumber: uint256.NewInt(1), GasUsed: 60_000}
 			got := MarshalReceipt(receipt, tx, chain.AllProtocolChanges, header, false)
-			require.Equal(t, want, (*uint256.Int)(got.EffectiveGasPrice).Uint64())
+			if tc.blobs {
+				require.Equal(t, uint64(1), (*uint256.Int)(got.BlobGasPrice).Uint64())
+			}
+			require.Equal(t, tc.want, (*uint256.Int)(got.EffectiveGasPrice).Uint64())
 		})
 	}
 }
@@ -187,7 +204,7 @@ func TestFrameReceiptGasTip(t *testing.T) {
 		tip, err := ReceiptGasTip(frame, gasLimit, baseFee, blobBaseFee)
 		require.NoError(t, err)
 		require.Equal(t, uint256.Int{2}, tip)
-		require.Equal(t, uint256.NewInt(12), ReceiptGasPrice(frame, gasLimit, baseFee, blobBaseFee))
+		require.Equal(t, uint256.NewInt(12), ReceiptGasPrice(frame, baseFee, blobBaseFee))
 		paid, err := GasTipPaid(frame, gasLimit, baseFee, blobBaseFee)
 		require.NoError(t, err)
 		require.Equal(t, uint256.NewInt(totalTip), &paid)
@@ -200,7 +217,7 @@ func TestFrameReceiptGasTip(t *testing.T) {
 		tip, err := ReceiptGasTip(frame, 0, baseFee, blobBaseFee)
 		require.NoError(t, err)
 		require.Equal(t, uint256.Int{}, tip)
-		require.Equal(t, new(uint256.Int), ReceiptGasPrice(frame, 0, baseFee, blobBaseFee))
+		require.Equal(t, baseFee, ReceiptGasPrice(frame, baseFee, blobBaseFee))
 	})
 	t.Run("budget must cover the declared gas limit", func(t *testing.T) {
 		frame.Fees.MaxFee.SetUint64(required - 1)

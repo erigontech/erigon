@@ -39,7 +39,7 @@ import (
 
 func TestPreLondonReceiptGasPriceIsIndependent(t *testing.T) {
 	txn := &types.LegacyTx{GasPrice: *uint256.NewInt(7)}
-	price := ReceiptGasPrice(txn, 21_000, nil, nil)
+	price := ReceiptGasPrice(txn, nil, nil)
 	require.Equal(t, &txn.GasPrice, price)
 	price.Clear()
 	require.Equal(t, uint256.NewInt(7), &txn.GasPrice)

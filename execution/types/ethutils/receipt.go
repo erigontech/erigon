@@ -185,7 +185,7 @@ func marshalReceipt(receipt *types.Receipt, txn types.Transaction, chainConfig *
 	if result.BlobGasPrice != nil {
 		blobFee.Set((*uint256.Int)(result.BlobGasPrice))
 	}
-	price := ReceiptGasPrice(txn, receipt.GasUsed, baseFee, blobFee)
+	price := ReceiptGasPrice(txn, baseFee, blobFee)
 	result.EffectiveGasPrice = (*hexutil.U256)(price)
 
 	return result
@@ -373,20 +373,26 @@ func nonFrameGasPrice(txn types.Transaction, baseFee *uint256.Int) uint256.Int {
 }
 
 // ReceiptGasPrice returns the effective price in wei per gas. For frames, this
-// rate is rounded down, so multiplying it by gas used can understate the exact
-// total returned by [GasFeePaid].
-func ReceiptGasPrice(txn types.Transaction, gasUsed uint64, baseFee, blobBaseFee *uint256.Int) *uint256.Int {
-	if txn.Type() != types.FrameTxType {
+// is the EIP-8141 GASPRICE the EVM exposes: the base fee plus the priority fee
+// reserved at the declared gas limit, divided by that limit and rounded down. It
+// does not depend on gas used, so multiplying it by gas used can differ from
+// the settled total returned by [GasFeePaid].
+func ReceiptGasPrice(txn types.Transaction, baseFee, blobBaseFee *uint256.Int) *uint256.Int {
+	frame, ok := txn.Unwrap().(*types.FrameTransaction)
+	if !ok {
 		price := nonFrameGasPrice(txn, baseFee)
 		return &price
 	}
-	tip, err := ReceiptGasTip(txn, gasUsed, baseFee, blobBaseFee)
+	if baseFee == nil {
+		baseFee = new(uint256.Int)
+	}
+	if blobBaseFee == nil {
+		blobBaseFee = new(uint256.Int)
+	}
+	budget, err := frame.Fees.Budget(frame.GetGasLimit(), frame.GetBlobGas(), baseFee, blobBaseFee)
 	if err != nil {
 		log.Warn("cannot derive receipt gas price", "txHash", txn.Hash(), "err", err)
 		return new(uint256.Int)
 	}
-	if baseFee != nil && gasUsed != 0 {
-		tip.Add(&tip, baseFee)
-	}
-	return &tip
+	return &budget.GasPrice
 }

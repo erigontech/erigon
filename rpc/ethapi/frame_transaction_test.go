@@ -73,7 +73,8 @@ func TestFrameRPCBlockGasPriceWithBlob(t *testing.T) {
 	result := RPCMarshalBlockWithFramePrices(block, true, true, uint256.NewInt(1), types.Receipts{nil, {GasUsed: tx.GetGasLimit() / 2}})
 	transactions := result.Transactions.([]*RPCTransaction)
 	require.Equal(t, uint256.NewInt(11), (*uint256.Int)(transactions[0].GasPrice))
-	require.Equal(t, uint256.NewInt(20), (*uint256.Int)(transactions[1].GasPrice))
+	// A mined frame reports its GASPRICE, as its receipt does, regardless of gas used.
+	require.Equal(t, uint256.NewInt(10), (*uint256.Int)(transactions[1].GasPrice))
 	estimated := RPCMarshalBlockWithFramePrices(block, true, true, uint256.NewInt(1), nil).Transactions.([]*RPCTransaction)
 	require.Equal(t, uint256.NewInt(10), (*uint256.Int)(estimated[1].GasPrice))
 }
