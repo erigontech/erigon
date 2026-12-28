@@ -986,10 +986,8 @@ var saisBufPool = sync.Pool{New: func() any { return new([]int32) }}
 func countRepeats(positions, scratch []int32, length int) int {
 	words := scratch[:(len(scratch)+31)/32]
 	if len(positions) < len(words)/16 {
-		sorted := scratch[:len(positions)]
-		copy(sorted, positions)
-		slices.Sort(sorted)
-		positions = sorted
+		positions = append(scratch[:0], positions...)
+		slices.Sort(positions)
 	} else if !slices.IsSorted(positions) {
 		clear(words)
 		for _, p := range positions {
@@ -1008,12 +1006,11 @@ func countRepeats(positions, scratch []int32, length int) int {
 		return repeats
 	}
 
-	repeats := 1
-	lastK := 0
-	for k := 1; k < len(positions); k++ {
-		if positions[k] >= positions[lastK]+int32(length) {
+	repeats, next := 0, 0
+	for _, pos := range positions {
+		if int(pos) >= next {
 			repeats++
-			lastK = k
+			next = int(pos) + length
 		}
 	}
 	return repeats
