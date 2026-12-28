@@ -106,6 +106,7 @@ type ForkChoiceStorageReader interface {
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
 	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
@@ -177,6 +178,7 @@ type ForkChoiceStorageWriter interface {
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
 	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error

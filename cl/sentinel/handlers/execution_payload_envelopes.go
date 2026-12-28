@@ -379,13 +379,17 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
+		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
 		slot, readErr := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 		if readErr != nil {
 			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
 			return true
 		}
 		if slot == nil {
-			return true
+			if !held {
+				return true
+			}
+			slot = &envelope.Message.Payload.SlotNumber
 		}
 
 		// Only serve envelopes within the serve range
@@ -397,7 +401,6 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		var envelope *cltypes.SignedExecutionPayloadEnvelope
 		if c.forkChoiceReader.HasEnvelope(blockRoot) {
 			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
 			if readErr != nil {
@@ -438,6 +441,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			break
 		}
 		if prepared == nil {
+			log.Debug("[Sentinel] execution payload envelope not served", "blockRoot", candidate.blockRoot, "peer", peerID)
 			continue
 		}
 		if c.responseBudgetSpent(start, count) {

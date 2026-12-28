@@ -71,6 +71,17 @@ func TestForkChoiceStorageMockSetEnvelopeWithNilMap(t *testing.T) {
 	require.Same(t, envelope, persisted)
 }
 
+func TestForkChoiceStorageMockRecordGossipEnvelopeWithNilMap(t *testing.T) {
+	mock := &ForkChoiceStorageMock{}
+	root := common.HexToHash("0x1234")
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
+
+	require.NotPanics(t, func() { mock.RecordGossipEnvelope(envelope) })
+	held, ok := mock.GetGossipEnvelope(root)
+	require.True(t, ok)
+	require.Same(t, envelope, held)
+}
+
 func TestForkChoiceStorageMockEnvelopeAccessIsConcurrentSafe(t *testing.T) {
 	mock := &ForkChoiceStorageMock{}
 	root := common.HexToHash("0x1234")

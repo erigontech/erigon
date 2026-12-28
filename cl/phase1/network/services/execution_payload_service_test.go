@@ -482,6 +482,9 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	default:
 		t.Fatal("validated gossip envelope did not emit execution_payload_gossip while waiting for columns")
 	}
+	held, ok := forkchoiceMock.GetGossipEnvelope(blockRoot)
+	require.True(t, ok)
+	require.Same(t, envelope, held)
 	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
@@ -1383,6 +1386,7 @@ func TestExecutionPayloadServiceRejectsEnvelopeThatFailsGossipValidation(t *test
 			}
 			require.Zero(t, imports.Load())
 			require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+			require.Empty(t, fcu.GossipEnvelopes)
 			require.False(t, service.(*executionPayloadService).seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 			select {
 			case event := <-events:
@@ -1421,6 +1425,7 @@ func TestExecutionPayloadServiceParksEnvelopeOnlyWhenGossipStateIsUnavailable(t 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.Equal(t, tc.parked, fcu.HasPendingExecutionPayloadEnvelope(root))
 			require.Zero(t, imports.Load())
+			require.Empty(t, fcu.GossipEnvelopes)
 			require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{root, builderIndex}))
 			token, err := fcu.TryClaimExecutionPayloadEnvelopeForGossip(root, builderIndex)
 			require.NoError(t, err)
