@@ -56,10 +56,11 @@ const (
 	refreshInterval = time.Second
 
 	// Limits for received cell messages that are not decoded yet.
-	maxQueuedMessages        = 1024                  // all 128 columns from 8 mesh peers
-	maxQueuedBytes           = 32 << 20              // about 760 full columns of 21 blobs
-	maxQueuedMessagesPerPeer = maxQueuedMessages / 4 // all columns of two blocks
-	maxQueuedBytesPerPeer    = maxQueuedBytes / 4    // one peer cannot take the space of the others
+	maxQueuedMessages = 1024     // all 128 columns from 8 mesh peers
+	maxQueuedBytes    = 32 << 20 // about 760 full columns of 21 blobs
+	// One peer cannot take the space of the others.
+	maxQueuedMessagesPerPeer = maxQueuedMessages / 4
+	maxQueuedBytesPerPeer    = maxQueuedBytes / 4
 
 	maxQueuedFeedback = maxQueuedMessages // one result for each message
 )
@@ -216,8 +217,8 @@ func (x *exchange) addColumn(sidecar *cltypes.DataColumnSidecar) error {
 	return x.assembler.addColumn(sidecar.BeaconBlockRoot, sidecar)
 }
 
-// exchangedBlock returns the block and starts its assembly if needed. It returns nil for a block that is too old or has
-// no columns to exchange.
+// exchangedBlock returns the block and starts its assembly if needed. It returns nil for a new block that is too old or
+// has no columns to exchange.
 func (x *exchange) exchangedBlock(root common.Hash) (*exchangedBlock, error) {
 	if b := x.knownBlock(root); b != nil {
 		return b, nil
@@ -254,10 +255,11 @@ func (x *exchange) knownBlock(root common.Hash) *exchangedBlock {
 	return x.blocks[root]
 }
 
-func (x *exchange) isRecent(slot uint64) bool { return isRecent(slot, x.config.currentSlot()) }
-
 // isRecent reports whether peers still exchange columns of the slot.
-func isRecent(slot, current uint64) bool { return slot+1 >= current && slot <= current+1 }
+func (x *exchange) isRecent(slot uint64) bool {
+	current := x.config.currentSlot()
+	return slot+1 >= current && slot <= current+1
+}
 
 // onIncomingRPC runs on the pubsub loop.
 func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.PartialMessagesExtension) error {
@@ -482,24 +484,23 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 	return dirty, feedback
 }
 
-// refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests. An older block stays
-// until the assembler drops it, because its queued cells can still give feedback.
+// refresh publishes all columns again, for new mesh peers and repeated requests.
 func (x *exchange) refresh() {
-	current := x.config.currentSlot()
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for root, b := range x.blocks {
-		if isRecent(b.slot, current) {
-			x.markBlock(root, b)
-		}
+		x.markBlock(root, b)
 	}
 }
 
 // publish sends each peer what it needs to know or requested about the column.
 func (x *exchange) publish(ref columnRef) error {
 	column, ok := x.assembler.snapshot(ref.root, ref.column)
-	if !ok || !x.isRecent(column.slot) {
-		return nil // the block was dropped or is too old, or the column is not needed
+	if !ok { // the block was dropped, or the column is not needed
+		return nil
+	}
+	if !x.isRecent(column.slot) {
+		return nil // the block stays until the assembler drops it, because its queued cells can still give feedback
 	}
 	topic, ok := x.config.topic(column.slot, column.index)
 	if !ok {

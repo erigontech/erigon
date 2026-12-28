@@ -118,7 +118,7 @@ type column struct {
 	proofs  []*cltypes.KZGProof
 	queued  [][]queuedCell // for each cell that is not verified, the copies that wait for it, the oldest first
 	missing int
-	useful  []*source // the sources that were the first to send a valid copy of some cell
+	useful  []*source // the sources whose copy of some cell was verified first
 }
 
 // columnSnapshot is the state of a column at one time.
