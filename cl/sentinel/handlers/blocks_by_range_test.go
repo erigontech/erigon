@@ -120,7 +120,7 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
+				beaconDB: tests.NewMockBlockReader(), ethClock: getEthClock(t), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
 					HeadSlotVal: 99,
 				},
 				rateLimiter: newPeerRateLimiter(), now: time.Now,
@@ -391,6 +391,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "held first block with an unknown parent", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, start: 112, count: 5, want: []uint64{112, 113}},
 		{name: "held blocks with an unknown parent", blockSlots: slots, headChainSlots: []uint64{113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
 		{name: "held blocks with an indexed parent that fork choice does not hold", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 110, start: 111, count: 5, want: []uint64{112, 113}},
+		{name: "held blocks with a parent that only a snapshot holds", frozenTo: 111, indexedFrom: 111, blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 110, start: 111, count: 5, want: []uint64{112, 113}},
 		{name: "held blocks with a parent below the last indexed block", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 103, start: 111, count: 5, wantUnavailable: true},
 		{name: "held blocks after genesis that are not indexed", headChainSlots: []uint64{0, 1, 2}, headBlockSlots: []uint64{1, 2}, start: 0, count: 3, want: []uint64{1, 2}},
 		{name: "empty slots after genesis that are not indexed", headChainSlots: []uint64{0, 5}, headBlockSlots: []uint64{5}, start: 0, count: 3, wantUnavailable: true},

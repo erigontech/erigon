@@ -120,7 +120,8 @@ func TestRequestHandlersAnswerMalformedRequestWithInvalidRequest(t *testing.T) {
 	var malformedSSZ bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&malformedSSZ, rawSSZ([]byte{1, 2, 3})))
 
-	invalidRequest := errorResponse(t, InvalidRequestPrefix)
+	var invalidRequest bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidRequest, &emptyString{}, InvalidRequestPrefix))
 
 	requests := []struct {
 		name    string
@@ -147,7 +148,7 @@ func TestRequestHandlersAnswerMalformedRequestWithInvalidRequest(t *testing.T) {
 			t.Run(handler.name+"/"+request.name, func(t *testing.T) {
 				stream := &requestStream{r: bytes.NewReader(request.payload)}
 				require.NoError(t, handler.fn(stream))
-				require.Equal(t, invalidRequest, stream.w.Bytes())
+				require.Equal(t, invalidRequest.Bytes(), stream.w.Bytes())
 			})
 		}
 		// A transport error is not a malformed request: it is returned so that the stream is reset, and nothing is written.

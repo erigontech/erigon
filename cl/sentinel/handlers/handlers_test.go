@@ -18,7 +18,6 @@ package handlers
 
 import (
 	"errors"
-	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,7 +113,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	peerID := peer.ID("deadline-failure-peer")
 	c := &ConsensusHandlers{host: h, rateLimiter: newPeerRateLimiter()}
 	key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}
-	c.rateLimiter.concurrency[key] = maxStreamsPerProtocol
+	c.rateLimiter.concurrency[key] = &openStreams{count: maxStreamsPerProtocol}
 	stream := &deadlineRecordingStream{
 		conn: &remotePeerConn{peerID: peerID},
 		err:  errors.New("deadline unavailable"),
@@ -131,13 +130,13 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	require.True(t, stream.reset)
 	require.True(t, stream.closed)
 	require.Zero(t, stream.written, "the concurrency limiter must not be reached")
-	require.Equal(t, maxStreamsPerProtocol, c.rateLimiter.concurrency[key], "no slot may be acquired or released")
+	require.Equal(t, maxStreamsPerProtocol, c.rateLimiter.concurrency[key].count, "no slot may be acquired or released")
 }
 
 func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	key := peerProtocolKey{peerID: peer.ID("rejected-peer").String(), protocol: communication.PingProtocolV1}
 	c := &ConsensusHandlers{rateLimiter: newPeerRateLimiter()}
-	c.rateLimiter.concurrency[key] = maxStreamsPerProtocol
+	c.rateLimiter.concurrency[key] = &openStreams{count: maxStreamsPerProtocol}
 	stream := &deadlineRecordingStream{conn: &remotePeerConn{peerID: peer.ID("rejected-peer")}}
 	handlerCalled := false
 
@@ -149,19 +148,4 @@ func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 	require.False(t, handlerCalled)
 	require.Equal(t, []int{0}, stream.deadlineAfterBytes, "SetDeadline must run once, before the error response is written")
 	require.NotZero(t, stream.written)
-}
-
-func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
-	server, client := connectedHosts(t)
-	c := &ConsensusHandlers{ctx: t.Context(), host: server, rateLimiter: newPeerRateLimiter()}
-	server.SetStreamHandler(protocol.ID(communication.PingProtocolV1), c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
-		return ErrResourceUnavailable
-	}))
-	stream := openPing(t, client, server)
-	defer stream.Close()
-
-	response, err := io.ReadAll(stream)
-
-	require.NoError(t, err)
-	require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), response)
 }

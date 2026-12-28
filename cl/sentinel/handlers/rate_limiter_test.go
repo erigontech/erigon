@@ -358,24 +358,26 @@ func TestRateLimiter_Cleanup(t *testing.T) {
 	})
 }
 
-func TestRateLimiter_PeerKeepsItsSlotsWhileAStreamIsOpen(t *testing.T) {
+func TestRateLimiter_ProtocolKeepsItsSlotsWhileAStreamIsOpen(t *testing.T) {
 	rl := newPeerRateLimiter()
-	const peer = "16Uiu2peer1"
-	require.True(t, rl.acquireConcurrency(peer, communication.BeaconBlocksByRangeProtocolV2))
-	for range maxRunningRequestsPerPeer {
-		running, waited := rl.startRequest(t.Context(), peer, time.Now())
-		require.NotNil(t, running)
+	peer, protocol := "16Uiu2peer1", communication.BeaconBlocksByRangeProtocolV2
+	require.True(t, rl.acquireConcurrency(peer, protocol))
+	for range maxConcurrentRequests {
+		_, waited, err := rl.startRequest(t.Context(), peer, protocol)
+		require.NoError(t, err)
 		require.Zero(t, waited)
 	}
 
-	require.True(t, rl.acquireConcurrency(peer, communication.BeaconBlocksByRootProtocolV2))
-	rl.releaseConcurrency(peer, communication.BeaconBlocksByRootProtocolV2)
+	require.True(t, rl.acquireConcurrency(peer, protocol))
+	rl.releaseConcurrency(peer, protocol)
 	rl.cleanup()
-	running, _ := rl.startRequest(t.Context(), peer, time.Now())
-	require.Nil(t, running, "all slots of the peer are in use")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := rl.startRequest(ctx, peer, protocol)
+	require.ErrorIs(t, err, context.Canceled, "all slots of the protocol are in use")
 
-	rl.releaseConcurrency(peer, communication.BeaconBlocksByRangeProtocolV2)
-	require.Empty(t, rl.peers)
+	rl.releaseConcurrency(peer, protocol)
+	require.Empty(t, rl.concurrency)
 }
 
 func TestRateLimiter_ConcurrencyEntryFreedWithLastRelease(t *testing.T) {
@@ -385,7 +387,7 @@ func TestRateLimiter_ConcurrencyEntryFreedWithLastRelease(t *testing.T) {
 	require.True(t, rl.acquireConcurrency(key.peerID, key.protocol))
 	require.True(t, rl.acquireConcurrency(key.peerID, key.protocol))
 	rl.releaseConcurrency(key.peerID, key.protocol)
-	require.Equal(t, 1, rl.concurrency[key])
+	require.Equal(t, 1, rl.concurrency[key].count)
 	rl.releaseConcurrency(key.peerID, key.protocol)
 	require.NotContains(t, rl.concurrency, key)
 }
