@@ -941,17 +941,51 @@ func TestCallGateMatchesReaderAfterSystemTransaction(t *testing.T) {
 	account, err := reader.ReadAccountData(accounts.InternAddress(testAddr))
 	require.NoError(t, err)
 	require.NotNil(t, account)
+}
 
-	apis.eth.db = historyFloorDB{TemporalRoDB: apis.eth.db, startTxNum: startTxNum + 1}
-	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
-	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.NoError(t, err, "the call reader starts after the initial system transaction")
-	_, err = apis.eth.GetBalance(ctx, testAddr, &block)
-	require.ErrorIs(t, err, state.ErrPruned, "account queries read before the initial system transaction")
-	block = rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber - 1))
-	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.ErrorIs(t, err, state.ErrPruned, "the preceding call position is below retained history")
-	require.Contains(t, err.Error(), fmt.Sprintf("requested block %d, history is available from block %d", blockNumber-1, blockNumber))
+func TestCallsAreGatedAtTheEndOfTheBlock(t *testing.T) {
+	t.Parallel()
+
+	wide := prune.Distance(pruneGatingChainLen * 3)
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: wide, Blocks: wide},
+	})
+	ctx := t.Context()
+	db := apis.eth.db
+	const blockNumber = uint64(7)
+	var endOfBlock uint64
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		endOfBlock, err = apis.eth._txNumReader.Min(ctx, tx, blockNumber+1)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
+	args := pruneGatingCallArgs()
+	calls := map[string]func() error{
+		"eth_call":             func() error { _, err := ethCall(apis.eth, ctx, args, &at, nil, nil); return err },
+		"eth_estimateGas":      func() error { _, err := apis.eth.EstimateGas(ctx, &args, &at, nil, nil); return err },
+		"eth_createAccessList": func() error { _, err := apis.eth.CreateAccessList(ctx, args, &at, nil, nil); return err },
+		"eth_callBundle": func() error {
+			_, err := apis.eth.CallBundle(ctx, []common.Hash{chainInfo.recent.txHash}, at, nil)
+			return err
+		},
+		"graphql_call":   func() error { _, err := apis.graphql.Call(ctx, at, args); return err },
+		"eth_getBalance": func() error { _, err := apis.eth.GetBalance(ctx, testAddr, &at); return err },
+	}
+
+	setHistoryStart := func(txNum uint64) {
+		apis.eth.db = historyFloorDB{TemporalRoDB: db, startTxNum: txNum}
+		apis.graphql.db = apis.eth.db
+	}
+	setHistoryStart(endOfBlock)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setHistoryStart(endOfBlock + 1)
+	for name, call := range calls {
+		err := call()
+		require.ErrorIs(t, err, state.ErrPruned, name)
+		require.ErrorContains(t, err, fmt.Sprintf("requested block %d, history is available from block %d", blockNumber, blockNumber+1), name)
+	}
 }
 
 func TestExecutionWitnessNeedsInitialSystemHistory(t *testing.T) {
