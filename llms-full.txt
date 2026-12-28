@@ -5777,7 +5777,7 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
-`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block.
+`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block. `commitment trie for block ... is at block ...` means the commitment history does not reach the parent block. These errors, except the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth_fillTransaction
 
@@ -6895,6 +6895,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+Without `--witness.cache.head-capture`, the call fails with `4444` (`Pruned history unavailable`) when the commitment history of the block is not kept and its witness is not in the cache.
 
 ### debug_intermediateRoots
 
