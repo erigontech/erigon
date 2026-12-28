@@ -33,6 +33,20 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
+func TestCountRepeats(t *testing.T) {
+	positions := []int32{63, 32, 1, 64, 31, 0, 39}
+	for _, size := range []int{67, 224, 225} {
+		scratch := make([]int32, size)
+		for i := range scratch {
+			scratch[i] = -1
+		}
+		require.Equal(t, 4, countRepeats(positions, scratch, 8))
+		require.Equal(t, 2, countRepeats(positions, scratch, 33))
+		require.Equal(t, 7, countRepeats(positions, scratch, 1))
+	}
+	require.Equal(t, []int32{63, 32, 1, 64, 31, 0, 39}, positions)
+}
+
 func TestCompressEmptyDict(t *testing.T) {
 	logger := log.New()
 	tmpDir := t.TempDir()
