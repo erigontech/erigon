@@ -281,7 +281,7 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 }
 
 // BlobsStored reports whether the store holds every sidecar of a block. The count row alone is
-// not enough: pruning deletes the sidecar files and keeps the row.
+// not enough: an operator can delete bucket folders by hand, which keeps the row.
 func BlobsStored(ctx context.Context, storage BlobStorage, slot uint64, root common.Hash, commitments int) (bool, error) {
 	count, err := storage.KzgCommitmentsCount(ctx, root)
 	if err != nil || count != uint32(commitments) {

@@ -70,6 +70,7 @@ type bucketStore struct {
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows    func(roots []common.Hash) error
 	wakeCleanup chan<- struct{}
+	kind        string // metric and log label of the cleanup worker
 	onPrune     func(uint64)
 	stopped     func() error
 }
@@ -252,6 +253,9 @@ func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, f
 	var firstErr error
 	for _, bucket := range buckets {
 		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
+		if stopErr := b.stopErr(); stopErr != nil {
+			return 0, false, stopErr
+		}
 		if err != nil {
 			log.Warn("[blob_storage] skipping unreadable column bucket", "bucket", bucket, "err", err)
 			if firstErr == nil {
@@ -267,10 +271,6 @@ func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, f
 }
 
 func (b *bucketStore) buckets() ([]uint64, error) {
-	return b.listBuckets("")
-}
-
-func (b *bucketStore) listBuckets(prefix string) ([]uint64, error) {
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
 		return nil, err
@@ -280,10 +280,7 @@ func (b *bucketStore) listBuckets(prefix string) ([]uint64, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		name, ok := strings.CutPrefix(entry.Name(), prefix)
-		if !ok {
-			continue
-		}
+		name := entry.Name()
 		bucket, err := strconv.ParseUint(name, 10, 64)
 		if err != nil || strconv.FormatUint(bucket, 10) != name {
 			continue
@@ -317,12 +314,13 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	}
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
-		// Publish both floors before any rename can make a bucket unavailable.
-		if b.onPrune != nil {
-			b.onPrune(slot)
-		}
 	}
 	effectiveFloor := b.pruneFloor.Load()
+	// Publish the floor before any rename can make a bucket unavailable. Repeat it when it did not
+	// move, since the caller may have gone back to a lower one while a failed removal left a bucket.
+	if b.onPrune != nil {
+		b.onPrune(effectiveFloor)
+	}
 	b.pruneMutex.Unlock()
 
 	cutoff := effectiveFloor / subdivisionSlot

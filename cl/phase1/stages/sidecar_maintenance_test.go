@@ -17,6 +17,8 @@
 package stages
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/das"
+	das_mock "github.com/erigontech/erigon/cl/das/mock_services"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
@@ -92,9 +95,6 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 	blobs.EXPECT().PruneBelow(gomock.Any()).Return(nil).AnyTimes()
 	blobs.EXPECT().KeepHistory(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
 	fs := &slowPruneFS{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
-	for _, dir := range []string{"1582", "1583", "1596"} {
-		require.NoError(t, fs.Mkdir(dir, 0o755))
-	}
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	columns := blob_storage.NewDataColumnStore(fs, &b, beaconevents.NewEventEmitter())
 	for i, slot := range []uint64{15829990, 15830020} {
@@ -115,9 +115,10 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 		defer stopCleanup()
 		stop := cfg.StartSidecarMaintenance(t.Context(), log.New())
 		defer stop()
-		for _, slot := range []uint64{15961087, 15961088, 15961089} {
+		// The last slot is an epoch later, so its cutoff passes the retained column.
+		for _, slot := range []uint64{15961087, 15961088, 15961120} {
 			requests := 1
-			if slot == 15961089 {
+			if slot == 15961120 {
 				// Requests during the retained-bucket scan coalesce to one more run.
 				requests = 100
 			}
@@ -137,6 +138,74 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 		}
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
-		require.Equal(t, uint64(15830020), fs.state.GetEarliestAvailableSlot())
+		require.Equal(t, uint64(15830048), fs.state.GetEarliestAvailableSlot())
+	})
+}
+
+func startTestMaintenance(t *testing.T, prune func(floor uint64) error) (cfg *Cfg, peerDas *das_mock.MockPeerDas, logs *bytes.Buffer, stop func()) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	b := clparams.MainnetBeaconConfig
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentSlot().Return(uint64(15961088)).AnyTimes()
+	blobs := blob_mock_services.NewMockBlobStorage(ctrl)
+	blobs.EXPECT().KeepHistory(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	blobs.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(prune).AnyTimes()
+	peerDas = das_mock.NewMockPeerDas(ctrl)
+	cfg = &Cfg{ethClock: clock, beaconCfg: &b, blobStore: blobs, peerDas: peerDas}
+	logs = &bytes.Buffer{}
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(logs, log.LogfmtFormat()))
+	stop = cfg.StartSidecarMaintenance(t.Context(), logger)
+	return cfg, peerDas, logs, stop
+}
+
+func TestSidecarMaintenanceStopWaitsForThePrune(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The column prune has no expected call: it must not start after the stop.
+		cfg, _, logs, stop := startTestMaintenance(t, func(uint64) error {
+			time.Sleep(4 * time.Second)
+			return context.Canceled
+		})
+		cfg.sidecarWake <- struct{}{}
+		synctest.Wait()
+		start := time.Now()
+		stop()
+		require.Equal(t, 4*time.Second, time.Since(start))
+		require.Empty(t, logs.String())
+	})
+}
+
+func TestSidecarMaintenanceStopDuringTheColumnPruneDoesNotWarn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error { return nil })
+		peerDas.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(func(uint64) error {
+			time.Sleep(4 * time.Second)
+			return context.Canceled
+		})
+		cfg.sidecarWake <- struct{}{}
+		synctest.Wait()
+		stop()
+		require.Empty(t, logs.String())
+	})
+}
+
+func TestSidecarMaintenanceSurvivesAPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error {
+			if calls++; calls == 1 {
+				panic("broken sidecar")
+			}
+			return nil
+		})
+		defer stop()
+		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+		for range 2 {
+			cfg.sidecarWake <- struct{}{}
+			synctest.Wait()
+		}
+		require.Equal(t, 2, calls)
+		require.Contains(t, logs.String(), "broken sidecar")
 	})
 }

@@ -58,11 +58,11 @@ func (s *StageGraph[CONFIG, ARGUMENTS]) StartWithStage(ctx context.Context, star
 					errch <- fmt.Errorf("panic in clstage: %v", r)
 				}
 			}()
-			// we run this is a goroutine so that the process can exit in the middle of a stage
-			// since caplin is designed to always be able to recover regardless of db state, this should be safe
+			// ActionFunc runs before the select can choose a case, so the loop waits for it to return
+			// even when ctx ends.
 			select {
 			case errch <- currentStage.ActionFunc(ctx, lg, cfg, args):
-			case <-ctx.Done(): // we are not sure if actionFunc exits on ctx
+			case <-ctx.Done():
 				errch <- ctx.Err()
 			}
 		}()

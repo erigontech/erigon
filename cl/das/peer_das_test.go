@@ -568,6 +568,22 @@ func TestPeerDasPruneBelowDoesNotAdvertiseColumnsPrunedUnderAShorterWindow(t *te
 	require.Equal(t, uint64(35_000), state.GetEarliestAvailableSlot())
 }
 
+func TestPeerDasStoppedColumnScanDoesNotWarn(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	initTestBeaconConfig(&cfg)
+	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
+	columnStorage.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, context.Canceled).Times(2)
+	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
+	d := &peerdas{state: state, columnStorage: columnStorage}
+
+	require.Empty(t, capturePeerDasLogs(func() {
+		InitEarliestAvailableSlot(state, columnStorage, &cfg, &clparams.CaplinConfig{}, 1_000)
+		require.ErrorIs(t, d.PruneBelow(100), context.Canceled)
+	}))
+	require.Equal(t, uint64(1_001), state.GetEarliestAvailableSlot())
+}
+
 func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)

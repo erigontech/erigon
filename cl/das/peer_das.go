@@ -620,7 +620,7 @@ func (d *peerdas) UpdateValidatorsCustody(cgc uint64) {
 // only once the node reaches the head; until then the zero value would claim the full history.
 func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, caplinConfig *clparams.CaplinConfig, currentSlot uint64) {
 	stored, found, err := columnStorage.EarliestStoredSlot()
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[peerdas] failed to read the earliest stored column slot", "err", err)
 	}
 	if err != nil || !found {
@@ -647,6 +647,9 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 		}
 		d.state.SetEarliestAvailableSlot(max(slot, stored))
 		return err
+	}
+	if errors.Is(storedErr, context.Canceled) { // shutdown
+		return storedErr
 	}
 	log.Warn("[peerdas] failed to read the earliest stored column slot", "err", storedErr)
 	if slot == 0 || slot > d.state.GetLocalReadFloor() {

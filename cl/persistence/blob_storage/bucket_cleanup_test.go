@@ -17,6 +17,7 @@
 package blob_storage
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 type slowUnlinkFS struct{ afero.Fs }
@@ -49,7 +51,9 @@ func (fs slowUnlinkFS) Remove(name string) error {
 func TestPruneBelowDoesNotWaitForUnlink(t *testing.T) {
 	fs := slowUnlinkFS{afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
 	makeBuckets(t, fs, "1", "2")
-	require.NoError(t, afero.WriteFile(fs, "1/column", nil, 0o600))
+	for _, name := range []string{"1/a", "1/b"} {
+		require.NoError(t, afero.WriteFile(fs, name, nil, 0o600))
+	}
 
 	columns := NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter())
 	synctest.Test(t, func(t *testing.T) {
@@ -62,8 +66,9 @@ func TestPruneBelowDoesNotWaitForUnlink(t *testing.T) {
 		_, err := fs.Stat("1")
 		require.ErrorIs(t, err, os.ErrNotExist)
 		synctest.Wait()
-		_, err = fs.Stat(retiredPrefix + "1/column")
-		require.NoError(t, err, "unlink should still be in progress")
+		remaining, err := afero.ReadDir(fs, retiredPrefix+"1")
+		require.NoError(t, err)
+		require.Len(t, remaining, 2, "unlink should still be in progress")
 		// A live write sharing the same stripe must not wait for deletion.
 		live := uint64((1 + rwLocksCount) * subdivisionSlot)
 		require.NoError(t, columns.WriteColumnSidecars(t.Context(), common.Hash{1}, 0, createTestDataColumnSidecar(live, 0)))
@@ -71,12 +76,14 @@ func TestPruneBelowDoesNotWaitForUnlink(t *testing.T) {
 		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
 		require.Zero(t, time.Since(start))
 		require.Equal(t, []string{retiredPrefix + "1", "2", strconv.FormatUint(live/subdivisionSlot, 10)}, rootEntryNames(t, fs))
+		stop()
+		require.Equal(t, 32*time.Second, time.Since(start), "stop should wait for the running unlink and start no other")
 	})
 }
 
 func TestBucketCleanupInterruptedThenRestarted(t *testing.T) {
 	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
-	makeBuckets(t, fs, "1/packs", "chaindata", ".pruning-01", ".pruning-old")
+	makeBuckets(t, fs, "1/packs", "chaindata", ".pruning-01", ".pruning-old", ".pruning-1-old")
 	for i := range 600 {
 		require.NoError(t, afero.WriteFile(fs, "1/"+strconv.Itoa(i), nil, 0o600))
 	}
@@ -98,7 +105,7 @@ func TestBucketCleanupInterruptedThenRestarted(t *testing.T) {
 		defer stop()
 		time.Sleep(time.Second)
 		synctest.Wait()
-		require.Equal(t, []string{".pruning-01", ".pruning-old", "1", "chaindata"}, rootEntryNames(t, fs))
+		require.Equal(t, []string{".pruning-01", ".pruning-1-old", ".pruning-old", "1", "chaindata"}, rootEntryNames(t, fs))
 	})
 }
 
@@ -112,66 +119,119 @@ func TestBucketCleanupDoesNotFollowSymlinks(t *testing.T) {
 	}
 	store := newBucketStore(t, fs)
 	makeBuckets(t, fs, "3")
-	require.ErrorIs(t, store.retireBucket("3"), os.ErrExist)
-	store.cleanRetiredBuckets(t.Context(), "column")
-	require.Equal(t, []string{".pruning-3", "2", "3"}, rootEntryNames(t, fs))
+	require.NoError(t, store.retireBucket("3"))
+	store.cleanRetiredBuckets(t.Context())
+	require.Equal(t, []string{".pruning-3", "2"}, rootEntryNames(t, fs))
 	_, err := fs.Stat("2/live")
 	require.NoError(t, err)
 }
 
-func TestBucketCleanupDefersRecreatedBucket(t *testing.T) {
-	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
-	// A write after restart can recreate the bucket before the first prune.
-	makeBuckets(t, fs, ".pruning-1", "1")
-	require.NoError(t, afero.WriteFile(fs, ".pruning-1/old", nil, 0o600))
-	require.NoError(t, afero.WriteFile(fs, "1/new", nil, 0o600))
+func TestBucketCleanupRetiresRecreatedBucket(t *testing.T) {
+	fs := newRemoveFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+	fs.failOn[".pruning-1/old"] = os.ErrPermission
+	// A write after restart can recreate a bucket while its older copies are not deleted yet.
+	makeBuckets(t, fs, ".pruning-1", ".pruning-1-1", "1")
+	for _, name := range []string{".pruning-1/old", "1/new"} {
+		require.NoError(t, afero.WriteFile(fs, name, nil, 0o600))
+	}
 	store := newBucketStore(t, fs)
 	store.wakeCleanup = make(chan struct{}, 1)
 
 	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
-	store.cleanRetiredBuckets(t.Context(), "column")
-	_, err := fs.Stat("1/new")
-	require.NoError(t, err)
-	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
-	store.cleanRetiredBuckets(t.Context(), "column")
-	require.Empty(t, rootEntryNames(t, fs))
+	require.Equal(t, []string{".pruning-1", ".pruning-1-1", ".pruning-1-2"}, rootEntryNames(t, fs))
+	store.cleanRetiredBuckets(t.Context())
+	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
 }
 
 func TestBucketCleanupRenameFailure(t *testing.T) {
-	fs := newRenameFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()), syscall.ENOSPC)
+	fs := newRenameFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()), syscall.EIO)
 	makeBuckets(t, fs, "1", "2")
 	columns := NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil)
-	stop := StartBucketCleanup(t.Context(), nil, columns, nil)
+	var floors []uint64
+	stop := StartBucketCleanup(t.Context(), nil, columns, func(slot uint64) { floors = append(floors, slot) })
 	defer stop()
-	require.ErrorIs(t, columns.PruneBelow(2*subdivisionSlot), syscall.ENOSPC)
+	require.ErrorIs(t, columns.PruneBelow(2*subdivisionSlot), syscall.EIO)
 	require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
 	fs.err = nil
-	require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+	// The clock moved back, and the caller may have lowered its own floors.
+	require.NoError(t, columns.PruneBelow(2*subdivisionSlot-32))
+	require.Equal(t, []uint64{2 * subdivisionSlot, 2 * subdivisionSlot}, floors)
 	_, err := fs.Stat("1")
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-type failOnceUnlinkFS struct {
-	afero.Fs
-	failed bool
+func TestFullDiskDeletesBucketInPlace(t *testing.T) {
+	for _, full := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		t.Run(full.Error(), func(t *testing.T) {
+			removals := newRemoveAllFailingFs(afero.NewMemMapFs())
+			removals.failOn["1"] = syscall.EIO
+			fs := newRenameFailingFs(removals, &os.LinkError{Op: "rename", Err: full})
+			makeBuckets(t, fs, "1/packs", "2")
+			store := newBucketStore(t, fs)
+			store.wakeCleanup = make(chan struct{}, 1)
+			require.ErrorIs(t, store.pruneBetween(0, 2*subdivisionSlot), syscall.EIO)
+			require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
+			delete(removals.failOn, "1")
+			require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+			require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
+		})
+	}
 }
 
-func (fs *failOnceUnlinkFS) Remove(name string) error {
-	if !fs.failed {
-		fs.failed = true
-		return os.ErrPermission
+func TestPendingBucketsIncludeRetirementsDuringADeletion(t *testing.T) {
+	fs := slowUnlinkFS{afero.NewMemMapFs()}
+	makeBuckets(t, fs, "1", "2", "3")
+	columns := NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil)
+	pending := bucketsPending.WithLabelValues("column")
+	synctest.Test(t, func(t *testing.T) {
+		stop := StartBucketCleanup(t.Context(), nil, columns, nil)
+		defer stop()
+		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+		synctest.Wait()
+		require.Equal(t, uint64(1), pending.GetValueUint64())
+		require.NoError(t, columns.PruneBelow(4*subdivisionSlot))
+		require.Equal(t, uint64(3), pending.GetValueUint64())
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		require.Zero(t, pending.GetValueUint64())
+	})
+}
+
+type panicOnceUnlinkFS struct {
+	afero.Fs
+	panicked bool
+}
+
+func (fs *panicOnceUnlinkFS) Remove(name string) error {
+	if !fs.panicked {
+		fs.panicked = true
+		panic("broken directory")
 	}
 	return fs.Fs.Remove(name)
 }
 
+func TestBucketCleanupSurvivesAPanic(t *testing.T) {
+	fs := &panicOnceUnlinkFS{Fs: afero.NewMemMapFs()}
+	makeBuckets(t, fs, ".pruning-1")
+	synctest.Test(t, func(t *testing.T) {
+		stop := StartBucketCleanup(t.Context(), nil, NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil), nil)
+		defer stop()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Empty(t, rootEntryNames(t, fs))
+	})
+}
+
 func TestBucketCleanupRetryWithoutNewPrune(t *testing.T) {
-	fs := &failOnceUnlinkFS{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+	fs := newRemoveFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+	fs.failOn[".pruning-1"] = os.ErrPermission
 	makeBuckets(t, fs, ".pruning-1", ".pruning-2")
 	synctest.Test(t, func(t *testing.T) {
 		stop := StartBucketCleanup(t.Context(), nil, NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil), nil)
 		defer stop()
 		synctest.Wait()
 		require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
+		fs.stopFailing(".pruning-1")
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.Empty(t, rootEntryNames(t, fs))
@@ -179,41 +239,35 @@ func TestBucketCleanupRetryWithoutNewPrune(t *testing.T) {
 }
 
 func TestBucketCleanupKeepsBlobHistoryAndDropsExpiredRows(t *testing.T) {
-	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+	fs := slowUnlinkFS{afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
 	blobs := NewBlobStore(setupTestDB(t), fs)
-	stop := StartBucketCleanup(t.Context(), blobs, nil, nil)
-	defer stop()
 	for _, bucket := range []byte{1, 4, 5} {
 		require.NoError(t, blobs.WriteBlobSidecars(t.Context(), common.Hash{bucket}, []*cltypes.BlobSidecar{testSidecar(uint64(bucket)*subdivisionSlot, 0, 1)}))
 	}
 	end, err := blobs.KeepHistory(t.Context(), 5*subdivisionSlot, subdivisionSlot)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2*subdivisionSlot), end)
-	require.NoError(t, blobs.PruneBelow(5*subdivisionSlot))
-	for _, bucket := range []byte{1, 4, 5} {
-		n, err := blobs.KzgCommitmentsCount(t.Context(), common.Hash{bucket})
-		require.NoError(t, err)
-		require.Equal(t, bucket != 4, n > 0)
-		_, err = fs.Stat(strconv.Itoa(int(bucket)))
-		if bucket == 4 {
-			require.ErrorIs(t, err, os.ErrNotExist)
-		} else {
+	synctest.Test(t, func(t *testing.T) {
+		stop := StartBucketCleanup(t.Context(), blobs, nil, nil)
+		defer stop()
+		start := time.Now()
+		require.NoError(t, blobs.PruneBelow(5*subdivisionSlot))
+		require.Zero(t, time.Since(start), "blob deletion stalled the prune")
+		require.Equal(t, []string{retiredPrefix + "4", "1", "5"}, rootEntryNames(t, fs))
+		for _, bucket := range []byte{1, 4, 5} {
+			n, err := blobs.KzgCommitmentsCount(t.Context(), common.Hash{bucket})
 			require.NoError(t, err)
+			require.Equal(t, bucket != 4, n > 0)
 		}
-	}
-}
-
-type stuckEntryFS struct{ afero.Fs }
-
-func (fs stuckEntryFS) Remove(name string) error {
-	if name == ".pruning-1/bad" {
-		return os.ErrPermission
-	}
-	return fs.Fs.Remove(name)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"1", "5"}, rootEntryNames(t, fs))
+	})
 }
 
 func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
-	fs := stuckEntryFS{afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+	fs := newRemoveFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+	fs.failOn[".pruning-1/bad"] = os.ErrPermission
 	makeBuckets(t, fs, ".pruning-1/unexpected/deep", ".pruning-2")
 	for _, file := range []string{"bad", "unexpected/deep/file"} {
 		require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+file, nil, 0o600))
@@ -222,32 +276,128 @@ func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
 		require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+strconv.Itoa(i), nil, 0o600))
 	}
 	b := newBucketStore(t, fs)
-	b.cleanRetiredBuckets(t.Context(), "column")
+	b.cleanRetiredBuckets(t.Context())
 	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
 	require.Equal(t, []string{"bad"}, rootEntryNames(t, afero.NewBasePathFs(fs, ".pruning-1")))
 }
 
+func TestBucketCleanupPacesNestedDirectoriesOnce(t *testing.T) {
+	fs := slowUnlinkFS{afero.NewMemMapFs()}
+	makeBuckets(t, fs, ".pruning-1/packs")
+	for i := range 256 {
+		require.NoError(t, afero.WriteFile(fs, ".pruning-1/packs/"+strconv.Itoa(i), nil, 0o600))
+		if i > 0 { // the directory completes the parent's batch
+			require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+strconv.Itoa(i), nil, 0o600))
+		}
+	}
+	store := newBucketStore(t, fs)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		require.NoError(t, store.deleteRetiredBucket(t.Context(), ".pruning-1"))
+		const unlinks = 256 + 255 + 2
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 4*unlinks*32*time.Second)
+		require.Greater(t, elapsed, 3*unlinks*32*time.Second)
+	})
+}
+
+func TestBucketCleanupDeletesDirectoryWithInvalidUTF8Name(t *testing.T) {
+	// Some filesystems refuse such names, so this uses memory.
+	fs := afero.NewMemMapFs()
+	makeBuckets(t, fs, ".pruning-1/\xff/deep")
+	require.NoError(t, afero.WriteFile(fs, ".pruning-1/\xff/deep/file", nil, 0o600))
+	store := newBucketStore(t, fs)
+	require.NoError(t, store.deleteRetiredBucket(t.Context(), ".pruning-1"))
+	require.Empty(t, rootEntryNames(t, fs))
+}
+
+func TestShutdownStopsPruneBeforeTheNextBucket(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	makeBuckets(t, fs, "1", "2")
+	ctx, cancel := context.WithCancel(t.Context())
+	store := newBucketStore(t, fs)
+	store.stopped = ctx.Err
+	store.onPrune = func(uint64) { cancel() }
+	require.ErrorIs(t, store.pruneBetween(0, 3*subdivisionSlot), context.Canceled)
+	require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
+}
+
+func TestShutdownStopsListingRootsBeforeRowsAreDropped(t *testing.T) {
+	fs := &openHookFs{Fs: afero.NewMemMapFs()}
+	makeBuckets(t, fs, "1")
+	ctx, cancel := context.WithCancel(t.Context())
+	fs.setOnOpen(func(name string) {
+		if name == "1" {
+			cancel()
+		}
+	})
+	store := newBucketStore(t, fs)
+	store.stopped = ctx.Err
+	store.dropRows = func([]common.Hash) error {
+		t.Error("dropped the rows of a partly listed bucket")
+		return nil
+	}
+	require.ErrorIs(t, store.pruneBetween(0, 2*subdivisionSlot), context.Canceled)
+	require.Equal(t, []string{"1"}, rootEntryNames(t, fs))
+}
+
+func TestShutdownStopsEarliestSlotScanWithoutWarning(t *testing.T) {
+	fs := &openHookFs{Fs: afero.NewMemMapFs()}
+	s := newBatchHarness(t, fs).storage.(*dataColumnStorageImpl)
+	for i := range byte(3) {
+		writeLoose(t, s, common.Hash{i + 1}, uint64(i+1)*subdivisionSlot)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s.stopped = ctx.Err
+	var opened []string
+	fs.setOnOpen(func(name string) {
+		if name == "1" {
+			cancel()
+		}
+		opened = append(opened, name)
+	})
+	records := make(chan *log.Record, 64)
+	previous := log.Root().GetHandler()
+	defer log.Root().SetHandler(previous)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlWarn, log.ChannelHandler(records)))
+
+	_, _, err := s.EarliestStoredSlot()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, records)
+	require.NotContains(t, opened, "1/"+common.Hash{1}.String()+"_0")
+	require.NotContains(t, opened, "2")
+}
+
 func TestBucketCleanupNetworks(t *testing.T) {
 	check := func(t *testing.T, cfg clparams.BeaconChainConfig) {
-		fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+		fs := slowUnlinkFS{afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
 		s := NewDataColumnStore(fs, &cfg, beaconevents.NewEventEmitter())
 		const start = 2 * subdivisionSlot
 		last := int64(cfg.NumberOfColumns - 1)
 		for i, slot := range []uint64{start - 1, start + 1} {
-			require.NoError(t, s.WriteColumnSidecars(t.Context(), common.Hash{byte(i)}, last, createTestDataColumnSidecar(slot, last)))
+			root := common.Hash{byte(i)}
+			require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, last)))
+			_, err := fs.Stat(testPackFile(slot, root))
+			require.NoError(t, err)
 		}
-		stop := StartBucketCleanup(t.Context(), nil, s, nil)
-		defer stop()
-		require.NoError(t, s.PruneBelow(start))
-		requireEarliest(t, s, start+1)
-		column, err := s.ReadColumnSidecarByColumnIndex(t.Context(), start+1, common.Hash{1}, last)
-		require.NoError(t, err)
-		require.NotNil(t, column)
+		synctest.Test(t, func(t *testing.T) {
+			stop := StartBucketCleanup(t.Context(), nil, s, nil)
+			defer stop()
+			require.NoError(t, s.PruneBelow(start))
+			require.Equal(t, []string{retiredPrefix + "1", "2"}, rootEntryNames(t, fs))
+			requireEarliest(t, s, start+1)
+			column, err := s.ReadColumnSidecarByColumnIndex(t.Context(), start+1, common.Hash{1}, last)
+			require.NoError(t, err)
+			require.NotNil(t, column)
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+			require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
+		})
 	}
 	for _, cfg := range clparams.BeaconConfigs {
 		t.Run(cfg.ConfigName, func(t *testing.T) { check(t, cfg) })
 	}
-	fast := clparams.MainnetBeaconConfig
-	fast.SecondsPerSlot, fast.NumberOfColumns = 2, 64
-	t.Run("fast", func(t *testing.T) { check(t, fast) })
+	fewColumns := clparams.MainnetBeaconConfig
+	fewColumns.NumberOfColumns = 64
+	t.Run("64 columns", func(t *testing.T) { check(t, fewColumns) })
 }

@@ -118,7 +118,7 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
 	// stage does not retain data forever.
 	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
-	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil {
+	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil && ctx.Err() == nil {
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
@@ -130,7 +130,7 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	if ctx.Err() != nil {
 		return
 	}
-	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil {
+	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil && ctx.Err() == nil {
 		logger.Warn("failed to prune data column sidecars", "err", err)
 	}
 }

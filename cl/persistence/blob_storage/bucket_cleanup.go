@@ -19,22 +19,27 @@ package blob_storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
-	"strconv"
+	"regexp"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/afero"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
 const retiredPrefix = ".pruning-"
+
+var retiredName = regexp.MustCompile(`^\.pruning-(0|[1-9][0-9]*)(-[1-9][0-9]*)?$`)
 
 var (
 	bucketFilesDeleted  = metrics.GetOrCreateCounter("caplin_sidecar_files_deleted_total")
@@ -51,17 +56,19 @@ var (
 func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColumnStorage, onColumnPrune func(uint64)) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	wake := make(chan struct{}, 1)
-	stores := make(map[string]*bucketStore)
+	var stores []*bucketStore
 	if b, ok := blobs.(*BlobStore); ok {
 		b.wakeCleanup = wake
 		b.stopped = ctx.Err
-		stores["blob"] = &b.bucketStore
+		b.kind = "blob"
+		stores = append(stores, &b.bucketStore)
 	}
 	if c, ok := columns.(*dataColumnStorageImpl); ok {
 		c.wakeCleanup = wake
 		c.onPrune = onColumnPrune
 		c.stopped = ctx.Err
-		stores["column"] = &c.bucketStore
+		c.kind = "column"
+		stores = append(stores, &c.bucketStore)
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -69,8 +76,8 @@ func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColu
 		defer retry.Stop()
 		for ctx.Err() == nil {
 			// A scan on startup also resumes a partial deletion after a restart.
-			for kind, store := range stores {
-				store.cleanRetiredBuckets(ctx, kind)
+			for _, store := range stores {
+				store.cleanRetiredBuckets(ctx)
 			}
 			select {
 			case <-ctx.Done():
@@ -90,31 +97,21 @@ func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColu
 // itself records pending work even if wakeCleanup already has a signal.
 func (b *bucketStore) retireBucket(name string) error {
 	defer bucketDetachTime.ObserveDuration(time.Now())
-	retired := retiredPrefix + name
-	// A restart can leave an older generation draining. Check before renaming
-	// since some filesystems can replace the destination directory.
-	var info os.FileInfo
-	var err error
-	if l, ok := b.fs.(afero.Lstater); ok {
-		info, _, err = l.LstatIfPossible(retired)
-	} else {
-		info, err = b.fs.Stat(retired)
-	}
-	if err == nil {
-		if !info.IsDir() {
-			return &os.PathError{Op: "retire", Path: retired, Err: os.ErrExist}
-		}
-		return nil // the next prune retries
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	retired, err := b.freeRetiredName(name)
+	if err != nil {
 		return err
 	}
 	if err := b.fs.Rename(name, retired); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // another prune already detached it
 		}
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+			// A rename can need space on a full disk where a deletion does not.
+			return b.fs.RemoveAll(name)
+		}
 		return err
 	}
+	bucketsPending.WithLabelValues(b.kind).Inc()
 	select {
 	case b.wakeCleanup <- struct{}{}:
 	default:
@@ -122,31 +119,72 @@ func (b *bucketStore) retireBucket(name string) error {
 	return nil
 }
 
-func (b *bucketStore) cleanRetiredBuckets(ctx context.Context, kind string) {
-	buckets, err := b.listBuckets(retiredPrefix)
+// freeRetiredName gives each generation of a bucket its own name, since a restart can leave an older
+// one undeleted. It checks first because some filesystems can replace the destination of a rename.
+func (b *bucketStore) freeRetiredName(name string) (string, error) {
+	retired := retiredPrefix + name
+	for generation := 1; ; generation++ {
+		var err error
+		if l, ok := b.fs.(afero.Lstater); ok {
+			_, _, err = l.LstatIfPossible(retired)
+		} else {
+			_, err = b.fs.Stat(retired)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return retired, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		retired = fmt.Sprintf("%s%s-%d", retiredPrefix, name, generation)
+	}
+}
+
+func (b *bucketStore) retiredBuckets() ([]string, error) {
+	entries, err := afero.ReadDir(b.fs, ".")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() && retiredName.MatchString(entry.Name()) {
+			names = append(names, entry.Name())
+		}
+	}
+	return names, nil
+}
+
+func (b *bucketStore) cleanRetiredBuckets(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			bucketCleanupErrors.Inc()
+			log.Error("[blob_storage] Panic deleting retired buckets", "store", b.kind, "err", r, "stack", dbg.Stack())
+		}
+	}()
+	buckets, err := b.retiredBuckets()
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			bucketCleanupErrors.Inc()
-			log.Warn("[blob_storage] Cannot scan retired buckets", "store", kind, "err", err)
+			log.Warn("[blob_storage] Cannot scan retired buckets", "store", b.kind, "err", err)
 		}
 		return
 	}
-	pending := bucketsPending.WithLabelValues(kind)
+	pending := bucketsPending.WithLabelValues(b.kind)
 	pending.Set(float64(len(buckets)))
 	for _, bucket := range buckets {
 		start := time.Now()
-		err = b.deleteRetiredBucket(ctx, retiredPrefix+strconv.FormatUint(bucket, 10))
+		err = b.deleteRetiredBucket(ctx, bucket)
 		if ctx.Err() != nil {
 			return
 		}
 		bucketDeleteTime.ObserveDuration(start)
 		if err != nil {
 			bucketCleanupErrors.Inc()
-			log.Warn("[blob_storage] Will retry retired bucket cleanup", "store", kind, "bucket", bucket, "err", err)
+			log.Warn("[blob_storage] Will retry retired bucket cleanup", "store", b.kind, "bucket", bucket, "err", err)
 			continue
 		}
 		pending.Dec()
-		bucketLastSuccess.WithLabelValues(kind).Set(float64(time.Now().Unix()))
+		bucketLastSuccess.WithLabelValues(b.kind).Set(float64(time.Now().Unix()))
 	}
 }
 
@@ -160,6 +198,9 @@ func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error
 			return err
 		}
 		f, err := afero.NewIOFS(b.fs).Open(dir)
+		if errors.Is(err, fs.ErrInvalid) { // IOFS refuses a name that is not valid UTF-8
+			return b.fs.RemoveAll(dir)
+		}
 		if err != nil {
 			return err
 		}
@@ -173,7 +214,9 @@ func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error
 				}
 				child := path.Join(dir, file.Name())
 				if file.IsDir() {
+					childStart := time.Now()
 					err = b.deleteRetiredBucket(ctx, child)
+					start = start.Add(time.Since(childStart)) // it made its own pauses
 				} else {
 					err = b.fs.Remove(child)
 					if err == nil {
