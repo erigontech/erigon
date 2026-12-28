@@ -176,7 +176,7 @@ type TransactionState struct {
 	blockState       *BlockState
 	writes           WriteSet
 	reads            ReadSet
-	deferredCredits  map[accounts.Address]uint256.Int // net balance delta per address, two's complement: debits make it negative
+	deferredCredits  map[accounts.Address]uint256.Int // net balance delta per address as a signed two's complement value, so each delta stays in (-2^255, 2^255)
 	deferCredits     bool
 	deferredSender   accounts.Address
 	deferredCoinbase accounts.Address
@@ -1174,8 +1174,8 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 		}
 	}
 	prev := ts.deferredCredits[addr]
-	next, overflow := u256.AddOverflow(prev, amount)
-	if overflow && prev.Sign() >= 0 {
+	next := u256.Add(prev, amount)
+	if amount.Sign() < 0 || prev.Sign() >= 0 && next.Sign() < 0 {
 		return false, nil
 	}
 	ts.journal.deferredCredit(addr, prev)
@@ -1236,8 +1236,15 @@ func (ts *TransactionState) DebitMayDefer(addr accounts.Address, amount uint256.
 	if err != nil || base == nil || base.CodeHash.IsEmpty() {
 		return false, err
 	}
-	need := u256.Sub(amount, ts.deferredCredits[addr])
-	return need.Sign() <= 0 || !base.Balance.Lt(&need), nil
+	delta := ts.deferredCredits[addr]
+	if next := u256.Sub(delta, amount); amount.Sign() < 0 || delta.Sign() < 0 && next.Sign() >= 0 {
+		return false, nil
+	}
+	if delta.Sign() >= 0 && !delta.Lt(&amount) {
+		return true, nil
+	}
+	need := u256.Sub(amount, delta)
+	return !base.Balance.Lt(&need), nil
 }
 
 func (ts *TransactionState) tryDeferDebit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {

@@ -2233,6 +2233,18 @@ func TestDeferredDebit(t *testing.T) {
 		require.Equal(t, UnknownDep, ts.DepTxIndex())
 	})
 
+	t.Run("credit of 2^255 or more", func(t *testing.T) {
+		ts := start(t)
+		huge := *new(uint256.Int).SetAllOne()
+		huge.Rsh(&huge, 1)
+		huge.AddUint64(&huge, 2)
+		require.NoError(t, ts.AddBalance(hub, huge, tracing.BalanceChangeTransfer))
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.Equal(t, u256.Add(huge, *uint256.NewInt(10)), balance)
+		require.Equal(t, UnknownDep, ts.DepTxIndex())
+	})
+
 	t.Run("balance lowered by a lower tx during the run", func(t *testing.T) {
 		ts := start(t)
 		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(8), tracing.BalanceChangeTransfer))
