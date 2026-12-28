@@ -112,6 +112,19 @@ func TestValidatorBalancesHTTPGetAndPostExactBytes(t *testing.T) {
 				wantIndices: allIndices,
 			},
 			{
+				name:        "POST without a body",
+				method:      http.MethodPost,
+				path:        "/eth/v1/beacon/states/head/validator_balances",
+				wantIndices: allIndices,
+			},
+			{
+				name:        "POST whitespace body",
+				method:      http.MethodPost,
+				path:        "/eth/v1/beacon/states/head/validator_balances",
+				body:        " \n",
+				wantIndices: allIndices,
+			},
+			{
 				name:        "GET filtered unsorted duplicates and out of bounds",
 				method:      http.MethodGet,
 				path:        "/eth/v1/beacon/states/head/validator_balances?id=5,1,5,3,1,999999," + pubkey2,

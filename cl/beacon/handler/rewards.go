@@ -18,7 +18,6 @@ package handler
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -116,15 +115,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	}
 	defer tx.Rollback()
 	// Retrieve all the request data -------------------------------------------
-	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
+	req, err := readOptionalValidatorIDs(w, r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
-	req := []string{}
-	if len(jsonBytes) > 0 {
-		if err := json.Unmarshal(jsonBytes, &req); err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
 	}
 	filterIndicies, filterErr := parseQueryValidatorIndicies(a.syncedData, req)
 	if filterErr != nil && !errors.Is(filterErr, synced_data.ErrNotSynced) {
