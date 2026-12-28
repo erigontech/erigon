@@ -2493,7 +2493,7 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 		CurrentVersion:  utils.Uint32ToBytes4(uint32(cfg.GloasForkVersion)),
 		Epoch:           0,
 	})
-	st.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 64, ProposerIndex: 0})
+	st.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{ProposerIndex: 0})
 
 	privKey, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 	require.NoError(t, err)
