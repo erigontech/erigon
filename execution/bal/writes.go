@@ -48,6 +48,12 @@ func changedIn[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint
 	return change, true
 }
 
+// Changed reports whether the latest change at or before maxTxIndex is after afterTxIndex.
+func Changed[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint32) bool {
+	_, ok := changedIn(changes, afterTxIndex, maxTxIndex)
+	return ok
+}
+
 // ToWriteSet returns the latest BAL changes at or before maxTxIndex as state writes.
 func ToWriteSet(blockAccessList types.BlockAccessList, maxTxIndex uint32) *state.WriteSet {
 	return ToWriteSetAfter(blockAccessList, -1, maxTxIndex)
