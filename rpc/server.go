@@ -167,7 +167,7 @@ func (s *Server) ServeCodec(codec ServerCodec) {
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
-// kv.WithNonBlockingAcquire) propagate to every method call on the connection.
+// kv.WithRequestAcquire) propagate to every method call on the connection.
 func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 

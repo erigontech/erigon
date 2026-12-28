@@ -21,7 +21,7 @@ const (
 	gossipSubMcacheLen    = 6 // number of windows to retain full messages in cache for `IWANT` responses
 	gossipSubMcacheGossip = 3 // number of windows to gossip about
 	// heartbeat interval
-	gossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
+	GossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
 )
 
 // determines the decay rate from the provided time period till
@@ -179,7 +179,7 @@ func pubsubGossipParam() pubsub.GossipSubParams {
 	gParams.D = gossip.GossipSubD
 	gParams.Dout = gossipSubDout
 
-	gParams.HeartbeatInterval = gossipSubHeartbeatInterval
+	gParams.HeartbeatInterval = GossipSubHeartbeatInterval
 	gParams.HistoryLength = gossipSubMcacheLen
 	gParams.HistoryGossip = gossipSubMcacheGossip
 	return gParams

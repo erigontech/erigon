@@ -1477,7 +1477,6 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
 	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	coversFinalized := false
 	for root := head; ; {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
@@ -1491,7 +1490,6 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 			break
 		}
 		if root == finalized.Root {
-			coversFinalized = true
 			f.verifiedFinalizedSlot.Store(block.Block.Slot)
 		}
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
@@ -1500,14 +1498,7 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
-	if !coversFinalized {
-		f.advanceVerifiedFinalizedSlotLocked()
-		return
-	}
-	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
-		_, retained := f.forkGraph.GetHeader(root)
-		return !retained
-	})
+	f.advanceVerifiedFinalizedSlotLocked()
 }
 
 func (f *ForkChoiceStore) advanceVerifiedFinalizedSlotLocked() {
@@ -1869,14 +1860,14 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated {
 		return false
 	}
-	verifiedSlot := f.verifiedFinalizedSlot.Load()
 	block, ok := f.forkGraph.GetBlock(root)
 	if ok && block != nil {
-		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
+		return hasInlinePayload(block)
 	}
 	if f.db == nil || root == f.forkGraph.AnchorRoot() {
 		return false
 	}
+	verifiedSlot := f.verifiedFinalizedSlot.Load()
 	var slot *uint64
 	var blockHash common.Hash
 	err := f.db.View(kv.WithNonBlockingAcquire(context.Background()), func(tx kv.Tx) (err error) {
@@ -1888,6 +1879,9 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	})
 	if err != nil {
 		return true
+	}
+	if status, ok := f.executionPayloadStatus.Peek(blockHash); ok && status == execution_client.PayloadStatusValidated {
+		return false
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }
