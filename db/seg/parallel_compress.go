@@ -989,29 +989,31 @@ func countRepeats(positions, scratch []int32, length int) int {
 		sorted := scratch[:len(positions)]
 		copy(sorted, positions)
 		slices.Sort(sorted)
-		repeats := 1
-		lastK := 0
-		for k := 1; k < len(sorted); k++ {
-			if sorted[k] >= sorted[lastK]+int32(length) {
-				repeats++
-				lastK = k
+		positions = sorted
+	} else if !slices.IsSorted(positions) {
+		clear(words)
+		for _, p := range positions {
+			words[p>>5] |= 1 << (p & 31)
+		}
+		repeats, next := 0, 0
+		for i, w := range words {
+			for mask := uint32(w); mask != 0; mask &= mask - 1 {
+				pos := i*32 + bits.TrailingZeros32(mask)
+				if pos >= next {
+					repeats++
+					next = pos + length
+				}
 			}
 		}
 		return repeats
 	}
 
-	clear(words)
-	for _, p := range positions {
-		words[p>>5] |= 1 << (p & 31)
-	}
-	repeats, next := 0, 0
-	for i, w := range words {
-		for mask := uint32(w); mask != 0; mask &= mask - 1 {
-			pos := i*32 + bits.TrailingZeros32(mask)
-			if pos >= next {
-				repeats++
-				next = pos + length
-			}
+	repeats := 1
+	lastK := 0
+	for k := 1; k < len(positions); k++ {
+		if positions[k] >= positions[lastK]+int32(length) {
+			repeats++
+			lastK = k
 		}
 	}
 	return repeats

@@ -44,6 +44,9 @@ func TestCountRepeats(t *testing.T) {
 		require.Equal(t, 2, countRepeats(positions, scratch, 33))
 		require.Equal(t, 7, countRepeats(positions, scratch, 1))
 	}
+	sortedPositions := []int32{0, 1, 31, 32, 39, 63, 64}
+	scratch := make([]int32, 4064)
+	require.Equal(t, 4, countRepeats(sortedPositions, scratch, 8))
 	require.Equal(t, []int32{63, 32, 1, 64, 31, 0, 39}, positions)
 }
 
