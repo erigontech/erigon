@@ -260,13 +260,15 @@ func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
 }
 
 func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
-	db, blocks, _, hr, _ := setupGloasReplay(t, "attestation", false)
+	gloas := tests.GetGloasFixture("attestation", false, 0)
+	db, blocks, _, newReader, reader := replayGloasFixture(t, gloas, true, false)
+	hr := newReader(reader)
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
 
 	block := blocks[len(blocks)-1].Block
-	slotsPerEpoch := tests.GetGloasFixture("attestation", false, 0).Config.SlotsPerEpoch
+	slotsPerEpoch := gloas.Config.SlotsPerEpoch
 	key := base_encoding.Encode64ToBytes4((block.Slot/slotsPerEpoch - 1) * slotsPerEpoch)
 	stored, err := tx.GetOne(kv.ActiveValidatorIndicies, key)
 	require.NoError(t, err)
