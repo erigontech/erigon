@@ -164,7 +164,7 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		for _, node := range []*gossipNode{a, b, c, late} {
 			require.Empty(t, node.full, "nodes with partial messages do not get the full column")
 		}
-		require.Empty(t, plain.full, "the full column comes only once")
+		require.Len(t, plain.full, 1, "the full column comes only once")
 		require.NoError(t, network.Close())
 	})
 }
