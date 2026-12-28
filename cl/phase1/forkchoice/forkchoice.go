@@ -1263,6 +1263,9 @@ func (f *ForkChoiceStore) rejectEnvelopeLocked(blockRoot common.Hash) {
 	if f.pendingLocalSelfBuildEnvelopes != nil {
 		f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 	}
+	if f.gossipEnvelopes != nil {
+		f.gossipEnvelopes.Remove(blockRoot)
+	}
 	f.dataAvailableEnvelopeRetryMu.Lock()
 	if f.dataAvailableEnvelopeRetryAt != nil {
 		f.dataAvailableEnvelopeRetryAt.Remove(blockRoot)
