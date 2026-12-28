@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -364,13 +365,15 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 		localValidators, false, nil,
 	)
 	require.NoError(t, err)
-	// The fixtures do not include EIP-8560.
-	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
 
 	steps, err := readForkChoiceSteps(root)
 	require.NoError(t, err)
+	// The spec handler on_attester_slashing has no EIP-8560 check, but OnAttesterSlashing has one.
+	if slices.ContainsFunc(steps, func(step ForkChoiceStep) bool { return step.StepType() == "on_attester_slashing" }) {
+		forkStore.AcceptAttesterSlashings()
+	}
 
 	for stepIdx, step := range steps {
 		stepstr := fmt.Sprintf("step %d: %s", stepIdx, step.StepType())

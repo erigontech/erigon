@@ -473,15 +473,12 @@ func TestOnBlockPoolsAttesterSlashingOfEquivocatingUnseenIndices(t *testing.T) {
 	require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)
 }
 
-// The test clears the equivocating marks, because they also ignore a copy whose validators are all slashed on the head.
-// Only the seen set is left to keep the copy from the signature check.
 func TestGossipCopyOfBlockAttesterSlashingIsIgnoredOnSlashedHead(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
 			test, block, _ := newBlockSlashingStore(t, fixture, true)
 			root := importBlockSlashingBlock(t, test, block, true, true)
 			publishOverlapHead(t, test, root)
-			test.store.equivocatingIndicies = nil
 
 			slashing := block.Block.Body.AttesterSlashings.Get(0)
 			require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)

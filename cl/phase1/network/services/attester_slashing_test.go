@@ -123,8 +123,7 @@ func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }
 
-// The spec rejects a slashing that fails process_attester_slashing. Only a late copy, whose validators are all slashed,
-// is not the fault of the peer.
+// The spec rejects a slashing that fails process_attester_slashing.
 func TestAttesterSlashingServiceRejectsSlashingOfWithdrawnValidators(t *testing.T) {
 	blocks, pre, _ := tests.GetPhase0Random()
 	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
