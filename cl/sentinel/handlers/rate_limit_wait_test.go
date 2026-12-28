@@ -452,7 +452,11 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 					require.Equal(t, slowLinkChunks*tc.firstChunkTime, stream.ended)
 				}
 				for _, stream := range second {
-					require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
+					if tc.laterChunks == 0 {
+						require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Bytes())
+					} else {
+						require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
+					}
 					require.Equal(t, tc.laterEnd, stream.ended)
 					require.Equal(t, tc.laterDeadline, stream.streamEnd)
 					require.Equal(t, tc.laterChunks == 0, stream.reset)
@@ -515,9 +519,18 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 
 			require.Equal(t, maxRateLimitWait, stream.ended)
 			require.True(t, stream.reset)
-			require.Zero(t, stream.response.Len())
+			require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Bytes())
 		})
 	}
+}
+
+func TestStartDBRequestRefusesAStreamWithoutTheWrapper(t *testing.T) {
+	c := &ConsensusHandlers{ctx: t.Context(), rateLimiter: newPeerRateLimiter()}
+	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, &cltypes.BeaconBlocksByRangeRequest{Count: 1, Step: 1})
+
+	_, _, err := c.startDBRequest(stream, 0)
+
+	require.ErrorContains(t, err, "cannot limit the DB requests")
 }
 
 func TestStreamHandlersAnswerAFutureRangeAtOnce(t *testing.T) {
