@@ -119,7 +119,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return nil
 	}
 	if !blockNotHeld && req.StartSlot > 0 {
-		if empty, err := c.rangeIsEmpty(tx, nextSlot, endSlot); err != nil || empty {
+		if empty, err := c.rangeIsEmpty(tx, nextSlot, endSlot, true); err != nil || empty {
 			return err
 		}
 	}
@@ -129,7 +129,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 }
 
-func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (bool, error) {
+func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64, emptyAfterHead bool) (bool, error) {
 	if startSlot >= endSlot {
 		return true, nil
 	}
@@ -138,7 +138,7 @@ func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (b
 		return false, err
 	}
 	if headSlot < startSlot {
-		return true, nil
+		return emptyAfterHead, nil
 	}
 	if last, ok := c.forkChoiceReader.GetHeader(c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root); ok {
 		return last.Slot < startSlot, nil
