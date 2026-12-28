@@ -1869,14 +1869,14 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated {
 		return false
 	}
-	verifiedSlot := f.verifiedFinalizedSlot.Load()
 	block, ok := f.forkGraph.GetBlock(root)
 	if ok && block != nil {
-		return hasInlinePayload(block) && block.Block.Slot > verifiedSlot
+		return hasInlinePayload(block)
 	}
 	if f.db == nil || root == f.forkGraph.AnchorRoot() {
 		return false
 	}
+	verifiedSlot := f.verifiedFinalizedSlot.Load()
 	var slot *uint64
 	var blockHash common.Hash
 	err := f.db.View(kv.WithNonBlockingAcquire(context.Background()), func(tx kv.Tx) (err error) {
@@ -1888,6 +1888,9 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	})
 	if err != nil {
 		return true
+	}
+	if status, ok := f.executionPayloadStatus.Peek(blockHash); ok && status == execution_client.PayloadStatusValidated {
+		return false
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
 }
