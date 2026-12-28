@@ -45,8 +45,6 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-var ErrResourceUnavailable = errors.New("resource unavailable")
-
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
 	hs           *handshake.HandShaker
@@ -235,12 +233,6 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 				ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix) == nil {
 				_ = s.Close()
 				return
-			}
-			if errors.Is(err, ErrResourceUnavailable) {
-				// write resource unavailable prefix
-				if _, err := s.Write([]byte{ResourceUnavailablePrefix}); err != nil {
-					log.Debug("failed to write resource unavailable prefix", "err", err)
-				}
 			}
 			log.Trace("[pubsubhandler] stream handler returned error", "protocol", name, "peer", s.Conn().RemotePeer().String(), "err", err)
 			_ = s.Reset()
