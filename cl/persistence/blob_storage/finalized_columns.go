@@ -43,8 +43,9 @@ var (
 )
 
 // StartColumnCompaction gradually packs gossip columns behind finality.
-// Revisit only the most recently finalized epoch on startup. Older loose
-// files and columns arriving after their slot was visited stay loose until pruned.
+// Start only on platforms that support syncing directories after a rename.
+// Startup revisits only the last finalized epoch, so older or late columns
+// may remain in individual files until pruned.
 func StartColumnCompaction(ctx context.Context, db kv.RoDB, columns DataColumnStorage) func() {
 	s, ok := columns.(*dataColumnStorageImpl)
 	if !ok || s.beaconChainConfig.SlotsPerEpoch == 0 || s.beaconChainConfig.NumberOfColumns > math.MaxUint16 || s.beaconChainConfig.SecondsPerSlot == 0 {
@@ -94,10 +95,13 @@ func (s *dataColumnStorageImpl) compactNext(ctx context.Context, db kv.RoDB, nex
 			return nil
 		}
 		root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, next)
-		if err == nil && root == (common.Hash{}) {
+		if err != nil {
+			return fmt.Errorf("read canonical block root at slot %d: %w", next, err)
+		}
+		if root == (common.Hash{}) {
 			next++
 		}
-		return err
+		return nil
 	})
 	if err != nil || root == (common.Hash{}) {
 		return next, err

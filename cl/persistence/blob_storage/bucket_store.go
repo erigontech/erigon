@@ -390,10 +390,7 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 			return err
 		}
 	}
-	l := b.bucketLocks.retain(bucket)
-	defer l.release()
-	l.Lock()
-	defer l.Unlock()
+	defer b.bucketLocks.lock(bucket).unlock()
 	return b.fs.RemoveAll(name)
 }
 

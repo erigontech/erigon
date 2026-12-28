@@ -403,7 +403,9 @@ func (c *earliestCache) removalFailed() {
 }
 
 // Inspect both loose files and the pack. Compaction can move a column
-// between listing its loose file and opening it.
+// between listing its loose file and opening it. I/O errors mark the scan
+// incomplete. Return the first only if no column was found. Missing files,
+// decode failures and corrupt packs are skipped.
 func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
 	lowest := uint64(math.MaxUint64)
 	var firstErr error

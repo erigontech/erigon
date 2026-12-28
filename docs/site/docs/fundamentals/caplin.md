@@ -46,9 +46,9 @@ For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sideca
 
 * `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history. On a supernode, a non-zero value also turns off [lazy blob mode](#lazy-blob-mode).
 
-Caplin can combine finalized columns into pack files. Columns received after the compactor visits a slot stay in separate files and remain readable. Windows nodes can read packs but do not run background compaction.
+Caplin combines finalized columns into pack files in the background. Late arrivals and slots skipped during a restart can remain in individual files. Both formats are readable. On Windows, background compaction is disabled, but batch writes can still create packs.
 
-**Before downgrading** to Erigon 3.8 or earlier, keep a backup of your column data. Erigon 3.9 supports pack files. Versions without pack support cannot serve columns stored only in packs. To serve them again, run a compatible version or restore a backup with individual column files.
+**Before downgrading** to Erigon 3.8 or earlier, make sure your backup contains the columns you need as individual files. A recent backup may already contain packs, even on Windows. Older versions without pack support cannot serve columns stored only in packs. To serve them again, restore the individual files or run Erigon 3.9 or later.
 
 ### Lazy Blob Mode
 

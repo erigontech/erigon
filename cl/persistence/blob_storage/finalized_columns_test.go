@@ -17,6 +17,7 @@
 package blob_storage
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -124,10 +125,9 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 	const slot = 35123
 	ctx := t.Context()
 	require.NoError(t, s.WriteColumnSidecarsBatch(ctx, root, batchTestSidecars(slot, 0, 1)))
-	for _, i := range []int64{2, 3} {
+	for _, i := range []int64{2, 3, 4} {
 		require.NoError(t, s.WriteColumnSidecars(ctx, root, i, createTestDataColumnSidecar(slot, i)))
 	}
-	require.NoError(t, s.WriteColumnSidecars(ctx, root, 4, createTestDataColumnSidecar(slot, 4)))
 	_, fs.pause = s.path(slot, root, 3)
 	done := make(chan error, 1)
 	go func() { done <- s.compactColumns(ctx, slot, root) }()
@@ -151,6 +151,7 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, loose)
 	s = implOf(newBatchHarness(t, base))
+	requireAllReadable(t, s, slot, root, 0, 1, 2, 3, 4)
 	require.NoError(t, s.compactColumns(ctx, slot, root))
 	saved, err := s.GetSavedColumnIndex(ctx, slot, root)
 	require.NoError(t, err)
@@ -278,6 +279,7 @@ func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
 	require.NoError(t, waitForResult(t, pruned))
 	require.False(t, columnExists(t, s, packing, root, 0))
 	requireAllReadable(t, s, live, liveRoot, 0)
+	require.Empty(t, s.bucketLocks.active)
 }
 
 func TestEarliestStoredSlotDuringCompaction(t *testing.T) {
@@ -323,6 +325,9 @@ func TestCompactionDoesNotBlockAnotherRoot(t *testing.T) {
 	packed := make(chan error, 1)
 	go func() { packed <- s.compactColumns(ctx, slot, root) }()
 	fs.waitForRename(t)
+	lock := s.roots.retain(root)
+	defer lock.release()
+	require.False(t, lock.TryRLock(), "the compacted root must stay locked through publication")
 
 	done := make(chan error, 1)
 	go func() {
@@ -445,6 +450,22 @@ func TestCompactConflicts(t *testing.T) {
 	}
 }
 
+type (
+	failingCanonicalDB struct{ kv.RoDB }
+	failingCanonicalTx struct{ kv.Tx }
+)
+
+func (db failingCanonicalDB) View(ctx context.Context, fn func(kv.Tx) error) error {
+	return db.RoDB.View(ctx, func(tx kv.Tx) error { return fn(failingCanonicalTx{tx}) })
+}
+
+func (tx failingCanonicalTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == kv.CanonicalBlockRoots {
+		return nil, os.ErrPermission
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
 func TestCompactBoundariesAndProgress(t *testing.T) {
 	ctx := t.Context()
 	db := setupTestDB(t)
@@ -461,7 +482,11 @@ func TestCompactBoundariesAndProgress(t *testing.T) {
 		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, start+2, root))
 		return beacon_indicies.WriteHighestFinalized(tx, start+cfg.SlotsPerEpoch)
 	}))
-	next, err = s.compactNext(ctx, db, 1)
+	next, err = s.compactNext(ctx, failingCanonicalDB{db}, 1)
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d", start))
+	require.Equal(t, start, next)
+	next, err = s.compactNext(ctx, db, next)
 	require.NoError(t, err)
 	require.Equal(t, start+1, next)
 	writeLoose(t, s, root, start+2)
