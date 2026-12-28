@@ -239,6 +239,9 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		if err != nil {
 			return nil, fmt.Errorf("failed to read participations: %w", err)
 		}
+		if currentIdxs == nil {
+			return nil, fmt.Errorf("%w for the epoch at slot %d", ErrActiveIndiciesUnavailable, slot)
+		}
 		if previousIdxs == nil {
 			return nil, fmt.Errorf("%w for the epoch before slot %d", ErrActiveIndiciesUnavailable, slot)
 		}
@@ -1151,8 +1154,12 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 				activeIndicies = previousActiveIndicies
 			}
 
-			if data.Target.Epoch != epoch && len(activeIndicies) == 0 {
-				previousIdxs = nil
+			if len(activeIndicies) == 0 {
+				if data.Target.Epoch == epoch {
+					currentIdxs = nil
+				} else {
+					previousIdxs = nil
+				}
 				continue
 			}
 
