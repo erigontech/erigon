@@ -810,10 +810,11 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	return nil
 }
 
-func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, posMap map[uint64]uint64, lvl log.Lvl, logger log.Logger) error {
+func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, lvl log.Lvl, logger log.Logger) error {
 	var numBuf [binary.MaxVarintLen64]byte
 
 	inCount := uncompressedFile.count
+	posMap := uncompressedFile.posMap
 	emptyWordsCount := posMap[1]
 	if inCount != 0 {
 		posMap[0] = inCount
