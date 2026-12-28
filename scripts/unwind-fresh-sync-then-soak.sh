@@ -558,6 +558,9 @@ if [[ -z "$DEPTHS" ]]; then
         echo "  build with: make integration"
         exit 1
     fi
+    # A regime mismatch is a binary mismatch until proven otherwise, so say
+    # which binary answered rather than leaving it to be inferred.
+    echo "  regime-depths binary: $INTEGRATION_BIN (built $(date -r "$INTEGRATION_BIN" '+%F %T'))"
     RD_OUT="$(mktemp)"
     RD_START=$(date +%s)
     RD_HARDCAP_SEC=${RD_HARDCAP_SEC:-5400}
