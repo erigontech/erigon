@@ -2092,7 +2092,7 @@ func wipedByDestruct(path AccountPath) bool {
 // liveStorageValue is the validator's storage reader. Storage is the one path that needs a
 // dedicated live reader: a slot's wipe after a destruct or a creation is a lifecycle verdict
 // ReadStorage alone does not carry. wipe reports whether a destruct or a creation below the
-// read replaced the slot's value. Every other path validates on the plain ReadStatus result.
+// read replaced the slot's value.
 func liveStorageValue(vm *VersionMap, a accounts.Address, k accounts.StorageKey, tx int) (val uint256.Int, res ReadResult, ok bool, wipe slotWipe) {
 	val, res, ok, life := vm.ReadStorageLife(a, k, tx)
 	// Wipe-aware: a slot of a destructed account reads zero unless a post-destruct write
@@ -2400,11 +2400,22 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 		return v == VersionValid || v == VersionStale
 	}
-	// validatePath validates any non-storage path on the plain ReadStatus result:
-	// validation never compares the recorded value, so version + status is the
-	// authoritative basis for every path except storage, which needs the wipe-aware
-	// liveStorageValue reader.
+	// A cleared field depends on the original wipe even if a revival replaced the marker.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		if hdr.wiped {
+			state, _, at, inc := vm.AccountLifecycleAt(addr, txIdx)
+			if state == LifecycleLive || at != hdr.Version.TxIndex || inc != hdr.Version.Incarnation {
+				return VersionInvalid
+			}
+			// A balance-only revival changes the hash from nil to empty without a hash write.
+			if path == CodeHashPath && (state == LifecycleRevived) != (rs.codeHash[addr].Val == accounts.EmptyCodeHash) {
+				return VersionInvalid
+			}
+			if hi, ok := vm.LatestTxIndex(addr, path, accounts.NilKey, txIdx-1); ok && hi > at {
+				return VersionInvalid
+			}
+			return VersionValid
+		}
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}

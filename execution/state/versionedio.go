@@ -74,7 +74,7 @@ type ReadHeader struct {
 	Version    Version
 	internal   bool // conflict-detection only; excluded from the block access list
 	fromRecord bool // a field read the account record served, as the field had no cell
-	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
+	wiped      bool // the field was cleared by the self-destruct at Version
 	accSource  AccountSource
 }
 
@@ -407,10 +407,7 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	return len(s.storage[addr]) > 0
 }
 
-// setHeader records a header-only read (zero value) at (addr, path, key).
-// Used on the dependency-conflict paths where readCore records the
-// read purely for ValidateVersion's version check — the value is never
-// consulted there (it was zero in the legacy VersionedRead path too).
+// SetHeader records the path's zero value with the given dependency.
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
 	switch path {
 	case AddressPath:
