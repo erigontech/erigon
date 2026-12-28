@@ -1466,3 +1466,43 @@ func TestDecompressorRejectsDepthsOutOfTreeOrder(t *testing.T) {
 		require.Nil(t, d)
 	})
 }
+
+func TestHuffmanSubtableWidths(t *testing.T) {
+	var patterns, positions []byte
+	for i, depth := range []byte{1, 2, 3, 4, 5, 6, 7, 8, 10, 10, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 19} {
+		patterns = append(patterns, depth, 1, byte(i))
+		positions = append(positions, depth, byte(i))
+	}
+	var header [24]byte
+	binary.BigEndian.PutUint64(header[16:], uint64(len(patterns)))
+	data := append(header[:], patterns...)
+	data = binary.BigEndian.AppendUint64(data, uint64(len(positions)))
+	data = append(data, positions...)
+	path := filepath.Join(t.TempDir(), "subtables.seg")
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	d, err := NewDecompressor(path)
+	require.NoError(t, err)
+	defer d.Close()
+
+	for _, tc := range []struct {
+		code []byte
+		want byte
+		bits int
+	}{
+		{[]byte{0xff, 0xfc}, 8, 10},
+		{[]byte{0xff, 0xfe}, 9, 10},
+		{[]byte{0xff, 0xfd}, 10, 10},
+		{[]byte{0xff, 0xff, 0xff}, 20, 19},
+	} {
+		g := d.MakeGetter()
+		g.data = tc.code
+		require.Equal(t, []byte{tc.want}, g.nextPattern())
+		require.Equal(t, tc.bits, int(g.dataP)*8+g.dataBit)
+		g.Reset(0)
+		require.Equal(t, uint64(tc.want), g.nextPos())
+		require.Equal(t, tc.bits, int(g.dataP)*8+g.dataBit)
+	}
+	const slots = 512 + 2 + 512 + 2
+	require.Equal(t, slots, cap(d.patArena.slots))
+	require.Equal(t, slots, cap(d.posArena.entriesArr))
+}

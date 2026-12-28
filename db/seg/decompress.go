@@ -110,14 +110,12 @@ func newSlots(n int) []uint32 {
 	return s
 }
 
-func (a *patternArena) allocTable(bitLen int) *patternTable {
+func (a *patternArena) allocTable(idx, bitLen int) {
 	sz := 1 << bitLen
-	t := &a.tables[a.tableIdx]
-	a.tableIdx++
+	t := &a.tables[idx]
 	t.bitLen = bitLen
 	t.patterns = a.slots[a.slotIdx : a.slotIdx+sz]
 	a.slotIdx += sz
-	return t
 }
 
 // posArena pre-allocates all storage for a decompressor's Huffman position table
@@ -129,43 +127,43 @@ type posArena struct {
 	slotIdx    int
 }
 
-func (a *posArena) allocTable(bitLen int) (uint32, *posTable) {
+func (a *posArena) allocTable(idx, bitLen int) {
 	sz := 1 << bitLen
-	idx := a.tableIdx
 	t := &a.tables[idx]
-	a.tableIdx++
 	t.bitLen = bitLen
 	t.mask = uint16(1)<<bitLen - 1
 	t.entries = a.entriesArr[a.slotIdx : a.slotIdx+sz]
 	a.slotIdx += sz
-	return uint32(idx), t
 }
 
-// countHuffmanArena mirrors the recursive build logic to count, without allocating,
-// the exact number of sub-tables and total slots needed for either a pattern or
-// position Huffman table. Both tables share the same tree structure.
-// Returns (patternsConsumed, extraSlots, numSubTables).
-// For pattern tables: numCW = len(patterns) + numSubTables (terminals + routing nodes).
-func countHuffmanArena(depths []uint64, bits int, depth, maxDepth uint64) (consumed, extraSlots, numSubTables int) {
-	if len(depths) == 0 {
-		return
+func huffmanTableWidths(depths []uint64) (widths []uint8, slots int) {
+	var visit func(depth uint64) int
+	visit = func(depth uint64) int {
+		if len(depths) == 0 || depth > depths[0] {
+			return 0
+		}
+		if depth == depths[0] {
+			depths = depths[1:]
+			return 0
+		}
+		i := len(widths)
+		if depth%9 == 0 {
+			widths = append(widths, 0)
+		}
+		left := visit(depth + 1)
+		right := visit(depth + 1)
+		width := min(9, 1+max(left, right))
+		if depth%9 == 0 {
+			widths[i] = uint8(width)
+			slots += 1 << width
+		}
+		return width
 	}
-	if depth == depths[0] {
-		return 1, 0, 0
+	visit(0)
+	if len(widths) == 0 {
+		return []uint8{0}, 1
 	}
-	if depth > depths[0] {
-		return
-	}
-	if bits == 9 {
-		c, s, nt := countHuffmanArena(depths, 0, depth, maxDepth)
-		return c, s + (1 << min(int(maxDepth), 9)), nt + 1
-	}
-	if maxDepth == 0 {
-		return
-	}
-	c0, s0, nt0 := countHuffmanArena(depths, bits+1, depth+1, maxDepth-1)
-	c1, s1, nt1 := countHuffmanArena(depths[c0:], bits+1, depth+1, maxDepth-1)
-	return c0 + c1, s0 + s1, nt0 + nt1
+	return widths, slots
 }
 
 type ErrCompressedFileCorrupted struct {
@@ -366,21 +364,16 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	d.dictWords = len(patterns)
 
 	if dictSize > 0 {
-		var bitLen int
-		if patternMaxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(patternMaxDepth)
-		}
-		// Pre-count exact arena sizes, then build with a single set of large allocations
-		// instead of O(N) individual ones — reduces GC pressure when many files are open.
-		_, extraSlots, numSubTables := countHuffmanArena(depths, 0, 0, patternMaxDepth)
+		widths, slots := huffmanTableWidths(depths)
 		d.patArena = &patternArena{
-			codewords: make([]codeword, len(patterns)+numSubTables), // terminals + routing nodes
-			tables:    make([]patternTable, 1+numSubTables),
-			slots:     newSlots((1 << bitLen) + extraSlots),
+			codewords: make([]codeword, len(patterns)+len(widths)-1),
+			tables:    make([]patternTable, len(widths)),
+			slots:     newSlots(slots),
 		}
-		d.dict = d.patArena.allocTable(bitLen)
+		for i, width := range widths {
+			d.patArena.allocTable(i, int(width))
+		}
+		d.dict = &d.patArena.tables[0]
 		if _, err = buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, patternMaxDepth, d.patArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
 		}
@@ -433,20 +426,15 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	d.dictLens = len(poss)
 
 	if dictSize > 0 {
-		var bitLen int
-		if posMaxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(posMaxDepth)
-		}
-		// Pre-count exact arena sizes, then build with a single set of large allocations.
-		_, extraSlots, numSubTables := countHuffmanArena(posDepths, 0, 0, posMaxDepth)
-		totalSlots := (1 << bitLen) + extraSlots
+		widths, slots := huffmanTableWidths(posDepths)
 		d.posArena = &posArena{
-			tables:     make([]posTable, 1+numSubTables),
-			entriesArr: make([]posEntry, totalSlots),
+			tables:     make([]posTable, len(widths)),
+			entriesArr: make([]posEntry, slots),
 		}
-		_, d.posDict = d.posArena.allocTable(bitLen)
+		for i, width := range widths {
+			d.posArena.allocTable(i, int(width))
+		}
+		d.posDict = &d.posArena.tables[0]
 		if _, err = buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, posMaxDepth, d.posArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
 		}
@@ -482,13 +470,8 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 		return 1, nil
 	}
 	if bits == 9 {
-		var bitLen int
-		if maxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(maxDepth)
-		}
-		subTable := arena.allocTable(bitLen)
+		arena.tableIdx++
+		subTable := &arena.tables[arena.tableIdx]
 		idx, cw := arena.allocCW(code, nil, 0, subTable)
 		table.insertWord(idx, cw)
 		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, maxDepth, arena)
@@ -531,14 +514,9 @@ func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16,
 		return 1, nil
 	}
 	if bits == 9 {
-		var bitLen int
-		if maxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(maxDepth)
-		}
-		newIdx, newTable := arena.allocTable(bitLen)
-		table.entries[code] = posEntry{pos: newIdx} // bits==0 marks a subtable
+		arena.tableIdx++
+		newTable := &arena.tables[arena.tableIdx]
+		table.entries[code] = posEntry{pos: uint32(arena.tableIdx)} // bits==0 marks a subtable
 		return buildPosTable(depths, poss, newTable, 0, 0, depth, maxDepth, arena)
 	}
 	if maxDepth == 0 {
