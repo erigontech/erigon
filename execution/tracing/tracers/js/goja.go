@@ -167,9 +167,9 @@ type jsTracer struct {
 // storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
 // SSTORE, after the access is paid and before a write changes the slot.
-// txStart(from, to, authorities, db) runs before a transaction changes any state. It receives
-// byte buffers for the sender, the recipient (null for a creation) and the signers of the
-// transaction's EIP-7702 authorizations.
+// txStart(addrs, db) runs before a transaction changes any state. addrs holds byte-buffer
+// addresses of the accounts the transaction names: the sender, the recipient or the frame
+// targets, and the signers of its EIP-7702 authorizations.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -320,34 +320,30 @@ func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from 
 	if t.txStart == nil || t.err != nil {
 		return
 	}
-	fromValue := from.Value()
-	fromBuf, err := t.toBuf(t.vm, fromValue[:])
-	if err != nil {
-		t.onError("txStart", err)
-		return
-	}
-	to := goja.Null()
-	if tx.GetTo() != nil {
-		if to, err = t.toBuf(t.vm, tx.GetTo()[:]); err != nil {
-			t.onError("txStart", err)
-			return
+	named := []common.Address{from.Value()}
+	if frameTx, ok := tx.Unwrap().(*types.FrameTransaction); ok {
+		for i := range frameTx.Frames {
+			named = append(named, frameTx.Frames[i].ResolvedTarget(frameTx.SenderAddress))
 		}
+	} else if to := tx.GetTo(); to != nil {
+		named = append(named, *to)
 	}
 	auths := tx.GetAuthorizations()
-	authorities := make([]any, 0, len(auths))
 	for i := range auths {
-		signer, err := auths[i].RecoverSigner()
-		if err != nil {
-			continue
+		if signer, err := auths[i].RecoverSigner(); err == nil {
+			named = append(named, signer)
 		}
-		buf, err := t.toBuf(t.vm, signer[:])
+	}
+	bufs := make([]any, len(named))
+	for i := range named {
+		buf, err := t.toBuf(t.vm, named[i][:])
 		if err != nil {
 			t.onError("txStart", err)
 			return
 		}
-		authorities = append(authorities, buf)
+		bufs[i] = buf
 	}
-	if _, err := t.txStart(t.obj, fromBuf, to, t.vm.NewArray(authorities...), t.dbValue); err != nil {
+	if _, err := t.txStart(t.obj, t.vm.NewArray(bufs...), t.dbValue); err != nil {
 		t.onError("txStart", err)
 	}
 }

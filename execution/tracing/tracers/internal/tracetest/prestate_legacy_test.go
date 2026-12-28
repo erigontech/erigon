@@ -27,11 +27,14 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
@@ -59,6 +62,19 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	}
 	legacyTx := func(to accounts.Address, value uint64) types.Transaction {
 		return types.NewTransaction(5, to.Value(), uint256.NewInt(value), 1_000_000, uint256.NewInt(10), nil)
+	}
+
+	frameTx := func(target accounts.Address) func(t *testing.T) types.Transaction {
+		return func(t *testing.T) types.Transaction {
+			to := target.Value()
+			return &types.FrameTransaction{ChainID: chainID, SenderAddress: sender.Value(), Nonce: 5, Frames: []types.Frame{
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+				{Mode: types.FrameSender, Target: &to, Value: *uint256.NewInt(1000), Limits: mdgas.MdGas{Execution: 50_000, State: params.StateGasNewAccount}},
+			}}
+		}
+	}
+	approveCode := func(t *testing.T, ts *state.TransactionState) {
+		require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	}
 
 	for _, tt := range []struct {
@@ -102,6 +118,19 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			},
 			tx:   func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
 			read: []accounts.Address{sender, recipient},
+		},
+		{
+			name:  "a frame sends value to a contract",
+			code:  []byte{byte(vm.STOP)},
+			setup: approveCode,
+			tx:    frameTx(contract),
+			read:  []accounts.Address{sender, contract},
+		},
+		{
+			name:  "a frame sends value to an account without code",
+			setup: approveCode,
+			tx:    frameTx(recipient),
+			read:  []accounts.Address{sender, recipient},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

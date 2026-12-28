@@ -48,16 +48,12 @@
 	},
 
 	// txStart is invoked before the transaction changes any state.
-	txStart: function(from, to, authorities, db) {
+	txStart: function(addrs, db) {
 		if (this.prestate === null) {
 			this.prestate = {};
 		}
-		this.lookupAccount(from, db);
-		if (to !== null) {
-			this.lookupAccount(to, db);
-		}
-		for (var i = 0; i < authorities.length; i++) {
-			this.lookupAccount(authorities[i], db);
+		for (var i = 0; i < addrs.length; i++) {
+			this.lookupAccount(addrs[i], db);
 		}
 	},
 
