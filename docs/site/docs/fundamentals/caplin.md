@@ -26,7 +26,7 @@ Four flags set what Caplin keeps. Without them Caplin keeps the serving windows 
 |------|--------|---------|
 | `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
-| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the head. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 * One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
@@ -34,8 +34,8 @@ Four flags set what Caplin keeps. Without them Caplin keeps the serving windows 
 * `--caplin.prune.states=keep-all` needs `--caplin.prune.distance=keep-all`.
 * Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
 * `minimal` does not prune inside the serving windows. A new node does not download the block window: it starts with the blocks of its first sync and reaches the window as the head advances.
-* With `--caplin.prune.sidecars=<slots>`, Caplin backfills one serving window and downloads no blob snapshots. Peers only have to serve that window. A larger slot count keeps sidecars longer as the head advances. It does not fetch older sidecars on startup. For this backfill, Caplin downloads beacon blocks back to the start of that window.
-* You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags.
+* With `--caplin.prune.sidecars=<slots>`, forward sync waits for Caplin to download missing beacon blocks back to the start of the blob serving window at the checkpoint. On restart, Caplin can use blocks already on disk without asking peers. Caplin backfills one window of blobs and neither downloads nor builds blob snapshots. A larger slot count keeps sidecars longer as the current slot advances. It does not fetch older sidecars on startup.
+* You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags. In this mode, `--caplin.columns-keep-slots` and `--caplin.blobs-immediate-backfill` still work and have no replacement.
 
 The older retention flags still work, print a deprecation warning and will be removed in the next release:
 
@@ -45,9 +45,9 @@ The older retention flags still work, print a deprecation warning and will be re
 | `--caplin.states-archive` | `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all` |
 | `--caplin.blobs-archive` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`; together with `--caplin.states-archive`: `--caplin.prune.mode=archive` |
 | `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
-| `--caplin.columns-keep-slots=K` | If `K` is at or below the column serving window, omit the flag. For `K` above the window, use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
-| `--caplin.blobs-immediate-backfill` | `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) |
-| `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history |
+| `--caplin.columns-keep-slots=K` | If `K` is at or below the column serving window, omit the flag. This can turn lazy blob storage back on for supernodes. For `K` above the window, use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
+| `--caplin.blobs-immediate-backfill` | With a blob archive, omit the flag. Otherwise, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado). With `--caplin.columns-keep-slots` above this window, use the larger count for both blobs and columns. |
+| `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history. A bounded archive keeps no expired folders as history. |
 
 The older flags:
 
