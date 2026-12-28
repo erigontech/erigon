@@ -1082,23 +1082,52 @@ func TestExecutionPayloadEnvelopesByRangeStartsAtFirstKnownCanonicalBlock(t *tes
 }
 
 func TestExecutionPayloadEnvelopesByRangeStartsAtAnEmptySlotAfterTheAnchor(t *testing.T) {
-	c, cfg, _, _, _, stream := newRangeHistoryHandler(t, 3, 3)
-	firstBlockSlot := stream.startSlot
-	anchorRoot := c.beaconDB.(*tests.MockBlockReader).U[firstBlockSlot].Block.ParentRoot
-	require.NoError(t, c.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
-		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(firstBlockSlot-1)); err != nil {
-			return err
-		}
-		if err := tx.Delete(kv.BlockRootToSlot, anchorRoot[:]); err != nil {
-			return err
-		}
-		return beacon_indicies.MarkRootCanonical(tx, firstBlockSlot-2, anchorRoot)
-	}))
-	lowestAvailableSlot := firstBlockSlot + 2
-	c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock).LowestAvailableSlotVal = &lowestAvailableSlot
-	stream.startSlot--
+	for _, tc := range []struct {
+		name       string
+		indexed    bool
+		inSnapshot bool
+	}{
+		{name: "anchor in the index", indexed: true},
+		{name: "anchor in the last snapshot", inSnapshot: true},
+		{name: "anchor that is not held"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cfg, _, _, _, stream := newRangeHistoryHandler(t, 3, 3)
+			firstBlockSlot := stream.startSlot
+			anchorSlot := firstBlockSlot - 2
+			store := c.beaconDB.(*tests.MockBlockReader)
+			anchorRoot := store.U[firstBlockSlot].Block.ParentRoot
+			store.U[anchorSlot] = store.U[firstBlockSlot-1]
+			delete(store.U, firstBlockSlot-1)
+			if tc.inSnapshot {
+				store.FrozenFrom, store.FrozenTo = anchorSlot, anchorSlot+1
+			}
+			require.NoError(t, c.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
+				if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(firstBlockSlot-1)); err != nil {
+					return err
+				}
+				if err := tx.Delete(kv.BlockRootToSlot, anchorRoot[:]); err != nil {
+					return err
+				}
+				if !tc.indexed {
+					return nil
+				}
+				return beacon_indicies.MarkRootCanonical(tx, anchorSlot, anchorRoot)
+			}))
+			lowestAvailableSlot := firstBlockSlot + 2
+			c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock).LowestAvailableSlotVal = &lowestAvailableSlot
+			stream.startSlot--
 
-	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, stream.run(t, c), cfg))
+			response := stream.run(t, c)
+
+			if !tc.indexed && !tc.inSnapshot {
+				require.NotEmpty(t, response)
+				require.Equal(t, byte(ResourceUnavailablePrefix), response[0])
+				return
+			}
+			require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, response, cfg))
+		})
+	}
 }
 
 func TestExecutionPayloadEnvelopesByRangeRejectsUnknownLeadingHistory(t *testing.T) {
