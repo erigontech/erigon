@@ -349,28 +349,12 @@ func (b *BpsTree) WarmUp(kv *seg.Reader) error {
 	return nil
 }
 
-// bs binary-searches the warmed-up pivot list for the [dl,dr) data-index window
-// of key, plus klo/khi: the pivot keys bounding it, used by interpolation search.
 func (b *BpsTree) bs(x []byte) (dl, dr uint64, klo, khi []byte) {
-	dr = b.offt.Count()
 	l, r := 0, b.numNodes() //nolint
 
 	if b.prefixLo != nil && r > 0 {
 		p := nodePrefix(x) >> (16 - b.prefixBits)
-		bl, br := int(b.prefixLo[p]), int(b.prefixLo[p+1])
-		if br < r {
-			dr = b.nodeDi(br)
-			khi = b.nodeKey(br)
-		}
-		if bl > 0 {
-			m := bl - 1
-			dl = b.nodeDi(m)
-			if dl < dr {
-				dl++
-			}
-			klo = b.nodeKey(m)
-		}
-		l, r = bl, br
+		l, r = int(b.prefixLo[p]), int(b.prefixLo[p+1])
 	}
 
 	for l < r {
@@ -386,16 +370,33 @@ func (b *BpsTree) bs(x []byte) (dl, dr uint64, klo, khi []byte) {
 			return di, di, k, k
 		case 1:
 			r = m
-			dr = b.nodeDi(m)
 			khi = k
 		case -1:
 			l = m + 1
-			dl = b.nodeDi(m)
-			if dl < dr {
-				dl++
-			}
 			klo = k
 		}
+	}
+	dr = b.offt.Count()
+	if r < b.numNodes() {
+		dr = b.nodeDi(r)
+	}
+	if l > 0 {
+		dl = b.nodeDi(l - 1)
+		if dl < dr {
+			dl++
+		}
+	}
+	if !BtInterp || BtInterpBudget == 0 || l == 0 || r == b.numNodes() || dr-dl <= DefaultBtreeStartSkip {
+		return dl, dr, nil, nil
+	}
+	if klo == nil {
+		klo = b.nodeKey(l - 1)
+	}
+	if len(klo) == 0 {
+		return dl, dr, nil, nil
+	}
+	if khi == nil {
+		khi = b.nodeKey(r)
 	}
 	return dl, dr, klo, khi
 }
