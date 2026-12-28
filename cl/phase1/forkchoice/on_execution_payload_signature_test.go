@@ -187,9 +187,7 @@ func TestOnExecutionPayloadReleasesLocksAfterBuilderSignaturePanic(t *testing.T)
 			cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 			store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
 			store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, currentState: currentState}
-			original := blsVerify
-			blsVerify = func([]byte, []byte, []byte) (bool, error) { panic("builder signature verification") }
-			t.Cleanup(func() { blsVerify = original })
+			setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) { panic("builder signature verification") })
 
 			var recovered any
 			func() {
@@ -630,15 +628,20 @@ func newEnvelopeApplicationTestStore(
 	return store, graph
 }
 
+func setBLSVerify(t testing.TB, verify func(signature, message, publicKey []byte) (bool, error)) {
+	t.Helper()
+	original := blsVerify
+	t.Cleanup(func() { blsVerify = original })
+	blsVerify = verify
+}
+
 func stubBLSVerify(t testing.TB) *int {
 	t.Helper()
 	calls := new(int)
-	original := blsVerify
-	blsVerify = func([]byte, []byte, []byte) (bool, error) {
+	setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
 		(*calls)++
 		return true, nil
-	}
-	t.Cleanup(func() { blsVerify = original })
+	})
 	return calls
 }
 
@@ -775,9 +778,7 @@ func newParkingTestStore(t *testing.T) (store *ForkChoiceStore, signed, forged *
 
 func TestConcurrentForgedEnvelopeDoesNotDisplaceSignedCopy(t *testing.T) {
 	store, signed, forged := newParkingTestStore(t)
-	original := blsVerify
-	blsVerify = func(signature, _, _ []byte) (bool, error) { return common.Bytes96(signature) == signed.Signature, nil }
-	t.Cleanup(func() { blsVerify = original })
+	setBLSVerify(t, func(signature, _, _ []byte) (bool, error) { return common.Bytes96(signature) == signed.Signature, nil })
 	root := signed.Message.BeaconBlockRoot
 	for _, tc := range []struct {
 		name         string
@@ -833,14 +834,12 @@ func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
 				store.emitters = beaconevents.NewEventEmitter()
 				root := late.Message.BeaconBlockRoot
 				store.pendingEnvelopes.Add(root, early)
-				original := blsVerify
-				t.Cleanup(func() { blsVerify = original })
-				blsVerify = func([]byte, []byte, []byte) (bool, error) {
+				setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
 					if tc.settled {
 						store.settlePendingEnvelopeError(root, early, false, ErrInvalidExecutionPayloadEnvelope)
 					}
 					return tc.verified, nil
-				}
+				})
 
 				park(store, late)
 
@@ -879,10 +878,8 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 			store, signed, forged := newParkingTestStore(t)
 			root := signed.Message.BeaconBlockRoot
 			store.pendingEnvelopes.Add(root, forged)
-			original := blsVerify
-			t.Cleanup(func() { blsVerify = original })
 			verified := 0
-			blsVerify = func(signature, _, _ []byte) (bool, error) {
+			setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
 				verified++
 				free := store.mu.TryLock()
 				if free {
@@ -890,7 +887,7 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 				}
 				require.True(t, free, "the signature is checked under the fork choice lock")
 				return true, nil
-			}
+			})
 
 			park(store, signed)
 
@@ -932,33 +929,25 @@ func TestParkedEnvelopeIsNotReplacedByCopyOfAnotherBuilder(t *testing.T) {
 func TestEnvelopeIsVerifiedOnlyToReplaceParkedCopy(t *testing.T) {
 	store, signed, forged := newParkingTestStore(t)
 	root := signed.Message.BeaconBlockRoot
-	original := blsVerify
-	t.Cleanup(func() { blsVerify = original })
-	verified := 0
-	blsVerify = func([]byte, []byte, []byte) (bool, error) {
-		verified++
-		return true, nil
-	}
+	verified := stubBLSVerify(t)
 
 	store.QueuePendingExecutionPayloadEnvelope(forged, time.Now())
 	parked, _ := store.pendingEnvelopes.Peek(root)
 	require.Same(t, forged, parked)
-	require.Zero(t, verified, "no copy was parked")
+	require.Zero(t, *verified, "no copy was parked")
 
 	require.NoError(t, store.forkGraph.DumpEnvelopeOnDisk(root, signed))
 	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
-	require.Zero(t, verified, "the envelope is already persisted")
+	require.Zero(t, *verified, "the envelope is already persisted")
 }
 
 func TestEnvelopeStoredDuringSignatureCheckIsNotParked(t *testing.T) {
 	store, signed, forged := newParkingTestStore(t)
 	root := signed.Message.BeaconBlockRoot
 	store.pendingEnvelopes.Add(root, forged)
-	original := blsVerify
-	t.Cleanup(func() { blsVerify = original })
-	blsVerify = func([]byte, []byte, []byte) (bool, error) {
+	setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
 		return true, store.forkGraph.DumpEnvelopeOnDisk(root, signed)
-	}
+	})
 
 	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
 
