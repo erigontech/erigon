@@ -44,6 +44,10 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
 	// Estimate response work from the requested slots and the configured blob limit.
 	// Cap the charge at the response limit, since larger ranges cannot return more blobs.
 	startEpoch := req.StartSlot / c.beaconConfig.SlotsPerEpoch
