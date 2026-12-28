@@ -27,8 +27,8 @@ package discover
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -209,7 +209,11 @@ func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	nursery := make([]*enode.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if n.Hostname() != "" && !n.IPAddr().IsValid() {
-			resolved, err := n.ResolveHostname(context.Background(), net.DefaultResolver.LookupNetIP)
+			resolved, err := n.ResolveHostname(context.Background(), tab.cfg.lookupIP, tab.cfg.NetRestrict)
+			if errors.Is(err, enode.ErrNetRestrict) {
+				tab.log.Error("[p2p] Bootstrap node filtered by netrestrict", "id", n.ID(), "err", err)
+				continue
+			}
 			if err != nil {
 				return fmt.Errorf("bad bootstrap node %q: %w", n, err)
 			}

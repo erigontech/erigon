@@ -231,7 +231,7 @@ func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
 						pubkey, err := expectedState.ValidatorPublicKey(int(validatorIndex))
 						require.NoError(t, err)
 						expected[[2]uint64{slot, uint64(validatorIndex)}] = attesterDutyResponse{
-							Pubkey:                  pubkey,
+							Pubkey:                  common.Bytes48(pubkey),
 							ValidatorIndex:          uint64(validatorIndex),
 							CommitteeIndex:          committeeIndex,
 							CommitteeLength:         uint64(len(committee)),

@@ -225,7 +225,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if err != nil {
 		return nil, err
 	}
-	if activeIdxs == nil {
+	if len(activeIdxs) == 0 {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("active validator indices not found for epoch %d", epoch))
 	}
 

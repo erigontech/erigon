@@ -35,6 +35,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -43,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
+	"github.com/erigontech/erigon/p2p/nat"
 	"github.com/erigontech/erigon/p2p/rlpx"
 )
 
@@ -820,17 +822,16 @@ func TestServerStartFailureReleasesListeners(t *testing.T) {
 }
 
 // slowNAT answers ExternalIP late.
-type slowNAT struct{ answered atomic.Bool }
+type slowNAT struct {
+	nat.ExtIP
+	answered atomic.Bool
+}
 
 func (n *slowNAT) ExternalIP() (net.IP, error) {
 	time.Sleep(200 * time.Millisecond)
 	n.answered.Store(true)
 	return nil, errors.New("no external IP")
 }
-func (n *slowNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (n *slowNAT) DeleteMapping(string, int, int) error                     { return nil }
-func (n *slowNAT) SupportsMapping() bool                                    { return true }
-func (n *slowNAT) String() string                                           { return "slowNAT" }
 
 func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	slow := new(slowNAT)
@@ -919,6 +920,66 @@ func TestServerDropsNATAnswerAfterStop(t *testing.T) {
 	}()
 	srv.Stop()
 	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer after Stop must not change the node record")
+}
+
+type remappingNAT struct {
+	nat.ExtIP
+	release chan struct{}
+}
+
+func (n remappingNAT) AddMapping(protocol string, _, _ int, _ string, _ time.Duration) (uint16, error) {
+	<-n.release
+	if protocol == "tcp" {
+		return 4001, nil
+	}
+	return 4002, nil
+}
+func (remappingNAT) SupportsMapping() bool { return true }
+
+func startRemappedServer(t *testing.T, n remappingNAT) *Server {
+	t.Helper()
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		DiscoveryV4:     true,
+		ListenAddr:      "0.0.0.0:0",
+		NAT:             n,
+		TmpDir:          t.TempDir(),
+	}}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	return srv
+}
+
+func TestServerAdvertisesMappedPorts(t *testing.T) {
+	n := remappingNAT{ExtIP: nat.ExtIP{33, 44, 55, 66}, release: make(chan struct{})}
+	close(n.release)
+	srv := startRemappedServer(t, n)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		self := srv.Self()
+		assert.Equal(c, 4001, self.TCP())
+		assert.Equal(c, 4002, self.UDP())
+		assert.Equal(c, self.URLv4(), *srv.localnodeAddrCache.Load())
+	}, 10*time.Second, 5*time.Millisecond)
+
+	var tcp6 enr.TCP6
+	require.NoError(t, srv.Self().Load(&tcp6))
+	require.EqualValues(t, srv.listener.Addr().(*net.TCPAddr).Port, tcp6, "a mapping does not change the IPv6 port")
+}
+
+func TestServerDropsMappedPortsAfterStop(t *testing.T) {
+	n := remappingNAT{ExtIP: nat.ExtIP{33, 44, 55, 66}, release: make(chan struct{})}
+	srv := startRemappedServer(t, n)
+	tcp, udp := srv.Self().TCP(), srv.Self().UDP()
+	go func() {
+		<-srv.quit
+		close(n.release)
+	}()
+	srv.Stop()
+	require.Equal(t, tcp, srv.Self().TCP(), "an answer after Stop must not change the node record")
+	require.Equal(t, udp, srv.Self().UDP(), "an answer after Stop must not change the node record")
 }
 
 func TestServerWithoutProtocolsKeepsRunningAfterStatsLog(t *testing.T) {
@@ -1048,4 +1109,29 @@ func TestServerDuplicateStaticNodes(t *testing.T) {
 	clock.WaitForTimers(1)
 	clock.Run(dialHistoryExpiration + time.Second)
 	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+}
+
+func TestServerDNSOnlyDiscoveryWithoutUDP(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+	require.NoError(t, err)
+	target := l.(*net.TCPListener)
+	t.Cleanup(func() { target.Close() })
+	candidate := enode.NewV4(&newkey().PublicKey, net.IPv4(127, 0, 0, 1), target.Addr().(*net.TCPAddr).Port, 0)
+
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		ListenAddr:      "127.0.0.1:0",
+		TmpDir:          t.TempDir(),
+		Protocols:       []Protocol{{Name: "test", DialCandidates: enode.IterNodes([]*enode.Node{candidate})}},
+	}}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	require.Zero(t, srv.localnode.Node().UDP(), "DNS-only discovery opened a UDP socket")
+
+	require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+	conn, err := target.Accept()
+	require.NoError(t, err, "the protocol dial candidate was not dialed")
+	conn.Close()
 }

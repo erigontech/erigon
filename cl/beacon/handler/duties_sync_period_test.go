@@ -62,7 +62,8 @@ func TestGetSyncDutiesHistoricalPeriod(t *testing.T) {
 			committeeOf := func(validatorIndex int) *solid.SyncCommittee {
 				pk, err := postState.ValidatorPublicKey(validatorIndex)
 				require.NoError(t, err)
-				return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{pk}, int(cfg.SyncCommitteeSize)), pk)
+				key := common.Bytes48(pk)
+				return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{key}, int(cfg.SyncCommitteeSize)), key)
 			}
 			tx, err := db.BeginRw(t.Context())
 			require.NoError(t, err)
@@ -126,7 +127,7 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 	pk, err := post.ValidatorPublicKey(0)
 	require.NoError(t, err)
 	check := func(t *testing.T) {
-		testPhase0SyncEndpoints(t, h, id, pk)
+		testPhase0SyncEndpoints(t, h, id, common.Bytes48(pk))
 	}
 	t.Run("empty store", check)
 
@@ -209,7 +210,8 @@ func TestPhase0StateSharesAltairPeriod(t *testing.T) {
 	require.Equal(t, period, cfg.SyncCommitteePeriod(cfg.AltairForkEpoch*cfg.SlotsPerEpoch))
 	pk, err := post.ValidatorPublicKey(1)
 	require.NoError(t, err)
-	committee := solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{pk}, int(cfg.SyncCommitteeSize)), pk)
+	key := common.Bytes48(pk)
+	committee := solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{key}, int(cfg.SyncCommitteeSize)), key)
 	fcu.GetSyncCommitteesVal[period] = [2]*solid.SyncCommittee{committee, committee}
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/sync_committees", nil)
 	rec := httptest.NewRecorder()
@@ -253,7 +255,7 @@ func TestSyncRewardsMissingHead(t *testing.T) {
 	for _, id := range []string{strconv.FormatUint(blocks[0].Block.Slot, 10), "invalid", "999999", (common.Hash{}).Hex()} {
 		path := "/eth/v1/beacon/rewards/sync_committee/" + id
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+common.Bytes48(pk).Hex()+`"]`)))
 		require.Equal(t, http.StatusNotFound, rec.Code, id)
 		require.Contains(t, rec.Body.String(), "validator not found: not synced", id)
 	}
@@ -273,7 +275,7 @@ func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	h.syncedData.UnsetHeadState()
 	path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+common.Bytes48(pk).Hex()+`"]`)))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.JSONEq(t, `{"code":400,"message":"sync committees are disabled at epoch 260"}`, rec.Body.String())
 }

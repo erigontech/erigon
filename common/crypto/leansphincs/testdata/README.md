@@ -1,13 +1,13 @@
 # leanSPHINCS test vectors
 
-`reference.json` contains all 35 `test_python_*` cases from
-[ethereum/lean-sphincs](https://github.com/ethereum/lean-sphincs/blob/e03316dff00781c6e11a9ddaba15d3f6b63a87d5/evm/test/LeanSphincs.t.sol).
-The ten `check` cases are valid. The 25 `refused` cases cover an incorrect
+`reference.json` contains all 37 `test_python_*` cases from
+[ethereum/lean-sphincs](https://github.com/ethereum/lean-sphincs/blob/27c690a43fef4df2077002ab50bbbd0fd5c79f49/evm/test/LeanSphincs.t.sol).
+The ten `check` cases are valid. The 27 `refused` cases cover an incorrect
 root or a WOTS+C digit sum one above or below the target at each layer.
 
-The JSON omits Solidity ABI padding. The public key joins the first 18 bytes
-of `P` and the first 18 bytes of `root`. The message joins `m0` and the first
-four bytes of `m1`. Each signature is copied verbatim.
+The JSON omits Solidity ABI padding. The public key joins the first 20 bytes
+of `P` and the first 20 bytes of `root`. The message joins `m0` and the first
+eight bytes of `m1`. Each signature is copied verbatim.
 
 ## License for reference.json
 

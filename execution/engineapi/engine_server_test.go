@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"runtime"
 	"slices"
@@ -267,9 +268,13 @@ func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
 		return after.TotalAlloc - before.TotalAlloc
 	}
-	// A pool miss can add allocations to either request. Use the smaller reading for each format.
-	jsonBytes := min(requestBytes(hashes), requestBytes(hashes))
-	sszBytes := min(requestBytes(nil), requestBytes(nil))
+	// A pool miss can add allocations to any request, and the race detector forces random misses.
+	// Use the smallest of several readings for each format.
+	jsonBytes, sszBytes := uint64(math.MaxUint64), uint64(math.MaxUint64)
+	for range 10 {
+		jsonBytes = min(jsonBytes, requestBytes(hashes))
+		sszBytes = min(sszBytes, requestBytes(nil))
+	}
 	const hashListBytes = uint64(hashCount * len(common.Hash{}))
 	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ must not copy the hash list")
 }
