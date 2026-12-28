@@ -286,7 +286,7 @@ func (n *testNode) receiveFrom(from peer.ID, topic string, groupID, metadata, si
 
 func (n *testNode) state(column uint64, id peer.ID) (state *peerState) {
 	n.run(func() {
-		require.NoError(n.network.t, n.ext.PublishPartial(testTopic(column), testGroupID, func(peers peerStates, _ func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
+		assert.NoError(n.network.t, n.ext.PublishPartial(testTopic(column), testGroupID, func(peers peerStates, _ func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
 			state = peers[id]
 			return func(func(peer.ID, partialmessages.PublishAction) bool) {}
 		}))
@@ -608,25 +608,46 @@ func TestExchangeGossipsCompleteColumns(t *testing.T) {
 }
 
 func TestExchangeGossipsOnlyCompleteColumns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := newTestNetwork(t)
-		a := n.add("a", 1)
-		publish, calls := a.publishPartial, 0
-		a.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error {
-			if calls++; calls == 2 { // the group exists, and the snapshot has no cells
-				require.NoError(t, a.addColumn(testColumn(1)))
-				a.run(func() {
-					sendTracer{a.exchange}.OnNewOutboundStream("b", "")
-					a.ext.EmitGossip(testTopic(1), []peer.ID{"b"})
-				})
-			}
-			return publish(topic, groupID, actions)
-		}
-		require.NoError(t, a.addBlock(testRoot))
-		wait(refreshInterval)
-		require.Equal(t, bits(3, 0, 1, 2), a.state(1, "b").told)
-		require.Equal(t, 1, a.metadata, "the peer is not told that the column was incomplete")
-	})
+	for _, dropped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dropped=%t", dropped), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newTestNetwork(t)
+				a := n.add("a", 1)
+				publish, calls := a.publishPartial, 0
+				a.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error {
+					if calls++; calls == 2 { // the group exists, and the snapshot has no cells
+						assert.NoError(t, a.addColumn(testColumn(1)))
+						a.run(func() {
+							sendTracer{a.exchange}.OnNewOutboundStream("b", "")
+							a.ext.EmitGossip(testTopic(1), []peer.ID{"b"})
+						})
+						if dropped {
+							a.addNewerBlocks()
+						}
+					}
+					return publish(topic, groupID, actions)
+				}
+				require.NoError(t, a.addBlock(testRoot))
+				wait(refreshInterval)
+				if dropped {
+					require.Nil(t, a.state(1, "b"))
+					require.Zero(t, a.metadata)
+					return
+				}
+				require.Equal(t, bits(3, 0, 1, 2), a.state(1, "b").told)
+				require.Equal(t, 1, a.metadata, "the peer is not told that the column was incomplete")
+			})
+		})
+	}
+}
+
+// addNewerBlocks adds so many blocks that the assembler drops the others.
+func (n *testNode) addNewerBlocks() {
+	for i := range byte(maxBlocks) {
+		root := common.Hash{i + 2}
+		n.imported[root] = testBlock(root, testSlot+1, testBlobs, 1)
+		assert.NoError(n.network.t, n.addBlock(root))
+	}
 }
 
 func TestExchangeRejectsConflictWithoutBudget(t *testing.T) {
@@ -863,11 +884,7 @@ func testFeedbackForDroppedBlock(t *testing.T, cell das.PartialCell, want string
 	require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, cell)))
 	n.slot.Add(2)
 	wait(2 * refreshInterval)
-	for i := range byte(maxBlocks) {
-		root := common.Hash{i + 2}
-		a.imported[root] = testBlock(root, testSlot+2, testBlobs, 1)
-		require.NoError(t, a.addBlock(root))
-	}
+	a.addNewerBlocks()
 	require.NotContains(t, a.blocks, testRoot)
 	require.Empty(t, a.feedback)
 	close(hold)

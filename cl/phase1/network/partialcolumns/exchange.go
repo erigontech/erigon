@@ -319,9 +319,11 @@ func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
 func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, peers peerStates) {
 	groupID, err := decodeGroupID(id)
 	column, ok := columnOfTopic(topic)
-	if err == nil && ok && x.assembler.isComplete(groupID.BeaconBlockRoot, column) {
-		x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
-		return
+	if err == nil && ok {
+		if missing, ok := x.assembler.missing(groupID.BeaconBlockRoot, column); ok && missing == 0 {
+			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
+			return
+		}
 	}
 	for _, id := range gossipPeers {
 		delete(peers, id)
@@ -371,8 +373,8 @@ func (x *exchange) dequeued(m cellMessage) {
 	}
 }
 
-// receive hands the cells of a message to the assembler. It returns an error if the message breaks a gossip rule. Cells of
-// an unknown block or of a column that is not needed are dropped.
+// receive hands the cells of a message to the assembler. It returns an error if the message breaks a gossip rule other
+// than the KZG check. Cells of an unknown block or of a column that is not needed are dropped.
 func (x *exchange) receive(m cellMessage) error {
 	root := m.groupID.BeaconBlockRoot
 	b, err := x.exchangedBlock(root)
@@ -532,8 +534,12 @@ func (x *exchange) publish(ref columnRef) error {
 	}
 	return x.publishPartial(topic, groupID, func(peers peerStates, requestsPartial func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
 		return func(yield func(peer.ID, partialmessages.PublishAction) bool) {
-			if column.missing > 0 && x.assembler.isComplete(ref.root, ref.column) {
-				return // it is published again, and gossip peers are only told about the complete column
+			if column.missing > 0 {
+				// If the column was completed in the meantime, it is published again. Peers outside the mesh can be new here,
+				// and they are not told about incomplete columns.
+				if missing, _ := x.assembler.missing(ref.root, ref.column); missing == 0 {
+					return
+				}
 			}
 			encoded := make(map[string][]byte)
 			for id := range peers {

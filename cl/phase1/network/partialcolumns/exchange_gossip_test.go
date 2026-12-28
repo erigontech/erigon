@@ -28,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -42,6 +43,7 @@ type gossipNode struct {
 	topic     *pubsub.Topic
 	completed chan []byte // encoded columns that the exchange completed
 	full      chan []byte // full columns from other peers, also duplicates
+	delivered chan []byte // full columns from other peers that the subscription got
 }
 
 // recvTracer hands over the full messages of every RPC.
@@ -62,7 +64,7 @@ func (recvTracer) OnClosedOutboundStream(peer.ID)           {}
 func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, partial bool) *gossipNode {
 	h, err := network.GenPeer()
 	require.NoError(t, err)
-	node := &gossipNode{host: h, completed: make(chan []byte, 10), full: make(chan []byte, 10)}
+	node := &gossipNode{host: h, completed: make(chan []byte, 10), full: make(chan []byte, 10), delivered: make(chan []byte, 10)}
 	node.exchange = newExchange(t.Context(), exchangeConfig{
 		beacon:      &clparams.MainnetBeaconConfig,
 		currentSlot: func() uint64 { return testSlot },
@@ -71,7 +73,7 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 		cells:       testPrepare(block.commitments.Len()),
 		complete: func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error {
 			encoded, err := columns[0].EncodeSSZ(nil)
-			require.NoError(t, err)
+			assert.NoError(t, err)
 			node.completed <- encoded
 			return node.topic.Publish(ctx, encoded)
 		},
@@ -96,8 +98,12 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 	require.NoError(t, err)
 	go func() {
 		for {
-			if _, err := subscription.Next(t.Context()); err != nil {
+			m, err := subscription.Next(t.Context())
+			if err != nil {
 				return
+			}
+			if m.ReceivedFrom != h.ID() {
+				node.delivered <- m.Data
 			}
 		}
 	}()
@@ -146,7 +152,8 @@ func TestExchangeOverGossipsub(t *testing.T) {
 			require.Equal(t, encoded, <-node.completed)
 		}
 		require.Len(t, plain.full, 1, "a node without partial messages gets the full column")
-		require.Equal(t, encoded, <-plain.full)
+		require.Len(t, plain.delivered, 1)
+		require.Equal(t, encoded, <-plain.delivered)
 
 		late := newGossipNode(t, network, block, true)
 		connect(b, late)

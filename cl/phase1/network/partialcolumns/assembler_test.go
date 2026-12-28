@@ -29,6 +29,7 @@ import (
 	"weak"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -428,6 +429,12 @@ func TestAssemblerBudgetLastsTwoSlots(t *testing.T) {
 
 func TestAssemblerReportsColumnOfInvalidCell(t *testing.T) {
 	cases := map[uint64][]das.PartialCell{5: append(testCells(1, 3), badCell(5, 0))}
+	uneven := testCells(10, 100)
+	for column := range uint64(20) {
+		uneven = append(uneven, testCell(11+column, 0))
+	}
+	uneven[100] = badCell(11, 0)
+	cases[11] = uneven
 	for bad := range uint64(5) {
 		for column := range uint64(5) {
 			cells := testCells(column, 3)
@@ -441,7 +448,7 @@ func TestAssemblerReportsColumnOfInvalidCell(t *testing.T) {
 		for _, mixed := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
 				h := newHarness(t)
-				h.start(3, columnRange(7)...)
+				h.start(100, columnRange(31)...)
 				h.hold = make(chan struct{})
 				if mixed {
 					h.send("good", testCell(6, 0))
@@ -456,6 +463,31 @@ func TestAssemblerReportsColumnOfInvalidCell(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestAssemblerStoresCellsBeforeSearch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(1, 1, 2, 3, 4)
+		verify, searched := h.verify, false
+		h.verify = func(cells []das.PartialCell, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
+			if len(cells) == 1 && cells[0].Column == 3 {
+				searched = true
+				column, _ := h.snapshot(testRoot, 2)
+				assert.Zero(t, column.missing, "valid cells do not wait for the search")
+			}
+			return verify(cells, commitments)
+		}
+		h.hold = make(chan struct{})
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		h.send("good", testCell(2, 0))
+		h.send("bad", testCell(3, 0), badCell(4, 0))
+		close(h.hold)
+		synctest.Wait()
+		require.True(t, searched)
+		require.Equal(t, []string{"bad/4"}, h.rejectedSources())
+	})
 }
 
 func TestAssemblerReportsFirstColumnWithoutSearchBudget(t *testing.T) {

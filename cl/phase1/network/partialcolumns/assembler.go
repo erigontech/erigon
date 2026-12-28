@@ -45,8 +45,8 @@ const (
 	// below, valid cells that arrive one by one do not use it up within the two slots in which peers exchange them.
 	verifyBudgetBase    = 4800
 	verifyBudgetPerCell = 4
-	// verifySearchBudget is the extra KZG work allowed for one block to find the columns of invalid cells. It is small, because
-	// without it a source is only reported for another column that it sent.
+	// verifySearchBudget is the extra KZG work allowed for one block to find the columns of invalid cells. It is small,
+	// because without it a source is still reported, but maybe for another column that it sent.
 	verifySearchBudget = 2 * maxBatchCells
 	// The keptCopies oldest queued copies of a cell are never dropped to make room for others. With two, one source that
 	// sends invalid cells before all others cannot take the place of the valid ones.
@@ -86,8 +86,8 @@ type assembler struct {
 	// called again with the same columns.
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
 	// reject reports a source that sent an invalid cell of the block, once for each block. After the budget of the block
-	// is used up, it can report a source again. After the search budget is used up, the invalid cell can be in another
-	// column than the given one. addCells and addColumn can call it before they return.
+	// is used up, it can report a source again. If the search budget is used up or the block is dropped, the invalid cell
+	// can be in another column than the given one. addCells and addColumn can call it before they return.
 	reject func(source string, b *blockInfo, column uint64)
 	// progress reports new verified cells of a column. sources are the peers that sent some of them, without those that
 	// were already reported for this column. added counts the cells of all sources; it is 0 after addColumn.
@@ -153,7 +153,7 @@ type message struct {
 
 type rejection struct {
 	source *source
-	column uint64
+	cells  []das.PartialCell // at least one is invalid
 }
 
 type columnProgress struct {
@@ -258,15 +258,19 @@ func (a *assembler) snapshot(root common.Hash, index uint64) (*columnSnapshot, b
 	}, true
 }
 
-func (a *assembler) isComplete(root common.Hash, index uint64) bool {
+// missing returns how many cells the column misses, and false if it is not under assembly.
+func (a *assembler) missing(root common.Hash, index uint64) (int, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b, ok := a.blocks[root]
 	if !ok {
-		return false
+		return 0, false
 	}
 	c, ok := b.columns[index]
-	return ok && c.missing == 0
+	if !ok {
+		return 0, false
+	}
+	return c.missing, true
 }
 
 // addCells queues cells for verification. They must be different cells that have passed every other gossip rule. Cells of
@@ -310,7 +314,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		known := b.sources[from] != nil
 		if known || b.batchLimit() > 0 { // the budget limits how many rejected sources are stored
 			b.sources[from] = s
-			b.reject(s, cells[0].Column)
+			b.reject(s, cells)
 		}
 		if known {
 			b.dropRejected()
@@ -394,10 +398,10 @@ func (b *block) makeRoom(s *source, n int) (dropped int) {
 }
 
 // reject takes no more cells from the source. This costs budget to limit how many rejected sources are stored.
-func (b *block) reject(s *source, column uint64) rejection {
+func (b *block) reject(s *source, cells []das.PartialCell) rejection {
 	s.rejected = true
 	b.budget--
-	return rejection{source: s, column: column}
+	return rejection{source: s, cells: cells}
 }
 
 func (b *block) dropRejected() {
@@ -456,7 +460,7 @@ func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidec
 		return errUnknownBlock
 	}
 	for _, r := range rejected {
-		a.reject(r.source.id, &b.blockInfo, r.column)
+		a.reject(r.source.id, &b.blockInfo, r.cells[0].Column)
 	}
 	if changed {
 		a.progress(&b.blockInfo, sidecar.Index, 0, nil)
@@ -492,7 +496,7 @@ func (b *block) setVerified(cell das.PartialCell) (rejected []rejection) {
 	c.cells[cell.Blob], c.proofs[cell.Blob] = cell.Cell, cell.Proof
 	b.filterCopies(c, cell.Blob, func(q queuedCell) bool {
 		if !q.source.rejected && b.conflicts(q.PartialCell) {
-			rejected = append(rejected, b.reject(q.source, cell.Column))
+			rejected = append(rejected, b.reject(q.source, []das.PartialCell{q.PartialCell}))
 		}
 		return false
 	})
@@ -516,11 +520,11 @@ func (a *assembler) verifyQueue(b *block) {
 		}
 		valid, invalid := a.verifyBatch(b, batch)
 		rejected, progress := a.apply(b, valid, invalid)
-		for _, r := range rejected {
-			a.reject(r.source.id, &b.blockInfo, r.column)
-		}
 		for _, p := range progress {
 			a.progress(&b.blockInfo, p.column, p.added, p.sources)
+		}
+		for _, r := range rejected {
+			a.reject(r.source.id, &b.blockInfo, a.invalidColumn(b, r.cells))
 		}
 	}
 }
@@ -610,7 +614,7 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		return batch, nil
 	}
 	if len(batch) == 1 {
-		return nil, []*message{a.invalidColumn(b, batch[0])}
+		return nil, batch
 	}
 	for _, m := range batch {
 		if !a.spend(&b.budget, len(m.cells)+verifyCallCost) {
@@ -624,22 +628,17 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		if err == nil {
 			valid = append(valid, m)
 		} else {
-			invalid = append(invalid, a.invalidColumn(b, m))
+			invalid = append(invalid, m)
 		}
 	}
 	return valid, invalid
 }
 
-// invalidColumn returns the part of an invalid message with one column that has an invalid cell. If the search budget is
-// too small, the part can have more columns. The cells of a message are ordered by column.
-func (a *assembler) invalidColumn(b *block, m *message) *message {
-	cells := m.cells
+// invalidColumn returns the column of an invalid cell among the cells, which are ordered by column. If the search budget
+// is too small or the block is dropped, it can be the column of a valid cell.
+func (a *assembler) invalidColumn(b *block, cells []das.PartialCell) uint64 {
 	for cells[0].Column != cells[len(cells)-1].Column {
-		column := cells[len(cells)/2].Column
-		if column == cells[0].Column {
-			column = cells[len(cells)-1].Column
-		}
-		half := slices.IndexFunc(cells, func(cell das.PartialCell) bool { return cell.Column == column })
+		half := len(cells) / 2
 		if !a.spend(&b.searchBudget, half+verifyCallCost) || !a.takeSlot(b) {
 			break
 		}
@@ -651,7 +650,7 @@ func (a *assembler) invalidColumn(b *block, m *message) *message {
 			cells = cells[half:]
 		}
 	}
-	return &message{source: m.source, cells: cells}
+	return cells[0].Column
 }
 
 // spend takes the cost off a budget of a block. It returns false if the budget is too small.
@@ -672,7 +671,7 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 	defer a.mu.Unlock()
 	for _, m := range invalid {
 		if !m.source.rejected {
-			rejected = append(rejected, b.reject(m.source, m.cells[0].Column))
+			rejected = append(rejected, b.reject(m.source, m.cells))
 		}
 	}
 	for _, m := range valid {
