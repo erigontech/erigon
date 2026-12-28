@@ -719,6 +719,44 @@ func TestDataColumnSidecarsByRangeBeforeFirstStoredColumn(t *testing.T) {
 	}
 }
 
+func TestDataColumnSidecarsByRangeRefusesMissingBodyBeforeFirstColumn(t *testing.T) {
+	clock, cfg := columnRangeClock(clparams.FuluVersion)
+	first := clock.GetCurrentSlot() - 100
+	state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
+	ctx, server, client, _, db, store := setupDataColumnSidecarHandlerTestWithClock(t, clock, cfg, state)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for slot := first; slot < first+5; slot++ {
+		if slot == first+1 {
+			require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, common.Hash{1}))
+			continue
+		}
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+		block.Block.Slot = slot
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+	}
+	later := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+	later.Block.Slot = first + 5
+	later.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{1})
+	require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, later, true))
+	require.NoError(t, tx.Commit())
+
+	t.Run("empty store", func(t *testing.T) {
+		das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
+		require.Equal(t, clock.GetCurrentSlot()+1, state.GetEarliestAvailableSlot())
+		reply := columnsByRangeReply(t, server, client, cfg, first, 5, []uint64{0})
+		requireColumnResourceUnavailable(t, reply)
+	})
+	t.Run("later stored column", func(t *testing.T) {
+		storeColumnSidecar(t, store, later, 0)
+		das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
+		require.Equal(t, first+5, state.GetEarliestAvailableSlot())
+		reply := columnsByRangeReply(t, server, client, cfg, first, 5, []uint64{0})
+		requireColumnResourceUnavailable(t, reply)
+	})
+}
+
 func TestDataColumnSidecarsByRangeWithEmptyStore(t *testing.T) {
 	clock, cfg := columnRangeClock(clparams.FuluVersion)
 	first := clock.GetCurrentSlot() - 6

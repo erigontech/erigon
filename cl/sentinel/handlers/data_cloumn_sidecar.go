@@ -121,8 +121,8 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		if err != nil || root == (common.Hash{}) {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 		}
-		hasBlobs, err := c.blockHasBlobs(requestCtx, tx, slot, root)
-		if err != nil || hasBlobs {
+		hasBlobs, known, err := c.blockHasBlobs(requestCtx, tx, slot, root)
+		if err != nil || !known || hasBlobs {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 		}
 		startSlot = slot + 1
@@ -192,7 +192,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			return err
 		}
 		if missingCustodyColumn && len(columns) == 0 {
-			missingCustodyColumn, err = c.blockHasBlobs(ctx, tx, slot, blockRoot)
+			missingCustodyColumn, _, err = c.blockHasBlobs(ctx, tx, slot, blockRoot)
 			if err != nil {
 				return err
 			}
@@ -233,17 +233,17 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 	return nil
 }
 
-func (c *ConsensusHandlers) blockHasBlobs(ctx context.Context, tx kv.Tx, slot uint64, blockRoot common.Hash) (bool, error) {
+func (c *ConsensusHandlers) blockHasBlobs(ctx context.Context, tx kv.Tx, slot uint64, blockRoot common.Hash) (hasBlobs, known bool, err error) {
 	saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
 	if err != nil || len(saved) > 0 {
-		return len(saved) > 0, err
+		return len(saved) > 0, err == nil, err
 	}
 	block, err := c.beaconDB.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
 	if err != nil || block == nil {
-		return false, err
+		return false, false, err
 	}
 	commitments, err := das.BlobCommitmentsForColumns(tx, blockRoot, block)
-	return commitments != nil, err
+	return commitments != nil, err == nil, err
 }
 
 func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) error {
