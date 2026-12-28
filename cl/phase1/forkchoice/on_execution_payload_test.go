@@ -965,6 +965,7 @@ func TestInvalidRetryDropsGossipEnvelope(t *testing.T) {
 		Return(execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0x99}})
 	f.engine = engine
 
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, true, true), ErrEIP7594ColumnDataNotAvailable)
 	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
 	_, ok = f.GetGossipEnvelope(root)
 	require.True(t, ok, "missing columns do not make the envelope invalid")
