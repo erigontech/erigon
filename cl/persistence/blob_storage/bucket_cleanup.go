@@ -76,9 +76,7 @@ func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColu
 		defer retry.Stop()
 		for ctx.Err() == nil {
 			// A scan on startup also resumes a partial deletion after a restart.
-			for _, store := range stores {
-				store.cleanRetiredBuckets(ctx)
-			}
+			cleanRetiredBuckets(ctx, stores...)
 			select {
 			case <-ctx.Done():
 				return
@@ -105,9 +103,14 @@ func (b *bucketStore) retireBucket(name string) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // another prune already detached it
 		}
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || isWindowsDiskFull(err) {
 			// A rename can need space on a full disk where a deletion does not.
-			return b.fs.RemoveAll(name)
+			log.Warn("[blob_storage] Disk full, removing bucket in place", "store", b.kind, "bucket", name, "err", err)
+			if err := b.fs.RemoveAll(name); err != nil {
+				return err
+			}
+			bucketLastSuccess.WithLabelValues(b.kind).Set(float64(time.Now().Unix()))
+			return nil
 		}
 		return err
 	}
@@ -149,13 +152,43 @@ func (b *bucketStore) freeRetiredName(name string) (string, error) {
 	}
 }
 
-// retiredBuckets lists the retired directories and resets the pending gauge to their number.
-func (b *bucketStore) retiredBuckets() ([]string, error) {
+func cleanRetiredBuckets(ctx context.Context, stores ...*bucketStore) {
+	// Restore both pending counts before a large backlog can delay the other store.
+	pending := make([][]string, len(stores))
+	for i, store := range stores {
+		if ctx.Err() != nil {
+			return
+		}
+		pending[i] = store.retiredBuckets()
+	}
+	for i, store := range stores {
+		for _, bucket := range pending[i] {
+			if ctx.Err() != nil {
+				return
+			}
+			store.cleanRetiredBucket(ctx, bucket)
+		}
+	}
+}
+
+func (b *bucketStore) recoverCleanup(name string) {
+	if r := recover(); r != nil {
+		bucketCleanupErrors.Inc()
+		log.Error("[blob_storage] Panic during retired bucket cleanup", "store", b.kind, "path", name, "err", r, "stack", dbg.Stack())
+	}
+}
+
+func (b *bucketStore) retiredBuckets() []string {
+	defer b.recoverCleanup(".")
 	b.pendingMu.Lock()
 	defer b.pendingMu.Unlock()
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, os.ErrNotExist) {
+			bucketCleanupErrors.Inc()
+			log.Warn("[blob_storage] Cannot scan retired buckets", "store", b.kind, "err", err)
+		}
+		return nil
 	}
 	var names []string
 	for _, entry := range entries {
@@ -164,46 +197,27 @@ func (b *bucketStore) retiredBuckets() ([]string, error) {
 		}
 	}
 	bucketsPending.WithLabelValues(b.kind).Set(float64(len(names)))
-	return names, nil
+	return names
 }
 
-func (b *bucketStore) cleanRetiredBuckets(ctx context.Context) {
-	defer func() {
-		if r := recover(); r != nil {
-			bucketCleanupErrors.Inc()
-			log.Error("[blob_storage] Panic deleting retired buckets", "store", b.kind, "err", r, "stack", dbg.Stack())
-		}
-	}()
-	buckets, err := b.retiredBuckets()
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			bucketCleanupErrors.Inc()
-			log.Warn("[blob_storage] Cannot scan retired buckets", "store", b.kind, "err", err)
-		}
+func (b *bucketStore) cleanRetiredBucket(ctx context.Context, bucket string) {
+	defer b.recoverCleanup(bucket)
+	start := time.Now()
+	err := b.deleteRetiredBucket(ctx, bucket)
+	if ctx.Err() != nil {
 		return
 	}
-	for _, bucket := range buckets {
-		start := time.Now()
-		err = b.deleteRetiredBucket(ctx, bucket)
-		if ctx.Err() != nil {
-			return
-		}
-		bucketDeleteTime.ObserveDuration(start)
-		if err != nil {
-			bucketCleanupErrors.Inc()
-			log.Warn("[blob_storage] Will retry retired bucket cleanup", "store", b.kind, "bucket", bucket, "err", err)
-			continue
-		}
-		bucketsPending.WithLabelValues(b.kind).Dec()
-		bucketLastSuccess.WithLabelValues(b.kind).Set(float64(time.Now().Unix()))
+	bucketDeleteTime.ObserveDuration(start)
+	if err != nil {
+		bucketCleanupErrors.Inc()
+		log.Warn("[blob_storage] Will retry retired bucket cleanup", "store", b.kind, "bucket", bucket, "err", err)
+		return
 	}
+	bucketsPending.WithLabelValues(b.kind).Dec()
+	bucketLastSuccess.WithLabelValues(b.kind).Set(float64(time.Now().Unix()))
 }
 
-// Keep the directory open after a failed batch to get past persistent errors.
-// Otherwise reopen after each full batch, since unlink can reorder entries.
 func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error {
-	const batch = 256
-	var firstErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -215,50 +229,58 @@ func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error
 		if err != nil {
 			return err
 		}
-		for {
-			start := time.Now()
-			files, readErr := f.(fs.ReadDirFile).ReadDir(batch)
-			for _, file := range files {
-				if err := ctx.Err(); err != nil {
-					f.Close()
-					return err
-				}
-				child := path.Join(dir, file.Name())
-				if file.IsDir() {
-					childStart := time.Now()
-					err = b.deleteRetiredBucket(ctx, child)
-					start = start.Add(time.Since(childStart)) // it made its own pauses
-				} else {
-					err = b.fs.Remove(child)
-					if err == nil {
-						bucketFilesDeleted.Inc()
-					}
-				}
-				if err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-					firstErr = err
+		reopen, err := b.unlinkEntries(ctx, dir, f)
+		if err != nil {
+			return err
+		}
+		if !reopen {
+			return b.fs.Remove(dir)
+		}
+	}
+}
+
+// Keep the directory open after a failed batch to get past persistent errors.
+// Otherwise reopen after each full batch, since unlink can reorder entries.
+func (b *bucketStore) unlinkEntries(ctx context.Context, dir string, f fs.File) (reopen bool, err error) {
+	defer f.Close()
+	const batch = 256
+	var firstErr error
+	for {
+		start := time.Now()
+		files, readErr := f.(fs.ReadDirFile).ReadDir(batch)
+		for _, file := range files {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			child := path.Join(dir, file.Name())
+			if file.IsDir() {
+				childStart := time.Now()
+				err = b.deleteRetiredBucket(ctx, child)
+				start = start.Add(time.Since(childStart)) // it made its own pauses
+			} else {
+				err = b.fs.Remove(child)
+				if err == nil {
+					bucketFilesDeleted.Inc()
 				}
 			}
-			if readErr != nil || len(files) == 0 {
-				f.Close()
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					return readErr
-				}
-				if firstErr != nil {
-					return firstErr
-				}
-				return b.fs.Remove(dir)
-			}
-			// Aim for a quarter of wall time spent unlinking, including on slow disks.
-			if len(files) == batch {
-				if err := common.Sleep(ctx, max(time.Millisecond, 3*time.Since(start))); err != nil {
-					f.Close()
-					return err
-				}
-				if firstErr == nil {
-					break
-				}
+			if err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
 			}
 		}
-		f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, readErr
+		}
+		if readErr != nil || len(files) == 0 {
+			return false, firstErr
+		}
+		// Aim for a quarter of wall time spent unlinking, including on slow disks.
+		if len(files) == batch {
+			if err := common.Sleep(ctx, max(time.Millisecond, 3*time.Since(start))); err != nil {
+				return false, err
+			}
+			if firstErr == nil {
+				return true, nil
+			}
+		}
 	}
 }

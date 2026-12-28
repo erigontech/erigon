@@ -118,10 +118,13 @@ func TestBucketCleanupDoesNotFollowSymlinks(t *testing.T) {
 		require.NoError(t, os.Symlink(filepath.Join(root, "2"), filepath.Join(root, name)))
 	}
 	store := newBucketStore(t, fs)
-	makeBuckets(t, fs, "3")
+	require.NoError(t, os.Symlink("missing", filepath.Join(root, ".pruning-4")))
+	makeBuckets(t, fs, "3", "4")
+	require.NoError(t, store.retireBucket("4"))
+	require.DirExists(t, filepath.Join(root, ".pruning-4-1"))
 	require.NoError(t, store.retireBucket("3"))
-	store.cleanRetiredBuckets(t.Context())
-	require.Equal(t, []string{".pruning-3", "2"}, rootEntryNames(t, fs))
+	cleanRetiredBuckets(t.Context(), store)
+	require.Equal(t, []string{".pruning-3", ".pruning-4", "2"}, rootEntryNames(t, fs))
 	_, err := fs.Stat("2/live")
 	require.NoError(t, err)
 }
@@ -135,11 +138,13 @@ func TestBucketCleanupRetiresRecreatedBucket(t *testing.T) {
 		require.NoError(t, afero.WriteFile(fs, name, nil, 0o600))
 	}
 	store := newBucketStore(t, fs)
+	store.kind = "recreated-test"
 	store.wakeCleanup = make(chan struct{}, 1)
 
 	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
 	require.Equal(t, []string{".pruning-1", ".pruning-1-1", ".pruning-1-2"}, rootEntryNames(t, fs))
-	store.cleanRetiredBuckets(t.Context())
+	cleanRetiredBuckets(t.Context(), store)
+	require.Equal(t, uint64(1), bucketsPending.WithLabelValues(store.kind).GetValueUint64())
 	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
 }
 
@@ -168,11 +173,16 @@ func TestFullDiskDeletesBucketInPlace(t *testing.T) {
 			fs := newRenameFailingFs(removals, &os.LinkError{Op: "rename", Err: full})
 			makeBuckets(t, fs, "1/packs", "2")
 			store := newBucketStore(t, fs)
+			store.kind = "fallback-test"
+			last := bucketLastSuccess.WithLabelValues(store.kind)
+			last.Set(0)
 			store.wakeCleanup = make(chan struct{}, 1)
 			require.ErrorIs(t, store.pruneBetween(0, 2*subdivisionSlot), syscall.EIO)
 			require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
+			require.Zero(t, last.GetValueUint64())
 			delete(removals.failOn, "1")
 			require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+			require.Positive(t, last.GetValueUint64())
 			require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
 		})
 	}
@@ -197,12 +207,12 @@ func TestPendingBucketsIncludeRetirementsDuringADeletion(t *testing.T) {
 	})
 }
 
-type afterRootListingFS struct {
+type pendingLockFS struct {
 	afero.Fs
 	hook func()
 }
 
-func (fs *afterRootListingFS) Open(name string) (afero.File, error) {
+func (fs *pendingLockFS) Open(name string) (afero.File, error) {
 	f, err := fs.Fs.Open(name)
 	if err != nil || name != "." || fs.hook == nil {
 		return f, err
@@ -221,50 +231,70 @@ func (f *afterListingFile) Readdir(n int) ([]os.FileInfo, error) {
 	return infos, err
 }
 
-func TestPendingBucketsIncludeARetirementDuringTheListing(t *testing.T) {
-	fs := &afterRootListingFS{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+func (fs *pendingLockFS) Rename(oldName, newName string) error {
+	fs.hook()
+	return fs.Fs.Rename(oldName, newName)
+}
+
+func TestPendingBucketsSerializeListingAndRename(t *testing.T) {
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs()}
 	makeBuckets(t, fs, "1")
 	store := newBucketStore(t, fs)
 	store.kind = "listing-test"
-	store.wakeCleanup = make(chan struct{}, 1)
-	retired := make(chan error, 1)
+	calls := 0
 	fs.hook = func() {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			retired <- store.retireBucket("1")
-		}()
-		// The retirement either finishes here or has to wait for the listing.
-		select {
-		case <-done:
-		case <-time.After(50 * time.Millisecond):
+		calls++
+		if store.pendingMu.TryLock() {
+			store.pendingMu.Unlock()
+			t.Error("listing and rename must both hold pendingMu")
 		}
 	}
-	store.cleanRetiredBuckets(t.Context())
-	require.NoError(t, <-retired)
-	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs.Fs))
+	cleanRetiredBuckets(t.Context(), store)
+	require.NoError(t, store.retireBucket("1"))
+	require.Equal(t, 2, calls)
 	require.Equal(t, uint64(1), bucketsPending.WithLabelValues(store.kind).GetValueUint64())
 }
 
+func TestPendingBucketsCountColumnsBeforeBlobDeletion(t *testing.T) {
+	blobFS := slowUnlinkFS{afero.NewMemMapFs()}
+	columnFS := afero.NewMemMapFs()
+	makeBuckets(t, blobFS, ".pruning-1")
+	makeBuckets(t, columnFS, ".pruning-2")
+	blobs := NewBlobStore(setupTestDB(t), blobFS)
+	columns := NewDataColumnStore(columnFS, &clparams.MainnetBeaconConfig, nil)
+	pending := bucketsPending.WithLabelValues("column")
+	pending.Set(0)
+	synctest.Test(t, func(t *testing.T) {
+		stop := StartBucketCleanup(t.Context(), blobs, columns, nil)
+		defer stop()
+		synctest.Wait()
+		require.Equal(t, uint64(1), pending.GetValueUint64())
+	})
+}
+
 type panicOnceUnlinkFS struct {
-	afero.Fs
+	*openHandleFs
 	panicked bool
 }
 
 func (fs *panicOnceUnlinkFS) Remove(name string) error {
-	if !fs.panicked {
+	if !fs.panicked && name == ".pruning-1/packs/bad" {
 		fs.panicked = true
 		panic("broken directory")
 	}
-	return fs.Fs.Remove(name)
+	return fs.openHandleFs.Remove(name)
 }
 
 func TestBucketCleanupSurvivesAPanic(t *testing.T) {
-	fs := &panicOnceUnlinkFS{Fs: afero.NewMemMapFs()}
-	makeBuckets(t, fs, ".pruning-1")
+	fs := &panicOnceUnlinkFS{openHandleFs: newOpenHandleFs(afero.NewMemMapFs())}
+	makeBuckets(t, fs, ".pruning-1/packs", ".pruning-2")
+	require.NoError(t, afero.WriteFile(fs, ".pruning-1/packs/bad", nil, 0o600))
 	synctest.Test(t, func(t *testing.T) {
 		stop := StartBucketCleanup(t.Context(), nil, NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil), nil)
 		defer stop()
+		synctest.Wait()
+		require.Empty(t, fs.openHandles(), "both parent and nested directory handles must close")
+		require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.Empty(t, rootEntryNames(t, fs))
@@ -325,7 +355,7 @@ func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
 		require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+strconv.Itoa(i), nil, 0o600))
 	}
 	b := newBucketStore(t, fs)
-	b.cleanRetiredBuckets(t.Context())
+	cleanRetiredBuckets(t.Context(), b)
 	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs))
 	require.Equal(t, []string{"bad"}, rootEntryNames(t, afero.NewBasePathFs(fs, ".pruning-1")))
 }

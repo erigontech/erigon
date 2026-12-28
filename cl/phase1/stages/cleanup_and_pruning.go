@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
+	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -118,19 +119,19 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
 	// stage does not retain data forever.
 	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
-	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil && ctx.Err() == nil {
-		logger.Warn("failed to prune blob sidecars", "err", err)
-	}
-	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if ctx.Err() == nil && cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
-		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
-			logger.Warn("failed to retire blob snapshots", "err", err)
+	// Storage and snapshot retirement can be canceled before this worker.
+	warn := func(msg string, err error) {
+		if err != nil && ctx.Err() == nil && !commonerrors.IsOnlyCanceled(err) {
+			logger.Warn(msg, "err", err)
 		}
 	}
-	if ctx.Err() != nil {
-		return
+	warn("failed to prune blob sidecars", pruneBlobSidecars(ctx, logger, cfg, blobFloor))
+	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
+	if ctx.Err() == nil && cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+		warn("failed to retire blob snapshots", cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor))
 	}
-	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil && ctx.Err() == nil {
-		logger.Warn("failed to prune data column sidecars", "err", err)
+	if ctx.Err() == nil {
+		columnFloor := cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)
+		warn("failed to prune data column sidecars", cfg.peerDas.PruneBelow(columnFloor))
 	}
 }

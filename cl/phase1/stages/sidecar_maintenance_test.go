@@ -19,6 +19,8 @@ package stages
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -165,7 +167,7 @@ func TestSidecarMaintenanceStopWaitsForThePrune(t *testing.T) {
 		// The column prune has no expected call: it must not start after the stop.
 		cfg, _, logs, stop := startTestMaintenance(t, func(uint64) error {
 			time.Sleep(4 * time.Second)
-			return context.Canceled
+			return os.ErrClosed
 		})
 		cfg.sidecarWake <- struct{}{}
 		synctest.Wait()
@@ -181,12 +183,30 @@ func TestSidecarMaintenanceStopDuringTheColumnPruneDoesNotWarn(t *testing.T) {
 		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error { return nil })
 		peerDas.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(func(uint64) error {
 			time.Sleep(4 * time.Second)
-			return context.Canceled
+			return os.ErrClosed
 		})
 		cfg.sidecarWake <- struct{}{}
 		synctest.Wait()
 		stop()
 		require.Empty(t, logs.String())
+	})
+}
+
+func TestSidecarMaintenanceStorageCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error {
+			return fmt.Errorf("storage stopped: %w", context.Canceled)
+		})
+		defer stop()
+		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(context.Canceled)
+		cfg.sidecarWake <- struct{}{}
+		synctest.Wait()
+		require.Empty(t, logs.String())
+
+		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(errors.Join(context.Canceled, os.ErrPermission))
+		cfg.sidecarWake <- struct{}{}
+		synctest.Wait()
+		require.Contains(t, logs.String(), "failed to prune data column sidecars")
 	})
 }
 

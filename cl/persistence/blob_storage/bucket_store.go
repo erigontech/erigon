@@ -318,15 +318,14 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
 	}
-	effectiveFloor := b.pruneFloor.Load()
-	// Publish the floor before any rename can make a bucket unavailable. Repeat it when it did not
-	// move, since the caller may have gone back to a lower one while a failed removal left a bucket.
+	cutoff := b.pruneFloor.Load() / subdivisionSlot
+	// A retry can still remove whole buckets up to the old boundary after a
+	// clock rollback. Inside the retained bucket only the current cutoff applies.
 	if b.onPrune != nil {
-		b.onPrune(effectiveFloor)
+		b.onPrune(max(slot, cutoff*subdivisionSlot))
 	}
 	b.pruneMutex.Unlock()
 
-	cutoff := effectiveFloor / subdivisionSlot
 	if cutoff == 0 {
 		return nil
 	}

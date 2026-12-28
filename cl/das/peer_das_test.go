@@ -570,7 +570,6 @@ func TestPeerDasPruneBelowDoesNotAdvertiseColumnsPrunedUnderAShorterWindow(t *te
 
 func TestPeerDasStoppedColumnScanDoesNotWarn(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	initTestBeaconConfig(&cfg)
 	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
 	columnStorage.EXPECT().PruneBelow(gomock.Any()).Return(nil)
 	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, context.Canceled).Times(2)
@@ -604,6 +603,21 @@ func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
 	write(15_000)
 	require.NoError(t, d.PruneBelow(5_000))
 	require.Equal(t, uint64(15_000), state.GetEarliestAvailableSlot())
+
+	// After a clock rollback the retained column is readable again. Check both
+	// floors during the next prune, before the exact scan can correct them.
+	var advertised, local uint64
+	stop := blob_storage.StartBucketCleanup(t.Context(), nil, store, func(slot uint64) {
+		state.AdvancePruneFloor(slot)
+		advertised, local = state.GetEarliestAvailableSlot(), state.GetLocalReadFloor()
+	})
+	defer stop()
+	require.NoError(t, d.PruneBelow(15_008))
+	require.NoError(t, d.PruneBelow(14_976))
+	require.Equal(t, uint64(15_000), state.GetLocalReadFloor())
+	require.NoError(t, d.PruneBelow(14_976))
+	require.Equal(t, uint64(15_000), advertised)
+	require.Equal(t, advertised, local)
 }
 
 func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
