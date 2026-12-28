@@ -49,6 +49,13 @@ func (r failFirstHeaderReader) HeaderByNumber(ctx context.Context, tx kv.Getter,
 	return r.FullBlockReader.HeaderByNumber(ctx, tx, number)
 }
 
+func (r failFirstHeaderReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
+	if number == 1 {
+		return common.Hash{}, false, errHeaderRead
+	}
+	return r.FullBlockReader.CanonicalHash(ctx, tx, number)
+}
+
 func TestNestedBlockHashReadErrorFailsCall(t *testing.T) {
 	outer, inner := common.HexToAddress("0xc0de"), common.HexToAddress("0xc0df")
 	innerCode := hexutil.Bytes{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)}

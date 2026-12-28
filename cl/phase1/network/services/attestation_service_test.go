@@ -999,12 +999,53 @@ func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommi
 	t.Require().ErrorIs(err, ErrBlockNotSeen)
 }
 
-func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejected() {
+func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideTheSlotWindow() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	t.currentSlotCall.Times(0)
+	t.latestSlot = slot - 1
 	data := t.targetShufflingAttestationData(slot, epoch)
 	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
 
 	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+type forkChoiceWithFailedMark struct {
+	*mock_services.ForkChoiceStorageMock
+	failed bool
+}
+
+func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed }
+
+func (f *forkChoiceWithFailedMark) HighestSeen() uint64 {
+	f.failed = true
+	return f.ForkChoiceStorageMock.HighestSeen()
+}
+
+func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMarkIsNotRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, true}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorContains(err, "target block ancestor is unknown")
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheHeadReadIsRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, false}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: &solid.SingleAttestation{Data: data},
 	})
 	t.Require().ErrorContains(err, "failed validation")

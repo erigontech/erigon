@@ -93,6 +93,21 @@ func caplinRetentionRow(t *testing.T, beaconCfg *clparams.BeaconChainConfig, arg
 	return row
 }
 
+func TestCaplinBlobArchiveStartMustLeaveRoomForOneSegment(t *testing.T) {
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	for _, slot := range []string{"18446744073709540000", "18446744073709540001", "18446744073709551615"} {
+		t.Run(slot, func(t *testing.T) {
+			row := caplinRetentionRow(t, beaconCfg, []string{"--caplin.snapgen", "--caplin.blobs-archive-from-slot=" + slot})
+			if slot == "18446744073709540000" {
+				require.Contains(t, row, " from="+slot+" ")
+				return
+			}
+			require.Contains(t, row, "Fatal: ")
+			require.Contains(t, row, "--caplin.blobs-archive-from-slot")
+		})
+	}
+}
+
 func TestCaplinRetentionFlagReaders(t *testing.T) {
 	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	if args, ok := os.LookupEnv(caplinFlagsEnv); ok {

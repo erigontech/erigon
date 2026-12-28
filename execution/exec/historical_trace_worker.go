@@ -156,9 +156,10 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 		if txTask.BlockNumber() == 0 {
 			// Genesis block
 			var genesisTs *state.TransactionState
-			_, genesisTs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis)
+			head, _ := genesiswrite.GenesisWithoutStateToBlock(rw.execArgs.Genesis)
+			genesisTs, _, err = genesiswrite.GenesisState(rw.execArgs.Genesis, head)
 			if err != nil {
-				panic(fmt.Errorf("GenesisToBlock: %w", err))
+				panic(fmt.Errorf("GenesisState: %w", err))
 			}
 			// The genesis task runs on its own state, which owns its close; the
 			// per-run pooled state acquired above is released unused.
