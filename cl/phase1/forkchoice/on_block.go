@@ -617,6 +617,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if updateValidatorsCustody {
 		f.peerDas.UpdateValidatorsCustody(custodyRequirement)
 	}
+	if isGloas && f.peerDas != nil && !f.syncedDataManager.Syncing() {
+		f.peerDas.SyncColumnDataBeforeEnvelope(block, blockRoot)
+	}
 
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool
