@@ -1029,8 +1029,8 @@ func TestAttestationTargetEpoch(t *testing.T) {
 			{name: "unknown block, target matches clock but not slot", target: mockEpoch + 1},
 			{name: "known block, target too old", target: mockEpoch - 1, known: true, reject: true},
 			{name: "API unknown block, matching target", target: mockEpoch, immediate: true},
-			// The pool API waits for the block on ErrBlockNotSeen, but no block can fix a wrong target.
 			{name: "API unknown block, wrong target", target: mockEpoch + 1, immediate: true, reject: true},
+			{name: "API known block, wrong target", target: mockEpoch + 1, known: true, immediate: true, reject: true},
 		} {
 			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
 				fc := &mock_services.ForkChoiceStorageMock{HeadLacksTargetShuffling: true}
@@ -1084,13 +1084,13 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 		HighestSeenVal:           beyondHorizon,
 		HeadLacksTargetShuffling: true,
 	}
-	process := func(t *testing.T, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool) error {
+	processWith := func(t *testing.T, sd synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool, index uint64) error {
 		t.Helper()
 		svc := NewAttestationService(cancelledContext(t), fc, nil, clockAtSlot(&cfg, now, 0), sd, &cfg,
 			aggregateTestNetworkConfig, nil, nil, false).(*attestationService)
 		data := *attData
 		data.Slot = slot
-		data.CommitteeIndex = 0
+		data.CommitteeIndex = index
 		data.Target.Epoch = slot/cfg.SlotsPerEpoch + 1
 		if seen {
 			require.True(t, svc.validatorVotes.claim(1, data.Target.Epoch))
@@ -1100,30 +1100,53 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 		require.Empty(t, svc.awaitingBlock.byRoot)
 		return err
 	}
+	process := func(t *testing.T, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool, index uint64) error {
+		t.Helper()
+		return processWith(t, sd, fc, slot, now, seen, index)
+	}
+	invalidPayload := &mock_services.ForkChoiceStorageMock{
+		HighestSeenVal:         beyondHorizon,
+		InvalidBlocks:          map[common.Hash]struct{}{root: {}},
+		PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusInvalidated},
+	}
 
+	t.Run("without a head state", func(t *testing.T) {
+		noHead := synced_data.NewSyncedDataManager(&cfg, true)
+		for name, fc := range map[string]forkchoice.ForkChoiceStorage{"known block": known, "invalid payload": invalidPayload} {
+			require.EqualError(t, processWith(t, noHead, fc, mockSlot, mockSlot, false, 0), "epoch mismatch", name)
+		}
+	})
 	t.Run("known block beyond head horizon", func(t *testing.T) {
-		require.EqualError(t, process(t, known, beyondHorizon, beyondHorizon, false), "epoch mismatch")
+		require.EqualError(t, process(t, known, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
 	})
 	t.Run("invalid payload without header beyond head horizon", func(t *testing.T) {
-		fc := &mock_services.ForkChoiceStorageMock{
-			HighestSeenVal:         beyondHorizon,
-			InvalidBlocks:          map[common.Hash]struct{}{root: {}},
-			PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusInvalidated},
-		}
-		require.EqualError(t, process(t, fc, beyondHorizon, beyondHorizon, false), "epoch mismatch")
+		require.EqualError(t, process(t, invalidPayload, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
 	})
 	t.Run("block arrives during head read", func(t *testing.T) {
-		late := &lateBlockForkChoice{ForkChoiceStorageMock: known, root: root}
-		fc := &headViewArrivalForkChoice{lateBlockForkChoice: late}
-		require.EqualError(t, process(t, fc, mockSlot, mockSlot, false), "epoch mismatch")
+		for _, slot := range []uint64{mockSlot, beyondHorizon} {
+			late := &lateBlockForkChoice{ForkChoiceStorageMock: known, root: root}
+			fc := &headViewArrivalForkChoice{lateBlockForkChoice: late}
+			require.EqualError(t, process(t, fc, slot, slot, false, 0), "epoch mismatch", "slot %d", slot)
+		}
+	})
+	t.Run("payload invalidated during head read", func(t *testing.T) {
+		fc := &headViewInvalidationForkChoice{root: root, ForkChoiceStorageMock: &mock_services.ForkChoiceStorageMock{
+			InvalidBlocks:          map[common.Hash]struct{}{},
+			PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{},
+		}}
+		require.EqualError(t, process(t, fc, mockSlot, mockSlot, false, 0), "epoch mismatch")
+	})
+	t.Run("unknown block, invalid data index beyond head horizon", func(t *testing.T) {
+		fc := &mock_services.ForkChoiceStorageMock{HighestSeenVal: beyondHorizon}
+		require.EqualError(t, process(t, fc, beyondHorizon, beyondHorizon, false, 1), "committee index must be 0")
 	})
 	t.Run("known block outside slot window", func(t *testing.T) {
-		err := process(t, known, mockSlot, beyondHorizon+1, false)
+		err := process(t, known, mockSlot, beyondHorizon+1, false, 0)
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorContains(t, err, "not in propagation range")
 	})
 	t.Run("known block, vote already seen", func(t *testing.T) {
-		err := process(t, known, mockSlot, mockSlot, true)
+		err := process(t, known, mockSlot, mockSlot, true, 0)
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorIs(t, err, ErrAttestationAlreadySeen)
 	})
@@ -1157,6 +1180,18 @@ func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideThe
 	})
 	t.Require().ErrorContains(err, "failed validation")
 	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+// headViewInvalidationForkChoice records the payload of root as invalid while the service reads the head state.
+type headViewInvalidationForkChoice struct {
+	*mock_services.ForkChoiceStorageMock
+	root common.Hash
+}
+
+func (f *headViewInvalidationForkChoice) HighestSeen() uint64 {
+	f.InvalidBlocks[f.root] = struct{}{}
+	f.PayloadStatusByRootMap[f.root] = execution_client.PayloadStatusInvalidated
+	return f.ForkChoiceStorageMock.HighestSeen()
 }
 
 type forkChoiceWithFailedMark struct {

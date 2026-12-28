@@ -360,8 +360,9 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
+		// A vote with a wrong target never reaches them, so the checks below still give its verdict.
 		currentSlot := s.ethClock.GetCurrentSlot()
-		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
+		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); targetMatches && attEpoch > maxEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
 				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
@@ -385,13 +386,19 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 
 	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
 	// (a client MAY queue attestations for processing once block is retrieved).
+	// The block may have arrived or been recorded invalid while we waited for the head state,
+	// so the wrong target is checked again.
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	if !ok {
 		// [REJECT] The block being voted for passes validation.
 		if s.forkchoiceStore.FailedStateTransition(root) {
 			return fmt.Errorf("block %v failed validation", root)
 		}
-		if !att.ImmediateProcess && targetMatches && !s.forkchoiceStore.IsBlockInvalid(root) {
+		invalid := s.forkchoiceStore.IsBlockInvalid(root)
+		if !targetMatches && invalid {
+			return errors.New("epoch mismatch")
+		}
+		if !att.ImmediateProcess && targetMatches && !invalid {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
 				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
@@ -400,7 +407,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
 	}
-	// The block may have arrived while we waited for the head state.
 	if !targetMatches {
 		return errors.New("epoch mismatch")
 	}
