@@ -276,43 +276,34 @@ func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialC
 	if len(cells) == 0 {
 		return nil
 	}
-	b := a.block(root)
-	if b == nil {
-		return errUnknownBlock
-	}
 	index := cells[0].Column
-	err := a.queueCells(b, from, cells)
+	b, err := a.queueCells(from, root, cells)
 	if errors.Is(err, errInvalidCell) {
 		a.reject(from, &b.blockInfo, index)
 	}
 	return err
 }
 
-// block returns nil if the block has no columns under assembly.
-func (a *assembler) block(root common.Hash) *block {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.blocks[root]
-}
-
-func (a *assembler) queueCells(b *block, from string, cells []das.PartialCell) error {
+// queueCells returns the block unless it is unknown.
+func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) (*block, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if a.blocks[b.root] != b {
-		return errUnknownBlock
+	b, ok := a.blocks[root]
+	if !ok {
+		return nil, errUnknownBlock
 	}
 	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob < 0 || cell.Blob >= b.commitments.Len() }) {
-		return errUnknownBlob
+		return b, errUnknownBlob
 	}
 	s := b.sources[from]
 	if s == nil {
 		s = &source{id: from}
 	}
 	if s.rejected {
-		return errSourceRejected
+		return b, errSourceRejected
 	}
 	if slices.ContainsFunc(cells, b.conflicts) {
 		known := b.sources[from] != nil
@@ -323,10 +314,10 @@ func (a *assembler) queueCells(b *block, from string, cells []das.PartialCell) e
 		if known {
 			b.dropRejected()
 		}
-		return errInvalidCell
+		return b, errInvalidCell
 	}
 	if b.batchLimit() <= 0 {
-		return errBudgetUsed
+		return b, errBudgetUsed
 	}
 
 	copies := 0
@@ -365,9 +356,9 @@ func (a *assembler) queueCells(b *block, from string, cells []das.PartialCell) e
 		}
 	}
 	if full {
-		return errQueueFull
+		return b, errQueueFull
 	}
-	return nil
+	return b, nil
 }
 
 func (b *block) wants(s *source, cell das.PartialCell) bool {
@@ -459,29 +450,30 @@ func (b *block) batchLimit() int {
 // addColumn takes a full column that was validated and stored in another way. It returns errUnknownBlock if the block has
 // no columns under assembly, and ignores a column that is not needed.
 func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) error {
-	b := a.block(root)
+	b, rejected, changed := a.setColumn(root, sidecar)
 	if b == nil {
 		return errUnknownBlock
 	}
-	rejected, changed, err := a.setColumn(b, sidecar)
 	for _, r := range rejected {
 		a.reject(r.source.id, &b.blockInfo, r.column)
 	}
 	if changed {
 		a.progress(&b.blockInfo, sidecar.Index, 0, nil)
 	}
-	return err
+	return nil
 }
 
-func (a *assembler) setColumn(b *block, sidecar *cltypes.DataColumnSidecar) (rejected []rejection, changed bool, err error) {
+// setColumn returns nil if the block is unknown.
+func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) (b *block, rejected []rejection, changed bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.blocks[b.root] != b {
-		return nil, false, errUnknownBlock
+	b, ok := a.blocks[root]
+	if !ok {
+		return nil, nil, false
 	}
 	c, ok := b.columns[sidecar.Index]
 	if !ok || c.missing == 0 || sidecar.Column.Len() != len(c.cells) || sidecar.KzgProofs.Len() != len(c.cells) {
-		return nil, false, nil
+		return b, nil, false
 	}
 	for blob := range c.cells {
 		rejected = append(rejected, b.setVerified(das.PartialCell{Column: sidecar.Index, Blob: blob, Cell: sidecar.Column.Get(blob), Proof: sidecar.KzgProofs.Get(blob)})...)
@@ -490,7 +482,7 @@ func (a *assembler) setColumn(b *block, sidecar *cltypes.DataColumnSidecar) (rej
 	if len(rejected) > 0 {
 		b.dropRejected()
 	}
-	return rejected, true, nil
+	return b, rejected, true
 }
 
 // setVerified stores a verified cell and drops its queued copies. It rejects the sources whose copy differs.

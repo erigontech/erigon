@@ -256,11 +256,10 @@ func (x *exchange) knownBlock(root common.Hash) *exchangedBlock {
 	return x.blocks[root]
 }
 
+func (x *exchange) isRecent(slot uint64) bool { return isRecent(slot, x.config.currentSlot()) }
+
 // isRecent reports whether peers still exchange columns of the slot.
-func (x *exchange) isRecent(slot uint64) bool {
-	current := x.config.currentSlot()
-	return slot+1 >= current && slot <= current+1
-}
+func isRecent(slot, current uint64) bool { return slot+1 >= current && slot <= current+1 }
 
 // onIncomingRPC runs on the pubsub loop.
 func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.PartialMessagesExtension) error {
@@ -283,6 +282,7 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 			x.addFeedback(topic, from, pubsub.PeerFeedbackInvalidMessage)
 			return err
 		}
+		// An unknown block can still be imported. Cells for a wrong slot fail the gossip rules later.
 		if b := x.knownBlock(groupID.BeaconBlockRoot); b == nil || b.slot == groupID.Slot {
 			x.peerState(peers, from).update(available, requests, time.Now())
 			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
@@ -490,10 +490,11 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 
 // refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests.
 func (x *exchange) refresh() {
+	current := x.config.currentSlot()
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for root, b := range x.blocks {
-		if x.isRecent(b.slot) {
+		if isRecent(b.slot, current) {
 			x.markBlock(root, b)
 		}
 	}

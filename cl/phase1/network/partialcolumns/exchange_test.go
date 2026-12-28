@@ -624,6 +624,7 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"trailing bytes":           {groupID: testGroupID, sidecar: append(slices.Clone(cells), 0), invalid: true},
 		"no cells":                 {groupID: testGroupID, sidecar: encodeTestCells(t), invalid: true},
 		"invalid cell":             {groupID: testGroupID, sidecar: encodeTestCells(t, badCell(1, 0)), invalid: true},
+		"all of another slot":      {groupID: groupIDOf(testRoot, testSlot+1), metadata: metadata, sidecar: cells, invalid: true},
 		"slot of another block":    {groupID: groupIDOf(testRoot, testSlot+1), sidecar: cells, invalid: true},
 		"unknown block":            {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: cells[:100]},
 		"invalid block":            {groupID: groupIDOf(invalidRoot, testSlot), sidecar: cells, invalid: true},
@@ -785,29 +786,37 @@ func TestExchangeIgnoresMetadataOfOtherSlot(t *testing.T) {
 	})
 }
 
-func TestExchangeRejectsCellsOfDroppedBlock(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := newTestNetwork(t)
-		a := n.add("a", 1)
-		verify, hold := a.assembler.verify, make(chan struct{})
-		a.assembler.verify = func(cells []das.PartialCell, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
-			<-hold
-			return verify(cells, commitments)
-		}
-		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, badCell(1, 0))))
-		n.slot.Add(2)
-		wait(2 * refreshInterval)
-		for i := range byte(maxBlocks) {
-			root := common.Hash{i + 2}
-			a.imported[root] = testBlock(root, testSlot+2, testBlobs, 1)
-			require.NoError(t, a.addBlock(root))
-		}
-		require.NotContains(t, a.blocks, testRoot)
-		require.Empty(t, a.feedback)
-		close(hold)
-		synctest.Wait()
-		require.Equal(t, []string{"b 1 invalid"}, a.feedback)
-	})
+func TestExchangeGivesFeedbackForDroppedBlock(t *testing.T) {
+	for want, cell := range map[string]das.PartialCell{"b 1 invalid": badCell(1, 0), "b 1 useful": testCell(1, 0)} {
+		t.Run(want, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testFeedbackForDroppedBlock(t, cell, want)
+			})
+		})
+	}
+}
+
+func testFeedbackForDroppedBlock(t *testing.T, cell das.PartialCell, want string) {
+	n := newTestNetwork(t)
+	a := n.add("a", 1)
+	verify, hold := a.assembler.verify, make(chan struct{})
+	a.assembler.verify = func(cells []das.PartialCell, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
+		<-hold
+		return verify(cells, commitments)
+	}
+	require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, cell)))
+	n.slot.Add(2)
+	wait(2 * refreshInterval)
+	for i := range byte(maxBlocks) {
+		root := common.Hash{i + 2}
+		a.imported[root] = testBlock(root, testSlot+2, testBlobs, 1)
+		require.NoError(t, a.addBlock(root))
+	}
+	require.NotContains(t, a.blocks, testRoot)
+	require.Empty(t, a.feedback)
+	close(hold)
+	synctest.Wait()
+	require.Equal(t, []string{want}, a.feedback)
 }
 
 func TestExchangeTracksBlocksOfAssembler(t *testing.T) {
