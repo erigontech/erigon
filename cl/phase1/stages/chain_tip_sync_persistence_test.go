@@ -243,7 +243,8 @@ func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 	f := newAncestorLookupFixtureWithoutParent(t)
 	block := f.parent
 	require.EqualValues(t, 64, block.Block.Slot)
-	f.pinCurrentSlot(&block.Block.Slot)
+	currentSlot := block.Block.Slot + 1_000
+	f.pinCurrentSlot(&currentSlot)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -264,7 +265,8 @@ func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	block := f.parent
-	f.pinCurrentSlot(&block.Block.Slot)
+	currentSlot := block.Block.Slot + 1_000
+	f.pinCurrentSlot(&currentSlot)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	require.NoError(t, f.cfg.forkChoice.DumpBeaconStateOnDisk(f.graph.parentState))
