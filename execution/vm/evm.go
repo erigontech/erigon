@@ -788,8 +788,18 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// the touch never reaches state-clearing — diverging from
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
-	if err := evm.intraBlockState.TouchAccount(addr); err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+	// The touch of an absent account that EIP-161 would remove again is a no-op,
+	// and an account with code is never empty.
+	touch := isPrecompile || code.Len() == 0
+	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
+		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+		}
+	}
+	if touch {
+		if err := evm.intraBlockState.TouchAccount(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+		}
 	}
 
 	switch {
