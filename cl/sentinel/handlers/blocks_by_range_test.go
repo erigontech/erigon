@@ -367,6 +367,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		indexedFrom     uint64
 		headChainSlots  []uint64
 		headBlockSlots  []uint64
+		headParentSlot  uint64
 		headErr         error
 		missingBodies   []uint64
 		start           uint64
@@ -389,6 +390,8 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "the first block after the indexed ones is not held", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
 		{name: "held first block with an unknown parent", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, start: 112, count: 5, want: []uint64{112, 113}},
 		{name: "held blocks with an unknown parent", blockSlots: slots, headChainSlots: []uint64{113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
+		{name: "held blocks with an indexed parent that fork choice does not hold", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 110, start: 111, count: 5, want: []uint64{112, 113}},
+		{name: "held blocks with a parent below the last indexed block", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 103, start: 111, count: 5, wantUnavailable: true},
 		{name: "more held blocks than the response limit", blockSlots: slots, headChainSlots: slotRange(110, 120), headBlockSlots: slotRange(111, 119), start: 111, count: 128, want: slotRange(111, MaxRequestsBlocks)},
 		{name: "indexed block without a body that fork choice holds", blockSlots: slots, headBlockSlots: []uint64{101}, missingBodies: []uint64{101}, start: 101, count: 1, want: []uint64{101}},
 		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
@@ -461,6 +464,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 				}))
 			}
 			forkChoice := mock_services.NewForkChoiceStorageMock(t)
+			forkChoice.HeadVal = roots[tc.headParentSlot]
 			headChainSlots := tc.headChainSlots
 			if headChainSlots == nil {
 				headChainSlots = tc.blockSlots
