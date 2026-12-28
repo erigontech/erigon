@@ -389,7 +389,7 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, epoch*slots, (epoch+1)*slots, epoch-2)
 			if version == clparams.ElectraVersion {
 				vote := head.Body.Attestations.Get(0).Copy()
-				vote.Data.Slot = head.Slot - 1
+				vote.Data.Slot = epoch * slots
 				vote.Data.Target.Epoch = epoch
 				head.Body.Attestations.Append(vote)
 			}

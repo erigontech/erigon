@@ -362,8 +362,9 @@ func epochStr(v uint64) string {
 func TestMissingParticipationRandaoMix(t *testing.T) {
 	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
+	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(h.beaconChainCfg.SlotsPerEpoch))
+		return tx.ClearTable(kv.IntraRandaoMixes)
 	}))
 	for _, test := range []struct {
 		path   string

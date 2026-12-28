@@ -201,7 +201,7 @@ func TestHistoricalProposerDutiesMissedEpochTableGapRepairPending(t *testing.T) 
 func TestHistoricalProposerDutiesMissedEpochWithoutActiveIndices(t *testing.T) {
 	h, db, _, _ := missedEpochSetupWithReplay(t, 160, false)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(3*h.beaconChainCfg.SlotsPerEpoch))
+		return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(2*h.beaconChainCfg.SlotsPerEpoch))
 	}))
 	for _, version := range []string{"v1", "v2"} {
 		status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
