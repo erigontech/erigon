@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -1480,6 +1481,39 @@ func TestAccountRange(t *testing.T) {
 			require.ErrorContains(t, err, "invalid byte value", "element %v", b)
 		}
 	})
+}
+
+func TestAccountRangeNextIsTheStartOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newDebugApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	type accountPage struct {
+		Accounts map[common.Address]any
+		Next     string
+	}
+	readPage := func(start string, maxResults int) accountPage {
+		result, err := api.AccountRange(m.Ctx, latest, start, maxResults, true, true, nil)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var page accountPage
+		require.NoError(t, json.Unmarshal(encoded, &page))
+		return page
+	}
+
+	all := readPage("0x00", 0)
+	require.Empty(t, all.Next)
+	require.Greater(t, len(all.Accounts), 2)
+
+	paged := map[common.Address]any{}
+	for start := "0x00"; start != ""; {
+		page := readPage(start, 2)
+		require.NotEmpty(t, page.Accounts)
+		maps.Copy(paged, page.Accounts)
+		start = page.Next
+	}
+	require.Equal(t, all.Accounts, paged)
 }
 
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {
