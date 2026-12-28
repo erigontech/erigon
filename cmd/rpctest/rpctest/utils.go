@@ -410,7 +410,7 @@ func requestAndCompareErigon(requestA, requestB string, methodNameA, methodNameB
 					oeRespFile, _ := os.Create("oe-response.json")         //nolint:errcheck
 					oeRespFile.Write(resg.Response)                        //nolint:errcheck
 					oeRespFile.Close()                                     //nolint:errcheck
-					return fmt.Errorf("different results for methods %s, %s, errCtx %s: %w\nRequest in file request.json, Erigon response in file erigon-response.json, Geth/OE response in file oe-response.json", methodNameA, methodNameB, errCtx, err)
+					return fmt.Errorf("different results for methods %s, %s, errCtx %s: %w\nRequest in file request.json, %s response in file erigon-response.json, %s response in file oe-response.json", methodNameA, methodNameB, errCtx, err, methodNameA, methodNameB)
 				}
 			}
 		} else {

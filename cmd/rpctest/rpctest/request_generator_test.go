@@ -704,3 +704,31 @@ func TestRequestAndCompareSecondRequestError(t *testing.T) {
 		require.EqualError(t, errors.Unwrap(err), "status 503 Service Unavailable")
 	})
 }
+
+func TestRequestAndCompareErigonMismatchNamesMethods(t *testing.T) {
+	oldRoutes := routes
+	t.Cleanup(func() { routes = oldRoutes })
+	t.Chdir(t.TempDir())
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Method == "overlay_getLogs" {
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[1]}`)
+			return
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+	}))
+	defer server.Close()
+	setRoutes(server.URL, server.URL)
+
+	reqGen := &RequestGenerator{}
+	logs := reqGen.getLogs(1, 2, common.Address{})
+	overlay := reqGen.getOverlayLogs(1, 2, common.Address{})
+	err := requestAndCompareErigon(logs, overlay, "eth_getLogs", "overlay_getLogs", "", reqGen, true, nil, nil, nil, false)
+	require.ErrorContains(t, err, "eth_getLogs response in file erigon-response.json, overlay_getLogs response in file oe-response.json")
+	require.NotContains(t, err.Error(), "Geth/OE")
+}
