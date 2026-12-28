@@ -103,6 +103,37 @@ func TestNextReportsPackedLiteral(t *testing.T) {
 	require.Equal(t, word, []byte(d._mmapHandle[literalOffset:literalOffset+literalLength]))
 }
 
+func TestNextLiteralGaps(t *testing.T) {
+	var corpus []testWord
+	var literal byte
+	for _, n := range []int{0, 1, 16, 17, 40} {
+		var word []byte
+		for range n {
+			word = append(word, literal)
+			literal++
+			word = append(word, "abcdefgh"...)
+		}
+		corpus = append(corpus, testWord{data: append(word, literal), compressed: true})
+		literal++
+	}
+	d, err := NewDecompressor(compressCorpus(t, corpus, 1))
+	require.NoError(t, err)
+	defer d.Close()
+	require.Equal(t, 1, d.DictWords())
+
+	g, s := d.MakeGetter(), d.MakeGetter()
+	buf := make([]byte, 1, 512)
+	buf[0] = 0xff
+	for _, w := range corpus {
+		got, end := g.Next(buf)
+		require.Equal(t, append([]byte{0xff}, w.data...), got)
+		off, size := s.Skip()
+		require.Equal(t, off, end)
+		require.Len(t, w.data, size)
+	}
+	require.False(t, g.HasNext())
+}
+
 func TestDecompressSkip(t *testing.T) {
 	loremStrings := append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
 	d := prepareLoremDict(t)
