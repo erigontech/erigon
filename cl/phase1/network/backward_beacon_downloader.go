@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
@@ -612,7 +613,9 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 		return
 	}
 	blocks, peerId, err := b.requestBlocksByRange(ctx, start, count)
-	if err != nil {
+	var peerErr *httpreqresp.PeerResponseError
+	rangeUnavailable := errors.As(err, &peerErr) && peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
+	if err != nil && !rangeUnavailable {
 		b.banPeerOnError(peerId, err, start, count)
 		requestSent.Store(false)
 		return
