@@ -1041,7 +1041,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	if len(contract.Code) == 0 {
-		ret, gasRemaining, gasUsed, err = evm.depositCode(address, depth, snapshot, gas.State, nil, gasRemaining, gasUsed, nil)
+		evm.depositCode(address, depth, snapshot, gas.State, &ret, &gasRemaining, &gasUsed, &err)
 		return ret, address, gasRemaining, gasUsed, err
 	}
 	entered = true
@@ -1055,51 +1055,53 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 }
 
 // depositCode stores the code a constructor returned and charges for it, or reverts the creation when it failed.
-func (evm *EVM) depositCode(address accounts.Address, depth, snapshot int, gasState uint64, ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+// It updates the caller's results in place, so a hook that panics leaves the exit trace with the error.
+func (evm *EVM) depositCode(address accounts.Address, depth, snapshot int, gasState uint64, ret *[]byte, gasRemaining *mdgas.MdGas, gasUsed *mdgas.MdGasUsage, err *error) {
 	tracer := evm.Config().Tracer
 	// EIP-170: Contract code size limit
-	if err == nil {
-		err = CheckMaxCodeSize(len(ret), evm.chainRules)
+	if *err == nil {
+		*err = CheckMaxCodeSize(len(*ret), evm.chainRules)
 	}
 	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if err == nil && evm.chainRules.IsLondon && len(ret) >= 1 && ret[0] == 0xEF {
-		err = ErrInvalidCode
+	if *err == nil && evm.chainRules.IsLondon && len(*ret) >= 1 && (*ret)[0] == 0xEF {
+		*err = ErrInvalidCode
 	}
 	// If the contract creation ran successfully and no errors were returned,
 	// calculate the gas required to store the code. If the code could not
 	// be stored due to not enough gas, set an error when we're in Homestead and let it be handled
 	// by the error checking condition below.
-	if err == nil {
+	if *err == nil {
 		// EIP-8037: GAS_CODE_DEPOSIT = cpsb/byte (state) + 6*ceil(len/32) (execution)
 		// Pre-Amsterdam: GAS_CODE_DEPOSIT = 200/byte (execution only)
 		var executionGas uint64
 		if evm.chainRules.IsAmsterdam {
-			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
+			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(*ret)))
 		} else {
-			executionGas = uint64(len(ret)) * params.CreateDataGas
+			executionGas = uint64(len(*ret)) * params.CreateDataGas
 		}
 		var gasOK bool
-		gasRemaining, _, gasOK = useMdGas(gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+		*gasRemaining, _, gasOK = useMdGas(*gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
 
 		var stateGas uint64
 		var depositStateSpill uint64
 		if gasOK && evm.chainRules.IsAmsterdam {
-			stateGas = uint64(len(ret)) * params.CostPerStateByte
+			stateGas = uint64(len(*ret)) * params.CostPerStateByte
 			if evm.FrameContext != nil {
-				old := gasRemaining
+				old := *gasRemaining
 				gasOK = evm.FrameContext.ChargeStateGas(stateGas)
 				gasRemaining.State = evm.FrameContext.StateGasLeft()
 				if gasOK && tracer.HasGasChangeHook() {
-					tracer.EmitGasChange(old, gasRemaining, tracing.GasChangeCallCodeStorage)
+					tracer.EmitGasChange(old, *gasRemaining, tracing.GasChangeCallCodeStorage)
 				}
 			} else {
-				gasRemaining, depositStateSpill, gasOK = useMdGas(gasRemaining, stateGas, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+				*gasRemaining, depositStateSpill, gasOK = useMdGas(*gasRemaining, stateGas, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
 			}
 		}
 
 		if gasOK {
-			if err := evm.intraBlockState.SetCode(address, slices.Clone(ret), tracing.CodeChangeContractCreation); err != nil {
-				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+			if setErr := evm.intraBlockState.SetCode(address, slices.Clone(*ret), tracing.CodeChangeContractCreation); setErr != nil {
+				*ret, *gasRemaining, *gasUsed, *err = nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(setErr)
+				return
 			}
 			// EIP-8037: post-Run code-deposit state charge counts toward this
 			// frame's state-gas usage; its spilled portion propagates so an
@@ -1108,24 +1110,22 @@ func (evm *EVM) depositCode(address accounts.Address, depth, snapshot int, gasSt
 			gasUsed.StateSpill += depositStateSpill
 		} else {
 			// If we run out of gas, we do not store the code: the returned code must be empty.
-			ret = []byte{}
+			*ret = []byte{}
 			if evm.chainRules.IsHomestead {
-				err = ErrCodeStoreOutOfGas
+				*err = ErrCodeStoreOutOfGas
 			}
 		}
 	}
 
-	if err == nil && depth == 0 {
-		err = evm.commitPendingDelegations()
+	if *err == nil && depth == 0 {
+		*err = evm.commitPendingDelegations()
 	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above, we revert to the snapshot and consume any gas remaining. Additionally,
 	// when we're in Homestead, this also counts for code storage gas errors.
-	if err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas) { //nolint:errorlint // intentional bare sentinel check
-		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gasState)
+	if *err != nil && (evm.chainRules.IsHomestead || *err != ErrCodeStoreOutOfGas) { //nolint:errorlint // intentional bare sentinel check
+		evm.handleFrameRevert(gasRemaining, gasUsed, *err, snapshot, gasState)
 	}
-
-	return ret, gasRemaining, gasUsed, err
 }
 
 // Pending delegations become visible when an ordinary transaction, an EIP-8141 frame,

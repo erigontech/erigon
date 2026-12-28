@@ -936,7 +936,7 @@ func (evm *EVM) endFrame(ctx *CallContext, ret []byte, err error) (callFrame, []
 		}
 	}()
 	if f.typ == CREATE || f.typ == CREATE2 {
-		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, evm.depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
+		evm.depositCode(f.addr, evm.depth, f.snapshot, f.gas.State, &ret, &gasRemaining, &gasUsed, &err)
 	} else {
 		if err == nil && evm.depth == 0 && f.typ == CALL {
 			err = evm.commitPendingDelegations()

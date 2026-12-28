@@ -882,6 +882,14 @@ func callerOf(callee byte) []byte {
 	return []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, callee, byte(GAS), byte(CALL)}
 }
 
+func creatorOf(initCode []byte) []byte {
+	var code []byte
+	for i, b := range initCode {
+		code = append(code, byte(PUSH1), b, byte(PUSH1), byte(i), byte(MSTORE8))
+	}
+	return append(code, byte(PUSH1), byte(len(initCode)), byte(PUSH0), byte(PUSH0), byte(CREATE), byte(POP))
+}
+
 func TestCallHooksInstalledMidCallTraceOnlyLaterCalls(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
@@ -1130,7 +1138,7 @@ func TestPanickingFailureGasHookReportsTheFailedCall(t *testing.T) {
 }
 
 func TestFailureGasHookRunsInTheCallerContext(t *testing.T) {
-	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP)}
+	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(PUSH2), 0x27, 0x10, byte(STATICCALL), byte(POP)}
 	var evm *EVM
 	var depths []int
 	var readOnly []bool
@@ -1139,8 +1147,30 @@ func TestFailureGasHookRunsInTheCallerContext(t *testing.T) {
 			depths, readOnly = append(depths, evm.depth), append(readOnly, evm.readOnly)
 		}
 	}}
-	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: staticCall, 0x1001: {byte(INVALID)}})
+	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: slices.Concat(staticCall, creatorOf([]byte{byte(INVALID)})), 0x1001: {byte(INVALID)}})
 	require.NoError(t, callHookTestEVM(evm))
-	require.Equal(t, []int{1}, depths)
-	require.Equal(t, []bool{false}, readOnly)
+	require.Equal(t, []int{1, 1}, depths, "the STATICCALL and the CREATE")
+	require.Equal(t, []bool{false, false}, readOnly)
+}
+
+func TestPanickingFailureGasHookReportsTheFailedCreate(t *testing.T) {
+	var exitErr error
+	var reverted bool
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallFailedExecution {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, err error, r bool) {
+			if d == 1 {
+				exitErr, reverted = err, r
+			}
+		},
+	}
+	returnEF := []byte{byte(PUSH1), 0xEF, byte(PUSH0), byte(MSTORE8), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: creatorOf(returnEF)})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.ErrorIs(t, exitErr, ErrInvalidCode)
+	require.True(t, reverted)
 }
