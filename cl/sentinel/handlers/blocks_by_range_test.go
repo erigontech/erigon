@@ -441,7 +441,18 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			store.FrozenFrom, store.FrozenTo = tc.frozenFrom, tc.frozenTo
 			if tc.indexedFrom > 0 {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.DeleteCanonicalRootsBetween(tx, 0, tc.indexedFrom)
+					if err := beacon_indicies.TruncateCanonicalChain(tx, 0); err != nil {
+						return err
+					}
+					for slot, root := range roots {
+						if slot < tc.indexedFrom {
+							continue
+						}
+						if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
+							return err
+						}
+					}
+					return nil
 				}))
 			}
 			if tc.anchorSlot != nil {
