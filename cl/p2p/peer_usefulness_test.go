@@ -146,6 +146,13 @@ func TestPeerUsefulnessKeepsAPeerThatReconnectsWhileItsDisconnectIsHandled(t *te
 	}, time.Second, 10*time.Millisecond, "the reconnected peer keeps an entry")
 }
 
+type outboundConn struct{ network.Conn }
+
+func (outboundConn) IsClosed() bool { return false }
+func (outboundConn) Stat() network.ConnStats {
+	return network.ConnStats{Stats: network.Stats{Direction: network.DirOutbound}}
+}
+
 type peersNetwork struct {
 	network.Network
 	connected map[peer.ID]bool
@@ -157,6 +164,13 @@ func (n peersNetwork) Peers() []peer.ID {
 		peers = append(peers, pid)
 	}
 	return peers
+}
+
+func (n peersNetwork) ConnsToPeer(pid peer.ID) []network.Conn {
+	if n.connected[pid] {
+		return []network.Conn{outboundConn{}}
+	}
+	return nil
 }
 
 func (n peersNetwork) Connectedness(pid peer.ID) network.Connectedness {

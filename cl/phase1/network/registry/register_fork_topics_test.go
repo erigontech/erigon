@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -103,6 +104,7 @@ func newForkTopicsHarness(t *testing.T, firstVersion clparams.StateVersion, star
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(slot.Load).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return slot.Load() / topicTestSlots }).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(s uint64) uint64 { return s / topicTestSlots }).AnyTimes()
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
 		return topicTestDigestAt(epoch), nil
@@ -206,57 +208,63 @@ func requireAllGloasTopics(t *testing.T, names []string) {
 
 func TestForkDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 	t.Run("Fulu to Gloas", func(t *testing.T) {
-		h := newForkTopicsHarness(t, clparams.ElectraVersion, topicTestFuluEpoch*topicTestSlots, true)
-		fulu := h.topicNames(topicTestFuluDigest)
-		require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
-		requireNoGloasTopics(t, fulu)
-		require.Contains(t, fulu, clgossip.TopicNameProposerPreferences)
-		require.Len(t, fulu, 204)
+		synctest.Test(t, func(t *testing.T) {
+			h := newForkTopicsHarness(t, clparams.ElectraVersion, topicTestFuluEpoch*topicTestSlots, true)
+			fulu := h.topicNames(topicTestFuluDigest)
+			require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
+			requireNoGloasTopics(t, fulu)
+			require.Contains(t, fulu, clgossip.TopicNameProposerPreferences)
+			require.Len(t, fulu, 204)
 
-		h.slot.Store(topicTestGloasEpoch*topicTestSlots - 8)
-		require.Eventually(t, func() bool { return len(h.topicNames(topicTestGloasDigest)) == 207 }, 10*time.Second, 50*time.Millisecond)
-		gloas := h.topicNames(topicTestGloasDigest)
-		require.Zero(t, countPrefix(gloas, "blob_sidecar_"))
-		requireAllGloasTopics(t, gloas)
-		require.Equal(t, 128, countPrefix(gloas, "data_column_sidecar_"))
-		require.Len(t, gloas, 207)
-		fulu = h.topicNames(topicTestFuluDigest)
-		requireNoGloasTopics(t, fulu)
-		require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
+			h.slot.Store(topicTestGloasEpoch*topicTestSlots - 8)
+			require.Eventually(t, func() bool { return len(h.topicNames(topicTestGloasDigest)) == 207 }, 10*time.Second, 50*time.Millisecond)
+			gloas := h.topicNames(topicTestGloasDigest)
+			require.Zero(t, countPrefix(gloas, "blob_sidecar_"))
+			requireAllGloasTopics(t, gloas)
+			require.Equal(t, 128, countPrefix(gloas, "data_column_sidecar_"))
+			require.Len(t, gloas, 207)
+			fulu = h.topicNames(topicTestFuluDigest)
+			requireNoGloasTopics(t, fulu)
+			require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
 
-		require.Len(t, h.ps.GetTopics(), 204+207)
-		require.LessOrEqual(t, len(h.ps.GetTopics()), lighthouseMaxSubscriptionsPerRPC)
+			require.Len(t, h.ps.GetTopics(), 204+207)
+			require.LessOrEqual(t, len(h.ps.GetTopics()), lighthouseMaxSubscriptionsPerRPC)
+		})
 	})
 
 	t.Run("Electra to Fulu", func(t *testing.T) {
-		h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
-		electra := h.topicNames(topicTestElectraDigest)
-		require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
-		require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
-		requireNoGloasTopics(t, electra)
+		synctest.Test(t, func(t *testing.T) {
+			h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
+			electra := h.topicNames(topicTestElectraDigest)
+			require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
+			require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
+			requireNoGloasTopics(t, electra)
 
-		h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
-		require.Eventually(t, func() bool { return len(h.topicNames(topicTestFuluDigest)) == 204 }, 10*time.Second, 50*time.Millisecond)
-		fulu := h.topicNames(topicTestFuluDigest)
-		require.Equal(t, 128, countPrefix(fulu, "data_column_sidecar_"))
-		require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
-		requireNoGloasTopics(t, fulu)
-		electra = h.topicNames(topicTestElectraDigest)
-		require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
-		require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
+			h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
+			require.Eventually(t, func() bool { return len(h.topicNames(topicTestFuluDigest)) == 204 }, 10*time.Second, 50*time.Millisecond)
+			fulu := h.topicNames(topicTestFuluDigest)
+			require.Equal(t, 128, countPrefix(fulu, "data_column_sidecar_"))
+			require.Zero(t, countPrefix(fulu, "blob_sidecar_"))
+			requireNoGloasTopics(t, fulu)
+			electra = h.topicNames(topicTestElectraDigest)
+			require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
+			require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
+		})
 	})
 }
 
 func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 	for _, tc := range []struct {
-		version                         clparams.StateVersion
-		syncCommittee, blsChange, blobs bool
+		version                  clparams.StateVersion
+		syncCommittee, blsChange bool
+		blobSubnets              int
 	}{
-		{clparams.Phase0Version, false, false, false},
-		{clparams.AltairVersion, true, false, false},
-		{clparams.BellatrixVersion, true, false, false},
-		{clparams.CapellaVersion, true, true, false},
-		{clparams.DenebVersion, true, true, true},
+		{clparams.Phase0Version, false, false, 0},
+		{clparams.AltairVersion, true, false, 0},
+		{clparams.BellatrixVersion, true, false, 0},
+		{clparams.CapellaVersion, true, true, 0},
+		{clparams.DenebVersion, true, true, 6},
+		{clparams.ElectraVersion, true, true, 9},
 	} {
 		t.Run(tc.version.String(), func(t *testing.T) {
 			h := newForkTopicsHarness(t, tc.version, (topicTestFuluEpoch-5)*topicTestSlots, true)
@@ -264,7 +272,7 @@ func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommitteeContributionAndProof))
 			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommittee(0)))
 			require.Equal(t, tc.blsChange, slices.Contains(names, clgossip.TopicNameBlsToExecutionChange))
-			require.Equal(t, tc.blobs, countPrefix(names, "blob_sidecar_") > 0)
+			require.Equal(t, tc.blobSubnets, countPrefix(names, "blob_sidecar_"))
 			require.Contains(t, names, clgossip.TopicNameBeaconBlock)
 		})
 	}
@@ -275,27 +283,31 @@ func TestNewForkTopicsKeepRequestedExpiry(t *testing.T) {
 	column := clgossip.TopicNameDataColumnSidecar
 
 	t.Run("requested before the window", func(t *testing.T) {
-		h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, false)
-		require.NoError(t, h.gm.SubscribeWithExpiry(column(5), farExpiry()))
-		require.NotContains(t, h.topicNames(topicTestElectraDigest), column(5))
+		synctest.Test(t, func(t *testing.T) {
+			h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, false)
+			require.NoError(t, h.gm.SubscribeWithExpiry(column(5), farExpiry()))
+			require.NotContains(t, h.topicNames(topicTestElectraDigest), column(5))
 
-		h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
-		require.Eventually(t, func() bool {
-			return slices.Contains(h.topicNames(topicTestFuluDigest), column(5))
-		}, 10*time.Second, 50*time.Millisecond)
-		require.NotContains(t, h.topicNames(topicTestFuluDigest), column(6))
+			h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
+			require.Eventually(t, func() bool {
+				return slices.Contains(h.topicNames(topicTestFuluDigest), column(5))
+			}, 10*time.Second, 50*time.Millisecond)
+			require.NotContains(t, h.topicNames(topicTestFuluDigest), column(6))
+		})
 	})
 
 	t.Run("requested inside the window", func(t *testing.T) {
-		h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, false)
-		h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
-		require.Eventually(t, func() bool {
-			return slices.Contains(h.topicNames(topicTestFuluDigest), clgossip.TopicNameBeaconBlock)
-		}, 10*time.Second, 50*time.Millisecond)
+		synctest.Test(t, func(t *testing.T) {
+			h := newForkTopicsHarness(t, clparams.ElectraVersion, (topicTestFuluEpoch-5)*topicTestSlots, false)
+			h.slot.Store(topicTestFuluEpoch*topicTestSlots - 8)
+			require.Eventually(t, func() bool {
+				return slices.Contains(h.topicNames(topicTestFuluDigest), clgossip.TopicNameBeaconBlock)
+			}, 10*time.Second, 50*time.Millisecond)
 
-		require.NoError(t, h.gm.SubscribeWithExpiry(column(7), farExpiry()))
-		require.Eventually(t, func() bool {
-			return slices.Contains(h.topicNames(topicTestFuluDigest), column(7))
-		}, 10*time.Second, 50*time.Millisecond)
+			require.NoError(t, h.gm.SubscribeWithExpiry(column(7), farExpiry()))
+			require.Eventually(t, func() bool {
+				return slices.Contains(h.topicNames(topicTestFuluDigest), column(7))
+			}, 10*time.Second, 50*time.Millisecond)
+		})
 	})
 }

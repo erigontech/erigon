@@ -120,6 +120,54 @@ func TestCreateLightClientUpdateLeavesPreCapellaExecutionOut(t *testing.T) {
 	requireEncodesAs(t, update, clparams.CapellaVersion)
 }
 
+func createUpdateWithCheckpoint(signature, attested, finalized *cltypes.SignedBeaconBlock, checkpointRoot common.Hash) (*cltypes.LightClientUpdate, error) {
+	zero := cltypes.NewLightClientUpdate(attested.Version(), lcTestCfg)
+	return CreateLightClientUpdate(lcTestCfg, signature, finalized, attested, attested.Block.Slot,
+		zero.NextSyncCommittee, solid.Checkpoint{Root: checkpointRoot}, zero.NextSyncCommitteeBranch, zero.FinalityBranch)
+}
+
+func lcTestChain() (signature, attested *cltypes.SignedBeaconBlock) {
+	attested = lcTestBlock(clparams.DenebVersion, lcTestCfg.SlotsPerEpoch*2+1, common.Hash{1})
+	attestedRoot, err := attested.Block.HashSSZ()
+	if err != nil {
+		panic(err)
+	}
+	return lcTestBlock(clparams.DenebVersion, attested.Block.Slot+1, attestedRoot), attested
+}
+
+// The finalized checkpoint of a chain with empty epochs after genesis names the genesis block, so the update carries
+// the genesis block as its finalized header.
+func TestCreateLightClientUpdateFinalizesTheGenesisBlock(t *testing.T) {
+	signature, attested := lcTestChain()
+	genesis := lcTestBlock(clparams.DenebVersion, lcTestCfg.GenesisSlot, common.Hash{})
+	genesisRoot, err := genesis.Block.HashSSZ()
+	require.NoError(t, err)
+
+	update, err := createUpdateWithCheckpoint(signature, attested, genesis, genesisRoot)
+
+	require.NoError(t, err)
+	wantHeader, err := BlockToLightClientHeader(genesis)
+	require.NoError(t, err)
+	require.Equal(t, wantHeader, update.FinalizedHeader)
+}
+
+func TestCreateLightClientUpdateWithAZeroCheckpointRoot(t *testing.T) {
+	signature, attested := lcTestChain()
+
+	t.Run("genesis block leaves the finalized header empty", func(t *testing.T) {
+		genesis := lcTestBlock(clparams.DenebVersion, lcTestCfg.GenesisSlot, common.Hash{})
+		update, err := createUpdateWithCheckpoint(signature, attested, genesis, common.Hash{})
+		require.NoError(t, err)
+		require.Equal(t, cltypes.NewLightClientHeader(clparams.DenebVersion), update.FinalizedHeader)
+	})
+
+	t.Run("non-genesis block is an error", func(t *testing.T) {
+		finalized := lcTestBlock(clparams.DenebVersion, lcTestCfg.SlotsPerEpoch+1, common.Hash{})
+		_, err := createUpdateWithCheckpoint(signature, attested, finalized, common.Hash{})
+		require.Error(t, err)
+	})
+}
+
 type rankedUpdate struct {
 	participants  int
 	attestedSlot  uint64

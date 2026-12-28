@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -212,6 +213,7 @@ type ApiHandler struct {
 
 	blockReader          freezeblocks.BeaconSnapshotReader
 	envelopeRebuilder    envelopeRebuilder
+	peerHeads            *p2p.PeerHeads
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -223,7 +225,7 @@ type ApiHandler struct {
 	sentinel             sentinelproto.SentinelClient
 	blobStoage           blob_storage.BlobStorage
 	columnStorage        blob_storage.DataColumnStorage
-	caplinSnapshots      caplinBlobSnapshotReader
+	caplinSnapshots      freezeblocks.BlobSegmentReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
 	emptySlotStates      *emptySlotStateCache
 
@@ -344,6 +346,7 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
+	peerHeads *p2p.PeerHeads,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
@@ -353,7 +356,7 @@ func NewApiHandler(
 	if err != nil {
 		panic(err)
 	}
-	var blobSnapshots caplinBlobSnapshotReader
+	var blobSnapshots freezeblocks.BlobSegmentReader
 	if caplinSnapshots != nil {
 		blobSnapshots = caplinSnapshots
 	}
@@ -392,6 +395,7 @@ func NewApiHandler(
 		operationsPool:                     operationsPool,
 		blockReader:                        rcsn,
 		envelopeRebuilder:                  rebuilder,
+		peerHeads:                          peerHeads,
 		syncedData:                         syncedData,
 		stateReader:                        stateReader,
 		caplinStateSnapshots:               caplinStateSnapshots,
@@ -573,7 +577,7 @@ func (a *ApiHandler) init() {
 			}
 
 			if a.routerCfg.Debug {
-				r.Get("/debug/fork_choice", a.GetEthV1DebugBeaconForkChoice)
+				r.Get("/debug/fork_choice", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconForkChoice))
 				r.Get("/debug/beacon/data_column_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconDataColumnSidecars))
 			}
 			if a.routerCfg.Config {
@@ -628,7 +632,7 @@ func (a *ApiHandler) init() {
 						r.Get("/bootstrap/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientBootstrap))
 						r.Get("/optimistic_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientOptimisticUpdate))
 						r.Get("/finality_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientFinalityUpdate))
-						r.Get("/updates", a.GetEthV1BeaconLightClientUpdates)
+						r.Get("/updates", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientUpdates))
 					})
 					r.Get("/blob_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobSidecars))
 					// [New in Gloas:EIP7732]
@@ -716,7 +720,7 @@ func (a *ApiHandler) init() {
 					r.Route("/pool", func(r chi.Router) {
 						r.Get("/attestations", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttestations))
 						r.Post("/attestations", a.PostEthV2BeaconPoolAttestations)
-						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconPoolAttesterSlashings)) // reuse
+						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttesterSlashings))
 						r.Post("/attester_slashings", a.PostEthV2BeaconPoolAttesterSlashings)
 					})
 					if a.builderRelayEnabled() {

@@ -170,7 +170,7 @@ func TestBlindedBodyJSONUsesConfiguredSlashingLimit(t *testing.T) {
 	decoded := NewBlindedBeaconBody(&cfg, version)
 	decoded.ExecutionPayload = nil
 	require.NoError(t, json.Unmarshal(encoded, decoded))
-	decoded.SetVersion(version)
+	require.NoError(t, decoded.SetVersion(version))
 	root, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, root)
@@ -186,7 +186,7 @@ func TestBlindedBodySetVersionInvalidatesSlashingRoot(t *testing.T) {
 	before, err := body.HashSSZ()
 	require.NoError(t, err)
 
-	body.SetVersion(version)
+	require.NoError(t, body.SetVersion(version))
 	encoded, err := body.EncodeSSZ(nil)
 	require.NoError(t, err)
 	decoded := NewBlindedBeaconBody(&cfg, version)

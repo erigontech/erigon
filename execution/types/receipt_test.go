@@ -615,7 +615,20 @@ func TestReceiptSizeCountsRetainedPointers(t *testing.T) {
 	require.Equal(t, empty+int(unsafe.Sizeof(common.Address{})), (&Receipt{Payer: new(common.Address)}).Size())
 	require.Equal(t, empty+int(unsafe.Sizeof(FrameReceipt{})), (&Receipt{FrameReceipts: []FrameReceipt{{}}}).Size())
 	require.Equal(t, empty+int(unsafe.Sizeof(uint256.Int{})), (&Receipt{BlockNumber: new(uint256.Int)}).Size())
-	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), (&Receipt{Logs: Logs{{}}}).Size())
+	withLog := &Receipt{Logs: Logs{{}}, Bloom: Bloom{1}}
+	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), withLog.Size())
+}
+
+func TestReceiptSizeCountsDerivedBloom(t *testing.T) {
+	t.Parallel()
+	withBloom := &Receipt{Logs: Logs{{Address: common.Address{1}}}, Bloom: Bloom{1}}
+	derived := &Receipt{Logs: Logs{{Address: common.Address{1}}}}
+	require.Equal(t, withBloom.Size()+BloomByteLength, derived.Size())
+
+	// The weight does not change when LogsBloom derives the bloom after the receipt is weighed.
+	before := derived.Size()
+	derived.LogsBloom()
+	require.Equal(t, before, derived.Size())
 }
 
 func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {

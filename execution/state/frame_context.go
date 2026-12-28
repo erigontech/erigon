@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -40,9 +41,9 @@ type FrameContext struct {
 	claims         map[types.FrameClaim]struct{}
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
 
-	// The signing hash depends only on transaction data and survives frame reverts.
-	signingHash    common.Hash
-	signingHashSet bool
+	// The signature hash depends only on transaction data and survives frame reverts.
+	wideSigHash    [types.FrameWideSigHashSize]byte
+	wideSigHashSet bool
 }
 
 type frameStorageSlot struct {
@@ -57,12 +58,17 @@ func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost 
 	return ctx
 }
 
-func (ctx *FrameContext) SigningHash() common.Hash {
-	if !ctx.signingHashSet {
-		ctx.signingHash = ctx.Transaction.SigningHash(nil)
-		ctx.signingHashSet = true
+func (ctx *FrameContext) WideSigningHash() [types.FrameWideSigHashSize]byte {
+	if !ctx.wideSigHashSet {
+		ctx.wideSigHash = ctx.Transaction.WideSigningHash()
+		ctx.wideSigHashSet = true
 	}
-	return ctx.signingHash
+	return ctx.wideSigHash
+}
+
+func (ctx *FrameContext) SigningHash() common.Hash {
+	hash := ctx.WideSigningHash()
+	return common.Hash(hash[:length.Hash])
 }
 
 // RecordClaim makes a verified claim available to later frames. PROOF frames
@@ -80,9 +86,10 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
-// HasSecp256k1TransactionSignature checks for a verified claim over this transaction's signing hash.
-func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash(), Message: ctx.SigningHash()})
+func (ctx *FrameContext) ProvesKey(verifier common.Address, key []byte) bool {
+	hash := ctx.WideSigningHash()
+	return ctx.HasClaim(types.NewFrameClaim(verifier, key, hash[:length.Hash])) ||
+		ctx.HasClaim(types.NewFrameClaim(verifier, key, hash[:]))
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.

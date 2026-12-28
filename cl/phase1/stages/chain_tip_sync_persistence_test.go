@@ -94,38 +94,40 @@ func TestChainTipBatchDoesNotRejectAcceptedBlockAfterWriteFailure(t *testing.T) 
 }
 
 func TestChainTipListenerRetriesWriteWithoutAnotherBatch(t *testing.T) {
-	cfg, graph, _, _, block, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	graph.insertOnAdd = true
-	db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 2}
-	cfg.indiciesDB = db
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().BackfillCustodyColumns(block.Block.Slot, block.Block.Slot).Times(1)
-	cfg.peerDas = peerDas
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1)
-	respCh <- &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{block}}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, _, _, block, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+		graph.insertOnAdd = true
+		db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 2}
+		cfg.indiciesDB = db
+		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		peerDas.EXPECT().BackfillCustodyColumns(block.Block.Slot, block.Block.Slot).Times(1)
+		cfg.peerDas = peerDas
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1)
+		respCh <- &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{block}}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	err = listenToIncomingBlocksUntilANewBlockIsReceived(ctx, ctx, log.Root(), cfg, Args{targetSlot: block.Block.Slot}, respCh, make(chan error))
+		err = listenToIncomingBlocksUntilANewBlockIsReceived(ctx, ctx, log.Root(), cfg, Args{targetSlot: block.Block.Slot}, respCh, make(chan error))
 
-	require.NoError(t, err)
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		storedRoot, err := beacon_indicies.ReadBlockRootByStateRoot(tx, block.Block.StateRoot)
 		require.NoError(t, err)
-		require.Equal(t, common.Hash(root), storedRoot)
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
-		require.NoError(t, err)
-		require.NotNil(t, slot, "reaching the target in fork choice must not skip the failed write")
-		require.Equal(t, block.Block.Slot, *slot)
-		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, root))
-		require.NoError(t, err)
-		require.NotEmpty(t, body)
-		return nil
-	}))
-	require.Equal(t, 3, db.writes)
-	require.Equal(t, 1, graph.added[root], "retry storage without importing the accepted block again")
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			storedRoot, err := beacon_indicies.ReadBlockRootByStateRoot(tx, block.Block.StateRoot)
+			require.NoError(t, err)
+			require.Equal(t, common.Hash(root), storedRoot)
+			slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+			require.NoError(t, err)
+			require.NotNil(t, slot, "reaching the target in fork choice must not skip the failed write")
+			require.Equal(t, block.Block.Slot, *slot)
+			body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, root))
+			require.NoError(t, err)
+			require.NotEmpty(t, body)
+			return nil
+		}))
+		require.Equal(t, 3, db.writes)
+		require.Equal(t, 1, graph.added[root], "retry storage without importing the accepted block again")
+	})
 }
 
 func TestChainTipSyncRetriesWriteAfterStageCancellation(t *testing.T) {
@@ -171,7 +173,7 @@ func TestChainTipSyncRetriesWriteFromForwardSync(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 
-	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.ErrorIs(t, err, db.err)
 	require.ErrorIs(t, err, network2.ErrUnattributableProcess, "a local write failure must not ban the serving peer")
 	require.Equal(t, block.Block.Slot-1, progress)
@@ -209,7 +211,7 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 	received := *block
 	received.Signature[0] ^= 1
 
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{&received}, nil)
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{&received}, nil)
 	require.ErrorIs(t, err, db.err)
 	require.NoError(t, retryPendingBlockWrite(t.Context(), cfg))
 	require.Equal(t, 1, collector.calls)
@@ -224,6 +226,26 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 	}))
 }
 
+func TestForwardSyncLeavesHighestFinalizedToForkChoice(t *testing.T) {
+	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
+	cfg.blockCollector = &gloasCollectorTest{}
+	require.NotZero(t, cfg.forkChoice.FinalizedSlot())
+
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, slot, "forward sync must store the accepted block")
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
+}
+
 // At the sync anchor, OnBlock can return nil without storing the header. The collector keys payloads
 // by execution block number, so collecting the ignored block could overwrite an accepted payload.
 func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
@@ -233,10 +255,46 @@ func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	block.Block.Slot = cfg.forkChoice.AnchorSlot()
 	initialProgress := block.Block.Slot - 1
 
-	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, initialProgress, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, initialProgress, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Zero(t, collector.calls)
 	require.Equal(t, initialProgress, progress)
+}
+
+func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
+	f := newAncestorLookupFixtureWithoutParent(t)
+	block := f.parent
+	require.EqualValues(t, 64, block.Block.Slot)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, writeDownloadedBlock(tx, block, nil, false, false))
+		_, canonical, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.True(t, canonical)
+		return nil
+	}))
+	require.False(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, imported)
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root), "missing fork-graph state file for %x", root)
+}
+
+func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	block := f.parent
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, f.cfg.forkChoice.DumpBeaconStateOnDisk(f.graph.parentState))
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+	f.graph.ForkGraph = failingDumpForkGraph{ForkGraph: f.graph.ForkGraph, err: errors.New("unexpected dump")}
+	f.graph.onState = func() { t.Error("unexpected state lookup for an existing dump") }
+
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, imported)
 }
 
 func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
@@ -266,7 +324,7 @@ func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
 			collector := &gloasCollectorTest{}
 			cfg.blockCollector = collector
 
-			progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+			progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 			require.NoError(t, err)
 			require.Equal(t, checkpointSlot, progress)
 			require.Equal(t, tc.wantCollected, collector.calls)
@@ -285,7 +343,7 @@ func TestForwardSyncProgressWithMissingParent(t *testing.T) {
 
 	process := func(from uint64, blocks ...*cltypes.SignedBeaconBlock) uint64 {
 		t.Helper()
-		progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, from, false, blocks, nil)
+		progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, from, false, blocks, nil)
 		require.NoError(t, err)
 		return progress
 	}
@@ -312,8 +370,9 @@ func TestChainTipSyncRetainsForwardSyncInsertionAfterCollectorFailure(t *testing
 	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
 	db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 1}
 	cfg.indiciesDB = db
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.ErrorIs(t, err, db.err)
+	require.Equal(t, block.Block.Slot, imported, "fork choice accepted the block before its write failed")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

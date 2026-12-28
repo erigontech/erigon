@@ -2,6 +2,7 @@ package merkle_tree_test
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"testing"
 
@@ -11,6 +12,35 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 )
+
+func TestGetDepth(t *testing.T) {
+	testCases := map[uint64]uint8{
+		0:  0,
+		1:  0,
+		2:  1,
+		3:  2,
+		4:  2,
+		5:  3,
+		6:  3,
+		7:  3,
+		8:  3,
+		9:  4,
+		10: 4,
+		16: 4,
+		17: 5,
+		32: 5,
+		33: 6,
+
+		1 << 63:        63,
+		1<<63 + 1:      64,
+		math.MaxUint64: 64,
+	}
+
+	for v, expectedDepth := range testCases {
+		actualDepth := merkle_tree.GetDepth(v)
+		require.Equal(t, expectedDepth, actualDepth)
+	}
+}
 
 func getExpectedRoot(t *testing.T, testBuffer []byte) common.Hash {
 	var root common.Hash

@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -617,15 +618,6 @@ func (t *attestationTestSuite) queueVote(ctx context.Context, attester uint64, d
 	}()
 }
 
-func (t *attestationTestSuite) flushQueuedVotes(queued int) {
-	verifier := t.attService.(*attestationService).batchSignatureVerifier
-	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == queued }, 5*time.Second, time.Millisecond)
-	verifier.startVerifier(verifier.attVerifyAndExecute, time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	t.Require().NoError(verifier.flush(ctx, verifier.attVerifyAndExecute))
-}
-
 func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcceptOnlyOne() {
 	for _, tc := range []struct {
 		name       string
@@ -648,7 +640,7 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 			results := make(chan voteResult, 2)
 			t.queueVote(context.Background(), attester, first, results)
 			t.queueVote(context.Background(), attester, second, results)
-			t.flushQueuedVotes(2)
+			requireFlushVerifier(t.T(), service.batchSignatureVerifier, service.batchSignatureVerifier.attVerifyAndExecute, 2)
 
 			var accepted []common.Hash
 			ignored := 0
@@ -686,10 +678,53 @@ func (t *attestationTestSuite) TestElectraAttestationCanceledWaiterDoesNotTakeTh
 	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 2 }, 5*time.Second, time.Millisecond)
 	cancel()
 	t.Require().ErrorIs((<-canceledResult).err, context.Canceled)
-	t.flushQueuedVotes(2)
+	requireFlushVerifier(t.T(), verifier, verifier.attVerifyAndExecute, 2)
 
 	t.Require().NoError((<-liveResult).err)
 	t.Require().Equal([]common.Hash{second.BeaconBlockRoot}, pooled())
+}
+
+func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTakesTheResult() {
+	attester, data := t.setupElectraVote()
+	pooled := t.recordPooledRoots()
+	verifier := t.attService.(*attestationService).batchSignatureVerifier
+
+	result := make(chan voteResult, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.queueVote(ctx, attester, data, result)
+	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 1 }, 5*time.Second, time.Millisecond)
+	entry := <-verifier.attVerifyAndExecute
+	claim := entry.Claim
+	claiming, release := make(chan struct{}), make(chan struct{})
+	entry.Claim = func() error {
+		close(claiming)
+		<-release
+		return claim()
+	}
+	verifier.attVerifyAndExecute <- entry
+	flushed := make(chan error, 1)
+	go func() {
+		flushed <- flushVerifier(verifier, verifier.attVerifyAndExecute)
+	}()
+
+	select {
+	case <-claiming:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.FailNow("the entry never reached its claim")
+	}
+	cancel()
+	close(release)
+
+	select {
+	case r := <-result:
+		t.Require().NoError(r.err)
+	case <-time.After(10 * time.Second):
+		t.FailNow("the waiter canceled during the claim did not return")
+	}
+	t.Require().NoError(<-flushed)
+	t.Require().Equal([]common.Hash{data.BeaconBlockRoot}, pooled())
 }
 
 func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimIsIgnored() {
@@ -964,6 +999,71 @@ func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommi
 	t.Require().ErrorIs(err, ErrBlockNotSeen)
 }
 
+func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideTheSlotWindow() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	t.currentSlotCall.Times(0)
+	t.latestSlot = slot - 1
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+
+	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+type forkChoiceWithFailedMark struct {
+	*mock_services.ForkChoiceStorageMock
+	failed bool
+}
+
+func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed }
+
+func (f *forkChoiceWithFailedMark) HighestSeen() uint64 {
+	f.failed = true
+	return f.ForkChoiceStorageMock.HighestSeen()
+}
+
+func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMarkIsNotRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, true}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorContains(err, "target block ancestor is unknown")
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheHeadReadIsRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, false}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockWithInvalidPayloadIsIgnored() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+	t.mockForkChoice.PayloadStatusByRootMap = map[common.Hash]execution_client.PayloadStatus{data.BeaconBlockRoot: execution_client.PayloadStatusInvalidated}
+
+	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+}
+
 func (t *attestationTestSuite) TestAttestationForUnseenBlockWithNilSubnetIsIgnored() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
@@ -1119,7 +1219,7 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 		ImmediateProcess: true,
 	})
 	t.Require().NoError(err)
-	t.Require().Equal(wantPubkey[:], gotPubkey)
+	t.Require().Equal(wantPubkey, gotPubkey)
 }
 
 // The pool endpoint publishes to the subnet the validation derived, so a locally submitted attestation
@@ -2216,7 +2316,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	require.NoError(t, err)
 	decompressed, err := bls.NewSignatureFromBytes(key.Sign([]byte("decompressed by the verifier")).Bytes())
 	require.NoError(t, err)
-	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte) (bool, []bls.Signature, error) {
+	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte, _ []bls.PublicKey) (bool, []bls.Signature, error) {
 		verified := make([]bls.Signature, len(sigs))
 		for i := range verified {
 			verified[i] = *decompressed

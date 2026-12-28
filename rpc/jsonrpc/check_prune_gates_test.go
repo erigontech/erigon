@@ -151,12 +151,12 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []hexutil.Bytes{make([]byte, 32)}, values[testAddr])
 
-			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, blockNumber)
+			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 			require.NoError(t, err)
 			require.Equal(t, wantBalance.String(), graphqlBalance)
 			require.Equal(t, uint64(pruneGatingChainLen-1), graphqlNonce)
 
-			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", blockNumber)
+			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 			require.NoError(t, err)
 		})
 	}
@@ -172,10 +172,10 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 		_, err = apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, belowFloor)
+		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", belowFloor)
+		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 	})
 }
@@ -1413,7 +1413,7 @@ func requireLogRangesBeginAt(t *testing.T, apis pruneGatingAPIs, crit filters.Fi
 	tx, err := apis.rwDB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	begin, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
+	begin, _, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
 	require.NoError(t, err)
 	require.Equal(t, want, begin, "eth_getLogs")
 	begin, _, err = logRangeLatestOrEarliest(t.Context(), tx, apis.erigon._blockReader, crit)
@@ -1480,7 +1480,7 @@ func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	require.Equal(t, 1, slots.maxOpen, "erigon_blockNumber(\"earliest\") holds one read slot")
 	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(fees.OldestBlock))
 
 	var crit filters.FilterCriteria
 	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
@@ -3594,7 +3594,7 @@ func TestFeeHistoryTruncationTakesTheOldestBlockOfTheRange(t *testing.T) {
 
 	res, err = apis.eth.FeeHistory(ctx, retained, rpc.BlockNumber(head), []float64{50})
 	require.NoError(t, err)
-	require.Equal(t, oldest, res.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(res.OldestBlock))
 }
 
 // TestReceiptCacheServesBlocksWhoseHistoryIsRetired pins that a keep-all receipt retention

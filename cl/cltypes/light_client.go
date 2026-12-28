@@ -50,7 +50,7 @@ const (
 type LightClientHeader struct {
 	Beacon *BeaconBlockHeader `json:"beacon"`
 
-	ExecutionPayloadHeader *Eth1Header         `json:"execution_payload_header,omitempty"`
+	ExecutionPayloadHeader *Eth1Header         `json:"execution,omitempty"`
 	ExecutionBranch        solid.HashVectorSSZ `json:"execution_branch,omitempty"`
 	// [New in Gloas:EIP7732] replaces ExecutionPayloadHeader
 	ExecutionBlockHash common.Hash `json:"execution_block_hash,omitempty"`
@@ -142,7 +142,7 @@ func (l *LightClientHeader) MarshalJSON() ([]byte, error) {
 	if l.version >= clparams.CapellaVersion {
 		return json.Marshal(struct {
 			Beacon                 *BeaconBlockHeader  `json:"beacon"`
-			ExecutionPayloadHeader *Eth1Header         `json:"execution_payload_header,omitempty"`
+			ExecutionPayloadHeader *Eth1Header         `json:"execution,omitempty"`
 			ExecutionBranch        solid.HashVectorSSZ `json:"execution_branch,omitempty"`
 		}{
 			Beacon:                 l.Beacon,

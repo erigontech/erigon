@@ -29,7 +29,7 @@ func TestIdentityBeforeForkChoiceHasPeerDas(t *testing.T) {
 	stateReader := peerdasstatemock.NewMockPeerDasStateReader(gomock.NewController(t))
 	stateReader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
 	stateReader.EXPECT().GetEarliestAvailableSlot().Return(uint64(0)).AnyTimes()
-	sent := newTestSentinel(t, getEthClock(t), nil, nil, stateReader)
+	sent := newTestSentinel(t, getEthClock(t), nil, nil, stateReader, nil, nil)
 
 	_, _, _, _, metadata := sent.Identity()
 	require.Equal(t, uint64(8), *metadata.CustodyGroupCount)

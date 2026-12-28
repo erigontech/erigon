@@ -16,8 +16,6 @@
 
 package solid
 
-import "github.com/erigontech/erigon/cl/merkle_tree"
-
 type hashBuf struct {
 	buf []byte
 }
@@ -29,9 +27,3 @@ func (arr *hashBuf) makeBuf(size int) {
 	}
 	arr.buf = arr.buf[:size]
 }
-
-// GetDepth returns the depth of a merkle tree with room for v leaves, that is
-// log2(next_pow_of_two(v)).
-//
-// Deprecated: Use merkle_tree.GetDepth directly.
-var GetDepth = merkle_tree.GetDepth

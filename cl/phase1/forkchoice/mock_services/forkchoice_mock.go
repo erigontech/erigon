@@ -45,7 +45,7 @@ import (
 type ForkChoiceStorageMock struct {
 	HeadLate                              bool
 	PreparationImports                    forkchoice.PayloadPreparationImports
-	ProposerLookaheadVal                  solid.Uint64VectorSSZ
+	ProposerLookaheadVal                  map[common.Hash]solid.Uint64VectorSSZ
 	AttestationDataFn                     func(common.Hash, uint64) (solid.AttestationData, bool)
 	Ancestors                             map[uint64]forkchoice.ForkChoiceNode
 	AncestorFn                            func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode
@@ -60,6 +60,7 @@ type ForkChoiceStorageMock struct {
 	RandaoMixVal                          map[common.Hash]map[uint64]common.Hash
 	HeadVal                               common.Hash
 	HeadSlotVal                           uint64
+	IsHeadOptimisticVal                   bool
 	HeadPayloadStatusVal                  cltypes.PayloadStatus
 	lastExecutionHead                     atomic.Value
 	BlockProcessingVal                    bool
@@ -82,6 +83,8 @@ type ForkChoiceStorageMock struct {
 	JustifiedSlotVal             uint64
 	ProposerBoostRootVal         common.Hash
 	SlotVal                      uint64
+	RejectsAttesterSlashingsFn   func(slot uint64) bool
+	RejectsStandaloneFn          func() bool
 	TimeVal                      uint64
 
 	ParticipationVal map[uint64]*solid.ParticipationBitList
@@ -108,6 +111,7 @@ type ForkChoiceStorageMock struct {
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
 	IsEnvelopeRejectedFunc                             func(common.Hash) bool
+	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
 	VerifiedPayloads                                   map[common.Hash]bool
@@ -520,6 +524,14 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 	return nil
 }
 
+func (f *ForkChoiceStorageMock) RejectsAttesterSlashings(slot uint64) bool {
+	return f.RejectsAttesterSlashingsFn != nil && f.RejectsAttesterSlashingsFn(slot)
+}
+
+func (f *ForkChoiceStorageMock) RejectsStandaloneAttesterSlashings() bool {
+	return f.RejectsStandaloneFn != nil && f.RejectsStandaloneFn()
+}
+
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
 	test, validateKnown bool,
@@ -529,6 +541,10 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 		attesterSlashing,
 	)
 	return nil
+}
+
+func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.OnAttesterSlashing(attesterSlashing, false, false)
 }
 
 func (f *ForkChoiceStorageMock) OnBlock(
@@ -853,6 +869,16 @@ func (f *ForkChoiceStorageMock) IsBlockInvalid(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) FailedStateTransition(blockRoot common.Hash) bool {
+	_, stored := f.Headers[blockRoot]
+	return f.IsBlockInvalid(blockRoot) && !stored && f.PayloadStatusByRootMap[blockRoot] != execution_client.PayloadStatusInvalidated
+}
+
+func (f *ForkChoiceStorageMock) IsPayloadProcessed(blockRoot common.Hash) bool {
+	_, ok := f.ProcessedPayloads[blockRoot]
+	return ok
+}
+
 func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	if f.HasEnvelopeFunc != nil {
 		return f.HasEnvelopeFunc(blockRoot)
@@ -905,7 +931,7 @@ func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cl
 	return f.Envelopes[blockRoot], nil
 }
 
-func (f *ForkChoiceStorageMock) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
+func (f *ForkChoiceStorageMock) IsBlobDataAvailable(blockRoot common.Hash) bool {
 	return true
 }
 
@@ -962,12 +988,6 @@ func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64
 	panic("implement me")
 }
 
-func (f *ForkChoiceStorageMock) GetInactivitiesScores(
-	blockRoot common.Hash,
-) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
-}
-
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
 	blockRoot common.Hash,
 ) (*solid.ParticipationBitList, error) {
@@ -1017,7 +1037,7 @@ func (f *ForkChoiceStorageMock) IsNodeOptimistic(node forkchoice.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
-	return false
+	return f.IsHeadOptimisticVal
 }
 
 func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {
@@ -1043,8 +1063,9 @@ func (f *ForkChoiceStorageMock) GetPendingPartialWithdrawals(blockRoot common.Ha
 	return v, ok
 }
 
-func (f *ForkChoiceStorageMock) GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool) {
-	return f.ProposerLookaheadVal, f.ProposerLookaheadVal != nil
+func (f *ForkChoiceStorageMock) GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool) {
+	v, ok := f.ProposerLookaheadVal[blockRoot]
+	return v, ok
 }
 
 // GetRecentExecutionPayloadStatus returns the validation status of a recently validated execution payload.

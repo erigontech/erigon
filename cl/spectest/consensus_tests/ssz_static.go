@@ -19,6 +19,7 @@ package consensus_tests
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"testing"
 
@@ -50,21 +51,51 @@ type Root struct {
 const (
 	rootsFile      = "roots.yaml"
 	serializedFile = "serialized.ssz_snappy"
+	metaFile       = "meta.yaml"
 )
+
+// sszStaticCaseValid reports whether the case expects a successful decode.
+// Cases without a meta.yaml are valid.
+func sszStaticCaseValid(t *testing.T, fsroot fs.FS) bool {
+	metaBytes, err := fs.ReadFile(fsroot, metaFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	require.NoError(t, err)
+	meta := struct {
+		Valid bool `yaml:"valid"`
+	}{Valid: true}
+	require.NoError(t, yaml.Unmarshal(metaBytes, &meta))
+	return meta.Valid
+}
+
+func requireInvalidSSZ(t *testing.T, fsroot fs.FS, decode func(encoded []byte) error) {
+	snappyEncoded, err := fs.ReadFile(fsroot, serializedFile)
+	require.NoError(t, err)
+	encoded, err := utils.DecompressSnappy(snappyEncoded, false)
+	require.NoError(t, err)
+	require.Error(t, decode(encoded), "decoding an invalid case must fail")
+}
 
 func getSSZStaticConsensusTest[T unmarshalerMarshalerHashable](ref T) spectest.Handler {
 	return spectest.HandlerFunc(func(t *testing.T, fsroot fs.FS, c spectest.TestCase) (err error) {
+		object := ref.Clone().(unmarshalerMarshalerHashable)
+		if versionObj, ok := object.(interface{ SetVersion(clparams.StateVersion) }); ok {
+			// Note: a bit tricky to change version here :(
+			versionObj.SetVersion(c.Version())
+		}
+		if !sszStaticCaseValid(t, fsroot) {
+			requireInvalidSSZ(t, fsroot, func(encoded []byte) error {
+				return object.DecodeSSZ(encoded, int(c.Version()))
+			})
+			return nil
+		}
 		rootBytes, err := fs.ReadFile(fsroot, rootsFile)
 		require.NoError(t, err)
 		root := Root{}
 		err = yaml.Unmarshal(rootBytes, &root)
 		require.NoError(t, err)
 		expectedRoot := common.HexToHash(root.Root)
-		object := ref.Clone().(unmarshalerMarshalerHashable)
-		if versionObj, ok := object.(interface{ SetVersion(clparams.StateVersion) }); ok {
-			// Note: a bit tricky to change version here :(
-			versionObj.SetVersion(c.Version())
-		}
 		_, isBeaconState := object.(*state.CachingBeaconState)
 
 		snappyEncoded, err := fs.ReadFile(fsroot, serializedFile)
@@ -153,15 +184,22 @@ func sszStaticTestNewObjectByFunc[T unmarshalerMarshalerHashable](
 			return nil
 		}
 
+		// new container
+		object := newObjFunc(c.Version())
+
+		if !sszStaticCaseValid(t, fsroot) {
+			requireInvalidSSZ(t, fsroot, func(encoded []byte) error {
+				return object.DecodeSSZ(encoded, int(c.Version()))
+			})
+			return nil
+		}
+
 		// expected root
 		rootBytes, err := fs.ReadFile(fsroot, rootsFile)
 		require.NoError(t, err)
 		root := Root{}
 		require.NoError(t, yaml.Unmarshal(rootBytes, &root))
 		expectedRoot := common.HexToHash(root.Root)
-
-		// new container
-		object := newObjFunc(c.Version())
 
 		// read ssz bytes and decode
 		snappyEncoded, err := fs.ReadFile(fsroot, serializedFile)
@@ -180,7 +218,7 @@ func sszStaticTestNewObjectByFunc[T unmarshalerMarshalerHashable](
 		// 2. check ssz bytes
 		sszBytes, err := object.EncodeSSZ(nil)
 		require.NoError(t, err)
-		require.Equal(t, encoded, sszBytes, "ssz bytes not equal")
+		require.True(t, bytes.Equal(encoded, sszBytes), "ssz bytes not equal")
 
 		if testOptions.testJson {
 			jsonObject := newObjFunc(c.Version())

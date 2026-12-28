@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
@@ -190,9 +191,16 @@ func checkIPLimitInvariant(t *testing.T, tab *Table) {
 	t.Helper()
 
 	tabset := netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit}
-	for _, b := range tab.buckets {
-		for _, n := range b.entries {
-			tabset.AddAddr(n.IPAddr())
+	for i, b := range tab.buckets {
+		bucketset := netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit}
+		for _, n := range slices.Concat(b.entries, b.replacements) {
+			if !netutil.AddrIsLAN(n.IPAddr()) {
+				tabset.AddAddr(n.IPAddr())
+				bucketset.AddAddr(n.IPAddr())
+			}
+		}
+		if bucketset.String() != b.ips.String() {
+			t.Errorf("IP set of bucket %d is incorrect:\nhave: %v\nwant: %v", i, b.ips, bucketset)
 		}
 	}
 	if tabset.String() != tab.ips.String() {
@@ -310,6 +318,70 @@ func TestTable_addInboundNode(t *testing.T) {
 	n2v3 := enode.SignNull(newrec, n2.ID())
 	tab.addInboundNode(n2v3)
 	checkBucketContent(t, tab, []*enode.Node{n1, n2v3})
+}
+
+func TestTable_promoteUpdatedReplacement(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{Clock: new(mclock.Simulated)})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	last := fillBucket(tab, n.ID())
+	tab.addFoundNode(n, false)
+
+	newrec := n.Record()
+	newrec.Set(enr.IP{99, 99, 99, 99})
+	newrec.SetSeq(n.Seq())
+	tab.addInboundNode(enode.SignNull(newrec, n.ID()))
+
+	tab.deleteNode(last.Node)
+	pinged := waitForRevalidationPing(t, transport, tab, n.ID())
+	if got := pinged.IPAddr().String(); got != "99.99.99.99" {
+		t.Errorf("promoted node pinged at %s, want 99.99.99.99", got)
+	}
+}
+
+func TestTable_updateReplacement(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	fillBucket(tab, n.ID())
+	other1 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 1})
+	other2 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 2})
+	tab.addFoundNode(n, false)
+	tab.addFoundNode(other1, false)
+	tab.addFoundNode(other2, false)
+	b := tab.bucket(n.ID())
+
+	moved := func(ip net.IP, seq uint64) *enode.Node {
+		r := n.Record()
+		r.Set(enr.IP(ip))
+		r.SetSeq(seq)
+		return enode.SignNull(r, n.ID())
+	}
+	check := func(want *enode.Node) {
+		t.Helper()
+		wantList := []*enode.Node{other2, other1, want}
+		if got := unwrapNodes(b.replacements); !slices.Equal(got, wantList) {
+			t.Errorf("wrong replacements: got %v, want %v", got, wantList)
+		}
+		checkIPLimitInvariant(t, tab)
+	}
+
+	tab.addFoundNode(moved(net.IP{100, 100, 100, 100}, n.Seq()), false)
+	check(n)
+
+	tab.addInboundNode(moved(net.IP{99, 99, 99, 3}, n.Seq()+1))
+	check(n)
+
+	newer := moved(net.IP{100, 100, 100, 100}, n.Seq()+1)
+	tab.addFoundNode(newer, false)
+	check(newer)
 }
 
 func TestTable_addFoundNode(t *testing.T) {
@@ -514,31 +586,9 @@ func TestSetFallbackNodes_DNSHostname(t *testing.T) {
 	db, _ := enode.OpenDB(t.TempDir() + "/node.db")
 	defer db.Close()
 
-	cfg := Config{Log: testlog.Logger(t, log.LvlTrace)}
-	cfg = cfg.withDefaults()
-	tab := &Table{
-		cfg:             cfg,
-		log:             cfg.Log,
-		refreshReq:      make(chan chan struct{}),
-		revalResponseCh: make(chan revalidationResponse),
-		addNodeCh:       make(chan addNodeOp),
-		addNodeHandled:  make(chan bool),
-		trackRequestCh:  make(chan trackRequestOp),
-		initDone:        make(chan struct{}),
-		closeReq:        make(chan struct{}),
-		closed:          make(chan struct{}),
-		ips:             netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit},
-	}
-	for i := range tab.buckets {
-		tab.buckets[i] = &bucket{
-			index: i,
-			ips:   netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit},
-		}
-	}
-
-	err := tab.setFallbackNodes([]*enode.Node{node})
+	tab, err := newTable(newPingRecorder(), db, Config{Log: testlog.Logger(t, log.LvlTrace), Bootnodes: []*enode.Node{node}})
 	if err != nil {
-		t.Fatalf("setFallbackNodes failed: %v", err)
+		t.Fatalf("newTable failed: %v", err)
 	}
 	if len(tab.nursery) != 1 {
 		t.Fatalf("expected 1 nursery node, got %d", len(tab.nursery))
@@ -553,6 +603,90 @@ func TestSetFallbackNodes_DNSHostname(t *testing.T) {
 		t.Errorf("expected hostname to be preserved, got %q", resolved.Hostname())
 	}
 	t.Logf("resolved localhost to %v", resolved.IPAddr())
+}
+
+func TestSetFallbackNodes_DNSNetRestrict(t *testing.T) {
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("node.example")
+	for _, test := range []struct {
+		name, allowed string
+		answer, want  []string
+		wantErr       bool
+	}{
+		{"the allowed address is used", "::1/128", []string{"::1", "::ffff:127.0.0.1"}, []string{"::1"}, false},
+		{"a node with no allowed address is skipped", "10.0.0.0/8", []string{"::1", "::ffff:127.0.0.1"}, nil, false},
+		{"a node with no usable address is an error", "10.0.0.0/8", []string{"0.0.0.0"}, nil, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			allowed := new(netutil.Netlist)
+			allowed.Add(test.allowed)
+			lookup := func(context.Context, string, string) (ips []netip.Addr, err error) {
+				for _, ip := range test.answer {
+					ips = append(ips, netip.MustParseAddr(ip))
+				}
+				return ips, nil
+			}
+			tab, db := newInactiveTestTable(newPingRecorder(), Config{NetRestrict: allowed, lookupIP: lookup})
+			defer db.Close()
+
+			if err := tab.setFallbackNodes([]*enode.Node{node}); (err != nil) != test.wantErr {
+				t.Fatalf("got error %v, want an error: %v", err, test.wantErr)
+			}
+			var got []string
+			for _, n := range tab.nursery {
+				got = append(got, n.IPAddr().String())
+			}
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("bootstrap addresses: got %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// This test checks that canceling waitForNodes while it waits for Table.mutex does
+// not leave a subscription that blocks nodeFeed senders holding the mutex.
+func TestTable_waitForNodesCancelWhileLocked(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	defer db.Close()
+	defer tab.close()
+	<-tab.initDone
+
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = tab.waitForNodes(waitCtx, 1<<20)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for tab.nodeFeed.Send(nil) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("waitForNodes did not subscribe to nodeFeed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	// Wake the waiter while holding the mutex so it blocks on it, then cancel.
+	tab.mutex.Lock()
+	tab.nodeFeed.Send(nil)
+	time.Sleep(100 * time.Millisecond)
+	cancelWait()
+	time.Sleep(100 * time.Millisecond)
+
+	sent := make(chan struct{})
+	go func() {
+		tab.nodeFeed.Send(nil)
+		tab.nodeFeed.Send(nil)
+		close(sent)
+	}()
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Error("deadlock detected: nodeFeed.Send blocked while holding Table.mutex")
+	}
+	tab.mutex.Unlock()
+	<-waitDone
 }
 
 func newkey() *ecdsa.PrivateKey {

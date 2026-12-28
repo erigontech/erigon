@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,10 @@ import (
 type attesterSlashingStore struct {
 	forkchoice.ForkChoiceStorage
 	onAttesterSlashing func(*cltypes.AttesterSlashing, bool) error
+	rejects            bool
 }
+
+func (s *attesterSlashingStore) RejectsStandaloneAttesterSlashings() bool { return s.rejects }
 
 func (s *attesterSlashingStore) OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
 	return s.onAttesterSlashing(slashing, test)
@@ -81,14 +85,16 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		publishCalls int
 		pooled       bool
 		tampered     bool
+		disabled     bool
 	}{
 		{name: "validated", status: http.StatusOK, publishCalls: 1},
-		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK},
-		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK},
+		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1},
+		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1},
 		{name: "invalid", err: errors.New("invalid attester slashing"), status: http.StatusBadRequest},
 		{name: "pooled ignore", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "pooled wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "tampered pooled request", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true, tampered: true},
+		{name: "disabled", status: http.StatusBadRequest, disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -107,13 +113,14 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 				tamperedSSZ, err := slashing.EncodeSSZ(nil)
 				require.NoError(t, err)
 				require.NotEqual(t, encoded, tamperedSSZ)
+				encoded = tamperedSSZ
 			}
 			body, err := json.Marshal(slashing)
 			require.NoError(t, err)
 			publisher := gossip_mock.NewMockGossip(ctrl)
 			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil).Times(tc.publishCalls)
 			calls := 0
-			store := &attesterSlashingStore{onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
+			store := &attesterSlashingStore{rejects: tc.disabled, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
 				calls++
 				require.Equal(t, slashing, req)
 				require.False(t, test)
@@ -132,6 +139,11 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
 			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
 			require.Equal(t, tc.status, recorder.Code)
+			if tc.status == http.StatusBadRequest && tc.err == nil {
+				require.Zero(t, calls)
+				require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
+				return
+			}
 			require.Equal(t, 1, calls)
 		})
 	}
@@ -172,13 +184,97 @@ func TestPoolAttesterSlashingRetriesFailedPublication(t *testing.T) {
 		sentinel:        &nonNilSentinelClient{},
 		gossipManager:   publisher,
 	}
-	for range 2 {
+	for _, want := range []int{http.StatusInternalServerError, http.StatusOK} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
 		handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
-		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, want, recorder.Code)
 	}
 	require.Equal(t, 2, calls)
+}
+
+func TestPoolSubmissionsReportFailedPublication(t *testing.T) {
+	publishErr := errors.New("topic not found")
+	for _, tc := range []struct {
+		name        string
+		topic       string
+		status      int
+		failedIndex int
+		post        func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder
+	}{
+		{
+			name:   "voluntary exit",
+			topic:  clgossip.TopicNameVoluntaryExit,
+			status: http.StatusInternalServerError,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockVoluntaryExitService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil)
+				handler := &ApiHandler{logger: log.Root(), voluntaryExitService: service, gossipManager: gossipManager}
+				body, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7}})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+				return recorder
+			},
+		},
+		{
+			name:        "bls to execution change",
+			topic:       clgossip.TopicNameBlsToExecutionChange,
+			status:      http.StatusBadRequest,
+			failedIndex: 1,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockBLSToExecutionChangeService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil).Times(2)
+				handler := &ApiHandler{logger: log.Root(), blsToExecutionChangeService: service, gossipManager: gossipManager}
+				body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{
+					{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: 7}},
+					{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: 8}},
+				})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+				return recorder
+			},
+		},
+		{
+			name:        "sync committee contribution",
+			topic:       clgossip.TopicNameSyncCommitteeContributionAndProof,
+			status:      http.StatusBadRequest,
+			failedIndex: 1,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockSyncContributionService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+				handler := &ApiHandler{logger: log.Root(), beaconChainCfg: &clparams.MainnetBeaconConfig, syncContributionAndProofsService: service, gossipManager: gossipManager}
+				setDutiesClockEpoch(handler, handler.beaconChainCfg.BellatrixForkEpoch)
+				aggregationBits := make([]byte, cltypes.DefaultSyncCommitteeAggregationBitsSize)
+				aggregationBits[0] = 1
+				body, err := json.Marshal([]*cltypes.SignedContributionAndProof{
+					{Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{Slot: 1, AggregationBits: aggregationBits}}},
+					{Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{Slot: 2, AggregationBits: aggregationBits}}},
+				})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/contribution_and_proofs", bytes.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				handler.PostEthV1ValidatorContributionsAndProofs(recorder, request)
+				return recorder
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			gossipManager := gossip_mock.NewMockGossip(ctrl)
+			published := gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(nil).Times(tc.failedIndex)
+			gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(publishErr).After(published)
+			recorder := tc.post(t, ctrl, gossipManager)
+			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			if tc.status == http.StatusBadRequest {
+				var resp poolingError
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+				require.Equal(t, []poolingFailure{{Index: tc.failedIndex, Message: publishErr.Error()}}, resp.Failures)
+			}
+		})
+	}
 }
 
 func TestPoolAttesterSlashingRejectsDisjointIndices(t *testing.T) {
@@ -196,6 +292,7 @@ func TestPoolAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 					if route == "v1" {
 						clock.EXPECT().GetCurrentEpoch().Return(epoch)
 					}
+					clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
 					anchor := state.New(&cfg)
 					anchor.SetVersion(version)
 					synced := synced_data.NewSyncedDataManager(&cfg, true)
@@ -306,7 +403,8 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 			request: func(t *testing.T, s *state.CachingBeaconState, key *bls.PrivateKey, pooled *cltypes.AttesterSlashing) *cltypes.AttesterSlashing {
 				return newSlashing(t, s, key, common.Hash{3}, common.Hash{4})
 			},
-			status: http.StatusOK,
+			status:  http.StatusOK,
+			publish: true,
 		},
 		{
 			name: "seen indices with invalid signature",
@@ -331,6 +429,7 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 			clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+			clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
 			key, err := bls.NewPrivateKeyFromIKM(make([]byte, 32))
 			require.NoError(t, err)
 			var pubKey common.Bytes48
@@ -380,10 +479,13 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 				require.NoError(t, anchor.SetValidatorSlashed(0, true))
 				require.NoError(t, synced.OnHeadState(anchor))
 			}
-			require.Equal(t, tc.status, submit(tc.request(t, anchor, key, pooled)))
+			req := tc.request(t, anchor, key, pooled)
+			require.Equal(t, tc.status, submit(req))
 			require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
 			if tc.publish {
-				require.Equal(t, [][]byte{pooledSSZ}, published)
+				reqSSZ, err := req.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{reqSSZ}, published)
 			} else {
 				require.Empty(t, published)
 			}
@@ -1105,30 +1207,70 @@ func TestPoolProposerSlashingRejectsNullHeadersDuringDecode(t *testing.T) {
 	}
 }
 
-func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service := services_mock.NewMockProposerSlashingService(ctrl)
-	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	proposerSlashing := &cltypes.ProposerSlashing{
-		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
-		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
-	}
-	requestBody, err := json.Marshal(proposerSlashing)
+func TestPoolProposerSlashingPublishesEachValidSubmissionOfSameProposer(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
 	require.NoError(t, err)
-	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).Times(1)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	st.SetValidatorAtIndex(0, solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch))
+	domain, err := st.GetDomain(cfg.DomainBeaconProposer, state.Epoch(st))
+	require.NoError(t, err)
+	sign := func(root common.Hash) *cltypes.SignedBeaconBlockHeader {
+		header := &cltypes.BeaconBlockHeader{Slot: st.Slot(), ProposerIndex: 0, BodyRoot: root}
+		signingRoot, err := fork.ComputeSigningRoot(header, domain)
+		require.NoError(t, err)
+		return &cltypes.SignedBeaconBlockHeader{Header: header, Signature: common.Bytes96(key.Sign(signingRoot[:]).Bytes())}
+	}
+	h1, h2, h3 := sign(common.Hash{1}), sign(common.Hash{2}), sign(common.Hash{3})
+	first := &cltypes.ProposerSlashing{Header1: h1, Header2: h2}
+	swapped := &cltypes.ProposerSlashing{Header1: h2, Header2: h1}
+	different := &cltypes.ProposerSlashing{Header1: h1, Header2: h3}
+	badSignature := &cltypes.ProposerSlashing{Header1: h1, Header2: &cltypes.SignedBeaconBlockHeader{Header: h3.Header, Signature: h2.Signature}}
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := pool.NewOperationsPool(&cfg)
+	var published [][]byte
+	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameProposerSlashing, gomock.Any()).DoAndReturn(func(_ context.Context, _ string, data []byte) error {
+		published = append(published, data)
+		if len(published) == 1 {
+			return errors.New("topic not found")
+		}
+		return nil
+	}).AnyTimes()
 	handler := &ApiHandler{
 		logger:                  log.Root(),
 		sentinel:                &nonNilSentinelClient{},
-		proposerSlashingService: service,
+		operationsPool:          opPool,
+		proposerSlashingService: services.NewProposerSlashingService(opPool, syncedData, &cfg, nil, beaconevents.NewEventEmitter()),
 		gossipManager:           gossipManager,
 	}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(requestBody))
+	var want [][]byte
+	submit := func(name string, slashing *cltypes.ProposerSlashing, status int) {
+		body, err := json.Marshal(slashing)
+		require.NoError(t, err)
+		if status != http.StatusBadRequest {
+			encoded, err := slashing.EncodeSSZ(nil)
+			require.NoError(t, err)
+			want = append(want, encoded)
+		}
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolProposerSlashings(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(body)))
+		require.Equal(t, status, recorder.Code, "%s: %s", name, recorder.Body)
+		require.Equal(t, want, published, name)
+	}
+	submit("failed publish", first, http.StatusInternalServerError)
+	submit("swapped headers", swapped, http.StatusOK)
+	submit("different slashing", different, http.StatusOK)
+	submit("bad signature", badSignature, http.StatusBadRequest)
+	submit("retry", first, http.StatusOK)
+	require.Equal(t, []*cltypes.ProposerSlashing{first}, opPool.ProposerSlashingsPool.Raw())
 
-	handler.PostEthV1BeaconPoolProposerSlashings(recorder, request)
-
-	require.Equal(t, http.StatusOK, recorder.Code)
+	require.True(t, opPool.ProposerSlashingsPool.DeleteIfExist(pool.ComputeKeyForProposerSlashing(first)))
+	submit("retry after removal from the pool", first, http.StatusOK)
 }
 
 func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
@@ -1226,6 +1368,73 @@ func TestPoolVoluntaryExitRepublishesPooledExitWhenIgnored(t *testing.T) {
 	handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+}
+
+func TestPoolVoluntaryExitRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	validator := solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	st.ValidatorSet().Set(0, validator)
+	require.NoError(t, st.SetSlot(100*cfg.SlotsPerEpoch))
+
+	domain, err := st.GetDomain(cfg.DomainVoluntaryExit, 1)
+	require.NoError(t, err)
+	exit := &cltypes.VoluntaryExit{Epoch: 1, ValidatorIndex: 0}
+	root, err := fork.ComputeSigningRoot(exit, domain)
+	require.NoError(t, err)
+	signed := &cltypes.SignedVoluntaryExit{VoluntaryExit: exit, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal(signed)
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		VoluntaryExitsPool: pool.NewOperationPool[uint64, *cltypes.SignedVoluntaryExit](1, "voluntaryExitsPool"),
+	}
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	service := services.NewVoluntaryExitService(
+		*opPool,
+		beaconevents.NewEventEmitter(),
+		syncedData,
+		&cfg,
+		eth_clock.NewEthereumClockWithNow(0, st.GenesisValidatorsRoot(), &cfg, func() time.Time {
+			return time.Unix(int64(100*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+		}),
+		verifier,
+	)
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := signed.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, encoded).Return(nil).Times(2)
+	handler := &ApiHandler{
+		logger:               log.Root(),
+		operationsPool:       *opPool,
+		voluntaryExitService: service,
+		gossipManager:        gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(1, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 1}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(2, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 2}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+	gossipMsg := &services.SignedVoluntaryExitForGossip{SignedVoluntaryExit: signed}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
 }
 
 func TestPoolVoluntaryExits(t *testing.T) {
@@ -1429,6 +1638,66 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			require.Equal(t, []*cltypes.SignedBLSToExecutionChange{pooled}, opPool.BLSToExecutionChangesPool.Raw())
 		})
 	}
+}
+
+func TestPoolBlsToExecutionChangesRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetCapellaRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	hashed := crypto.Sha256(pubkey[:])
+	credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+	copy(credentials[1:], hashed[1:])
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(0, credentials)
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkey, To: common.Address{0xab}}
+	root, err := fork.ComputeSigningRoot(message, domain)
+	require.NoError(t, err)
+	change := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change})
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		BLSToExecutionChangesPool: pool.NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](1, "blsToExecutionChangesPool"),
+	}
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.CapellaForkEpoch).AnyTimes()
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := change.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameBlsToExecutionChange, encoded).Return(nil).Times(2)
+	service := services.NewBLSToExecutionChangeService(*opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, clock, verifier)
+	handler := &ApiHandler{
+		operationsPool:              *opPool,
+		blsToExecutionChangeService: service,
+		gossipManager:               gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	otherKey := common.Bytes96{99}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(otherKey, &cltypes.SignedBLSToExecutionChange{Signature: otherKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	thirdKey := common.Bytes96{100}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(thirdKey, &cltypes.SignedBLSToExecutionChange{Signature: thirdKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	gossipMsg := &services.SignedBLSToExecutionChangeForGossip{SignedBLSToExecutionChange: change}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
 }
 
 func TestPoolBlsToExecutionChangesWithBellatrixHead(t *testing.T) {
@@ -1766,6 +2035,14 @@ func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
 }
 
 func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
+	for _, known := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateAlreadyCovered} {
+		t.Run(known.Error(), func(t *testing.T) {
+			testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t, known)
+		})
+	}
+}
+
+func testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T, known error) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockAggregateAndProofService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -1792,7 +2069,7 @@ func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
 	require.NoError(t, err)
 
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(
-		fmt.Errorf("%w: %w", services.ErrIgnore, services.ErrAggregatorAlreadyKnown),
+		fmt.Errorf("%w: %w", services.ErrIgnore, known),
 	)
 	handler := &ApiHandler{
 		logger:                    log.Root(),
@@ -2093,7 +2370,7 @@ func TestPoolSyncCommitteesRejectsValidatorOutsideCommittee(t *testing.T) {
 	committee := s.CurrentSyncCommittee().Copy()
 	keys := committee.GetCommittee()
 	for i := range keys {
-		keys[i] = member
+		keys[i] = common.Bytes48(member)
 	}
 	committee.SetCommittee(keys)
 	require.NoError(t, s.SetCurrentSyncCommittee(committee))
@@ -2827,35 +3104,37 @@ func TestPoolAttestationsFailWhenBlockDoesNotArrive(t *testing.T) {
 	blockNotSeen := fmt.Errorf("%w: %w: %v", services.ErrIgnore, services.ErrBlockNotSeen, common.Hash{})
 	for _, tt := range poolAttestationRequests(t, 3) {
 		t.Run(tt.name, func(t *testing.T) {
-			_, _, _, s, _, handler, _, sd, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-			require.NoError(t, sd.OnHeadState(s))
-			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
-			handler.netConfig = &netCfg
-			cfg := *handler.beaconChainCfg
-			cfg.SecondsPerSlot = 1
-			handler.beaconChainCfg = &cfg
-			handler.forkchoiceStore = &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
+			synctest.Test(t, func(t *testing.T) {
+				_, _, _, s, _, handler, _, sd, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+				require.NoError(t, sd.OnHeadState(s))
+				netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+				handler.netConfig = &netCfg
+				cfg := *handler.beaconChainCfg
+				cfg.SecondsPerSlot = 1
+				handler.beaconChainCfg = &cfg
+				handler.forkchoiceStore = &arrivingHeaderStore{ForkChoiceStorageMock: fcu}
 
-			ctrl := gomock.NewController(t)
-			attestationService := services_mock.NewMockAttestationService(ctrl)
-			attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(blockNotSeen).Times(3)
-			handler.attestationService = attestationService
-			mockGossip := gossip_mock.NewMockGossip(ctrl)
-			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-			handler.gossipManager = mockGossip
+				ctrl := gomock.NewController(t)
+				attestationService := services_mock.NewMockAttestationService(ctrl)
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(blockNotSeen).Times(3)
+				handler.attestationService = attestationService
+				mockGossip := gossip_mock.NewMockGossip(ctrl)
+				mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				handler.gossipManager = mockGossip
 
-			start := time.Now()
-			recorder := servePoolAttestations(t, handler, tt)
-			elapsed := time.Since(start)
-			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-			require.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
-			require.Less(t, elapsed, 1900*time.Millisecond)
-			var response poolingError
-			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-			require.Len(t, response.Failures, 3)
-			for i, failure := range response.Failures {
-				require.Equal(t, poolingFailure{Index: i, Message: blockNotSeen.Error()}, failure)
-			}
+				start := time.Now()
+				recorder := servePoolAttestations(t, handler, tt)
+				elapsed := time.Since(start)
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				require.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+				require.Less(t, elapsed, 1900*time.Millisecond)
+				var response poolingError
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+				require.Len(t, response.Failures, 3)
+				for i, failure := range response.Failures {
+					require.Equal(t, poolingFailure{Index: i, Message: blockNotSeen.Error()}, failure)
+				}
+			})
 		})
 	}
 }
@@ -3021,7 +3300,7 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	without := func(committee *solid.SyncCommittee) []common.Bytes48 {
 		keys := committee.GetCommittee()
 		for i := range keys {
-			if keys[i] == publicKey {
+			if keys[i] == common.Bytes48(publicKey) {
 				keys[i] = common.Bytes48{}
 			}
 		}
@@ -3030,7 +3309,7 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	current, next := s.CurrentSyncCommittee().Copy(), s.NextSyncCommittee().Copy()
 	current.SetCommittee(without(current))
 	nextKeys := without(next)
-	nextKeys[cfg.SyncCommitteeSize/cfg.SyncCommitteeSubnetCount] = publicKey // first member of subnet 1
+	nextKeys[cfg.SyncCommitteeSize/cfg.SyncCommitteeSubnetCount] = common.Bytes48(publicKey) // first member of subnet 1
 	next.SetCommittee(nextKeys)
 	require.NoError(t, s.SetCurrentSyncCommittee(current))
 	require.NoError(t, s.SetNextSyncCommittee(next))

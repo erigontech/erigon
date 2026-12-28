@@ -134,6 +134,9 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return nil, err
 	}
+	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
 
 	var begin, end uint64
 
@@ -142,6 +145,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		return nil, beginErr
 	}
 	defer tx.Rollback()
+	tx = rpchelper.PinToOverlay(tx, nil)
 
 	if crit.BlockHash != nil {
 		number, err := api.BaseAPI.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
@@ -188,6 +192,24 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCriteria, logOptions filters.LogFilterOptions) (types.Logs, error) {
 	if logOptions.LogCount != 0 && logOptions.BlockCount != 0 {
 		return nil, errors.New("logs count & block count are ambigious")
+	}
+	if !logOptions.IgnoreTopicsOrder {
+		if err := crit.ValidateTopicPositions(); err != nil {
+			return nil, err
+		}
+	}
+	topicsMap := make(map[common.Hash]struct{})
+	for i := range crit.Topics {
+		for j := range crit.Topics[i] {
+			topicsMap[crit.Topics[i][j]] = struct{}{}
+		}
+	}
+	indexCrit := crit
+	if logOptions.IgnoreTopicsOrder {
+		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
+	}
+	if err := checkLogQueryLimit(indexCrit, api.logQueryLimit); err != nil {
+		return nil, err
 	}
 	ignoreTopicOrder := logOptions.IgnoreTopicsOrder
 	userProvidedCountLimit := logOptions.LogCount != 0 || logOptions.BlockCount != 0
@@ -273,16 +295,6 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	for _, v := range crit.Addresses {
 		addrMap[v] = struct{}{}
 	}
-	topicsMap := make(map[common.Hash]struct{})
-	for i := range crit.Topics {
-		for j := range crit.Topics[i] {
-			topicsMap[crit.Topics[i][j]] = struct{}{}
-		}
-	}
-	indexCrit := crit
-	if logOptions.IgnoreTopicsOrder {
-		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
-	}
 	// The Logs should retrieve from latest to oldest order=Descend
 	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, indexCrit, order.Desc)
 	if err != nil {
@@ -297,6 +309,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 	var blockHash common.Hash
 	var header *types.Header
+	var block *types.Block
 	var blockCount, timestamp uint64
 	checkRange := api.checkPruneBlocksRange
 	// Block-count queries must not return a partial block when older
@@ -327,11 +340,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 					return nil, err
 				}
 			}
-			if header, err = api._blockReader.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
-			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
 			blockHash = header.Hash()
 			timestamp = header.Time
@@ -339,12 +349,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if isSystemTxn {
 			continue
 		}
-		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
+		txn, err := api.logTxn(ctx, tx, blockNum, txIndex, block)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("transaction not found at block %d, index %d", blockNum, txIndex)
 		}
 
 		if rangeErr != nil && logOptions.LogCount != 0 {

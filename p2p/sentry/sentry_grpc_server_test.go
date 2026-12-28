@@ -2107,3 +2107,79 @@ func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
 		}
 	}
 }
+
+type blockedFailingWriter struct {
+	countingMsgReadWriter
+	release chan struct{}
+}
+
+func (w *blockedFailingWriter) WriteMsg(p2p.Msg) error {
+	<-w.release
+	return io.ErrClosedPipe
+}
+
+func TestWritePeer_LateWriteErrorKeepsReconnectedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		old, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		old.rw = writer
+		ss.peers.Load().peers[id] = old
+		ss.writePeer("", old, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		ss.removePeer(id, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, nil, "closed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		close(writer.release)
+		synctest.Wait()
+
+		require.Same(t, reconnected, ss.getPeer(id))
+		require.NoError(t, reconnected.ctx.Err())
+		require.Nil(t, reconnected.RemoveReason())
+	})
+}
+
+func TestWritePeer_WriteErrorRemovesCurrentPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		peer, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		close(writer.release)
+		peer.rw = writer
+		ss.peers.Load().peers[id] = peer
+		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		require.Nil(t, ss.getPeer(id))
+		require.Error(t, peer.ctx.Err())
+		require.NotNil(t, peer.RemoveReason())
+	})
+}
+
+func TestRun_LateExitKeepsReconnectedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := NewGrpcServer(t.Context(), func() enode.Iterator { return nil }, nil, &p2p.Config{}, direct.ETH69, log.New(), nil, "")
+		status := createDummyStatusData(1, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
+		ss.statusData = status
+
+		old, id := newTestPeerInfoWithEth(t)
+		local, remote := p2p.MsgPipe()
+		done := make(chan *p2p.PeerError, 1)
+		go func() { done <- ss.Protocols[0].Run(old.peer, local) }()
+		_, peerErr := handShake[eth.StatusPacket69](t.Context(), status, remote, direct.ETH69, direct.ETH69, encodeStatusPacket69, compatStatusPacket69, handshakeTimeout)
+		require.Nil(t, peerErr)
+		synctest.Wait() // Run is registered and blocked in ReadMsg
+		require.NotNil(t, ss.getPeer(id))
+
+		ss.removePeerInfo(ss.getPeer(id), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, io.ErrClosedPipe, "write failed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		require.NoError(t, remote.Close())
+		<-done
+
+		require.Same(t, reconnected, ss.getPeer(id))
+	})
+}

@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
@@ -152,9 +152,15 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	signals := stopSignalsOf(ctx)
 	// The provider's wait limit also bounds polling. A batch already fetched
 	// still gets its chance to execute.
+	// The first fetch always runs: a build that starts late must not return an
+	// empty block while the provider has transactions ready.
 	direct := signals.parentBlockWaitStopped == nil && interrupt != nil && !cfg.requireAllTransactions
+	if !cfg.requireAllTransactions && common.Stopped(signals.parentBlockWaitStopped) != nil {
+		// A late build may execute only as long as one that started on time.
+		ba.StartInterruptGrace(signals.stoppedAt.Add(parentBlockWaitGrace))
+	}
 	var pollStart time.Time
-	for cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil {
+	for first := true; first || cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil; first = false {
 		// A direct build only has a flag. Once set, keep the start time of
 		// the interrupted fetch, even if the entire batch was filtered out.
 		if direct {

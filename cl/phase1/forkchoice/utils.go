@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -164,7 +165,7 @@ func (f *ForkChoiceStore) updateCheckpoints(justifiedCheckpoint, finalizedCheckp
 			Block:               finalizedCheckpoint.Root,
 			Epoch:               finalizedCheckpoint.Epoch,
 			State:               blockHeader.Root,
-			ExecutionOptimistic: false,
+			ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 		}
 		f.queueEmit(func() { f.emitters.State().SendFinalizedCheckpoint(data) })
 	}
@@ -183,7 +184,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	// get rid of children
 	finalizedSlot := newFinalized.Epoch * f.beaconCfg.SlotsPerEpoch
 	f.childrens.Range(func(k, v any) bool {
-		if v.(childrens).parentSlot <= finalizedSlot {
+		if v.(childrens).parentSlot <= finalizedSlot && k.(common.Hash) != newFinalized.Root {
 			f.childrens.Delete(k)
 			delete(f.headSet, k.(common.Hash))
 		}
@@ -216,6 +217,28 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		}
 		return true
 	})
+	f.advanceVerifiedFinalizedSlotLocked()
+	// No block is imported on top of a fork that conflicts with finality, so a verdict for its blocks may never come.
+	if f.optimisticStore != nil {
+		ancestors := map[common.Hash]struct{}{}
+		lowestSlot := uint64(math.MaxUint64)
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			ancestors[root], lowestSlot = struct{}{}, header.Slot
+			root = header.ParentRoot
+		}
+		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has || header.Slot < lowestSlot || header.Slot > finalizedSlot {
+				return false
+			}
+			_, isAncestor := ancestors[root]
+			return !isAncestor
+		})
+	}
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
@@ -242,6 +265,17 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	// Guard against uint64 underflow during the first 3 epochs after genesis.
 	if newFinalized.Epoch > 3 {
 		slotToPrune := ((newFinalized.Epoch - 3) * f.beaconCfg.SlotsPerEpoch) - 1
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			slotToPrune = min(slotToPrune, header.Slot)
+			if f.forkGraph.HasBeaconStateOnDisk(root) {
+				break
+			}
+			root = header.ParentRoot
+		}
 		f.queuePrune(slotToPrune)
 	}
 }
