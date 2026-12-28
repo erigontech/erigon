@@ -305,6 +305,8 @@ func TestFreshestFirstRanksEpochZeroBeforeFailedProbe(t *testing.T) {
 
 func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
 	_, st, _ := tests.GetPhase0Random()
+	st.ResetCurrentEpochAttestations()
+	st.ResetPreviousEpochAttestations()
 	cfg := st.BeaconConfig()
 	for _, tc := range []struct {
 		name         string
