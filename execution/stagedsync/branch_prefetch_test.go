@@ -396,3 +396,14 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	queue := <-spareQueue
 	require.Zero(t, len(queue), "the handed-off queue must be drained")
 }
+
+func TestBranchPrefetcherStartsNoWorkerWithOneP(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	db := &blockingPrefetchDB{started: make(chan struct{}, 1), release: make(chan struct{})}
+	p := newBranchPrefetcher(context.Background(), db)
+	p.add(prefetchItem{account: common.Hash{1}})
+	require.Never(t, func() bool { return len(db.started) > 0 }, 50*time.Millisecond, time.Millisecond,
+		"with one P a prefetch cannot overlap the fold, so no worker may read")
+	close(db.release)
+	p.close()
+}
