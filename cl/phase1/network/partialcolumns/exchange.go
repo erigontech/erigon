@@ -18,7 +18,6 @@ package partialcolumns
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -40,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/p2p"
 	serviceintf "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
@@ -56,11 +56,12 @@ const (
 	refreshInterval = time.Second
 
 	// Limits for received cell messages that are not decoded yet.
-	maxQueuedMessages = 1024
-	maxQueuedBytes    = 32 << 20
-	maxQueuedPerPeer  = 256
+	maxQueuedMessages        = 1024                  // all 128 columns from 8 mesh peers
+	maxQueuedBytes           = 32 << 20              // about 760 full columns of 21 blobs
+	maxQueuedMessagesPerPeer = maxQueuedMessages / 4 // all columns of two blocks
+	maxQueuedBytesPerPeer    = maxQueuedBytes / 4    // one peer cannot take the space of the others
 
-	maxQueuedFeedback = 1024
+	maxQueuedFeedback = maxQueuedMessages // one result for each message
 )
 
 var (
@@ -77,9 +78,8 @@ type peerStates = map[peer.ID]*peerState
 
 // exchangeConfig connects an exchange to the rest of the node. Only currentSlot is called on the pubsub loop.
 type exchangeConfig struct {
-	beacon            *clparams.BeaconChainConfig
-	heartbeatInterval time.Duration // of gossipsub
-	currentSlot       func() uint64
+	beacon      *clparams.BeaconChainConfig
+	currentSlot func() uint64
 	// block returns an imported block, with the columns whose topics use partial messages. It returns errUnknownBlock if
 	// the block is not imported, and another error if the block is invalid.
 	block func(root common.Hash) (blockInfo, error)
@@ -91,7 +91,7 @@ type exchangeConfig struct {
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
 }
 
-// exchange trades the cells of data columns with peers over the partial messages of gossipsub. It tells each peer which
+// exchange exchanges the cells of data columns with peers over the partial messages of gossipsub. It tells each peer which
 // cells the node has and requests the others. It sends a peer only cells that the peer requested.
 type exchange struct {
 	ctx            context.Context
@@ -108,12 +108,12 @@ type exchange struct {
 
 	// mu is not held during calls to pubsub or the functions of the config. Of the assembler, only addBlock is called
 	// with it.
-	mu             sync.Mutex
-	blocks         map[common.Hash]*exchangedBlock // all of them are under assembly
-	dirty          map[columnRef]struct{}          // columns to publish
-	feedback       []feedback
-	queuedBytes    int // in received
-	queuedMessages map[peer.ID]int
+	mu           sync.Mutex
+	blocks       map[common.Hash]*exchangedBlock // the blocks under assembly
+	dirty        map[columnRef]struct{}          // columns to publish
+	feedback     []feedback
+	queuedBytes  int // in received
+	queuedByPeer map[peer.ID]queueUse
 
 	// These fields are only used on the pubsub loop.
 	streams map[peer.ID]*outboundStream
@@ -125,6 +125,9 @@ type exchangedBlock struct {
 	version clparams.StateVersion
 	needed  []uint64
 }
+
+// queueUse is what the messages of one peer use in the received queue.
+type queueUse struct{ messages, bytes int }
 
 type columnRef struct {
 	root   common.Hash
@@ -157,7 +160,7 @@ func newExchange(ctx context.Context, config exchangeConfig) *exchange {
 		wake:           make(chan struct{}, 1),
 		blocks:         make(map[common.Hash]*exchangedBlock),
 		dirty:          make(map[columnRef]struct{}),
-		queuedMessages: make(map[peer.ID]int),
+		queuedByPeer:   make(map[peer.ID]queueUse),
 		streams:        make(map[peer.ID]*outboundStream),
 	}
 	x.assembler = newAssembler(ctx, config.complete, x.onReject, x.onProgress)
@@ -180,7 +183,7 @@ func (x *exchange) extension() *partialmessages.PartialMessagesExtension[*peerSt
 		Logger:             slog.New(slog.DiscardHandler),
 		OnIncomingRPC:      x.onIncomingRPC,
 		OnEmitGossip:       x.onEmitGossip,
-		GroupTTLByHeatbeat: int(2 * slot / x.config.heartbeatInterval),
+		GroupTTLByHeatbeat: int(2 * slot / p2p.GossipSubHeartbeatInterval),
 	}
 }
 
@@ -316,12 +319,13 @@ func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, 
 func (x *exchange) enqueue(m cellMessage) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(m.sidecar) > x.maxMessageSize || len(x.received) == cap(x.received) ||
-		x.queuedBytes+len(m.sidecar) > maxQueuedBytes || x.queuedMessages[m.from] >= maxQueuedPerPeer {
+	size, use := len(m.sidecar), x.queuedByPeer[m.from]
+	if size > x.maxMessageSize || len(x.received) == cap(x.received) || x.queuedBytes+size > maxQueuedBytes ||
+		use.messages >= maxQueuedMessagesPerPeer || use.bytes+size > maxQueuedBytesPerPeer {
 		return false
 	}
-	x.queuedBytes += len(m.sidecar)
-	x.queuedMessages[m.from]++
+	x.queuedBytes += size
+	x.queuedByPeer[m.from] = queueUse{messages: use.messages + 1, bytes: use.bytes + size}
 	x.received <- m // does not block: only enqueue sends, and it holds the lock
 	return true
 }
@@ -332,17 +336,25 @@ func (x *exchange) runReceiver() {
 		case <-x.ctx.Done():
 			return
 		case m := <-x.received:
-			x.mu.Lock()
-			x.queuedBytes -= len(m.sidecar)
-			if x.queuedMessages[m.from]--; x.queuedMessages[m.from] == 0 {
-				delete(x.queuedMessages, m.from)
-			}
-			x.mu.Unlock()
+			x.dequeued(m)
 			if err := x.receive(m); err != nil && !serviceintf.IsIgnore(err) {
 				log.Debug("[partialcolumns] received invalid cells", "peer", m.from, "column", m.column, "err", err)
 				x.addFeedback(m.topic, m.from, pubsub.PeerFeedbackInvalidMessage)
 			}
 		}
+	}
+}
+
+func (x *exchange) dequeued(m cellMessage) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.queuedBytes -= len(m.sidecar)
+	use := x.queuedByPeer[m.from]
+	use.messages--
+	use.bytes -= len(m.sidecar)
+	x.queuedByPeer[m.from] = use
+	if use == (queueUse{}) {
+		delete(x.queuedByPeer, m.from)
 	}
 }
 
@@ -470,25 +482,24 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 	return dirty, feedback
 }
 
-// refresh forgets old blocks and publishes the columns of the others again, for new mesh peers and repeated requests.
+// refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests. An older block stays
+// until the assembler drops it, because its queued cells can still give feedback.
 func (x *exchange) refresh() {
 	current := x.config.currentSlot()
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for root, b := range x.blocks {
-		if !isRecent(b.slot, current) {
-			delete(x.blocks, root)
-			continue
+		if isRecent(b.slot, current) {
+			x.markBlock(root, b)
 		}
-		x.markBlock(root, b)
 	}
 }
 
 // publish sends each peer what it needs to know or requested about the column.
 func (x *exchange) publish(ref columnRef) error {
 	column, ok := x.assembler.snapshot(ref.root, ref.column)
-	if !ok {
-		return nil // the block was dropped, or the column is not needed
+	if !ok || !x.isRecent(column.slot) {
+		return nil // the block was dropped or is too old, or the column is not needed
 	}
 	topic, ok := x.config.topic(column.slot, column.index)
 	if !ok {
@@ -499,7 +510,11 @@ func (x *exchange) publish(ref columnRef) error {
 	if err != nil {
 		return err
 	}
-	return x.publishPartial(topic, encodeGroupID(column.root, column.slot), func(peers peerStates, requestsPartial func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
+	groupID, err := encodeGroupID(column.root, column.slot)
+	if err != nil {
+		return err
+	}
+	return x.publishPartial(topic, groupID, func(peers peerStates, requestsPartial func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
 		return func(yield func(peer.ID, partialmessages.PublishAction) bool) {
 			encoded := make(map[string][]byte)
 			for id := range peers {
@@ -538,11 +553,10 @@ func (x *exchange) publish(ref columnRef) error {
 	})
 }
 
-func encodeGroupID(root common.Hash, slot uint64) []byte {
-	id := make([]byte, 0, groupIDLength)
-	id = append(id, groupIDVersion)
-	id = append(id, root[:]...)
-	return binary.LittleEndian.AppendUint64(id, slot)
+func encodeGroupID(root common.Hash, slot uint64) ([]byte, error) {
+	groupID := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion)
+	groupID.BeaconBlockRoot, groupID.Slot = root, slot
+	return groupID.EncodeSSZ([]byte{groupIDVersion})
 }
 
 func decodeGroupID(id []byte) (*cltypes.PartialDataColumnGroupID, error) {

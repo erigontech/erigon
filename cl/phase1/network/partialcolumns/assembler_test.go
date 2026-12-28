@@ -405,6 +405,19 @@ func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
 	})
 }
 
+func TestAssemblerRejectsConflictWithoutBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+		h.setBudget(0)
+		require.ErrorIs(t, h.addCells("b", testRoot, []das.PartialCell{testCell(1, 1)}), errBudgetUsed)
+		require.ErrorIs(t, h.addCells("bad", testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+	})
+}
+
 func (h *harness) setBudget(cells int) {
 	h.assembler.mu.Lock()
 	defer h.assembler.mu.Unlock()

@@ -48,12 +48,11 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 	require.NoError(t, err)
 	node := &gossipNode{host: h, completed: make(chan []byte, 10)}
 	node.exchange = newExchange(t.Context(), exchangeConfig{
-		beacon:            &clparams.MainnetBeaconConfig,
-		heartbeatInterval: pubsub.GossipSubHeartbeatInterval,
-		currentSlot:       func() uint64 { return testSlot },
-		block:             func(common.Hash) (blockInfo, error) { return block, nil },
-		topic:             func(_, column uint64) (string, bool) { return testTopic(column), true },
-		cells:             testPrepare,
+		beacon:      &clparams.MainnetBeaconConfig,
+		currentSlot: func() uint64 { return testSlot },
+		block:       func(common.Hash) (blockInfo, error) { return block, nil },
+		topic:       func(_, column uint64) (string, bool) { return testTopic(column), true },
+		cells:       testPrepare,
 		complete: func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error {
 			encoded, err := columns[0].EncodeSSZ(nil)
 			require.NoError(t, err)

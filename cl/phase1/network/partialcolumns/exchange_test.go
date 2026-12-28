@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -113,9 +114,8 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 		plain:    make(map[peer.ID]bool),
 	}
 	node.exchange = newExchange(n.t.Context(), exchangeConfig{
-		beacon:            &clparams.MainnetBeaconConfig,
-		heartbeatInterval: 700 * time.Millisecond,
-		currentSlot:       n.slot.Load,
+		beacon:      &clparams.MainnetBeaconConfig,
+		currentSlot: n.slot.Load,
 		block: func(root common.Hash) (blockInfo, error) {
 			node.sync() // blocks if this is called on the loop
 			if root == invalidRoot {
@@ -282,7 +282,15 @@ func (n *testNode) state(column uint64, id peer.ID) (state *peerState) {
 	return state
 }
 
-var testGroupID = encodeGroupID(testRoot, testSlot)
+var testGroupID = groupIDOf(testRoot, testSlot)
+
+func groupIDOf(root common.Hash, slot uint64) []byte {
+	id, err := encodeGroupID(root, slot)
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
 
 func testColumn(column uint64) *cltypes.DataColumnSidecar {
 	sidecar := testSidecar(column, testBlobs, testBlobs)
@@ -547,7 +555,7 @@ func TestExchangeKeepsRequestUntilImport(t *testing.T) {
 		a.openStream("b")
 		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3), bits(3, 0, 1, 2)), nil))
 		slot := time.Duration(a.config.beacon.SecondsPerSlot) * time.Second
-		for range 2 * slot / a.config.heartbeatInterval {
+		for range 2 * slot / p2p.GossipSubHeartbeatInterval {
 			a.run(a.ext.Heartbeat)
 		}
 		require.NoError(t, a.addColumn(testColumn(1)))
@@ -604,8 +612,8 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"unknown group version":    {groupID: otherVersion, metadata: []byte{1}, sidecar: []byte{1}},
 		"no group ID":              {metadata: metadata, invalid: true},
 		"short group ID":           {groupID: testGroupID[:40], metadata: metadata, invalid: true},
-		"old slot":                 {groupID: encodeGroupID(testRoot, testSlot-2), metadata: []byte{1}},
-		"future slot":              {groupID: encodeGroupID(testRoot, testSlot+2), metadata: []byte{1}},
+		"old slot":                 {groupID: groupIDOf(testRoot, testSlot-2), metadata: []byte{1}},
+		"future slot":              {groupID: groupIDOf(testRoot, testSlot+2), metadata: []byte{1}},
 		"malformed metadata":       {groupID: testGroupID, metadata: []byte{1}, invalid: true},
 		"metadata with a gap":      {groupID: testGroupID, metadata: gap, invalid: true},
 		"metadata without blobs":   {groupID: testGroupID, metadata: encodeTestMetadata(t, bits(0), bits(0)), invalid: true},
@@ -615,9 +623,9 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"trailing bytes":           {groupID: testGroupID, sidecar: append(slices.Clone(cells), 0), invalid: true},
 		"no cells":                 {groupID: testGroupID, sidecar: encodeTestCells(t), invalid: true},
 		"invalid cell":             {groupID: testGroupID, sidecar: encodeTestCells(t, badCell(1, 0)), invalid: true},
-		"slot of another block":    {groupID: encodeGroupID(testRoot, testSlot+1), sidecar: cells, invalid: true},
-		"unknown block":            {groupID: encodeGroupID(common.Hash{9}, testSlot), sidecar: cells[:100]},
-		"invalid block":            {groupID: encodeGroupID(invalidRoot, testSlot), sidecar: cells, invalid: true},
+		"slot of another block":    {groupID: groupIDOf(testRoot, testSlot+1), sidecar: cells, invalid: true},
+		"unknown block":            {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: cells[:100]},
+		"invalid block":            {groupID: groupIDOf(invalidRoot, testSlot), sidecar: cells, invalid: true},
 		"column not needed":        {groupID: testGroupID, sidecar: cells[:100], topic: testTopic(5)},
 		"topic of another fork":    {groupID: testGroupID, sidecar: cells[:100], topic: "/eth2/05060708/data_column_sidecar_1/ssz_snappy"},
 		"not a column topic":       {groupID: testGroupID, metadata: []byte{1}, topic: "/eth2/01020304/beacon_block/ssz_snappy"},
@@ -676,31 +684,35 @@ func TestExchangeLimitsQueue(t *testing.T) {
 			beacon: &clparams.MainnetBeaconConfig,
 			block:  func(common.Hash) (blockInfo, error) { return blockInfo{}, errUnknownBlock },
 		})
-		message := func(from string, size int) cellMessage {
-			return cellMessage{from: peer.ID(from), groupID: &cltypes.PartialDataColumnGroupID{}, sidecar: make([]byte, size)}
-		}
-		require.False(t, x.enqueue(message("a", x.maxMessageSize+1)))
-		for range maxQueuedPerPeer {
-			require.True(t, x.enqueue(message("a", 1)))
-		}
-		require.False(t, x.enqueue(message("a", 1)), "limit of one peer")
-
-		queued := maxQueuedPerPeer
-		for ; queued < maxQueuedMessages; queued++ {
-			if !x.enqueue(message(fmt.Sprint(queued), x.maxMessageSize)) {
-				break
+		// fill returns how many messages of the peer fit.
+		fill := func(from string, size int) (n int) {
+			for x.enqueue(cellMessage{from: peer.ID(from), groupID: &cltypes.PartialDataColumnGroupID{}, sidecar: make([]byte, size)}) {
+				n++
 			}
+			return n
 		}
-		require.Equal(t, maxQueuedPerPeer+(maxQueuedBytes-maxQueuedPerPeer)/x.maxMessageSize, queued, "limit of the bytes")
-		for ; queued < maxQueuedMessages; queued++ {
-			require.True(t, x.enqueue(message(fmt.Sprint(queued), 0)))
+		require.Zero(t, fill("a", x.maxMessageSize+1))
+		x.maxMessageSize = maxQueuedBytesPerPeer / 2 // as with more blobs
+		require.Equal(t, 2, fill("a", x.maxMessageSize))
+		require.Zero(t, fill("a", 1), "limit of the bytes of one peer")
+		require.Equal(t, maxQueuedMessagesPerPeer, fill("b", 1))
+		require.Equal(t, 2, fill("c", x.maxMessageSize))
+		require.Equal(t, 2, fill("d", x.maxMessageSize))
+		require.Equal(t, 1, fill("e", x.maxMessageSize), "limit of the bytes")
+
+		queued := 2 + maxQueuedMessagesPerPeer + 5
+		for from := 'f'; queued < maxQueuedMessages; from++ {
+			n := fill(string(from), 0)
+			require.NotZero(t, n)
+			queued += n
 		}
-		require.False(t, x.enqueue(message("b", 0)), "limit of the messages")
+		require.Equal(t, maxQueuedMessages, queued)
+		require.Zero(t, fill("z", 0), "limit of the messages")
 
 		go x.runReceiver()
 		synctest.Wait()
 		require.Zero(t, x.queuedBytes)
-		require.Empty(t, x.queuedMessages)
+		require.Empty(t, x.queuedByPeer)
 		require.Empty(t, x.received)
 
 		for range maxQueuedFeedback + 1 {
@@ -710,25 +722,49 @@ func TestExchangeLimitsQueue(t *testing.T) {
 	})
 }
 
-func TestExchangeForgetsOldBlocks(t *testing.T) {
+func TestExchangeStopsPublishingOldBlocks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		a := n.add("a", 1)
 		require.NoError(t, a.addColumn(testColumn(1)))
+		n.slot.Add(1)
+		a.openStream("b")
+		wait(refreshInterval)
+		require.Equal(t, 1, a.metadata, "peers still request columns of the previous slot")
+		n.slot.Add(1)
+		a.openStream("c")
+		a.run(func() { a.ext.EmitGossip(testTopic(1), []peer.ID{"d"}) })
+		wait(refreshInterval)
+		require.Equal(t, 1, a.metadata)
+
+		old := common.Hash{2}
+		a.imported[old] = testBlock(old, testSlot, testBlobs, 1)
+		require.NoError(t, a.addBlock(old))
+		require.NotContains(t, a.blocks, old)
+		delete(a.imported, old)
+		require.ErrorIs(t, a.addBlock(old), errUnknownBlock)
+		column := testColumn(1)
+		column.BeaconBlockRoot = old
+		require.NoError(t, a.addColumn(column), "ignored")
+	})
+}
+
+func TestExchangeRejectsCellsOfOldBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a := n.add("a", 1)
+		verify, hold := a.assembler.verify, make(chan struct{})
+		a.assembler.verify = func(cells []das.PartialCell, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
+			<-hold
+			return verify(cells, commitments)
+		}
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, badCell(1, 0))))
+		n.slot.Add(2)
 		wait(2 * refreshInterval)
-		require.Len(t, a.blocks, 1)
-		n.slot.Add(1)
-		wait(refreshInterval)
-		require.Len(t, a.blocks, 1, "peers still request columns of the previous slot")
-		n.slot.Add(1)
-		wait(refreshInterval)
-		require.Empty(t, a.blocks)
-		require.Empty(t, a.dirty)
-		require.NoError(t, a.addBlock(testRoot))
-		require.Empty(t, a.blocks)
-		delete(a.imported, testRoot)
-		require.NoError(t, a.addColumn(testColumn(1)), "ignored")
-		require.ErrorIs(t, a.addBlock(testRoot), errUnknownBlock)
+		require.Empty(t, a.feedback)
+		close(hold)
+		synctest.Wait()
+		require.Equal(t, []string{"b 1 invalid"}, a.feedback)
 	})
 }
 
@@ -859,7 +895,7 @@ func TestPeerStateIgnoresWrongLength(t *testing.T) {
 }
 
 func TestGroupID(t *testing.T) {
-	id := encodeGroupID(testRoot, 0x0102)
+	id := groupIDOf(testRoot, 0x0102)
 	require.Equal(t, slices.Concat([]byte{1}, testRoot[:], []byte{2, 1, 0, 0, 0, 0, 0, 0}), id)
 	decoded, err := decodeGroupID(id)
 	require.NoError(t, err)
