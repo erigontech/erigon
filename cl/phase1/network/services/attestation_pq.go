@@ -47,9 +47,7 @@ func (s *attestationService) processPQAttestation(validatorIndex uint64, att *At
 	}
 	if applyVote {
 		vote := func() { s.forkchoiceStore.ProcessAttestingIndicies(attestation, []uint64{validatorIndex}) }
-		if att.ImmediateProcess {
-			vote()
-		} else if err := s.batchSignatureVerifier.queueAttestationCallback(vote); err != nil {
+		if err := s.batchSignatureVerifier.queueAttestationCallback(vote); err != nil {
 			return err
 		}
 	}

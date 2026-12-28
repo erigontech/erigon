@@ -319,9 +319,11 @@ func TestAttestationServicePQ(t *testing.T) {
 
 	t.Run("signature of another validator", func(t *testing.T) {
 		service, _, votes := f.attestationService(t)
+		service.batchSignatureVerifier.Start()
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, f.committee[0], message))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), pq.ErrInvalidSignature)
+		require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
 		require.Empty(t, votes.calls())
 	})
 	for _, tc := range []struct {
@@ -341,6 +343,7 @@ func TestAttestationServicePQ(t *testing.T) {
 			f.fc.Headers[f.data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: tc.blockSlot}
 			f.fc.VerifiedPayloads = map[common.Hash]bool{f.data.BeaconBlockRoot: true}
 			service, pqPool, votes := f.attestationService(t)
+			service.batchSignatureVerifier.Start()
 			zero := uint64(0)
 			data := *f.data
 			data.CommitteeIndex = tc.payloadIndex
@@ -349,6 +352,7 @@ func TestAttestationServicePQ(t *testing.T) {
 			require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 			require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
 			require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
+			require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
 			require.Equal(t, tc.calls, votes.calls())
 			for _, voted := range votes.data {
 				require.Equal(t, data, voted)
@@ -408,8 +412,31 @@ func TestAttestationServicePQ(t *testing.T) {
 			require.Equal(t, [][]uint64{{attester}}, votes.calls())
 		})
 	})
+	t.Run("shutdown releases a REST vote waiting for queue space", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			service, pqPool, votes := f.attestationService(t)
+			service.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-2*f.cfg.SecondsPerSlot-1, common.Hash{}, f.cfg)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			verifier := NewBatchSignatureVerifier(ctx, nil)
+			service.batchSignatureVerifier = verifier
+			for range cap(verifier.attestationCallbacks) {
+				verifier.attestationCallbacks <- func() {}
+			}
+			att := newAttestation(f.sign(t, attester, message))
+			result := make(chan error, 1)
+			go func() { result <- service.ProcessMessage(t.Context(), nil, att) }()
+			synctest.Wait()
+			require.Empty(t, result)
+			cancel()
+			require.ErrorIs(t, <-result, context.Canceled)
+			require.Empty(t, pqPool.Singles())
+			require.Empty(t, votes.calls())
+		})
+	})
 	t.Run("vote that loses the claim does not count", func(t *testing.T) {
 		service, pqPool, votes := f.attestationService(t)
+		service.batchSignatureVerifier.Start()
 		t.Cleanup(func() { f.fc.AncestorFn = nil })
 		f.fc.AncestorFn = func(_ common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 			f.fc.AncestorFn = nil
@@ -419,6 +446,7 @@ func TestAttestationServicePQ(t *testing.T) {
 		zero := uint64(0)
 		att := newAttestation(f.sign(t, attester, message))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrAttestationAlreadySeen)
+		require.NoError(t, service.batchSignatureVerifier.FlushAttestations(t.Context()))
 		require.Empty(t, pqPool.Singles())
 		require.Empty(t, votes.calls())
 	})
