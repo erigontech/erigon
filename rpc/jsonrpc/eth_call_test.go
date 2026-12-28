@@ -3415,4 +3415,22 @@ func TestCallsExcludeNextBlockSystemCall(t *testing.T) {
 		require.True(t, readsOwnSlot(written))
 		require.False(t, readsOwnSlot(next))
 	})
+	t.Run("trace_rawTransaction", func(t *testing.T) {
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			rawdb.WriteForkchoiceHead(tx, ch.Blocks[bn-1].Hash()) // execution stays ahead of latest
+			return nil
+		}))
+		traceAPI := newTraceApiForTest(m)
+		read := func(slot uint64) common.Hash {
+			txn, err := types.SignTx(types.NewTransaction(0, reader, new(uint256.Int), 100_000, uint256.NewInt(100*common.GWei), callData(slot)), *signer, testKey)
+			require.NoError(t, err)
+			var encoded bytes.Buffer
+			require.NoError(t, txn.MarshalBinary(&encoded))
+			res, err := traceAPI.RawTransaction(ctx, encoded.Bytes(), []string{TraceTypeTrace})
+			require.NoError(t, err)
+			return common.BytesToHash(res.Output)
+		}
+		require.Equal(t, hashOfWritten, read(written))
+		require.Equal(t, common.Hash{}, read(next))
+	})
 }
