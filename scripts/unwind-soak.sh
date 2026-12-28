@@ -183,23 +183,28 @@ if [[ ${#DEPTHS[@]} -lt ITER ]]; then
     echo "ERROR: --iter=$ITER but only ${#DEPTHS[@]} depths provided" >&2
     exit 2
 fi
-# REGIMES parallels DEPTHS. Each entry is 1..4 mapping to the target's
+# REGIMES parallels DEPTHS. Each entry is 1..5 mapping to the target's
 # storage tier (see regime2mode below). Optional — when unset, the
 # scenario-3 CSV label falls back to "mode_bcd" (ambiguous).
 IFS=',' read -r -a REGIMES <<< "${REGIMES_CSV:-}"
 
-# regime2mode maps the regime index (from `integration regime-depths`)
-# to the mode-A/B/C/D taxonomy used in the CSV phase column:
+# regime2mode maps the regime index (from `integration regime-depths`) to the
+# mode taxonomy used in the CSV phase column. Both run db-outwards, so the
+# letters follow the regimes:
 #   regime 1 → mode-a : target in retained changeset (no unwind)
 #   regime 2 → mode-b : target past changeset, still in MDBX writable-shadow
-#   regime 3 → mode-c : target lands in a per-step retired .kv
-#   regime 4 → mode-d : target lands in a merged/multi-step .kv (split-emit case)
+#   regime 3 → mode-c : target in the volatile snapshot range — the step below
+#                       the newest boundary, where files are still being built,
+#                       merged and published
+#   regime 4 → mode-d : target lands in a settled per-step retired .kv
+#   regime 5 → mode-e : target lands in a merged/multi-step .kv (split-emit case)
 regime2mode() {
     case "$1" in
         1) echo mode_a ;;
         2) echo mode_b ;;
         3) echo mode_c ;;
         4) echo mode_d ;;
+        5) echo mode_e ;;
         *) echo mode_bcd ;; # unknown regime — ambiguous label
     esac
 }
@@ -459,8 +464,9 @@ capture_diag() {
 #   $1 phase label — mode-A/B/C/D taxonomy:
 #      mode_a  target in retained changeset (no unwind)
 #      mode_b  target past changeset but in MDBX writable-shadow
-#      mode_c  target in a per-step retired .kv (mid-step regen, no split)
-#      mode_d  target in a merged/multi-step retired .kv (split emit fires)
+#      mode_c  target in the volatile snapshot range (files still churning)
+#      mode_d  target in a settled per-step retired .kv (mid-step regen, no split)
+#      mode_e  target in a merged/multi-step retired .kv (split emit fires)
 #      mode_bcd  regime unknown (fallback when --regimes not passed)
 #   $2 iter number
 #   $3 depth (blocks below current head)

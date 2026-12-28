@@ -42,14 +42,17 @@ ITER="${ITER:-4}"
 # hits a distinct regime:
 #   1. in changeset  — mode-A window (target above CanUnwindToBlockNum)
 #   2. in mdbx       — mode-B, target step has no .kv file yet
-#   3. per-step file — mode-B, target step in a commitment .kv width==1
-#   4. multi-step    — mode-B, target step in a commitment .kv width>1
-# The subcommand fails loudly if any regime is unreachable — never
-# silently downgrades coverage. Set DEPTHS to override (CSV).
+#   3. volatile      — mode-B, target step is the one below the newest
+#                      boundary, where files are still churning
+#   4. per-step file — mode-B, target step in a settled .kv width==1
+#   5. multi-step    — mode-B, target step in a merged .kv width>1
+# The subcommand fails loudly if regime 4 or 5 is unreachable — never
+# silently downgrades coverage. Regime 3 may be absent; the rest keep
+# their numbers. Set DEPTHS to override (CSV).
 DEPTHS="${DEPTHS:-}"
 # integration binary path — used by Phase 3.5 to compute regime targets.
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
-# Bounds for the regime-3 rebuild unwind (see
+# Bounds for the regime-4 rebuild unwind (see
 # force_perstep_commitment_rebuild). The unwind is a handful of steps,
 # far shallower than any soak iteration, so these are safety nets.
 REBUILD_SETHEAD_TIMEOUT_SEC="${REBUILD_SETHEAD_TIMEOUT_SEC:-3600}"
@@ -542,8 +545,8 @@ stage "Phase 3b: restart with chaindata removed"
 restart_consumer "restart without chaindata" "start2" --drop-chaindata
 
 # Phase 3.5: compute DEPTHS from live file layout via `integration
-# regime-depths`. Requires all 4 regimes to be reachable — a per-step
-# commitment .kv file must exist for regime 3. When the bootstrap set
+# regime-depths`. Requires regimes 1, 2, 4 and 5 to be reachable — a per-step
+# commitment .kv file must exist for regime 4. When the bootstrap set
 # has none, unwind into the shallowest merged boundary so forward
 # re-execution builds one; waiting cannot help, since at chain cadence
 # the next step boundary is hours away. The cap covers the case where
@@ -569,8 +572,8 @@ if [[ -z "$DEPTHS" ]]; then
         # Read reason. regime-depths returns the error, so main prints it bare;
         # older binaries logged it with an [EROR] prefix.
         REASON=$(grep -E 'regime [0-9]+ unreachable' "$RD_OUT" | head -1 | sed 's/.*\[EROR[^]]*\] //')
-        if ! echo "$REASON" | grep -q 'regime 3 unreachable'; then
-            echo "FAIL: integration regime-depths returned nonzero (non-regime-3 reason)"
+        if ! echo "$REASON" | grep -q 'regime 4 unreachable'; then
+            echo "FAIL: integration regime-depths returned nonzero (non-regime-4 reason)"
             cat "$RD_OUT"
             rm -f "$RD_OUT"
             exit 1
@@ -584,7 +587,7 @@ if [[ -z "$DEPTHS" ]]; then
             RD_REBUILT=true
             echo "  no per-step commitment file in the bootstrap set — forcing one via setHead to $REBUILD_TARGET"
             if ! force_perstep_commitment_rebuild "$REBUILD_TARGET"; then
-                echo "FAIL: could not rebuild a per-step commitment file for regime 3"
+                echo "FAIL: could not rebuild a per-step commitment file for regime 4"
                 cat "$RD_OUT"
                 rm -f "$RD_OUT"
                 exit 1
@@ -593,7 +596,7 @@ if [[ -z "$DEPTHS" ]]; then
         fi
         ELAPSED=$(( $(date +%s) - RD_START ))
         if [[ $ELAPSED -ge $RD_HARDCAP_SEC ]]; then
-            echo "FAIL: regime-depths timed out after ${RD_HARDCAP_SEC}s waiting for a per-step commitment .kv file (regime 3)"
+            echo "FAIL: regime-depths timed out after ${RD_HARDCAP_SEC}s waiting for a per-step commitment .kv file (regime 4)"
             cat "$RD_OUT"
             rm -f "$RD_OUT"
             exit 1
@@ -602,8 +605,12 @@ if [[ -z "$DEPTHS" ]]; then
         sleep "$RD_POLL_SEC"
     done
     echo "  regime-depths output (attempt $RD_ATTEMPT):"
-    grep -E '^regime=|^DEPTHS=' "$RD_OUT" | sed 's/^/    /'
+    grep -E '^regime=|^DEPTHS=|^REGIMES=' "$RD_OUT" | sed 's/^/    /'
     DEPTHS="$(grep -E '^DEPTHS=' "$RD_OUT" | tail -1 | sed 's/^DEPTHS=//')"
+    # regime-depths now states the regimes rather than leaving them to be
+    # inferred from position: regime 3 can be absent, and inferring would
+    # relabel a settled per-step file as a volatile one.
+    BASE_REGIMES="$(grep -E '^REGIMES=' "$RD_OUT" | tail -1 | sed 's/^REGIMES=//')"
 
     if [[ "${RANDOMIZE_DEPTHS:-false}" == "true" ]]; then
         # Randomized soak: shuffle regime order + pick random block within
@@ -622,19 +629,32 @@ if [[ -z "$DEPTHS" ]]; then
                 R_HI[$r]=$hi
             fi
         done < <(grep -E '^regime=' "$RD_OUT")
-        if [[ -z "${R_LO[1]:-}" || -z "${R_LO[2]:-}" || -z "${R_LO[3]:-}" || -z "${R_LO[4]:-}" ]]; then
-            echo "FAIL: regime-depths did not emit lo/hi for all 4 regimes"
-            cat "$RD_OUT"
-            rm -f "$RD_OUT"
-            exit 1
-        fi
+        # Regimes 1, 2, 4 and 5 are mandatory. Regime 3 — the volatile
+        # snapshot range — is absent when no step sits below the newest
+        # boundary, and the rotation simply runs without it rather than
+        # renumbering the others.
+        for _r in 1 2 4 5; do
+            if [[ -z "${R_LO[$_r]:-}" ]]; then
+                echo "FAIL: regime-depths did not emit lo/hi for mandatory regime $_r"
+                cat "$RD_OUT"
+                rm -f "$RD_OUT"
+                exit 1
+            fi
+        done
+        AVAIL_REGIMES=()
+        for _r in 1 2 3 4 5; do
+            [[ -n "${R_LO[$_r]:-}" ]] && AVAIL_REGIMES+=("$_r")
+        done
+        echo "  regimes available: ${AVAIL_REGIMES[*]}"
         head_hex=$(eth_block_number)
         HEAD_NOW=$(hex_to_dec "$head_hex")
-        # Build cyclic regime list (r1,r2,r3,r4,r1,...) then shuffle with
-        # seed. Distinct regimes-per-iter across ITER preserved.
+        # Build a cyclic list over the regimes that are actually available,
+        # then shuffle with the seed. Distinct regimes-per-iter across ITER
+        # preserved.
         REGIME_SEQ=""
+        _navail=${#AVAIL_REGIMES[@]}
         for ((_i=0; _i<ITER; _i++)); do
-            REGIME_SEQ="${REGIME_SEQ}$((_i % 4 + 1))\n"
+            REGIME_SEQ="${REGIME_SEQ}${AVAIL_REGIMES[$((_i % _navail))]}\n"
         done
         SHUFFLED=$(printf '%b' "$REGIME_SEQ" \
             | shuf --random-source=<(openssl enc -aes-256-ctr -pass "pass:$RANDOM_SEED-order" -nosalt < /dev/zero 2>/dev/null))
@@ -664,12 +684,13 @@ if [[ -z "$DEPTHS" ]]; then
             echo "FAIL: randomized DEPTHS is empty"
             exit 1
         fi
-        # REGIMES parallels DEPTHS — regime index (1..4) per iter.
-        # The soak driver maps regime → mode-A/B/C/D for the CSV label:
+        # REGIMES parallels DEPTHS — regime index (1..5) per iter.
+        # The soak driver maps regime → mode for the CSV label, db-outwards:
         #   regime 1 = mode-a (target in changeset, no unwind)
         #   regime 2 = mode-b (target past changeset, in MDBX writable-shadow)
-        #   regime 3 = mode-c (target in a per-step retired .kv)
-        #   regime 4 = mode-d (target in a merged/multi-step .kv — split-emit case)
+        #   regime 3 = mode-c (target in the volatile snapshot range)
+        #   regime 4 = mode-d (target in a settled per-step retired .kv)
+        #   regime 5 = mode-e (target in a merged/multi-step .kv — split-emit case)
         REGIMES=""
         _iter=0
         while read -r regime; do
@@ -742,12 +763,14 @@ if [[ -z "$DEPTHS" ]]; then
             echo "  cycled $BASE_COUNT depths to fill ITER=$ITER"
         fi
         echo "  DEPTHS=$DEPTHS"
-        # REGIMES: base regime-depths emits regimes 1..BASE_COUNT in order.
-        # Same cycling as DEPTHS. See randomized branch above for mode-A/B/C/D
-        # mapping the soak driver applies.
+        # REGIMES comes from regime-depths' own REGIMES= line, cycled the same
+        # way as DEPTHS. Never inferred from position: regime 3 can be absent,
+        # and inferring would relabel a settled per-step file as volatile.
         REGIMES=""
         for ((_i=0; _i<ITER; _i++)); do
-            REGIMES="${REGIMES:+$REGIMES,}$((_i % BASE_COUNT + 1))"
+            _idx=$((_i % BASE_COUNT + 1))
+            _r=$(echo "$BASE_REGIMES" | cut -d, -f$_idx)
+            REGIMES="${REGIMES:+$REGIMES,}${_r:-$_idx}"
         done
         echo "  REGIMES=$REGIMES"
     fi

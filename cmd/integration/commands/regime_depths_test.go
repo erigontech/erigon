@@ -145,8 +145,8 @@ func TestScanCommitmentKVFilesReportsAnUnreadableDir(t *testing.T) {
 // walk range (410, 411], commitment step [410, 411) absent, and the file
 // partition's gap at 410→411. A regime that names it is what makes those
 // reproducible instead of waiting for a leg to roll into one.
-func TestFrontierTargetStep_LandsInTheStepBelowTheNewestBoundary(t *testing.T) {
-	step, ok := frontierTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 410}, [2]uint64{410, 411}))
+func TestVolatileTargetStep_LandsInTheStepBelowTheNewestBoundary(t *testing.T) {
+	step, ok := volatileTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 410}, [2]uint64{410, 411}))
 	require.True(t, ok)
 	require.Equal(t, uint64(410), step,
 		"the frontier is 411, so crossing it means unwinding into 410")
@@ -154,23 +154,54 @@ func TestFrontierTargetStep_LandsInTheStepBelowTheNewestBoundary(t *testing.T) {
 
 // The newest file being merged does not move the boundary: the step below the
 // frontier is still the one forward recovery has to rebuild across.
-func TestFrontierTargetStep_AMergedFrontierStillNamesTheStepBelowIt(t *testing.T) {
-	step, ok := frontierTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 408}))
+func TestVolatileTargetStep_AMergedFrontierStillNamesTheStepBelowIt(t *testing.T) {
+	step, ok := volatileTargetStep(kvFiles([2]uint64{0, 256}, [2]uint64{256, 400}, [2]uint64{400, 408}))
 	require.True(t, ok)
 	require.Equal(t, uint64(407), step)
 }
 
 // Order is not guaranteed by the scan's caller, and the frontier is a maximum.
-func TestFrontierTargetStep_TakesTheMaximumWhateverTheOrder(t *testing.T) {
-	step, ok := frontierTargetStep(kvFiles([2]uint64{410, 411}, [2]uint64{0, 256}, [2]uint64{256, 410}))
+func TestVolatileTargetStep_TakesTheMaximumWhateverTheOrder(t *testing.T) {
+	step, ok := volatileTargetStep(kvFiles([2]uint64{410, 411}, [2]uint64{0, 256}, [2]uint64{256, 410}))
 	require.True(t, ok)
 	require.Equal(t, uint64(410), step)
 }
 
-func TestFrontierTargetStep_RefusesWithNoStepBelowTheFrontier(t *testing.T) {
-	_, ok := frontierTargetStep(kvFiles([2]uint64{0, 1}))
+func TestVolatileTargetStep_RefusesWithNoStepBelowTheFrontier(t *testing.T) {
+	_, ok := volatileTargetStep(kvFiles([2]uint64{0, 1}))
 	require.False(t, ok, "frontier 1 leaves no step to unwind into")
 
-	_, ok = frontierTargetStep(nil)
+	_, ok = volatileTargetStep(nil)
 	require.False(t, ok)
+}
+
+// The regimes read as a progression — db, db, volatile snapshots, settled
+// snapshots, merged snapshots — so the emitted CSVs must follow that order
+// whatever order they were computed in. Execution order is randomised later;
+// this is about the list being comprehensible.
+func TestDepthsAndRegimes_OrderedByRegimeProgression(t *testing.T) {
+	depths, regimes := depthsAndRegimes([]regimeDepth{
+		{regime: 4, depth: 47164},
+		{regime: 1, depth: 33},
+		{regime: 5, depth: 165470},
+		{regime: 3, depth: 15161},
+		{regime: 2, depth: 4903},
+	})
+	require.Equal(t, "33,4903,15161,47164,165470", depths)
+	require.Equal(t, "1,2,3,4,5", regimes)
+}
+
+// The volatile regime is the one that can be unavailable. Dropping it must not
+// renumber the regimes that remain, or a consumer mapping regime to mode would
+// silently relabel settled snapshots as volatile ones.
+func TestDepthsAndRegimes_AMissingRegimeDoesNotRenumberTheRest(t *testing.T) {
+	depths, regimes := depthsAndRegimes([]regimeDepth{
+		{regime: 1, depth: 33},
+		{regime: 2, depth: 4903},
+		{regime: 4, depth: 47164},
+		{regime: 5, depth: 165470},
+	})
+	require.Equal(t, "33,4903,47164,165470", depths)
+	require.Equal(t, "1,2,4,5", regimes,
+		"regime 4 stays 4 so mode_c still means a settled per-step file")
 }

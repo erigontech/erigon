@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -37,17 +39,22 @@ import (
 
 var cmdRegimeDepths = &cobra.Command{
 	Use:   "regime-depths",
-	Short: "Compute mode-B unwind DEPTHS that verifiably hit each of the 4 runtime regimes.",
-	Long: `Emits one DEPTHS line hitting each of the 4 mode-B unwind regimes:
+	Short: "Compute unwind DEPTHS that verifiably hit each runtime regime, from db out to merged snapshots.",
+	Long: `Emits a DEPTHS line and a matching REGIMES line, ordered as the
+progression they describe — db, then db plus progressively deeper snapshots:
   1 = in changeset   (target above CanUnwindToBlockNum, mode-A window)
   2 = in mdbx        (target below changeset floor, target step has no .kv file)
-  3 = per-step file  (target step is in a commitment .kv file with width=1)
-  4 = multi-step     (target step is in a commitment .kv file with width>1)
+  3 = volatile range (target step is the one below the newest boundary, where
+                      files are still being built, merged and published)
+  4 = per-step file  (target step is in a settled commitment .kv, width=1)
+  5 = multi-step     (target step is in a merged commitment .kv, width>1)
 
 File layout at soak-driver call time governs which target blocks satisfy
 each regime — the subcommand computes them fresh per invocation. Fails
-loudly (exit 1) if any regime is unreachable, so the driver never runs
-with silent regime-coverage loss.`,
+loudly (exit 1) if regime 4 or 5 is unreachable, so the driver never runs
+with silent regime-coverage loss. Regime 3 is the one that may be absent;
+when it is, the rest keep their numbers rather than closing the gap, so a
+consumer mapping regime to mode never relabels a settled file as volatile.`,
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
@@ -155,7 +162,7 @@ with silent regime-coverage loss.`,
 					fmt.Printf("REBUILD_TARGET=%d\n", bn)
 				}
 			}
-			return errors.New("regime 3 unreachable: no commitment .kv file with width==1")
+			return errors.New("regime 4 unreachable: no commitment .kv file with width==1")
 		}
 		r3Lo, err := blockAtStepEnd(perStepFile.fromStep)
 		if err != nil {
@@ -214,7 +221,7 @@ with silent regime-coverage loss.`,
 			break
 		}
 		if multiStepFile == nil {
-			return errors.New("regime 4 unreachable: no multi-step commitment .kv file (fromStep>0, width>1) whose txN range maps to distinct blocks in the datadir; every candidate collapses to a single block via blockAtStepEnd")
+			return errors.New("regime 5 unreachable: no multi-step commitment .kv file (fromStep>0, width>1) whose txN range maps to distinct blocks in the datadir; every candidate collapses to a single block via blockAtStepEnd")
 		}
 		r4Target := (r4Lo + r4Hi) / 2
 
@@ -236,45 +243,46 @@ with silent regime-coverage loss.`,
 			}
 		}
 
+		var emitted []regimeDepth
 		emit := func(regime int, target, lo, hi uint64, in string) {
+			depth := headBlock - target
 			fmt.Printf("regime=%d depth=%d target=%d in=%s lo=%d hi=%d\n",
-				regime, headBlock-target, target, in, lo, hi)
+				regime, depth, target, in, lo, hi)
+			emitted = append(emitted, regimeDepth{regime: regime, depth: depth})
 		}
 		emit(1, r1Target, changesetFloor+1, headBlock-1, "changeset")
 		emit(2, r2Target, blockMaxStep+1, changesetFloor-1, "mdbx")
-		emit(3, r3Target, r3Lo+1, r3Hi, "per-step:"+perStepFile.name)
-		emit(4, r4Target, r4Lo+1, r4Hi, "multi-step:"+multiStepFile.name)
 
-		// The frontier regime, reported beside the four rather than inside
-		// DEPTHS: the soak sizes its iteration list from that CSV, so adding
-		// a fifth value there would silently change what every leg runs.
-		// A consumer that wants the boundary asks for it by name.
-		if fStep, ok := frontierTargetStep(commitmentFiles); ok {
-			fLo, loErr := blockAtStepEnd(fStep)
-			fHi, hiErr := blockAtStepEnd(fStep + 1)
+		// Regime 3 is the volatile snapshot range: the step below the newest
+		// boundary, where files are still being built, merged and published.
+		// It is the only optional regime — when it cannot be named the others
+		// keep their numbers, so a consumer mapping regime to mode never
+		// relabels a settled file as a volatile one.
+		if vStep, ok := volatileTargetStep(commitmentFiles); ok {
+			vLo, loErr := blockAtStepEnd(vStep)
+			vHi, hiErr := blockAtStepEnd(vStep + 1)
 			switch {
 			case loErr != nil || hiErr != nil:
-				logger.Warn("frontier regime unavailable: step does not map to blocks",
-					"step", fStep, "loErr", loErr, "hiErr", hiErr)
-			case fLo >= fHi:
-				logger.Warn("frontier regime unavailable: step collapses to one block",
-					"step", fStep, "lo", fLo, "hi", fHi)
+				logger.Warn("volatile regime unavailable: step does not map to blocks",
+					"step", vStep, "loErr", loErr, "hiErr", hiErr)
+			case vLo >= vHi:
+				logger.Warn("volatile regime unavailable: step collapses to one block",
+					"step", vStep, "lo", vLo, "hi", vHi)
 			default:
-				fTarget := (fLo + fHi) / 2
-				fmt.Printf("regime=F depth=%d target=%d in=frontier-step:%d lo=%d hi=%d\n",
-					headBlock-fTarget, fTarget, fStep, fLo+1, fHi)
-				fmt.Printf("FRONTIER_DEPTH=%d\n", headBlock-fTarget)
+				vTarget := (vLo + vHi) / 2
+				emit(3, vTarget, vLo+1, vHi, fmt.Sprintf("volatile-step:%d", vStep))
+				fmt.Printf("VOLATILE_DEPTH=%d\n", headBlock-vTarget)
 			}
 		} else {
-			logger.Warn("frontier regime unavailable: no step below the frontier")
+			logger.Warn("volatile regime unavailable: no step below the newest boundary")
 		}
 
-		fmt.Printf("DEPTHS=%d,%d,%d,%d\n",
-			headBlock-r1Target,
-			headBlock-r2Target,
-			headBlock-r3Target,
-			headBlock-r4Target,
-		)
+		emit(4, r3Target, r3Lo+1, r3Hi, "per-step:"+perStepFile.name)
+		emit(5, r4Target, r4Lo+1, r4Hi, "multi-step:"+multiStepFile.name)
+
+		depths, regimes := depthsAndRegimes(emitted)
+		fmt.Printf("DEPTHS=%s\n", depths)
+		fmt.Printf("REGIMES=%s\n", regimes)
 
 		return nil
 	},
@@ -316,11 +324,33 @@ func rebuildTargetStep(files []commitmentKV) (uint64, bool) {
 	return target, true
 }
 
-// frontierTargetStep names the step an unwind must land in to cross the newest
+// volatileTargetStep names the step an unwind must land in to cross the newest
 // step boundary: the one immediately below the frontier. The four regimes pick
 // a target by how its step is stored, so none of them lands there on purpose,
 // and the node is still building that step while the unwind runs.
-func frontierTargetStep(files []commitmentKV) (uint64, bool) {
+// regimeDepth pairs a regime with how far back from head its target sits.
+type regimeDepth struct {
+	regime int
+	depth  uint64
+}
+
+// depthsAndRegimes renders the two parallel CSVs the soak consumes, ordered by
+// regime so the list reads as the progression it is: db, db, volatile
+// snapshots, settled snapshots, merged snapshots. The soak randomises
+// execution order per iteration; this ordering is for the reader.
+func depthsAndRegimes(entries []regimeDepth) (depths, regimes string) {
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b regimeDepth) int { return a.regime - b.regime })
+	ds := make([]string, 0, len(sorted))
+	rs := make([]string, 0, len(sorted))
+	for _, e := range sorted {
+		ds = append(ds, strconv.FormatUint(e.depth, 10))
+		rs = append(rs, strconv.Itoa(e.regime))
+	}
+	return strings.Join(ds, ","), strings.Join(rs, ",")
+}
+
+func volatileTargetStep(files []commitmentKV) (uint64, bool) {
 	var frontier uint64
 	for _, f := range files {
 		if f.toStep > frontier {

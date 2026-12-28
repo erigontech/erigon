@@ -21,10 +21,13 @@
 #
 # Env overrides:
 #   ITER          — iters per cycle (default 6). Cycled through
-#                   REGIME_CYCLE (default 3,3,2) so ITER=6 gives
-#                   [C, C, B, C, C, B] — four mode-Cs and two mode-Bs.
-#   REGIME_CYCLE  — per-iter regime CSV. Default: 3,3,2. Set to 3,2 for
-#                   1:1 alternation, or 3 for pure mode-C.
+#                   REGIME_CYCLE (default 4,4,2) so ITER=6 gives
+#                   [D, D, B, D, D, B] — four settled per-step unwinds and
+#                   two mode-Bs. This script verifies the settled per-step
+#                   regime, which is regime 4 (mode-d) since the volatile
+#                   snapshot range took regime 3 / mode-c.
+#   REGIME_CYCLE  — per-iter regime CSV. Default: 4,4,2. Set to 4,2 for
+#                   1:1 alternation, or 4 for the per-step regime alone.
 #   CYCLE_LABEL   — human tag inserted into RESULTS_DIR path.
 
 set -u
@@ -51,7 +54,7 @@ cd /erigon/mark/hive/clients/erigon/erigon
 # fresh syncs, not reusing the same on-disk state.
 DATADIR=/erigon/tmp/erigon-hoodi-modec-verify.cycle-${cycle_str}
 ITER=${ITER:-6}
-REGIME_CYCLE=${REGIME_CYCLE:-3,3,2}
+REGIME_CYCLE=${REGIME_CYCLE:-4,4,2}
 
 echo "[verify-modec] ITER=$ITER REGIME_CYCLE=$REGIME_CYCLE DATADIR=$DATADIR"
 
