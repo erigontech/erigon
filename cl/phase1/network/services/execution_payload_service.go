@@ -315,7 +315,7 @@ func (s *executionPayloadService) processMessage(
 		builderIndex:    builderIndex,
 	}
 	if s.seenEnvelopesCache.Contains(seenKey) {
-		if err := s.validateDuplicate(block, signedEnvelope); err != nil {
+		if err := s.handleDuplicate(block, signedEnvelope, nil, receivedAt); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: already seen envelope for block %v from builder %d", ErrIgnore, beaconBlockRoot, builderIndex)
@@ -327,7 +327,7 @@ func (s *executionPayloadService) processMessage(
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
+				if validationErr := s.handleDuplicate(block, signedEnvelope, persisted, receivedAt); validationErr != nil {
 					return validationErr
 				}
 				return fmt.Errorf("%w: %w", ErrIgnore, err)
@@ -342,7 +342,7 @@ func (s *executionPayloadService) processMessage(
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
 			} else if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
-				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
+				if validationErr := s.handleDuplicate(block, signedEnvelope, nil, receivedAt); validationErr != nil {
 					return validationErr
 				}
 			}
@@ -408,6 +408,35 @@ func (s *executionPayloadService) processMessage(
 		_ = s.importEnvelope(signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope)
 	}()
 
+	return nil
+}
+
+// Another import can store the envelope while gossip waits for admission.
+// The seen key includes only the block root and builder, so check the signed contents.
+func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlock, incoming, stored *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+	if err := s.validateDuplicate(block, incoming); err != nil {
+		return err
+	}
+	root, payload := incoming.Message.BeaconBlockRoot, incoming.Message.Payload
+	if s.forkchoiceStore.ExecutionPayloadReceivedBefore(root, receivedAt) {
+		return nil
+	}
+	if stored == nil && s.forkchoiceStore.HasEnvelope(root) {
+		var err error
+		stored, err = s.forkchoiceStore.ReadEnvelopeFromDisk(root)
+		if err != nil {
+			return nil
+		}
+	}
+	if stored == nil || stored.Message == nil || stored.Signature != incoming.Signature {
+		return nil
+	}
+	storedRoot, storedErr := stored.Message.HashSSZ()
+	incomingRoot, incomingErr := incoming.Message.HashSSZ()
+	if storedErr == nil && incomingErr == nil && storedRoot == incomingRoot &&
+		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
+		s.forkchoiceStore.RecordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
+	}
 	return nil
 }
 
@@ -726,7 +755,9 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				s.recordQueuedArrival(key.blockRoot, block.Block.Slot, persisted)
+				if payload := persisted.Message.Payload; payload != nil && !s.forkchoiceStore.ExecutionPayloadInvalidated(key.blockRoot, payload.BlockHash) {
+					s.recordQueuedArrival(key.blockRoot, block.Block.Slot, persisted)
+				}
 				_ = s.validateDuplicate(block, job.envelope)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})

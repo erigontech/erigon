@@ -708,14 +708,17 @@ func (r eofRecorder) Read(p []byte) (int, error) {
 func TestPostEnvelopeStoredArrival(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		claimErr  error
 		importErr error
 		mismatch  bool
 	}{
-		{"before claim", nil, false},
-		{"different signature before claim", nil, true},
-		{"indices pending", forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, false},
-		{"indices pending for another signature", forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, true},
-		{"stored during validation", forkchoice.ErrIgnore, false},
+		{name: "before claim", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired},
+		{name: "different signature before claim", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, mismatch: true},
+		{name: "already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen},
+		{name: "different signature already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen, mismatch: true},
+		{name: "indices pending", importErr: forkchoice.ErrExecutionPayloadEnvelopeIndicesPending},
+		{name: "indices pending for another signature", importErr: forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, mismatch: true},
+		{name: "stored during validation", importErr: forkchoice.ErrIgnore},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -731,12 +734,12 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
 				}
 				want := http.StatusBadRequest
-				if tc.importErr == nil {
+				if tc.claimErr != nil {
 					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 						store()
-						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
 					}
-					if tc.mismatch {
+					if tc.mismatch && errors.Is(tc.claimErr, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 						want = http.StatusServiceUnavailable
 					}
 				} else {

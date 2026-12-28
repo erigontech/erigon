@@ -1155,7 +1155,8 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 			pendingRoot, pendingErr := pending.Message.HashSSZ()
 			completedSameEnvelope = persistedErr == nil && pendingErr == nil && persistedRoot == pendingRoot
 			if !local && completedSameEnvelope && persisted.Signature == pending.Signature && pending.Message.Payload != nil {
-				if receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{}); !receivedAt.IsZero() {
+				receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{})
+				if !receivedAt.IsZero() && !f.ExecutionPayloadInvalidated(blockRoot, pending.Message.Payload.BlockHash) {
 					f.recordExecutionPayloadArrival(blockRoot, pending.Message.Payload.SlotNumber, receivedAt)
 				}
 			}

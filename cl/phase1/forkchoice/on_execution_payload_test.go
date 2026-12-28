@@ -6201,10 +6201,13 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 
 func TestParkedEnvelopeArrival(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		mismatch bool
+		name        string
+		mismatch    bool
+		invalidated bool
 	}{
-		{"same envelope", false}, {"different signature", true},
+		{name: "same envelope"},
+		{name: "different signature", mismatch: true},
+		{name: "invalidated after storage", invalidated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, _, envelope := validAdmissionCancellationFixture(t)
@@ -6221,9 +6224,14 @@ func TestParkedEnvelopeArrival(t *testing.T) {
 			}
 			graph.completed, graph.completedEnvelope = root, &stored
 			f.RecordExecutionPayloadArrival(root, envelope.Message.Payload.SlotNumber, deadline)
+			if tc.invalidated {
+				f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](1)
+				require.NoError(t, err)
+				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+			}
 			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, false)
 			require.False(t, f.HasPendingExecutionPayloadEnvelope(root))
-			require.Equal(t, !tc.mismatch, f.ExecutionPayloadReceivedBefore(root, deadline))
+			require.Equal(t, !tc.mismatch && !tc.invalidated, f.ExecutionPayloadReceivedBefore(root, deadline))
 		})
 	}
 }

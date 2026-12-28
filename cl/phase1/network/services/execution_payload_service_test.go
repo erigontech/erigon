@@ -710,6 +710,7 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 		expectedReads int32
 	}{
 		{name: "plain", claimError: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen},
+		{name: "plain after earlier receipt", claimError: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen, persisted: true},
 		{name: "lookup unavailable", claimError: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, forgotten: true, expectedReads: 1},
 		{name: "lookup persisted", claimError: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, persisted: true, expectedReads: 1},
 	} {
@@ -721,6 +722,10 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 			owner, err := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
 			require.NoError(t, err)
 			fcu.EnvelopeGossipAdmissions.Finish(owner, true)
+			if tc.persisted {
+				fcu.SetEnvelope(blockRoot, envelope)
+				fcu.RecordExecutionPayloadArrival(blockRoot, 100, time.Unix(1, 0))
+			}
 			var reads atomic.Int32
 			fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 				reads.Add(1)
@@ -2710,13 +2715,61 @@ func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlo
 	}
 }
 
+type invalidatedEnvelopeStore struct{ forkchoice.ForkChoiceStorage }
+
+func (invalidatedEnvelopeStore) ExecutionPayloadInvalidated(common.Hash, common.Hash) bool {
+	return true
+}
+
+func TestExecutionPayloadServiceStoredArrival(t *testing.T) {
+	for _, path := range duplicatePaths() {
+		for _, tc := range []struct {
+			name        string
+			change      func(*cltypes.SignedExecutionPayloadEnvelope)
+			invalidated bool
+		}{
+			{name: "same envelope"},
+			{name: "different signature", change: func(e *cltypes.SignedExecutionPayloadEnvelope) { e.Signature[0] ^= 1 }},
+			{name: "different message", change: func(e *cltypes.SignedExecutionPayloadEnvelope) { e.Message.Payload.GasUsed++ }},
+			{name: "invalidated", invalidated: true},
+		} {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				service, fcu := setupExecutionPayloadService(t)
+				impl := service.(*executionPayloadService)
+				if tc.invalidated {
+					impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
+				}
+				root := common.HexToHash("0xffff")
+				envelope := newTestSignedEnvelope(100, root, 1)
+				stored := newTestSignedEnvelope(100, root, 1)
+				if tc.change != nil {
+					tc.change(stored)
+				}
+				deadline := time.Unix(1_700_000_000, 0)
+				// Another import wins after receipt but before the duplicate check.
+				impl.now = func() time.Time {
+					fcu.SetEnvelope(root, stored)
+					fcu.RecordExecutionPayloadArrival(root, 100, deadline)
+					return deadline.Add(-time.Millisecond)
+				}
+				err := processDuplicate(t, service, fcu, envelope, newTestGloasBlock(100, 1), false, path)
+				require.ErrorIs(t, err, ErrIgnore)
+				require.False(t, fcu.OnExecutionPayloadCalled)
+				require.Equal(t, tc.change == nil && !tc.invalidated, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+			})
+		}
+	}
+}
+
 func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		mismatch bool
-		gossip   bool
+		name        string
+		mismatch    bool
+		gossip      bool
+		invalidated bool
 	}{
 		{name: "stored by sync"},
+		{name: "invalidated after storage", invalidated: true},
 		{name: "different signature", mismatch: true},
 		{name: "validated by gossip", gossip: true},
 	} {
@@ -2742,10 +2795,13 @@ func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 				fcu.SetEnvelope(root, &stored)
 				fcu.RecordExecutionPayloadArrival(root, 100, deadline)
 			}
+			if tc.invalidated {
+				impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
+			}
 			impl.pending.processPending(t.Context())
 			require.Zero(t, impl.pending.count.Load())
 			require.Equal(t, tc.gossip, fcu.OnExecutionPayloadCalled)
-			require.Equal(t, !tc.mismatch, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+			require.Equal(t, !tc.mismatch && !tc.invalidated, fcu.ExecutionPayloadReceivedBefore(root, deadline))
 		})
 	}
 }
