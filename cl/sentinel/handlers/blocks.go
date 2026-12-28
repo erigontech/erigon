@@ -76,7 +76,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	nextSlot := max(req.StartSlot, 1)
 	blockNotHeld := false
 	for slot := req.StartSlot; slot < endSlot && written < limit && !c.responseBudgetSpent(start, written); slot++ {
-		block, slotInSnapshot, err := c.beaconDB.ReadBlockBySlotWithCoverage(c.ctx, tx, slot)
+		block, frozen, err := c.beaconDB.ReadBlockBySlotWithCoverage(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 				blockNotHeld = true
@@ -85,7 +85,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if block == nil {
-			if slotInSnapshot && slot == nextSlot {
+			if frozen && slot == nextSlot {
 				nextSlot++
 			}
 			continue
@@ -265,6 +265,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	}
 	defer tx.Rollback()
 
+	encoder := ssz_snappy.NewEncoder(s)
 	seen := make(map[common.Hash]struct{}, req.Length())
 	// Only successfully written blocks count toward the response limit; missing or
 	// duplicate roots must not prevent later known blocks from being served.
@@ -292,18 +293,10 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 			continue
 		}
 
-		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return err
-		}
-
 		if c.responseBudgetSpent(start, written) {
 			break
 		}
-		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
-			return err
-		}
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
+		if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
 			return err
 		}
 		written++
