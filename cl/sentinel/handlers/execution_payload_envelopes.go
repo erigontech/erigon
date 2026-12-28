@@ -75,7 +75,11 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, int(min(req.Count, maxPayloads))-1)
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
+	limit, waited, err := c.startDBRequest(s, int(min(req.Count, maxPayloads))-1)
 	if err != nil {
 		return err
 	}
@@ -318,7 +322,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		return nil
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, req.Length()-1)
+	limit, waited, err := c.startDBRequest(s, req.Length()-1)
 	if err != nil {
 		return err
 	}

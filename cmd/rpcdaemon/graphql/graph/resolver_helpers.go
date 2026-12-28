@@ -85,18 +85,9 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 	return r.buildBlock(res, withTxs)
 }
 
-func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Block, error) {
+// buildBlockHeader fills only the fields that a header has, which is all that is known of an ommer.
+func buildBlockHeader(blk *ethapi.RPCBlock) *model.Block {
 	block := &model.Block{}
-	absBlk := res["block"]
-	if absBlk == nil {
-		return block, nil
-	}
-
-	blk, ok := absBlk.(*ethapi.RPCBlock)
-	if !ok {
-		return nil, fmt.Errorf("unexpected block type %T", absBlk)
-	}
-
 	hexU256 := func(v *hexutil.U256) string {
 		if v == nil {
 			return ""
@@ -145,14 +136,34 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 	if blk.ExcessBlobGas != nil {
 		block.ExcessBlobGas = ptr(uint64(*blk.ExcessBlobGas))
 	}
+	return block
+}
+
+func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Block, error) {
+	absBlk := res["block"]
+	if absBlk == nil {
+		return &model.Block{}, nil
+	}
+
+	blk, ok := absBlk.(*ethapi.RPCBlock)
+	if !ok {
+		return nil, fmt.Errorf("unexpected block type %T", absBlk)
+	}
+
+	block := buildBlockHeader(blk)
 	if blk.TransactionCount != nil {
 		block.TransactionCount = ptr(*blk.TransactionCount)
 	}
 
-	uncles := blk.Uncles
-	block.Ommers = make([]*model.Block, 0, len(uncles))
-	for _, ommerHash := range uncles {
-		block.Ommers = append(block.Ommers, &model.Block{Hash: ommerHash.String()})
+	block.Ommers = make([]*model.Block, 0, len(blk.Uncles))
+	if len(blk.Uncles) > 0 {
+		ommers, ok := res["ommers"].([]*ethapi.RPCBlock)
+		if !ok {
+			return nil, fmt.Errorf("unexpected ommers type %T", res["ommers"])
+		}
+		for _, ommer := range ommers {
+			block.Ommers = append(block.Ommers, buildBlockHeader(ommer))
+		}
 	}
 	ommerCount := uint64(len(block.Ommers))
 	block.OmmerCount = &ommerCount

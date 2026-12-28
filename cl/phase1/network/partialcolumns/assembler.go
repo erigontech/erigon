@@ -85,7 +85,10 @@ type assembler struct {
 	// reject reports a source that sent an invalid cell of the block, once for each block. After the budget of the block
 	// is used up, it can report a source again. If the source sent cells of several columns, the invalid one can be in
 	// another column than the given one. addCells and addColumn can call it before they return.
-	reject func(source string, root common.Hash, column uint64)
+	reject func(source string, b *blockInfo, column uint64)
+	// progress reports new verified cells of a column. sources are the peers whose cells were the first valid ones that
+	// they sent for this column. added counts the cells of all sources; it is 0 after addColumn.
+	progress func(b *blockInfo, column uint64, added int, sources []string)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
 	verifySlots chan struct{}
@@ -115,6 +118,18 @@ type column struct {
 	proofs  []*cltypes.KZGProof
 	queued  [][]queuedCell // for each cell that is not verified, the copies that wait for it, the oldest first
 	missing int
+	useful  []*source // the sources whose copy of some cell was verified first
+}
+
+// columnSnapshot is the state of a column at one time.
+type columnSnapshot struct {
+	root    common.Hash
+	slot    uint64
+	version clparams.StateVersion
+	index   uint64
+	cells   []*cltypes.Cell // nil if not verified yet
+	proofs  []*cltypes.KZGProof
+	missing int
 }
 
 type queuedCell struct {
@@ -139,11 +154,23 @@ type rejection struct {
 	column uint64
 }
 
-func newAssembler(ctx context.Context, complete func(context.Context, []*cltypes.DataColumnSidecar) error, reject func(string, common.Hash, uint64)) *assembler {
+type columnProgress struct {
+	column  uint64
+	added   int
+	sources []string
+}
+
+func newAssembler(
+	ctx context.Context,
+	complete func(context.Context, []*cltypes.DataColumnSidecar) error,
+	reject func(string, *blockInfo, uint64),
+	progress func(*blockInfo, uint64, int, []string),
+) *assembler {
 	return &assembler{
 		ctx:         ctx,
 		complete:    complete,
 		reject:      reject,
+		progress:    progress,
 		verify:      das.VerifyPartialCells,
 		verifySlots: make(chan struct{}, maxVerifyCalls(runtime.GOMAXPROCS(0))),
 		blocks:      make(map[common.Hash]*block),
@@ -159,16 +186,17 @@ func maxVerifyCalls(cores int) int {
 }
 
 // addBlock starts the assembly of the block's columns. If there are too many blocks, it drops the oldest one, which can
-// be the new block itself.
-func (a *assembler) addBlock(info blockInfo) {
+// be the new block itself. It returns the root of another block that it dropped, and false if the new block is not under
+// assembly afterwards.
+func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	blobs := info.commitments.Len()
 	if blobs == 0 || len(info.needed) == 0 {
-		return
+		return common.Hash{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, ok := a.blocks[info.root]; ok {
-		return
+		return common.Hash{}, true
 	}
 	if len(a.blocks) >= maxBlocks {
 		var oldest *block
@@ -178,11 +206,12 @@ func (a *assembler) addBlock(info blockInfo) {
 			}
 		}
 		if info.slot < oldest.slot {
-			return
+			return common.Hash{}, false
 		}
 		oldest.drop()
 		oldest.clearQueue()
 		delete(a.blocks, oldest.root)
+		dropped = oldest.root
 	}
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
@@ -202,6 +231,41 @@ func (a *assembler) addBlock(info blockInfo) {
 		}
 	}
 	a.blocks[info.root] = b
+	return dropped, true
+}
+
+// snapshot returns false if the column is not under assembly.
+func (a *assembler) snapshot(root common.Hash, index uint64) (*columnSnapshot, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, ok := a.blocks[root]
+	if !ok {
+		return nil, false
+	}
+	c, ok := b.columns[index]
+	if !ok {
+		return nil, false
+	}
+	return &columnSnapshot{
+		root:    root,
+		slot:    b.slot,
+		version: b.version,
+		index:   index,
+		cells:   slices.Clone(c.cells),
+		proofs:  slices.Clone(c.proofs),
+		missing: c.missing,
+	}, true
+}
+
+func (a *assembler) isComplete(root common.Hash, index uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, ok := a.blocks[root]
+	if !ok {
+		return false
+	}
+	c, ok := b.columns[index]
+	return ok && c.missing == 0
 }
 
 // addCells queues cells for verification. They must be different cells that have passed every other gossip rule. Cells of
@@ -213,32 +277,33 @@ func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialC
 		return nil
 	}
 	index := cells[0].Column
-	err := a.queueCells(from, root, cells)
+	b, err := a.queueCells(from, root, cells)
 	if errors.Is(err, errInvalidCell) {
-		a.reject(from, root, index)
+		a.reject(from, &b.blockInfo, index)
 	}
 	return err
 }
 
-func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) error {
+// queueCells returns the block unless it is unknown.
+func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) (*block, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	b, ok := a.blocks[root]
 	if !ok {
-		return errUnknownBlock
+		return nil, errUnknownBlock
 	}
 	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob < 0 || cell.Blob >= b.commitments.Len() }) {
-		return errUnknownBlob
+		return b, errUnknownBlob
 	}
 	s := b.sources[from]
 	if s == nil {
 		s = &source{id: from}
 	}
 	if s.rejected {
-		return errSourceRejected
+		return b, errSourceRejected
 	}
 	if slices.ContainsFunc(cells, b.conflicts) {
 		known := b.sources[from] != nil
@@ -249,10 +314,10 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		if known {
 			b.dropRejected()
 		}
-		return errInvalidCell
+		return b, errInvalidCell
 	}
 	if b.batchLimit() <= 0 {
-		return errBudgetUsed
+		return b, errBudgetUsed
 	}
 
 	copies := 0
@@ -291,9 +356,9 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		}
 	}
 	if full {
-		return errQueueFull
+		return b, errQueueFull
 	}
-	return nil
+	return b, nil
 }
 
 func (b *block) wants(s *source, cell das.PartialCell) bool {
@@ -382,23 +447,33 @@ func (b *block) batchLimit() int {
 	return min(maxBatchCells, b.budget-verifyCallCost)
 }
 
-// addColumn takes a full column that was validated and stored in another way.
-func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) {
-	for _, r := range a.setColumn(root, sidecar) {
-		a.reject(r.source.id, root, r.column)
+// addColumn takes a full column that was validated and stored in another way. It returns errUnknownBlock if the block has
+// no columns under assembly, and ignores a column that is not needed.
+func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) error {
+	b, rejected, changed := a.setColumn(root, sidecar)
+	if b == nil {
+		return errUnknownBlock
 	}
+	for _, r := range rejected {
+		a.reject(r.source.id, &b.blockInfo, r.column)
+	}
+	if changed {
+		a.progress(&b.blockInfo, sidecar.Index, 0, nil)
+	}
+	return nil
 }
 
-func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) (rejected []rejection) {
+// setColumn returns nil if the block is unknown.
+func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) (b *block, rejected []rejection, changed bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b, ok := a.blocks[root]
 	if !ok {
-		return nil
+		return nil, nil, false
 	}
 	c, ok := b.columns[sidecar.Index]
-	if !ok || sidecar.Column.Len() != len(c.cells) || sidecar.KzgProofs.Len() != len(c.cells) {
-		return nil
+	if !ok || c.missing == 0 || sidecar.Column.Len() != len(c.cells) || sidecar.KzgProofs.Len() != len(c.cells) {
+		return b, nil, false
 	}
 	for blob := range c.cells {
 		rejected = append(rejected, b.setVerified(das.PartialCell{Column: sidecar.Index, Blob: blob, Cell: sidecar.Column.Get(blob), Proof: sidecar.KzgProofs.Get(blob)})...)
@@ -407,7 +482,7 @@ func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidec
 	if len(rejected) > 0 {
 		b.dropRejected()
 	}
-	return rejected
+	return b, rejected, true
 }
 
 // setVerified stores a verified cell and drops its queued copies. It rejects the sources whose copy differs.
@@ -439,8 +514,12 @@ func (a *assembler) verifyQueue(b *block) {
 			return
 		}
 		valid, invalid := a.verifyBatch(b, batch)
-		for _, r := range a.apply(b, valid, invalid) {
-			a.reject(r.source.id, b.root, r.column)
+		rejected, progress := a.apply(b, valid, invalid)
+		for _, r := range rejected {
+			a.reject(r.source.id, &b.blockInfo, r.column)
+		}
+		for _, p := range progress {
+			a.progress(&b.blockInfo, p.column, p.added, p.sources)
 		}
 	}
 }
@@ -561,8 +640,8 @@ func (a *assembler) spend(b *block, cost int) bool {
 }
 
 // apply stores the verified cells and starts to hand over the columns they complete. It returns the sources that were
-// not rejected before.
-func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejection) {
+// not rejected before, and the columns with new cells.
+func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejection, progress []columnProgress) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, m := range invalid {
@@ -577,6 +656,16 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 				continue // addColumn was called during the verification
 			}
 			rejected = append(rejected, b.setVerified(cell)...)
+			i := slices.IndexFunc(progress, func(p columnProgress) bool { return p.column == cell.Column })
+			if i < 0 {
+				i = len(progress)
+				progress = append(progress, columnProgress{column: cell.Column})
+			}
+			progress[i].added++
+			if !slices.Contains(c.useful, m.source) {
+				c.useful = append(c.useful, m.source)
+				progress[i].sources = append(progress[i].sources, m.source.id)
+			}
 			if c.missing--; c.missing == 0 {
 				b.completed = append(b.completed, b.sidecar(cell.Column))
 			}
@@ -589,7 +678,7 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 		a.completing = true
 		go a.handOverCompleted()
 	}
-	return rejected
+	return rejected, progress
 }
 
 func (b *block) sidecar(index uint64) *cltypes.DataColumnSidecar {

@@ -59,17 +59,23 @@ type harness struct {
 	batches     [][]das.PartialCell
 	completed   [][]uint64
 	rejected    []string
+	progressed  []string
 	completeErr error
 }
 
 func newHarness(t *testing.T) *harness {
 	h := &harness{t: t}
-	h.assembler = newAssembler(t.Context(), h.onComplete, func(source string, root common.Hash, column uint64) {
-		h.addBlock(testBlock(root, 10, 1, column)) // blocks if the lock is held
+	h.assembler = newAssembler(t.Context(), h.onComplete, func(source string, b *blockInfo, column uint64) {
+		h.addBlock(testBlock(b.root, 10, 1, column)) // blocks if the lock is held
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.rejected = append(h.rejected, fmt.Sprintf("%s/%d", source, column))
-		require.Equal(t, testRoot, root)
+		require.Equal(t, testRoot, b.root)
+	}, func(b *blockInfo, column uint64, added int, sources []string) {
+		h.snapshot(b.root, column) // blocks if the lock is held
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.progressed = append(h.progressed, fmt.Sprintf("%d: %d %v", column, added, sources))
 	})
 	h.verify = func(cells []das.PartialCell, _ *solid.ListSSZ[*cltypes.KZGCommitment]) error {
 		h.mu.Lock()
@@ -347,7 +353,7 @@ func TestAssemblerRejectsSourceOnce(t *testing.T) {
 func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
 	for name, verifyFirst := range map[string]func(h *harness){
 		"verified cell": func(h *harness) { h.hold <- struct{}{} },
-		"added column":  func(h *harness) { h.addColumn(testRoot, testSidecar(1, 2, 2)) },
+		"added column":  func(h *harness) { require.NoError(h.t, h.addColumn(testRoot, testSidecar(1, 2, 2))) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -396,6 +402,19 @@ func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
 		require.NoError(t, h.addCells("0", common.Hash{2}, testCells(1, 1)))
 		synctest.Wait()
 		require.Equal(t, [][]uint64{{1}}, h.completedCalls(), "another block has its own budget and sources")
+	})
+}
+
+func TestAssemblerRejectsConflictWithoutBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+		h.setBudget(0)
+		require.ErrorIs(t, h.addCells("b", testRoot, []das.PartialCell{testCell(1, 1)}), errBudgetUsed)
+		require.ErrorIs(t, h.addCells("bad", testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
 	})
 }
 
@@ -912,8 +931,8 @@ func TestAssemblerAddColumn(t *testing.T) {
 		full := testSidecar(1, 2, 2)
 		h.send("copy", testCells(1, 2)...)
 		h.send("bad", badCell(1, 1))
-		h.addColumn(testRoot, full)
-		h.addColumn(common.Hash{9}, full)
+		require.NoError(t, h.addColumn(testRoot, full))
+		require.ErrorIs(t, h.addColumn(common.Hash{9}, full), errUnknownBlock)
 		close(h.hold)
 		synctest.Wait()
 
@@ -925,12 +944,66 @@ func TestAssemblerAddColumn(t *testing.T) {
 	})
 }
 
+func TestAssemblerReportsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(3, 1, 2)
+		h.send("a", testCell(1, 0), testCell(2, 0))
+		synctest.Wait()
+		require.Equal(t, []string{"1: 1 [a]", "2: 1 [a]"}, h.progressed)
+
+		h.hold = make(chan struct{})
+		h.progressed = nil
+		h.send("a", testCell(1, 1))
+		synctest.Wait()
+		h.send("b", testCell(1, 1), testCell(1, 2))
+		h.send("bad", badCell(2, 1))
+		close(h.hold)
+		synctest.Wait()
+		require.Equal(t, []string{"1: 1 []", "1: 1 [b]"}, h.progressed, "a source is only reported once for a column")
+
+		h.progressed = nil
+		require.NoError(t, h.addColumn(testRoot, testSidecar(2, 3, 3)))
+		require.NoError(t, h.addColumn(testRoot, testSidecar(2, 3, 3)))
+		require.NoError(t, h.addColumn(testRoot, testSidecar(3, 3, 3)))
+		require.Equal(t, []string{"2: 0 []"}, h.progressed, "only the first call added cells")
+	})
+}
+
+func TestAssemblerSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		for _, unknown := range []struct {
+			root   common.Hash
+			column uint64
+		}{{testRoot, 2}, {common.Hash{9}, 1}} {
+			_, ok := h.snapshot(unknown.root, unknown.column)
+			require.False(t, ok)
+		}
+		h.send("a", testCell(1, 1))
+		synctest.Wait()
+		before, ok := h.snapshot(testRoot, 1)
+		require.True(t, ok)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+
+		cell := testCell(1, 1)
+		require.Equal(t, &columnSnapshot{
+			root: testRoot, slot: 10, version: clparams.GloasVersion, index: 1,
+			cells: []*cltypes.Cell{nil, cell.Cell}, proofs: []*cltypes.KZGProof{nil, cell.Proof}, missing: 1,
+		}, before, "a snapshot does not change later")
+		after, _ := h.snapshot(testRoot, 1)
+		require.Zero(t, after.missing)
+	})
+}
+
 func TestAssemblerIgnoresShortColumn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		h.start(2, 1)
 		for _, short := range [][2]int{{1, 2}, {2, 1}} {
-			h.addColumn(testRoot, testSidecar(1, short[0], short[1]))
+			require.NoError(t, h.addColumn(testRoot, testSidecar(1, short[0], short[1])))
 		}
 		h.send("a", testCells(1, 2)...)
 		synctest.Wait()
@@ -1175,7 +1248,7 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 			completed <- sidecar
 		}
 		return nil
-	}, func(source string, _ common.Hash, _ uint64) { rejected <- source })
+	}, func(source string, _ *blockInfo, _ uint64) { rejected <- source }, ignoreProgress)
 	cells, commitments := realCells(t, blobs, columns)
 	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, commitments: commitments, needed: columnRange(columns)})
 	a.addBlock(testBlock(common.Hash{2}, 10, blobs, columnRange(columns)...))
@@ -1197,6 +1270,8 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 	}
 	require.ElementsMatch(t, []uint64{0, 1, 2, 3}, indices)
 }
+
+func ignoreProgress(*blockInfo, uint64, int, []string) {}
 
 func receive[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
