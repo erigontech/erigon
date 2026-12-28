@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +53,39 @@ func TestToJSONText(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetricsGetNonFiniteSamples(t *testing.T) {
+	duration := prometheus.NewSummary(prometheus.SummaryOpts{
+		Name:       "test_mcp_duration",
+		Objectives: map[float64]float64{0.99: 0.001},
+	})
+	prometheus.MustRegister(duration)
+	t.Cleanup(func() { prometheus.Unregister(duration) })
+
+	for name, value := range map[string]float64{
+		"test_mcp_height":  25_000_000,
+		"test_mcp_pos_inf": math.Inf(1),
+		"test_mcp_neg_inf": math.Inf(-1),
+	} {
+		gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: name})
+		gauge.Set(value)
+		prometheus.MustRegister(gauge)
+		t.Cleanup(func() { prometheus.Unregister(gauge) })
+	}
+
+	e := NewErigonMCPServer(nil, "", true)
+	text := callTool(t, e, "metrics_get", map[string]any{"pattern": "test_mcp_*"})
+	_, body, ok := strings.Cut(text, "\n\n")
+	require.True(t, ok, "missing metrics body in %q", text)
+	require.JSONEq(t, `{
+		"test_mcp_duration": {"type":"SUMMARY", "help":"", "metrics":[{"summary":{
+			"sample_count":0, "sample_sum":0, "quantiles":[{"quantile":0.99, "value":null}]
+		}}]},
+		"test_mcp_height":  {"type":"GAUGE", "help":"", "metrics":[{"value":25000000}]},
+		"test_mcp_pos_inf": {"type":"GAUGE", "help":"", "metrics":[{"value":null}]},
+		"test_mcp_neg_inf": {"type":"GAUGE", "help":"", "metrics":[{"value":null}]}
+	}`, body)
 }
 
 func TestToJSONIndentNull(t *testing.T) {

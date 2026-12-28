@@ -1031,3 +1031,76 @@ func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
 }
+
+type staticCallTouchReader struct {
+	state.NoopReader
+	accounts map[accounts.Address]accounts.Account
+	code     map[accounts.Address][]byte
+}
+
+func (r *staticCallTouchReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	account, ok := r.accounts[addr]
+	if !ok {
+		return nil, nil
+	}
+	return &account, nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	return r.code[addr], nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
+}
+
+func TestStaticCallTouch(t *testing.T) {
+	absent := accounts.InternAddress(common.HexToAddress("0xabcdef"))
+	empty := accounts.InternAddress(common.HexToAddress("0xe0"))
+	contract := accounts.InternAddress(common.HexToAddress("0xc0"))
+	code := []byte{byte(STOP)}
+	contractAccount := accounts.NewAccount()
+	contractAccount.Nonce = 1
+	contractAccount.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+
+	run := func(t *testing.T, addr accounts.Address, aura bool) (*state.TransactionState, *state.WriteSet) {
+		ts := state.New(&staticCallTouchReader{
+			accounts: map[accounts.Address]accounts.Account{empty: accounts.NewAccount(), contract: contractAccount},
+			code:     map[accounts.Address][]byte{contract: code},
+		})
+		t.Cleanup(ts.Close)
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		evm.ChainRules().IsAura = aura
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000})
+		require.NoError(t, err)
+		writes, err := ts.FinalizedWrites(evm.ChainRules())
+		require.NoError(t, err)
+		return ts, writes
+	}
+
+	for _, aura := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent account is not created, aura=%t", aura), func(t *testing.T) {
+			ts, _ := run(t, absent, aura)
+			exist, err := ts.Exist(absent)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
+	t.Run("existing empty account is removed", func(t *testing.T) {
+		_, writes := run(t, empty, false)
+		bal, ok := writes.GetBalance(empty)
+		require.True(t, ok && bal.Deletes())
+	})
+	t.Run("account with code is not touched", func(t *testing.T) {
+		ts, _ := run(t, contract, false)
+		reads := ts.Reads()
+		_, read := reads.GetBalance(contract)
+		require.False(t, read)
+	})
+	t.Run("absent AuRa system account is kept", func(t *testing.T) {
+		_, writes := run(t, params.SystemAddress, true)
+		_, ok := writes.GetAddress(params.SystemAddress)
+		require.True(t, ok)
+	})
+}
