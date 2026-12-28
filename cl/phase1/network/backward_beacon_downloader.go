@@ -146,10 +146,11 @@ func NewBackwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, sn 
 		b.requestBlocksByRoot = rpc.SendBeaconBlocksByRootReq
 		b.requestEnvelopes = func(ctx context.Context, roots [][32]byte, blocks ...*cltypes.SignedBeaconBlock) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
 			blockByRoot := blockLookup(blocks)
-			return RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			envelopes, _, err := RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 				block, _ := blockByRoot(envelope.Message.BeaconBlockRoot)
 				return b.validateGloasEnvelope(block, envelope)
 			}, rpc.BanPeerForInvalidData, blocks...)
+			return envelopes, err
 		}
 	}
 	return b
@@ -646,13 +647,7 @@ func (b *BackwardBeaconDownloader) blockByRoot(ctx context.Context, root common.
 		b.banPeerOnError(peerId, err, start, count)
 		return nil
 	}
-	if blk := blockWithRoot(blocks, root); blk != nil {
-		return []*cltypes.SignedBeaconBlock{blk}
-	}
-	if len(blocks) > 0 && peerId != "" && b.rpc != nil {
-		b.rpc.BanPeer(peerId)
-	}
-	return nil
+	return blocks
 }
 
 // processResponses processes downloaded blocks in reverse order.
@@ -1206,7 +1201,13 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err != nil {
 			return err
 		}
-		if slot == nil || *slot == 0 {
+		if slot == nil {
+			break
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
+			return err
+		}
+		if *slot == 0 {
 			break
 		}
 
@@ -1254,11 +1255,6 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 			prevBatchTopBlock = skippedBlock
 		} else {
 			prevBatchTopBlock = nil
-		}
-
-		// Clean up non-canonical slots
-		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, expectedRoot, *slot); err != nil {
-			return err
 		}
 	}
 

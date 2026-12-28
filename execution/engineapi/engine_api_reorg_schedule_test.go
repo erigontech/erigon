@@ -268,6 +268,7 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 				case opPrune:
 					// A pass may build files; the next can prune their MDBX copies.
 					for range 2 {
+						eat.StateAgg.WaitForFiles()
 						finished, err := eat.ExecutionModule.Prune(ctx)
 						require.NoError(t, err)
 						select {

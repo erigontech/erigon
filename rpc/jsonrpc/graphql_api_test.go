@@ -30,10 +30,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -41,6 +44,8 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // TestGetAccountStorage_InvalidSlot checks that malformed slot strings are
@@ -58,7 +63,7 @@ func TestGetAccountStorage_InvalidSlot(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := api.GetAccountStorage(context.Background(), common.Address{}, tt.slot, rpc.BlockNumber(0))
+			_, err := api.GetAccountStorage(context.Background(), common.Address{}, tt.slot, rpc.BlockNumberOrHashWithNumber(0))
 			if _, ok := errors.AsType[*rpc.InvalidParamsError](err); !ok {
 				t.Errorf("expected *rpc.InvalidParamsError, got %T: %v", err, err)
 			}
@@ -193,6 +198,37 @@ func TestGraphQLReceiptLogsHaveBlockTimestamp(t *testing.T) {
 	require.Contains(t, string(data), `"blockTimestamp":"0x7"`)
 }
 
+func TestGraphQLCallStatus(t *testing.T) {
+	t.Parallel()
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: 100_000})
+
+	for _, tt := range []struct {
+		name     string
+		initCode hexutil.Bytes
+		status   uint64
+		data     hexutil.Bytes
+		gasUsed  uint64
+	}{
+		{"success", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3}, 1, hexutil.Bytes{0x01}, 53_354},
+		{"revert", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd}, 0, hexutil.Bytes{0x01}, 53_154},
+		{"invalidOpcode", hexutil.Bytes{0xfe}, 0, nil, 100_000},
+		{"outOfGas", hexutil.Bytes{0x5b, 0x60, 0x00, 0x56}, 0, nil, 100_000},
+		// The inner CREATE runs the init code 0xfe and fails, the outer call stops normally.
+		{"failedInnerCreate", hexutil.Bytes{0x60, 0xfe, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00}, 1, nil, 99_769},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := api.Call(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), ethapi.CallArgs{Input: &tt.initCode})
+			require.NoError(t, err)
+			require.Equal(t, tt.status, got.Status)
+			require.Equal(t, tt.data, got.Data)
+			require.Equal(t, tt.gasUsed, got.GasUsed)
+		})
+	}
+}
+
 func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
 	t.Parallel()
 
@@ -236,4 +272,62 @@ func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
 		_, err = api.GetPendingTransactions(t.Context())
 		require.ErrorIs(t, err, errNoPoolTxnSender)
 	}
+}
+
+func TestGraphQLGetPoolTransaction(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	chainID := uint256.NewInt(1337)
+	signer := types.LatestSignerForChainID(chainID)
+	dynamicFee := func() types.DynamicFeeTransaction {
+		return types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 60_000, To: &common.Address{0x01}}, ChainID: *chainID}
+	}
+	get := func(pool txpoolproto.TxpoolClient, hash common.Hash) (types.Transaction, bool, error) {
+		return (&GraphQLAPIImpl{txPool: pool}).GetPoolTransaction(t.Context(), hash)
+	}
+
+	for name, txn := range map[string]types.Transaction{
+		"legacy":  &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{0x01}}},
+		"setCode": &types.SetCodeTransaction{DynamicFeeTransaction: dynamicFee(), Authorizations: []types.Authorization{{ChainID: *chainID}}},
+		"blob":    &types.BlobTx{DynamicFeeTransaction: dynamicFee(), BlobVersionedHashes: []common.Hash{{0x01}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			signed, err := types.SignTx(txn, *signer, key)
+			require.NoError(t, err)
+			var raw bytes.Buffer
+			if blobTxn, ok := signed.(*types.BlobTx); ok {
+				require.NoError(t, blobTxn.WithSidecar(&types.BlobTxWrapper{WrapperVersion: 1}).MarshalBinaryWrapped(&raw))
+			} else {
+				require.NoError(t, signed.MarshalBinary(&raw))
+			}
+
+			got, ok, err := get(onePendingTxPool{rlp: raw.Bytes()}, signed.Hash())
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, signed.Hash(), got.Hash())
+			gotSender, err := got.Sender(*signer)
+			require.NoError(t, err)
+			require.Equal(t, sender, gotSender)
+		})
+	}
+
+	for name, pool := range map[string]txpoolproto.TxpoolClient{
+		"unknown hash":  onePendingTxPool{rlp: []byte{}},
+		"pool disabled": failingTxPool{err: txpool.ErrPoolDisabled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ok, err := get(pool, common.Hash{0x01})
+			require.NoError(t, err)
+			require.False(t, ok)
+		})
+	}
+
+	poolErr := errors.New("pool error")
+	_, _, err = get(failingTxPool{err: poolErr}, common.Hash{0x01})
+	require.ErrorIs(t, err, poolErr)
+	_, _, err = get(onePendingTxPool{rlp: []byte{0x02}}, common.Hash{0x01})
+	require.ErrorContains(t, err, "decoding pool transaction 01")
 }

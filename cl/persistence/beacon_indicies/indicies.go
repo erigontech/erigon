@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -173,6 +174,22 @@ func ReadCanonicalBlockRoot(tx kv.Tx, slot uint64) (common.Hash, error) {
 
 	copy(blockRoot[:], bRoot)
 	return blockRoot, nil
+}
+
+func ReadLastCanonicalBlockRootBefore(tx kv.Tx, slot uint64) (common.Hash, error) {
+	if slot == 0 {
+		return common.Hash{}, nil
+	}
+	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(min(slot-1, math.MaxUint32)), nil, order.Desc, 1)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer roots.Close()
+	if !roots.HasNext() {
+		return common.Hash{}, nil
+	}
+	_, blockRoot, err := roots.Next()
+	return common.BytesToHash(blockRoot), err
 }
 
 func ReadCanonicalHead(tx kv.Tx) (uint64, common.Hash, error) {
@@ -345,6 +362,14 @@ func TruncateCanonicalChain(tx kv.RwTx, slot uint64) error {
 	return tx.ForEach(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot), func(k, _ []byte) error {
 		return tx.Delete(kv.CanonicalBlockRoots, k)
 	})
+}
+
+func DeleteCanonicalRootsBetween(tx kv.RwTx, parentSlot, childSlot uint64) error {
+	if childSlot <= parentSlot+1 {
+		return nil
+	}
+	_, err := tx.DeleteRange(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1), base_encoding.Encode64ToBytes4(childSlot), 0)
+	return err
 }
 
 func DeleteCanonicalRootsAboveParent(tx kv.RwTx, parentRoot common.Hash, slot uint64) error {

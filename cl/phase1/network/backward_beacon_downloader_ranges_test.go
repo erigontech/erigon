@@ -456,26 +456,6 @@ func TestBackwardBeaconDownloaderHTTPFallbackCancelsPrefetches(t *testing.T) {
 	})
 }
 
-func TestBackwardBeaconDownloaderBansPeerSendingUnrequestedRoot(t *testing.T) {
-	requested, err := makeDenebBlock(10).Block.HashSSZ()
-	require.NoError(t, err)
-	sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
-	downloader := &BackwardBeaconDownloader{
-		requestBlocksByRoot: func(context.Context, [][32]byte) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return []*cltypes.SignedBeaconBlock{makeDenebBlock(11)}, "liar", nil
-		},
-	}
-	downloader.rpc, _ = newContextBlockingBeaconRPC(t.Context(), sentinel)
-
-	require.Nil(t, downloader.blockByRoot(t.Context(), requested, 0, slotsPerRange))
-	select {
-	case pid := <-sentinel.banned:
-		require.Equal(t, "liar", pid)
-	default:
-		t.Fatal("peer that answered a root request with another block was not banned")
-	}
-}
-
 func TestBackwardBeaconDownloaderByRootAnswerDoesNotRecordRange(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
 	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, calls: map[uint64]int{}}

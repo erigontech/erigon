@@ -121,8 +121,11 @@ func TestWebsocketLargeCall(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
+	const limit = 1 << 20
+	srv := newTestServer(logger)
+	require.EqualValues(t, MaxRequestContentLength, srv.bodyLimit)
+	srv.SetBodyLimit(limit)
 	var (
-		srv     = newTestServer(logger)
 		httpsrv = httptest.NewServer(srv.WebsocketHandler([]string{"*"}, nil, false, logger))
 		wsURL   = "ws:" + strings.TrimPrefix(httpsrv.URL, "http:")
 	)
@@ -138,7 +141,7 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	// This call sends slightly less than the limit and should work.
 	var result echoResult
-	tooLarge := strings.Repeat("x", MaxRequestContentLength)
+	tooLarge := strings.Repeat("x", limit)
 	arg := tooLarge[200:]
 	if err := client.Call(&result, "test_echo", arg, 1); err != nil {
 		t.Fatalf("valid call didn't work: %v", err)
@@ -260,15 +263,17 @@ func TestClientWebsocketLargeMessage(t *testing.T) {
 	defer srv.Stop()
 	defer httpsrv.Close()
 
-	respLength := wsMessageSizeLimit - 50
+	const limit = 1 << 20
+	respLength := limit - 50
 	if err := srv.RegisterName("test", largeRespService{respLength}); err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := DialWebsocket(context.Background(), wsURL, "", logger)
+	c, err := DialOptions(context.Background(), wsURL, logger, WithWebsocketMessageSizeLimit(limit))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 
 	var r string
 	if err := c.Call(&r, "test_largeResp"); err != nil {
