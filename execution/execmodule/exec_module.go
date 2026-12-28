@@ -62,6 +62,11 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
+// maxPayloadCacheFills covers the cold reads of any ordinary block, so calls that read the same
+// thousands of slots every few hundred blocks hit the state cache. A block made of cold reads
+// goes over it and stops paying for inserts of keys that are read once.
+const maxPayloadCacheFills = 16_384
+
 var ErrMissingChainSegment = errors.New("missing chain segment")
 
 func makeErrMissingChainSegment(blockHash common.Hash) error {
@@ -721,7 +726,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
-	doms.WithoutFills()
+	doms.LimitFills(maxPayloadCacheFills)
 	// Either unwind path may run, and both can run in one validation. Share one
 	// lazy suspension so it spans every staged-state read without penalising the
 	// common case where validation needs no unwind.

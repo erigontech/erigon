@@ -1211,7 +1211,7 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
 
-func TestReadFill_DomainsWithoutFillsDoNotFill(t *testing.T) {
+func TestReadFill_LimitedDomainsStopFillingAtLimit(t *testing.T) {
 	t.Parallel()
 	db := newTestDb(t, 16)
 	sc := newSmallStateCache()
@@ -1219,28 +1219,41 @@ func TestReadFill_DomainsWithoutFillsDoNotFill(t *testing.T) {
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	noFills, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	limited, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
-	defer noFills.Close()
-	noFills.BindStateCache(sc)
-	noFills.WithoutFills()
+	defer limited.Close()
+	limited.BindStateCache(sc)
+	limited.LimitFills(2)
 	other, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
 	defer other.Close()
 	other.BindStateCache(sc)
 
-	byNoFills, byOther := make([]byte, 52), make([]byte, 52)
-	byNoFills[0], byOther[0] = 1, 2
-	_, _, err = noFills.AsGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
+	key := func(i byte) []byte {
+		k := make([]byte, 52)
+		k[0] = i
+		return k
+	}
+	cached := func(i byte) bool {
+		_, ok := sc.View(nil).Get(kv.StorageDomain, key(i))
+		return ok
+	}
+	_, _, err = limited.AsGetter(tx).GetLatest(kv.StorageDomain, key(1), kv.GetLatestOptions{})
 	require.NoError(t, err)
-	_, _, err = noFills.GetLatest(kv.StorageDomain, tx, byNoFills)
+	_, _, err = limited.AsSnapshotGetter(tx).GetLatest(kv.StorageDomain, key(2), kv.GetLatestOptions{})
 	require.NoError(t, err)
-	_, _, err = noFills.AsSnapshotGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
+	require.True(t, cached(1))
+	require.True(t, cached(2))
+
+	_, _, err = limited.AsGetter(tx).GetLatest(kv.StorageDomain, key(3), kv.GetLatestOptions{})
 	require.NoError(t, err)
-	_, _, err = other.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
+	_, _, err = limited.GetLatest(kv.StorageDomain, tx, key(3))
 	require.NoError(t, err)
-	_, ok := sc.View(nil).Get(kv.StorageDomain, byNoFills)
-	require.False(t, ok, "reads through domains without fills must not fill the cache")
-	_, ok = sc.View(nil).Get(kv.StorageDomain, byOther)
-	require.True(t, ok, "other domains on the same cache still fill it")
+	_, _, err = limited.AsSnapshotGetter(tx).GetLatest(kv.StorageDomain, key(3), kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.False(t, cached(3), "every getter of the domains shares one limit")
+
+	_, _, err = other.AsGetter(tx).GetLatest(kv.StorageDomain, key(3), kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.True(t, cached(3), "other domains on the same cache have no limit")
 }

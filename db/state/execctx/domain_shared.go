@@ -207,24 +207,24 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 	if sd.stateCache == nil {
 		return cache.ReadView{}
 	}
-	return sd.withFillsSwitch(sd.stateCache.View(sd.cacheFrontierFor(tx)))
+	return sd.withFillLimit(sd.stateCache.View(sd.cacheFrontierFor(tx)))
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
-// content-addressed fills follow the sd fills switch. Safe on a nil cache.
+// content-addressed fills follow the sd fill limit. Safe on a nil cache.
 func (sd *SharedDomains) cacheReader() cache.ReadView {
-	return sd.withFillsSwitch(sd.stateCache.View(nil))
+	return sd.withFillLimit(sd.stateCache.View(nil))
 }
 
-func (sd *SharedDomains) withFillsSwitch(v cache.ReadView) cache.ReadView {
-	if sd.noFills {
-		return v.WithoutFills()
-	}
-	return v
+func (sd *SharedDomains) withFillLimit(v cache.ReadView) cache.ReadView {
+	return v.WithFillLimit(sd.fillsLeft)
 }
 
-// WithoutFills turns off state cache fills from every read through sd.
-func (sd *SharedDomains) WithoutFills() { sd.noFills = true }
+// LimitFills lets reads through sd fill at most about n values into the state cache.
+func (sd *SharedDomains) LimitFills(n int64) {
+	sd.fillsLeft = new(atomic.Int64)
+	sd.fillsLeft.Store(n)
+}
 
 func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.Logger) bool {
 	doms, err := NewSharedDomains(ctx, tx, logger)
@@ -293,7 +293,7 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
-	noFills          bool
+	fillsLeft        *atomic.Int64 // nil: no limit
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.

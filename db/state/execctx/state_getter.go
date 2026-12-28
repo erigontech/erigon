@@ -87,7 +87,7 @@ func (g *stateGetter) StepsInFiles(entitySet ...kv.Domain) kv.Step {
 // The queried domains must remain unchanged in memory while the getter is in use.
 func (sd *SharedDomains) AsSnapshotGetter(tx kv.TemporalTx) kv.TemporalGetter {
 	g := NewCachedTemporalTxStateGetter(tx, sd.stateCache)
-	g.view = sd.withFillsSwitch(g.view)
+	g.view = sd.withFillLimit(g.view)
 	return &snapshotGetter{sd: sd, TemporalGetter: g}
 }
 
