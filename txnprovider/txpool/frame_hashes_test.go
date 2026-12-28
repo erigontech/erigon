@@ -336,6 +336,27 @@ func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
 	require.ElementsMatch(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.DuplicateHash}, []txpoolcfg.DiscardReason{reason, <-variantReason})
 }
 
+func TestFramePoolDropsAVariantInTheSameLocalBatch(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	var txns TxnSlots
+	txns.Append(framePoolVariant(t, sender, validFrameProof), sender[:], true)
+	txns.Append(framePoolVariant(t, sender, otherValidFrameProof), sender[:], true)
+
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.DuplicateHash}, reasons)
+}
+
+func TestFramePoolDoesNotSimulateAVariantPooledBeforeItsTurn(t *testing.T) {
+	ctx, pool, sender, simulations := framePoolVariantEnv(t)
+	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
+	require.Equal(t, 1, *simulations)
+
+	result := pool.simulateFrameResult(ctx, framePoolVariant(t, sender, otherValidFrameProof), pool.stateGeneration, pool.stateBlockHash)
+	require.Equal(t, txpoolcfg.DuplicateHash, result.reason)
+	require.Equal(t, 1, *simulations)
+}
+
 func TestFramePoolDeletesTheStoredRowsOfAFrameItRejects(t *testing.T) {
 	ctx, pool, sender, _ := framePoolVariantEnv(t)
 	frame := framePoolVariant(t, sender, validFrameProof)

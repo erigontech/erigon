@@ -299,11 +299,6 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			a.needsPreparation = true
 			return errPreparationRequired
 		}
-		// Simulation releases the pool lock, so a variant may be pooled by now.
-		if p.frameVariantPooled(txn) {
-			a.reason = txpoolcfg.DuplicateHash
-			continue
-		}
 		result := a.frame
 		if stale {
 			if ctx.Err() == nil {
@@ -482,6 +477,10 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.Disca
 // checkFrameAdmission checks sender exclusivity and payer and signer reservations under
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
+	// Simulation releases the pool lock, so a variant may be pooled by now.
+	if p.frameVariantPooled(txn) {
+		return txpoolcfg.DuplicateHash
+	}
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
 	if reason := p.checkFrameSender(txn, txn.SenderID); reason != txpoolcfg.Success {
 		return reason
