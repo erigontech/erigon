@@ -17,7 +17,9 @@
 package fork_graph
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -236,11 +238,83 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 	}
 }
 
+func TestForkGraphBelowAnchorKeepsOldMarks(t *testing.T) {
+	for _, reason := range []string{"at the anchor slot", "below the pruned boundary", "pruned during a transition", "pruned during a failed transition"} {
+		for _, old := range []badBlock{
+			{slot: slotUnknown, failedTransition: true},
+			{slot: slotUnknown, payloadInvalidated: true},
+			{slot: slotUnknown, failedTransition: true, payloadInvalidated: true},
+		} {
+			t.Run(fmt.Sprintf("%s, failed %v, invalidated %v", reason, old.failedTransition, old.payloadInvalidated), func(t *testing.T) {
+				g, blocks := newLightClientGraph(t)
+				block := blocks[0]
+				slot := block.Block.Slot
+				if reason == "pruned during a failed transition" {
+					block.Block.ProposerIndex = unknownProposerIndex
+				}
+				root := common.Hash(mustBlockRoot(t, block))
+				g.badBlocks.Store(root, old)
+				want := badBlock{slot: slot, failedTransition: old.failedTransition, payloadInvalidated: old.payloadInvalidated}
+
+				var result ChainSegmentInsertionResult
+				var err error
+				switch reason {
+				case "at the anchor slot":
+					g.anchorSlot = slot
+					_, result, err = g.AddChainSegment(block, true)
+				case "below the pruned boundary":
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.AddChainSegment(block, true)
+				default:
+					seg := beginStartedSegment(t, g, block)
+					seg.Transition()
+					failed := reason == "pruned during a failed transition"
+					require.Equal(t, failed, seg.transitionErr != nil)
+					want.failedTransition = failed && old.failedTransition
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.CommitChainSegment(seg)
+				}
+				require.NoError(t, err)
+				require.Equal(t, BelowAnchor, result)
+				bad, _ := g.badBlocks.Load(root)
+				require.Equal(t, want, bad)
+			})
+		}
+	}
+}
+
+func TestForkGraphBelowBoundaryCommitKeepsBlockInvalid(t *testing.T) {
+	g, blocks := newLightClientGraph(t)
+	block := blocks[0]
+	root := common.Hash(mustBlockRoot(t, block))
+	seg := beginStartedSegment(t, g, block)
+	seg.Transition()
+	g.badBlocks.Store(root, badBlock{slot: slotUnknown, failedTransition: true})
+	g.lowestAvailableBlock.Store(block.Block.Slot + 2)
+
+	var stop, sawValid atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !stop.Load() && !sawValid.Load() {
+			sawValid.Store(!g.IsBlockInvalid(root))
+		}
+	})
+	for range 200_000 {
+		_, result, err := g.CommitChainSegment(seg)
+		require.NoError(t, err)
+		require.Equal(t, BelowAnchor, result)
+	}
+	stop.Store(true)
+	wg.Wait()
+	require.False(t, sawValid.Load())
+}
+
 func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	disk := &forkGraphDisk{}
 	root := common.Hash{1}
 	markFailed := func() { disk.markFailedTransition(root, 1) }
 	clearFailed := func() { disk.clearFailedTransition(root, 1) }
+	belowAnchor := func() { disk.markBelowAnchor(root, 1, false) }
 	withVerdict := func(update func()) {
 		var wg sync.WaitGroup
 		wg.Go(update)
@@ -256,6 +330,10 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 		markFailed()
 		withVerdict(clearFailed)
 		require.False(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
+
+		withVerdict(belowAnchor)
 		require.True(t, disk.IsPayloadProcessed(root))
 		disk.badBlocks.Delete(root)
 	}
