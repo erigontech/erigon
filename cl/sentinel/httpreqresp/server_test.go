@@ -19,6 +19,8 @@ package httpreqresp
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -545,4 +547,23 @@ func requireTimeout(t *testing.T, err error, msg string) {
 	var netErr net.Error
 	require.ErrorAs(t, err, &netErr, msg)
 	require.True(t, netErr.Timeout(), msg)
+}
+
+func TestIsResourceUnavailable(t *testing.T) {
+	require.False(t, IsResourceUnavailable(nil))
+	require.True(t, IsResourceUnavailable(&PeerResponseError{
+		Code: ResponseCodeResourceUnavailable,
+	}))
+	require.True(t, IsResourceUnavailable(fmt.Errorf("wrapped: %w", &PeerResponseError{
+		Code: ResponseCodeResourceUnavailable,
+	})))
+	require.False(t, IsResourceUnavailable(&PeerResponseError{
+		Code:    ResponseCodeServerError,
+		Message: "broken",
+	}))
+	require.False(t, IsResourceUnavailable(&HTTPError{
+		StatusCode: 400,
+		Body:       "Read Code: EOF",
+	}))
+	require.False(t, IsResourceUnavailable(errors.New("peer error code: 2 (server error). Error message: broken")))
 }

@@ -125,7 +125,7 @@ var (
 	}
 	DevSlotTimeFlag = cli.IntFlag{
 		Name:  "dev.slot-time",
-		Usage: "Slot duration in seconds for PoS dev mode (minimum: 2)",
+		Usage: "Slot duration in seconds for PoS dev mode (minimum: 2, maximum: 3600)",
 		Value: 6,
 	}
 	ChainFlag = cli.StringFlag{

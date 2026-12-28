@@ -557,6 +557,8 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 		{name: "by-range framing", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "framing"},
 		{name: "by-root fork digest", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "fork"},
 		{name: "by-range fork digest", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "fork"},
+		{name: "by-root digest of other blob parameters", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "blob parameters"},
+		{name: "by-range digest of other blob parameters", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "blob parameters"},
 		{name: "by-root excess chunks", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "excess"},
 		{name: "by-range excess chunks", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "excess"},
 		{name: "single commitment", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, single: true},
@@ -602,6 +604,11 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 					require.NoError(t, err)
 				case "fork":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, invalid, 0, 0, 0, 0))
+				case "blob parameters":
+					otherDigest, err := clock.ComputeForkDigest(cfg.BlobSchedule[0].Epoch)
+					require.NoError(t, err)
+					require.NotEqual(t, digest, otherDigest)
+					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, valid, otherDigest[:]...))
 				case "excess":
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, valid, digest[:]...))
 					require.NoError(t, ssz_snappy.EncodeAndWrite(&invalidWire, valid, append([]byte{0}, digest[:]...)...))
