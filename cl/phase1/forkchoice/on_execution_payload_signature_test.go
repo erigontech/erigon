@@ -810,11 +810,11 @@ func TestConcurrentForgedEnvelopeDoesNotDisplaceSignedCopy(t *testing.T) {
 }
 
 func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
-	for source, park := range map[string]func(*ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
-		"gossip": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+	for source, park := range map[string]func(*testing.T, *ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+		"gossip": func(_ *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			store.QueuePendingExecutionPayloadEnvelope(envelope, time.Now())
 		},
-		"import": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+		"import": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeStateUnavailable)
 		},
 	} {
@@ -841,7 +841,7 @@ func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
 					return tc.verified, nil
 				})
 
-				park(store, late)
+				park(t, store, late)
 
 				want := early
 				if tc.parked {
@@ -863,14 +863,14 @@ func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
 
 func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) {
 	receivedAt := time.Unix(1_700_000_000, 0)
-	for name, park := range map[string]func(*ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
-		"gossip": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+	for name, park := range map[string]func(*testing.T, *ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+		"gossip": func(_ *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			store.QueuePendingExecutionPayloadEnvelope(envelope, receivedAt)
 		},
-		"import": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+		"import": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, true, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
 		},
-		"import without payload validation": func(store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+		"import without payload validation": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, false, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
 		},
 	} {
@@ -889,7 +889,7 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 				return true, nil
 			})
 
-			park(store, signed)
+			park(t, store, signed)
 
 			require.Equal(t, 1, verified)
 			parked, _ := store.pendingEnvelopes.Peek(root)
