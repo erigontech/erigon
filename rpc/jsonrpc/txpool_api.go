@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
@@ -107,6 +108,7 @@ func (api *TxPoolAPIImpl) poolContent(ctx context.Context) (pending, queued map[
 		if err != nil {
 			return nil, nil, fmt.Errorf("transaction %x: %w", txn.Hash(), err)
 		}
+		txn.SetSender(accounts.InternAddress(addr))
 		switch reply.Txs[i].TxnType {
 		// Base fee sub-pool transactions are nonce-ready and otherwise valid, waiting only for the
 		// base fee to drop, which is what Geth keeps in its pending list, so they are pending here too.
@@ -140,6 +142,7 @@ func (api *TxPoolAPIImpl) ContentFrom(ctx context.Context, addr common.Address) 
 		if err != nil {
 			return nil, fmt.Errorf("decoding transaction from: %x: %w", reply.Txs[i].RlpTx, err)
 		}
+		txn.SetSender(accounts.InternAddress(addr))
 
 		switch reply.Txs[i].TxnType {
 		case txpoolproto.AllReply_PENDING, txpoolproto.AllReply_BASE_FEE:
