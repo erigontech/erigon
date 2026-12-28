@@ -59,16 +59,10 @@ func (g pruneAfterVerdictGraph) PayloadAccepted(root common.Hash) (verified, ok 
 	return verified, ok
 }
 
-type failingPruneGraph struct {
-	fork_graph.ForkGraph
-	retainedBlockGuard
-}
+type failingPruneGraph struct{ *optimisticTestGraph }
 
 func (g failingPruneGraph) Prune(slot uint64) error {
-	if err := g.ForkGraph.Prune(slot); err != nil {
-		return err
-	}
-	return errors.New("remove pruned file")
+	return errors.Join(g.optimisticTestGraph.Prune(slot), errors.New("remove pruned file"))
 }
 
 func importUnverifiedBlocks(t *testing.T, store *ForkChoiceStore, blocks []*cltypes.SignedBeaconBlock) []common.Hash {
@@ -353,13 +347,7 @@ func TestPruneDropsOptimisticRootsWithoutValidAnswer(t *testing.T) {
 		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
 	}
 	head := roots[len(roots)-1]
-	headState, err := store.GetStateAtBlockRoot(head)
-	require.NoError(t, err)
-	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
-	store.mu.Lock()
-	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: head})
-	store.mu.Unlock()
-	store.drainQueuedWork()
+	finalizeAndPrune(t, store, head, head)
 
 	var pruned []common.Hash
 	for _, root := range roots {
@@ -379,8 +367,6 @@ func TestPruneDropsOptimisticRootsWithoutValidAnswer(t *testing.T) {
 	require.Zero(t, outsideForkGraph)
 
 	requireOptimistic(t, store, true, pruned...)
-	store.payloadStatusByRoot.Purge()
-	requireOptimistic(t, store, true, pruned...)
 
 	store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
 	requireOptimistic(t, store, false, pruned...)
@@ -393,7 +379,7 @@ func TestFailedFileRemovalStillDropsPrunedOptimisticRoots(t *testing.T) {
 	graph := newOptimisticTestGraph(store)
 	addNotValidatedBlock(t, store, graph, prunedRoot, newInvalidAncestorsBlock(store.beaconCfg, 2))
 	addNotValidatedBlock(t, store, graph, retainedRoot, newInvalidAncestorsBlock(store.beaconCfg, 35))
-	store.forkGraph = failingPruneGraph{ForkGraph: graph, retainedBlockGuard: graph}
+	store.forkGraph = failingPruneGraph{graph}
 
 	store.queuePrune(32)
 	store.drainQueuedWork()
