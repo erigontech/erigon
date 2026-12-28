@@ -18,7 +18,11 @@ package jsonrpc
 
 import (
 	"context"
+	"math/big"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -27,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcservices"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -173,6 +178,112 @@ func TestRemoteLogsUseOneBlock(t *testing.T) {
 				require.NoError(t, err)
 				check(t, logs, want, method)
 				require.Equal(t, 2, client.calls)
+			})
+		}
+	}
+}
+
+// onBlockClient runs the next of steps after it returned a block above genesis.
+type onBlockClient struct {
+	remoteproto.ETHBACKENDClient
+	steps []func()
+}
+
+func (c *onBlockClient) Block(ctx context.Context, req *remoteproto.BlockRequest, opts ...grpc.CallOption) (*remoteproto.BlockReply, error) {
+	reply, err := c.ETHBACKENDClient.Block(ctx, req, opts...)
+	if req.BlockHeight > 0 && len(c.steps) > 0 {
+		step := c.steps[0]
+		c.steps = c.steps[1:]
+		step()
+	}
+	return reply, err
+}
+
+// TestRemoteLogsRenewedView checks scans whose remote tx is renewed after the first block with logs. A reorg of the
+// range fails the scan, which would otherwise return logs of two forks. Other new blocks do not: every scan longer than
+// the lifetime of a remote tx sees some.
+func TestRemoteLogsRenewedView(t *testing.T) {
+	for _, method := range []string{"eth_getLogs", "erigon_getLogs", "erigon_getLatestLogs", "erigon_getLatestLogs/logCount", "erigon_getLatestLogs/blockCount"} {
+		for _, tc := range []struct {
+			name      string
+			reorgFrom int
+			end       uint64
+			wantErr   bool
+			second    string // what happens after the second block with logs
+		}{
+			{"reorg", 1, 2, true, ""},
+			{"reorgOfLastBlock", 2, 2, true, ""},
+			{"reorgAboveRange", 3, 2, false, ""},
+			{"newBlock", 4, 2, false, ""},
+			{"newBlockPastHead", 4, 9, false, ""},
+			{"reorgPastHead", 3, 9, true, ""},
+			{"undoneReorg", 1, 2, true, "undo"},
+			{"reorgInLastBlock", 1, 2, true, "reorg"},
+		} {
+			if method == "eth_getLogs" && tc.end > 3 {
+				continue // rejects a range past the head
+			}
+			if method == "erigon_getLatestLogs/blockCount" && tc.second == "reorg" {
+				continue // stops before it reads the second block
+			}
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				m := newLogsTestModule(t)
+				chain := func(length, from int) *blockgen.ChainPack {
+					pack, err := m.GenerateChain(length, func(i int, b *blockgen.BlockGen) {
+						topic := common.Hash{1, byte(i)}
+						if i+1 >= from {
+							topic[0] = 2
+						}
+						logTopicAt(t, -1, topic)(i, b)
+					})
+					require.NoError(t, err)
+					return pack
+				}
+				before, after, longer := chain(3, 4), chain(4, tc.reorgFrom), chain(5, 6)
+				require.NoError(t, m.InsertChain(before))
+				synctest.Test(t, func(t *testing.T) {
+					_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+					db, _ := remoteHistoryDB(t, m.DB)
+					last := min(tc.end, 3)
+					becomes := func(pack *blockgen.ChainPack) func() {
+						return func() {
+							require.NoError(t, m.InsertChain(pack))
+							time.Sleep(remotedbserver.MaxTxTTL + time.Nanosecond)
+						}
+					}
+					client := &onBlockClient{remoteproto.NewETHBACKENDClient(conn), []func(){becomes(after)}}
+					switch tc.second {
+					case "undo":
+						client.steps = append(client.steps, becomes(longer))
+					case "reorg":
+						client.steps = []func(){func() {}, becomes(after)}
+					}
+					crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: new(big.Int).SetUint64(tc.end)}
+					query := remoteLogQuery(m, db, client, method, crit)
+					if strings.HasPrefix(method, "erigon_getLatestLogs") {
+						options := filters.LogFilterOptions{BlockCount: 10}
+						switch method {
+						case "erigon_getLatestLogs/logCount":
+							options = filters.LogFilterOptions{LogCount: last}
+						case "erigon_getLatestLogs/blockCount":
+							options = filters.LogFilterOptions{BlockCount: last - 1}
+							last--
+						}
+						api := NewErigonAPI(remoteLogBase(m, db, client), db, nil)
+						query = func() (types.Logs, error) { return api.GetLatestLogs(m.Ctx, crit, options) }
+					}
+
+					logs, err := query()
+					if tc.wantErr {
+						require.ErrorIs(t, err, errBlockNotCanonical)
+						return
+					}
+					require.NoError(t, err)
+					require.Len(t, logs, int(last))
+					for _, l := range logs {
+						require.Equal(t, before.Blocks[l.BlockNumber-1].Hash(), l.BlockHash)
+					}
+				})
 			})
 		}
 	}

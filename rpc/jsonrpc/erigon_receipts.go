@@ -287,6 +287,11 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		}
 	}
 
+	checkForks, err := api.guardLogRange(tx, end)
+	if err != nil {
+		return nil, err
+	}
+
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -332,6 +337,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 		// if block number changed, calculate all related field
 		if blockNumChanged {
+			if err := checkForks(); err != nil {
+				return nil, err
+			}
 			if logOptions.BlockCount != 0 && logOptions.BlockCount <= blockCount {
 				return rpcLogs, nil
 			}
@@ -393,13 +401,13 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		}
 
 		if logOptions.LogCount != 0 && logOptions.LogCount <= uint64(len(rpcLogs)) {
-			return rpcLogs, nil
+			return rpcLogs, checkForks()
 		}
 	}
 	if rangeErr != nil && (logOptions.BlockCount == 0 || blockCount < logOptions.BlockCount) {
 		return nil, rangeErr
 	}
-	return rpcLogs, nil
+	return rpcLogs, checkForks()
 }
 
 func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonicalBlockHash common.Hash) (ethutils.RPCReceipts, error) {

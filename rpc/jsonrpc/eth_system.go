@@ -720,7 +720,12 @@ func tipCanonicalMarker(tx kv.TemporalTx) (canonicalMarker, error) {
 			raw = under
 		}
 	}
-	it, err := raw.Range(kv.HeaderCanonical, nil, nil, order.Desc, 1)
+	return lastCanonicalMarker(raw, nil)
+}
+
+// lastCanonicalMarker reads the highest canonical marker at or below the key from, or of the whole table when it is nil.
+func lastCanonicalMarker(tx kv.Tx, from []byte) (canonicalMarker, error) {
+	it, err := tx.Range(kv.HeaderCanonical, from, nil, order.Desc, 1)
 	if err != nil {
 		return canonicalMarker{}, err
 	}

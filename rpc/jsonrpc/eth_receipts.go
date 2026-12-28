@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -413,6 +414,32 @@ func (api *BaseAPI) logTxn(ctx context.Context, tx kv.TemporalTx, number uint64,
 	return nil, fmt.Errorf("transaction not found at block %d, index %d", number, index)
 }
 
+// guardLogRange returns a check to call at each new block of a scan up to end and after it. A remote tx is renewed to a
+// newer view once it is 60 seconds old, and the check fails when a reorg replaced a block of the range in that view. The
+// hash of the last canonical block covers the range, as a block keeps its hash only while the blocks below it do.
+func (api *BaseAPI) guardLogRange(tx kv.TemporalTx, end uint64) (check func() error, err error) {
+	if !api.remoteBlocks {
+		return func() error { return nil }, nil
+	}
+	viewID := tx.ViewID()
+	last, err := lastCanonicalMarker(tx, hexutil.EncodeTs(end))
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		view := tx.ViewID() // before the read, which can renew the tx again
+		if view == viewID {
+			return nil
+		}
+		canonical, err := stillCanonical(tx, last.number, last.hash)
+		if err == nil && !canonical {
+			err = fmt.Errorf("%w: block %d", errBlockNotCanonical, last.number)
+		}
+		viewID = view
+		return err
+	}, nil
+}
+
 func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
 	logs := types.Logs{}
 
@@ -426,6 +453,11 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 	filter := types.NewLogFilter(crit.Addresses, crit.Topics)
 
 	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	checkForks, err := api.guardLogRange(tx, end)
 	if err != nil {
 		return nil, err
 	}
@@ -454,6 +486,9 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 
 		// if block number changed, calculate all related field
 		if blockNumChanged {
+			if err := checkForks(); err != nil {
+				return nil, err
+			}
 			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
 			}
@@ -509,7 +544,7 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 		}
 	}
 
-	return logs, nil
+	return logs, checkForks()
 }
 
 func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, maxResults int) (types.Logs, error) {
