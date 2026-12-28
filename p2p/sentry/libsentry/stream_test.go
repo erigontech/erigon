@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
@@ -282,24 +283,42 @@ func TestPeerEventBackpressure(t *testing.T) {
 func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
+		senders := make(chan *libsentry.SentryStreamS[*sentryproto.PeerEvent], 2)
 		var clients []sentryproto.SentryClient
 		for range 2 {
 			client := sentryproto.NewMockSentryClient(ctrl)
-			sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
-			for range libsentry.MessagesQueueSize/4 + 1 {
-				require.NoError(t, sender.Send(&sentryproto.PeerEvent{}))
-			}
-			sender.Close()
-			client.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).Return(source, nil)
+			client.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *sentryproto.PeerEventsRequest, _ ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+					sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+					senders <- sender
+					return source, nil
+				})
 			clients = append(clients, client)
 		}
-		stream, err := libsentry.NewSentryMultiplexer(clients).PeerEvents(t.Context(), &sentryproto.PeerEventsRequest{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream, err := libsentry.NewSentryMultiplexer(clients).PeerEvents(ctx, &sentryproto.PeerEventsRequest{})
 		require.NoError(t, err)
+		first, second := <-senders, <-senders
+		for range libsentry.MessagesQueueSize/4 + 1 {
+			require.NoError(t, first.Send(&sentryproto.PeerEvent{}))
+			require.NoError(t, second.Send(&sentryproto.PeerEvent{}))
+		}
 		synctest.Wait()
 		for range libsentry.MessagesQueueSize/2 + 2 {
 			_, err = stream.Recv()
 			require.NoError(t, err)
 		}
+
+		// One lost subscription invalidates the combined membership.
+		last := &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect}
+		require.NoError(t, first.Send(last))
+		first.Close()
+		synctest.Wait()
+		require.ErrorIs(t, second.Context().Err(), context.Canceled)
+		event, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, last.EventId, event.EventId)
 		_, err = stream.Recv()
 		require.ErrorIs(t, err, io.EOF)
 	})

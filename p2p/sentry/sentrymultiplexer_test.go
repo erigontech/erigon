@@ -11,6 +11,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/erigontech/secp256k1"
 	"github.com/stretchr/testify/require"
@@ -388,6 +389,7 @@ func TestPeers(t *testing.T) {
 	defer ctrl.Finish()
 
 	var clients []sentryproto.SentryClient
+	var senders []*libsentry.SentryStreamS[*sentryproto.PeerEvent]
 
 	var statusCount int
 	var mu sync.Mutex
@@ -402,21 +404,12 @@ func TestPeers(t *testing.T) {
 				return &sentryproto.AddPeerReply{}, nil
 			},
 		)
-		client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(ctx context.Context, in *sentryproto.PeerEventsRequest, opts ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
-				streamServer, streamClient := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
-
-				go func() {
-					for range 5 {
-						_ = streamServer.Send(&sentryproto.PeerEvent{})
-					}
-
-					streamServer.Close()
-				}()
-
-				return streamClient, nil
-			},
-		)
+		sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+		for range 5 {
+			require.NoError(t, sender.Send(&sentryproto.PeerEvent{}))
+		}
+		senders = append(senders, sender)
+		client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
 		client.EXPECT().PeerById(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, in *sentryproto.PeerByIdRequest, opts ...grpc.CallOption) (*sentryproto.PeerByIdReply, error) {
 				mu.Lock()
@@ -448,24 +441,23 @@ func TestPeers(t *testing.T) {
 	require.NotNil(t, addPeerReply)
 	require.Equal(t, 10, statusCount)
 
-	client, err := mux.PeerEvents(context.Background(), &sentryproto.PeerEventsRequest{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := mux.PeerEvents(ctx, &sentryproto.PeerEventsRequest{})
 	require.NoError(t, err)
 	require.NotNil(t, client)
 
-	var eventCount int
-
-	for {
+	// Each subscription stays open after its snapshot.
+	for range 50 {
 		message, err := client.Recv()
-		if err != nil {
-			require.ErrorIs(t, err, io.EOF)
-			break
-		}
-
-		eventCount++
+		require.NoError(t, err)
 		require.NotNil(t, message)
 	}
-
-	require.Equal(t, 50, eventCount)
+	for _, sender := range senders {
+		sender.Close()
+	}
+	_, err = client.Recv()
+	require.ErrorIs(t, err, io.EOF)
 
 	statusCount = 0
 

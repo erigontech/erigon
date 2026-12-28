@@ -130,7 +130,10 @@ func streamFanIn[T protoreflect.ProtoMessage, S interface{ Recv() (T, error) }](
 				for {
 					message, err := stream.Recv()
 					if err != nil {
-						if errors.Is(err, io.EOF) {
+						// Peer membership needs every subscription. End the combined
+						// stream on the first EOF so the listener replays all peers.
+						_, peerEvents := any(message).(*sentryproto.PeerEvent)
+						if !peerEvents && errors.Is(err, io.EOF) {
 							return nil
 						}
 
