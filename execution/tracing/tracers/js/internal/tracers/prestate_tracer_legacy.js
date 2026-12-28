@@ -21,7 +21,7 @@
 // the transaction from a custom assembled genesis block.
 {
 	// prestate is the genesis that we're building.
-	prestate: null,
+	prestate: {},
 
 	// lookupAccount injects the specified account into the prestate object.
 	lookupAccount: function(addr, db) {
@@ -49,9 +49,6 @@
 
 	// txStart is invoked before the transaction changes any state.
 	txStart: function(addrs, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		for (var i = 0; i < addrs.length; i++) {
 			this.lookupAccount(addrs[i], db);
 		}
@@ -60,9 +57,6 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		if (ctx.type == 'CREATE') {
 			// We can blindly delete the contract prestate, as any existing state would
 			// have caused the transaction to be rejected as invalid in the first place.
@@ -73,25 +67,16 @@
 	},
 
 	accountRead: function(addr, db, ctx) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		this.lookupAccount(addr, db);
 	},
 
 	storageAccess: function(addr, slot, db, ctx) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		this.lookupAccount(addr, db);
 		this.lookupStorage(addr, slot, db);
 	},
 
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		this.lookupAccount(log.contract.getAddress(), db);
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
