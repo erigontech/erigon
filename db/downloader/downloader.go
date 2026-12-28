@@ -19,6 +19,7 @@ package downloader
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -154,17 +155,22 @@ type Downloader struct {
 	// inside PublishChainToml doesn't leave the ENR pointing at V1.
 	lastV2InfoHash [20]byte
 
-	// lastEmittedENRManifest caches the exact enr.Manifest struct
-	// most recently passed to enrUpdater by a successful V2 publish.
-	// The defensive re-assert path in publishLocalChainTomlInner uses
-	// this to re-emit verbatim rather than reconstructing a bare
-	// struct that would drop AttestationHash, DomainSteps and MergeDepth,
-	// leaving a peer looking as though it attested nothing.
+	// lastEmittedENRManifest records the exact enr.Manifest struct most
+	// recently passed to enrUpdater by a successful V2 publish, so a
+	// re-assert can re-emit it verbatim rather than rebuild a bare struct
+	// that would drop AttestationHash, DomainSteps and MergeDepth and leave
+	// a peer looking as though it attested nothing. Nothing re-asserts
+	// today: an identical entry is one LocalNode already holds.
 	lastEmittedENRManifest enr.Manifest
 
 	// lastServableCount is the torrent count the last advertisement was
 	// built from; growth past it means there is more to say.
 	lastServableCount int
+
+	// lastPublishInputs fingerprints the set the last publish described,
+	// so an OnFilesChange that changed no file does not re-read every
+	// .torrent on disk to arrive at the generation already advertised.
+	lastPublishInputs [32]byte
 
 	// Single-flight + pending-follow-up for PublishLocalChainToml so
 	// concurrent DownloadSnapshots completions coalesce onto one publish;
@@ -973,10 +979,9 @@ func (d *Downloader) publishLocalChainTomlInner() error {
 	if inv == nil {
 		return nil
 	}
-	// Nothing decides whether to emit. A generation is named by a hash of
-	// its own content, so republishing an unchanged set rewrites the same
-	// file at the same info-hash and re-asserts an ENR entry LocalNode
-	// already holds, which it drops.
+	if !d.shouldPublish(inv) {
+		return nil
+	}
 	if err := d.PublishLocalChainTomlV2(inv); err != nil {
 		d.logger.Warn("[chaintoml] publish failed", "err", err)
 	}
@@ -992,6 +997,95 @@ func (d *Downloader) publishLocalChainTomlInner() error {
 		d.chainTomlSeedPending.Store(false)
 	}
 	return nil
+}
+
+// shouldPublish reports whether the set a publish would describe differs from
+// the one the last publish described, recording the new set when it does.
+//
+// OnFilesChange fires every slot and most slots change no file. A generation
+// is named by a hash of its own content, so an unchanged set reproduces the
+// same sidecar at the same info-hash; what the repeat costs is the work of
+// getting there, which re-reads every .torrent in the snapshot directories.
+//
+// A set still missing a torrent hash always answers true: the hash is read off
+// disk by the publish itself, so there is something left to pick up.
+func (d *Downloader) shouldPublish(inv *storagesnapshot.Inventory) bool {
+	if !d.v2PublishCanShip() {
+		return true
+	}
+	fp, complete := publishInputsFingerprint(inv, d.ownTorrentNames())
+	if !complete {
+		return true
+	}
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if d.lastPublishInputs == fp {
+		return false
+	}
+	d.lastPublishInputs = fp
+	return true
+}
+
+// v2PublishCanShip reports whether a V2 publish would reach the wire.
+//
+// First-publish gate: while enabled and not yet open, hold back the chain.v2
+// advertisement — the node is still completing its initial download set. See
+// docs/plans/20260522-publisher-startup-preflight.md. And the publisher names
+// advertisements chain.v2.<enr-fp>.<seq>.toml, so without a fingerprint
+// RollingV2Publisher.Publish errors.
+//
+// A set seen while this is false was never advertised, so shouldPublish must
+// not record it as published.
+func (d *Downloader) v2PublishCanShip() bool {
+	if d.v2PublishGateEnabled.Load() && !d.v2PublishGateOpen.Load() {
+		return false
+	}
+	return d.SelfENRFingerprint() != ""
+}
+
+// ownTorrentNames is the servable set by name. The manifest is filtered down
+// to it, so a file becoming servable changes the generation even when the
+// inventory did not move.
+func (d *Downloader) ownTorrentNames() []string {
+	own := d.ownTorrents()
+	names := make([]string, 0, len(own))
+	for _, t := range own {
+		names = append(names, torrentSnapshotName(t))
+	}
+	return names
+}
+
+// publishInputsFingerprint digests what a publish would describe: every local
+// file with the torrent hash it is advertised under, plus the servable names
+// the manifest is filtered to. complete is false while any file still lacks a
+// hash.
+func publishInputsFingerprint(inv *storagesnapshot.Inventory, servable []string) (fp [32]byte, complete bool) {
+	if inv == nil {
+		return fp, false
+	}
+	files := inv.AllLocalFiles()
+	lines := make([]string, 0, len(files)+len(servable))
+	complete = true
+	for _, e := range files {
+		if e == nil {
+			continue
+		}
+		if e.TorrentHash == ([20]byte{}) {
+			complete = false
+		}
+		lines = append(lines, fmt.Sprintf("f %s %x", e.Name, e.TorrentHash))
+	}
+	for _, name := range servable {
+		lines = append(lines, "s "+name)
+	}
+	slices.Sort(lines)
+	h := sha256.New()
+	for _, l := range lines {
+		h.Write([]byte(l))
+		h.Write([]byte{0})
+	}
+	copy(fp[:], h.Sum(nil))
+	return fp, complete
 }
 
 // servableCount is how many of our files the torrent client can currently
@@ -1084,15 +1178,7 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	if d == nil || inv == nil {
 		return nil
 	}
-	// First-publish gate: while enabled and not yet open, hold back the
-	// chain.v2 advertisement — the node is still completing its initial
-	// download set. See docs/plans/20260522-publisher-startup-preflight.md.
-	if d.v2PublishGateEnabled.Load() && !d.v2PublishGateOpen.Load() {
-		return nil
-	}
-	// Publisher names advertisements chain.v2.<enr-fp>.<seq>.toml; without
-	// a fingerprint, RollingV2Publisher.Publish errors. Skip until it's set.
-	if d.SelfENRFingerprint() == "" {
+	if !d.v2PublishCanShip() {
 		return nil
 	}
 	d.lock.RLock()

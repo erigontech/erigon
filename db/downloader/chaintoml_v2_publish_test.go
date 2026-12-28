@@ -218,3 +218,63 @@ func dirExists(path string) (bool, error) {
 	}
 	return false, err
 }
+
+// OnFilesChange fires every slot, and most slots change no file. A generation
+// is named by a hash of its own content, so an unchanged set reproduces the
+// same sidecar at the same info-hash — re-reading every .torrent on disk to
+// get there is the cost worth skipping.
+func TestShouldPublish(t *testing.T) {
+	d := &Downloader{}
+	d.SetSelfENRFingerprint(testENRFP)
+	inv := seedInventory(t)
+
+	require.True(t, d.shouldPublish(inv), "nothing has been published yet")
+	require.False(t, d.shouldPublish(inv), "the same set is the same generation")
+
+	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+		Domain: snapshotinv.DomainStorage, FromStep: 0, ToStep: 1024,
+		Name: "v1.0-storage.0-1024.kv", TorrentHash: [20]byte{0x77, 0x88},
+		Local: true, Trust: snapshotinv.TrustVerified,
+	}))
+	require.True(t, d.shouldPublish(inv), "a file joined the set")
+	require.False(t, d.shouldPublish(inv))
+
+	inv.RemoveFile("v1.0-storage.0-1024.kv")
+	require.True(t, d.shouldPublish(inv), "a file left the set")
+}
+
+// The publish is what reads a torrent hash off disk, so a set still missing
+// one has something to pick up and must not be skipped.
+func TestShouldPublishWhileATorrentHashIsStillMissing(t *testing.T) {
+	d := &Downloader{}
+	d.SetSelfENRFingerprint(testENRFP)
+	inv := snapshotinv.NewInventory()
+	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+		Name: "v1.0-000000-000500-headers.seg", Local: true,
+		Trust: snapshotinv.TrustVerified,
+	}))
+
+	require.True(t, d.shouldPublish(inv))
+	require.True(t, d.shouldPublish(inv), "the hash is read during the publish, not before it")
+}
+
+// The first-publish gate and a missing ENR fingerprint both make the publish a
+// no-op, so a set seen in that state was never advertised. Recording it as
+// published would leave the node silent until some file happened to change.
+func TestShouldPublishUntilTheV2PublishCanShip(t *testing.T) {
+	inv := seedInventory(t)
+
+	gated := &Downloader{}
+	gated.EnableV2PublishGate()
+	gated.SetSelfENRFingerprint(testENRFP)
+	require.True(t, gated.shouldPublish(inv))
+	require.True(t, gated.shouldPublish(inv), "nothing shipped while the gate is shut")
+
+	gated.OpenV2PublishGate()
+	require.True(t, gated.shouldPublish(inv), "the set still has to be advertised once")
+	require.False(t, gated.shouldPublish(inv))
+
+	unnamed := &Downloader{}
+	require.True(t, unnamed.shouldPublish(inv))
+	require.True(t, unnamed.shouldPublish(inv), "no fingerprint, no advertisement")
+}
