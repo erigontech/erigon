@@ -595,14 +595,9 @@ func (b *BackwardBeaconDownloader) banPeerOnError(peerId string, err error, star
 	if !errors.Is(err, context.Canceled) {
 		log.Debug("[Caplin] backward beacon block request failed", "err", err, "peer", peerId, "start", start, "count", count)
 	}
-	if peerId != "" && b.rpc != nil && !isResourceUnavailable(err) {
+	if peerId != "" && b.rpc != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.rpc.BanPeer(peerId)
 	}
-}
-
-func isResourceUnavailable(err error) bool {
-	peerErr, ok := errors.AsType[*httpreqresp.PeerResponseError](err)
-	return ok && peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
 }
 
 // sendBlockRequest sends a block range request and writes the result to the channel.
@@ -618,7 +613,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 		return
 	}
 	blocks, peerId, err := b.requestBlocksByRange(ctx, start, count)
-	if err != nil && !isResourceUnavailable(err) {
+	if err != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.banPeerOnError(peerId, err, start, count)
 		requestSent.Store(false)
 		return
