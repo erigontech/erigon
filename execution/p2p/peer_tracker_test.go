@@ -435,3 +435,20 @@ func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
 	pt.PeerConnected(old)
 	require.Equal(t, []*PeerId{old}, pt.ListPeersMayHaveBlockNum(100))
 }
+
+func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	id, hash := PeerIdFromUint64(1), common.Hash{1}
+	pt.PeerConnected(id)
+	pt.BlockHashPresent(id, hash)
+	require.Empty(t, pt.ListPeersMayMissBlockHash(hash))
+	pt.resetPeers()
+	pt.resetPeers() // the replay stream ended before its first event
+	pt.BlockNumMissing(id, 50)
+	pt.BALNumMissing(id, 100)
+	require.Empty(t, pt.ListPeers())
+	pt.PeerConnected(id)
+	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
+	require.False(t, pt.PeerMayHaveBALNum(id, 100))
+	require.Equal(t, []*PeerId{id}, pt.ListPeersMayMissBlockHash(hash))
+}

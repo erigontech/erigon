@@ -159,24 +159,29 @@ func (psp *peerSyncProgress) hasMissingRange() bool {
 	return psp.minMissingBlockNum != 0 && !psp.minMissingBlockNumTsExpired() || !psp.maxMissingBALNumTsExpired()
 }
 
-// Only replayed peers become eligible again. A replay may itself be
-// interrupted, so keep progress up to the largest observed live set.
+// Keep the last live set for late responses, even for peers without a
+// missing range yet. Carry older ranges across partial replays only within
+// the largest observed live set's budget.
 func (pt *PeerTracker) resetPeers() {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
+	if len(pt.peerSyncProgresses) == 0 {
+		return // another interruption before the first Connect
+	}
 	pt.progressLimit = max(pt.progressLimit, len(pt.peerSyncProgresses))
-	// A newly replayed peer with no progress must not displace a missing range.
-	for id, progress := range pt.peerSyncProgresses {
-		if !progress.hasMissingRange() {
-			delete(pt.peerSyncProgresses, id)
+	room := pt.progressLimit
+	for _, progress := range pt.peerSyncProgresses {
+		if progress.hasMissingRange() {
+			room--
 		}
 	}
 	for id, progress := range pt.previousProgress {
-		if len(pt.peerSyncProgresses) >= pt.progressLimit {
+		if room == 0 {
 			break
 		}
 		if _, live := pt.peerSyncProgresses[id]; !live && progress.hasMissingRange() {
 			pt.peerSyncProgresses[id] = progress
+			room--
 		}
 	}
 	pt.previousProgress = pt.peerSyncProgresses

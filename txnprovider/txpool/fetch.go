@@ -74,8 +74,9 @@ const maxRetryRequestsPerPeer = 8
 const initialRequestID uint64 = 1
 
 type retrySlot struct {
-	id   uint64
-	sent time.Time
+	unsent bool
+	id     uint64
+	sent   time.Time
 }
 
 // retryAnswerTimeout frees the slot of a retry left unanswered this long. A full 32-message sentry queue drains
@@ -108,22 +109,28 @@ type fetchRequest struct {
 // the first Connect. Only peers explicitly awaiting replay use a private owner.
 type requestOwner struct{ requests int }
 
-// Each peer gets one grace period per request. A duplicate refreshes the
-// announcement's freshness, never the deadline for the timeout sweep.
+// Connect consumes the repeat. For each interruption, the first repeat
+// starts the wait. Further duplicates only refresh the announcement's expiry.
 type pendingReplay struct{ peers map[fetchPeer]time.Time }
 
 func (r *fetchRequest) awaitingReplay() bool {
 	return r.replay != nil && len(r.replay.peers) > 0
 }
 
-func (f *Fetch) waitingForConnect(r *fetchRequest, now time.Time) bool {
+func (f *Fetch) waitingForConnect(r *fetchRequest, now time.Time, disconnectedOnly bool) bool {
 	if !r.awaitingReplay() {
 		return false
 	}
 	for peer, first := range r.replay.peers {
-		// Only a known disconnect merits an extra sweep for stream replay.
-		_, gone := f.disconnected[peer]
-		if now.Sub(first) < txFetchTimeout || (gone && now.Sub(r.at) < 2*txFetchTimeout) {
+		d, gone := f.disconnected[peer]
+		if !gone && disconnectedOnly {
+			continue
+		}
+		// A repeat can predate the loss by the entire wait for retry room.
+		if gone && (now.Sub(d.at) < txFetchTimeout || now.Sub(r.at) < 2*txFetchTimeout) {
+			return true
+		}
+		if now.Sub(first) < txFetchTimeout {
 			return true
 		}
 	}
@@ -408,11 +415,12 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	f.requestedLock.Lock()
 	now := f.now()
 	f.expireRetries(now)
-	// Reclaim expired replay quota even when peer events have stopped.
-	if len(f.disconnected) != 0 && now.Sub(f.lastReplayPrune) >= txFetchTimeout {
-		f.pruneDisconnected()
+	// Recheck parked repeats at most once per timeout, even if no slot opens.
+	recheck := now.Sub(f.lastReplayPrune) >= txFetchTimeout && (len(f.disconnected) != 0 || f.replayAnnouncements != 0)
+	if recheck {
+		f.pruneDisconnected(now)
 	}
-	scanWaiting := f.waitingReady
+	scanWaiting := f.waitingReady || recheck && f.replayAnnouncements != 0
 	var expired Hashes
 	if scanWaiting {
 		f.waitingReady = false
@@ -423,7 +431,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 				continue // stale
 			}
 			kept = append(kept, p)
-			if len(r.alternates) == 0 || f.hasRetryRoom(r) { // an exhausted hash is looked up too: its body may be queued
+			if len(r.alternates) == 0 || f.hasRetryRoom(r) || recheck && r.awaitingReplay() {
 				expired = append(expired, p.hash[:]...)
 			}
 		}
@@ -435,7 +443,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 		}
 		// Avoid looking up the same parked hashes on every sweep.
 		if f.replayAnnouncements > 0 {
-			if r, ok := f.requested.Peek(p.hash[:]); ok && f.waitingForConnect(r, now) && len(r.alternates) == 0 {
+			if r, ok := f.requested.Peek(p.hash[:]); ok && len(r.alternates) == 0 && f.waitingForConnect(r, now, true) {
 				continue
 			}
 		}
@@ -488,21 +496,22 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 			deferred = append(deferred, p)
 			continue
 		}
-		if fromWaiting && (!lookedUp || len(r.alternates) > 0 && !f.hasRetryRoom(r)) {
-			waiting = append(waiting, p) // room that opened during the unlocked lookup waits for the next sweep's lookup
+		isHeld, found := state[p.hash]
+		if isHeld {
+			f.forget(p.hash[:], r)
 			continue
 		}
-		if isHeld, found := state[p.hash]; found {
-			if isHeld {
-				f.forget(p.hash[:], r)
-				continue
-			}
+		if fromWaiting && (!lookedUp || len(r.alternates) > 0 && !f.hasRetryRoom(r)) {
+			waiting = append(waiting, p)
+			continue
+		}
+		if found {
 			r.at = sent // a queued body may still fail validation; keep the alternates
 			f.pending = append(f.pending, pendingFetch{p.hash, sent})
 			continue
 		}
 		if len(r.alternates) == 0 {
-			if f.waitingForConnect(r, now) {
+			if f.waitingForConnect(r, now, false) {
 				deferred = append(deferred, p)
 				continue
 			}
@@ -534,7 +543,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	f.waiting = waiting
 	for peer, plan := range plans { // counted before the sends, so a reply that beats its send's return frees a slot
 		for _, req := range plan.reqs {
-			f.retriesOutstanding[peer] = append(f.retriesOutstanding[peer], retrySlot{req.id, sent})
+			f.retriesOutstanding[peer] = append(f.retriesOutstanding[peer], retrySlot{id: req.id, sent: sent, unsent: true})
 		}
 	}
 	f.requestedLock.Unlock()
@@ -570,8 +579,14 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 }
 
 // Caller holds requestedLock. Only retries have a slot to revoke.
-func (f *Fetch) retryRevoked(peer fetchPeer, id uint64) bool {
-	return id > initialRequestID && !slices.ContainsFunc(f.retriesOutstanding[peer], func(s retrySlot) bool { return s.id == id })
+func (f *Fetch) retrySlot(peer fetchPeer, id uint64) *retrySlot {
+	slots := f.retriesOutstanding[peer]
+	for i := range slots {
+		if slots[i].id == id {
+			return &slots[i]
+		}
+	}
+	return nil
 }
 
 // Caller holds requestedLock. An old request must not release the owner
@@ -594,7 +609,14 @@ func (f *Fetch) claimUnsent(peer fetchPeer, requestID uint64, hashes Hashes, bat
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
 	now := f.now()
-	revoked := f.retryRevoked(peer, requestID)
+	revoked := false
+	if requestID > initialRequestID {
+		slot := f.retrySlot(peer, requestID)
+		revoked = slot == nil
+		if slot != nil {
+			slot.unsent = false
+		}
+	}
 	owner := f.owners[peer]
 	var claimed Hashes
 	for i := 0; i < len(hashes); i += 32 {
@@ -707,10 +729,9 @@ func (f *Fetch) keepAnnouncersOfTracked(hashes, unknown Hashes, sentryClient sen
 }
 
 func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) {
-	if _, gone := f.disconnected[peer]; !gone {
-		sameOwner := r.peer == peer && r.owner != nil && r.owner == f.owners[peer] && !f.retryRevoked(peer, r.requestID)
-		if !sameOwner && !slices.Contains(r.alternates, peer) {
-			f.addAlternate(r, peer)
+	d, gone := f.disconnected[peer]
+	if !gone {
+		if repeat := f.addAlternate(r, peer); !repeat {
 			return
 		}
 	}
@@ -733,27 +754,31 @@ func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) 
 	if r.replay == nil {
 		r.replay = &pendingReplay{peers: make(map[fetchPeer]time.Time)}
 	}
-	if !exists || prev.request != r.replay {
+	if !exists || prev.request != r.replay || prev.at.Before(d.at) {
 		r.replay.peers[peer] = now
 	}
 	entries[key] = replayAnnouncement{request: r.replay, at: now}
 }
 
-// addAlternate keeps an announcer to ask after the requested peer.
-func (f *Fetch) addAlternate(r *fetchRequest, peer fetchPeer) {
-	// An announcement from a new connection can replace a lost response.
-	sameConnection := r.owner == nil || r.owner == f.owners[peer]
-	if peer == r.peer && sameConnection && !f.retryRevoked(peer, r.requestID) {
-		return
+// addAlternate reports a repeat that may belong to a new connection.
+func (f *Fetch) addAlternate(r *fetchRequest, peer fetchPeer) (repeat bool) {
+	if slices.Contains(r.alternates, peer) {
+		return true
 	}
-	if slices.Contains(r.alternates, peer) || f.alternatesOf[peer] >= maxAlternatesPerPeer {
-		return
+	if peer == r.peer && (r.owner == nil || r.owner == f.owners[peer]) {
+		if r.requestID <= initialRequestID || f.retrySlot(peer, r.requestID) != nil {
+			return r.owner != nil // an unsent packet will use the current connection
+		}
+	}
+	if f.alternatesOf[peer] >= maxAlternatesPerPeer {
+		return false
 	}
 	r.alternates = append(r.alternates, peer)
 	f.alternatesOf[peer]++
 	if len(f.waiting) > 0 && len(f.retriesOutstanding[peer]) < maxRetryRequestsPerPeer {
 		f.waitingReady = true // a waiting request may have gained an alternate with room
 	}
+	return false
 }
 
 func (f *Fetch) removeAlternate(r *fetchRequest, i int) fetchPeer {
@@ -1597,7 +1622,7 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 		peer := fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}
 		if _, live := f.connected[peer]; !live {
 			// The first Connect may follow sends made during a stream outage.
-			f.revokeConnection(peer)
+			f.revokeConnection(peer, true)
 		}
 		f.connected[peer] = struct{}{}
 		f.finishReplay(peer, true)
@@ -1628,13 +1653,23 @@ func (f *Fetch) finishReplay(peer fetchPeer, connected bool) {
 }
 
 // Outstanding sends on the old connection cannot revoke the new one.
-func (f *Fetch) revokeConnection(peer fetchPeer) {
+func (f *Fetch) revokeConnection(peer fetchPeer, keepUnsent bool) {
 	delete(f.owners, peer)
-	if len(f.retriesOutstanding[peer]) > 0 {
+	slots := f.retriesOutstanding[peer]
+	if keepUnsent {
+		// First Connect invalidates old send results, but packets that have
+		// not been claimed yet will use the newly confirmed connection.
+		slots = slices.DeleteFunc(slots, func(s retrySlot) bool { return !s.unsent })
+	} else {
+		slots = nil
+	}
+	if len(slots) < len(f.retriesOutstanding[peer]) {
+		f.waitingReady = true
+	}
+	if len(slots) == 0 {
 		delete(f.retriesOutstanding, peer)
-		if len(f.waiting) > 0 {
-			f.waitingReady = true
-		}
+	} else {
+		f.retriesOutstanding[peer] = slots
 	}
 }
 
@@ -1647,7 +1682,7 @@ func (f *Fetch) dropAlternate(peer fetchPeer) {
 }
 
 func (f *Fetch) dropAlternateLocked(peer fetchPeer, inferred bool) {
-	now := f.pruneDisconnected()
+	now := f.disconnectTime()
 	if d := f.disconnected[peer]; d.inferred && !inferred {
 		// The empty send already revoked this connection. Preserve announcements since then.
 		d.inferred = false
@@ -1659,18 +1694,17 @@ func (f *Fetch) dropAlternateLocked(peer fetchPeer, inferred bool) {
 	}
 	f.disconnected[peer] = disconnectedPeer{at: now, inferred: inferred}
 	delete(f.connected, peer)
-	f.revokeConnection(peer)
+	f.revokeConnection(peer, false)
 	count := f.alternatesOf[peer]
 	delete(f.alternatesOf, peer)
 	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer })
 }
 
-// Replay contains only current connections. Quarantine previously known
-// owners, alternates and retries until Connect or disconnectedPeerMemory expires.
+// After stream loss, wait for Connect or expiry for each known peer.
 func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
-	now := f.pruneDisconnected()
+	now := f.disconnectTime()
 	awaitReplay := func(peer fetchPeer) {
 		if _, known := f.disconnected[peer]; !known {
 			f.disconnected[peer] = disconnectedPeer{at: now}
@@ -1692,13 +1726,13 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 	for peer := range f.owners {
 		if peer.sentry == sentry {
 			awaitReplay(peer)
-			f.revokeConnection(peer)
+			f.revokeConnection(peer, false)
 		}
 	}
 	for peer := range f.retriesOutstanding {
 		if peer.sentry == sentry {
 			awaitReplay(peer)
-			f.revokeConnection(peer)
+			f.revokeConnection(peer, false)
 		}
 	}
 	count := 0
@@ -1712,33 +1746,35 @@ func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
 	f.removeAlternates(count, func(p fetchPeer) bool { return p.sentry == sentry })
 }
 
-func (f *Fetch) pruneDisconnected() time.Time {
+// Peer events can start before the pool runs its retry sweeps.
+func (f *Fetch) disconnectTime() time.Time {
 	now := f.now()
-	f.lastReplayPrune = now
-	for p, d := range f.disconnected {
-		if now.Sub(d.at) < disconnectedPeerMemory {
-			continue
-		}
-		// A fresh announcement near expiry must not inherit the age of
-		// the disconnect. Schedule the next sweep from the oldest survivor.
-		d.at = now
-		for hash, a := range f.replays[p] {
-			if now.Sub(a.at) >= disconnectedPeerMemory {
-				delete(f.replays[p], hash)
-				delete(a.request.peers, p)
-				f.replayAnnouncements--
-			} else if a.at.Before(d.at) {
-				d.at = a.at
-			}
-		}
-		if len(f.replays[p]) == 0 {
-			delete(f.replays, p)
-			delete(f.disconnected, p)
-		} else {
-			f.disconnected[p] = d
-		}
+	if now.Sub(f.lastReplayPrune) >= disconnectedPeerMemory {
+		f.pruneDisconnected(now)
 	}
 	return now
+}
+
+func (f *Fetch) pruneDisconnected(now time.Time) {
+	f.lastReplayPrune = now
+	// A repeat can expire even if the peer stays connected.
+	for peer, entries := range f.replays {
+		for hash, a := range entries {
+			if now.Sub(a.at) >= disconnectedPeerMemory {
+				delete(entries, hash)
+				delete(a.request.peers, peer)
+				f.replayAnnouncements--
+			}
+		}
+		if len(entries) == 0 {
+			delete(f.replays, peer)
+		}
+	}
+	for peer, d := range f.disconnected {
+		if now.Sub(d.at) >= disconnectedPeerMemory && len(f.replays[peer]) == 0 {
+			delete(f.disconnected, peer)
+		}
+	}
 }
 
 // Scan both queues once, even when a whole sentry disconnects. The caller

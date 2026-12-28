@@ -304,3 +304,22 @@ func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 	})
 }
+
+func TestPeerEventByteBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+		// A length-delimited unknown field puts two events just over the byte limit.
+		const size = libsentry.MessagesQueueByteLimit / 2
+		field := binary.AppendUvarint([]byte{0x7a}, size)
+		event := new(sentryproto.PeerEvent)
+		event.ProtoReflect().SetUnknown(append(field, make([]byte, size)...))
+		require.NoError(t, server.Send(event))
+		done := make(chan error, 1)
+		go func() { done <- server.Send(event) }()
+		synctest.Wait()
+		require.Empty(t, done)
+		_, err := client.Recv()
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+	})
+}
