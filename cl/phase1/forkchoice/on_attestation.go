@@ -128,6 +128,10 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	if izarEpoch := f.beaconCfg.IzarForkEpoch; izarEpoch > 0 && target.Epoch == izarEpoch {
+		lastHezeSlot := izarEpoch*f.beaconCfg.SlotsPerEpoch - 1
+		dependentSlot = lastHezeSlot
+	}
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -239,7 +243,8 @@ func (f *ForkChoiceStore) ProcessAttestingIndicies(
 ) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.fastConfirmation != nil && attestation.Data.Slot < f.Slot() && f.validateTargetEpochAgainstCurrentTime(attestation) != nil {
+	checkEpoch := f.fastConfirmation != nil || f.beaconCfg.GetCurrentStateVersion(attestation.Data.Target.Epoch) >= clparams.IzarVersion
+	if checkEpoch && attestation.Data.Slot < f.Slot() && f.validateTargetEpochAgainstCurrentTime(attestation) != nil {
 		return
 	}
 	f.updateLatestMessages(attestation, attestionIndicies)
@@ -354,6 +359,9 @@ func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
 func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, indices []uint64) {
 	data := attestation.Data
 	message := LatestMessage{Epoch: data.Target.Epoch, Slot: data.Slot, Root: data.BeaconBlockRoot, PayloadPresent: data.CommitteeIndex == 1}
+	if message.Epoch < f.firstVoteEpoch(f.Slot()) {
+		return
+	}
 	if data.Slot >= f.slotStartsRunThrough {
 		f.queueVotes(message, indices)
 		return
@@ -390,12 +398,22 @@ func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
 		return
 	}
 	gloas := f.prepareVoteUpdate(currentSlot)
+	firstEpoch := f.firstVoteEpoch(currentSlot)
 	for index, message := range pending {
-		f.applyLatestMessage(index, message, gloas)
+		if message.Epoch >= firstEpoch {
+			f.applyLatestMessage(index, message, gloas)
+		}
 	}
 	delete(f.pendingVotes, slot)
 	clear(pending)
 	f.drainedVotes = pending
+}
+
+func (f *ForkChoiceStore) firstVoteEpoch(slot uint64) uint64 {
+	if f.computeEpochAtSlot(slot) < f.beaconCfg.IzarForkEpoch {
+		return 0
+	}
+	return f.beaconCfg.IzarForkEpoch
 }
 
 func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {

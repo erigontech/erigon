@@ -726,18 +726,28 @@ func TestFastConfirmationProposerScoreExcludesSlashedBalance(t *testing.T) {
 	require.True(t, view.oneConfirmed(f.fastConfirmation.balances[cp], child))
 }
 
-func TestFastConfirmationIgnoresGossipOutsideTargetEpochWindow(t *testing.T) {
-	f := newGloasWeightTreeTestStore()
+func TestGossipVoteOutsideTargetEpochWindowDoesNotCount(t *testing.T) {
 	cp := solid.Checkpoint{Root: common.Hash{1}}
-	f.finalizedCheckpoint.Store(cp)
-	slots := f.beaconCfg.SlotsPerEpoch
-	f.setTimeWithSlotStartsRun(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
-	f.EnableFastConfirmation(cp)
-	for _, epoch := range []uint64{1, 2} {
-		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
-			Slot: epoch * slots, Target: solid.Checkpoint{Epoch: epoch, Root: cp.Root}, BeaconBlockRoot: cp.Root,
-		}}, []uint64{epoch})
-		_, applied := f.getLatestMessage(epoch)
-		require.Equal(t, epoch == 2, applied)
+	for _, izar := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Izar %t", izar), func(t *testing.T) {
+			f := newPendingVotesTestStore(izar)
+			f.finalizedCheckpoint.Store(cp)
+			slots := f.beaconCfg.SlotsPerEpoch
+			f.setTimeWithSlotStartsRun(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
+			if izar {
+				f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 0
+				f.beaconCfg.InitializeForkSchedule()
+			} else {
+				f.EnableFastConfirmation(cp)
+			}
+			for _, epoch := range []uint64{1, 2, 4} {
+				f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+					Slot: epoch * slots, Target: solid.Checkpoint{Epoch: epoch, Root: cp.Root}, BeaconBlockRoot: cp.Root,
+				}}, []uint64{epoch})
+				_, applied := f.getLatestMessage(epoch)
+				require.Equal(t, epoch == 2, applied)
+			}
+			require.Contains(t, f.pendingVotes, 4*slots, "a vote of a later slot waits for that slot")
+		})
 	}
 }

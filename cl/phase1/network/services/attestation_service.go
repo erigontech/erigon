@@ -105,7 +105,7 @@ func beaconCommittee(
 		committeesPerSlot uint64
 		useTargetState    bool
 	)
-	err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+	err := syncedData.ViewHeadStateForEpoch(target.Epoch, func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		if !fc.HeadStateHasTargetShuffling(headState, headRoot, target) {
 			useTargetState = true
 			return nil
@@ -119,7 +119,7 @@ func beaconCommittee(
 		return err
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: head beacon committee: %w", ErrIgnore, err)
 	}
 	if !useTargetState {
 		return committee, committeesPerSlot, nil
@@ -545,7 +545,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	if clVersion >= clparams.IzarVersion {
-		return s.processPQAttestation(vIndex, att)
+		return s.processPQAttestation(vIndex, att, attestation, blockHeader.Slot <= slot)
 	}
 
 	// [REJECT] The signature of attestation is valid.

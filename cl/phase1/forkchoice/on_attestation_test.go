@@ -610,6 +610,45 @@ func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
 	}
 }
 
+func TestHeadStateHasTargetShufflingAtTheIzarFork(t *testing.T) {
+	const forkEpoch = 3
+	parent, left, right, leftIzar := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	for _, tc := range []struct {
+		name       string
+		izarEpoch  uint64
+		headRoot   common.Hash
+		headSlot   uint64
+		targetRoot common.Hash
+		want       bool
+	}{
+		{name: "same last Heze block", izarEpoch: forkEpoch, headRoot: left, headSlot: 90, targetRoot: left, want: true},
+		{name: "Izar head on the last Heze block", izarEpoch: forkEpoch, headRoot: leftIzar, headSlot: 97, targetRoot: left, want: true},
+		{name: "split in the last Heze epoch", izarEpoch: forkEpoch, headRoot: left, headSlot: 90, targetRoot: right},
+		{name: "split in the last Heze epoch, Izar head", izarEpoch: forkEpoch, headRoot: leftIzar, headSlot: 97, targetRoot: right},
+		{name: "split before an epoch without a fork", izarEpoch: forkEpoch + 1, headRoot: left, headSlot: 90, targetRoot: right, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPendingVotesTestStore(true)
+			f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, tc.izarEpoch
+			f.beaconCfg.InitializeForkSchedule()
+			graph := &getFinalizedExecutionHashForkGraph{
+				headers: map[common.Hash]*cltypes.BeaconBlockHeader{parent: {Slot: 40}, left: {Slot: 90}, right: {Slot: 91}, leftIzar: {Slot: 97}},
+				blocks: map[common.Hash]*cltypes.SignedBeaconBlock{
+					left:     testSignedBeaconBlock(f.beaconCfg, 90, parent),
+					right:    testSignedBeaconBlock(f.beaconCfg, 91, parent),
+					leftIzar: testSignedBeaconBlock(f.beaconCfg, 97, left),
+				},
+			}
+			linkHeadersToBlocks(graph)
+			f.forkGraph = graph
+			head := state.New(f.beaconCfg)
+			require.NoError(t, head.SetSlot(tc.headSlot))
+
+			require.Equal(t, tc.want, f.HeadStateHasTargetShuffling(head, tc.headRoot, solid.Checkpoint{Epoch: forkEpoch, Root: tc.targetRoot}))
+		})
+	}
+}
+
 func TestOnAttestationRandaoMixWrapUsesTargetState(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	baseState := decodeAttestationAnchorState(t, cfg)

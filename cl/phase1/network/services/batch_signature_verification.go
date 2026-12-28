@@ -31,6 +31,7 @@ var blsVerifyMultipleSignatures = bls.VerifyMultipleSignaturesDecompressed
 type BatchSignatureVerifier struct {
 	sentinel                   sentinelproto.SentinelClient
 	attVerifyAndExecute        chan *AggregateVerificationData
+	attestationCallbacks       chan func()
 	aggregateProofVerify       chan *AggregateVerificationData
 	blsToExecutionChangeVerify chan *AggregateVerificationData
 	syncContributionVerify     chan *AggregateVerificationData
@@ -77,6 +78,7 @@ func NewBatchSignatureVerifier(ctx context.Context, sentinel sentinelproto.Senti
 		ctx:                        ctx,
 		sentinel:                   sentinel,
 		attVerifyAndExecute:        make(chan *AggregateVerificationData, 1024),
+		attestationCallbacks:       make(chan func(), 1024),
 		aggregateProofVerify:       make(chan *AggregateVerificationData, 1024),
 		blsToExecutionChangeVerify: make(chan *AggregateVerificationData, 1024),
 		syncContributionVerify:     make(chan *AggregateVerificationData, 1024),
@@ -178,7 +180,8 @@ func (b *BatchSignatureVerifier) Start() {
 	if b.peerBanQueue != nil {
 		go b.runPeerBans()
 	}
-	b.startVerifier(b.attVerifyAndExecute, batchCheckInterval)
+	go b.runCallbacks(b.attestationCallbacks)
+	go b.start(b.attVerifyAndExecute, b.attestationCallbacks, batchCheckInterval)
 	b.startVerifier(b.aggregateProofVerify, batchCheckInterval)
 	b.startVerifier(b.blsToExecutionChangeVerify, batchCheckInterval)
 	b.startVerifier(b.syncContributionVerify, batchCheckInterval)
@@ -411,6 +414,15 @@ func (b *BatchSignatureVerifier) runBatchVerification(signatures, signRoots, pks
 	}
 
 	return verified, nil
+}
+
+func (b *BatchSignatureVerifier) queueAttestationCallback(callback func()) error {
+	select {
+	case b.attestationCallbacks <- callback:
+		return nil
+	case <-b.ctx.Done():
+		return fmt.Errorf("%w: batch signature verifier stopped: %w", ErrIgnore, b.ctx.Err())
+	}
 }
 
 func (b *BatchSignatureVerifier) FlushAttestations(ctx context.Context) error {
