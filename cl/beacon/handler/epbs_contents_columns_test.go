@@ -87,6 +87,8 @@ type envelopeContentsFixture struct {
 	columnEvents              chan *beaconevents.EventStream
 	digestEpochs              []uint64
 	events                    []contentsEvent
+	duringInvalidationCheck   func()
+	consensusArrival          time.Time
 	duringConsensusValidation func()
 	consensusCheckBlobData    bool
 	payloadInvalidated        bool
@@ -161,7 +163,15 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
 }
 
+func (d *dataAvailabilityForkchoice) ImportConsensusEnvelope(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+	d.f.consensusArrival = receivedAt
+	return d.ForkChoiceStorageMock.ImportConsensusEnvelope(ctx, env, receivedAt)
+}
+
 func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
+	if d.f.duringInvalidationCheck != nil {
+		d.f.duringInvalidationCheck()
+	}
 	d.f.invalidatedBlockRoot = blockRoot
 	d.f.invalidatedExecutionHash = executionBlockHash
 	return d.f.payloadInvalidated

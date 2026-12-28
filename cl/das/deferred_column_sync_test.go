@@ -135,7 +135,7 @@ func TestDeferredColumnSyncQueueRetriesAStorageErrorWithoutAnAttempt(t *testing.
 	slot := 12 * time.Second
 	require.True(t, isDue(queue, root, now))
 	for range 3 {
-		queue.retryLater(root, now, slot)
+		queue.retryLater(root, queue.entries[root].block, now, slot)
 		require.False(t, isDue(queue, root, now.Add(slot-time.Millisecond)))
 		require.True(t, isDue(queue, root, now.Add(slot)))
 	}
@@ -168,9 +168,10 @@ func TestStillCanonicalReadsTheBeaconIndices(t *testing.T) {
 func TestDeferredColumnSyncQueueRetryLaterAfterForgetLeavesNoEntry(t *testing.T) {
 	queue, root := queuedRoot(t)
 	queue.start([]common.Hash{root})
+	block := queue.entries[root].block
 	queue.forget(root)
 
-	queue.retryLater(root, time.Unix(1000, 0), 12*time.Second)
+	queue.retryLater(root, block, time.Unix(1000, 0), 12*time.Second)
 
 	require.Empty(t, queue.entries)
 }
@@ -332,7 +333,9 @@ func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testin
 		{name: "envelope attempt is earlier", envelope: early.Add(-time.Second), first: early.Add(-time.Second)},
 		{name: "envelope attempt is later", envelope: early.Add(time.Second), first: early},
 		{name: "round in flight", prepare: func(queue *deferredColumnSyncs) { queue.start([]common.Hash{root}) }, envelope: early.Add(time.Second), first: early, inFlight: true},
-		{name: "storage error", prepare: func(queue *deferredColumnSyncs) { queue.retryLater(root, early, 12*time.Second) }, envelope: early.Add(time.Second), first: early.Add(time.Second)},
+		{name: "storage error", prepare: func(queue *deferredColumnSyncs) {
+			queue.retryLater(root, queue.entries[root].block, early, 12*time.Second)
+		}, envelope: early.Add(time.Second), first: early.Add(time.Second)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			queue := &deferredColumnSyncs{}
@@ -735,7 +738,9 @@ func TestDeferredColumnSyncPrioritiseFirstAttemptLeavesABackoffAlone(t *testing.
 		name    string
 		backoff func(queue *deferredColumnSyncs, root common.Hash)
 	}{
-		{"storage error", func(queue *deferredColumnSyncs, root common.Hash) { queue.retryLater(root, now, slot) }},
+		{"storage error", func(queue *deferredColumnSyncs, root common.Hash) {
+			queue.retryLater(root, queue.entries[root].block, now, slot)
+		}},
 		{"failed attempt", func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.start([]common.Hash{root})
 			queue.failed(root, now, slot, 32)
@@ -795,7 +800,9 @@ func TestDeferredColumnSyncHoldableMatchesPrioritiseFirstAttemptAndChangesNothin
 		{"attempt in flight", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.start([]common.Hash{root}) }, true},
 		{"already prioritised", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.prioritiseFirstAttempt(root, now) }, false},
 		{"queued before its envelope", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.entries[root].expires = now.Add(slot) }, false},
-		{"storage error", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.retryLater(root, now, slot) }, false},
+		{"storage error", 9, func(queue *deferredColumnSyncs, root common.Hash) {
+			queue.retryLater(root, queue.entries[root].block, now, slot)
+		}, false},
 		{"failed attempt", 9, func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.start([]common.Hash{root})
 			queue.failed(root, now, slot, 32)
@@ -1089,7 +1096,6 @@ func TestColumnAvailabilitySnapshotKeepsNewCustody(t *testing.T) {
 			defer q.mu.Unlock()
 			require.Contains(t, q.entries, root)
 			require.IsType(t, backfill, q.entries[root].block)
-			require.NotSame(t, block, q.entries[root].block)
 			require.False(t, q.entries[root].inFlight)
 		})
 	}
@@ -1127,6 +1133,8 @@ func TestColumnSyncNewRequestSurvivesOldScan(t *testing.T) {
 	_, due := q.due(time.Now(), 0)
 	newLive := live
 	q.add(root, &newLive, time.Time{})
-	q.forgetIfCurrent(root, due[0])
-	require.True(t, queued(q, root))
+	require.False(t, q.forgetIfCurrent(root, due[0]))
+	now := time.Now()
+	q.retryLater(root, due[0], now, 12*time.Second)
+	require.True(t, isDue(q, root, now))
 }

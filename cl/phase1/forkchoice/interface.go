@@ -221,7 +221,7 @@ type ForkChoiceStorageWriter interface {
 	ImportConsensusEnvelope(ctx context.Context, signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error
 	// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes produced by this
 	// node and calls NewPayload when an EL is configured. Received envelopes, including
-	// self-builds, go through OnExecutionPayload.
+	// self-builds, use OnExecutionPayload or, for consensus POSTs, ImportConsensusEnvelope.
 	ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	// [New in Gloas:EIP7732] OnGossipPayloadAttestationMessage processes a PTC attestation message from gossip.
 	// ErrPayloadAttestationNotCurrentSlot means the message is valid gossip whose vote is not counted.

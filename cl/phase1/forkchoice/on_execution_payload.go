@@ -1247,12 +1247,8 @@ func (f *ForkChoiceStore) applyEnvelope(
 		replayedState, verifiedOffLock, releaseValidation, err = f.replayAndVerifyEnvelopeOffLock(signedEnvelope)
 		defer releaseValidation()
 		if err != nil {
-			if errors.Is(err, ErrExecutionPayloadEnvelopeStateUnavailable) {
-				func() {
-					f.mu.RLock()
-					defer f.mu.RUnlock()
-					f.queuePendingEnvelope(signedEnvelope, mode, receivedAt)
-				}()
+			if mode != retryQueuedEnvelope && errors.Is(err, ErrExecutionPayloadEnvelopeStateUnavailable) {
+				f.QueuePendingExecutionPayloadEnvelope(signedEnvelope, receivedAt)
 			}
 			return false, err
 		}
@@ -2168,8 +2164,8 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, 
 
 // ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes built by this node.
 // The validator client holds the signing key, so a locally built envelope can carry
-// InfiniteSignature when the validator client supplies no signature. A received envelope
-// must go through OnExecutionPayload even if its builder index says SELF_BUILD.
+// InfiniteSignature when the validator client supplies no signature. Received self-builds still require
+// signature verification via OnExecutionPayload or, for consensus POSTs, ImportConsensusEnvelope.
 //
 // Fork choice calls NewPayload when an EL is configured. Otherwise it verifies the
 // claimed block hash locally.

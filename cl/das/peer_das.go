@@ -2566,11 +2566,14 @@ func (q *deferredColumnSyncs) failed(root common.Hash, now time.Time, slot time.
 }
 
 // retryLater defers a root by one slot without counting an attempt, for a local storage error.
-func (q *deferredColumnSyncs) retryLater(root common.Hash, now time.Time, slot time.Duration) {
+func (q *deferredColumnSyncs) retryLater(root common.Hash, block cltypes.ColumnSyncableSignedBlock, now time.Time, slot time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if e := q.entries[root]; e != nil {
 		e.inFlight = false
+		if e.block != block {
+			return
+		}
 		e.nextAttempt = now.Add(slot)
 		e.storageRetry = true
 	}
@@ -2823,7 +2826,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 			switch {
 			case err != nil:
 				log.Warn("[syncColumnDataWorker] failed to check if data is available", "slot", block.GetSlot(), "blockRoot", root, "err", err)
-				d.blocksToCheckSync.retryLater(root, now, d.slotDuration())
+				d.blocksToCheckSync.retryLater(root, block, now, d.slotDuration())
 			case available:
 				if d.blocksToCheckSync.forgetIfCurrent(root, block) {
 					log.Trace("[syncColumnDataWorker] column data is already available, removing from sync queue", "slot", block.GetSlot(), "blockRoot", root)
@@ -2853,7 +2856,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 				available, err := d.IsDataAvailable(blocks[i].GetSlot(), root)
 				if err != nil {
 					log.Warn("[syncColumnDataWorker] failed to check if data is available", "slot", blocks[i].GetSlot(), "blockRoot", root, "err", err)
-					d.blocksToCheckSync.retryLater(root, time.Now(), d.slotDuration())
+					d.blocksToCheckSync.retryLater(root, blocks[i], time.Now(), d.slotDuration())
 					continue
 				}
 				if !available {

@@ -381,6 +381,25 @@ func TestBackfillCustodyColumnsQueuesSideBranchGloasBlocksOnlyWithAnEnvelope(t *
 	require.Equal(t, clparams.GloasVersion, entry.block.Version())
 }
 
+func TestColumnSyncSideBranchReplacementAtCap(t *testing.T) {
+	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{12: blockWithBlobs(t, 12, true)}, nil)
+	side := blockWithBlobs(t, 12, true)
+	side.Block.ProposerIndex = 1
+	root := f.storeSideBranchBlock(t, side)
+	f.d.backfillCustodyColumns(t.Context(), 12, 12)
+	q := &f.d.blocksToCheckSync
+	old := q.entries[root].block
+	now := time.Now()
+	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
+		f.d.columnSyncRoundFailed(t.Context(), root, old, now)
+	}
+	q.add(root, side, now)
+	f.d.columnSyncRoundFailed(t.Context(), root, old, now)
+	require.True(t, queued(q, root))
+	f.d.columnSyncRoundFailed(t.Context(), root, q.entries[root].block, now)
+	require.False(t, queued(q, root))
+}
+
 // A side-branch root is queued like a canonical one: compact, and given up at the maximum backoff.
 func TestBackfillCustodyColumnsQueuesSideBranchBlocksAsBackfillRoots(t *testing.T) {
 	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{

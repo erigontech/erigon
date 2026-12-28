@@ -1422,7 +1422,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			status = http.StatusAccepted
 			gossipValidated = true
 			emitGossipEvent = true
-		case canonical && validation == BlockPublishingValidationGossip:
+		case validation == BlockPublishingValidationGossip && (canonical || errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending)):
 			status = http.StatusAccepted
 			gossipValidated = true
 			emitGossipEvent = true
@@ -1489,10 +1489,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			a.emitFullHeadV2(block, signedEnvelope.Message.BeaconBlockRoot)
 		}
 	}
+	published := envelopeFirst
 	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && (!retrying || retry.GossipRequired) {
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
+		}
+		// Invalidation and event lookups can wait for fork choice after import.
+		if rejectFinalized() {
 			return
 		}
 		// The client may give up while the EL validates; the envelope is still published, within a slot.
@@ -1512,6 +1517,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
+		published = true
 		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
 	}
 	switch {
@@ -1521,8 +1527,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	case !integrationPending:
 		a.clearExecutionPayloadEnvelopeRetry(gossipKey)
-	case columnWork != nil:
-		a.clearExecutionPayloadEnvelopeContentsRequired(gossipKey)
+	case published || columnWork != nil:
+		a.finishExecutionPayloadEnvelopePublication(gossipKey, signedEnvelope)
 	}
 	if persistenceErr != nil {
 		beaconhttp.WrapEndpointError(persistenceErr).WriteTo(w)

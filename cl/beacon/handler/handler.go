@@ -496,12 +496,19 @@ func (a *ApiHandler) recordExecutionPayloadEnvelopeRetry(key executionPayloadEnv
 	a.executionPayloadEnvelopeRetries.Add(key, retry)
 }
 
-func (a *ApiHandler) clearExecutionPayloadEnvelopeContentsRequired(key executionPayloadEnvelopeGossipKey) {
+func (a *ApiHandler) finishExecutionPayloadEnvelopePublication(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+	if !a.executionPayloadEnvelopeRetries.Contains(key) {
+		return
+	}
+	root, err := envelope.HashSSZ()
+	if err != nil {
+		return
+	}
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
-	if retry, ok := a.executionPayloadEnvelopeRetries.Peek(key); ok && retry.ContentsRequired {
-		retry.ContentsRequired = false
-		a.executionPayloadEnvelopeRetries.Add(key, retry)
+	// Keep the signed retry eligible for import without repeating successful work.
+	if retry, ok := a.executionPayloadEnvelopeRetries.Peek(key); ok && retry.EnvelopeRoot == root {
+		a.executionPayloadEnvelopeRetries.Add(key, executionPayloadEnvelopeRetry{EnvelopeRoot: root})
 	}
 }
 
