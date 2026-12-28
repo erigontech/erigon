@@ -245,6 +245,8 @@ func TestValidHeadLeavesNoVerdictForPrunedBlock(t *testing.T) {
 			graph := store.forkGraph
 			require.NoError(t, graph.DumpBeaconStateOnDisk(roots[2], headState, true))
 			store.forkGraph = pruneAfterVerdictGraph{ForkGraph: graph, retainedBlockGuard: graph.(retainedBlockGuard), root: roots[0], slot: blocks[0].Block.Slot}
+			// Without the execution parent links, only the walk over beacon ancestors reaches the pruned block.
+			store.optimisticPayloads.Clear()
 
 			store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
 

@@ -89,9 +89,9 @@ type ForkChoiceResult struct {
 // BadHeaderCacheSize bounds the recent rejections kept for forkchoice retries.
 const BadHeaderCacheSize = 96
 
-// RejectedHeaders lists consecutive hashes ending at the header that failed verification.
-// A fresh rejection starts at the requested head. After cleanup, a retry may identify
-// only the failed header. Its parent may still be awaiting validation.
+// RejectedHeaders lists consecutive hashes ending at the rejected block.
+// Header validation reports the branch from the requested head. Execution
+// and retries after cleanup can identify just the failed block and its parent.
 type RejectedHeaders struct {
 	Hashes     []common.Hash
 	ParentHash common.Hash
@@ -184,9 +184,11 @@ type ExecutionModule interface {
 	// with UpdateInProgress set so the caller can poll with GetForkChoice.
 	// TooFarAway reports state ahead of the blocks; the canonical chain up to
 	// headHash is already committed when it is returned.
-	// A fresh header rejection triggers callbacks under the execution semaphore
-	// before branch cleanup, even if the caller's deadline has passed. A cached
-	// rejection skips both the callbacks and branch cleanup.
+	// A fresh header or execution rejection triggers callbacks under the execution
+	// semaphore, even if the caller's deadline has passed. For a header rejection
+	// they run before branch cleanup. An execution rejection is not reported if
+	// success was already answered or a validation already proved the failed block
+	// valid. A cached rejection skips both the callbacks and branch cleanup.
 	// If the worker cannot read execution progress to check the failed header's
 	// parent, callbacks receive the rejection and a waiting caller receives the read error.
 	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, reportRejected ...func(ForkChoiceResult)) (ForkChoiceResult, error)

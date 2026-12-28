@@ -202,7 +202,7 @@ func TestBlockProductionRefusesHeadBehindImportedBlocks(t *testing.T) {
 	startBuilderHandoffWindow(handler, targetSlot)
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, errors.New("block production passed the gate")).AnyTimes()
+		Return(nil, false, errors.New("block production passed the gate")).AnyTimes()
 	engine.EXPECT().GetClientVersionV1(gomock.Any(), gomock.Any()).Return(nil, errors.New("unavailable")).AnyTimes()
 	handler.engine = engine
 

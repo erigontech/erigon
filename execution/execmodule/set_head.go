@@ -177,6 +177,8 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 		return fmt.Errorf("failed to commit shared domains: %w", err)
 	}
 	restoreStateChanges = nil
+	// The remembered latest valid hash may be above the new head.
+	e.lastRejection = nil
 	if e.accum != nil && e.accum.RecentReceipts != nil {
 		e.accum.RecentReceipts.Clear()
 	}

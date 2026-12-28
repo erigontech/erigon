@@ -443,7 +443,7 @@ func (f *ForkChoiceStore) getNodeChildren(node ForkChoiceNode) (children, invali
 			continue
 		}
 		child := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending}
-		if f.invalidPreGloasBlock(root, block.Version()) {
+		if f.invalidPreGloasBlock(root, block.Version(), block) {
 			invalidated = append(invalidated, child)
 		} else {
 			children = append(children, child)
@@ -454,8 +454,20 @@ func (f *ForkChoiceStore) getNodeChildren(node ForkChoiceNode) (children, invali
 
 // Before Gloas the payload is part of the beacon block. Invalidating it cuts off
 // the entire branch and its votes, including Gloas descendants reached through EMPTY.
-func (f *ForkChoiceStore) invalidPreGloasBlock(root common.Hash, version clparams.StateVersion) bool {
-	return version < clparams.GloasVersion && f.forkGraph.IsBlockInvalid(root)
+// A block on the justified chain can have a rejected payload hash and no invalid mark on its root.
+// block may be nil.
+func (f *ForkChoiceStore) invalidPreGloasBlock(root common.Hash, version clparams.StateVersion, block *cltypes.SignedBeaconBlock) bool {
+	if version >= clparams.GloasVersion {
+		return false
+	}
+	if f.forkGraph.IsBlockInvalid(root) {
+		return true
+	}
+	if block == nil {
+		return false
+	}
+	payload := block.Block.Body.ExecutionPayload
+	return payload != nil && f.executionHashMarkedInvalid(payload.BlockHash)
 }
 
 func (f *ForkChoiceStore) isPayloadAvailable(root common.Hash) bool {

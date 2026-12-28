@@ -645,7 +645,7 @@ func TestProduceBlockUsesConfiguredBuilderWhenLocalExecutionIsUnavailable(t *tes
 	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, errors.New("local execution unavailable"))
+		Return(nil, false, errors.New("local execution unavailable"))
 	handler.engine = engine
 
 	parentBid := postState.GetLatestExecutionPayloadBid()
@@ -707,7 +707,7 @@ func TestProduceBlockUsesP2PBidWhenLocalExecutionIsUnavailable(t *testing.T) {
 	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, errors.New("local execution unavailable"))
+		Return(nil, false, errors.New("local execution unavailable"))
 	handler.engine = engine
 
 	parentBid := postState.GetLatestExecutionPayloadBid()
@@ -1148,9 +1148,9 @@ func TestGloasProductionUsesProposerPreferenceFeeRecipient(t *testing.T) {
 				_, _, _ common.Hash,
 				attrs *engine_types.PayloadAttributes,
 				_ clparams.StateVersion,
-			) ([]byte, error) {
+			) ([]byte, bool, error) {
 				gotFeeRecipient = attrs.SuggestedFeeRecipient
-				return nil, stopErr
+				return nil, false, stopErr
 			})
 			handler.engine = engine
 
@@ -1189,7 +1189,7 @@ func TestGloasProductionFallsBackToEmptyWithoutMEVBoost(t *testing.T) {
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(
 		gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.GloasVersion,
-	).Return(nil, stopErr)
+	).Return(nil, false, stopErr)
 	handler.engine = engine
 
 	_, err := handler.produceBlock(
@@ -1222,9 +1222,9 @@ func TestGloasProductionRejectsChangedBeaconHead(t *testing.T) {
 	engineCalled := false
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 			engineCalled = true
-			return nil, errors.New("unexpected execution work on a stale parent")
+			return nil, false, errors.New("unexpected execution work on a stale parent")
 		}).AnyTimes()
 	handler.engine = engine
 
@@ -1264,7 +1264,7 @@ func TestGloasProductionFallsBackToEmptyWhenFullEnvelopeCannotBeRead(t *testing.
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(
 		gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.GloasVersion,
-	).Return(nil, stopErr)
+	).Return(nil, false, stopErr)
 	handler.engine = engine
 
 	_, err := handler.produceBlock(
@@ -1462,7 +1462,7 @@ func relayHeaderForTest(t *testing.T, header **builder.ExecutionHeader, value st
 func localCollectionFailsForTest(err error) func(*execution_client.MockExecutionEngine, []byte, *cltypes.Eth1Block) {
 	return func(engine *execution_client.MockExecutionEngine, payloadID []byte, _ *cltypes.Eth1Block) {
 		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			Return(payloadID, nil)
+			Return(payloadID, true, nil)
 		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
 			Return(nil, nil, nil, nil, err).MinTimes(1)
 	}
@@ -1472,9 +1472,9 @@ func localCollectionFailsForTest(err error) func(*execution_client.MockExecution
 // does when the execution module stays busy: after 30 attempts with 5.11 s of backoff in total.
 func forkchoiceUpdateBusyForTest(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 			time.Sleep(5110 * time.Millisecond)
-			return nil, chainreader.ErrExecutionBusy
+			return nil, false, chainreader.ErrExecutionBusy
 		})
 }
 
@@ -1588,7 +1588,7 @@ func TestProductionFailsWhenTheLocalPayloadIsMissingAndNoRelayBidCanBeUsed(t *te
 		{"busy forkchoice update, request at the slot start", 100, false, 0, forkchoiceUpdateBusyForTest, nil, chainreader.ErrExecutionBusy.Error()},
 		{"EL syncing", 100, false, 0, func(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
 			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-				Return(nil, nil)
+				Return(nil, false, nil)
 		}, nil, "no payload ID"},
 		{
 			"invalid EL response", 100, false, 0, localCollectionFailsForTest(execution_client.ErrInvalidGetPayloadResponse), nil,
@@ -1619,7 +1619,7 @@ func TestProductionDoesNotUseTheRelayBidForACanceledRequest(t *testing.T) {
 		r, err := produceBlockWithBuilderAndLocalResult(t, ctx, 0, 100,
 			func(engine *execution_client.MockExecutionEngine, payloadID []byte, _ *cltypes.Eth1Block) {
 				engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(payloadID, nil)
+					Return(payloadID, true, nil)
 				engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
 					DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 						cancel()
@@ -1676,7 +1676,7 @@ func produceBlockWithBuilderAt(
 	var r builderProductionForTest
 	configureEL := func(engine *execution_client.MockExecutionEngine, payloadID []byte, payload *cltypes.Eth1Block) {
 		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+			DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 				if fcuDelay > 0 {
 					select {
 					case <-winningBidReadyFromContext(ctx):
@@ -1686,7 +1686,7 @@ func produceBlockWithBuilderAt(
 					time.Sleep(fcuDelay)
 				}
 				r.fcuReturnedAt = time.Now()
-				return payloadID, nil
+				return payloadID, true, nil
 			})
 		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
 			DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
@@ -2840,7 +2840,7 @@ func TestBroadcastBlockAcceptsExactKnownReplay(t *testing.T) {
 			fcu.OnTickFn = func(uint64) {}
 			ctrl := gomock.NewController(t)
 			engine := execution_client.NewMockExecutionEngine(ctrl)
-			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).Times(2)
+			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, false, nil).Times(2)
 			handler.engine = engine
 			handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 			gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -3111,7 +3111,7 @@ func TestStoreBlockAndBlobsToleratesDeferredForkchoice(t *testing.T) {
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	handler.emitters = beaconevents.NewEventEmitter()
 	for _, responseErr := range []error{execution_client.ErrForkChoiceUpdateBusy, execution_client.ErrForkChoiceUpdateSyncing, execution_client.ErrForkChoiceUpdateTimeout} {
-		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, responseErr)
+		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, false, responseErr)
 		indicesChanged := handler.emitters.BlockIndicesChanged()
 		err = handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {})
 		require.NoError(t, err)
@@ -3150,7 +3150,7 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 	fcu.HeadSlotVal = block.Block.Slot
 	fcu.OnTickFn = func(uint64) {}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, false, nil)
 	handler.engine = engine
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	recorder := &installCountingSyncedData{SyncedData: handler.syncedData}
@@ -3170,6 +3170,42 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
 		return nil
 	}))
+}
+
+func TestPublicationRejectsFuluHeadAfterGloas(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.InitializeForkSchedule()
+	fcu.SlotVal = cfg.GloasForkEpoch * cfg.SlotsPerEpoch
+	fcu.OnTickFn = func(uint64) {}
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+	block.Block.Slot = fcu.SlotVal - 1
+	hash := common.Hash{0xab}
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.Blocks[root] = block
+	postState := state.New(cfg)
+	postState.SetVersion(clparams.FuluVersion)
+	require.NoError(t, postState.SetSlot(block.Block.Slot))
+	fcu.StateAtBlockRootVal[root] = postState
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.Eth1Hashes[root] = hash
+	var rejected common.Hash
+	fcu.ApplyGloasHeadVerdictFn = func(head common.Hash, valid bool, err error) bool {
+		require.False(t, valid)
+		require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+		rejected = head
+		return true
+	}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), hash, nil, clparams.FuluVersion).Return(nil, false, execution_client.ErrInvalidEnvelope)
+	handler.engine = engine
+
+	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
+	require.Equal(t, hash, rejected)
 }
 
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {
@@ -3310,7 +3346,7 @@ func newPublishedColumnsFixture(t *testing.T, version clparams.StateVersion) *pu
 	}
 	handler.forkchoiceStore = f.forkchoice
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, false, nil).AnyTimes()
 	handler.engine = engine
 	handler.attestationProducer = cachedAttestationDataProducer{}
 
@@ -4618,7 +4654,7 @@ func TestProduceBlockV4IncludesRequestPayloadAfterSharedCacheEviction(t *testing
 		payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 		engine := execution_client.NewMockExecutionEngine(ctrl)
 		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.GloasVersion).
-			Return([]byte{1}, nil)
+			Return([]byte{1}, true, nil)
 		blob := make(hexutil.Bytes, cltypes.BYTES_PER_BLOB)
 		commitment := make(hexutil.Bytes, length.Bytes48)
 		proof := make(hexutil.Bytes, length.Bytes48)
@@ -4757,7 +4793,7 @@ func produceBodyWithBundle(t *testing.T, version clparams.StateVersion, bundle *
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, version).Return(payload, bundle, nil, nil, nil)
 	h.engine = engine
 
@@ -4772,12 +4808,39 @@ func produceBodyWithBundle(t *testing.T, version clparams.StateVersion, bundle *
 	return body, err
 }
 
+// Before Gloas a rejected head is an ordinary forkchoice update error.
+func TestProduceBeaconBodyKeepsFuluHeadRejectionOutOfGloasVerdict(t *testing.T) {
+	_, blocks, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	h.beaconChainCfg.FuluForkEpoch = 1
+	h.beaconChainCfg.InitializeForkSchedule()
+	fcu.ApplyGloasHeadVerdictFn = func(common.Hash, bool, error) bool {
+		t.Error("a Fulu verdict reached ApplyGloasHeadVerdict")
+		return true
+	}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.FuluVersion).
+		Return(nil, false, execution_client.ErrInvalidEnvelope)
+	h.engine = engine
+
+	baseBlock := blocks[len(blocks)-1].Block
+	baseBlockRoot, err := baseBlock.HashSSZ()
+	require.NoError(t, err)
+
+	_, _, err = h.produceBeaconBody(
+		t.Context(), baseBlock.Slot, baseBlockRoot, postState, baseBlock.Slot+1,
+		common.Bytes96{0xc0}, common.Hash{},
+	)
+
+	require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+	require.NotErrorIs(t, err, errForkChoiceHeadChanged)
+}
+
 func TestProduceBeaconBodyAcceptsMissingBlobsBundleBeforeDeneb(t *testing.T) {
 	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
 
 	payload := cltypes.NewEth1BlockFromExecutionHeader(postState.LatestExecutionPayloadHeader(), clparams.CapellaVersion, h.beaconChainCfg)
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.CapellaVersion).
 		Return(payload, nil, nil, nil, nil)
 	h.engine = engine
@@ -4805,7 +4868,7 @@ func TestProduceBeaconBodyRejectsMissingBlobsBundleAtDeneb(t *testing.T) {
 
 	payload := cltypes.NewEth1BlockFromExecutionHeader(postState.LatestExecutionPayloadHeader(), clparams.DenebVersion, h.beaconChainCfg)
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.DenebVersion).
 		Return(payload, nil, nil, nil, nil)
 	h.engine = engine
@@ -4834,7 +4897,7 @@ func produceBodyWithNilWithdrawals(t *testing.T, version clparams.StateVersion, 
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, version).
 		Return(payload, &engine_types.BlobsBundle{}, requests, nil, nil)
 	h.engine = engine
@@ -4891,7 +4954,7 @@ func TestProduceBeaconBodySkipsSyncAggregateBeforeAltair(t *testing.T) {
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Extra = solid.NewExtraData()
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.Phase0Version).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.Phase0Version).Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.Phase0Version).Return(payload, &engine_types.BlobsBundle{}, nil, nil, nil)
 	h.engine = engine
 
@@ -5348,7 +5411,7 @@ func newGloasProductionHandler(t *testing.T, fixture *gloasBidSelectionFixture, 
 
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), version).
-		Return([]byte{1}, nil).
+		Return([]byte{1}, true, nil).
 		Times(builds)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, version).
 		Return(payload, &engine_types.BlobsBundle{}, nil, localValueWei, nil).
@@ -5488,7 +5551,7 @@ func produceAcrossAHeadChange(t *testing.T, publish, cancel bool) (*beaconhttp.B
 	payload.SlotNumber = fixture.block.Slot
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.GloasVersion).
-		Return([]byte{1}, nil).
+		Return([]byte{1}, true, nil).
 		Times(builds)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil).
@@ -5864,7 +5927,7 @@ func TestProduceBlockPreservesLargeExecutionValue(t *testing.T) {
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil).AnyTimes()
+		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, true, nil).AnyTimes()
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(payload, &engine_types.BlobsBundle{}, nil, valueWei, nil).AnyTimes()
 	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
@@ -5889,7 +5952,7 @@ func TestProduceBlockUsesLocalPayloadWithoutBuilderClient(t *testing.T) {
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil).AnyTimes()
+		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, true, nil).AnyTimes()
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(payload, &engine_types.BlobsBundle{}, nil, valueWei, nil).AnyTimes()
 	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
@@ -6078,7 +6141,7 @@ type fcuSpy struct {
 	lastAttributes *engine_types.PayloadAttributes
 }
 
-func (s *fcuSpy) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
+func (s *fcuSpy) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, bool, error) {
 	s.lastAttributes = attributes
 	return s.ExecutionEngine.ForkChoiceUpdate(ctx, finalized, safe, head, attributes, version)
 }
@@ -6293,9 +6356,9 @@ func TestProduceBeaconBodyComputesWithdrawalsAtGloasTransition(t *testing.T) {
 	var gotWithdrawals []*types.Withdrawal
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.GloasVersion).
-		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(_ context.Context, _, _, _ common.Hash, attrs *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 			gotWithdrawals = attrs.Withdrawals
-			return nil, errors.New("stop after capturing payload attributes")
+			return nil, false, errors.New("stop after capturing payload attributes")
 		})
 	handler.engine = engine
 
@@ -6653,7 +6716,7 @@ func produceBlockWithFailingCollection(t *testing.T, ctx context.Context, collec
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil).AnyTimes()
+		Return([]byte{1, 2, 3, 4, 5, 6, 7, 8}, true, nil).AnyTimes()
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, nil, nil, nil, collect).AnyTimes()
 	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
@@ -6695,7 +6758,7 @@ func produceBlockWithForkChoiceResult(t *testing.T, ctx context.Context, forkCho
 
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, forkChoiceErr)
+		Return(nil, false, forkChoiceErr)
 	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
 	handler.engine = engine
 
@@ -6892,11 +6955,11 @@ func TestProduceBeaconBodyIncludesPTCVotesReceivedDuringPayloadWait(t *testing.T
 		payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 		engine := execution_client.NewMockExecutionEngine(ctrl)
 		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.GloasVersion).
-			DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+			DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 				// The vote lands while the payload is being built.
 				time.Sleep(20 * time.Millisecond)
 				handler.epbsPool.PayloadAttestations.Add(pool.PayloadAttestationKey{Slot: vote.Data.Slot, ValidatorIndex: vote.ValidatorIndex}, vote)
-				return []byte{1}, nil
+				return []byte{1}, true, nil
 			})
 		engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 			Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil)

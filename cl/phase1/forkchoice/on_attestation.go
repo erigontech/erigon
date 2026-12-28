@@ -299,8 +299,7 @@ func (f *ForkChoiceStore) setLatestMessage(index uint64, message LatestMessage) 
 }
 
 func (f *ForkChoiceStore) trackGloasWeights() bool {
-	currentEpoch := f.computeEpochAtSlot(f.Slot())
-	return f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.GloasVersion
+	return GloasActive(f.beaconCfg, f)
 }
 
 func (f *ForkChoiceStore) getLatestMessage(validatorIndex uint64) (LatestMessage, bool) {
