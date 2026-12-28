@@ -108,7 +108,7 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 	t.Parallel()
 	// DUPs and PUSH3+ are closures, whose code pointers differ by inlining site,
 	// so they are checked by behaviour instead of by function identity.
-	tables := slices.Clone(forkInstructionSets)
+	tables := append(slices.Clone(forkInstructionSets), &proofInstructionSet)
 	for _, jt := range forkInstructionSets {
 		for eip := range activators {
 			cp := copyJumpTable(jt)
@@ -276,7 +276,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 	}
 	slowMask := tracing.NewOpcodeMask(slowOps...)
-	runOnce := func(code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
+	runOnce := func(jt *JumpTable, code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
 		var events []string
 		var cfg Config
 		if hooked {
@@ -302,6 +302,9 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			BlobHashes: []common.Hash{common.HexToHash("0x28"), common.HexToHash("0x29")},
 		}
 		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, cfg)
+		if jt != nil {
+			evm.jt = jt
+		}
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
 		f := evm.run
@@ -311,7 +314,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		case hooked:
 			f = evm.runHooked
 		}
-		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
+		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, jt == &proofInstructionSet, hooked, false)
 		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
@@ -349,7 +352,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		for _, tc := range callDataLoadOffsets {
 			for _, traced := range []bool{false, true} {
-				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced, false)
+				_, got, _ := runOnce(nil, callDataLoad(tc.offset), calldata, 100, traced, false)
 				require.Equal(t, wantCallDataLoad(tc.offset), got, "%s traced=%v", tc.name, traced)
 			}
 		}
@@ -494,10 +497,10 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		programs[fmt.Sprintf("random%d", i)] = prog(b)
 	}
-	t.Run("existing", func(t *testing.T) {
+	checkPrograms := func(t *testing.T, jt *JumpTable, programs map[string][]byte) {
 		for name, code := range programs {
 			const plenty = 1_000_000
-			_, _, cost := runOnce(code, nil, plenty, true, false)
+			_, _, cost := runOnce(jt, code, nil, plenty, true, false)
 			budgets := []uint64{plenty, cost / 2, cost - 1, cost, cost + 1}
 			if cost < 2000 {
 				for gas := range cost + 2 {
@@ -506,12 +509,31 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			}
 			for _, gas := range budgets {
 				for _, hooked := range []bool{false, true} {
-					want, _, _ := runOnce(code, nil, gas, true, hooked)
-					got, _, _ := runOnce(code, nil, gas, false, hooked)
+					want, _, _ := runOnce(jt, code, nil, gas, true, hooked)
+					got, _, _ := runOnce(jt, code, nil, gas, false, hooked)
 					require.Equal(t, want, got, "%s at gas %d hooked %v", name, gas, hooked)
 				}
 			}
 		}
+	}
+	t.Run("existing", func(t *testing.T) { checkPrograms(t, nil, programs) })
+	t.Run("proof", func(t *testing.T) {
+		staticCall := func(target int) []byte {
+			return prog(pushes(3), PUSH0, PUSH0, PUSH0, PUSH0, PUSH1, target, GAS, STATICCALL)
+		}
+		proofs := map[string][]byte{
+			"arith":    programs["arith"],
+			"memory":   programs["memory"],
+			"loop":     programs["loop"],
+			"identity": staticCall(4),
+			"contract": staticCall(0x42),
+		}
+		for op := range fastPathOps {
+			if undefined(&proofInstructionSet[op]) {
+				proofs[op.String()] = prog(pushes(17), op)
+			}
+		}
+		checkPrograms(t, &proofInstructionSet, proofs)
 	})
 }
 

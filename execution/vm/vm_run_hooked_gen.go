@@ -623,7 +623,7 @@ run:
 						continue run
 					}
 				case ADDRESS:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[ADDRESS].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordSelf, callContext.Contract.Address()))
@@ -632,7 +632,7 @@ run:
 						continue run
 					}
 				case ORIGIN:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[ORIGIN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordOrigin, evm.Origin))
@@ -641,7 +641,7 @@ run:
 						continue run
 					}
 				case CALLER:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[CALLER].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCaller, callContext.Contract.Caller()))
@@ -692,7 +692,7 @@ run:
 						continue run
 					}
 				case GASPRICE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[GASPRICE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.push(evm.GasPrice)
 						pc++
@@ -706,7 +706,7 @@ run:
 						continue run
 					}
 				case COINBASE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[COINBASE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCoinbase, evm.Context.Coinbase))
@@ -715,21 +715,21 @@ run:
 						continue run
 					}
 				case TIMESTAMP:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[TIMESTAMP].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.Time)
 						pc++
 						continue run
 					}
 				case NUMBER:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[NUMBER].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.BlockNumber)
 						pc++
 						continue run
 					}
 				case DIFFICULTY:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[DIFFICULTY].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.PrevRanDao != nil {
 
@@ -741,7 +741,7 @@ run:
 						continue run
 					}
 				case GASLIMIT:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[GASLIMIT].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.MaxGasLimit {
 							stack.pushRef().SetAllOne()
