@@ -94,12 +94,11 @@ func (b *BpsTree) numNodes() int { return b.count }
 
 // nodeKey returns pivot i's key without copying (points into keysBlob).
 func (b *BpsTree) nodeKey(i int) []byte {
-	var off uint64
 	if b.nodeOfft == nil {
-		off = uint64(b.nodeBase) + uint64(i)*uint64(b.nodeWidth)
-	} else {
-		off = uint64(b.nodeOfft[i])
+		start := uint64(b.nodeBase) + uint64(i)*uint64(b.nodeWidth) + 2
+		return b.keysBlob[start : start+uint64(b.nodeKeyLen)]
 	}
+	off := uint64(b.nodeOfft[i])
 	l := uint64(binary.BigEndian.Uint16(b.keysBlob[off:]))
 	return b.keysBlob[off+2 : off+2+l]
 }
@@ -116,10 +115,68 @@ func nodePrefix(k []byte) uint32 {
 }
 
 func (b *BpsTree) setPivots(nd pivots) {
-	for p := 1; p < len(nd.prefixLo); p++ {
-		nd.prefixLo[p] += nd.prefixLo[p-1]
-	}
 	b.pivots = nd
+	for p := 1; p < len(nd.prefixLo); p++ {
+		size := nd.prefixLo[p]
+		nd.prefixLo[p] += nd.prefixLo[p-1]
+		if size >= largeBucket && nd.stride >= 32 {
+			b.seedBucket(int(nd.prefixLo[p-1]), int(nd.prefixLo[p]))
+		}
+	}
+}
+
+const (
+	largeBucket = 1024
+	seedStep    = 4
+)
+
+type bucketSeeds struct {
+	prefixes []bucketPrefix
+	cuts     []uint32
+}
+
+type bucketPrefix struct {
+	n   uint8
+	key [63]byte
+}
+
+func (s *bucketSeeds) bucket(l, r int) (*bucketPrefix, []uint32) {
+	start := l / seedStep
+	return &s.prefixes[l/largeBucket], s.cuts[start:min(r/seedStep, start+(1<<16)+1)]
+}
+
+func (p *bucketPrefix) bin(k []byte, bins int) int {
+	switch bytes.Compare(k[:min(len(k), int(p.n))], p.key[:p.n]) {
+	case -1:
+		return 0
+	case 1:
+		return bins - 1
+	}
+	return int(nodePrefix(k[p.n:]) * uint32(bins) >> 16)
+}
+
+func (b *BpsTree) seedBucket(l, r int) {
+	if b.seeds == nil {
+		b.seeds = &bucketSeeds{
+			prefixes: make([]bucketPrefix, b.count/largeBucket),
+			cuts:     make([]uint32, b.count/seedStep),
+		}
+	}
+	p, cuts := b.seeds.bucket(l, r)
+	q := (r - l) / 4
+	a, z := b.nodeKey(l+q), b.nodeKey(r-1-q)
+	p.n = uint8(copy(p.key[:], a[:commonPrefixLen(a, z)]))
+	next := 0
+	for i := l + seedStep - 1; i < r; i += seedStep {
+		bin := p.bin(b.nodeKey(i), len(cuts)-1)
+		for next <= bin {
+			cuts[next] = uint32(i)
+			next++
+		}
+	}
+	for ; next < len(cuts); next++ {
+		cuts[next] = uint32(r)
+	}
 }
 
 func (b *BpsTree) nodeDi(i int) uint64 { return uint64(i) * b.stride }
@@ -194,6 +251,8 @@ type pivots struct {
 	nodeWidth  uint32
 	prefixLo   []uint32
 	prefixBits uint
+	nodeKeyLen uint16
+	seeds      *bucketSeeds
 	stride     uint64
 	count      int
 }
@@ -214,6 +273,7 @@ func newPivots(count uint64) pivots {
 func (nd *pivots) add(i int, off, width uint32, key []byte) {
 	if i == 0 {
 		nd.nodeBase, nd.nodeWidth = off, width
+		nd.nodeKeyLen = uint16(len(key))
 	}
 	if nd.nodeOfft == nil && width != nd.nodeWidth {
 		nd.nodeOfft = make([]uint32, i, min(nd.count, max(nodePreallocCap, 2*i)))
@@ -355,6 +415,11 @@ func (b *BpsTree) bs(x []byte) (dl, dr uint64, klo, khi []byte) {
 	if b.prefixLo != nil && r > 0 {
 		p := nodePrefix(x) >> (16 - b.prefixBits)
 		l, r = int(b.prefixLo[p]), int(b.prefixLo[p+1])
+		if b.seeds != nil && r-l >= largeBucket {
+			prefix, cuts := b.seeds.bucket(l, r)
+			bin := prefix.bin(x, len(cuts)-1)
+			l, r = int(cuts[bin])-(seedStep-1), int(cuts[bin+1])
+		}
 	}
 
 	for l < r {
