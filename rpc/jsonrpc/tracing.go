@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"reflect"
 	"time"
 
@@ -740,10 +739,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
-	gasBudget := api.GasCap // shared by the whole request, as in eth_callMany: return data costs memory gas
-	if gasBudget == 0 {
-		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
-	}
+	gasBudget := requestGasBudget(api.GasCap)
 	for i, bundle := range bundles {
 		// first change block context
 		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {

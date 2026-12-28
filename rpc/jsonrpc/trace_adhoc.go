@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"strings"
 
@@ -1625,10 +1624,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
 
-	gasBudget := api.gasCap // shared by the whole request, as in eth_callMany: return data costs memory gas
-	if gasBudget == 0 {
-		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
-	}
+	gasBudget := requestGasBudget(api.gasCap)
 	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader, state.NewBlockState(nil),
 		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides, gasBudget)
 	if err != nil {

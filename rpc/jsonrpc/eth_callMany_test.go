@@ -236,10 +236,11 @@ func TestDebugTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
 	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}}
 	gas := hexutil.Uint64(100_000)
-	bundles := []Bundle{{Transactions: []ethapi.CallArgs{{To: &burner, Gas: &gas}, {To: &burner, Gas: &gas}, {To: &burner, Gas: &gas}}}}
+	burn := ethapi.CallArgs{To: &burner, Gas: &gas}
+	bundles := []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}, {Transactions: []ethapi.CallArgs{burn}}}
 
 	t.Run("budget used up", func(t *testing.T) {
-		// The second transaction gets the 50,000 left, so the third finds the budget used up.
+		// The second transaction gets the 50,000 left, so the third, in the next bundle, finds the budget used up.
 		debugApi.GasCap = 150_000
 		err := debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard))
 		require.ErrorContains(t, err, "--rpc.gascap")
