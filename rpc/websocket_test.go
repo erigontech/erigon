@@ -262,12 +262,13 @@ func TestClientWebsocketLargeMessage(t *testing.T) {
 	defer srv.Stop()
 	defer httpsrv.Close()
 
-	respLength := wsMessageSizeLimit - 50
+	const limit = 1 << 20
+	respLength := limit - 50
 	if err := srv.RegisterName("test", largeRespService{respLength}); err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := DialWebsocket(context.Background(), wsURL, "", logger)
+	c, err := DialOptions(context.Background(), wsURL, logger, WithWebsocketMessageSizeLimit(limit))
 	if err != nil {
 		t.Fatal(err)
 	}
