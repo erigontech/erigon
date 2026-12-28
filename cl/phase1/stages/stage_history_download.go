@@ -199,7 +199,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	sidecarFloor := currentSlot
 	if cfg.caplinConfig.Retention.Sidecars.Distance > 0 {
 		if currentSlot/cfg.beaconCfg.SlotsPerEpoch >= cfg.beaconCfg.DenebForkEpoch {
-			sidecarFloor = cfg.beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
+			sidecarFloor = max(cfg.beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot), 1)
 		}
 		if !cfg.caplinConfig.Retention.Blocks {
 			cfg.downloader.SetStoredBlockFloor(sidecarFloor)
