@@ -953,8 +953,8 @@ var (
 	CaplinNATFlag = cli.StringFlag{
 		Name: "caplin.nat",
 		Usage: `NAT port mapping for Caplin P2P. Sets the external IP advertised in the discv5 ENR and libp2p
-		multiaddrs while the socket still binds to --caplin.discovery.addr, or to --discovery.addr in the
-		standalone caplin command (typically 0.0.0.0).
+		multiaddrs while the socket still binds to --caplin.discovery.addr (default 0.0.0.0), or to
+		--discovery.addr in the standalone caplin command (default 127.0.0.1).
 		Required when running inside Docker or behind NAT to allow incoming peer connections.
 		         ""               Default — no NAT, use bind address as-is
 		         "extip:1.2.3.4"  Explicit public IP (recommended for VPS/Docker with static IP)
