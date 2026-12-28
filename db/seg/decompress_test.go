@@ -1422,12 +1422,15 @@ func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
 		file   []byte
 		reason string
 	}{
-		"patternDepth":      {patternDict(0x80), "invalid pattern depth varint"},
-		"patternLength":     {patternDict(0x01, 0x80), "invalid pattern length varint"},
-		"positionDepth":     {positionDict(0x80), "invalid position depth varint"},
-		"positionValue":     {positionDict(0x01, 0x80), "invalid position varint"},
-		"trailingPatterns":  {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
-		"trailingPositions": {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
+		"patternDepth":        {patternDict(0x80), "invalid pattern depth varint"},
+		"patternLength":       {patternDict(0x01, 0x80), "invalid pattern length varint"},
+		"positionDepth":       {positionDict(0x80), "invalid position depth varint"},
+		"positionValue":       {positionDict(0x01, 0x80), "invalid position varint"},
+		"trailingPatterns":    {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
+		"missingPattern":      {withWord(patternDict(1, 1, 'a')), "missing pattern leaf"},
+		"missingPosition":     {withWord(positionDict(1, 1)), "missing position leaf"},
+		"missingDeepPosition": {withWord(positionDict(10, 1)), "missing position leaf"},
+		"trailingPositions":   {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fpath := filepath.Join(t.TempDir(), name)

@@ -438,7 +438,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 
 func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [][]byte, code uint16, bits int, depth uint64, arena *patternArena) (int, error) {
 	if len(depths) == 0 {
-		return 0, nil
+		return 0, errors.New("missing pattern leaf")
 	}
 	if depth > depths[0] {
 		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
@@ -465,7 +465,7 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 
 func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16, bits int, depth uint64, arena *posArena) (int, error) {
 	if len(depths) == 0 {
-		return 0, nil
+		return 0, errors.New("missing position leaf")
 	}
 	if depth > depths[0] {
 		return 0, fmt.Errorf("buildPosTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
