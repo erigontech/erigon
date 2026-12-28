@@ -345,6 +345,7 @@ func NewExecModule(
 	// probes on the EVM hot path. Reth's "same hashmap" pattern.
 	if readAheader != nil {
 		readAheader.SetStateCache(domainCache)
+		readAheader.SetSystemWithdrawals(config.Aura != nil)
 	}
 
 	if stateCache != nil {

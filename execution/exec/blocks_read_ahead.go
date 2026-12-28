@@ -55,6 +55,8 @@ type BlockReadAheader struct {
 	// cursors — disconnected from the cache layer the EVM actually reads.
 	// Mirrors reth's CachedReads / ExecutionCache "same hashmap" property.
 	stateCache *cache.StateCache
+
+	systemWithdrawals bool
 }
 
 func NewBlockReadAheader() *BlockReadAheader {
@@ -171,6 +173,9 @@ func (cpg *cachePopulatingGetter) GetCodeSize(addr []byte, txNum uint64) (int, b
 	code, found, err := cpg.GetCode(addr, txNum)
 	return len(code), found, err
 }
+
+// SetSystemWithdrawals tells the read-ahead that withdrawals go through a system contract and credit no account directly.
+func (bra *BlockReadAheader) SetSystemWithdrawals(system bool) { bra.systemWithdrawals = system }
 
 func (bra *BlockReadAheader) AddHeaderAndBody(ctx context.Context, db kv.RoDB, tx kv.Getter, header *types.Header, body *types.Body) {
 	if header == nil || body == nil {
@@ -489,25 +494,41 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
-	var credits errgroup.Group
-	credits.Go(func() error {
-		return bra.warmBAL(ctx, db, blockCredits(header, body.Withdrawals), nil, balCodeWarmupNone, workers)
-	})
-	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
+	credits := blockCredits(header, body, bra.systemWithdrawals)
+	warmCredits := func() error { return bra.warmBAL(ctx, db, credits, nil, balCodeWarmupNone, 1) }
+	// RoTxsLimit counts the read-ahead workers once, so the credits take one of them, or run last if there is only one.
+	var creditsGroup errgroup.Group
+	txnWorkers := workers
+	if workers > 1 {
+		txnWorkers--
+		creditsGroup.Go(warmCredits)
+	}
+	if err := bra.warmTxns(ctx, db, body.Transactions, txnWorkers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
-	if err := credits.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if txnWorkers == workers {
+		creditsGroup.Go(warmCredits)
+	}
+	if err := creditsGroup.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmBody] block credits failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 }
 
-// blockCredits returns the accounts that the block credits without a transaction naming them: the coinbase and the
-// withdrawal recipients.
-func blockCredits(header *types.Header, withdrawals types.Withdrawals) types.BlockAccessList {
-	addresses := make([]common.Address, 0, 1+len(withdrawals))
-	addresses = append(addresses, header.Coinbase)
-	for _, w := range withdrawals {
-		addresses = append(addresses, w.Address)
+// maxCreditedWithdrawals bounds the withdrawals warmed per block: the Engine API does not limit them. It is the
+// mainnet MAX_WITHDRAWALS_PER_PAYLOAD.
+const maxCreditedWithdrawals = 16
+
+// blockCredits returns the accounts that the block credits outside its transactions: the coinbase, when the block pays
+// a fee or a block reward, and the withdrawal recipients, unless a system contract processes the withdrawals.
+func blockCredits(header *types.Header, body *types.Body, systemWithdrawals bool) types.BlockAccessList {
+	var addresses []common.Address
+	if len(body.Transactions) > 0 || !header.Difficulty.IsZero() {
+		addresses = append(addresses, header.Coinbase)
+	}
+	if !systemWithdrawals {
+		for _, w := range body.Withdrawals[:min(len(body.Withdrawals), maxCreditedWithdrawals)] {
+			addresses = append(addresses, w.Address)
+		}
 	}
 	slices.SortFunc(addresses, common.Address.Cmp)
 	addresses = slices.Compact(addresses)
