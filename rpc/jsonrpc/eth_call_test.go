@@ -992,6 +992,28 @@ func TestCreateAccessListGasUsedAtCalldataFloor(t *testing.T) {
 	require.Equal(t, hexutil.Uint64(floor), res.GasUsed)
 }
 
+// A caller-supplied entry for the recipient keeps only the storage keys the transaction accesses.
+// A plain transfer accesses none, so the entry is dropped and the gas is that of an empty list.
+func TestCreateAccessListDropsUnaccessedRecipientKeys(t *testing.T) {
+	pragueOsaka := chain.AllProtocolChanges.Copy()
+	pragueOsaka.AmsterdamTime = nil
+	m, _, bank := fundedBankGenesis(t, pragueOsaka)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	accessList := types.AccessList{{Address: recipient, StorageKeys: []common.Hash{common.HexToHash("0x01")}}}
+
+	res, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{
+		From:       &bank,
+		To:         &recipient,
+		AccessList: &accessList,
+	}, nil, nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, res.Error)
+	require.Empty(t, *res.Accesslist)
+	require.Equal(t, hexutil.Uint64(params.TxGas), res.GasUsed)
+}
+
 func TestCreateAccessListEcrecoverWarmGas(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
@@ -1151,6 +1173,14 @@ func TestCreateAccessListContractCreationNonce(t *testing.T) {
 				call["nonce"] = tc.nonce
 			}
 			createdAt(t, client, call, tc.overrides, types.CreateAddress(tc.from, tc.wantNonce))
+
+			// Init code BALANCE(ADDRESS) touches the created contract without a storage key,
+			// so the contract is pre-warmed and stays out of the list.
+			call["data"] = "0x30315000"
+			var res accessListResult
+			require.NoError(t, client.CallContext(t.Context(), &res, "eth_createAccessList", params(call, tc.overrides)...))
+			require.Empty(t, res.Error)
+			require.Empty(t, *res.Accesslist)
 		})
 	}
 
