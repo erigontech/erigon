@@ -121,8 +121,10 @@ func TestWebsocketLargeCall(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
+	const limit = 1 << 20
+	srv := newTestServer(logger)
+	srv.SetBodyLimit(limit)
 	var (
-		srv     = newTestServer(logger)
 		httpsrv = httptest.NewServer(srv.WebsocketHandler([]string{"*"}, nil, false, logger))
 		wsURL   = "ws:" + strings.TrimPrefix(httpsrv.URL, "http:")
 	)
@@ -138,7 +140,7 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	// This call sends slightly less than the limit and should work.
 	var result echoResult
-	tooLarge := strings.Repeat("x", MaxRequestContentLength)
+	tooLarge := strings.Repeat("x", limit)
 	arg := tooLarge[200:]
 	if err := client.Call(&result, "test_echo", arg, 1); err != nil {
 		t.Fatalf("valid call didn't work: %v", err)
