@@ -1001,6 +1001,25 @@ func TestPanicReportsExitsOfOpenCalls(t *testing.T) {
 	require.Equal(t, []int{1, 0}, exits)
 }
 
+func TestPanickingExitHookReportsExitsOfOpenCalls(t *testing.T) {
+	var exits []int
+	hooks := &tracing.Hooks{
+		OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if depth == 2 {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+			exits = append(exits, d)
+			panic(d)
+		},
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, 0, func() { _ = callHookTestEVM(evm) })
+	require.Equal(t, []int{1, 0}, exits)
+	require.Zero(t, evm.depth)
+}
+
 func TestExitHookRunsAtTheCallerDepth(t *testing.T) {
 	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP)}
 	var evm *EVM

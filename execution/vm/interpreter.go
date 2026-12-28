@@ -957,13 +957,26 @@ func (evm *EVM) popFrame(ctx *CallContext) {
 // reports their exits, as the deferred end of a recursive call does. A frame pops its snapshot only
 // as the last step before it leaves the stack, so each snapshot here is still open.
 func (evm *EVM) unwindCallFrames(base int) {
+	// A panicking exit hook replaces the panic, as a panicking deferred call does, and the
+	// remaining frames are still released.
+	var hookPanic any
 	for n := len(evm.callStack.frames) - 1; n >= base; n-- {
 		f := evm.callStack.frames[n]
 		if f.typ != STOP {
 			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}
 		evm.popFrame(f.child)
-		evm.traceFrameExit(&f, f.gas, mdgas.MdGasUsage{}, nil, nil)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					hookPanic = r
+				}
+			}()
+			evm.traceFrameExit(&f, f.gas, mdgas.MdGasUsage{}, nil, nil)
+		}()
+	}
+	if hookPanic != nil {
+		panic(hookPanic)
 	}
 }
 
