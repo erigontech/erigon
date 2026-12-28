@@ -63,6 +63,15 @@ func validModeAndFlags(mode, flags uint8) bool {
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
 const FrameTxPayloadFields = 7
 
+// frameIntrinsicGas is the frame-transaction intrinsic: the devnet-1 value, or
+// the lower value the EIP-8141 tree hash uses.
+func frameIntrinsicGas() uint64 {
+	if frameSSZTreeHashEnabled() {
+		return params.FrameTreeHashIntrinsicGas
+	}
+	return params.FrameIntrinsicGas
+}
+
 // frameFloorFixedBytes is the per-frame floor overhead under the EIP-8141 tree
 // hash: the summed byte sizes of a BasicFrame's non-data fields (mode 1, flags
 // 1, target 20, two limits 8 each, value 32).
@@ -380,7 +389,7 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // limits separately. The floor on encoded frame bytes raises only the execution
 // limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
-	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
+	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames)), IntrinsicGas: frameIntrinsicGas()}
 	var total uint64
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
