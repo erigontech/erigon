@@ -115,7 +115,7 @@ func (r *beaconSnapshotReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, sl
 	return block, err
 }
 
-func (r *beaconSnapshotReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, frozen bool, err error) {
+func (r *beaconSnapshotReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, slotInSnapshot bool, err error) {
 	if r.eth1Getter == nil {
 		return nil, false, nil
 	}

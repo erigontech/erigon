@@ -72,7 +72,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	nextSlot := max(req.StartSlot, 1)
 	blockNotHeld := false
 	for slot := req.StartSlot; slot < endSlot && written < limit && !c.responseBudgetSpent(start, written); slot++ {
-		block, frozen, err := c.beaconDB.ReadBlockBySlotWithCoverage(c.ctx, tx, slot)
+		block, slotInSnapshot, err := c.beaconDB.ReadBlockBySlotWithCoverage(c.ctx, tx, slot)
 		if err != nil {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 				blockNotHeld = true
@@ -81,7 +81,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		if block == nil {
-			if frozen && slot == nextSlot {
+			if slotInSnapshot && slot == nextSlot {
 				nextSlot++
 			}
 			continue
@@ -170,16 +170,19 @@ func (c *ConsensusHandlers) readRangeOfHead(tx kv.Tx, startSlot, endSlot uint64)
 	if header.Slot < startSlot {
 		return nil, true, nil
 	}
-	for ; ok && header.Slot >= startSlot; header, ok = c.forkChoiceReader.GetHeader(root) {
+	for header.Slot >= startSlot {
 		if block, held := c.forkChoiceReader.GetBlock(root); held {
 			blocks = append(blocks, block)
 		} else {
 			blocks = nil
 		}
+		if header.Slot == startSlot {
+			break
+		}
 		root = header.ParentRoot
-	}
-	if !ok {
-		return nil, false, nil
+		if header, ok = c.forkChoiceReader.GetHeader(root); !ok {
+			return nil, false, nil
+		}
 	}
 	slices.Reverse(blocks)
 	return blocks, false, nil
@@ -218,6 +221,10 @@ func (c *ConsensusHandlers) isLastRootBefore(tx kv.Tx, blockRoot common.Hash, sl
 		if header != nil {
 			root, err := header.Header.HashSSZ()
 			return root == blockRoot, err
+		}
+		indexedRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+		if err != nil || indexedRoot != (common.Hash{}) {
+			return false, err
 		}
 	}
 	return false, nil
