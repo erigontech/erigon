@@ -294,6 +294,18 @@ func TestIzarVoteWithHezeHead(t *testing.T) {
 	}
 }
 
+func TestIgnoreVoteWhenIzarUpgradeFails(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.IzarForkEpoch = 1
+	head := state.New(&cfg)
+	head.SetVersion(clparams.HezeVersion)
+	manager := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, manager.OnHeadState(head))
+	target := solid.Checkpoint{Epoch: cfg.IzarForkEpoch, Root: manager.HeadRoot()}
+	_, _, err := beaconCommittee(&mock_services.ForkChoiceStorageMock{}, manager, target, target.Root, cfg.SlotsPerEpoch, 0, cfg.SlotsPerEpoch, nil, nil)
+	require.ErrorIs(t, err, ErrIgnore)
+}
+
 func TestAttestationServicePQ(t *testing.T) {
 	f := newPQGossipFixture(t)
 	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
