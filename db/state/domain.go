@@ -222,6 +222,7 @@ func (d *Domain) kvBtAccessorNewFilePathIn(baseDir string, fromStep, toStep kv.S
 
 var (
 	domainExistenceForceInMem    = dbg.EnvStrings("DOMAIN_EXISTENCE_MEM", ",", nil)
+	domainExistenceMemFromStep   = kv.Step(dbg.EnvUint("DOMAIN_EXISTENCE_MEM_FROM_STEP", 0))
 	domainExistenceForceWillNeed = dbg.EnvStrings("DOMAIN_EXISTENCE_WILLNEED", ",", nil)
 	domainExistenceForceNormal   = dbg.EnvStrings("DOMAIN_EXISTENCE_NORMAL", ",", nil)
 	domainExistenceForceRandom   = dbg.EnvStrings("DOMAIN_EXISTENCE_RANDOM", ",", nil)
@@ -392,12 +393,15 @@ func (d *Domain) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
 	return accessor, nil
 }
 
-func (d *Domain) openExistenceFilter(fPath string) (*existence.Filter, error) {
+func (d *Domain) openExistenceFilter(fPath string, fromStep kv.Step) (*existence.Filter, error) {
 	filter, err := existence.OpenFilter(fPath)
 	if err != nil {
 		return nil, err
 	}
 	mode := d.existenceFilterMode()
+	if fromStep < domainExistenceMemFromStep && slices.Contains(domainExistenceForceInMem, d.Name.String()) {
+		mode = statecfg.ExistenceFilterRandom
+	}
 	switch mode {
 	case statecfg.ExistenceFilterInMem:
 		filter.ForceInMem()
@@ -942,9 +946,7 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	return coll, nil
 }
 
-// collate gathers domain changes over the specified step, using read-only transaction,
-// and returns compressors, elias fano, and bitmaps
-// [txFrom; txTo)
+// collate gathers domain changes for [txFrom, txTo) into a Collation.
 func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64, roTx kv.Tx) (coll Collation, err error) {
 	if !d.Enabled {
 		return Collation{}, nil
@@ -976,7 +978,7 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 
 	coll.valuesPath = d.kvNewFilePath(step, step+1)
 	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", coll.valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
-		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
+		return coll, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
 	// Don't use `d.compress` config in collate. Because collat+build must be very-very fast (to keep db small).
@@ -985,7 +987,7 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 
 	valsCursor, err := roTx.Cursor(d.ValuesTable)
 	if err != nil {
-		return Collation{}, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+		return coll, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
 	}
 	defer valsCursor.Close()
 	for k, v, err := valsCursor.Seek(valsKey(nil, nil, step)); k != nil; k, v, err = valsCursor.Next() {
@@ -1118,7 +1120,7 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			existenceFilter, err = d.openExistenceFilter(fPath)
+			existenceFilter, err = d.openExistenceFilter(fPath, stepFrom)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
@@ -1221,7 +1223,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			bloom, err = d.openExistenceFilter(fPath)
+			bloom, err = d.openExistenceFilter(fPath, step)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}

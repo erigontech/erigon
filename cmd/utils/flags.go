@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"math/big"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -214,7 +216,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
+		Usage: "Per-sender spam threshold for ordinary transactions received from peers",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -256,6 +258,11 @@ var (
 		Name:  "txpool.queued.dormancy",
 		Usage: "Evict queued transactions from senders with no on-chain state changes for this duration (e.g. 3h, 2h30m; 0 to disable)",
 		Value: txpoolcfg.DefaultConfig.QueuedDormancyDuration,
+	}
+	TxPoolNewPeerAnnouncementsFlag = cli.Uint64Flag{
+		Name:  "txpool.newpeer.announcements",
+		Usage: "Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit)",
+		Value: txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit,
 	}
 
 	// Block builder/proposer settings
@@ -466,7 +473,7 @@ var (
 	}
 	DBReadConcurrencyFlag = cli.IntFlag{
 		Name:  "db.read.concurrency",
-		Usage: "Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon uses the value as given. To actually reduce read concurrency, lower --exec.workers instead",
+		Usage: "Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead",
 		Value: httpcfg.DefaultDBReadConcurrency(),
 	}
 	RpcMaxConcurrentRequestsFlag = cli.IntFlag{
@@ -1002,7 +1009,11 @@ var (
 	EnableFastConfirmationFlag = cli.BoolFlag{
 		Name:    "caplin.fast-confirmation",
 		Aliases: []string{"enable-fast-confirmation"},
-		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations, defers current-slot votes until the next slot, and ignores aggregate votes for blocks newer than the attestation slot.",
+		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations and ignores aggregate votes for blocks newer than the attestation slot.",
+	}
+	CaplinAcceptAttesterSlashingsFlag = cli.BoolFlag{
+		Name:  "caplin.accept-attester-slashings",
+		Usage: "Accept attester slashings from ATTESTER_SLASHINGS_DISABLED_EPOCH on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1096,12 +1107,12 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "sets whether backfilling is enabled for caplin; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not fetch dropped history: backfill stops at FrozenBlobs and SyncSnapshots is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable",
+		Usage: "sets whether backfilling is enabled for caplin; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also enables ArchiveBlocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not fetch dropped history: backfill stops at FrozenBlobs and SyncSnapshots is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable",
+		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1653,7 +1664,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}
@@ -1686,7 +1701,8 @@ func setDataDirCobra(f *pflag.FlagSet, cfg *nodecfg.Config) {
 	}
 }
 
-func setGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
+// SetGPO applies the --gpo.* flags to cfg.
+func SetGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
 	if ctx.IsSet(GpoBlocksFlag.Name) {
 		cfg.Blocks = ctx.Int(GpoBlocksFlag.Name)
 	}
@@ -1749,6 +1765,9 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	cfg.CommitEvery = common.RandomizeDuration(ctx.Duration(TxPoolCommitEveryFlag.Name))
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
+	}
+	if ctx.IsSet(TxPoolNewPeerAnnouncementsFlag.Name) {
+		cfg.NewPeerAnnouncementsLimit = ctx.Uint64(TxPoolNewPeerAnnouncementsFlag.Name)
 	}
 	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg
@@ -1901,6 +1920,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 
 func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	cfg.CaplinConfig.EnableFastConfirmation = ctx.Bool(EnableFastConfirmationFlag.Name)
+	cfg.CaplinConfig.AcceptAttesterSlashings = ctx.Bool(CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.CaplinConfig.EnableEngineAPI = ctx.Bool(CaplinUseEngineApiFlag.Name)
 	cfg.CaplinConfig.DisableIPBlockLimits = ctx.Bool(CaplinIPBlockLimitsDisableFlag.Name)
 	trustedCIDRs := ctx.StringSlice(CaplinIPBlockLimitsTrustedCIDRsFlag.Name)
@@ -1911,13 +1931,19 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		blobsFromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
 		archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-		cfg.CaplinConfig.ArchiveBlocks = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) || archiveBlobs
-		cfg.CaplinConfig.ArchiveBlobs = archiveBlobs
-		cfg.CaplinConfig.BlobsArchiveFromSlot = blobsFromSlot
+		archiveFromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
+		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
+		if archiveFromSlot > maxStart {
+			Fatalf("Option --%s must be at most %d to fit a full blob segment", CaplinArchiveBlobsFromSlotFlag.Name, maxStart)
+		}
+		archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
+		cfg.CaplinConfig.Retention = clparams.CaplinRetention{
+			Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
+			States:   archiveStates,
+			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: archiveFromSlot},
+		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
-		cfg.CaplinConfig.ArchiveStates = ctx.Bool(CaplinArchiveStatesFlag.Name)
 	} else {
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
 			log.Warn("Caplin's block backfilling is disabled when engine API is enabled")
@@ -1943,9 +1969,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 	cfg.CaplinConfig.BlobsBackfillEndpointWorkers = ctx.Int(CaplinBlobsBackfillEndpointWorkersFlag.Name)
 	cfg.CaplinConfig.SnapshotGenerationEnabled = ctx.Bool(CaplinEnableSnapshotGeneration.Name)
-	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.BlobsArchiveFromSlot > 0 {
-		Fatalf("Option %s cannot be combined with %s: blob snapshots are built contiguously from Deneb", CaplinArchiveBlobsFromSlotFlag.Name, CaplinEnableSnapshotGeneration.Name)
-	}
 	cfg.CaplinConfig.DisabledCheckpointSync = ctx.Bool(CaplinDisableCheckpointSyncFlag.Name)
 	cfg.CaplinConfig.ResumeMaxStalenessEpochs = ctx.Uint64(CaplinResumeMaxStalenessEpochsFlag.Name)
 	cfg.CaplinConfig.ColumnKeepSlots = ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
@@ -2187,7 +2210,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	nodeConfig.Http.Snap = cfg.Snapshot
 
 	setEtherbase(ctx, cfg)
-	setGPO(ctx, &cfg.GPO)
+	SetGPO(ctx, &cfg.GPO)
 
 	setTxPool(ctx, nodeConfig.Dirs.TxPool, cfg)
 	setShutter(ctx, chain, nodeConfig, cfg)

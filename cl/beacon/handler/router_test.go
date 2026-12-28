@@ -17,7 +17,11 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -26,7 +30,84 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 )
+
+func TestBeaconRouterDefaultBodyLimit(t *testing.T) {
+	const (
+		defaultLimit = 32 << 20
+		bodySize     = defaultLimit + 1
+	)
+
+	for _, tc := range []struct {
+		name           string
+		endpointLimit  int64
+		outerLimit     int64
+		wantBytes      int64
+		wantLimitError bool
+	}{
+		{name: "default", wantBytes: defaultLimit, wantLimitError: true},
+		{name: "larger endpoint limit", endpointLimit: bodySize, wantBytes: bodySize},
+		{name: "outer server limit", endpointLimit: bodySize, outerLimit: 4, wantBytes: 4, wantLimitError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &ApiHandler{routerCfg: &beacon_router_configuration.RouterConfiguration{}}
+			handler.o.Do(handler.init)
+			var n int64
+			var readErr error
+			handler.mux.Post("/read", func(w http.ResponseWriter, r *http.Request) {
+				src := r.Body
+				if tc.endpointLimit > 0 {
+					src = limitedRequestBody(w, r, tc.endpointLimit)
+				}
+				n, readErr = io.Copy(io.Discard, src)
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/read", io.LimitReader(publishingPadding{}, bodySize))
+			if tc.outerLimit > 0 {
+				req.Body = http.MaxBytesReader(nil, req.Body, tc.outerLimit)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			require.Equal(t, tc.wantBytes, n)
+			if !tc.wantLimitError {
+				require.NoError(t, readErr)
+				return
+			}
+			var tooLarge *http.MaxBytesError
+			require.ErrorAs(t, readErr, &tooLarge)
+			require.Equal(t, tc.wantBytes, tooLarge.Limit)
+		})
+	}
+}
+
+func TestBeaconRouterHonorsLargerEndpointLimits(t *testing.T) {
+	handler := &ApiHandler{
+		routerCfg:      &beacon_router_configuration.RouterConfiguration{Beacon: true},
+		beaconChainCfg: &clparams.MainnetBeaconConfig,
+	}
+	post := func(path string, version clparams.StateVersion, value []byte) *httptest.ResponseRecorder {
+		body := io.MultiReader(bytes.NewReader(value), io.LimitReader(publishingPadding{}, defaultRequestBodyLimit))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Eth-Consensus-Version", version.String())
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		return resp
+	}
+
+	t.Run("pool attestations", func(t *testing.T) {
+		resp := post("/eth/v2/beacon/pool/attestations", clparams.ElectraVersion, []byte("[]"))
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	})
+	t.Run("block publishing", func(t *testing.T) {
+		block, err := json.Marshal(cltypes.NewDenebSignedBeaconBlock(handler.beaconChainCfg, clparams.FuluVersion))
+		require.NoError(t, err)
+		resp := post("/eth/v2/beacon/blocks", clparams.FuluVersion, block)
+		// The handler reports the missing integration service only after the full body passes the size and decoding checks.
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), "block integration service unavailable")
+	})
+}
 
 func TestBuilderRoutes(t *testing.T) {
 	routes := []struct {

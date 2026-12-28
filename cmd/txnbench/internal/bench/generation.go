@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -32,8 +33,13 @@ func GenerateBenchData(ctx context.Context, c *rpcclient.Client) (BenchData, err
 	for _, t := range targets {
 		num, hashes, err := findBlockWithTxs(ctx, c, t)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if !errors.Is(err, ctxErr) {
+					err = fmt.Errorf("%w: %w", ctxErr, err)
+				}
+				return BenchData{}, err
+			}
 			continue
-			// return BenchData{}, err
 		}
 
 		take := min(len(hashes), 100)

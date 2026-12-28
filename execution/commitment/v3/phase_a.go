@@ -180,7 +180,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 				}
 			}
 			return g.ensurePath(ctx, root, task.entries[i].path)
-		}, nil, nil)
+		}, nil)
 		if err != nil {
 			return [32]byte{}, nil, err
 		}

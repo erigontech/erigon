@@ -152,6 +152,7 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 }
 
 func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, hash common.Hash, tracer *tracers.Tracer) (*evmtypes.ExecutionResult, error) {
+	view := currentTxView(tx)
 	txn, block, _, _, txIndex, err := api.getTransactionByHash(ctx, tx, hash)
 	if err != nil {
 		return nil, err
@@ -169,7 +170,7 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	engine := api.engine()
 
-	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
+	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +180,9 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 
 	msg, txCtx, err := transactions.ComputeTxContext(ts, rules, signer, block, int(txIndex))
 	if err != nil {
+		return nil, err
+	}
+	if err := api.requireCanonicalInView(ctx, tx, view, block.NumberU64(), block.Hash()); err != nil {
 		return nil, err
 	}
 
@@ -372,7 +376,7 @@ func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts t
 
 // getBlock resolves and reads on the view tx exposes; the caller selects it
 // once and uses the same one for everything it derives from the block.
-func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx) (*types.Block, error) {
+func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx, txnHashes bool) (*types.Block, error) {
 	if number == rpc.PendingBlockNumber {
 		return api.pendingBlock(), nil
 	}
@@ -387,7 +391,7 @@ func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumbe
 	if err := api.checkBlockReceiptsAvailable(ctx, tx, n); err != nil {
 		return nil, err
 	}
-	return api.blockWithSenders(ctx, tx, hash, n)
+	return api.readBlock(ctx, tx, hash, n, txnHashes)
 }
 
 func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rpc.BlockNumber, pageNumber uint8, pageSize uint8) (map[string]any, error) {
@@ -397,7 +401,7 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 	}
 	defer tx.Rollback()
 
-	b, err := api.getBlock(ctx, number, tx)
+	b, err := api.getBlock(ctx, number, tx, true)
 	if err != nil {
 		return nil, err
 	}

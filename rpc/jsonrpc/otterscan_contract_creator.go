@@ -64,7 +64,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 		if err != nil {
 			return nil, err
 		}
-		if _, delegated := types.ParseDelegation(code); delegated {
+		if _, delegated := types.ParseDelegationForExecution(code, true); delegated {
 			return nil, nil
 		}
 	}

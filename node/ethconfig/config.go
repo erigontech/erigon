@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
@@ -100,7 +101,7 @@ var Defaults = Config{
 	NetworkID:   1,
 	Prune:       prune.DefaultMode,
 	TxPool:      txpoolcfg.DefaultConfig,
-	RPCGasCap:   50000000,
+	RPCGasCap:   rpccfg.DefaultGasCap,
 	GPO:         FullNodeGPO,
 	RPCTxFeeCap: 1, // 1 ether
 	Snapshot: BlocksFreezing{

@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -53,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -60,6 +60,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -73,9 +74,6 @@ const (
 
 	// maxSimulateTotalCalls is the maximum total number of calls allowed across all simulated blocks in a single request.
 	maxSimulateTotalCalls = 10000
-
-	// timestampIncrement is the default increment between block timestamps.
-	timestampIncrement = 12
 )
 
 // SimulationRequest represents the parameters for an eth_simulateV1 request.
@@ -122,6 +120,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			var account ethapi.Account
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
+			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
 			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
@@ -202,17 +203,18 @@ type SimulatedBlockResult = *ethapi.RPCBlock
 type SimulationResult = ethapi.RPCBlocks
 
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
-func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (_ SimulationResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
 	}
-	// Default to the latest block if no block parameter is given.
-	if blockParameter.BlockHash == nil && blockParameter.BlockNumber == nil {
-		latestBlock := rpc.LatestBlockNumber
-		blockParameter.BlockNumber = &latestBlock
+	// The block parameter is optional: omitted or null, it is latest.
+	blockParameter := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	if blockNrOrHash != nil && (blockNrOrHash.BlockHash != nil || blockNrOrHash.BlockNumber != nil) {
+		blockParameter = *blockNrOrHash
 	}
 	if err := rejectPendingState(blockParameter); err != nil {
 		return nil, err
@@ -255,7 +257,26 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
-	sim := newSimulator(&req, header, chainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	engine := api.engine()
+	if e, ok := engine.(interface {
+		ForSimulation(history aura.ChainHistory) protocolrules.Engine
+	}); ok {
+		engine = e.ForSimulation(aura.ChainHistory{
+			Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+				crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
+				if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
+					return nil, err
+				}
+				return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+			},
+			SystemCall: func(number uint64) protocolrules.SystemCall {
+				return func(contract accounts.Address, data []byte) ([]byte, error) {
+					return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
+				}
+			},
+		})
+	}
+	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err
@@ -274,6 +295,11 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	// SimulateV1 owns this SharedDomains on a single goroutine.
 	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
 	sharedDomains.SetDeferCommitmentUpdates(false)
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
+			return nil, err
+		}
+	}
 
 	// Iterate over each given SimulatedBlock
 	parent := sim.base
@@ -285,7 +311,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		simulatedBlockResults = append(simulatedBlockResults, blockResult)
-		headers[index] = current.Header()
+		// The sealed copy caches its hash for the engine's lookups by hash in the later blocks.
+		headers[index] = current.WithSeal(current.HeaderNoCopy()).HeaderNoCopy()
 		parent = current.Header()
 	}
 
@@ -387,6 +414,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
 	prevTimestamp := s.base.Time
+	timestampIncrement := s.chainConfig.SecondsPerSlot()
 	for _, block := range blocks {
 		if block.BlockOverrides == nil {
 			block.BlockOverrides = &ethapi.BlockOverrides{}
@@ -412,7 +440,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t, err := nextTimestamp(prevTimestamp)
+				t, err := nextTimestamp(prevTimestamp, timestampIncrement)
 				if err != nil {
 					return nil, err
 				}
@@ -431,7 +459,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
 			var err error
-			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+			if timestamp, err = nextTimestamp(prevTimestamp, timestampIncrement); err != nil {
 				return nil, err
 			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
@@ -447,8 +475,8 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	return sanitizedBlocks, nil
 }
 
-func nextTimestamp(prev uint64) (uint64, error) {
-	t, overflow := math.SafeAdd(prev, timestampIncrement)
+func nextTimestamp(prev, increment uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, increment)
 	if overflow {
 		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
 	}
@@ -603,51 +631,6 @@ type (
 	keysByAccount map[accounts.Address]storageKeys
 )
 
-// writtenSlot returns the simulation's write of storage key k, empty if there is none: once a removal swept an
-// account's storage, only these writes hold values.
-func writtenSlot(sd *execctx.SharedDomains, k []byte) []byte {
-	enc, _, _ := sd.GetMemBatch().GetLatest(kv.StorageDomain, k)
-	if enc == nil {
-		return []byte{}
-	}
-	return enc
-}
-
-// isSwept reports whether storage key k belongs to an account whose storage a removal swept.
-func isSwept(swept map[accounts.Address]struct{}, k []byte) bool {
-	if len(swept) == 0 {
-		return false
-	}
-	_, ok := swept[accounts.InternAddress(common.BytesToAddress(k[:length.Addr]))]
-	return ok
-}
-
-// sweptStorageReader reads the storage of an account whose storage a removal swept from the simulation's writes only.
-type sweptStorageReader struct {
-	state.StateReader
-	swept map[accounts.Address]struct{}
-	sd    *execctx.SharedDomains
-}
-
-func (r sweptStorageReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	if _, swept := r.swept[address]; !swept {
-		return r.StateReader.ReadAccountStorage(address, key)
-	}
-	enc := writtenSlot(r.sd, dbutils.GenerateStoragePlainKey(address.Value(), key.Value()))
-	var v uint256.Int
-	v.SetBytes(enc)
-	return v, len(enc) > 0, nil
-}
-
-func (r sweptStorageReader) ReadAccountCodeSegmentTo(address accounts.Address, from uint64, dst []byte) (bool, error) {
-	if segmentReader, ok := r.StateReader.(interface {
-		ReadAccountCodeSegmentTo(accounts.Address, uint64, []byte) (bool, error)
-	}); ok {
-		return segmentReader.ReadAccountCodeSegmentTo(address, from, dst)
-	}
-	return false, nil
-}
-
 var _ state.StateWriter = (*diffTrackingWriter)(nil)
 
 func newDiffTrackingWriter(tx kv.TemporalPutDel, txNum uint64, touchedKeys keysByAccount) *diffTrackingWriter {
@@ -714,7 +697,7 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 }
 
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
-const maxSimReplacedSlots = 100_000
+var maxSimReplacedSlots = 100_000
 
 func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
 	for addr, account := range *stateOverrides {
@@ -728,24 +711,14 @@ func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides
 			replaced[string(key)] = struct{}{}
 			return len(replaced) <= budget
 		}
-		_, swept := s.sweptStorage[addr]
-		if swept && dropsStorageSubtrees(sd) {
-			// The head slots are already hidden; the removal deletes only the slots written since that hold a value.
-			for _, loc := range s.touchedKeys[addr] {
-				if k := dbutils.GenerateStoragePlainKey(addrValue, loc.Value()); len(writtenSlot(sd, k)) > 0 && !add(k) {
-					break
-				}
-			}
-		} else {
-			if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
-				return add(k), ctx.Err()
-			}); err != nil {
+		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
+			return add(k), ctx.Err()
+		}); err != nil {
+			return err
+		}
+		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
+			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
 				return err
-			}
-			if !latest && !swept && len(replaced) <= budget {
-				if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
-					return err
-				}
 			}
 		}
 		if len(replaced) > budget {
@@ -841,7 +814,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateReader = sweptStorageReader{StateReader: stateReader, swept: s.sweptStorage, sd: sharedDomains}
 	// Create a custom block context and apply any custom block overrides
 	blockCtx, err := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
@@ -913,13 +885,20 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, callHeader *types.Header, constCall bool) ([]byte, error) {
-		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
-		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, callCtx, constCall, vmConfig)
+	// System calls run in the block context of the calls, with its overrides and blob base fee. A call for another block's
+	// header runs in that block's context, as on import.
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, h *types.Header, constCall bool) ([]byte, error) {
+		if h == nil {
+			return nil, protocolrules.ErrUnknownAncestor
+		}
+		if h.Number != header.Number {
+			return protocol.SysCallContract(contract, data, s.chainConfig, ts, h, engine, constCall, vmConfig, blockCtx.GetHash)
+		}
+		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
-		parent: parent,
+		Reader:  consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		headers: ancestors,
 	}
 	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
 	if s.traceTransfers {
@@ -987,7 +966,11 @@ func (s *simulator) simulateBlock(
 		return systemCallCustom(contract, data, endState, header, false)
 	}
 	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
-		receiptList, withdrawals, nil, systemCall, nil, s.logger)
+		receiptList, withdrawals, chainReader, systemCall, nil, s.logger)
+	// The flag stays set for the block, so this also covers a miss in Initialize.
+	if err == nil && chainReader.missing {
+		err = protocolrules.ErrUnknownAncestor
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1105,7 +1088,7 @@ func (s *simulator) computeSimulatedStateRoot(
 			// - commitmentAsOfTxNum = firstMinTxNum+1: trie branches from the base-parent commitment.
 			// - plainStateAsOfTxNum = firstMinTxNum: clean sibling accounts from the base-parent state.
 			sharedDomains.GetCommitmentContext().SetStateReader(
-				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum, s.sweptStorage),
+				newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum),
 			)
 		}
 		stateRoot, err := sharedDomains.ComputeCommitment(ctx, tx, false, block.NumberU64(), commitTxNum, "eth_simulateV1", nil)
@@ -1175,8 +1158,10 @@ func (s *simulator) simulateCall(
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)
@@ -1251,18 +1236,45 @@ func (s *simulator) simulateCall(
 	return &callResult, txn, receipt, nil
 }
 
-// simulatedChainReader lets block initialization read the timestamp of a parent
-// built earlier in the same simulation, even when it exists only in memory.
+// simulatedChainReader lets the rules engine read the blocks built earlier in the
+// same simulation, even when they exist only in memory.
 type simulatedChainReader struct {
 	*consensuschain.Reader
-	parent *types.Header
+	headers []*types.Header
+	// missing records a header that was asked for and not found: the AuRa engine reads a missing ancestor as nothing
+	// finalized, or as an epoch without a validator set, so the block would get another root without an error.
+	missing bool
 }
 
 func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if parent := matchingParent(s.parent, hash, number); parent != nil {
-		return parent
+	for _, header := range s.headers {
+		if header := matchingParent(header, hash, number); header != nil {
+			return header
+		}
 	}
 	return s.Reader.GetHeader(hash, number)
+}
+
+func (s *simulatedChainReader) GetHeaderByNumber(number uint64) *types.Header {
+	for _, header := range s.headers {
+		if header.Number.Uint64() == number {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByNumber(number)
+	s.missing = s.missing || header == nil
+	return header
+}
+
+func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
+	for _, header := range s.headers {
+		if header.Hash() == hash {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByHash(hash)
+	s.missing = s.missing || header == nil
+	return header
 }
 
 type simulatedCanonicalReader struct {
@@ -1375,7 +1387,6 @@ type simulationStateReader struct {
 	roTx                kv.TemporalTx
 	commitmentAsOfTxNum uint64
 	plainStateAsOfTxNum uint64
-	sweptStorage        map[accounts.Address]struct{}
 }
 
 func (r *simulationStateReader) WithHistory() bool { return false }
@@ -1387,7 +1398,7 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
-	if d == kv.StorageDomain && isSwept(r.sweptStorage, plainKey) {
+	if d == kv.StorageDomain && r.sd.StorageWiped(plainKey) {
 		return nil, kv.Step(asOf / stepSize), nil
 	}
 	if d == kv.CommitmentDomain {
@@ -1401,19 +1412,19 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 }
 
 func (r *simulationStateReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
 // CloneForWorker mirrors Clone. Both callers run commitment single-threaded
 // (no concurrent warmup), so worker metering isn't needed here.
 func (r *simulationStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
-	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum, r.sweptStorage)
+	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
 func (r *simulationStateReader) BindsWorkerTx() bool { return true }
 
-func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
-	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum, sweptStorage: sweptStorage}
+func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomains, commitmentAsOfTxNum uint64, plainStateAsOfTxNum uint64) commitmentdb.StateReader {
+	return &simulationStateReader{sd: sd, roTx: roTx, commitmentAsOfTxNum: commitmentAsOfTxNum, plainStateAsOfTxNum: plainStateAsOfTxNum}
 }
 
 // simulationTransactionStateReader is a state.StateReader for the 2nd+ block of an eth_simulateV1
@@ -1425,8 +1436,8 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 // sees the correct simulated state from block N.
 //
 // Read routing:
-//   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
+//   - sharedDomains.GetLatestFromMemory(domain, key) hit: return the simulated value, empty for a slot wiped in memory.
+//   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
@@ -1459,9 +1470,6 @@ type simulationPutDel struct {
 }
 
 func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if domain == kv.StorageDomain && isSwept(p.sweptStorage, k) {
-		return writtenSlot(p.view.sd, k), nil
-	}
 	if prevVal != nil || p.latest {
 		return prevVal, nil
 	}
@@ -1500,8 +1508,8 @@ func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix removes all of an account's storage. With commitment v3 only the slots the simulation wrote need a
-// tombstone: the trie drops the storage subtree and the readers see no other slot. The legacy trie needs a tombstone
+// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
+// EnableInMemStorageWipes. The legacy trie needs a tombstone
 // for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
 func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
@@ -1510,21 +1518,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
-	if dropsStorageSubtrees(p.view.sd) {
-		wipeStorageInCommitment(p.view.sd, address)
-		addr := address.Value()
-		for _, loc := range p.touched[address] {
-			k := dbutils.GenerateStoragePlainKey(addr, loc.Value())
-			if len(writtenSlot(p.view.sd, k)) == 0 {
-				continue
-			}
-			if err := p.DomainDel(kv.StorageDomain, k, txNum, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest {
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
 		return err
 	}
 	to, _ := kv.NextSubtree(prefix)
@@ -1553,21 +1547,15 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	return nil
 }
 
-// dropsStorageSubtrees reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// inMemStorageWipesSupported reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
 // collects the updates that carry this flag.
-func dropsStorageSubtrees(sd *execctx.SharedDomains) bool {
+func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
 	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
-}
-
-// wipeStorageInCommitment makes the next commitment drop address's storage subtree.
-func wipeStorageInCommitment(sd *execctx.SharedDomains, address accounts.Address) {
-	addr := address.Value()
-	sd.GetCommitmentContext().GetUpdates().TouchPlainKey(string(addr[:]), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 }
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
-	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
+	enc, _, ok := r.sd.GetLatestFromMemory(domain, key)
 	if ok {
 		return enc, nil
 	}
@@ -1641,7 +1629,7 @@ func (r *simulationTransactionStateReader) SetTrace(_ bool, _ string) {}
 func (r *simulationTransactionStateReader) Trace() bool               { return false }
 func (r *simulationTransactionStateReader) TracePrefix() string       { return "" }
 
-func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64, sweptStorage map[accounts.Address]struct{}) commitmentdb.StateReader {
+func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64) commitmentdb.StateReader {
 	// Commitment is read from the temporary SharedDomains, account/storage/code values from the simulation's view.
 	// We use CommitmentReplayStateReader (not a plain SplitStateReader) so that Clone() only propagates the new tx to
 	// the commitment (temp DB) reader, keeping the plain state (main DB) reader pointing at the original outer-DB tx.
@@ -1650,7 +1638,7 @@ func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomain
 	return &commitmentdb.CommitmentReplayStateReader{
 		SplitStateReader: commitmentdb.NewCommitmentSplitStateReader(
 			commitmentdb.NewLatestStateReader(ttx, tsd, commitmentdb.LatestStateReaderOptions{}),
-			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum, sweptStorage),
+			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum),
 			false,
 		),
 	}
@@ -1672,7 +1660,7 @@ func (s *simulator) computeCommitmentFromStateHistory(
 	// - use a custom state reader which uses both the primary db (tx, sd) and temporary commitment db (ttx, tsd)
 	// - touch the keys registered by diffTrackingWriter during TransactionState flush
 	simBlockComputeCommitment := func(ctx context.Context, ttx kv.TemporalTx, tsd *execctx.SharedDomains) ([]byte, error) {
-		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum, s.sweptStorage))
+		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum))
 		storageFullKey := make([]byte, length.Addr+length.Hash)
 		for address, locations := range touched {
 			addrValue := address.Value()
@@ -1692,10 +1680,11 @@ func (s *simulator) computeCommitmentFromStateHistory(
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
 			}
 		}
-		if dropsStorageSubtrees(tsd) {
+		if inMemStorageWipesSupported(tsd) {
 			// The replay starts from the base block, so every storage the request removed is removed again.
 			for address := range s.sweptStorage {
-				wipeStorageInCommitment(tsd, address)
+				addr := address.Value()
+				tsd.DeleteStorageSubtree(addr[:])
 			}
 		}
 
@@ -1708,4 +1697,31 @@ func (s *simulator) computeCommitmentFromStateHistory(
 // every call, so used stays within limit; the floor at zero is only a guard.
 func gasLeft(limit, used uint64) uint64 {
 	return limit - min(used, limit)
+}
+
+// systemCallAfter runs a read-only system call on the state after the canonical block number.
+func (api *APIImpl) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, fmt.Errorf("header not found: %d", number)
+	}
+	txNum, err := api._txNumReader.Min(ctx, tx, number+1)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, tx, number, txNum, api._txNumReader)
+	if err != nil {
+		return nil, err
+	}
+	getHash := func(n uint64) (common.Hash, error) {
+		hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		if err == nil && !ok {
+			err = fmt.Errorf("canonical hash of block %d: %w", n, protocolrules.ErrUnknownAncestor)
+		}
+		return hash, err
+	}
+	return protocol.SysCallContract(contract, data, chainConfig, state.New(reader), header, api.engine(), true, vm.Config{}, getHash)
 }

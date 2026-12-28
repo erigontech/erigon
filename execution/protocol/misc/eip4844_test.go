@@ -20,6 +20,7 @@
 package misc
 
 import (
+	"cmp"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -128,12 +129,7 @@ func TestCalcExcessBlobGasWithOverflowingBlobBaseFee(t *testing.T) {
 	require.Equal(t, excess+used-target, CalcExcessBlobGas(config, parent, headerTime))
 }
 
-func TestValidateBlobHashesNilActualMatchesEmptyExpected(t *testing.T) {
-	require.NoError(t, ValidateBlobHashes(1, []common.Hash{}, nil))
-	require.ErrorIs(t, ValidateBlobHashes(1, nil, nil), ErrNilBlobHashes)
-}
-
-func TestValidateBlobHashesMatchesValidateBlobs(t *testing.T) {
+func TestValidateBlobHashesMatchesTransactions(t *testing.T) {
 	h1 := common.Hash{0x01, 1}
 	h2 := common.Hash{0x01, 2}
 	h3 := common.Hash{0x01, 3}
@@ -174,8 +170,10 @@ func TestValidateBlobHashesMatchesValidateBlobs(t *testing.T) {
 			}
 
 			got := ValidateBlobHashes(tc.maxBlobs, tc.expected, tc.actual)
-			fromTxs := ValidateBlobs(tc.maxBlobs, tc.expected, txs)
-			require.Equal(t, fromTxs, got)
+			if tc.expected != nil {
+				hashErr, blockErr := validateBlobs(tc.maxBlobs, nil, tc.expected, txs)
+				require.Equal(t, cmp.Or(hashErr, blockErr), got)
+			}
 			if tc.want == nil {
 				require.NoError(t, got)
 				return

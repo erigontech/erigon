@@ -176,12 +176,14 @@ func TestJournalRevert_TransientStorage(t *testing.T) {
 	key := TransientKey(*uint256.NewInt(1))
 	ts := revertIBS(&emptyReader{})
 
+	ts.SetTransientState(addr, &key, uint256.NewInt(1))
 	snap := ts.PushSnapshot()
 	ts.SetTransientState(addr, &key, uint256.NewInt(99))
-	require.Equal(t, *uint256.NewInt(99), ts.GetTransientState(addr, key), "SetTransientState set the slot")
+	require.Equal(t, *uint256.NewInt(99), ts.GetTransientState(addr, &key), "SetTransientState set the slot")
+	require.Equal(t, kindTransientStorage, ts.journal.entries[len(ts.journal.entries)-1].kind)
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key), "revert clears the transient slot")
+	require.Equal(t, *uint256.NewInt(1), ts.GetTransientState(addr, &key), "revert restores the transient slot")
 }
 
 func TestJournalRevert_Selfdestruct(t *testing.T) {
@@ -244,10 +246,10 @@ func TestJournalRevert_FrameTransient(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	ts.ResetFrameTransientStorage()
-	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key), "frame reset cleared transient storage")
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, &key), "frame reset cleared transient storage")
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, key), "revert restores transient storage after a frame reset")
+	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, &key), "revert restores transient storage after a frame reset")
 }
 
 // A storage charge records the frame that owns the refund. Reverting the owner
@@ -405,19 +407,108 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 	require.Equal(t, uint64(7), nonce, "revert restores the pre-write nonce")
 }
 
+func TestJournalRevert_DeferredCredit(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x55})
+	ts := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	inner := ts.PushSnapshot()
+	got, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), got)
+	require.Nil(t, ts.DeferredCredits())
+	ts.RevertToSnapshot(inner, nil)
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	ts.RevertToSnapshot(snap, nil)
+	require.Nil(t, ts.DeferredCredits())
+	got, err = ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(100), got)
+}
+
+func TestDeferredCredit_RepeatedCreditsAddUp(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x58})
+	ts := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(12), ts.DeferredCredits()[addr])
+	ts.RevertToSnapshot(snap, nil)
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+	got, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(110), got)
+}
+
+func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x57})
+	for _, tc := range []struct {
+		name    string
+		change  func(ts *TransactionState) error
+		balance uint64
+	}{
+		{"SetBalance", func(ts *TransactionState) error {
+			return ts.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
+		}, 50},
+		{"SetNonce", func(ts *TransactionState) error {
+			return ts.SetNonce(addr, 2, tracing.NonceChangeUnspecified)
+		}, 107},
+		{"SetCode", func(ts *TransactionState) error {
+			return ts.SetCode(addr, []byte{0x01}, tracing.CodeChangeUnspecified)
+		}, 107},
+		{"CreateAccount", func(ts *TransactionState) error {
+			return ts.CreateAccount(addr, true)
+		}, 107},
+		{"Selfdestruct", func(ts *TransactionState) error {
+			_, err := ts.Selfdestruct(addr, false)
+			return err
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+			ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+			require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+			snap := ts.PushSnapshot()
+
+			require.NoError(t, tc.change(ts))
+			require.Nil(t, ts.DeferredCredits(), "the change must turn the credit into a balance write")
+			if tc.name != "Selfdestruct" {
+				got, err := ts.GetBalance(addr)
+				require.NoError(t, err)
+				require.Equal(t, *uint256.NewInt(tc.balance), got)
+			}
+
+			ts.RevertToSnapshot(snap, nil)
+			require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr], "revert restores the pending credit")
+			require.False(t, ts.hasWrite(addr, BalancePath, accounts.NilKey), "revert leaves no balance write")
+		})
+	}
+}
+
 // journalKindRevertCoverage maps every journal entry kind to the test that pins its
 // revert behaviour (or the reason it needs none). TestJournalRevertCoverageComplete
 // asserts the map covers every kind in [0, kindEnd) so a newly added kind cannot land
 // without a revert test.
 var journalKindRevertCoverage = map[entryKind]string{
 	kindBalance:              "TestJournalRevert_Balance",
+	kindDeferredCredit:       "TestJournalRevert_DeferredCredit",
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",
+	kindPendingDelegation:    "TestPendingDelegationRevertsAndResets",
 	kindRefund:               "TestJournalRevert_Refund",
 	kindAccessListAddAccount: "TestJournalRevert_AccessListAccount",
 	kindAccessListAddSlot:    "TestJournalRevert_AccessListSlot",
 	kindTransientStorage:     "TestJournalRevert_TransientStorage",
+	kindTransientSlotsAdded:  "TestJournalRevert_TransientSlotsAdded",
 	kindSelfdestruct:         "TestJournalRevert_Selfdestruct (+ selfdestruct_revert_versioned_test)",
 	kindCreateObject:         "TestNoMaterialize_CreateRevertDropsCells",
 	kindResetObject:          "TestNoMaterialize_RecreateRevertRestoresPrior",
@@ -436,4 +527,146 @@ func TestJournalRevertCoverageComplete(t *testing.T) {
 		}
 	}
 	require.Len(t, journalKindRevertCoverage, int(kindEnd), "coverage map has an entry for a kind that no longer exists")
+}
+
+func TestJournalDeferredCreditKeepsWarmReads(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x56})
+	ts := revertIBS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.True(t, ts.warmReadable(addr))
+	ts.RevertToSnapshot(snap, nil)
+	require.True(t, ts.warmReadable(addr))
+	require.Empty(t, ts.DeferredCredits())
+}
+
+func TestJournalRevert_TransientSlotsAdded(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0a})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	ts := revertIBS(&emptyReader{})
+
+	ts.SetTransientState(addr, key(0), uint256.NewInt(10))
+	outer := ts.PushSnapshot()
+	entries := len(ts.journal.entries)
+	for i := uint64(1); i <= 100; i++ {
+		ts.SetTransientState(addr, key(i), uint256.NewInt(i))
+	}
+	require.Equal(t, entries+1, len(ts.journal.entries), "new slots of one snapshot share one journal entry")
+
+	inner := ts.PushSnapshot()
+	ts.SetTransientState(addr, key(101), uint256.NewInt(101))
+	ts.SetTransientState(addr, key(1), uint256.NewInt(7))
+	ts.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(101)), "inner revert clears a slot added after it")
+	require.Equal(t, *uint256.NewInt(1), ts.GetTransientState(addr, key(1)), "inner revert restores an older slot")
+
+	entries = len(ts.journal.entries)
+	mid := ts.PushSnapshot()
+	ts.SetTransientState(addr, key(101), uint256.NewInt(5))
+	require.Equal(t, entries+1, len(ts.journal.entries), "a slot set again after the revert that cleared it is journalled")
+	ts.RevertToSnapshot(mid, nil)
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(101)), "revert clears the slot set again")
+
+	ts.SetTransientState(addr, key(102), uint256.NewInt(102))
+	ts.RevertToSnapshot(outer, nil)
+	for i := uint64(1); i <= 102; i++ {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "outer revert clears slot %d", i)
+	}
+	require.Equal(t, *uint256.NewInt(10), ts.GetTransientState(addr, key(0)), "outer revert keeps a slot set before it")
+}
+
+func transientSlotsAddedEntries(ts *TransactionState) (entries, cleared int) {
+	for _, e := range ts.journal.entries {
+		if e.kind == kindTransientSlotsAdded {
+			entries++
+			cleared += int(e.value.Uint64()) - int(e.aux)
+		}
+	}
+	return entries, cleared
+}
+
+func TestTransientSlotsAddedInSiblingCallsClearEachSlotOnce(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0b})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	ts := revertIBS(&emptyReader{})
+
+	outer := ts.PushSnapshot()
+	const n = 100
+	for i := range uint64(n) {
+		call := ts.PushSnapshot()
+		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
+		ts.PopSnapshot(call)
+	}
+	cleared := uint64(0)
+	for _, e := range ts.journal.entries {
+		if e.kind != kindTransientSlotsAdded {
+			continue
+		}
+		require.Equal(t, cleared, e.aux, "each entry starts where the previous one ends")
+		require.NoError(t, e.revert(ts))
+		cleared = e.value.Uint64()
+		for i := range uint64(n) {
+			want := *uint256.NewInt(1)
+			if i < cleared {
+				want = uint256.Int{}
+			}
+			require.Equal(t, want, ts.GetTransientState(addr, key(i)), "slot %d after clearing up to %d", i, cleared)
+		}
+	}
+	require.Equal(t, uint64(n), cleared, "an enclosing revert clears each added slot once")
+
+	ts.RevertToSnapshot(outer, nil)
+	for i := range uint64(n) {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "slot %d", i)
+	}
+}
+
+func TestTransientSlotsAddedAfterFinishedCallsShareOneEntry(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0c})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	ts := revertIBS(&emptyReader{})
+
+	outer := ts.PushSnapshot()
+	const n = 100
+	for i := range uint64(n) {
+		ts.PopSnapshot(ts.PushSnapshot())
+		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
+	}
+	entries, cleared := transientSlotsAddedEntries(ts)
+	require.Equal(t, 1, entries, "a finished call cannot be reverted alone, so it does not split the entry")
+	require.Equal(t, n, cleared)
+
+	ts.RevertToSnapshot(outer, nil)
+	for i := range uint64(n) {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "slot %d", i)
+	}
+}
+
+func TestTransientSlotsAddedBetweenStorageRewritesShareOneEntry(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0d})
+	slot := accounts.InternKey([32]byte{0x01})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	acc := accounts.NewAccount()
+	acc.Nonce, acc.Incarnation = 1, 1
+	ts := revertIBS(&storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{}})
+
+	outer := ts.PushSnapshot()
+	const n = 100
+	for i := range uint64(n) {
+		require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(i + 1)))
+		ts.SetTransientState(addr, key(i), uint256.NewInt(1))
+	}
+	entries, cleared := transientSlotsAddedEntries(ts)
+	require.Equal(t, 1, entries, "a storage rewrite does not split the entry")
+	require.Equal(t, n, cleared)
+
+	ts.RevertToSnapshot(outer, nil)
+	for i := range uint64(n) {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "slot %d", i)
+	}
 }

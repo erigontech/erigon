@@ -41,9 +41,11 @@ import (
 // LimitedReader also records how many bytes the handler actually consumes.
 type publishingPadding struct{}
 
+var paddingSpaces = bytes.Repeat([]byte{' '}, 64<<10)
+
 func (publishingPadding) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = ' '
+	for n := 0; n < len(p); {
+		n += copy(p[n:], paddingSpaces)
 	}
 	return len(p), nil
 }

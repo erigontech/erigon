@@ -176,6 +176,7 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
 	tv.Incarnation++
+	tv.NoDeferredCredits = be.noDeferredCredits[tv.Index].Load()
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
 			be.blockNum, tv.Index, len(be.tasks)+8))
@@ -300,6 +301,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		if result.Err == nil {
+			return pt.rerunAfter(-1)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -313,17 +317,22 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
+	committed := be.frontier()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
 		return pt.rerunStale(blocker, scanned)
 	}
-	return pt.settle(p, result, target)
+	return pt.settle(p, result, target, committed)
 }
 
-func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
+// settle publishes a validated result, or on a non-BAL block first re-validates it once its read target
+// commits. committed is the frontier before the validation: a target already at or below it was final
+// during that scan, so there is no commit to wait for. The exec loop validates the result again in
+// runDepOrderValidation.
+func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target, committed int) bool {
 	pt.result = result
-	if !pt.be.blockState.HasBAL {
+	if !pt.be.blockState.HasBAL && target > committed {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)

@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -81,6 +82,15 @@ func (r *fillReport) add(slots *[]uint64, slot uint64) {
 	*slots = append(*slots, slot)
 }
 
+func validateBlobEndpoints(endpoints []string) error {
+	for i, endpoint := range endpoints {
+		if !blobfetch.ValidEndpoint(endpoint) {
+			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
+		}
+	}
+	return nil
+}
+
 func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(b.Chain)
 	if err != nil {
@@ -93,17 +103,15 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	if len(b.Endpoints) == 0 && !b.DryRun {
 		return errors.New("--endpoint is required unless --dry-run is set")
 	}
-	for i, endpoint := range b.Endpoints {
-		if !blobfetch.ValidEndpoint(endpoint) {
-			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
-		}
+	if err := validateBlobEndpoints(b.Endpoints); err != nil {
+		return err
 	}
 
 	// Open, not New: New creates the datadir's directories, and a dry run writes nothing.
 	dirs := datadir.Open(b.Datadir)
-	unlock, err := dirs.TryFlock()
+	unlock, err := tryLockDatadir(dirs)
 	if err != nil {
-		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
+		return err
 	}
 	defer unlock()
 
@@ -126,12 +134,18 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 		return err
 	}
 	defer csn.Close()
-	return b.fill(ctx, db, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig), blobStore, csn.FrozenBlobs())
+	view := csn.View()
+	defer view.Close()
+	return b.fill(ctx, db, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig), blobStore, view.BlobSidecars())
+}
+
+func caplinDB(path string) mdbx.MdbxOpts {
+	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg })
 }
 
 func openCaplinDB(ctx context.Context, path string, readonly bool) (kv.RwDB, error) {
-	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).Readonly(readonly).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Open(ctx)
+	return caplinDB(path).Readonly(readonly).Open(ctx)
 }
 
 // openBlobStore opens the blob store for writing, or read-only for a dry run, where a missing
@@ -160,25 +174,28 @@ func (emptyBlobStore) ReadBlobSidecars(context.Context, uint64, common.Hash) ([]
 	return nil, false, nil
 }
 
-func (b *BlobArchiveStoreFill) fill(ctx context.Context, db kv.RoDB, blocks freezeblocks.BeaconSnapshotReader, store blob_storage.BlobStorage, frozenBlobs uint64) error {
-	// The API serves slots below the frontier from blob segments, so a store write there would
-	// never be read.
-	if b.FromSlot < frozenBlobs {
-		return fmt.Errorf("slots below %d are served from blob segments, which this command does not repair; use --from-slot=%d or later", frozenBlobs, frozenBlobs)
+func (b *BlobArchiveStoreFill) fill(ctx context.Context, db kv.RoDB, blocks freezeblocks.BeaconSnapshotReader, store blob_storage.BlobStorage, segments []*snapshotsync.VisibleSegment) error {
+	ranges := hotBlobRanges(segments, b.FromSlot, b.ToSlot)
+	if len(ranges) == 0 {
+		return errors.New("all requested slots are covered by blob segments, which this command does not repair")
 	}
 	if err := db.View(ctx, func(tx kv.Tx) error { return checkRangeIndexed(ctx, tx, b.FromSlot, b.ToSlot) }); err != nil {
 		return err
 	}
 	recorder := &writeErrRecorder{BlobStorage: store}
 	report := &fillReport{}
-	b.windows = make([]endpointWindow, len(b.Endpoints))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(fillWorkers)
 	go logFillProgress(gctx, b.FromSlot, b.ToSlot, report)
-	for slot := b.FromSlot; gctx.Err() == nil; slot++ {
-		g.Go(func() error { return b.fillSlot(gctx, db, blocks, recorder, slot, report) })
-		if slot == b.ToSlot {
-			break
+	for _, slots := range ranges {
+		b.windows = make([]endpointWindow, len(b.Endpoints))
+		part := *b
+		part.FromSlot, part.ToSlot = slots.first, slots.last
+		for slot := slots.first; gctx.Err() == nil; slot++ {
+			g.Go(func() error { return part.fillSlot(gctx, db, blocks, recorder, slot, report) })
+			if slot == slots.last {
+				break
+			}
 		}
 	}
 	err := g.Wait()

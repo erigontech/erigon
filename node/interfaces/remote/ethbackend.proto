@@ -233,11 +233,14 @@ message FrameReceipt {
 message BlockRequest {
   uint64 block_height = 2;
   types.H256 block_hash = 3;
+  bool txn_hashes_only = 4; // ask Block to send the txn hashes and the block size in place of the txns and senders
 }
 
 message BlockReply {
   bytes block_rlp = 1;
   bytes senders = 2;
+  bytes txn_hashes = 3;
+  uint64 size = 4;
 }
 
 message TxnLookupRequest {
@@ -311,8 +314,8 @@ message FrameValidationReply {
   repeated FrameCreationNonce creation_nonces = 8;
   // Only meaningful when valid is false; unspecified reasons are generic rejections.
   RejectionReason rejection_reason = 9;
-  // Subset of dependencies that count toward the pool's per-proxy transaction limit.
-  repeated types.H160 proxy_dependencies = 10;
+  reserved 10;
+  reserved "proxy_dependencies";
   repeated FrameSignerDependency signers = 11;
 }
 

@@ -407,7 +407,7 @@ jobs:
           fi
 
       - name: Clean test results
-        uses: gacts/run-and-post-run@v1.5.0
+        uses: gacts/run-and-post-run@v2.0.0
         if: always()
         with:
           post: |

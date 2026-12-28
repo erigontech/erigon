@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -70,6 +71,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester/txpoolwait"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
@@ -79,6 +81,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tests/chaos_monkey"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
@@ -99,6 +102,28 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
+
+// RejectingHeaderEngine rejects the header with RejectedHash. The default error
+// is rules.ErrInvalidBlock. Set Resume to delay the rejection.
+type RejectingHeaderEngine struct {
+	rules.Engine
+	RejectedHash common.Hash
+	Err          error
+	Resume       <-chan struct{}
+}
+
+func (e *RejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() != e.RejectedHash {
+		return e.Engine.VerifyHeader(chain, header, seal)
+	}
+	if e.Resume != nil {
+		<-e.Resume
+	}
+	if e.Err != nil {
+		return e.Err
+	}
+	return rules.ErrInvalidBlock
+}
 
 type StateChangesClient interface {
 	StateChanges(ctx context.Context, in *remoteproto.StateChangeRequest, opts ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error)
@@ -453,6 +478,12 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+func WithExecutionFaults(faults chaos_monkey.Faults) Option {
+	return func(opts *options) {
+		opts.executionFaults = &faults
+	}
+}
+
 // WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
 func WithDefaultStateCacheBudget() Option {
 	return func(opts *options) {
@@ -461,6 +492,7 @@ func WithDefaultStateCacheBudget() Option {
 }
 
 type options struct {
+	executionFaults          *chaos_monkey.Faults
 	defaultStateCacheBudget  bool
 	executionPathReporter    func(ethconfig.BlockExecutionPath)
 	stepSize                 *uint64
@@ -512,6 +544,9 @@ func applyOptions(opts []Option) options {
 	}
 	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
+		if opt.genesis.Config.BogotaTime != nil {
+			AddPQRegistrationContracts(opt.genesis)
+		}
 	}
 	// engine depends on genesis
 	if opt.engine == nil {
@@ -545,6 +580,26 @@ func addAmsterdamBuilderContracts(genesis *types.Genesis) {
 		Nonce:   1,
 		Storage: map[common.Hash]common.Hash{slot: sentinel},
 	}
+}
+
+// AddPQRegistrationContracts preserves explicit genesis entries, including accounts with no code.
+func AddPQRegistrationContracts(genesis *types.Genesis) {
+	if genesis.Alloc == nil {
+		genesis.Alloc = types.GenesisAlloc{}
+	}
+	addIfMissing := func(addr common.Address, code []byte) {
+		if _, ok := genesis.Alloc[addr]; ok {
+			return
+		}
+		genesis.Alloc[addr] = types.GenesisAccount{
+			Balance: new(big.Int),
+			Code:    code,
+			Nonce:   1,
+		}
+	}
+	addIfMissing(genesis.Config.GetBuilderPQRegistrationContract().Value(), misc.BuilderPQRegistrationRequestCode)
+	addIfMissing(genesis.Config.GetValidatorPQRegistrationContract().Value(), misc.ValidatorPQRegistrationRequestCode)
+	addIfMissing(params.LeanXMSSVerifierAddress.Value(), misc.LeanXMSSVerifierCode)
 }
 
 // New creates an ExecModuleTester. When called with no options, it uses
@@ -628,6 +683,9 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	logger.SetHandler(log.LvlFilterHandler(logLvl, log.StderrHandler))
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
+	if opt.executionFaults != nil {
+		ctx = chaos_monkey.WithFaults(ctx, *opt.executionFaults)
+	}
 	var dbOpts []temporaltest.Option
 	if opt.stepSize != nil {
 		dbOpts = append(dbOpts, temporaltest.WithStepSize(*opt.stepSize))
@@ -831,7 +889,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		cfg.Sync,
 		stagedsync.DefaultStages(
 			mock.Ctx,
-			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, false, false, 0, false, pruneMode, nil, nil),
+			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, clparams.CaplinRetention{}, pruneMode, nil, nil),
 			stagedsync.StageHeadersCfg(mock.BlockReader),
 			stagedsync.StageBodiesCfg(mock.BlockReader, blockWriter),
 			stagedsync.StageSendersCfg(mock.ChainConfig, false /* badBlockHalt */, dirs.Tmp, mock.BlockReader, readAheader),

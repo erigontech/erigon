@@ -271,6 +271,10 @@ const (
 	PtcWindowEpochTable               = "PtcWindowEpoch"                 // epoch-start slot => compressed ptc window SSZ
 	// End GLOAS
 
+	// Heze
+	PQRegistrations = "PQRegistrations" // slot => kind byte (full or diff) + previous row slot (4 bytes) + zstd(ssz of both lists, or diff against the previous row)
+	// End Heze
+
 	StatesProcessingProgress = "StatesProcessingProgress"
 	StatesPruneProgress      = "StatesPruneProgress" // table name => slot
 
@@ -303,6 +307,8 @@ var (
 	MinimumPrunableStepDomainKey = []byte("MinimumPrunableStepDomainKey")
 
 	CaplinBlobsArchiveFromSlotKey = []byte("caplinBlobsArchiveFromSlot")
+
+	CaplinBlobsHistoryEndKey = []byte("caplinBlobsHistoryEnd")
 )
 
 // Vals
@@ -439,6 +445,8 @@ var ChaindataTables = []string{
 	PtcWindowTable,
 	LatestExecutionPayloadBidTable,
 	PtcWindowEpochTable,
+	// Heze
+	PQRegistrations,
 }
 
 const (

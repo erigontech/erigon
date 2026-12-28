@@ -73,28 +73,8 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 	if op != byte(vm.KECCAK256) || t.reason.Load() != nil {
 		return
 	}
-	stack := scope.StackData()
-	if len(stack) < 2 { // the operation fails with a stack underflow
-		return
-	}
-	offset, size := tracers.StackBack(stack, 0).Uint64(), tracers.StackBack(stack, 1).Uint64()
-	memory := scope.MemoryData()
-	end := offset + size
-	inMemory := end >= offset && end <= uint64(len(memory))
-	var preimage []byte
-	unpaid := 0
-	if inMemory {
-		preimage = memory[offset:end]
-	} else {
-		var copyErr error
-		if preimage, copyErr = tracers.GetMemoryCopyPadded(memory, int64(offset), int64(size)); copyErr != nil {
-			return
-		}
-		if err != nil { // a failed operation never paid for the memory growth behind its zero padding
-			unpaid = int(end) - max(int(offset), len(memory))
-		}
-	}
-	if !reserveTraceBytes(&t.recordedBytes, unpaid, t.Stop) {
+	preimage, inMemory, unpaid, ok := readKeccakPreimage(scope, err)
+	if !ok || !reserveTraceBytes(&t.recordedBytes, unpaid, t.Stop) {
 		return
 	}
 	hash := crypto.Keccak256Hash(preimage)
@@ -108,6 +88,30 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 		preimage = bytes.Clone(preimage)
 	}
 	t.preimages[hash] = preimage
+}
+
+// readKeccakPreimage reads the input of a KECCAK256 operation that has not run yet: a slice of memory, or a zero-padded
+// copy when the input ends past memory. unpaid is the size of that padding when the operation failed, as it never paid
+// for the memory growth behind it. ok is false on a stack underflow or an input that cannot be read.
+func readKeccakPreimage(scope tracing.OpContext, err error) (preimage []byte, inMemory bool, unpaid int, ok bool) {
+	stack := scope.StackData()
+	if len(stack) < 2 { // the operation fails with a stack underflow
+		return nil, false, 0, false
+	}
+	offset, size := tracers.StackBack(stack, 0).Uint64(), tracers.StackBack(stack, 1).Uint64()
+	memory := scope.MemoryData()
+	end := offset + size
+	if end >= offset && end <= uint64(len(memory)) {
+		return memory[offset:end], true, 0, true
+	}
+	preimage, copyErr := tracers.GetMemoryCopyPadded(memory, int64(offset), int64(size))
+	if copyErr != nil {
+		return nil, false, 0, false
+	}
+	if err != nil {
+		unpaid = int(end) - max(int(offset), len(memory))
+	}
+	return preimage, false, unpaid, true
 }
 
 // preimageEntrySize is the size of a preimage's entry in the result: "0x<hash>":"0x<preimage>" and a comma.

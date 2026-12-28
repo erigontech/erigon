@@ -88,25 +88,6 @@ func (mr *MockGossipMockRecorder) PublishBackground(name, data, expiry any, logC
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishBackground", reflect.TypeOf((*MockGossip)(nil).PublishBackground), varargs...)
 }
 
-// PublishBackgroundToForkDigest mocks base method.
-func (m *MockGossip) PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
-	m.ctrl.T.Helper()
-	varargs := []any{forkDigest, name, data, expiry}
-	for _, a := range logCtx {
-		varargs = append(varargs, a)
-	}
-	ret := m.ctrl.Call(m, "PublishBackgroundToForkDigest", varargs...)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// PublishBackgroundToForkDigest indicates an expected call of PublishBackgroundToForkDigest.
-func (mr *MockGossipMockRecorder) PublishBackgroundToForkDigest(forkDigest, name, data, expiry any, logCtx ...any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{forkDigest, name, data, expiry}, logCtx...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishBackgroundToForkDigest", reflect.TypeOf((*MockGossip)(nil).PublishBackgroundToForkDigest), varargs...)
-}
-
 // PublishToForkDigest mocks base method.
 func (m *MockGossip) PublishToForkDigest(ctx context.Context, forkDigest common.Bytes4, name string, data []byte) error {
 	m.ctrl.T.Helper()
@@ -119,6 +100,25 @@ func (m *MockGossip) PublishToForkDigest(ctx context.Context, forkDigest common.
 func (mr *MockGossipMockRecorder) PublishToForkDigest(ctx, forkDigest, name, data any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishToForkDigest", reflect.TypeOf((*MockGossip)(nil).PublishToForkDigest), ctx, forkDigest, name, data)
+}
+
+// RelayBackground mocks base method.
+func (m *MockGossip) RelayBackground(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
+	m.ctrl.T.Helper()
+	varargs := []any{forkDigest, name, data, expiry}
+	for _, a := range logCtx {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "RelayBackground", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RelayBackground indicates an expected call of RelayBackground.
+func (mr *MockGossipMockRecorder) RelayBackground(forkDigest, name, data, expiry any, logCtx ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{forkDigest, name, data, expiry}, logCtx...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RelayBackground", reflect.TypeOf((*MockGossip)(nil).RelayBackground), varargs...)
 }
 
 // SubscribeWithExpiry mocks base method.

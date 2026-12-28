@@ -34,11 +34,6 @@ var (
 )
 
 // Direct-mapped caches in front of the canon tables: a hit skips the canon lookup, a miss overwrites the slot.
-const (
-	addressTableSize = 256 * 1024
-	keyTableSize     = 1024 * 1024
-)
-
 var (
 	addressTable [addressTableSize]atomic.Value // Address
 	keyTable     [keyTableSize]atomic.Value     // StorageKey

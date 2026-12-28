@@ -161,6 +161,12 @@ func GetBlobGasPrice(config *chain.Config, excessBlobGas uint64, headerTime uint
 	return price, nil
 }
 
+// NextBlobGasPrice returns the blob gas price of the block after header, with the blob schedule at the header's timestamp,
+// also when a fork changes the schedule at the next block.
+func NextBlobGasPrice(config *chain.Config, header *types.Header) (uint256.Int, error) {
+	return GetBlobGasPrice(config, CalcExcessBlobGas(config, header, header.Time), header.Time)
+}
+
 func blobGasPrice(config *chain.Config, excessBlobGas, updateFraction uint64) (uint256.Int, bool) {
 	key := blobGasPriceKey{config.GetMinBlobGasPrice(), updateFraction, excessBlobGas}
 	if last := lastBlobGasPrice.Load(); last != nil && last.key == key {
@@ -188,16 +194,6 @@ func GetBlobGasUsed(numBlobs int) uint64 {
 	return uint64(numBlobs) * params.GasPerBlob
 }
 
-// ValidateBlobs checks the version and count of transaction blob hashes and compares them with
-// the expected hashes in commitment order. Pass a non-nil empty slice when there are no commitments.
-func ValidateBlobs(maxBlobsPerBlock uint64, expectedBlobHashes []common.Hash, transactions []types.Transaction) error {
-	if expectedBlobHashes == nil {
-		return ErrNilBlobHashes
-	}
-	hashErr, blockErr := validateBlobs(maxBlobsPerBlock, nil, expectedBlobHashes, transactions)
-	return cmp.Or(hashErr, blockErr)
-}
-
 // ValidatePayloadBlobs checks blob versions, the count limit and declared blob gas.
 // It compares expected hashes in transaction order. A nil list skips the comparison.
 // An empty, non-nil list requires zero blobs.
@@ -208,6 +204,8 @@ func ValidatePayloadBlobs(config *chain.Config, headerTime, blobGasUsed uint64, 
 	return validateBlobs(config.GetMaxBlobsPerBlock(headerTime), &blobGasUsed, expectedBlobHashes, transactions)
 }
 
+// ValidateBlobHashes checks the version and count of blob hashes and compares them with
+// the expected hashes in commitment order. Pass a non-nil empty slice when there are no commitments.
 func ValidateBlobHashes(maxBlobsPerBlock uint64, expected, actual []common.Hash) error {
 	if expected == nil {
 		return ErrNilBlobHashes

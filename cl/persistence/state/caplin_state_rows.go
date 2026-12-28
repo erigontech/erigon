@@ -60,31 +60,43 @@ func fixedCaplinRowSize(schema []any) uint64 {
 	return size
 }
 
+const legacyElectraOffsets = 3 * 4
+
+func slotDataPrefixSize(version clparams.StateVersion, length uint64) (uint64, error) {
+	if version > clparams.HighestStateVersion {
+		return 0, fmt.Errorf("unsupported state version %d", version)
+	}
+	fixed := slotDataPayloadSizes[version]
+	if length == fixed {
+		return fixed, nil
+	}
+	prefix := fixed + legacyElectraOffsets
+	if version == clparams.ElectraVersion && length >= prefix && length <= math.MaxUint32 && (length-prefix)%8 == 0 {
+		return prefix, nil
+	}
+	return 0, fmt.Errorf("slot payload length %d, expected %d", length, fixed)
+}
+
 func ValidateSlotDataWord(word []byte) error {
 	if len(word) < 9 {
 		return io.ErrUnexpectedEOF
 	}
 	version := clparams.StateVersion(word[0])
-	if version > clparams.HighestStateVersion {
-		return fmt.Errorf("unsupported state version %d", version)
-	}
 	payload := word[9:]
 	length := binary.BigEndian.Uint64(word[1:9])
-	expected := slotDataPayloadSizes[version]
 	if length != uint64(len(payload)) {
 		return fmt.Errorf("declared payload length %d, got %d bytes", length, len(payload))
 	}
-	if length == expected || version == clparams.ElectraVersion && validLegacyElectraQueues(payload, expected) {
-		return nil
+	if _, err := slotDataPrefixSize(version, length); err != nil {
+		return err
 	}
-	return fmt.Errorf("slot payload length %d, expected %d", length, expected)
+	return validateSlotDataQueues(payload, slotDataPayloadSizes[version], length)
 }
 
 // Older Electra rows append three SSZ offsets and pending queue lists to the fixed fields.
-func validLegacyElectraQueues(payload []byte, fixedSize uint64) bool {
-	offsetSize := uint64(3 * 4)
-	if uint64(len(payload)) < fixedSize+offsetSize {
-		return false
+func validateSlotDataQueues(payload []byte, fixedSize, length uint64) error {
+	if length == fixedSize {
+		return nil
 	}
 	itemSizes := [...]uint64{
 		uint64((&solid.PendingDeposit{}).EncodingSizeSSZ()),
@@ -95,16 +107,22 @@ func validLegacyElectraQueues(payload []byte, fixedSize uint64) bool {
 	for i := range itemSizes {
 		offsets[i] = uint64(binary.LittleEndian.Uint32(payload[fixedSize+uint64(i)*4:]))
 	}
-	offsets[3] = uint64(len(payload))
-	if offsets[0] != fixedSize+offsetSize {
-		return false
+	offsets[3] = length
+	if offsets[0] != fixedSize+legacyElectraOffsets {
+		return fmt.Errorf("invalid first Electra queue offset %d", offsets[0])
 	}
 	for i, size := range itemSizes {
 		if offsets[i+1] < offsets[i] || (offsets[i+1]-offsets[i])%size != 0 {
-			return false
+			return fmt.Errorf("invalid Electra queue %d offsets %d and %d", i, offsets[i], offsets[i+1])
 		}
 	}
-	return true
+	return nil
+}
+
+// IsPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot,
+// where the epoch row can hold the pre-upgrade (Electra) layout.
+func IsPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 func ValidateEpochDataWord(word []byte, version clparams.StateVersion, cfg *clparams.BeaconChainConfig) error {

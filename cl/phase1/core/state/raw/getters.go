@@ -147,11 +147,11 @@ func (b *BeaconState) ValidatorBalance(index int) (uint64, error) {
 	return b.balances.Get(index), nil
 }
 
-func (b *BeaconState) ValidatorPublicKey(index int) (common.Bytes48, error) {
+func (b *BeaconState) ValidatorPublicKey(index int) ([]byte, error) {
 	if index < 0 || index >= b.validators.Length() {
-		return common.Bytes48{}, ErrInvalidValidatorIndex
+		return nil, ErrInvalidValidatorIndex
 	}
-	return b.validators.Get(index).PublicKey(), nil
+	return append([]byte(nil), b.validators.Get(index).PublicKeyBytes()...), nil
 }
 
 func (b *BeaconState) ValidatorExitEpoch(index int) (uint64, error) {
@@ -460,6 +460,14 @@ func (b *BeaconState) GetLatestBlockHash() common.Hash {
 
 func (b *BeaconState) GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Withdrawal] {
 	return b.payloadExpectedWithdrawals
+}
+
+func (b *BeaconState) GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration] {
+	return b.validatorPQRegistrations
+}
+
+func (b *BeaconState) GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration] {
+	return b.builderPQRegistrations
 }
 
 func (b *BeaconState) GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ] {

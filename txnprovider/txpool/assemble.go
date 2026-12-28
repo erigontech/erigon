@@ -53,6 +53,7 @@ func Assemble(
 
 	chainConfig, _, err := SaveChainConfigIfNeed(ctx, chainDB, poolDB, logger)
 	if err != nil {
+		poolDB.Close()
 		return nil, nil, err
 	}
 
@@ -80,7 +81,7 @@ func Assemble(
 		return nil, nil, err
 	}
 
-	grpcServer := NewGrpcServer(ctx, pool, poolDB, newSlotsStreams, *chainID, logger)
+	grpcServer := NewGrpcServer(ctx, pool, poolDB, newSlotsStreams, *chainID, logger, opts...)
 	return pool, grpcServer, nil
 }
 

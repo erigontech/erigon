@@ -49,10 +49,11 @@ type TxResult struct {
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
-	Operational bool
-	Coinbase    accounts.Address
-	TxIn        state.ReadSet
-	TxOut       *state.WriteSet
+	Operational     bool
+	Coinbase        accounts.Address
+	TxIn            state.ReadSet
+	TxOut           *state.WriteSet
+	DeferredCredits map[accounts.Address]uint256.Int
 
 	ReadAddrs, WriteAddrs []state.AddrPaths
 
@@ -196,6 +197,8 @@ type TxTask struct {
 	TxIndex int // -1 for block initialisation
 
 	Trace bool
+
+	NoDeferredCredits bool
 
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
@@ -494,7 +497,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			//fmt.Printf("txNum=%d, blockNum=%d, Genesis\n", t.TxNum, t.BlockNum)
 			if genesis != nil {
 				var genesisTs *state.TransactionState
-				_, genesisTs, err = genesiswrite.GenesisToBlock(genesis)
+				head, _ := genesiswrite.GenesisWithoutStateToBlock(genesis)
+				genesisTs, _, err = genesiswrite.GenesisState(genesis, head)
 				if err != nil {
 					panic(err)
 				}
@@ -540,6 +544,9 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			message, err := t.TxMessage()
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
+			}
+			if t.BlockState != nil && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits {
+				ts.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 
 			// Apply the transaction to the current state (included in the env).
@@ -594,6 +601,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ts.Reads()
+			result.DeferredCredits = ts.DeferredCredits()
 		}
 	}
 

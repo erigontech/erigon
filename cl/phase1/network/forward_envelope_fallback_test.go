@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -43,6 +45,21 @@ type invalidEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
 	response []byte
 	calls    atomic.Int32
+	mu       sync.Mutex
+	banned   []string
+}
+
+func (s *invalidEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.banned = append(s.banned, peer.Pid)
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *invalidEnvelopeSentinel) bannedPeers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Compact(slices.Clone(s.banned))
 }
 
 func (s *invalidEnvelopeSentinel) SendRequest(context.Context, *sentinelproto.RequestData, ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
@@ -69,7 +86,7 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 
 			blocks := []*cltypes.SignedBeaconBlock{block}
 			roots := [][32]byte{root}
-			envelopes := downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots)
+			envelopes, _ := downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots, nil)
 			require.Contains(t, envelopes, root)
 
 			envelope.Message.Payload.BlockHash = hash(0xff)
@@ -79,12 +96,31 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 			server = newEnvelopeServer(t, root, encoded)
 			downloader.SetHTTPFallbackURL(server.URL)
 
-			envelopes = downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots)
+			envelopes, _ = downloader.fetchGloasEnvelopes(t.Context(), p2pCtx, pid, blocks, roots, nil)
 
 			require.Empty(t, envelopes)
 			require.Empty(t, retainBlocksBeforeMissingGloasEnvelope(blocks, roots, envelopes))
 		})
 	}
+}
+
+func TestForwardEnvelopesCombineLocalAndDownloaded(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	localBlock, localEnvelope, localRoot := makeFullGloasTipAndEnvelope(t, cfg, 10)
+	block, envelope, root := makeFullGloasTipAndEnvelope(t, cfg, 11)
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	downloader := NewForwardBeaconDownloader(t.Context(), nil, cfg)
+	downloader.SetHTTPFallbackURL(newEnvelopeServer(t, root, encoded).URL)
+	downloader.SetLocalEnvelopeSource(func(requested common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
+		return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{localRoot: localEnvelope}[requested]
+	})
+
+	envelopes, _ := downloader.fetchGloasEnvelopes(t.Context(), t.Context(), "http-fallback", []*cltypes.SignedBeaconBlock{localBlock, block}, [][32]byte{localRoot, root}, nil)
+
+	require.Len(t, envelopes, 2)
+	require.Same(t, localEnvelope, envelopes[localRoot])
+	require.Contains(t, envelopes, root)
 }
 
 func TestForwardInvalidEnvelopeUsesAvailableFallback(t *testing.T) {
@@ -158,6 +194,7 @@ func TestForwardInvalidEnvelopeUsesAvailableFallback(t *testing.T) {
 				t.Logf("P2P envelope calls=%d invalid callbacks=%d HTTP calls=%d highest=%d", sentinel.calls.Load(), rejected, httpCalls.Load(), downloader.GetHighestProcessedSlot())
 				require.Equal(t, int32(2), sentinel.calls.Load())
 				require.Zero(t, rejected)
+				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
 				if httpAvailable {
 					require.Equal(t, int32(2), httpCalls.Load())
 					require.Equal(t, uint64(10), downloader.GetHighestProcessedSlot())

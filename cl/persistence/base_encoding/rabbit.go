@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 )
 
 func WriteRabbits[T uint32 | uint64](in []T, w io.Writer) error {
@@ -94,11 +93,12 @@ func ReadRabbits(out []uint64, r io.Reader) ([]uint64, error) {
 		return nil, err
 	}
 
-	if length > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("rabbit: encoded length %d overflows int", length)
+	if length > maxDecodedValueSize/8 {
+		return nil, fmt.Errorf("rabbit: encoded length %d exceeds the limit of %d", length, maxDecodedValueSize/8)
 	}
-	if uint64(cap(out)) < length {
-		out = make([]uint64, 0, int(length))
+	// The length is not trusted until the runs are read, so a longer list grows with append.
+	if prealloc := min(length, 1<<20); uint64(cap(out)) < prealloc {
+		out = make([]uint64, 0, prealloc)
 	}
 	out = out[:0]
 	var current uint64

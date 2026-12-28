@@ -7,7 +7,8 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/erigontech/erigon/common/crypto"
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
@@ -42,7 +43,7 @@ func findAddressForNibble(targetNibble int, seed int) []byte {
 	counter := uint64(seed) * 1_000_003
 	for range maxAddrSearchIters {
 		binary.BigEndian.PutUint64(addr[:8], counter)
-		h := crypto.Keccak256(addr[:])
+		h := keccak.Sum256(addr[:])
 		if int(h[0]>>4) == targetNibble {
 			result := make([]byte, 20)
 			copy(result, addr[:])
@@ -67,7 +68,7 @@ func findAddressForHexPrefix(nibblePrefix []byte, seed int) []byte {
 	counter := uint64(seed)*2_654_435_761 + 1
 	for range maxAddrSearchIters {
 		binary.BigEndian.PutUint64(addr[:8], counter)
-		h := crypto.Keccak256(addr[:])
+		h := keccak.Sum256(addr[:])
 		match := true
 		for i, n := range nibblePrefix {
 			var hn byte

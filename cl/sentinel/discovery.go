@@ -448,12 +448,12 @@ func (s *Sentinel) pruneExcessPeers() {
 	candidates := make([]pruneCandidate, 0, len(peers))
 	var counts peerCounts
 	for _, pid := range peers {
-		conns := openConns(s.p2p.Host().Network(), pid)
+		conns := p2p.OpenConns(s.p2p.Host().Network(), pid)
 		if len(conns) == 0 {
 			continue
 		}
 		connected = append(connected, pid)
-		candidate := pruneCandidate{pid: pid, inbound: peerIsInbound(conns), opened: conns[0].Stat().Opened}
+		candidate := pruneCandidate{pid: pid, inbound: p2p.PeerIsInbound(conns), opened: conns[0].Stat().Opened}
 		if candidate.inbound {
 			counts.inbound++
 		} else {
@@ -656,8 +656,8 @@ func (s *Sentinel) handleNewConnection(peerId peer.ID, direction network.Directi
 		counts := s.peerCountsByDirection(peerId)
 		maxPeers := int(s.cfg.MaxPeerCount)
 		inbound := direction != network.DirOutbound
-		if conns := openConns(s.p2p.Host().Network(), peerId); len(conns) > 0 {
-			inbound = peerIsInbound(conns)
+		if conns := p2p.OpenConns(s.p2p.Host().Network(), peerId); len(conns) > 0 {
+			inbound = p2p.PeerIsInbound(conns)
 		}
 		allowed := wantsOutbound(counts, maxPeers)
 		if inbound {

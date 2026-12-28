@@ -17,7 +17,6 @@
 package forkchoice
 
 import (
-	"crypto/rand"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -67,8 +65,7 @@ func kzgCommitmentFixture(tb testing.TB, txCount, blobCount int) (*clparams.Beac
 
 	blobHashes := make([]common.Hash, blobCount)
 	for i := range blobCount {
-		var commitment cltypes.KZGCommitment
-		_, _ = rand.Read(commitment[:])
+		commitment := cltypes.KZGCommitment{byte(i + 1)}
 		vh, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(commitment))
 		require.NoError(tb, err)
 		blobHashes[i] = vh
@@ -94,7 +91,6 @@ func kzgCommitmentFixture(tb testing.TB, txCount, blobCount int) (*clparams.Beac
 	raw, err := types.MarshalTransactionsBinary(transactions)
 	require.NoError(tb, err)
 	block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(raw)
-	block.Body.ExecutionPayload.BlobGasUsed = uint64(blobCount) * params.GasPerBlob
 
 	return cfg, block
 }

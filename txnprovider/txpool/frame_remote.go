@@ -182,10 +182,16 @@ func (p *TxPool) processRemoteFrame(ctx context.Context, frame remoteFrameTxn) {
 		p.remoteFrames.release(frame.txn, frame.source)
 		p.lock.Unlock()
 	}()
-	var txns TxnSlots
-	txns.Append(frame.txn, frame.sender[:], false)
-	sources := []remoteSource{frame.source}
 	for {
+		// Local admission or state recovery can add this frame while the worker waits.
+		// The frame hash commits to the versioned blob hashes, but the peer
+		// can still send an invalid sidecar for the same frame.
+		if !frame.txn.HasBlobs() && p.KnownTxnReason(frame.txn.IDHash[:]) == txpoolcfg.AlreadyKnown {
+			return
+		}
+		var txns TxnSlots
+		txns.Append(frame.txn, frame.sender[:], false)
+		sources := []remoteSource{frame.source}
 		_, err := p.addNewTxns(ctx, txns, sources)
 		if !errors.Is(err, errStateViewStale) {
 			if err != nil && ctx.Err() == nil {

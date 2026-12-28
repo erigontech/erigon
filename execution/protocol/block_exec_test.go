@@ -183,7 +183,7 @@ func TestConstSysCallKeepsCallerTransientStorage(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, new(uint256.Int).SetBytes(ret).IsZero(), "const system call read the caller's transient storage")
-	got := ts.GetTransientState(contract, key)
+	got := ts.GetTransientState(contract, &key)
 	require.Equal(t, uint64(7), got.Uint64(), "const system call changed the caller's transient storage")
 }
 

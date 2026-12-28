@@ -208,18 +208,25 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	var eth1Block *cltypes.Eth1Block
 	var blobsBundle *engine_types.BlobsBundle
 	var executionRequests *cltypes.ExecutionRequests
-	switch resp.Version {
-	case "bellatrix", "capella":
-		eth1Block = &cltypes.Eth1Block{}
-		if err := json.Unmarshal(resp.Data, block); err != nil {
+	version, err := clparams.StringToClVersion(resp.Version)
+	if err != nil {
+		return nil, nil, nil, boundedDecodeError(err)
+	}
+	switch version {
+	case clparams.BellatrixVersion, clparams.CapellaVersion:
+		eth1Block = cltypes.NewEth1Block(version, b.beaconConfig)
+		if err := json.Unmarshal(resp.Data, eth1Block); err != nil {
 			return nil, nil, nil, boundedDecodeError(err)
 		}
-	case "deneb":
+		if version == clparams.BellatrixVersion {
+			eth1Block.Withdrawals = cltypes.NewExecutionPayloadWithdrawals(version, b.beaconConfig)
+		}
+	case clparams.DenebVersion:
 		denebResp := &struct {
 			ExecutionPayload *cltypes.Eth1Block        `json:"execution_payload"`
 			BlobsBundle      *engine_types.BlobsBundle `json:"blobs_bundle"`
 		}{
-			ExecutionPayload: cltypes.NewEth1Block(clparams.DenebVersion, b.beaconConfig),
+			ExecutionPayload: cltypes.NewEth1Block(version, b.beaconConfig),
 			BlobsBundle:      &engine_types.BlobsBundle{},
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
@@ -227,8 +234,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
-	case "electra", "fulu":
-		version, _ := clparams.StringToClVersion(resp.Version)
+	case clparams.ElectraVersion, clparams.FuluVersion:
 		denebResp := &struct {
 			ExecutionPayload  *cltypes.Eth1Block         `json:"execution_payload"`
 			BlobsBundle       *engine_types.BlobsBundle  `json:"blobs_bundle"`
@@ -244,6 +250,8 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
 		executionRequests = denebResp.ExecutionRequests
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported builder response version %q", resp.Version)
 	}
 	return eth1Block, blobsBundle, executionRequests, nil
 }
@@ -257,6 +265,10 @@ func (b *builderClient) GetStatus(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func (b *builderClient) versionAtSlot(slot uint64) string {
+	return b.beaconConfig.GetCurrentStateVersion(slot / b.beaconConfig.SlotsPerEpoch).String()
 }
 
 func (b *builderClient) SubmitBuilderPreferences(ctx context.Context, builderURL string, proposerPubkey common.Bytes48, request *cltypes.BuilderPreferencesRequest) error {
@@ -284,7 +296,7 @@ func (b *builderClient) SubmitBuilderPreferences(ctx context.Context, builderURL
 		return err
 	}
 	response, err := b.builderCall(requestContext, http.MethodPost, target, map[string]string{
-		"Eth-Consensus-Version": clparams.GloasVersion.String(),
+		"Eth-Consensus-Version": b.versionAtSlot(request.Auth.Message.Slot),
 	}, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -317,8 +329,9 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 	if err != nil {
 		return nil, err
 	}
+	version := b.versionAtSlot(slot)
 	response, err := b.builderCall(requestContext, http.MethodPost, target, map[string]string{
-		"Eth-Consensus-Version": clparams.GloasVersion.String(),
+		"Eth-Consensus-Version": version,
 		"Date-Milliseconds":     strconv.FormatInt(time.Now().UnixMilli(), 10),
 		"X-Timeout-Ms":          strconv.FormatInt(timeoutMilliseconds, 10),
 	}, bytes.NewReader(payload))
@@ -331,8 +344,8 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 	if response.status != http.StatusOK {
 		return nil, fmt.Errorf("execution payload bid: unexpected status code %d", response.status)
 	}
-	if response.header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		return nil, errors.New("execution payload bid response is missing the Gloas consensus version")
+	if response.header.Get("Eth-Consensus-Version") != version {
+		return nil, fmt.Errorf("execution payload bid response does not have the %s consensus version", version)
 	}
 	var responseBody struct {
 		Version string                             `json:"version"`
@@ -341,8 +354,8 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 	if err := json.Unmarshal(response.body, &responseBody); err != nil {
 		return nil, fmt.Errorf("decode execution payload bid: %w", boundedDecodeError(err))
 	}
-	if responseBody.Version != clparams.GloasVersion.String() || responseBody.Data == nil || responseBody.Data.Message == nil {
-		return nil, errors.New("execution payload bid response is missing Gloas data")
+	if responseBody.Version != version || responseBody.Data == nil || responseBody.Data.Message == nil {
+		return nil, fmt.Errorf("execution payload bid response is missing %s data", version)
 	}
 	return responseBody.Data, nil
 }

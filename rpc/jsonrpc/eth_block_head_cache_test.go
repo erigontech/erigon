@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -130,7 +131,7 @@ func TestGetBlockByNumberLatestConcurrentQueriesShareOneFill(t *testing.T) {
 				var done sync.WaitGroup
 				for i := range n {
 					done.Go(func() {
-						res, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, fullTx)
+						res, err := api.GetBlockByNumber(t.Context(), rpc.LatestBlockNumber, fullTx)
 						assert.NoError(t, err)
 						results[i] = res
 					})
@@ -235,4 +236,38 @@ func encodeBlock(t *testing.T, b *ethapi.RPCBlock) string {
 	enc, err := jsonstream.Marshal(b)
 	require.NoError(t, err)
 	return string(enc)
+}
+
+func TestGetBlockByNumberLatestWaiterLeavesOnCancel(t *testing.T) {
+	t.Parallel()
+	m := newHeadBlockTestChain(t, 2)
+	head := chainBlock(t, m, 2)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		go func() {
+			_, _, _ = api.headBlockFill.Do(headBlockFillKey(head.Hash(), true), func() (any, error) {
+				<-release
+				return (*ethapi.RPCBlock)(nil), nil
+			})
+		}()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(m.Ctx)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := api.GetBlockByNumber(ctx, rpc.LatestBlockNumber, true)
+			errc <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-errc:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Error("a query waiting for the shared fill did not leave on cancellation")
+		}
+		close(release)
+	})
 }

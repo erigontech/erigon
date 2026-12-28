@@ -140,9 +140,9 @@ func TestPendingTagOnStateEndpoints(t *testing.T) {
 			require.NoError(t, err)
 
 			gql := NewGraphQLAPI(base, m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: 5000000})
-			_, _, _, err = gql.GetAccountInfo(ctx, addr, rpc.PendingBlockNumber)
+			_, _, _, err = gql.GetAccountInfo(ctx, addr, pending)
 			require.NoError(t, err)
-			_, err = gql.GetAccountStorage(ctx, addr, "0x0", rpc.PendingBlockNumber)
+			_, err = gql.GetAccountStorage(ctx, addr, "0x0", pending)
 			require.NoError(t, err)
 		})
 	}
@@ -180,6 +180,7 @@ func TestPendingTagKeepsExplicitEndpointsIntact(t *testing.T) {
 		{"debug_getRawHeader", func() (any, error) { return dbg.GetRawHeader(ctx, pending) }},
 		{"debug_getRawBlock", func() (any, error) { return dbg.GetRawBlock(ctx, pending) }},
 		{"debug_getRawReceipts", func() (any, error) { return dbg.GetRawReceipts(ctx, pending) }},
+		{"debug_getRawTransactions", func() (any, error) { return dbg.GetRawTransactions(ctx, pending) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.call()
@@ -228,6 +229,10 @@ func TestStateEndpointsPinTheOverlayOnce(t *testing.T) {
 	}{
 		{"eth_getBalance", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
 			_, err := api.GetBalance(m.Ctx, addr, &latest)
+			return err
+		}},
+		{"eth_getAccountInfo", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
+			_, err := api.GetAccountInfo(m.Ctx, addr, &latest)
 			return err
 		}},
 		{"eth_estimateGas", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {

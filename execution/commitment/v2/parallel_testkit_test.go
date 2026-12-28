@@ -216,16 +216,17 @@ func requireRootParity(t *testing.T, keys [][]byte, upds []commitment.Update, wo
 	return seqRoot
 }
 
-func requireAllEnginesParity(t *testing.T, k1 [][]byte, u1 []commitment.Update, k2 [][]byte, u2 []commitment.Update, workers int) {
+func requireAllEnginesParity(t *testing.T, k1 [][]byte, u1 []commitment.Update, k2 [][]byte, u2 []commitment.Update, workers ...int) {
 	t.Helper()
 	seqRoot, seqMs := incrementalRoot(t, modeSeq, 0, k1, u1, k2, u2)
-
-	parRoot, parMs := incrementalRoot(t, modeParallel, workers, k1, u1, k2, u2)
-	if !bytes.Equal(seqRoot, parRoot) {
-		branchDiff(t, seqMs, parMs)
+	for _, w := range workers {
+		parRoot, parMs := incrementalRoot(t, modeParallel, w, k1, u1, k2, u2)
+		if !bytes.Equal(seqRoot, parRoot) {
+			branchDiff(t, seqMs, parMs)
+		}
+		require.Equalf(t, seqRoot, parRoot, "parallel(workers=%d) vs sequential root mismatch", w)
+		requireBranchParity(t, seqMs, parMs)
 	}
-	require.Equalf(t, seqRoot, parRoot, "parallel(workers=%d) vs sequential root mismatch", workers)
-	requireBranchParity(t, seqMs, parMs)
 }
 
 func requireBranchParity(t *testing.T, seq, got *MockState) {

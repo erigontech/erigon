@@ -41,12 +41,6 @@ func (x *RPCTransaction) writeJSONFields(s *jsonstream.Stream) error {
 			return err
 		}
 	}
-	if x.Signatures != nil {
-		s.Field("signatures")
-		if err := x.Signatures.MarshalFastJSONTo(s); err != nil {
-			return err
-		}
-	}
 	if x.BlockHash == nil {
 		s.Field("blockHash").WriteNil()
 	} else {
