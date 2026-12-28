@@ -58,8 +58,13 @@ func importEmptyBlock(t *testing.T, store *ForkChoiceStore, parentRoot common.Ha
 
 func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
-	store := newBlockTestStore(t, anchor)
-	roots := importUnverifiedBlocks(t, store, blocks[:6])
+	blocks = blocks[:6]
+	store := newBlockAttestationStore(t, blocks, anchor, false)
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+		roots[i] = mustRoot(t, block)
+	}
 	prunedRoot, storedRoot, finalizedRoot := roots[2], roots[3], roots[5]
 	finalized := solid.Checkpoint{Epoch: state.Epoch(anchor) + 4, Root: finalizedRoot}
 	finalizedSlot := store.computeStartSlotAtEpoch(finalized.Epoch)
@@ -68,7 +73,7 @@ func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 		blockState, err := store.GetStateAtBlockRoot(root)
 		require.NoError(t, err)
 		require.NoError(t, store.DumpBeaconStateOnDisk(blockState))
-		require.True(t, store.HasBeaconStateOnDisk(root))
+		require.True(t, store.forkGraph.HasBeaconStateOnDisk(root))
 	}
 
 	store.mu.Lock()
