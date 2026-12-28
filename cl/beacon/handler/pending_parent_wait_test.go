@@ -111,8 +111,8 @@ func TestAwaitParkedEnvelopeDoesNotWaitForABlockedRetry(t *testing.T) {
 		}
 		start := time.Now()
 		require.NoError(t, awaitParkedEnvelope(t.Context(), start.Add(20*time.Millisecond), time.Millisecond, func() bool { return true }, noHeadChange, retry))
-		require.Equal(t, 20*time.Millisecond, time.Since(start))
 		<-stopped
+		require.Equal(t, 20*time.Millisecond, time.Since(start))
 	})
 }
 
@@ -531,17 +531,21 @@ func TestAwaitPendingParentPayloadRetriesBeforeAnotherCallersBookingEnds(t *test
 	synctest.Test(t, func(t *testing.T) {
 		handler, forkchoiceStore, postState, baseBlockRoot, applied := pendingParentWaitFixture(t, 5*time.Second)
 		var retries atomic.Int32
+		var secondRetry time.Duration
+		start := time.Now()
 		forkchoiceStore.RetryPendingEnvelopeFunc = func(context.Context, common.Hash) time.Time {
 			if retries.Add(1) == 1 {
 				return time.Now().Add(2 * time.Second) // booked by an attempt that is then cut short
 			}
-			applied.Store(true)
+			if !applied.Load() {
+				secondRetry = time.Since(start)
+				applied.Store(true)
+			}
 			return time.Time{}
 		}
 
-		start := time.Now()
 		require.NoError(t, handler.awaitPendingParentPayload(t.Context(), postState, baseBlockRoot, postState.Slot()+1, clparams.GloasVersion))
 		require.True(t, applied.Load())
-		require.Less(t, time.Since(start), time.Second)
+		require.Equal(t, proposalWaitPollInterval, secondRetry)
 	})
 }
