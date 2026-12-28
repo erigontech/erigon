@@ -134,8 +134,7 @@ type ForkChoiceStorageReader interface {
 	// validators can set the blob_data_available flag independently of payload_present.
 	// Returns true if: (a) the block has no blob commitments (trivially available), or
 	// (b) PeerDAS confirms all custody columns are locally available.
-	// Returns false if the envelope does not exist or blob data is missing.
-	IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool
+	IsBlobDataAvailable(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ShouldExtendPayload returns whether the payload for the given
 	// root should be extended. Used by prepare_execution_payload to decide FULL vs EMPTY path.
 	ShouldExtendPayload(root common.Hash) bool
@@ -152,7 +151,7 @@ type ForkChoiceStorageReader interface {
 	GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool)
 	GetPendingDeposits(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingDeposit], bool)
 	GetPendingPartialWithdrawals(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingPartialWithdrawal], bool)
-	GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool)
+	GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool)
 
 	ValidateOnAttestation(attestation *solid.Attestation) error
 	IsRootOptimistic(root common.Hash) bool

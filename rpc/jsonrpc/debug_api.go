@@ -191,11 +191,9 @@ func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read fun
 			var zero T
 			return zero, err
 		}
-		viewID := tx.ViewID()
-		generation, hasGeneration := historyFilesGeneration(tx)
+		view := currentTxView(tx)
 		result, err := read()
-		currentGeneration, hasCurrentGeneration := historyFilesGeneration(tx)
-		if tx.ViewID() == viewID && hasCurrentGeneration == hasGeneration && currentGeneration == generation {
+		if currentTxView(tx) == view {
 			return result, err
 		}
 	}
@@ -644,7 +642,7 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 
 func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
 	// The requested hash and the indexed state must belong to the same canonical view.
-	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, canonicalViewReader{api._blockReader})
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +865,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	}
 
 	if !ok {
-		return api.poolRawTransaction(ctx, txnHash)
+		return poolRawTransaction(ctx, api.txPool, txnHash)
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -941,11 +939,11 @@ func (api *DebugAPIImpl) GetRawTransactions(ctx context.Context, blockNrOrHash r
 
 // poolRawTransaction returns the encoded pool transaction with this hash, or nil
 // when it is not in the pool. A disabled or unreachable pool holds no transactions.
-func (api *DebugAPIImpl) poolRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
-	if api.txPool == nil {
+func poolRawTransaction(ctx context.Context, txPool txpoolproto.TxpoolClient, txnHash common.Hash) (hexutil.Bytes, error) {
+	if txPool == nil {
 		return nil, nil
 	}
-	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
+	reply, err := txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
 	if err != nil {
 		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
 			return nil, nil
@@ -1011,8 +1009,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 
-	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api._blockReader)
+	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
@@ -1058,6 +1057,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, fmt.Errorf("block %d has %d transactions, its txNum bounds hold %d", blockNum, len(block.Transactions()), txCount)
 	}
 	if len(block.Transactions()) == 0 {
+		if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
+			return nil, err
+		}
 		return []common.Hash{}, nil
 	}
 	chainConfig, err := api.chainConfig(ctx, tx)
@@ -1070,7 +1072,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, errors.New("engine does not support full rules.Engine interface")
 	}
 	header := block.HeaderNoCopy()
-	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api._blockReader, nil, api._txNumReader, tx, -1)
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.viewReader(), nil, api._txNumReader, tx, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -1093,6 +1095,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	}
 	if seekBlockNum != blockNum-1 {
 		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
+	}
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
+		return nil, err
 	}
 
 	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)

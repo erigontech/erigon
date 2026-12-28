@@ -427,6 +427,9 @@ func rejectNilRequest[T solid.EncodableHashableSSZ](name string, isNil func(T) b
 }
 
 func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
+	if e.cfg == nil {
+		return errors.New("execution requests are not part of this fork")
+	}
 	e.ensureLists()
 	newDeposits := solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
 	newWithdrawals := solid.NewStaticListSSZ[*solid.WithdrawalRequest](int(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)

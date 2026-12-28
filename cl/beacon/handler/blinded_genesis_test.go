@@ -200,7 +200,6 @@ func TestGetBlockWithZeroExecutionHash(t *testing.T) {
 				transactionsRoot, err := merged.Block.Body.ExecutionPayload.Transactions.HashSSZ()
 				require.NoError(t, err)
 				require.NotEqual(t, emptyTransactionsRoot, common.Hash(transactionsRoot))
-				handler.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, &snapshot_format.MockBlockReader{Block: merged.Block.Body.ExecutionPayload}, cfg)
 				for _, format := range []struct{ name, accept string }{{"json", "application/json"}, {"ssz", "application/octet-stream"}} {
 					t.Run("blinded/execution block hash/"+format.name, func(t *testing.T) {
 						got := cltypes.NewSignedBlindedBeaconBlock(cfg, version)
@@ -209,8 +208,7 @@ func TestGetBlockWithZeroExecutionHash(t *testing.T) {
 					})
 				}
 
-				handler.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, failingExecutionReader{}, cfg)
-				rec := serveBeaconGet(t, handler, "/eth/v1/beacon/blinded_blocks/2", "application/json")
+				rec := serveBeaconGet(t, handler, "/eth/v2/beacon/blocks/2", "application/json")
 				require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 				require.Contains(t, rec.Body.String(), "execution body unavailable")
 			})
