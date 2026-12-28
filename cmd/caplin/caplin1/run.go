@@ -185,16 +185,13 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		if err != nil {
 			return err
 		}
-		if previous == nil && (!config.RetentionSet || config.LegacyArchiveSet || config.RetentionAdvice != "") {
+		if previous == nil && !config.PruneFlagsSet {
 			ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
 			if err != nil || ran {
 				return err
 			}
 		}
 		config.RetentionPending = config.RetentionAdvice != ""
-		if previous != nil && !config.RetentionSet {
-			config.Retention = clparams.CaplinRetention{}
-		}
 	}
 	source := "requested"
 	if stored != nil && !config.RetentionSet {
@@ -244,7 +241,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 func checkCaplinColumnKeepSlots(config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, source string) error {
 	columnsKept := config.Retention.Sidecars.Distance
 	if beaconCfg != nil {
-		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
+		columnsKept = max(columnsKept, beaconCfg.MinSlotsForDataColumnSidecarsRequests())
 	}
 	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < columnsKept {
 		return fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the %s Caplin retention %s: remove --caplin.columns-keep-slots",
@@ -615,6 +612,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		EnableBlocks:                 true,
 		ActiveIndicies:               uint64(len(activeIndicies)),
 		EnvelopeRebuilder:            envelopeRebuilder,
+		BlobSegments:                 csn,
 	}, rcsn, blobStorage, indexDB, &service.ServerConfig{
 		Network: "tcp",
 		Addr:    fmt.Sprintf("%s:%d", config.SentinelAddr, config.SentinelPort),
@@ -655,7 +653,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	blobService := services.NewBlobSidecarService(ctx, beaconConfig, forkChoice, syncedDataManager, ethClock, emitters, false)
 	dataColumnSidecarService := services.NewDataColumnSidecarService(ctx, beaconConfig, ethClock, forkChoice, syncedDataManager, columnStorage, emitters, gossipManager)
 	peerDas.SetColumnPublisher(dataColumnSidecarService.PublishColumns)
-	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		return network.FetchEnvelopeByRoot(ctx, beaconRpc, beaconConfig, forkChoice.GetBlock, root, validate)
 	})
 	syncCommitteeMessagesService := services.NewSyncCommitteeMessagesService(beaconConfig, ethClock, syncedDataManager, syncContributionPool, batchSignatureVerifier, false)

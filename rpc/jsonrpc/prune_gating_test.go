@@ -192,11 +192,11 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"graphql_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumber(ref.num))
+		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 		return []any{balance, nonce, code}, err
 	}},
 	{"graphql_getAccountStorage", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumber(ref.num))
+		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"debug_accountAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.AccountAt(ctx, ref.hash, 0, testAddr)
@@ -437,7 +437,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		return apis.eth.SimulateV1(ctx, req, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))))
 	}},
 	{"graphql_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.Call(ctx, rpc.BlockNumber(ref.num), pruneGatingCallArgs())
+		return apis.graphql.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), pruneGatingCallArgs())
 	}},
 	{"trace_callMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))

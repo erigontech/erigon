@@ -69,7 +69,7 @@ type forkChoiceUpdate struct {
 
 // notifyServicesOfHead sends the head's FCU and returns the head node it was sent for, which from Gloas is re-read
 // under the execution head lock and may carry a newer payload status than the selected one.
-func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) (forkchoice.ForkChoiceNode, error) {
+func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64, selectedAt time.Time) (forkchoice.ForkChoiceNode, error) {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
 	engine := cfg.forkChoice.Engine()
@@ -80,7 +80,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 			}
 		}
 	}
-	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
+	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion, selectedAt)
 	if err != nil {
 		return head, err
 	}
@@ -97,14 +97,18 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		}
 		switch {
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
+			monitor.ForkChoiceTimeout.Inc()
 			// A forkchoice update that ran out of time is not a rejection, and sync has no payload
 			// to lose by carrying on: the next head will send another one.
 			logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateBusy):
+			monitor.ForkChoiceBusy.Inc()
 			logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateSyncing):
+			monitor.ForkChoiceSyncing.Inc()
 			logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", fcuErr)
 		default:
+			monitor.ForkChoiceError.Inc()
 			return head, fmt.Errorf("failed to run forkchoice: %w", fcuErr)
 		}
 	}
@@ -131,7 +135,7 @@ func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUp
 }
 
 // sendHeadForkChoiceUpdate resolves the head's FCU and sends it, under the execution head lock from Gloas.
-func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion) (sentHead forkchoice.ForkChoiceNode, update forkChoiceUpdate, fcuErr, err error) {
+func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion, selectedAt time.Time) (sentHead forkchoice.ForkChoiceNode, update forkChoiceUpdate, fcuErr, err error) {
 	if headVersion >= clparams.GloasVersion {
 		unlock, err := cfg.forkChoice.LockExecutionHead(ctx)
 		if err != nil {
@@ -151,9 +155,15 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 	if engine := cfg.forkChoice.Engine(); engine != nil {
 		logger.Debug("Caplin is sending forkchoice")
 		var headValid bool
+		monitor.ForkChoiceDispatchDelay.ObserveDuration(selectedAt)
+		started := time.Now()
 		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
+		monitor.ForkChoiceUpdateDuration.ObserveDuration(started)
 		if headValid {
+			monitor.ForkChoiceValid.Inc()
 			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)
+		} else if fcuErr == nil {
+			monitor.ForkChoiceUnconfirmed.Inc()
 		}
 	}
 	cfg.forkChoice.RecordExecutionHead(update.head, fcuErr)
@@ -684,17 +694,21 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		}
 		return fmt.Errorf("failed to compute and notify services of new fork choice: %w", err)
 	}
+	selectedAt := time.Now()
+	if age := selectedAt.Sub(cfg.ethClock.GetSlotTime(headSlot)); age >= 0 {
+		monitor.ForkChoiceSelectedHeadAge.Observe(age.Seconds())
+	}
 	headRoot := head.Root
 	waitNotified := func() error { return nil }
 	if publishHeadBeforeExecution(cfg.beaconCfg, cfg.forkChoice, headRoot, headSlot) {
 		done := make(chan error, 1)
 		go func() {
-			_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+			_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot, selectedAt)
 			done <- err
 		}()
 		waitNotified = sync.OnceValue(func() error { return <-done })
 		defer func() { _ = waitNotified() }()
-	} else if head, err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot); err != nil {
+	} else if head, err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot, selectedAt); err != nil {
 		if errors.Is(err, errHeadSuperseded) {
 			cfg.forkChoiceSuperseded = true
 			return nil
