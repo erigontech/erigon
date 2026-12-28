@@ -331,18 +331,24 @@ func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
 		return simulate(simulation, req)
 	}}
 
-	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
-	require.Equal(t, txpoolcfg.DuplicateHash, <-variantReason)
+	// Either copy may be pooled first: the gate is released before admission.
+	reason := addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof))
+	require.ElementsMatch(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.DuplicateHash}, []txpoolcfg.DiscardReason{reason, <-variantReason})
 }
 
-func TestFramePoolDeletesAStoredRowItRejects(t *testing.T) {
+func TestFramePoolDeletesTheStoredRowsOfAFrameItRejects(t *testing.T) {
 	ctx, pool, sender, _ := framePoolVariantEnv(t)
 	frame := framePoolVariant(t, sender, validFrameProof)
 	pool.chainID = *frame.Txn.GetChainID()
 	pool.blockGasLimit.Store(1)
 	oldKey := common.Hash{0xde, 0xad}
 	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
-		return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
+		for _, key := range []common.Hash{oldKey, frame.IDHash} {
+			if err := tx.Put(kv.PoolTransaction, key[:], append(sender[:], frame.Rlp...)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}))
 
 	require.NoError(t, pool.fromDB(ctx))
@@ -351,9 +357,11 @@ func TestFramePoolDeletesAStoredRowItRejects(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
-		require.NoError(t, err)
-		require.Nil(t, row)
+		for _, key := range []common.Hash{oldKey, frame.IDHash} {
+			row, err := tx.GetOne(kv.PoolTransaction, key[:])
+			require.NoError(t, err)
+			require.Nil(t, row)
+		}
 		return nil
 	}))
 }

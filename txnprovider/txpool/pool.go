@@ -3921,13 +3921,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
 	// A moved row is deleted once its transaction is rejected or pooled. A row
 	// whose restoration is retried at the next start stays where it is.
+	settled := map[common.Hash]struct{}{}
 	for _, mt := range p.deletedTxns[rejected:] {
-		if key, ok := movedRows[mt.TxnSlot.IDHash]; ok {
-			mt.TxnSlot.IDHash = key
-		}
+		settled[mt.TxnSlot.IDHash] = struct{}{}
 	}
 	for idHash, key := range movedRows {
-		if p.byHash[string(idHash[:])] != nil {
+		if _, ok := settled[idHash]; ok || p.byHash[string(idHash[:])] != nil {
 			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: key}, false, 0))
 		}
 	}
