@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"time"
 
@@ -720,8 +721,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		apiHandler.LogGraffitiIdentification()
 	}
 
-	stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
-	defer stopCompaction()
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
+	}
 
 	stageCfg := stages.ClStagesCfg(
 		ctx,

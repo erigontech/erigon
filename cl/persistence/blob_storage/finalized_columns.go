@@ -20,11 +20,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"path"
-	"runtime"
 	"sync"
 	"time"
 
@@ -44,7 +44,7 @@ var (
 
 // StartColumnCompaction gradually packs gossip columns behind finality.
 // Revisit only the most recently finalized epoch on startup. Older loose
-// files remain readable and expire through normal pruning.
+// files and columns arriving after their slot was visited stay loose until pruned.
 func StartColumnCompaction(ctx context.Context, db kv.RoDB, columns DataColumnStorage) func() {
 	s, ok := columns.(*dataColumnStorageImpl)
 	if !ok || s.beaconChainConfig.SlotsPerEpoch == 0 || s.beaconChainConfig.NumberOfColumns > math.MaxUint16 || s.beaconChainConfig.SecondsPerSlot == 0 {
@@ -53,7 +53,7 @@ func StartColumnCompaction(ctx context.Context, db kv.RoDB, columns DataColumnSt
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		// Two opportunities per slot leave room to catch up without
+		// Two ticks per slot leave room to catch up without
 		// rewriting an epoch in a burst at the finality boundary.
 		tick := time.NewTicker(time.Duration(s.beaconChainConfig.SecondsPerSlot) * time.Second / 2)
 		defer tick.Stop()
@@ -67,7 +67,7 @@ func StartColumnCompaction(ctx context.Context, db kv.RoDB, columns DataColumnSt
 				next, err = s.compactNext(ctx, db, next)
 				if err != nil && ctx.Err() == nil {
 					compactionErrors.Inc()
-					log.Warn("[blob_storage] Column compaction failed", "next", next, "err", err)
+					log.Warn("[blob_storage] Column compaction failed", "err", err)
 				}
 			}
 		}
@@ -104,22 +104,20 @@ func (s *dataColumnStorageImpl) compactNext(ctx context.Context, db kv.RoDB, nex
 	}
 	// Release the read transaction before any filesystem I/O. A single
 	// unreadable block must not stall compaction of subsequent blocks.
-	return next + 1, s.compactColumns(ctx, next, root)
+	if err := s.compactColumns(ctx, next, root); err != nil {
+		return next + 1, fmt.Errorf("slot %d root %s: %w", next, root, err)
+	}
+	return next + 1, nil
 }
 
 // compactColumns preserves existing frames byte for byte. Concurrent readers
 // try loose files first, so publish and sync the pack before retiring any copy.
 func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64, root common.Hash) error {
-	lock := s.retainRoot(root)
-	defer s.releaseRoot(root)
-	lock.Lock()
-	defer lock.Unlock()
+	defer s.roots.lock(root).unlock()
 	if !s.startWrite(slot) {
 		return nil
 	}
-	bucket := s.forBucket(slot / subdivisionSlot)
-	bucket.RLock()
-	defer bucket.RUnlock()
+	defer s.bucketLocks.rlock(slot / subdivisionSlot).runlock()
 	// The bucket lock now excludes removal. Keeping pruneMutex across
 	// pack I/O would let a queued prune stall writes to other buckets.
 	s.finishWrite()
@@ -127,6 +125,9 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 	dir, file := s.packPath(slot, root)
 	pk, err := s.openPackFile(file)
 	if err != nil {
+		if errors.Is(err, errCorruptPack) {
+			s.bitmaps.forget(root)
+		}
 		return err
 	}
 	defer pk.Close()
@@ -143,7 +144,7 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("stat column %d: %w", i, err)
 		}
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(maxFrame) {
 			continue
@@ -175,44 +176,48 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 				data = data[:n]
 				f, err := s.fs.Open(name)
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("open column %d: %w", i, err)
 				}
 				_, err = io.ReadFull(f, data)
 				f.Close()
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("read column %d: %w", i, err)
 				}
-				if stored, err := peekColumnSlot(bytes.NewReader(data)); err != nil || stored != slot {
-					return nil, errColumnConflict
+				stored, index, err := peekColumnHeader(bytes.NewReader(data))
+				if err != nil {
+					return nil, fmt.Errorf("column %d header: %w", i, err)
+				}
+				if stored != slot || index != uint64(i) {
+					return nil, fmt.Errorf("column %d holds slot %d index %d: %w", i, stored, index, errColumnConflict)
 				}
 				if packed {
 					// A crash can leave duplicates. Never replace a different
 					// existing frame or delete a loose override.
 					if frame.n != n {
-						return nil, errColumnConflict
+						return nil, fmt.Errorf("column %d: %w", i, errColumnConflict)
 					}
 					if cap(buf) < int(n) {
 						buf = make([]byte, n)
 					}
 					if _, err := pk.ReadAt(buf[:n], int64(frame.off)); err != nil {
-						return nil, err
+						return nil, fmt.Errorf("read packed column %d: %w", i, err)
 					}
 					if !bytes.Equal(data, buf[:n]) {
-						return nil, errColumnConflict
+						return nil, fmt.Errorf("column %d: %w", i, errColumnConflict)
 					}
 				}
 				if err := writeFixed(out, data); err != nil {
-					return nil, err
+					return nil, fmt.Errorf("write column %d: %w", i, err)
 				}
 				lengths[i] = n
 			} else if packed {
 				r := io.NewSectionReader(pk, int64(frame.off), int64(frame.n))
 				written, err := io.CopyBuffer(out, r, buf)
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("copy column %d: %w", i, err)
 				}
 				if written != int64(frame.n) {
-					return nil, io.ErrUnexpectedEOF
+					return nil, fmt.Errorf("copy column %d: %w", i, io.ErrUnexpectedEOF)
 				}
 				lengths[i] = frame.n
 			}
@@ -227,20 +232,20 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 		s.removeTemp(tmp)
 		return err
 	}
-	if runtime.GOOS != "windows" {
-		// The packs directory may itself have just been created.
-		for _, name := range []string{dir, path.Dir(dir)} {
-			d, err := s.fs.Open(name)
-			if err != nil {
-				return err
-			}
-			err = d.Sync()
-			d.Close()
-			if err != nil {
-				return err
-			}
+	// The packs directory may itself have just been created.
+	for _, name := range []string{dir, path.Dir(dir)} {
+		d, err := s.fs.Open(name)
+		if err != nil {
+			return err
+		}
+		err = d.Sync()
+		d.Close()
+		if err != nil {
+			return err
 		}
 	}
+	var firstErr error
+	failed := 0
 	for i, n := range loose {
 		if n == 0 {
 			continue
@@ -248,12 +253,20 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.remove(slot, root, uint64(i)); err != nil {
-			return err
+		removed, err := s.removeFile(slot, root, uint64(i))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("column %d: %w", i, err)
+			}
+			failed++
+		} else if removed {
+			compactedColumns.Inc()
 		}
-		compactedColumns.Inc()
+	}
+	if firstErr != nil {
+		return fmt.Errorf("loose column removal failed (%d failures): %w", failed, firstErr)
 	}
 	return nil
 }
 
-var errColumnConflict = errors.New("loose column conflicts with the expected slot or pack frame")
+var errColumnConflict = errors.New("loose column conflicts with its path or pack frame")

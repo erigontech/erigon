@@ -17,9 +17,14 @@
 package blob_storage
 
 import (
+	"fmt"
+	"io"
 	"os"
+	"path"
+	"runtime"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -31,28 +36,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func compactionFS(t *testing.T) afero.Fs {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return afero.NewMemMapFs()
+	}
+	return afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+}
+
 func TestCompactFinalizedLooseColumns(t *testing.T) {
-	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
-	s := newBatchHarness(t, fs).storage.(*dataColumnStorageImpl)
+	fs := compactionFS(t)
+	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{1}
 	const slot = 35123
 	for _, i := range []int64{0, 2} {
 		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, i, createTestDataColumnSidecar(slot, i)))
 	}
 	require.NoError(t, s.compactColumns(t.Context(), slot, root))
-	for _, i := range []int64{0, 2} {
-		exists, err := s.exists(slot, root, uint64(i))
+	requirePacked(t, s, slot, root, 0, 2)
+}
+
+func requirePacked(t *testing.T, s *dataColumnStorageImpl, slot uint64, root common.Hash, indices ...int64) {
+	t.Helper()
+	for _, i := range indices {
+		loose, err := s.exists(slot, root, uint64(i))
 		require.NoError(t, err)
-		require.False(t, exists, "loose column remains after finalization")
-		v, err := s.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, i)
-		require.NoError(t, err)
-		require.Equal(t, uint64(i), v.Index)
+		require.False(t, loose, "column %d is still loose", i)
 	}
+	requireAllReadable(t, NewDataColumnStore(s.fs, s.beaconChainConfig, nil), slot, root, indices...)
 }
 
 func TestCompactOnlyFinalizedCanonical(t *testing.T) {
 	db := setupTestDB(t)
-	s := newBatchHarness(t, afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())).storage.(*dataColumnStorageImpl)
+	s := implOf(newBatchHarness(t, compactionFS(t)))
 	s.beaconChainConfig.FuluForkEpoch = 0
 	epoch := s.beaconChainConfig.SlotsPerEpoch
 	end := 3 * epoch
@@ -101,9 +117,9 @@ func (f *interruptedCompactionFS) Remove(name string) error {
 }
 
 func TestCompactMixedPackInterrupted(t *testing.T) {
-	base := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
+	base := compactionFS(t)
 	fs := &interruptedCompactionFS{Fs: base, unlinked: make(chan struct{}), resume: make(chan struct{})}
-	s := newBatchHarness(t, fs).storage.(*dataColumnStorageImpl)
+	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{7}
 	const slot = 35123
 	ctx := t.Context()
@@ -111,11 +127,12 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 	for _, i := range []int64{2, 3} {
 		require.NoError(t, s.WriteColumnSidecars(ctx, root, i, createTestDataColumnSidecar(slot, i)))
 	}
+	require.NoError(t, s.WriteColumnSidecars(ctx, root, 4, createTestDataColumnSidecar(slot, 4)))
 	_, fs.pause = s.path(slot, root, 3)
 	done := make(chan error, 1)
 	go func() { done <- s.compactColumns(ctx, slot, root) }()
 	func() {
-		defer close(fs.resume)
+		defer closeOnce(t, fs.resume)()
 		select {
 		case <-fs.unlinked:
 		case err := <-done:
@@ -125,25 +142,26 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 		}
 		// At this point 0 and 1 came from the old pack, 2 has just
 		// moved into the new pack and 3 still has both copies.
-		for i := range int64(4) {
-			v, err := s.ReadColumnSidecarByColumnIndex(ctx, slot, root, i)
-			require.NoError(t, err)
-			require.Equal(t, uint64(i), v.Index)
-		}
+		requireAllReadable(t, s, slot, root, 0, 1, 2, 3)
 	}()
-	require.ErrorIs(t, <-done, os.ErrPermission)
-	s = newBatchHarness(t, base).storage.(*dataColumnStorageImpl)
+	unlinkErr := waitForResult(t, done)
+	require.ErrorIs(t, unlinkErr, os.ErrPermission)
+	require.ErrorContains(t, unlinkErr, "column 3")
+	loose, err := s.exists(slot, root, 4)
+	require.NoError(t, err)
+	require.False(t, loose)
+	s = implOf(newBatchHarness(t, base))
 	require.NoError(t, s.compactColumns(ctx, slot, root))
 	saved, err := s.GetSavedColumnIndex(ctx, slot, root)
 	require.NoError(t, err)
-	require.Equal(t, []uint64{0, 1, 2, 3}, saved)
+	require.Equal(t, []uint64{0, 1, 2, 3, 4}, saved)
 	_, err = base.Stat(fs.pause)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestCompactPreservesOriginalsOnFailure(t *testing.T) {
-	fs := newRenameFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()), nil)
-	s := newBatchHarness(t, fs).storage.(*dataColumnStorageImpl)
+	fs := newRenameFailingFs(compactionFS(t), nil)
+	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{5}
 	const slot = 35123
 	ctx := t.Context()
@@ -166,8 +184,14 @@ func TestCompactPreservesOriginalsOnFailure(t *testing.T) {
 	after, err := afero.ReadFile(fs, packName)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+	warm, err := s.GetSavedColumnIndex(ctx, slot, root)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 1, 2}, warm)
 	require.NoError(t, afero.WriteFile(fs, packName, []byte("corrupt"), 0o600))
 	require.ErrorIs(t, s.compactColumns(ctx, slot, root), errCorruptPack)
+	saved, err := s.GetSavedColumnIndex(ctx, slot, root)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 2}, saved)
 	for _, name := range []string{shadow, other} {
 		got, err := afero.ReadFile(fs, name)
 		require.NoError(t, err)
@@ -176,9 +200,11 @@ func TestCompactPreservesOriginalsOnFailure(t *testing.T) {
 }
 
 func TestCompactGloasColumns(t *testing.T) {
-	s := newBatchHarness(t, afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())).storage.(*dataColumnStorageImpl)
-	s.beaconChainConfig.NumberOfColumns = 64
-	s.beaconChainConfig.GloasForkEpoch = 0
+	s := implOf(newBatchHarness(t, compactionFS(t)))
+	cfg := s.beaconChainConfig
+	cfg.NumberOfColumns = 64
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0, 0
 	root := common.Hash{9}
 	const slot = 35123
 	for _, i := range []int64{0, 63} {
@@ -187,13 +213,14 @@ func TestCompactGloasColumns(t *testing.T) {
 		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, i, col))
 	}
 	require.NoError(t, s.compactColumns(t.Context(), slot, root))
-	requireEarliest(t, NewDataColumnStore(s.fs, s.beaconChainConfig, nil), slot)
+	requirePacked(t, s, slot, root, 0, 63)
+	requireEarliest(t, NewDataColumnStore(s.fs, cfg, nil), slot)
 }
 
 func TestCompactWorkerFullCustody(t *testing.T) {
 	db := setupTestDB(t)
-	fs := afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())
-	s := newBatchHarness(t, fs).storage.(*dataColumnStorageImpl)
+	fs := compactionFS(t)
+	s := implOf(newBatchHarness(t, fs))
 	cfg := s.beaconChainConfig
 	cfg.FuluForkEpoch, cfg.SecondsPerSlot = 0, 1
 	slot := 2 * cfg.SlotsPerEpoch
@@ -212,16 +239,12 @@ func TestCompactWorkerFullCustody(t *testing.T) {
 		_, err := fs.Stat(last)
 		return os.IsNotExist(err)
 	}, 5*time.Second, 10*time.Millisecond)
-	fresh := NewDataColumnStore(fs, cfg, nil)
-	for i := range int64(cfg.NumberOfColumns) {
-		col, err := fresh.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, i)
-		require.NoError(t, err)
-		require.Equal(t, uint64(i), col.Index)
-	}
+	stop()
+	requirePacked(t, s, slot, root, batchTestIndices(128)...)
 }
 
 func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
-	const expired, packing, live = subdivisionSlot, 3 * subdivisionSlot, 4 * subdivisionSlot
+	const expired, packing, live = subdivisionSlot, 65 * subdivisionSlot, 66 * subdivisionSlot
 	oldRoot, root, liveRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
 	fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(packing, root))
 	s := implOf(newBatchHarness(t, fs))
@@ -259,7 +282,7 @@ func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
 
 func TestEarliestStoredSlotDuringCompaction(t *testing.T) {
 	const slot = 35_123
-	fs := &openHookFs{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+	fs := &openHookFs{Fs: compactionFS(t)}
 	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{1}
 	writeLoose(t, s, root, slot)
@@ -285,8 +308,6 @@ func TestEarliestStoredSlotDuringCompaction(t *testing.T) {
 	requireEarliest(t, s, slot)
 }
 
-// The two roots collide in the old 64-stripe lock table. An unrelated
-// block must still make progress while a finalized pack is syncing.
 func TestCompactionDoesNotBlockAnotherRoot(t *testing.T) {
 	const slot = 35123
 	root, live := common.Hash{2}, common.Hash{66}
@@ -316,4 +337,159 @@ func TestCompactionDoesNotBlockAnotherRoot(t *testing.T) {
 	fs.let()
 	require.NoError(t, waitForResult(t, packed))
 	requireAllReadable(t, s, slot, root, 0, 1)
+}
+
+func TestCompactDirectorySync(t *testing.T) {
+	const slot = 35123
+	root := common.Hash{1}
+	packs := path.Dir(testPackFile(slot, root))
+	for _, dir := range []string{packs, path.Dir(packs)} {
+		t.Run(dir, func(t *testing.T) {
+			fs := newFailingFs(afero.NewMemMapFs())
+			s := implOf(newBatchHarness(t, fs))
+			writeLoose(t, s, root, slot)
+			require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1)))
+			fs.failSyncAt(dir, os.ErrPermission)
+			require.ErrorIs(t, s.compactColumns(t.Context(), slot, root), os.ErrPermission)
+			for i := range uint64(2) {
+				loose, err := s.exists(slot, root, i)
+				require.NoError(t, err)
+				require.True(t, loose)
+			}
+			fs.clearFailures()
+			s = implOf(newBatchHarness(t, fs))
+			require.NoError(t, s.compactColumns(t.Context(), slot, root))
+			requirePacked(t, s, slot, root, 0, 1)
+		})
+	}
+}
+
+func TestCompactWorkerStopJoins(t *testing.T) {
+	db := setupTestDB(t)
+	synctest.Test(t, func(t *testing.T) {
+		const slot = 64
+		root := common.Hash{12}
+		fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(slot, root))
+		s := implOf(newBatchHarness(t, fs))
+		cfg := s.beaconChainConfig
+		cfg.FuluForkEpoch, cfg.SecondsPerSlot = 0, 1
+		writeLoose(t, s, root, slot)
+		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1)))
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
+			return beacon_indicies.WriteHighestFinalized(tx, slot+cfg.SlotsPerEpoch)
+		}))
+		fs.armed.Store(true)
+		stop := StartColumnCompaction(t.Context(), db, s)
+		defer stop()
+		defer fs.let()
+		fs.waitForRename(t)
+		done := make(chan error, 1)
+		go func() { stop(); done <- nil }()
+		synctest.Wait()
+		require.Empty(t, done)
+		fs.let()
+		require.NoError(t, waitForResult(t, done))
+	})
+}
+
+func TestCompactConflicts(t *testing.T) {
+	const slot = 35123
+	root := common.Hash{6}
+	for _, tc := range []string{"slot", "index", "length", "bytes"} {
+		t.Run(tc, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			s := implOf(newBatchHarness(t, fs))
+			ctx := t.Context()
+			cols := batchTestSidecars(slot, 0, 1)
+			cols[0].SignedBlockHeader.Header.ProposerIndex = 1
+			require.NoError(t, s.WriteColumnSidecarsBatch(ctx, root, cols))
+			packName := testPackFile(slot, root)
+			before, err := afero.ReadFile(fs, packName)
+			require.NoError(t, err)
+			_, name := s.path(slot, root, 0)
+			switch tc {
+			case "slot", "index":
+				col := createTestDataColumnSidecar(slot, 2)
+				if tc == "slot" {
+					col.SignedBlockHeader.Header.Slot++
+				} else {
+					col.Index++
+				}
+				_, name = s.path(slot, root, 2)
+				require.NoError(t, s.encodeTo(name, col))
+			case "length", "bytes":
+				frame := packFrames(t, fs, slot, root, s.beaconChainConfig.NumberOfColumns)[0]
+				if tc == "length" {
+					// Extend into the next frame so the byte comparison alone would pass.
+					data := before[frame.off : frame.off+uint64(frame.n)+1]
+					require.NoError(t, afero.WriteFile(fs, name, data, 0o600))
+				} else {
+					cols[0].SignedBlockHeader.Header.ProposerIndex = 2
+					require.NoError(t, s.encodeTo(name, cols[0]))
+					info, err := fs.Stat(name)
+					require.NoError(t, err)
+					require.Equal(t, int64(frame.n), info.Size())
+				}
+			}
+			loose, err := afero.ReadFile(fs, name)
+			require.NoError(t, err)
+			require.ErrorIs(t, s.compactColumns(ctx, slot, root), errColumnConflict)
+			after, err := afero.ReadFile(fs, packName)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			got, err := afero.ReadFile(fs, name)
+			require.NoError(t, err)
+			require.Equal(t, loose, got)
+		})
+	}
+}
+
+func TestCompactBoundariesAndProgress(t *testing.T) {
+	ctx := t.Context()
+	db := setupTestDB(t)
+	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
+	cfg := s.beaconChainConfig
+	cfg.FuluForkEpoch = 2
+	start := cfg.SlotsPerEpoch * cfg.FuluForkEpoch
+	root := common.Hash{7}
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return beacon_indicies.WriteHighestFinalized(tx, start) }))
+	next, err := s.compactNext(ctx, db, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), next)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, start+2, root))
+		return beacon_indicies.WriteHighestFinalized(tx, start+cfg.SlotsPerEpoch)
+	}))
+	next, err = s.compactNext(ctx, db, 1)
+	require.NoError(t, err)
+	require.Equal(t, start+1, next)
+	writeLoose(t, s, root, start+2)
+	require.NoError(t, s.WriteColumnSidecars(ctx, root, 1, createTestDataColumnSidecar(start+2, 1)))
+	require.NoError(t, s.PruneBelow(start+2))
+	_, name := s.path(start+2, root, 1)
+	require.NoError(t, afero.WriteFile(s.fs, name, []byte{0x80}, 0o600))
+	next, err = s.compactNext(ctx, db, next)
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorContains(t, err, root.String())
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d", start+2))
+	require.ErrorContains(t, err, "column 1")
+	require.Equal(t, start+3, next)
+	require.NoError(t, s.PruneBelow(start+3))
+	require.NoError(t, s.compactColumns(ctx, start+2, root))
+}
+
+type shadowStatFS struct{ afero.Fs }
+
+func (fs shadowStatFS) Stat(name string) (os.FileInfo, error) { return nil, os.ErrPermission }
+
+func TestEarliestStoredSlotShadowStatFailure(t *testing.T) {
+	const slot = 35123
+	root := common.Hash{5}
+	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
+	fresh := NewDataColumnStore(shadowStatFS{s.fs}, s.beaconChainConfig, nil)
+	_, found, err := fresh.EarliestStoredSlot()
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.False(t, found)
 }

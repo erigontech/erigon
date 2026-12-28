@@ -48,8 +48,7 @@ type DataColumnStorage interface {
 
 type dataColumnStorageImpl struct {
 	bucketStore
-	rootsMu            sync.Mutex
-	roots              map[common.Hash]*columnRootLock
+	roots              keyedLocks[common.Hash]
 	beaconChainConfig  *clparams.BeaconChainConfig
 	emitters           *beaconevents.EventEmitter
 	bitmaps            *columnBitmaps
@@ -64,39 +63,7 @@ func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConf
 		bitmaps:           newColumnBitmaps(maxColumnBitmaps),
 	}
 	impl.bucketStore.init(fs)
-	impl.roots = make(map[common.Hash]*columnRootLock)
 	return impl
-}
-
-// Keep one lock per active block root. Callers can use different slots for
-// the same files, and unrelated roots must not wait behind pack I/O.
-type columnRootLock struct {
-	mu   sync.RWMutex
-	refs int
-}
-
-// Count waiters before they block. Hold rootsMu only for the lookup and
-// bookkeeping, never while waiting for the root lock.
-func (s *dataColumnStorageImpl) retainRoot(root common.Hash) *sync.RWMutex {
-	s.rootsMu.Lock()
-	defer s.rootsMu.Unlock()
-	l := s.roots[root]
-	if l == nil {
-		l = new(columnRootLock)
-		s.roots[root] = l
-	}
-	l.refs++
-	return &l.mu
-}
-
-func (s *dataColumnStorageImpl) releaseRoot(root common.Hash) {
-	s.rootsMu.Lock()
-	defer s.rootsMu.Unlock()
-	l := s.roots[root]
-	l.refs--
-	if l.refs == 0 {
-		delete(s.roots, root)
-	}
 }
 
 func (s *dataColumnStorageImpl) columnKey(slot uint64, root common.Hash) columnKey {
@@ -159,10 +126,7 @@ func (s *dataColumnStorageImpl) WriteColumnSidecarsBatch(ctx context.Context, bl
 
 func (s *dataColumnStorageImpl) writeColumns(blockRoot common.Hash, slot uint64, entries []batchEntry, sidecars []*cltypes.DataColumnSidecar, sendEvent bool) error {
 	created, err := func() ([]int, error) {
-		lock := s.retainRoot(blockRoot)
-		defer s.releaseRoot(blockRoot)
-		lock.Lock()
-		defer lock.Unlock()
+		defer s.roots.lock(blockRoot).unlock()
 		if !s.startWrite(slot) {
 			return nil, nil
 		}
@@ -197,11 +161,9 @@ type batchEntry struct {
 // writeMissingAdmitted stores the entries that are not stored yet, skipping the rest: all in one new pack file
 // when the root has no pack and the batch qualifies, else as loose files renamed into place only after all are
 // fsynced. existing and created hold positions into entries, also when err is set; entries left out of both
-// were not stored. The caller holds startWrite and the stripe lock that serializes writes of these files.
+// were not stored. The caller holds startWrite and the root lock.
 func (s *dataColumnStorageImpl) writeMissingAdmitted(slot uint64, root common.Hash, entries []batchEntry) (existing, created []int, err error) {
-	l := s.forBucket(slot / subdivisionSlot)
-	l.RLock()
-	defer l.RUnlock()
+	defer s.bucketLocks.rlock(slot / subdivisionSlot).runlock()
 	pk, packErr := s.openPack(slot, root)
 	if packErr != nil {
 		pk = &pack{}
@@ -318,7 +280,6 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		}
 		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
-	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
 	data.BlockRoot = blockRoot
 	data.Slot = slot
 	return data, nil
@@ -376,10 +337,7 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 	if len(columnIndices) == 0 {
 		return nil
 	}
-	lock := s.retainRoot(blockRoot)
-	defer s.releaseRoot(blockRoot)
-	lock.Lock()
-	defer lock.Unlock()
+	defer s.roots.lock(blockRoot).unlock()
 	deleted := false
 	defer func() {
 		if deleted {
@@ -462,10 +420,7 @@ func (s *dataColumnStorageImpl) WriteStream(w io.Writer, slot uint64, blockRoot 
 
 // GetSavedColumnIndex returns the list of saved column indices for the given slot and block root.
 func (s *dataColumnStorageImpl) GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error) {
-	lock := s.retainRoot(blockRoot)
-	defer s.releaseRoot(blockRoot)
-	lock.RLock()
-	defer lock.RUnlock()
+	defer s.roots.rlock(blockRoot).runlock()
 	key := s.columnKey(slot, blockRoot)
 	if !s.startWrite(slot) {
 		return s.scanSavedColumns(slot, key)

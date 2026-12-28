@@ -46,6 +46,10 @@ For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sideca
 
 * `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history. On a supernode, a non-zero value also turns off [lazy blob mode](#lazy-blob-mode).
 
+Caplin can combine finalized columns into pack files. Columns received after the compactor visits a slot stay in separate files and remain readable. Windows nodes can read packs but do not run background compaction.
+
+**Before downgrading** to Erigon 3.8 or earlier, keep a backup of your column data. Erigon 3.9 supports pack files. Versions without pack support cannot serve columns stored only in packs. To serve them again, run a compatible version or restore a backup with individual column files.
+
 ### Lazy Blob Mode
 
 From Fulu on, a supernode (a node that has every data column in custody) can rebuild the blobs of a block from its columns, so it does not need to store the blob sidecars as well. In lazy mode Caplin stores the columns of a block but no blob sidecars, and the blob endpoints build the blobs from the columns when they are requested: `/eth/v1/beacon/blobs` for every block from Fulu on, and `/eth/v1/beacon/blob_sidecars` for Fulu blocks only.

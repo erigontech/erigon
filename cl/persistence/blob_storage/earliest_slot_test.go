@@ -154,8 +154,8 @@ func TestEarliestStoredSlotIsNotLoweredByAWriteThatWasRemovedBeforeItIsRecorded(
 	removed := make(chan error, 1)
 	remove := func() error { return s.RemoveColumnSidecars(t.Context(), 35_123, root, 0) }
 	s.earliest.beforeWritten = func() {
-		lock := s.retainRoot(root)
-		defer s.releaseRoot(root)
+		lock := s.roots.retain(root)
+		defer lock.release()
 		if lock.TryLock() {
 			lock.Unlock()
 			removed <- remove()
