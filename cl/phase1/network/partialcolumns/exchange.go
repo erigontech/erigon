@@ -73,6 +73,7 @@ var (
 	usefulCellsCounter     = metrics.GetOrCreateCounter("caplin_partial_columns_useful_cells_total")
 	sentCellsCounter       = metrics.GetOrCreateCounter("caplin_partial_columns_sent_cells_total")
 	droppedMessagesCounter = metrics.GetOrCreateCounter("caplin_partial_columns_dropped_messages_total")
+	droppedFeedbackCounter = metrics.GetOrCreateCounter("caplin_partial_columns_dropped_feedback_total")
 )
 
 type peerStates = map[peer.ID]*peerState
@@ -282,8 +283,10 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 			x.addFeedback(topic, from, pubsub.PeerFeedbackInvalidMessage)
 			return err
 		}
-		x.peerState(peers, from).update(available, requests, time.Now())
-		x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
+		if b := x.knownBlock(groupID.BeaconBlockRoot); b == nil || b.slot == groupID.Slot {
+			x.peerState(peers, from).update(available, requests, time.Now())
+			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
+		}
 	}
 	if len(rpc.PartialMessage) > 0 && !x.enqueue(cellMessage{from: from, topic: topic, groupID: groupID, column: column, sidecar: rpc.PartialMessage}) {
 		droppedMessagesCounter.Inc()
@@ -392,22 +395,21 @@ func (x *exchange) receive(m cellMessage) error {
 	return nil
 }
 
-func (x *exchange) onReject(source string, root common.Hash, column uint64) {
-	x.addColumnFeedback(root, column, pubsub.PeerFeedbackInvalidMessage, source)
+func (x *exchange) onReject(source string, b *blockInfo, column uint64) {
+	x.addColumnFeedback(b.slot, column, pubsub.PeerFeedbackInvalidMessage, source)
 }
 
-func (x *exchange) onProgress(root common.Hash, column uint64, added int, sources []string) {
+func (x *exchange) onProgress(b *blockInfo, column uint64, added int, sources []string) {
 	usefulCellsCounter.AddInt(added)
-	x.markColumn(columnRef{root: root, column: column})
-	x.addColumnFeedback(root, column, pubsub.PeerFeedbackUsefulMessage, sources...)
+	x.markColumn(columnRef{root: b.root, column: column})
+	x.addColumnFeedback(b.slot, column, pubsub.PeerFeedbackUsefulMessage, sources...)
 }
 
-func (x *exchange) addColumnFeedback(root common.Hash, column uint64, kind pubsub.PeerFeedbackKind, sources ...string) {
-	b := x.knownBlock(root)
-	if b == nil || len(sources) == 0 {
+func (x *exchange) addColumnFeedback(slot, column uint64, kind pubsub.PeerFeedbackKind, sources ...string) {
+	if len(sources) == 0 {
 		return
 	}
-	topic, ok := x.config.topic(b.slot, column)
+	topic, ok := x.config.topic(slot, column)
 	if !ok {
 		return
 	}
@@ -419,10 +421,12 @@ func (x *exchange) addColumnFeedback(root common.Hash, column uint64, kind pubsu
 func (x *exchange) addFeedback(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(x.feedback) < maxQueuedFeedback {
-		x.feedback = append(x.feedback, feedback{topic: topic, peer: from, kind: kind})
-		x.wakePublisher()
+	if len(x.feedback) == maxQueuedFeedback {
+		droppedFeedbackCounter.Inc()
+		return
 	}
+	x.feedback = append(x.feedback, feedback{topic: topic, peer: from, kind: kind})
+	x.wakePublisher()
 }
 
 // markColumn publishes the column again, if its block is under assembly.
@@ -484,23 +488,22 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 	return dirty, feedback
 }
 
-// refresh publishes all columns again, for new mesh peers and repeated requests.
+// refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests.
 func (x *exchange) refresh() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for root, b := range x.blocks {
-		x.markBlock(root, b)
+		if x.isRecent(b.slot) {
+			x.markBlock(root, b)
+		}
 	}
 }
 
 // publish sends each peer what it needs to know or requested about the column.
 func (x *exchange) publish(ref columnRef) error {
 	column, ok := x.assembler.snapshot(ref.root, ref.column)
-	if !ok { // the block was dropped, or the column is not needed
-		return nil
-	}
-	if !x.isRecent(column.slot) {
-		return nil // the block stays until the assembler drops it, because its queued cells can still give feedback
+	if !ok || !x.isRecent(column.slot) {
+		return nil // the block was dropped or is too old, or the column is not needed
 	}
 	topic, ok := x.config.topic(column.slot, column.index)
 	if !ok {

@@ -65,14 +65,14 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	h := &harness{t: t}
-	h.assembler = newAssembler(t.Context(), h.onComplete, func(source string, root common.Hash, column uint64) {
-		h.addBlock(testBlock(root, 10, 1, column)) // blocks if the lock is held
+	h.assembler = newAssembler(t.Context(), h.onComplete, func(source string, b *blockInfo, column uint64) {
+		h.addBlock(testBlock(b.root, 10, 1, column)) // blocks if the lock is held
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.rejected = append(h.rejected, fmt.Sprintf("%s/%d", source, column))
-		require.Equal(t, testRoot, root)
-	}, func(root common.Hash, column uint64, added int, sources []string) {
-		h.snapshot(root, column) // blocks if the lock is held
+		require.Equal(t, testRoot, b.root)
+	}, func(b *blockInfo, column uint64, added int, sources []string) {
+		h.snapshot(b.root, column) // blocks if the lock is held
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.progressed = append(h.progressed, fmt.Sprintf("%d: %d %v", column, added, sources))
@@ -1248,7 +1248,7 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 			completed <- sidecar
 		}
 		return nil
-	}, func(source string, _ common.Hash, _ uint64) { rejected <- source }, ignoreProgress)
+	}, func(source string, _ *blockInfo, _ uint64) { rejected <- source }, ignoreProgress)
 	cells, commitments := realCells(t, blobs, columns)
 	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, commitments: commitments, needed: columnRange(columns)})
 	a.addBlock(testBlock(common.Hash{2}, 10, blobs, columnRange(columns)...))
@@ -1271,7 +1271,7 @@ func TestAssemblerWithRealProofs(t *testing.T) {
 	require.ElementsMatch(t, []uint64{0, 1, 2, 3}, indices)
 }
 
-func ignoreProgress(common.Hash, uint64, int, []string) {}
+func ignoreProgress(*blockInfo, uint64, int, []string) {}
 
 func receive[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()

@@ -149,7 +149,8 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 	}
 	node.ext = node.extension()
 	require.NoError(n.t, node.ext.Init(node))
-	node.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) (err error) {
+	node.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error {
+		var err error // not a named result: run can return before the loop sets it
 		if !node.run(func() { err = node.ext.PublishPartial(topic, groupID, actions) }) {
 			return node.ctx.Err()
 		}
@@ -750,7 +751,41 @@ func TestExchangeStopsPublishingOldBlocks(t *testing.T) {
 	})
 }
 
-func TestExchangeRejectsCellsOfOldBlock(t *testing.T) {
+func TestExchangeRefreshesRecentBlocks(t *testing.T) {
+	slot := uint64(testSlot)
+	x := newExchange(t.Context(), exchangeConfig{
+		beacon:      &clparams.MainnetBeaconConfig,
+		currentSlot: func() uint64 { return slot },
+		block:       func(root common.Hash) (blockInfo, error) { return testBlock(root, testSlot, testBlobs, 1, 2), nil },
+	})
+	require.NoError(t, x.addBlock(testRoot))
+	for _, want := range []int{2, 2, 0} {
+		x.takeWork()
+		x.refresh()
+		require.Len(t, x.dirty, want, "slot %d", slot)
+		slot++
+	}
+}
+
+func TestExchangeIgnoresMetadataOfOtherSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1)
+		require.NoError(t, a.addBlock(testRoot))
+		receive := func(groupID []byte) peerStates {
+			peers := make(peerStates)
+			metadata := encodeTestMetadata(t, bits(testBlobs), bits(testBlobs))
+			require.NoError(t, a.onIncomingRPC("b", peers, &pb.PartialMessagesExtension{
+				TopicID: new(testTopic(1)), GroupID: groupID, PartsMetadata: metadata,
+			}))
+			return peers
+		}
+		require.NotEmpty(t, receive(testGroupID))
+		require.Empty(t, receive(groupIDOf(testRoot, testSlot+1)))
+		require.NotEmpty(t, receive(groupIDOf(common.Hash{9}, testSlot)), "the block can be imported later")
+	})
+}
+
+func TestExchangeRejectsCellsOfDroppedBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		a := n.add("a", 1)
@@ -762,6 +797,12 @@ func TestExchangeRejectsCellsOfOldBlock(t *testing.T) {
 		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, badCell(1, 0))))
 		n.slot.Add(2)
 		wait(2 * refreshInterval)
+		for i := range byte(maxBlocks) {
+			root := common.Hash{i + 2}
+			a.imported[root] = testBlock(root, testSlot+2, testBlobs, 1)
+			require.NoError(t, a.addBlock(root))
+		}
+		require.NotContains(t, a.blocks, testRoot)
 		require.Empty(t, a.feedback)
 		close(hold)
 		synctest.Wait()

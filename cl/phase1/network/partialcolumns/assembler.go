@@ -85,10 +85,10 @@ type assembler struct {
 	// reject reports a source that sent an invalid cell of the block, once for each block. After the budget of the block
 	// is used up, it can report a source again. If the source sent cells of several columns, the invalid one can be in
 	// another column than the given one. addCells and addColumn can call it before they return.
-	reject func(source string, root common.Hash, column uint64)
+	reject func(source string, b *blockInfo, column uint64)
 	// progress reports new verified cells of a column. sources are the peers whose cells were the first valid ones that
 	// they sent for this column. added counts the cells of all sources; it is 0 after addColumn.
-	progress func(root common.Hash, column uint64, added int, sources []string)
+	progress func(b *blockInfo, column uint64, added int, sources []string)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
 	verifySlots chan struct{}
@@ -163,8 +163,8 @@ type columnProgress struct {
 func newAssembler(
 	ctx context.Context,
 	complete func(context.Context, []*cltypes.DataColumnSidecar) error,
-	reject func(string, common.Hash, uint64),
-	progress func(common.Hash, uint64, int, []string),
+	reject func(string, *blockInfo, uint64),
+	progress func(*blockInfo, uint64, int, []string),
 ) *assembler {
 	return &assembler{
 		ctx:         ctx,
@@ -276,22 +276,32 @@ func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialC
 	if len(cells) == 0 {
 		return nil
 	}
+	b := a.block(root)
+	if b == nil {
+		return errUnknownBlock
+	}
 	index := cells[0].Column
-	err := a.queueCells(from, root, cells)
+	err := a.queueCells(b, from, cells)
 	if errors.Is(err, errInvalidCell) {
-		a.reject(from, root, index)
+		a.reject(from, &b.blockInfo, index)
 	}
 	return err
 }
 
-func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) error {
+// block returns nil if the block has no columns under assembly.
+func (a *assembler) block(root common.Hash) *block {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.blocks[root]
+}
+
+func (a *assembler) queueCells(b *block, from string, cells []das.PartialCell) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.ctx.Err(); err != nil {
 		return err
 	}
-	b, ok := a.blocks[root]
-	if !ok {
+	if a.blocks[b.root] != b {
 		return errUnknownBlock
 	}
 	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob < 0 || cell.Blob >= b.commitments.Len() }) {
@@ -449,21 +459,24 @@ func (b *block) batchLimit() int {
 // addColumn takes a full column that was validated and stored in another way. It returns errUnknownBlock if the block has
 // no columns under assembly, and ignores a column that is not needed.
 func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) error {
-	rejected, changed, err := a.setColumn(root, sidecar)
+	b := a.block(root)
+	if b == nil {
+		return errUnknownBlock
+	}
+	rejected, changed, err := a.setColumn(b, sidecar)
 	for _, r := range rejected {
-		a.reject(r.source.id, root, r.column)
+		a.reject(r.source.id, &b.blockInfo, r.column)
 	}
 	if changed {
-		a.progress(root, sidecar.Index, 0, nil)
+		a.progress(&b.blockInfo, sidecar.Index, 0, nil)
 	}
 	return err
 }
 
-func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) (rejected []rejection, changed bool, err error) {
+func (a *assembler) setColumn(b *block, sidecar *cltypes.DataColumnSidecar) (rejected []rejection, changed bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	b, ok := a.blocks[root]
-	if !ok {
+	if a.blocks[b.root] != b {
 		return nil, false, errUnknownBlock
 	}
 	c, ok := b.columns[sidecar.Index]
@@ -511,10 +524,10 @@ func (a *assembler) verifyQueue(b *block) {
 		valid, invalid := a.verifyBatch(b, batch)
 		rejected, progress := a.apply(b, valid, invalid)
 		for _, r := range rejected {
-			a.reject(r.source.id, b.root, r.column)
+			a.reject(r.source.id, &b.blockInfo, r.column)
 		}
 		for _, p := range progress {
-			a.progress(b.root, p.column, p.added, p.sources)
+			a.progress(&b.blockInfo, p.column, p.added, p.sources)
 		}
 	}
 }
