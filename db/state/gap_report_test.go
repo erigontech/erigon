@@ -111,6 +111,7 @@ func TestUnusableReport_NamesAFileInsideCoverageThatCannotBeRead(t *testing.T) {
 	require.Empty(t, gapReport(d.dirtyFiles, d.Accessors, nil, 3*alignStepSize, visible),
 		"coverage is whole: the gap report has nothing to say, which is why this case went unseen")
 
+	// OpenFolder's own recompute was this file's first sighting.
 	report := unusableReport(d.dirtyFiles, d.Accessors, nil, visible)
 	require.Contains(t, report, "accounts.0-2.kv", "the file the node holds and cannot use")
 	require.Contains(t, report, "btindex", "why it cannot be read")
@@ -138,4 +139,37 @@ func TestUnusableReport_SaysNothingAboutASupersededOrUnreachedFile(t *testing.T)
 	defer at.Close()
 
 	require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, at.d[kv.AccountsDomain].files))
+}
+
+// An accessor still being built is unreadable in exactly the way a stranded
+// file is, so the first sighting must say nothing and the file must drop out
+// again once it becomes readable.
+func TestUnusableReport_StaysSilentOnAFirstSighting(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+	all := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	generateStateFiles(t, agg.Dirs(), all)
+	generateCommitmentFile(t, agg.Dirs(), all)
+	generateStandaloneIIFiles(t, agg.Dirs(), all)
+	cover := []testFileRange{{0, 2}}
+	generateStateFiles(t, agg.Dirs(), cover)
+	generateCommitmentFile(t, agg.Dirs(), cover)
+	generateStandaloneIIFiles(t, agg.Dirs(), cover)
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapDomain, "v1.0-accounts.0-2.bt")))
+	require.NoError(t, agg.OpenFolder(db))
+
+	d := agg.d[kv.AccountsDomain]
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	visible := at.d[kv.AccountsDomain].files
+
+	d.dirtyFiles.Scan(func(item *FilesItem) bool {
+		item.unusableSeen.Store(false)
+		return true
+	})
+
+	require.Empty(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
+		"a file seen unusable once may simply be waiting for the accessor being built for it")
+	require.Contains(t, unusableReport(d.dirtyFiles, d.Accessors, nil, visible),
+		"accounts.0-2.kv", "unusable across two recomputes is a condition, not a moment")
 }

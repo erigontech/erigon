@@ -189,6 +189,12 @@ type FilesItem struct {
 	version version.Version
 
 	canDelete atomic.Bool
+
+	// unusableSeen records that this file was already unusable inside
+	// covered range at the previous visibility recompute. A file whose
+	// accessor is still being built is unreadable in the same way, so one
+	// sighting says nothing.
+	unusableSeen atomic.Bool
 }
 
 func newFilesItem(startTxNum, endTxNum uint64) *FilesItem {
@@ -1314,6 +1320,10 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 // occupies, while the idle reconcile retires only what a visible file covers,
 // so neither touches it. gapReport is silent here because coverage does not
 // stop.
+//
+// Reported only once a file has been unusable across two recomputes: an
+// accessor still being built is unreadable in exactly the same way, and that
+// is a moment rather than a condition.
 func unusableReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, visible visibleFiles) string {
 	end := contiguousEnd(visible)
 	shown := make(map[*FilesItem]struct{}, len(visible))
@@ -1323,12 +1333,18 @@ func unusableReport(files *DirtyFiles, l statecfg.Accessors, checker func(startT
 	unusable := make([]string, 0, files.Len())
 	files.Scan(func(item *FilesItem) bool {
 		if item.endTxNum > end {
+			item.unusableSeen.Store(false)
 			return true
 		}
 		if _, ok := shown[item]; ok {
+			item.unusableSeen.Store(false)
 			return true
 		}
 		if gapRefusalFallback(item, files) == subsumedRefusal {
+			item.unusableSeen.Store(false)
+			return true
+		}
+		if !item.unusableSeen.Swap(true) {
 			return true
 		}
 		refusal := visibilityRefusal(item, l, checker)
