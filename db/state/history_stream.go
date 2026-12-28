@@ -68,7 +68,7 @@ func (hi *HistoryRangeAsOfFiles) init(iiFiles visibleFiles) error {
 		// TODO: seek(from)
 		g := hi.hc.iit.dataReader(item.src.decompressor)
 
-		idx := hi.hc.iit.statelessIdxReader(i)
+		idx := hi.hc.iit.files[i].reader
 		var offset, keyOrdinal uint64
 		if len(hi.from) > 0 {
 			n := item.src.decompressor.Count() / 2
@@ -769,7 +769,7 @@ func (ht *HistoryTraceKeyFiles) advance() error {
 		}
 
 		if ht.seqItr == nil {
-			idxReader := ht.hc.iit.statelessIdxReader(ht.fileIdx)
+			idxReader := ht.hc.iit.files[ht.fileIdx].reader
 			getter := ht.hc.iit.statelessGetter(ht.fileIdx)
 
 			hi, lo := idxReader.Sum(ht.key)
