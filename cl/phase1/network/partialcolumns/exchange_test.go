@@ -36,6 +36,7 @@ import (
 	"github.com/libp2p/go-libp2p-pubsub/partialmessages"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -71,6 +72,12 @@ type testNetwork struct {
 
 	mu   sync.Mutex
 	sent []string // cell messages, as "from>to column:blobs"
+}
+
+func (n *testNetwork) sentCells() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.sent)
 }
 
 // testNode is an exchange with its own pubsub loop.
@@ -131,7 +138,7 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 			node.sync()
 			return testTopic(column), slot == testSlot && slices.Contains(columns, column)
 		},
-		cells: testPrepare,
+		cells: testPrepare(testBlobs),
 		complete: func(_ context.Context, columns []*cltypes.DataColumnSidecar) error {
 			for _, c := range columns {
 				node.completed = append(node.completed, c.Index)
@@ -181,19 +188,21 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 }
 
 // testPrepare does what the data column service does for a partial sidecar without KZG.
-func testPrepare(_ context.Context, column uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
-	if groupID.Slot != testSlot {
-		return nil, errors.New("wrong slot")
+func testPrepare(blobs int) func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
+	return func(_ context.Context, column uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
+		if groupID.Slot != testSlot {
+			return nil, errors.New("wrong slot")
+		}
+		present := sidecar.CellsPresentBitmap.GetOnIndices()
+		if sidecar.CellsPresentBitmap.Bits() != blobs || len(present) == 0 || sidecar.PartialColumn.Len() != len(present) || sidecar.KzgProofs.Len() != len(present) {
+			return nil, errors.New("wrong number of cells")
+		}
+		var cells []das.PartialCell
+		for i, blob := range present {
+			cells = append(cells, das.PartialCell{Column: column, Blob: blob, Cell: sidecar.PartialColumn.Get(i), Proof: sidecar.KzgProofs.Get(i)})
+		}
+		return cells, nil
 	}
-	blobs := sidecar.CellsPresentBitmap.GetOnIndices()
-	if len(blobs) == 0 || sidecar.PartialColumn.Len() != len(blobs) || sidecar.KzgProofs.Len() != len(blobs) {
-		return nil, errors.New("wrong number of cells")
-	}
-	var cells []das.PartialCell
-	for i, blob := range blobs {
-		cells = append(cells, das.PartialCell{Column: column, Blob: blob, Cell: sidecar.PartialColumn.Get(i), Proof: sidecar.KzgProofs.Get(i)})
-	}
-	return cells, nil
 }
 
 func (n *testNetwork) connect(a, b *testNode) {
@@ -245,7 +254,9 @@ func (n *testNode) SendRPC(to peer.ID, rpc *pb.PartialMessagesExtension, _ bool)
 		n.metadata++
 	} else {
 		sidecar := cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion)
-		require.NoError(n.network.t, decodeCanonicalSSZ(sidecar, rpc.PartialMessage, clparams.GloasVersion))
+		if !assert.NoError(n.network.t, decodeCanonicalSSZ(sidecar, rpc.PartialMessage, clparams.GloasVersion)) {
+			return // this is not the goroutine of the test
+		}
 		column, _ := columnOfTopic(rpc.GetTopicID())
 		n.network.mu.Lock()
 		n.network.sent = append(n.network.sent, fmt.Sprintf("%s>%s %d:%v", string(n.id), string(to), column, sidecar.CellsPresentBitmap.GetOnIndices()))
@@ -336,15 +347,15 @@ func TestExchangeSpreadsColumns(t *testing.T) {
 			require.NoError(t, node.addBlock(testRoot))
 		}
 		synctest.Wait()
-		require.Empty(t, n.sent)
+		require.Empty(t, n.sentCells())
 
 		require.NoError(t, a.addColumn(testColumn(1)))
 		require.NoError(t, c.addColumn(testColumn(2)))
 		synctest.Wait()
 		sent := []string{"a>b 1:[0 1 2]", "b>c 1:[0 1 2]", "c>b 2:[0 1 2]", "b>a 2:[0 1 2]"}
-		require.ElementsMatch(t, sent, n.sent, "without waiting for a refresh")
+		require.ElementsMatch(t, sent, n.sentCells(), "without waiting for a refresh")
 		wait(10 * time.Second)
-		require.ElementsMatch(t, sent, n.sent, "each cell is sent once")
+		require.ElementsMatch(t, sent, n.sentCells(), "each cell is sent once")
 		require.Equal(t, []uint64{2}, a.completed)
 		require.ElementsMatch(t, []uint64{1, 2}, b.completed)
 		require.Equal(t, []uint64{1}, c.completed)
@@ -363,7 +374,7 @@ func TestExchangeCombinesCellsOfPeers(t *testing.T) {
 		require.NoError(t, a.assembler.addCells("x", testRoot, []das.PartialCell{testCell(1, 0)}))
 		require.NoError(t, b.assembler.addCells("y", testRoot, []das.PartialCell{testCell(1, 1), testCell(1, 2)}))
 		synctest.Wait()
-		require.ElementsMatch(t, []string{"a>b 1:[0]", "b>a 1:[1 2]"}, n.sent)
+		require.ElementsMatch(t, []string{"a>b 1:[0]", "b>a 1:[1 2]"}, n.sentCells())
 		require.Equal(t, []uint64{1}, a.completed)
 		require.Equal(t, []uint64{1}, b.completed)
 	})
@@ -382,13 +393,13 @@ func TestExchangeSendsOnlyRequestedCells(t *testing.T) {
 		require.ErrorIs(t, b.addBlock(testRoot), errUnknownBlock)
 		require.ErrorIs(t, b.addColumn(testColumn(1)), errUnknownBlock)
 		wait(5 * time.Second)
-		require.Empty(t, n.sent, "b does not know the block, so it did not request cells")
+		require.Empty(t, n.sentCells(), "b does not know the block, so it did not request cells")
 		require.Equal(t, 2, a.metadata, "a complete column is announced once")
 
 		b.imported[testRoot] = testBlock(testRoot, testSlot, testBlobs, 1)
 		require.NoError(t, b.addBlock(testRoot))
 		synctest.Wait()
-		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
 	})
 }
 
@@ -401,7 +412,7 @@ func TestExchangeWithoutPartialRequests(t *testing.T) {
 		require.NoError(t, b.addBlock(testRoot))
 		require.NoError(t, a.addColumn(testColumn(1)))
 		synctest.Wait()
-		require.Empty(t, n.sent, "b gets full messages")
+		require.Empty(t, n.sentCells(), "b gets full messages")
 		require.NotZero(t, a.metadata)
 		require.Nil(t, a.state(1, "b").sent)
 	})
@@ -419,7 +430,7 @@ func TestExchangeSendsPeersDifferentCells(t *testing.T) {
 		require.NoError(t, a.receiveFrom("d", testTopic(1), testGroupID, encodeTestMetadata(t, bits(4), bits(4, 0, 1, 2, 3)), nil))
 		require.NoError(t, a.addColumn(testColumn(1)))
 		synctest.Wait()
-		require.ElementsMatch(t, []string{"a>b 1:[1 2]", "a>c 1:[0]"}, n.sent)
+		require.ElementsMatch(t, []string{"a>b 1:[1 2]", "a>c 1:[0]"}, n.sentCells())
 	})
 }
 
@@ -466,9 +477,9 @@ func TestExchangeSendsLostCellsAgain(t *testing.T) {
 		require.NoError(t, b.addBlock(testRoot))
 		require.NoError(t, a.addColumn(testColumn(1)))
 		synctest.Wait()
-		require.Len(t, n.sent, 1)
+		require.Len(t, n.sentCells(), 1)
 		wait(20 * time.Second)
-		require.Len(t, n.sent, 1+maxResends)
+		require.Len(t, n.sentCells(), 1+maxResends)
 		require.Empty(t, b.completed)
 	})
 }
@@ -484,10 +495,10 @@ func TestExchangeRetriesWhenOutboundQueueWasFull(t *testing.T) {
 		a.run(func() { a.full = true })
 		require.NoError(t, a.addColumn(testColumn(1)))
 		synctest.Wait()
-		require.Empty(t, n.sent)
+		require.Empty(t, n.sentCells())
 		a.run(func() { a.full = false })
 		wait(refreshInterval / 2)
-		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
 		require.Equal(t, []uint64{1}, b.completed)
 	})
 }
@@ -508,7 +519,7 @@ func TestExchangeForgetsStateOfClosedStream(t *testing.T) {
 		a.openStream("b")
 		wait(refreshInterval)
 		require.Equal(t, before+1, a.metadata, "b is told again")
-		require.Len(t, n.sent, 1)
+		require.Len(t, n.sentCells(), 1)
 	})
 }
 
@@ -522,10 +533,10 @@ func TestExchangeKeepsRequestFromBeforeStreamOpens(t *testing.T) {
 		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, encodeTestMetadata(t, bits(3), bits(3, 0, 1, 2)), nil))
 		require.NoError(t, a.addColumn(testColumn(1)))
 		wait(refreshInterval)
-		require.Empty(t, n.sent)
+		require.Empty(t, n.sentCells())
 		a.openStream("b")
 		wait(refreshInterval)
-		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
 	})
 }
 
@@ -538,7 +549,7 @@ func TestExchangeSendsAllCellsAfterPeerDroppedBlock(t *testing.T) {
 		require.NoError(t, b.addBlock(testRoot))
 		require.NoError(t, b.assembler.addCells("x", testRoot, []das.PartialCell{testCell(1, 0)}))
 		synctest.Wait()
-		require.Equal(t, []string{"b>a 1:[0]"}, n.sent)
+		require.Equal(t, []string{"b>a 1:[0]"}, n.sentCells())
 		// Other blocks took its place.
 		delete(b.blocks, testRoot)
 		delete(b.assembler.blocks, testRoot)
@@ -561,7 +572,7 @@ func TestExchangeKeepsRequestUntilImport(t *testing.T) {
 		}
 		require.NoError(t, a.addColumn(testColumn(1)))
 		synctest.Wait()
-		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sent)
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
 	})
 }
 
@@ -596,6 +607,40 @@ func TestExchangeGossipsCompleteColumns(t *testing.T) {
 	})
 }
 
+func TestExchangeGossipsOnlyCompleteColumns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a := n.add("a", 1)
+		publish, calls := a.publishPartial, 0
+		a.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error {
+			if calls++; calls == 2 { // the group exists, and the snapshot has no cells
+				require.NoError(t, a.addColumn(testColumn(1)))
+				a.run(func() {
+					sendTracer{a.exchange}.OnNewOutboundStream("b", "")
+					a.ext.EmitGossip(testTopic(1), []peer.ID{"b"})
+				})
+			}
+			return publish(topic, groupID, actions)
+		}
+		require.NoError(t, a.addBlock(testRoot))
+		wait(refreshInterval)
+		require.Equal(t, bits(3, 0, 1, 2), a.state(1, "b").told)
+		require.Equal(t, 1, a.metadata, "the peer is not told that the column was incomplete")
+	})
+}
+
+func TestExchangeRejectsConflictWithoutBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1)
+		require.NoError(t, a.receiveFrom("b", testTopic(1), testGroupID, nil, encodeTestCells(t, testCell(1, 0))))
+		a.assembler.mu.Lock()
+		a.assembler.blocks[testRoot].budget = 0
+		a.assembler.mu.Unlock()
+		require.NoError(t, a.receiveFrom("c", testTopic(1), testGroupID, nil, encodeTestCells(t, badCell(1, 0))))
+		require.Equal(t, []string{"b 1 useful", "c 1 invalid"}, a.feedback)
+	})
+}
+
 func TestExchangeRejectsInvalidMessages(t *testing.T) {
 	metadata := encodeTestMetadata(t, bits(3), bits(3, 0, 1, 2))
 	cells := encodeTestCells(t, testCell(1, 0))
@@ -621,6 +666,8 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"metadata with two sizes":  {groupID: testGroupID, metadata: encodeTestMetadata(t, bits(3), bits(4)), invalid: true},
 		"metadata above the limit": {groupID: testGroupID, metadata: encodeTestMetadata(t, bits(tooManyBlobs), bits(tooManyBlobs)), invalid: true},
 		"malformed sidecar":        {groupID: testGroupID, sidecar: cells[:100], invalid: true},
+		"sidecar above the limit":  {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, maxSidecarSize(int(tooManyBlobs)-1)+1), invalid: true},
+		"sidecar at the limit":     {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, maxSidecarSize(int(tooManyBlobs)-1))},
 		"trailing bytes":           {groupID: testGroupID, sidecar: append(slices.Clone(cells), 0), invalid: true},
 		"no cells":                 {groupID: testGroupID, sidecar: encodeTestCells(t), invalid: true},
 		"invalid cell":             {groupID: testGroupID, sidecar: encodeTestCells(t, badCell(1, 0)), invalid: true},
@@ -693,7 +740,6 @@ func TestExchangeLimitsQueue(t *testing.T) {
 			}
 			return n
 		}
-		require.Zero(t, fill("a", x.maxMessageSize+1))
 		x.maxMessageSize = maxQueuedBytesPerPeer / 2 // as with more blobs
 		require.Equal(t, 2, fill("a", x.maxMessageSize))
 		require.Zero(t, fill("a", 1), "limit of the bytes of one peer")
@@ -717,10 +763,20 @@ func TestExchangeLimitsQueue(t *testing.T) {
 		require.Empty(t, x.queuedByPeer)
 		require.Empty(t, x.received)
 
-		for range maxQueuedFeedback + 1 {
-			x.addFeedback("", "a", pubsub.PeerFeedbackInvalidMessage)
+		addFeedback := func(from string) int {
+			before := len(x.feedback)
+			for range maxQueuedFeedback {
+				x.addFeedback("", peer.ID(from), pubsub.PeerFeedbackInvalidMessage)
+			}
+			return len(x.feedback) - before
 		}
-		require.Len(t, x.feedback, maxQueuedFeedback)
+		require.Equal(t, maxQueuedFeedbackPerPeer, addFeedback("a"), "limit of one peer")
+		for from := 'b'; len(x.feedback) < maxQueuedFeedback; from++ {
+			require.NotZero(t, addFeedback(string(from)))
+		}
+		require.Zero(t, addFeedback("z"), "limit of all peers")
+		x.takeWork()
+		require.Equal(t, maxQueuedFeedbackPerPeer, addFeedback("a"))
 	})
 }
 
@@ -940,7 +996,7 @@ func TestPeerStateIgnoresWrongLength(t *testing.T) {
 	p.delivered(column.have(), bits(3, 0), now)
 	p.update(bits(4, 0, 1), bits(4, 0, 1, 2, 3), now)
 	require.Zero(t, p.wantedCells(column).Count())
-	require.False(t, p.offers(&columnSnapshot{cells: testColumnCells()}))
+	require.False(t, p.offers(bits(3)))
 	p.update(bits(3), bits(3, 0), now)
 	require.Zero(t, p.wantedCells(column).Count(), "cell 0 was sent just now")
 }

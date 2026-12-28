@@ -405,6 +405,71 @@ func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
 	})
 }
 
+func TestAssemblerBudgetLastsTwoSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		const blobs, columns = 4, 128
+		needed := make([]uint64, columns)
+		for i := range needed {
+			needed[i] = uint64(i)
+		}
+		h.start(blobs, needed...)
+		for _, column := range needed {
+			for blob := range blobs {
+				h.send(fmt.Sprint(column), testCell(column, blob))
+				time.Sleep(24 * time.Second / (blobs * columns))
+			}
+		}
+		wait(batchInterval)
+		require.Len(t, slices.Concat(h.completedCalls()...), columns)
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerReportsColumnOfInvalidCell(t *testing.T) {
+	cases := map[uint64][]das.PartialCell{5: append(testCells(1, 3), badCell(5, 0))}
+	for bad := range uint64(5) {
+		for column := range uint64(5) {
+			cells := testCells(column, 3)
+			if column == bad {
+				cells[1] = badCell(bad, 1)
+			}
+			cases[bad] = append(cases[bad], cells...)
+		}
+	}
+	for bad, cells := range cases {
+		for _, mixed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.start(3, columnRange(7)...)
+				h.hold = make(chan struct{})
+				if mixed {
+					h.send("good", testCell(6, 0))
+					synctest.Wait()
+					h.send("good", testCell(6, 1))
+				}
+				h.send("bad", cells...)
+				close(h.hold)
+				synctest.Wait()
+				require.Equal(t, []string{fmt.Sprintf("bad/%d", bad)}, h.rejectedSources())
+				h.requireIdle()
+			})
+		}
+	}
+}
+
+func TestAssemblerReportsFirstColumnWithoutSearchBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(1, 1, 2)
+		h.blocks[testRoot].searchBudget = verifyCallCost
+		h.send("bad", testCell(1, 0), badCell(2, 0))
+		synctest.Wait()
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+		require.Equal(t, []int{2}, h.batchSizes())
+	})
+}
+
 func TestAssemblerRejectsConflictWithoutBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
@@ -990,7 +1055,7 @@ func TestAssemblerSnapshot(t *testing.T) {
 
 		cell := testCell(1, 1)
 		require.Equal(t, &columnSnapshot{
-			root: testRoot, slot: 10, version: clparams.GloasVersion, index: 1,
+			slot: 10, version: clparams.GloasVersion,
 			cells: []*cltypes.Cell{nil, cell.Cell}, proofs: []*cltypes.KZGProof{nil, cell.Proof}, missing: 1,
 		}, before, "a snapshot does not change later")
 		after, _ := h.snapshot(testRoot, 1)

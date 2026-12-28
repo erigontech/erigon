@@ -62,7 +62,8 @@ const (
 	maxQueuedMessagesPerPeer = maxQueuedMessages / 4
 	maxQueuedBytesPerPeer    = maxQueuedBytes / 4
 
-	maxQueuedFeedback = maxQueuedMessages // room for one result for each queued message
+	maxQueuedFeedback        = maxQueuedMessages // room for one result for each queued message
+	maxQueuedFeedbackPerPeer = maxQueuedMessagesPerPeer
 )
 
 var (
@@ -114,7 +115,8 @@ type exchange struct {
 	blocks       map[common.Hash]*exchangedBlock // the blocks under assembly
 	dirty        map[columnRef]struct{}          // columns to publish
 	feedback     []feedback
-	queuedBytes  int // in received
+	feedbackOf   map[peer.ID]int // the number of entries in feedback
+	queuedBytes  int             // in received
 	queuedByPeer map[peer.ID]queueUse
 
 	// These fields are only used on the pubsub loop.
@@ -162,6 +164,7 @@ func newExchange(ctx context.Context, config exchangeConfig) *exchange {
 		wake:           make(chan struct{}, 1),
 		blocks:         make(map[common.Hash]*exchangedBlock),
 		dirty:          make(map[columnRef]struct{}),
+		feedbackOf:     make(map[peer.ID]int),
 		queuedByPeer:   make(map[peer.ID]queueUse),
 		streams:        make(map[peer.ID]*outboundStream),
 	}
@@ -207,7 +210,8 @@ func (x *exchange) addBlock(root common.Hash) error {
 }
 
 // addColumn takes a full column that the node validated and stored in another way, so that peers can request its cells.
-// It returns an error if the block is not imported or has no blobs.
+// It ignores a column that is not from a recent slot. Otherwise it returns an error if the block is not imported or has
+// no blobs.
 func (x *exchange) addColumn(sidecar *cltypes.DataColumnSidecar) error {
 	if !x.isRecent(sidecar.Slot) {
 		return nil
@@ -288,6 +292,10 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
 		}
 	}
+	if size := len(rpc.PartialMessage); size > x.maxMessageSize {
+		x.addFeedback(topic, from, pubsub.PeerFeedbackInvalidMessage)
+		return fmt.Errorf("partial sidecar has %d bytes, want at most %d", size, x.maxMessageSize)
+	}
 	if len(rpc.PartialMessage) > 0 && !x.enqueue(cellMessage{from: from, topic: topic, groupID: groupID, column: column, sidecar: rpc.PartialMessage}) {
 		droppedMessagesCounter.Inc()
 	}
@@ -320,12 +328,12 @@ func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, 
 	}
 }
 
-// enqueue returns false if the message is too large or the queue is full.
+// enqueue returns false if the queue is full, or if the peer used its part of it.
 func (x *exchange) enqueue(m cellMessage) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	size, use := len(m.sidecar), x.queuedByPeer[m.from]
-	if size > x.maxMessageSize || len(x.received) == cap(x.received) || x.queuedBytes+size > maxQueuedBytes ||
+	if len(x.received) == cap(x.received) || x.queuedBytes+size > maxQueuedBytes ||
 		use.messages >= maxQueuedMessagesPerPeer || use.bytes+size > maxQueuedBytesPerPeer {
 		return false
 	}
@@ -363,7 +371,8 @@ func (x *exchange) dequeued(m cellMessage) {
 	}
 }
 
-// receive hands the cells of a message to the assembler. It returns an error if the message is invalid or ignored.
+// receive hands the cells of a message to the assembler. It returns an error if the message breaks a gossip rule. Cells of
+// an unknown block or of a column that is not needed are dropped.
 func (x *exchange) receive(m cellMessage) error {
 	root := m.groupID.BeaconBlockRoot
 	b, err := x.exchangedBlock(root)
@@ -379,7 +388,7 @@ func (x *exchange) receive(m cellMessage) error {
 	if topic, ok := x.config.topic(b.slot, m.column); !ok || topic != m.topic {
 		return nil
 	}
-	sidecar := cltypes.NewPartialDataColumnSidecar(b.version)
+	sidecar := &cltypes.PartialDataColumnSidecar{}
 	if err := decodeCanonicalSSZ(sidecar, m.sidecar, b.version); err != nil {
 		return err
 	}
@@ -421,11 +430,12 @@ func (x *exchange) addColumnFeedback(slot, column uint64, kind pubsub.PeerFeedba
 func (x *exchange) addFeedback(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(x.feedback) == maxQueuedFeedback {
+	if len(x.feedback) == maxQueuedFeedback || x.feedbackOf[from] == maxQueuedFeedbackPerPeer {
 		droppedFeedbackCounter.Inc()
 		return
 	}
 	x.feedback = append(x.feedback, feedback{topic: topic, peer: from, kind: kind})
+	x.feedbackOf[from]++
 	x.wakePublisher()
 }
 
@@ -485,6 +495,7 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 	defer x.mu.Unlock()
 	dirty, feedback := x.dirty, x.feedback
 	x.dirty, x.feedback = make(map[columnRef]struct{}), nil
+	clear(x.feedbackOf)
 	return dirty, feedback
 }
 
@@ -506,7 +517,7 @@ func (x *exchange) publish(ref columnRef) error {
 	if !ok || !x.isRecent(column.slot) {
 		return nil // the block was dropped or is too old, or the column is not needed
 	}
-	topic, ok := x.config.topic(column.slot, column.index)
+	topic, ok := x.config.topic(column.slot, ref.column)
 	if !ok {
 		return nil
 	}
@@ -515,12 +526,15 @@ func (x *exchange) publish(ref columnRef) error {
 	if err != nil {
 		return err
 	}
-	groupID, err := encodeGroupID(column.root, column.slot)
+	groupID, err := encodeGroupID(ref.root, column.slot)
 	if err != nil {
 		return err
 	}
 	return x.publishPartial(topic, groupID, func(peers peerStates, requestsPartial func(peer.ID) bool) iter.Seq2[peer.ID, partialmessages.PublishAction] {
 		return func(yield func(peer.ID, partialmessages.PublishAction) bool) {
+			if column.missing > 0 && x.assembler.isComplete(ref.root, ref.column) {
+				return // it is published again, and gossip peers are only told about the complete column
+			}
 			encoded := make(map[string][]byte)
 			for id := range peers {
 				p := x.peerState(peers, id)

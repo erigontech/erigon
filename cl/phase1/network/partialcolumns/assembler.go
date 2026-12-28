@@ -42,9 +42,12 @@ const (
 	verifyCallCost = 12
 	// verifyBudgetBase and verifyBudgetPerCell give the KZG work allowed for one block, in cells. Verifying every cell
 	// once in full batches costs about 1 per cell. The rest is for small batches and invalid cells. With the interval
-	// below, valid cells that arrive one by one do not use it up within a slot.
-	verifyBudgetBase    = 3000
+	// below, valid cells that arrive one by one do not use it up within the two slots in which peers exchange them.
+	verifyBudgetBase    = 4800
 	verifyBudgetPerCell = 4
+	// verifySearchBudget is the extra KZG work allowed for one block to find the columns of invalid cells. It is small, because
+	// without it a source is only reported for another column that it sent.
+	verifySearchBudget = 2 * maxBatchCells
 	// The keptCopies oldest queued copies of a cell are never dropped to make room for others. With two, one source that
 	// sends invalid cells before all others cannot take the place of the valid ones.
 	keptCopies = 2
@@ -83,11 +86,11 @@ type assembler struct {
 	// called again with the same columns.
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
 	// reject reports a source that sent an invalid cell of the block, once for each block. After the budget of the block
-	// is used up, it can report a source again. If the source sent cells of several columns, the invalid one can be in
-	// another column than the given one. addCells and addColumn can call it before they return.
+	// is used up, it can report a source again. After the search budget is used up, the invalid cell can be in another
+	// column than the given one. addCells and addColumn can call it before they return.
 	reject func(source string, b *blockInfo, column uint64)
-	// progress reports new verified cells of a column. sources are the peers whose cells were the first valid ones that
-	// they sent for this column. added counts the cells of all sources; it is 0 after addColumn.
+	// progress reports new verified cells of a column. sources are the peers that sent some of them, without those that
+	// were already reported for this column. added counts the cells of all sources; it is 0 after addColumn.
 	progress func(b *blockInfo, column uint64, added int, sources []string)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
@@ -109,6 +112,7 @@ type block struct {
 	completed    []*cltypes.DataColumnSidecar // not handed over yet
 	verifying    bool                         // a goroutine runs verifyQueue
 	budget       int
+	searchBudget int
 
 	batches int // only used by verifyQueue
 }
@@ -123,10 +127,8 @@ type column struct {
 
 // columnSnapshot is the state of a column at one time.
 type columnSnapshot struct {
-	root    common.Hash
 	slot    uint64
 	version clparams.StateVersion
-	index   uint64
 	cells   []*cltypes.Cell // nil if not verified yet
 	proofs  []*cltypes.KZGProof
 	missing int
@@ -215,12 +217,13 @@ func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	}
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
-		blockInfo: info,
-		ctx:       ctx,
-		drop:      drop,
-		columns:   make(map[uint64]*column, len(info.needed)),
-		sources:   make(map[string]*source),
-		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.needed)*blobs,
+		blockInfo:    info,
+		ctx:          ctx,
+		drop:         drop,
+		columns:      make(map[uint64]*column, len(info.needed)),
+		sources:      make(map[string]*source),
+		budget:       verifyBudgetBase + verifyBudgetPerCell*len(info.needed)*blobs,
+		searchBudget: verifySearchBudget,
 	}
 	for _, index := range info.needed {
 		b.columns[index] = &column{
@@ -247,10 +250,8 @@ func (a *assembler) snapshot(root common.Hash, index uint64) (*columnSnapshot, b
 		return nil, false
 	}
 	return &columnSnapshot{
-		root:    root,
 		slot:    b.slot,
 		version: b.version,
-		index:   index,
 		cells:   slices.Clone(c.cells),
 		proofs:  slices.Clone(c.proofs),
 		missing: c.missing,
@@ -284,7 +285,7 @@ func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialC
 	return err
 }
 
-// queueCells returns the block unless it is unknown.
+// queueCells also returns the block if a cell is invalid.
 func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) (*block, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -327,7 +328,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		}
 	}
 	// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, a copy after the oldest keptCopies of its cell is only
+	// a peer does not send a cell again soon. To bound the memory, a copy after the oldest keptCopies of its cell is only
 	// added if the block has fewer such copies than its budget has cells left now, or in place of another one.
 	room := max(0, b.budget-b.queuedCopies)
 	if copies > room {
@@ -609,33 +610,58 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		return batch, nil
 	}
 	if len(batch) == 1 {
-		return nil, batch
+		return nil, []*message{a.invalidColumn(b, batch[0])}
 	}
 	for _, m := range batch {
-		if !a.spend(b, len(m.cells)+verifyCallCost) {
+		if !a.spend(&b.budget, len(m.cells)+verifyCallCost) {
 			continue
 		}
 		if !a.takeSlot(b) {
 			break
 		}
-		if a.verify(m.cells, b.commitments) == nil {
+		err := a.verify(m.cells, b.commitments)
+		<-a.verifySlots
+		if err == nil {
 			valid = append(valid, m)
 		} else {
-			invalid = append(invalid, m)
+			invalid = append(invalid, a.invalidColumn(b, m))
 		}
-		<-a.verifySlots
 	}
 	return valid, invalid
 }
 
-// spend takes the cost off the block's budget. It returns false if the budget is too small.
-func (a *assembler) spend(b *block, cost int) bool {
+// invalidColumn returns the part of an invalid message with one column that has an invalid cell. If the search budget is
+// too small, the part can have more columns. The cells of a message are ordered by column.
+func (a *assembler) invalidColumn(b *block, m *message) *message {
+	cells := m.cells
+	for cells[0].Column != cells[len(cells)-1].Column {
+		column := cells[len(cells)/2].Column
+		if column == cells[0].Column {
+			column = cells[len(cells)-1].Column
+		}
+		half := slices.IndexFunc(cells, func(cell das.PartialCell) bool { return cell.Column == column })
+		if !a.spend(&b.searchBudget, half+verifyCallCost) || !a.takeSlot(b) {
+			break
+		}
+		err := a.verify(cells[:half], b.commitments)
+		<-a.verifySlots
+		if err != nil {
+			cells = cells[:half]
+		} else {
+			cells = cells[half:]
+		}
+	}
+	return &message{source: m.source, cells: cells}
+}
+
+// spend takes the cost off a budget of a block. It returns false if the budget is too small.
+func (a *assembler) spend(budget *int, cost int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if b.budget < cost {
+	if *budget < cost {
 		return false
 	}
-	b.budget -= cost
+	*budget -= cost
 	return true
 }
 
