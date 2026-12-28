@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -594,6 +595,61 @@ func TestBlobRecoveryRebuildsAColumnWhoseFileCannotBeOpened(t *testing.T) {
 		g.schedule(t)
 		return g
 	})
+}
+
+type noDescriptorFs struct {
+	afero.Fs
+	errno     syscall.Errno
+	exhausted atomic.Bool
+	attempts  atomic.Int32
+	removes   atomic.Int32
+}
+
+func (f *noDescriptorFs) Open(name string) (afero.File, error) {
+	if f.exhausted.Load() {
+		if strings.HasSuffix(name, "_0") {
+			f.attempts.Add(1)
+		}
+		return nil, &os.PathError{Op: "open", Path: name, Err: f.errno}
+	}
+	return f.Fs.Open(name)
+}
+
+func (f *noDescriptorFs) Remove(name string) error {
+	f.removes.Add(1)
+	return f.Fs.Remove(name)
+}
+
+func TestBlobRecoveryKeepsColumnsWhenNoFileDescriptorIsFree(t *testing.T) {
+	for name, errno := range map[string]syscall.Errno{"EMFILE": syscall.EMFILE, "ENFILE": syscall.ENFILE} {
+		t.Run(name, func(t *testing.T) {
+			fs := &noDescriptorFs{Fs: afero.NewMemMapFs(), errno: errno}
+			g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) {
+				r.d.columnStorage = blob_storage.NewDataColumnStore(fs, r.d.beaconConfig, beaconevents.NewEventEmitter())
+				for column := range uint64(100) {
+					r.storeColumn(t, column)
+				}
+			})
+			saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+			require.NoError(t, err)
+			require.Len(t, saved, 100)
+			fs.exhausted.Store(true)
+
+			g.schedule(t)
+
+			require.Eventually(t, func() bool {
+				return fs.attempts.Load() > maxUnreadableColumnRetries+1 || fs.removes.Load() > 0
+			}, 30*time.Second, 10*time.Millisecond)
+			require.Zero(t, fs.removes.Load(), "removals while no file descriptor is free")
+			saved, err = g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+			require.NoError(t, err)
+			require.Len(t, saved, 100)
+
+			fs.exhausted.Store(false)
+			requireBlobRecoveryReleased(t, g.d, g.root)
+			g.requireAllColumnsStored(t)
+		})
+	}
 }
 
 func TestBlobRecoveryStartsANewRetryCountAfterTheLimit(t *testing.T) {

@@ -419,6 +419,42 @@ func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
 	}
 }
 
+type openErrnoFs struct {
+	afero.Fs
+	errno error
+}
+
+func (f *openErrnoFs) Open(name string) (afero.File, error) {
+	if f.errno != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: f.errno}
+	}
+	return f.Fs.Open(name)
+}
+
+func TestReadColumnSidecarDoesNotCallAColumnUnreadableWhenNoFileDescriptorIsFree(t *testing.T) {
+	const slot = 100
+	root := common.HexToHash("0x1234567890abcdef")
+	for name, columns := range map[string][]int64{"loose": {1}, "packed": {0, 1}} {
+		t.Run(name, func(t *testing.T) {
+			fs := &openErrnoFs{Fs: afero.NewMemMapFs()}
+			storage := newBatchHarness(t, fs).storage
+			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, columns...)))
+
+			for _, errno := range []error{syscall.EMFILE, syscall.ENFILE} {
+				fs.errno = errno
+
+				_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)
+
+				require.ErrorIs(t, err, errno)
+				require.NotErrorIs(t, err, ErrColumnUnreadable)
+				require.NotErrorIs(t, err, os.ErrNotExist)
+			}
+			fs.errno = nil
+			requireAllReadable(t, storage, slot, root, columns...)
+		})
+	}
+}
+
 func TestColumnSidecarExists(t *testing.T) {
 	storage, _, _ := setupTestDataColumnStorage(t)
 	ctx := context.Background()
