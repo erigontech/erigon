@@ -194,7 +194,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		config.RetentionPending = config.RetentionAdvice != ""
 	}
 	source := "requested"
-	if stored != nil && !config.RetentionSet {
+	if stored != nil && !config.PruneFlagsSet && config.Retention == (clparams.CaplinRetention{}) {
 		config.Retention = *stored
 		source = "stored"
 		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
