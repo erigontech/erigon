@@ -123,6 +123,7 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	const limit = 1 << 20
 	srv := newTestServer(logger)
+	require.EqualValues(t, MaxRequestContentLength, srv.bodyLimit)
 	srv.SetBodyLimit(limit)
 	var (
 		httpsrv = httptest.NewServer(srv.WebsocketHandler([]string{"*"}, nil, false, logger))
@@ -272,6 +273,7 @@ func TestClientWebsocketLargeMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 
 	var r string
 	if err := c.Call(&r, "test_largeResp"); err != nil {
