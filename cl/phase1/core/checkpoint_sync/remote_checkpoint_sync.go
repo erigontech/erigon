@@ -153,7 +153,7 @@ func (r *RemoteCheckpointSync) FetchAnchorEnvelope(ctx context.Context, root com
 			err = validate(env)
 		}
 		if err != nil {
-			log.Debug("[Checkpoint Sync] Failed to fetch anchor envelope", "uri", uri, "err", err)
+			log.Info("[Checkpoint Sync] Failed to fetch anchor envelope", "uri", uri, "err", err)
 			continue
 		}
 		return env
