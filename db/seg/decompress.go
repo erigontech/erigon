@@ -118,6 +118,7 @@ type posArena struct {
 }
 
 func huffmanTableWidthsInPreorder(depths []uint64) (widths []uint8, slots int) {
+	widths = make([]uint8, 0, len(depths))
 	var visit func(depth uint64) int
 	visit = func(depth uint64) int {
 		if len(depths) == 0 || depth > depths[0] {
@@ -142,7 +143,7 @@ func huffmanTableWidthsInPreorder(depths []uint64) (widths []uint8, slots int) {
 	}
 	visit(0)
 	if len(widths) == 0 {
-		return []uint8{0}, 1
+		return append(widths, 0), 1
 	}
 	return widths, slots
 }
