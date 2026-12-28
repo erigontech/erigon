@@ -291,3 +291,13 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	}
 	return rh
 }
+
+func TestHashBALKeysSkipsReadOnlyAccounts(t *testing.T) {
+	read, written := common.Address{19: 1}, common.Address{19: 2}
+	keys := hashBALKeys(types.BlockAccessList{
+		{Address: read, StorageReads: []common.Hash{{31: 1}}},
+		{Address: written, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}},
+	})
+	require.Zero(t, keys.accounts[0])
+	require.Equal(t, [32]byte(crypto.Keccak256Hash(written[:])), keys.accounts[1])
+}
