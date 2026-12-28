@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 type caplinIntegrityFloors struct {
@@ -46,7 +47,7 @@ func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.Beac
 		blobArchive:    retention.Sidecars.Archive,
 	}
 	if !retention.Blocks {
-		floors.blocks = beaconCfg.BlockServeRangeStartSlot(currentSlot)
+		floors.blocks = snaptype.RoundUpToCaplinMergeLimit(beaconCfg.BlockServeRangeStartSlot(currentSlot))
 	}
 	return floors
 }

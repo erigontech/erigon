@@ -30,7 +30,6 @@ func TestCaplinFloorsAt(t *testing.T) {
 	const distance = 300_000
 	const archiveFrom = 9_000_000
 	cfg := clparams.MainnetBeaconConfig
-	blockWindow := cfg.MinEpochsForBlockRequests() * cfg.SlotsPerEpoch
 	blobWindow := cfg.MinEpochsForBlobSidecarsRequests * cfg.SlotsPerEpoch
 	keepAll := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
 	for _, tc := range []struct {
@@ -41,7 +40,7 @@ func TestCaplinFloorsAt(t *testing.T) {
 	}{
 		{
 			name: "window",
-			want: caplinIntegrityFloors{blocks: currentSlot - blockWindow, blobs: currentSlot - blobWindow},
+			want: caplinIntegrityFloors{blocks: 12_950_000, blobs: currentSlot - blobWindow},
 		},
 		{
 			name:      "sidecar distance",
@@ -75,27 +74,63 @@ func TestCaplinFloorsAt(t *testing.T) {
 	require.Equal(t, caplinIntegrityFloors{statesFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
 }
 
+func writeCaplinCheckSegment(t *testing.T, dirs datadir.Dirs, typ snaptype.Type, from uint64) {
+	t.Helper()
+	const limit = snaptype.CaplinMergeLimit
+	info, _, ok := snaptype.ParseFileName(dirs.Snap, typ.FileName(version.ZeroVersion, from, from+limit))
+	require.True(t, ok)
+	c, err := seg.NewCompressor(t.Context(), "test", info.Path, dirs.Tmp, seg.DefaultCfg, log.LvlCrit, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	for range limit {
+		require.NoError(t, c.AddWord(nil))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 1, dirs.Tmp, &background.Progress{}, log.LvlCrit, log.New()))
+}
+
+func TestCaplinBlockCheckAcceptsFirstCompleteSegment(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	writeCaplinCheckSegment(t, dirs, snaptype.BeaconBlocks, 950_000)
+	snaps := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+	defer snaps.Close()
+	require.NoError(t, snaps.OpenFolder())
+	require.Equal(t, uint64(960_000), snaps.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum()))
+
+	for _, tc := range []struct {
+		name        string
+		currentSlot uint64
+		keepAll     bool
+		wantErr     string
+	}{
+		{"first complete segment", 2_000_000, false, ""},
+		{"starts below the floor", 2_010_000, false, ""},
+		{"missing a complete segment", 1_996_768, false, "expected slot 940000"},
+		{"window starts at genesis", 1_000_000, false, "expected slot 0"},
+		{"keep all blocks", 2_000_000, true, "expected slot 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			floors := caplinFloorsAt(clparams.CaplinRetention{Blocks: tc.keepAll}, &cfg, tc.currentSlot, 0)
+			err := integrity.CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, floors.blocks, true, log.New())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func openCaplinBlobCheck(t *testing.T, cfg *clparams.BeaconChainConfig, blobFrom uint64) (kv.RwDB, *freezeblocks.CaplinSnapshots) {
 	t.Helper()
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
-	write := func(typ snaptype.Type, from uint64) {
-		info, _, ok := snaptype.ParseFileName(dirs.Snap, typ.FileName(version.ZeroVersion, from, from+limit))
-		require.True(t, ok)
-		c, err := seg.NewCompressor(t.Context(), "test", info.Path, dirs.Tmp, seg.DefaultCfg, log.LvlCrit, log.New())
-		require.NoError(t, err)
-		defer c.Close()
-		c.DisableFsync()
-		for range limit {
-			require.NoError(t, c.AddWord(nil))
-		}
-		require.NoError(t, c.Compress())
-		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 1, dirs.Tmp, &background.Progress{}, log.LvlCrit, log.New()))
-	}
 	for from := uint64(0); from < blobFrom+2*limit; from += limit {
-		write(snaptype.BeaconBlocks, from)
+		writeCaplinCheckSegment(t, dirs, snaptype.BeaconBlocks, from)
 	}
-	write(snaptype.BlobSidecars, blobFrom)
+	writeCaplinCheckSegment(t, dirs, snaptype.BlobSidecars, blobFrom)
 	snaps := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, cfg, dirs, log.New())
 	t.Cleanup(snaps.Close)
 	require.NoError(t, snaps.OpenFolder())
@@ -157,7 +192,7 @@ func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
 	}))
 
 	cfg := clparams.MainnetBeaconConfig
-	genesisTime := cfg.MinGenesisTime + 86_400
+	genesisTime := cfg.MinGenesisTime + 2*snaptype.CaplinMergeLimit*cfg.SecondsPerSlot
 	for _, tc := range []struct {
 		name        string
 		genesisTime *uint64
@@ -169,9 +204,9 @@ func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			loadGenesisTime := func() (*uint64, error) { return tc.genesisTime, nil }
 			clock := eth_clock.NewEthereumClock(tc.clockStart, common.Hash{}, &cfg)
-			before := cfg.BlockServeRangeStartSlot(clock.GetCurrentSlot())
+			before := snaptype.RoundUpToCaplinMergeLimit(cfg.BlockServeRangeStartSlot(clock.GetCurrentSlot()))
 			floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, loadGenesisTime, 0, log.New())
-			after := cfg.BlockServeRangeStartSlot(clock.GetCurrentSlot())
+			after := snaptype.RoundUpToCaplinMergeLimit(cfg.BlockServeRangeStartSlot(clock.GetCurrentSlot()))
 			require.NoError(t, err)
 			require.Contains(t, []uint64{before, after}, floors.blocks)
 		})
