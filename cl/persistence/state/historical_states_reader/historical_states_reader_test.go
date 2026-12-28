@@ -47,13 +47,13 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func setupGloasReplay(t *testing.T, fixture string) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
+func setupGloasReplay(t *testing.T, fixture string, keepStates bool) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
 	t.Helper()
-	db, blocks, expected, newReader, reader := replayGloasFixture(t, tests.GetGloasFixture(fixture, false, 0), true)
+	db, blocks, expected, newReader, reader := replayGloasFixture(t, tests.GetGloasFixture(fixture, false, 0), true, keepStates)
 	return db, blocks, expected, newReader(reader), reader
 }
 
-func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation bool) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, func(freezeblocks.BeaconSnapshotReader) *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
+func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation, keepStates bool) (kv.RwDB, []*cltypes.SignedBeaconBlock, map[uint64]*state.CachingBeaconState, func(freezeblocks.BeaconSnapshotReader) *historical_states_reader.HistoricalStatesReader, *tests.MockBlockReader) {
 	t.Helper()
 	blocks, preState, cfg := gloas.Blocks, gloas.PreState, gloas.Config
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -64,8 +64,10 @@ func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation b
 	expected := make(map[uint64]*state.CachingBeaconState, len(blocks))
 	for _, block := range blocks {
 		require.NoError(t, transition.TransitionState(live, block, nil, fullValidation))
-		expected[block.Block.Slot], err = live.Copy()
-		require.NoError(t, err)
+		if keepStates {
+			expected[block.Block.Slot], err = live.Copy()
+			require.NoError(t, err)
+		}
 	}
 
 	sn := synced_data.NewSyncedDataManager(cfg, true)
@@ -109,7 +111,7 @@ func TestReadHistoricalStateGloasWithoutExecutionBodies(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			gloas := tests.GetGloasFixture(fixture.name, fixture.transition, fixture.forkEpoch)
-			db, blocks, _, newReader, stored := replayGloasFixture(t, gloas, !fixture.transition)
+			db, blocks, _, newReader, stored := replayGloasFixture(t, gloas, !fixture.transition, false)
 			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, gloas.Config, datadir.New(t.TempDir()), log.Root())
 			t.Cleanup(snapshots.Close)
 
@@ -204,7 +206,7 @@ func TestStateAntiquaryBellatrix(t *testing.T) {
 func TestReadHistoricalStateGloasParticipation(t *testing.T) {
 	for _, fixture := range []string{"missed_slot_payload_availability", "attestation"} {
 		t.Run(fixture, func(t *testing.T) {
-			db, blocks, expected, hr, _ := setupGloasReplay(t, fixture)
+			db, blocks, expected, hr, _ := setupGloasReplay(t, fixture, true)
 			tx, err := db.BeginRo(context.Background())
 			require.NoError(t, err)
 			defer tx.Rollback()
@@ -223,7 +225,7 @@ func TestReadHistoricalStateGloasParticipation(t *testing.T) {
 }
 
 func TestReadHistoricalStateGloasGenesisBlockWithoutAttestations(t *testing.T) {
-	db, blocks, expected, hr, reader := setupGloasReplay(t, "missed_slot_payload_availability")
+	db, blocks, expected, hr, reader := setupGloasReplay(t, "missed_slot_payload_availability", true)
 	gloas := tests.GetGloasFixture("missed_slot_payload_availability", false, 0)
 	preState, cfg := gloas.PreState, gloas.Config
 	genesisBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -246,7 +248,7 @@ func TestReadHistoricalStateGloasGenesisBlockWithoutAttestations(t *testing.T) {
 }
 
 func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
-	db, _, _, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability")
+	db, _, _, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability", false)
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -258,13 +260,15 @@ func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
 }
 
 func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
-	db, blocks, expected, hr, _ := setupGloasReplay(t, "attestation")
+	gloas := tests.GetGloasFixture("attestation", false, 0)
+	db, blocks, _, newReader, reader := replayGloasFixture(t, gloas, true, false)
+	hr := newReader(reader)
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
 
 	block := blocks[len(blocks)-1].Block
-	slotsPerEpoch := expected[block.Slot].BeaconConfig().SlotsPerEpoch
+	slotsPerEpoch := gloas.Config.SlotsPerEpoch
 	key := base_encoding.Encode64ToBytes4((block.Slot/slotsPerEpoch - 1) * slotsPerEpoch)
 	stored, err := tx.GetOne(kv.ActiveValidatorIndicies, key)
 	require.NoError(t, err)
@@ -284,7 +288,7 @@ func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
 }
 
 func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {
-	db, blocks, expected, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability")
+	db, blocks, expected, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability", true)
 	tx, err := db.BeginRo(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
