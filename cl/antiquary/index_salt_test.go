@@ -232,8 +232,9 @@ func stateIndexBuild(t *testing.T, dirs datadir.Dirs, to uint64, merge bool) cap
 			require.Len(t, segs, 1)
 			for slot := range to {
 				got, err := s.Get(kv.PendingDepositsDump, slot)
-				require.NoError(t, err, "slot %d", slot)
-				require.True(t, bytes.Equal(value(slot), got), "slot %d: got %x", slot, got)
+				if err != nil || !bytes.Equal(value(slot), got) {
+					t.Fatalf("slot %d: got %x, want %x, err %v", slot, got, value(slot), err)
+				}
 			}
 		},
 	}
@@ -284,8 +285,9 @@ func requireKeyLookups(t *testing.T, path string) {
 	reader := recsplit.NewIndexReader(idx)
 	for i := range idx.KeyCount() {
 		got, ok := reader.Lookup(binary.AppendUvarint(nil, i))
-		require.True(t, ok, "key %d", i)
-		require.Equal(t, i, got, "key %d", i)
+		if !ok || got != i {
+			t.Fatalf("key %d: got %d, found %t", i, got, ok)
+		}
 	}
 }
 
@@ -320,6 +322,7 @@ func writeBlockSalt(t *testing.T, snapDir string) {
 }
 
 func TestNodeCaplinIndexBuildsUseSaltZero(t *testing.T) {
+	t.Parallel()
 	for _, tc := range caplinIndexBuilds {
 		t.Run(tc.name, func(t *testing.T) {
 			var withoutSaltFile []byte
@@ -350,6 +353,7 @@ func TestNodeCaplinIndexBuildsUseSaltZero(t *testing.T) {
 }
 
 func TestCaplinIndexWithAnotherSaltStaysReadable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range caplinIndexBuilds {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())

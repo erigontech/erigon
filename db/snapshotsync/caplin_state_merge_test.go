@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,11 +59,29 @@ func newMergeTestDirs(t *testing.T) datadir.Dirs {
 	return dirs
 }
 
+var mergeInputFiles sync.Map
+
 func writeStateRanges(t *testing.T, dirs datadir.Dirs, table string, width uint64, bounds ...uint64) {
 	t.Helper()
+	enum, ok := snaptype.ParseEnum(table)
+	require.True(t, ok)
 	for i := 1; i < len(bounds); i++ {
 		for from := bounds[i-1]; from < bounds[i]; from += width {
+			segName := enum.FileName(from, from+width)
+			if files, ok := mergeInputFiles.Load(segName); ok {
+				require.NoError(t, os.CopyFS(dirs.SnapCaplin, files.(fstest.MapFS)))
+				continue
+			}
 			require.NoError(t, dumpCaplinState(t.Context(), table, mergeTestGetters[table], from, from+width, 0, dirs, 1, log.LvlDebug, log.New(), false, nil))
+			if width == 100_000 && from < 1_000_000 {
+				files := fstest.MapFS{}
+				for _, name := range append(enum.Type().IdxFileNames(from, from+width), segName) {
+					data, err := os.ReadFile(filepath.Join(dirs.SnapCaplin, name))
+					require.NoError(t, err)
+					files[name] = &fstest.MapFile{Data: data}
+				}
+				mergeInputFiles.Store(segName, files)
+			}
 		}
 	}
 }
@@ -78,11 +98,15 @@ func openMergeTestSnapshots(t *testing.T, dirs datadir.Dirs) *CaplinStateSnapsho
 func requireStateRows(t *testing.T, s *CaplinStateSnapshots, table string, from, to, stride uint64) {
 	t.Helper()
 	for start := from; start < to; start += stride {
-		for slot := start; slot < start+2 && slot < to; slot++ {
+		for slot := start; slot < start+min(stride, 2) && slot < to; slot++ {
 			got, err := s.Get(table, slot)
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatalf("%s slot %d: %v", table, slot, err)
+			}
 			_, want, err := mergeTestGetters[table](slot)
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatalf("%s source slot %d: %v", table, slot, err)
+			}
 			if !bytes.Equal(want, got) {
 				require.Failf(t, "word differs", "%s slot %d: want %x, got %x", table, slot, want, got)
 			}
@@ -112,8 +136,12 @@ func writeBlockRootWords(t *testing.T, dirs datadir.Dirs, path string, from, to 
 	defer compressor.Close()
 	for slot := from; slot < to; slot++ {
 		_, root, err := slotRootGetter(slot)
-		require.NoError(t, err)
-		require.NoError(t, compressor.AddUncompressedWord(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := compressor.AddUncompressedWord(root); err != nil {
+			t.Fatal(err)
+		}
 	}
 	require.NoError(t, compressor.Compress())
 }
@@ -369,6 +397,18 @@ func TestMergeCaplinStateLeavesFilesAroundAGap(t *testing.T) {
 }
 
 func TestMergeCaplinStateKeepsSmallerRangesBeforeAGap(t *testing.T) {
+	t.Run("unaligned million", func(t *testing.T) {
+		dirs := newMergeTestDirs(t)
+		writeStateRanges(t, dirs, kv.BlockRoot, 100_000, 0, 1_500_000)
+		s := openMergeTestSnapshots(t, dirs)
+		before := stateFiles(t, dirs, kv.BlockRoot)
+		target := NewRange(500_000, 1_500_000)
+		merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, log.New())
+
+		require.NoError(t, merger.Merge(t.Context(), s.BaseRoSnapshots, []snaptype.Type{snaptype.BlockRoot}, []Range{target}, s.Dir(), true, nil, nil))
+		require.NoFileExists(t, snaptype.BlockRoot.FileInfo(s.Dir(), target.From(), target.To()).Path)
+		require.Equal(t, before, stateFiles(t, dirs, kv.BlockRoot))
+	})
 	for _, span := range []uint64{10_000, 100_000} {
 		t.Run(fmt.Sprintf("target=%d", 10*span), func(t *testing.T) {
 			dirs := newMergeTestDirs(t)

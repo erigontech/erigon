@@ -28,7 +28,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+	"testing/fstest"
 
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
@@ -105,11 +105,32 @@ func openStateSnapshots(t *testing.T, dirs datadir.Dirs, getters map[string]snap
 	return s
 }
 
-func writeStateFiles(t *testing.T, dirs datadir.Dirs, to, width uint64) {
+var (
+	stateFixturesMu sync.Mutex
+	stateFixtures   = make(map[uint64]fstest.MapFS)
+)
+
+func stateFixture(t *testing.T, width uint64) fstest.MapFS {
 	t.Helper()
+	stateFixturesMu.Lock()
+	defer stateFixturesMu.Unlock()
+	if files := stateFixtures[width]; files != nil {
+		return files
+	}
+	dirs := datadir.New(t.TempDir())
 	writer := openStateSnapshots(t, dirs, mergeStateGetters())
-	require.NoError(t, writer.DumpCaplinState(t.Context(), to, width, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, writer.DumpCaplinState(t.Context(), 1_000_000, width, 0, dirs, 1, log.LvlDebug, log.New()))
 	writer.Close()
+	files := fstest.MapFS{}
+	entries, err := os.ReadDir(dirs.SnapCaplin)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dirs.SnapCaplin, entry.Name()))
+		require.NoError(t, err)
+		files[entry.Name()] = &fstest.MapFile{Data: data}
+	}
+	stateFixtures[width] = files
+	return files
 }
 
 func stateFileRanges(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table string) string {
@@ -136,9 +157,13 @@ func requireStateWords(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table
 	getter := mergeStateGetters()[table]
 	for slot := range to {
 		got, err := s.Get(table, slot)
-		require.NoError(t, err)
+		if err != nil {
+			t.Fatalf("%s slot %d: %v", table, slot, err)
+		}
 		_, want, err := getter(slot)
-		require.NoError(t, err)
+		if err != nil {
+			t.Fatalf("%s source slot %d: %v", table, slot, err)
+		}
 		if !bytes.Equal(want, got) {
 			require.Failf(t, "word differs", "%s slot %d: want %x, got %x", table, slot, want, got)
 		}
@@ -148,7 +173,7 @@ func requireStateWords(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table
 func stateMergeAntiquary(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	writeStateFiles(t, dirs, 1_000_000, 100_000)
+	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
 	a, to := openStateMergeAntiquary(t, dirs, d, snapgen)
 	return a, dirs, to
 }
@@ -180,6 +205,7 @@ func stateDownloaderNames(table string, to, width uint64) (names []string) {
 }
 
 func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
+	t.Parallel()
 	d := &rawNameDownloader{}
 	a, dirs, to := stateMergeAntiquary(t, d, true)
 	inputs, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
@@ -235,6 +261,7 @@ func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
 }
 
 func TestFailingStateMergeRetriesWithinTenPasses(t *testing.T) {
+	t.Parallel()
 	d := &rawNameDownloader{}
 	a, _, to := stateAntiquaryWithFailingSeeds(t, d, true)
 
@@ -285,13 +312,12 @@ func mergedStateFilesToSeed(dirs datadir.Dirs, snapgen bool) []string {
 }
 
 func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
-	donor := datadir.New(t.TempDir())
-	writeStateFiles(t, donor, 1_000_000, 1_000_000)
+	donor := stateFixture(t, 1_000_000)
 	for _, snapgen := range []bool{false, true} {
 		t.Run(fmt.Sprintf("snapgen=%t", snapgen), func(t *testing.T) {
 			d := &rawNameDownloader{}
 			a, dirs, to := stateMergeAntiquary(t, d, snapgen)
-			require.NoError(t, os.CopyFS(dirs.SnapCaplin, os.DirFS(donor.SnapCaplin)))
+			require.NoError(t, os.CopyFS(dirs.SnapCaplin, donor))
 
 			require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
@@ -311,14 +337,13 @@ func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
 }
 
 func TestIncrementBeaconStateRetriesFailedSeeds(t *testing.T) {
-	donor := datadir.New(t.TempDir())
-	writeStateFiles(t, donor, 1_000_000, 1_000_000)
+	donor := stateFixture(t, 1_000_000)
 	for _, snapgen := range []bool{false, true} {
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("snapgen=%t/restart=%t", snapgen, restart), func(t *testing.T) {
 				d := &rawNameDownloader{}
 				a, dirs, to := stateAntiquaryWithFailingSeeds(t, d, snapgen)
-				require.NoError(t, os.CopyFS(dirs.SnapCaplin, os.DirFS(donor.SnapCaplin)))
+				require.NoError(t, os.CopyFS(dirs.SnapCaplin, donor))
 				require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 				want := mergedStateFilesToSeed(dirs, snapgen)
 				require.ElementsMatch(t, want, d.seeded)
@@ -360,6 +385,7 @@ func (d *stateTorrentDownloader) Seed(ctx context.Context, paths []string) error
 }
 
 func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
+	t.Parallel()
 	for _, merge := range []bool{false, true} {
 		for _, tc := range []struct{ attached, missing bool }{
 			{}, {attached: true}, {missing: true}, {attached: true, missing: true},
@@ -369,7 +395,7 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 				width := uint64(50_000)
 				if merge {
 					width = 1_000_000
-					writeStateFiles(t, dirs, width, 100_000)
+					require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
 				}
 				output := writeStateFixture(t, dirs.SnapCaplin, kv.BlockRoot, 0, width, log.New())
 				require.NoError(t, dir.RemoveFile(strings.TrimSuffix(output, ".seg")+".idx"))
@@ -443,6 +469,15 @@ func TestDumpCaplinStateIfDueKeepsTheFiftyThousandSlotGrid(t *testing.T) {
 	require.Equal(t, stepRanges(100_000, 50_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, uint64(100_000), dumpedTo)
 
+	before, err := os.ReadDir(dirs.SnapCaplin)
+	require.NoError(t, err)
+	dumpedTo, err = a.dumpCaplinStateIfDue(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, dumpedTo)
+	after, err := os.ReadDir(dirs.SnapCaplin)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+
 	require.NoError(t, a.currentState.SetSlot(due))
 	dumpedTo, err = a.dumpCaplinStateIfDue(t.Context())
 	require.NoError(t, err)
@@ -454,11 +489,9 @@ func TestDumpCaplinStateIfDueKeepsTheFiftyThousandSlotGrid(t *testing.T) {
 func stoppedStateMergeDatadir(t *testing.T) (datadir.Dirs, string) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	writeStateFiles(t, dirs, 1_000_000, 100_000)
-	donor := datadir.New(t.TempDir())
-	writeStateFiles(t, donor, 1_000_000, 1_000_000)
+	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
 	name := "v1.1-000000-001000-BlockRoot.seg"
-	segment, err := os.ReadFile(filepath.Join(donor.SnapCaplin, name))
+	segment, err := stateFixture(t, 1_000_000).ReadFile(name)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), segment, 0o644))
 	return dirs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BlockRoot.idx")
@@ -473,26 +506,47 @@ func newStateLoop(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger l
 	return NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, 0, nil, nil)
 }
 
-func startStateLoop(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*Antiquary, context.CancelFunc, chan error) {
+func stateLoopContext(t *testing.T) (context.Context, context.CancelFunc) {
+	if deadline, ok := t.Deadline(); ok {
+		return context.WithDeadline(t.Context(), deadline)
+	}
+	return context.WithCancel(t.Context())
+}
+
+func runStateLoopToRestart(t *testing.T, dirs datadir.Dirs, messages ...string) *Antiquary {
 	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := stateLoopContext(t)
+	defer cancel()
+	records := make(chan *log.Record, 10_000)
+	logger := log.New()
+	logger.SetHandler(log.ChannelHandler(records))
 	a := newStateLoop(t, ctx, dirs, logger)
 	done := make(chan error, 1)
 	go func() { done <- a.Loop() }()
-	return a, cancel, done
+	for _, msg := range append(messages, "[Antiquary] Restarting Caplin") {
+		for seen := false; !seen; {
+			select {
+			case r := <-records:
+				seen = r.Msg == msg
+			case err := <-done:
+				require.FailNow(t, "the loop must run on", "%v", err)
+			case <-ctx.Done():
+				require.FailNow(t, "missing log record", "%s", msg)
+			}
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	return a
 }
 
 func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
 	dirs, idxPath := stoppedStateMergeDatadir(t)
 
-	a, cancel, done := startStateLoop(t, dirs, log.New())
-	require.Eventually(t, func() bool {
-		return stateFileRanges(t, a.stateSn, kv.BlockRoot) == stepRanges(1_000_000, 1_000_000)
-	}, 10*time.Second, 10*time.Millisecond, "the merged segment must be indexed and visible at startup")
-	cancel()
-	if err := <-done; err != nil {
-		require.ErrorIs(t, err, context.Canceled)
-	}
+	a := runStateLoopToRestart(t, dirs)
+	require.Equal(t, stepRanges(1_000_000, 1_000_000), stateFileRanges(t, a.stateSn, kv.BlockRoot), "the merged segment must be indexed and visible at startup")
 
 	a.removeStateOverlapsAndSeed(t.Context(), 0)
 
@@ -506,7 +560,7 @@ func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
 
 func TestLoopDoesNotWarnWhenShutdownInterruptsStateIndexing(t *testing.T) {
 	dirs, _ := stoppedStateMergeDatadir(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := stateLoopContext(t)
 	defer cancel()
 	var warnings strings.Builder
 	logger := log.New()
@@ -526,26 +580,5 @@ func TestLoopDoesNotWarnWhenShutdownInterruptsStateIndexing(t *testing.T) {
 func TestLoopRunsOnWhenAStateIndexCannotBeBuilt(t *testing.T) {
 	dirs, idxPath := stoppedStateMergeDatadir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(idxPath, "occupied"), 0o755))
-	records := make(chan *log.Record, 10_000)
-	logger := log.New()
-	logger.SetHandler(log.ChannelHandler(records))
-
-	_, cancel, done := startStateLoop(t, dirs, logger)
-	timeout := time.After(10 * time.Second)
-	for _, msg := range []string{"[Antiquary] Failed to index state segments", "[Antiquary] Restarting Caplin"} {
-		for seen := false; !seen; {
-			select {
-			case r := <-records:
-				seen = r.Msg == msg
-			case err := <-done:
-				require.FailNow(t, "the loop must run on", "%v", err)
-			case <-timeout:
-				require.FailNow(t, "missing log record", msg)
-			}
-		}
-	}
-	cancel()
-	if err := <-done; err != nil {
-		require.ErrorIs(t, err, context.Canceled)
-	}
+	runStateLoopToRestart(t, dirs, "[Antiquary] Failed to index state segments")
 }

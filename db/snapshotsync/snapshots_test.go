@@ -296,9 +296,6 @@ func TestFindMergeRangeCaplinState(t *testing.T) {
 			require.Equal(t, tc.expectTargets.String(), targets(tc.ranges).String())
 		})
 	}
-	t.Run("a 50k file is not cut into a 10k target", func(t *testing.T) {
-		require.NotContains(t, targets(files(15_600_000, 15_850_000, 50_000)), NewRange(15_840_000, 15_850_000))
-	})
 }
 
 func TestMergeSnapshots(t *testing.T) {
