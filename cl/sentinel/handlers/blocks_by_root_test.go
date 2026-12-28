@@ -113,8 +113,8 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		start, responses int
-		tokensLeft       float64
-	}{{0, 96, 32}, {96, 32, 0}} {
+		charged          float64
+	}{{0, 96, 96}, {96, 32, 128}} {
 		req := solid.NewHashList(len(blocks) - tc.start)
 		for _, block := range blocks[tc.start:] {
 			root, err := block.Block.HashSSZ()
@@ -126,7 +126,7 @@ func TestBeaconBlocksByRootLeavesCreditForRemainingRoots(t *testing.T) {
 		require.NoError(t, c.beaconBlocksByRootHandler(stream))
 		stream.request = bytes.NewReader(stream.response.Bytes())
 		require.Len(t, readBlocksByRangeSlots(t, stream, c.ethClock), tc.responses)
-		require.Equal(t, tc.tokensLeft, bucket.tokens)
+		require.Equal(t, tc.charged, bucket.maxTokens-bucket.tokens)
 	}
 	require.Equal(t, 128, store.readBlockByRootCalls)
 }
@@ -223,7 +223,7 @@ func TestBlocksByRangeHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	var req solid.HashListSSZ = solid.NewHashList(len(expBlocks))
@@ -361,7 +361,7 @@ func setupBlocksByRootHandler(t *testing.T, denebForkEpoch uint64) *blocksByRoot
 	beaconCfg := *mainnetCfg
 	beaconCfg.DenebForkEpoch = denebForkEpoch
 	c := NewConsensusHandlers(ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil, &beaconCfg, getEthClock(t),
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil)
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, nil, true, nil)
 	c.Start()
 
 	requestRaw := func(payload []byte) []byte {

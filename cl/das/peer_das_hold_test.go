@@ -225,12 +225,14 @@ func TestBlobRecoveryDoesNotHoldWithoutTheConditions(t *testing.T) {
 		name      string
 		blobs     int
 		queued    bool
+		expires   time.Duration
 		configure []func(*recoveryRun)
 		slotAge   time.Duration
 		allStored bool
 	}{
 		{name: "eight blobs", blobs: holdBlobs - 1, queued: true},
 		{name: "root not queued", blobs: holdBlobs},
+		{name: "root queued before its envelope", blobs: holdBlobs, queued: true, expires: 2 * firstAttemptAhead},
 		{name: "archive node", blobs: holdBlobs, queued: true, configure: []func(*recoveryRun){archive}},
 		{name: "every column stored", blobs: holdBlobs, queued: true, allStored: true},
 		{name: "deadline passed", blobs: holdBlobs, queued: true, slotAge: time.Hour},
@@ -238,7 +240,9 @@ func TestBlobRecoveryDoesNotHoldWithoutTheConditions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := startGossipRecoveryWithBlobs(t, false, tc.blobs, tc.configure...)
 			firstAttempt := time.Now().Add(firstAttemptAhead)
-			if tc.queued {
+			if tc.expires > 0 {
+				g.d.blocksToCheckSync.addUntil(g.root, g.block, firstAttempt, time.Now().Add(tc.expires))
+			} else if tc.queued {
 				g.queueForColumnSync(firstAttempt)
 			}
 			if tc.slotAge > 0 {

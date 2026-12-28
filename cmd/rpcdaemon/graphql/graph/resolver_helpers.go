@@ -19,26 +19,26 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
 
-func (r *Resolver) resolveAccountAtBlock(ctx context.Context, address string, defaultBlock uint64, override *uint64) (*model.Account, error) {
-	blockNum := rpc.BlockNumber(defaultBlock)
+// resolveAccount reads the state of address at the given block, or at the canonical block number override.
+func (r *Resolver) resolveAccount(ctx context.Context, address string, blockNum uint64, blockHash string, override *uint64) (*model.Account, error) {
 	if override != nil {
 		if *override > math.MaxInt64 {
 			return nil, fmt.Errorf("invalid block number: %d", *override)
 		}
-		blockNum = rpc.BlockNumber(*override)
+		blockNum, blockHash = *override, ""
 	}
-	addr := common.HexToAddress(address)
-	balance, nonce, code, err := r.GraphQLAPI.GetAccountInfo(ctx, addr, blockNum)
+	res := model.NewAccountAtBlock(blockNum, blockHash)
+	res.Address = strings.ToLower(address)
+	// The address is known without the state, which an orphaned block does not have.
+	if !graphql.AnyFieldRequested(ctx, "balance", "transactionCount", "code") {
+		return res, nil
+	}
+	var err error
+	res.Balance, res.TransactionCount, res.Code, err = r.GraphQLAPI.GetAccountInfo(ctx, common.HexToAddress(address), res.StateBlock())
 	if err != nil {
 		return nil, err
 	}
-	return &model.Account{
-		Address:          strings.ToLower(address),
-		Balance:          balance,
-		TransactionCount: nonce,
-		Code:             code,
-		BlockNum:         uint64(blockNum),
-	}, nil
+	return res, nil
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -123,6 +123,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 	block.MixHash = blk.MixHash.Hex()
 	block.Number = (*uint256.Int)(blk.Number).Uint64()
 	block.Miner.BlockNum = block.Number
+	block.Miner.BlockHash = block.Hash
 	block.Parent = &model.Block{Hash: blk.ParentHash.Hex()}
 	block.ReceiptsRoot = blk.ReceiptsRoot.Hex()
 	block.StateRoot = blk.StateRoot.Hex()
@@ -232,7 +233,7 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 			Data:  hexutil.Encode(rlog.Data),
 		}
 		tlog.Transaction = trans
-		tlog.Account = model.NewAccountAtBlock(block.Number)
+		tlog.Account = model.NewAccountAtBlock(block.Number, block.Hash)
 		tlog.Account.Address = hexutil.Encode(rlog.Address[:])
 		tlog.Topics = make([]string, 0, len(rlog.Topics))
 		for _, rtopic := range rlog.Topics {
@@ -241,18 +242,18 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		trans.Logs = append(trans.Logs, &tlog)
 	}
 
-	trans.From = model.NewAccountAtBlock(block.Number)
+	trans.From = model.NewAccountAtBlock(block.Number, block.Hash)
 	if receipt.From != nil {
 		trans.From.Address = hexutil.Encode(receipt.From[:])
 	}
 
 	if receipt.To != nil {
-		trans.To = model.NewAccountAtBlock(block.Number)
+		trans.To = model.NewAccountAtBlock(block.Number, block.Hash)
 		trans.To.Address = hexutil.Encode(receipt.To[:])
 	}
 
 	if receipt.ContractAddress != nil {
-		trans.CreatedContract = model.NewAccountAtBlock(block.Number)
+		trans.CreatedContract = model.NewAccountAtBlock(block.Number, block.Hash)
 		trans.CreatedContract.Address = hexutil.Encode(receipt.ContractAddress[:])
 	}
 
@@ -272,7 +273,7 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 	trans := &model.Transaction{
 		Hash:      rpcTxn.Hash.Hex(),
 		Nonce:     rpcTxn.Nonce.String(),
-		From:      model.NewAccountAtBlock(uint64(latest)),
+		From:      model.NewAccountAtBlock(uint64(latest), ""),
 		Value:     rpcTxn.Value.String(),
 		GasPrice:  rpcTxn.GasPrice.String(),
 		Gas:       uint64(rpcTxn.Gas),
@@ -287,7 +288,7 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 	}
 	trans.From.Address = hexutil.Encode(rpcTxn.From[:])
 	if rpcTxn.To != nil {
-		trans.To = model.NewAccountAtBlock(uint64(latest))
+		trans.To = model.NewAccountAtBlock(uint64(latest), "")
 		trans.To.Address = hexutil.Encode(rpcTxn.To[:])
 	}
 	if rpcTxn.MaxFeePerGas != nil {
@@ -411,10 +412,8 @@ func rpcLogsToModel(logs types.Logs) []*model.Log {
 			Index: uint64(l.Index),
 			Data:  hexutil.Encode(l.Data),
 		}
-		ml.Account = &model.Account{
-			Address:  hexutil.Encode(l.Address[:]),
-			BlockNum: uint64(l.BlockNumber),
-		}
+		ml.Account = model.NewAccountAtBlock(uint64(l.BlockNumber), l.BlockHash.Hex())
+		ml.Account.Address = hexutil.Encode(l.Address[:])
 		ml.Topics = make([]string, len(l.Topics))
 		for i, t := range l.Topics {
 			ml.Topics[i] = t.Hex()

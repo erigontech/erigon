@@ -35,9 +35,71 @@ func testClient(t *testing.T, fork clparams.StateVersion) (*BeaconRpcP2P, common
 
 func zeroChunk(t *testing.T, digest common.Bytes4, size int) []byte {
 	t.Helper()
+	return encodeChunk(t, digest, rawSSZBytes(make([]byte, size)))
+}
+
+func encodeChunk(t *testing.T, digest common.Bytes4, value ssz.Marshaler) []byte {
+	t.Helper()
 	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, rawSSZBytes(make([]byte, size)), digest[:]...))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
 	return response.Bytes()
+}
+
+func TestBeaconBlocksByRangeChunkLimits(t *testing.T) {
+	client := blockForksClient(t)
+	cfg := client.beaconConfig
+	slot := cfg.HezeForkEpoch * cfg.SlotsPerEpoch
+	gloas := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	gloas.Block.Slot = slot - 1
+	gloasDigest, err := client.ethClock.ComputeForkDigest(cfg.HezeForkEpoch - 1)
+	require.NoError(t, err)
+	heze := cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion)
+	heze.Block.Slot = slot
+	heze.Block.ParentRoot, err = gloas.Block.HashSSZ()
+	require.NoError(t, err)
+	hezeDigest, err := client.ethClock.ComputeForkDigest(cfg.HezeForkEpoch)
+	require.NoError(t, err)
+	raw, err := heze.EncodeSSZ(nil)
+	require.NoError(t, err)
+	offset := binary.LittleEndian.Uint32(raw)
+	padded := slices.Insert(bytes.Clone(raw), int(offset), 0)
+	binary.LittleEndian.PutUint32(padded, offset+1)
+	gloasChunk := encodeChunk(t, gloasDigest, gloas)
+	valid := encodeChunk(t, hezeDigest, rawSSZBytes(raw))
+	oversize := binary.AppendUvarint(hezeDigest[:], clparams.MaxPayloadSize+1)
+
+	for _, tc := range []struct {
+		name    string
+		chunk   []byte
+		wantErr error
+		ban     bool
+	}{
+		{"heze block", valid, nil, false},
+		{"trailing byte", encodeChunk(t, hezeDigest, rawSSZBytes(append(raw, 0))), ssz.ErrBufferNotRounded, true},
+		{"padding before block", encodeChunk(t, hezeDigest, rawSSZBytes(padded)), ssz.ErrFirstOffset, true},
+		{"oversize chunk", oversize, errChunkTooLarge, true},
+		{"truncated chunk", valid[:len(valid)-1], ErrInvalidResponse, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &blockResponseSentinel{response: bytes.Join([][]byte{gloasChunk, tc.chunk}, []byte{0})}
+			client.sentinel = sentinel
+			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), slot-1, 2)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.ban, peer == sentinel.bannedPeer)
+			if !tc.ban {
+				require.Empty(t, sentinel.bannedPeer)
+				require.Empty(t, sentinel.softBannedPeer)
+			}
+			if tc.wantErr != nil {
+				require.Nil(t, blocks)
+				require.Empty(t, sentinel.rewardedPeers)
+				return
+			}
+			require.Len(t, blocks, 2)
+			require.Equal(t, clparams.GloasVersion, blocks[0].Version())
+			require.Equal(t, clparams.HezeVersion, blocks[1].Version())
+		})
+	}
 }
 
 func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {
@@ -175,6 +237,7 @@ func TestEnvelopeRPCForkDigestSchedule(t *testing.T) {
 			require.NoError(t, err)
 			envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&sender, test.version)}
 			envelope.Message.BeaconBlockRoot = common.Hash{1}
+			envelope.Message.Payload.SlotNumber = test.epoch * cfg.SlotsPerEpoch
 			var response bytes.Buffer
 			require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
 			sentinel := &blockResponseSentinel{response: response.Bytes()}
@@ -198,6 +261,7 @@ func TestEnvelopeRPCForkDigestSchedule(t *testing.T) {
 func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
 	envelope.Message.BeaconBlockRoot = common.Hash{1}
+	envelope.Message.Payload.SlotNumber = (clparams.MainnetBeaconConfig.FuluForkEpoch + 1) * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			client, sentinel := clientForForkResponse(t, version, true, envelope)
