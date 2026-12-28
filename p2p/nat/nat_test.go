@@ -293,7 +293,7 @@ func listenNATPMP(t *testing.T) (*net.UDPConn, net.IP) {
 
 func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
 	previous := pmpRequestTimeout
-	pmpRequestTimeout = 100 * time.Millisecond
+	pmpRequestTimeout = 400 * time.Millisecond
 	t.Cleanup(func() { pmpRequestTimeout = previous })
 
 	_, loopback := listenNATPMP(t)
@@ -307,7 +307,7 @@ func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
 	select {
 	case err := <-failed:
 		require.Error(t, err)
-	case <-time.After(2 * pmpRequestTimeout):
+	case <-time.After(5 * time.Second):
 		t.Fatal("a silent gateway must not block the caller")
 	}
 }

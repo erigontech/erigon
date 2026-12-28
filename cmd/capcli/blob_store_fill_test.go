@@ -80,30 +80,30 @@ func newFillFixture(t *testing.T) *fillFixture {
 	}
 }
 
-// addBlock makes slot hold a canonical block of the fixture's version with valid sidecars for blobs blobs, which the
-// endpoint serves. It returns the block root.
 type blobKZG struct {
 	commitment goethkzg.KZGCommitment
 	proof      goethkzg.KZGProof
 }
 
 // fillBlobKZGs caches the commitment and proof of each fixture blob: only its first two bytes are set.
-var fillBlobKZGs sync.Map
+var fillBlobKZGs = map[[2]byte]blobKZG{}
 
-func fillBlobKZG(t *testing.T, blob *goethkzg.Blob) (goethkzg.KZGCommitment, goethkzg.KZGProof) {
+func fillBlobKZG(t *testing.T, blob *goethkzg.Blob) blobKZG {
 	t.Helper()
 	key := [2]byte{blob[0], blob[1]}
-	if cached, ok := fillBlobKZGs.Load(key); ok {
-		return cached.(blobKZG).commitment, cached.(blobKZG).proof
+	if cached, ok := fillBlobKZGs[key]; ok {
+		return cached
 	}
 	commitment, err := kzg.Ctx().BlobToKZGCommitment(blob, 0)
 	require.NoError(t, err)
 	proof, err := kzg.Ctx().ComputeBlobKZGProof(blob, commitment, 0)
 	require.NoError(t, err)
-	fillBlobKZGs.Store(key, blobKZG{commitment, proof})
-	return commitment, proof
+	fillBlobKZGs[key] = blobKZG{commitment, proof}
+	return fillBlobKZGs[key]
 }
 
+// addBlock makes slot hold a canonical block of the fixture's version with valid sidecars for blobs blobs, which the
+// endpoint serves. It returns the block root.
 func (f *fillFixture) addBlock(slot uint64, blobs int) common.Hash {
 	return f.addBlockWithTransactions(slot, blobs, false)
 }
@@ -127,12 +127,11 @@ func (f *fillFixture) addBlockWithTransactions(slot uint64, blobs int, txs bool)
 		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{0x02, 0x01}})
 	}
 	data := make([]goethkzg.Blob, blobs)
-	commitments := make([]goethkzg.KZGCommitment, blobs)
-	proofs := make([]goethkzg.KZGProof, blobs)
+	kzgs := make([]blobKZG, blobs)
 	for i := range data {
 		data[i][0], data[i][1] = byte(slot), byte(i+1)
-		commitments[i], proofs[i] = fillBlobKZG(t, &data[i])
-		block.Block.Body.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitments[i]))
+		kzgs[i] = fillBlobKZG(t, &data[i])
+		block.Block.Body.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&kzgs[i].commitment))
 	}
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -146,7 +145,7 @@ func (f *fillFixture) addBlockWithTransactions(slot uint64, blobs int, txs bool)
 			}
 		}
 		f.sidecars[root] = append(f.sidecars[root], cltypes.NewBlobSidecar(uint64(i), (*cltypes.Blob)(&data[i]),
-			common.Bytes48(commitments[i]), common.Bytes48(proofs[i]), block.SignedBeaconBlockHeader(), inclusion))
+			common.Bytes48(kzgs[i].commitment), common.Bytes48(kzgs[i].proof), block.SignedBeaconBlockHeader(), inclusion))
 	}
 	require.NoError(t, f.db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {

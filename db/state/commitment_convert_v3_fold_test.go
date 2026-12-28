@@ -59,9 +59,7 @@ func TestFoldCommitmentV3BoundsRangeBacklog(t *testing.T) {
 		defer state.SetFoldCommitmentV3RangeHookForTest(func(seq int) {
 			started.Add(1)
 			if seq == 0 {
-				for deadline := time.Now().Add(500 * time.Millisecond); ahead.Load() < ranges-1 && time.Now().Before(deadline); {
-					time.Sleep(time.Millisecond)
-				}
+				time.Sleep(500 * time.Millisecond)
 				held.Store(false)
 				return
 			}
