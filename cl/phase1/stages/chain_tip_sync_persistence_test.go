@@ -254,9 +254,9 @@ func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 	}))
 	require.False(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
 
-	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
-	require.Equal(t, block.Block.Slot, imported)
+	require.Equal(t, block.Block.Slot, progress)
 	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root), "missing fork-graph state file for %x", root)
 }
 
@@ -270,9 +270,9 @@ func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
 	f.graph.ForkGraph = failingDumpForkGraph{ForkGraph: f.graph.ForkGraph, err: errors.New("unexpected dump")}
 	f.graph.onState = func() { t.Error("unexpected state lookup for an existing dump") }
 
-	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
-	require.Equal(t, block.Block.Slot, imported)
+	require.Equal(t, block.Block.Slot, progress)
 }
 
 func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
