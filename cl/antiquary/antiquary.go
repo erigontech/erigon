@@ -367,6 +367,11 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 		if err := beacon_indicies.MarkRootCanonical(tx, header.Header.Slot, blockRoot); err != nil {
 			return err
 		}
+		// A block that was reorged out can still have a root at an empty slot. Clear the roots between
+		// parent and child, because a nil header can also mean that no segment covers the slot.
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, header.Header.ParentRoot, header.Header.Slot); err != nil {
+			return err
+		}
 		if err := beacon_indicies.WriteHeaderSlot(tx, blockRoot, header.Header.Slot); err != nil {
 			return err
 		}

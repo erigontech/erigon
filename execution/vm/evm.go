@@ -44,6 +44,13 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+// IsPurePrecompile reports whether addr is an active precompile that reads no state.
+func (evm *EVM) IsPurePrecompile(addr accounts.Address) bool {
+	p, active := evm.precompile(addr)
+	_, stateful := p.(StatefulPrecompiledContract)
+	return active && !stateful
+}
+
 // IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
 func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
@@ -721,8 +728,18 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// the touch never reaches state-clearing — diverging from
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
-	if err := evm.intraBlockState.TouchAccount(addr); err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	// The touch of an absent account that EIP-161 would remove again is a no-op,
+	// and an account with code is never empty.
+	touch := isPrecompile || code.Len() == 0
+	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
+		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
+	}
+	if touch {
+		if err := evm.intraBlockState.TouchAccount(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
 	}
 
 	switch {

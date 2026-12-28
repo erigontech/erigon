@@ -1907,7 +1907,7 @@ mainloop:
 			}
 		case result := <-resultChan:
 			if result.err != nil {
-				if isExpectedColumnDownloadMiss(result.err) {
+				if httpreqresp.IsResourceUnavailable(result.err) {
 					log.Trace("column sidecars unavailable from peer", "pid", result.pid, "err", result.err)
 					continue
 				}
@@ -2135,16 +2135,6 @@ func (d *peerdas) resolveColumnSidecarSlotAndRoot(sidecar *cltypes.DataColumnSid
 		return 0, common.Hash{}, false
 	}
 	return header.Header.Slot, root, true
-}
-
-func isExpectedColumnDownloadMiss(err error) bool {
-	if err == nil {
-		return false
-	}
-	if peerErr, ok := errors.AsType[*httpreqresp.PeerResponseError](err); ok {
-		return peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
-	}
-	return false
 }
 
 type downloadTableEntry struct {
