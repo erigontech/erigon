@@ -1553,6 +1553,30 @@ func TestReadBlockBySlotWithCoverage(t *testing.T) {
 	}
 }
 
+func TestReadFrozenHeaderBySlotAfterTheIndexEnd(t *testing.T) {
+	const indexed = 1000
+	cfg := &clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, indexed, true, func(uint64) []byte { return nil })
+	files, err := filepath.Glob(filepath.Join(dirs.Snap, "*-000000-000001-beaconblocks.*"))
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	for _, file := range files {
+		require.NoError(t, os.Rename(file, strings.Replace(file, "-000001-", "-000010-", 1)))
+	}
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Equal(t, uint64(snaptype.CaplinMergeLimit-1), snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	header, err := reader.ReadFrozenHeaderBySlot(indexed - 1)
+	require.NoError(t, err)
+	require.Nil(t, header)
+	_, err = reader.ReadFrozenHeaderBySlot(indexed)
+	require.ErrorContains(t, err, "slot 1000 is at or after the index end 1000")
+}
+
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
