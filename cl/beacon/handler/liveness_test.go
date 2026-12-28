@@ -268,8 +268,8 @@ func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
 	require.Equal(t, want.Bytes(), got.Bytes())
 
 	deleteActiveIndicies(epoch)
-	_, err = participation()
-	requireNotFoundError(t, err)
+	status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), `["0"]`)
+	require.Equal(t, http.StatusInternalServerError, status, body)
 }
 
 func TestLivenessEndpoint_NoParticipationNotLive(t *testing.T) {
@@ -357,4 +357,27 @@ func TestLivenessEndpoint_FutureEpochReturnsError(t *testing.T) {
 
 func epochStr(v uint64) string {
 	return strconv.FormatUint(v, 10)
+}
+
+func TestMissingParticipationRandaoMix(t *testing.T) {
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 159
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(h.beaconChainCfg.SlotsPerEpoch))
+	}))
+	for _, test := range []struct {
+		path   string
+		method string
+		want   int
+	}{
+		{"/eth/v1/validator/liveness/3", http.MethodPost, http.StatusInternalServerError},
+		{"/lighthouse/validator_inclusion/3/global", http.MethodGet, http.StatusNotFound},
+		{"/lighthouse/validator_inclusion/3/0", http.MethodGet, http.StatusNotFound},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, test.method, test.path, `["0"]`)
+			require.Equal(t, test.want, status, "%.200s", body)
+			require.Contains(t, body, "randao mix unavailable")
+		})
+	}
 }
