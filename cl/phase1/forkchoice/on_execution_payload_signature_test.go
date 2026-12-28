@@ -723,14 +723,17 @@ func (g *vanishingBlockForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBea
 	return block, ok
 }
 
-func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testing.T) {
+func TestSignedEnvelopeStaysParkedWhenBlockOrStateVanishes(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		blockVanishes bool
+		emptySlot     bool
 		wantErr       string
 	}{
-		{name: "state", wantErr: "block state disappeared during commitment validation"},
-		{name: "block", blockVanishes: true, wantErr: "failed to refresh block after commitment validation"},
+		{name: "state, forged copy", wantErr: "block state disappeared during commitment validation"},
+		{name: "state, empty slot", emptySlot: true, wantErr: "block state disappeared during commitment validation"},
+		{name: "block, forged copy", blockVanishes: true, wantErr: "failed to refresh block after commitment validation"},
+		{name: "block, empty slot", blockVanishes: true, emptySlot: true, wantErr: "failed to refresh block after commitment validation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
@@ -747,9 +750,13 @@ func TestForgedEnvelopeDoesNotReplaceParkedCopyWhenBlockOrStateVanishes(t *testi
 			require.NoError(t, err)
 			store.pendingEnvelopes = pending
 			root := signed.Message.BeaconBlockRoot
-			pending.Add(root, signed)
+			incoming := signed
+			if !tc.emptySlot {
+				pending.Add(root, signed)
+				incoming = forged
+			}
 
-			_, err = store.applyEnvelope(t.Context(), forged, false, true, false, queueMissingEnvelope, time.Now())
+			_, err = store.applyEnvelope(t.Context(), incoming, false, true, false, queueMissingEnvelope, time.Now())
 
 			require.ErrorContains(t, err, tc.wantErr)
 			parked, ok := pending.Peek(root)
