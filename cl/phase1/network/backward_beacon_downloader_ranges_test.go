@@ -481,7 +481,7 @@ func TestBackwardBeaconDownloaderRefetchesPrefetchedRangeFromAnotherFork(t *test
 	linkBeaconBlocks(t, forked...)
 	server := &slowRangeServer{blocks: blocks, forked: forked, forkBelow: 1, calls: map[uint64]int{}}
 	var httpRequests atomic.Int32
-	beaconAPI := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	beaconAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpRequests.Add(1)
 		http.NotFound(w, r)
 	}))
