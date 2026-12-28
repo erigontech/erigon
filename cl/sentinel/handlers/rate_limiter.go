@@ -112,8 +112,6 @@ const maxConcurrentRequests = 2
 
 const maxStreamsPerProtocol = 2 * maxConcurrentRequests
 
-const maxRunningRequestsPerPeer = 5
-
 const maxRateLimitWait = 4 * time.Second
 
 // cleanupInterval is how often the background goroutine sweeps stale entries.
@@ -130,9 +128,7 @@ type peerRateLimiter struct {
 	buckets sync.Map // map[peerProtocolKey]*tokenBucket
 
 	concurrencyMu sync.Mutex
-	concurrency   map[peerProtocolKey]int // an idle peer has no entry
-
-	peers map[string]*openStreams
+	concurrency   map[peerProtocolKey]*openStreams // an idle peer has no entry
 
 	now func() time.Time
 }
@@ -150,8 +146,7 @@ const blockRateBurst = 256
 func newPeerRateLimiter() *peerRateLimiter {
 	rl := &peerRateLimiter{
 		protocolLimits: make(map[string]protocolRateConfig),
-		concurrency:    make(map[peerProtocolKey]int),
-		peers:          make(map[string]*openStreams),
+		concurrency:    make(map[peerProtocolKey]*openStreams),
 		now:            time.Now,
 	}
 
@@ -244,36 +239,31 @@ func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, pro
 	}
 }
 
-func (rl *peerRateLimiter) startRequest(ctx context.Context, peerID string, deadline time.Time) (running *semaphore.Weighted, waited time.Duration) {
+func (rl *peerRateLimiter) startRequest(ctx context.Context, peerID string, protocol string) (running *semaphore.Weighted, waited time.Duration, err error) {
 	rl.concurrencyMu.Lock()
-	running = rl.peers[peerID].running
+	running = rl.concurrency[peerProtocolKey{peerID: peerID, protocol: protocol}].running
 	rl.concurrencyMu.Unlock()
 	if running.TryAcquire(1) {
-		return running, 0
+		return running, 0, nil
 	}
 	start := time.Now()
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	if running.Acquire(ctx, 1) != nil {
-		running = nil
-	}
-	return running, time.Since(start)
+	err = running.Acquire(ctx, 1)
+	return running, time.Since(start), err
 }
 
 func (rl *peerRateLimiter) acquireConcurrency(peerID string, protocol string) bool {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	if rl.concurrency[key] >= maxStreamsPerProtocol {
+	streams := rl.concurrency[key]
+	if streams == nil {
+		streams = &openStreams{running: semaphore.NewWeighted(maxConcurrentRequests)}
+		rl.concurrency[key] = streams
+	}
+	if streams.count >= maxStreamsPerProtocol {
 		return false
 	}
-	rl.concurrency[key]++
-	peer := rl.peers[peerID]
-	if peer == nil {
-		peer = &openStreams{running: semaphore.NewWeighted(maxRunningRequestsPerPeer)}
-		rl.peers[peerID] = peer
-	}
-	peer.count++
+	streams.count++
 	return true
 }
 
@@ -281,14 +271,10 @@ func (rl *peerRateLimiter) releaseConcurrency(peerID string, protocol string) {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	rl.concurrency[key]--
-	if rl.concurrency[key] == 0 {
+	streams := rl.concurrency[key]
+	streams.count--
+	if streams.count == 0 {
 		delete(rl.concurrency, key)
-	}
-	peer := rl.peers[peerID]
-	peer.count--
-	if peer.count == 0 {
-		delete(rl.peers, peerID)
 	}
 }
 

@@ -46,6 +46,10 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
 	limit, waited, err := c.startDBRequest(s, requestCost(req.Count, 1, MaxRequestsBlocks))
 	if err != nil {
 		return err
