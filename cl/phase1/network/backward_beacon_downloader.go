@@ -17,6 +17,7 @@
 package network
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -46,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -461,7 +464,59 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 		return nil
 	}
 
+	if b.finished.Load() {
+		if match, err := b.canonicalRowsMatchChain(ctx); err != nil || match {
+			return err
+		}
+	}
+
 	return b.trySkipToExistingBlock(ctx)
+}
+
+// canonicalRowsMatchChain reports whether the canonical rows follow the indexed
+// parent chain as far down as trySkipToExistingBlock can change them.
+func (b *BackwardBeaconDownloader) canonicalRowsMatchChain(ctx context.Context) (bool, error) {
+	tx, err := b.db.BeginRo(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	firstBody, err := kv.FirstKey(tx, kv.BeaconBlocks)
+	if err != nil {
+		return false, err
+	}
+	from := base_encoding.Encode64ToBytes4(b.slotToDownload.Load())
+	rows, err := tx.Range(kv.CanonicalBlockRoots, from, nil, order.Desc, -1)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for root := b.expectedRoot; ; {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		if err != nil {
+			return false, err
+		}
+		if slot == nil {
+			return true, nil
+		}
+		if !rows.HasNext() {
+			return false, nil
+		}
+		key, value, err := rows.Next()
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(key, base_encoding.Encode64ToBytes4(*slot)) || !bytes.Equal(value, root[:]) {
+			return false, nil
+		}
+		// Without a stored block floor, only blocks with a stored body get marked, so no row below this one can change.
+		if firstBody == nil || bytes.Compare(dbutils.BlockBodyKey(*slot, root), firstBody) < 0 {
+			return true, nil
+		}
+		if root, err = beacon_indicies.ReadParentBlockRoot(tx, root); err != nil {
+			return false, err
+		}
+	}
 }
 
 // fetchBlockRange requests a range of blocks from peers and waits for a response.

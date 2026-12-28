@@ -3900,3 +3900,123 @@ func TestBackwardBeaconDownloaderSkipClearsOldCanonicalRootsBelowEachChild(t *te
 		})
 	}
 }
+
+func finishOnTopBlock(t *testing.T, damage func(tx kv.RwTx, roots map[uint64]common.Hash) error) (*BackwardBeaconDownloader, map[uint64]common.Hash) {
+	t.Helper()
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(100), makeDenebBlock(102), makeDenebBlock(103), makeDenebBlock(105)}
+	linkBeaconBlocks(t, blocks...)
+	roots := make(map[uint64]common.Hash)
+	for _, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[block.Block.Slot] = root
+	}
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range blocks[:3] {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	downloader := &BackwardBeaconDownloader{
+		ctx:          t.Context(),
+		expectedRoot: roots[105],
+		beaconCfg:    &clparams.MainnetBeaconConfig,
+		db:           db,
+		neverSkip:    true,
+		reqInterval:  time.NewTicker(time.Millisecond),
+		requestBlocksByRange: func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+			return blocks[3:], "", nil
+		},
+	}
+	t.Cleanup(downloader.reqInterval.Stop)
+	downloader.slotToDownload.Store(105)
+	downloader.SetOnNewBlock(func(block *cltypes.SignedBeaconBlock, _ *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		return true, db.Update(t.Context(), func(tx kv.RwTx) error {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			return damage(tx, roots)
+		})
+	})
+	require.NoError(t, downloader.RequestMore(t.Context()))
+	require.True(t, downloader.Finished())
+	return downloader, roots
+}
+
+func TestBackwardBeaconDownloaderFinishedDoesNotWalkOverRightCanonicalRoots(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		damage func(tx kv.RwTx, roots map[uint64]common.Hash) error
+	}{
+		{name: "all rows right", damage: func(kv.RwTx, map[uint64]common.Hash) error { return nil }},
+		{name: "wrong row out of reach of the walk", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			if err := beacon_indicies.PruneBlocks(tx, 103); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, 100, hash(0x01))
+		}},
+		{name: "no stored body", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			if err := beacon_indicies.PruneBlocks(tx, 106); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, 100, hash(0x01))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			downloader, roots := finishOnTopBlock(t, tt.damage)
+
+			match, err := downloader.canonicalRowsMatchChain(t.Context())
+			require.NoError(t, err)
+			require.True(t, match)
+			require.Equal(t, uint64(104), downloader.Progress())
+			require.Equal(t, roots[103], downloader.expectedRoot)
+		})
+	}
+}
+
+func TestBackwardBeaconDownloaderFinishedRepairsCanonicalRoots(t *testing.T) {
+	deleteRow := func(tx kv.RwTx, slot uint64) error {
+		return beacon_indicies.DeleteCanonicalRootsBetween(tx, slot-1, slot+1)
+	}
+	for _, tt := range []struct {
+		name   string
+		damage func(tx kv.RwTx, roots map[uint64]common.Hash) error
+	}{
+		{name: "stale row directly below the processed block", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			return beacon_indicies.MarkRootCanonical(tx, 104, hash(0x04))
+		}},
+		{name: "wrong row far below right rows", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			return beacon_indicies.MarkRootCanonical(tx, 100, hash(0x01))
+		}},
+		{name: "missing row far below right rows", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			return deleteRow(tx, 100)
+		}},
+		{name: "stale row directly below the oldest stored body", damage: func(tx kv.RwTx, _ map[uint64]common.Hash) error {
+			if err := beacon_indicies.PruneBlocks(tx, 101); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, 101, hash(0x02))
+		}},
+		{name: "root stored at another slot", damage: func(tx kv.RwTx, roots map[uint64]common.Hash) error {
+			if err := deleteRow(tx, 102); err != nil {
+				return err
+			}
+			return beacon_indicies.MarkRootCanonical(tx, 101, roots[102])
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			downloader, roots := finishOnTopBlock(t, tt.damage)
+			require.NoError(t, downloader.db.View(t.Context(), func(tx kv.Tx) error {
+				for slot := uint64(100); slot <= 105; slot++ {
+					got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+					require.NoError(t, err)
+					require.Equal(t, roots[slot], got, "canonical root at slot %d", slot)
+				}
+				return nil
+			}))
+		})
+	}
+}
