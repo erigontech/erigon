@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
@@ -234,6 +235,7 @@ func TestChildProposerSignatureOfIzarBlock(t *testing.T) {
 
 	s := state.New(&cfg)
 	s.SetVersion(clparams.IzarVersion)
+	s.SetFork(&cltypes.Fork{CurrentVersion: utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))})
 	require.NoError(t, s.AddValidator(proposer, cfg.MaxEffectiveBalance))
 	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Block.Slot = 1
