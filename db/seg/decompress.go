@@ -90,7 +90,6 @@ type patternArena struct {
 	slots     []uint32 // backing store for all patternTable.patterns slices
 	cwIdx     int
 	tableIdx  int
-	slotIdx   int
 }
 
 func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, ptr *patternTable) (uint32, *codeword) {
@@ -110,30 +109,12 @@ func newSlots(n int) []uint32 {
 	return s
 }
 
-func (a *patternArena) allocTable(idx, bitLen int) {
-	sz := 1 << bitLen
-	t := &a.tables[idx]
-	t.bitLen = bitLen
-	t.patterns = a.slots[a.slotIdx : a.slotIdx+sz]
-	a.slotIdx += sz
-}
-
 // posArena pre-allocates all storage for a decompressor's Huffman position table
 // up front, to reduce per-table heap allocations and GC pressure.
 type posArena struct {
 	tables     []posTable
 	entriesArr []posEntry
 	tableIdx   int
-	slotIdx    int
-}
-
-func (a *posArena) allocTable(idx, bitLen int) {
-	sz := 1 << bitLen
-	t := &a.tables[idx]
-	t.bitLen = bitLen
-	t.mask = uint16(1)<<bitLen - 1
-	t.entries = a.entriesArr[a.slotIdx : a.slotIdx+sz]
-	a.slotIdx += sz
 }
 
 func huffmanTableWidthsInPreorder(depths []uint64) (widths []uint8, slots int) {
@@ -366,8 +347,11 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			tables:    make([]patternTable, len(widths)),
 			slots:     newSlots(slots),
 		}
+		remaining := d.patArena.slots
 		for i, width := range widths {
-			d.patArena.allocTable(i, int(width))
+			n := 1 << width
+			d.patArena.tables[i] = patternTable{patterns: remaining[:n], bitLen: int(width)}
+			remaining = remaining[n:]
 		}
 		d.dict = &d.patArena.tables[0]
 		if n, err := buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, d.patArena); err != nil {
@@ -425,8 +409,11 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			tables:     make([]posTable, len(widths)),
 			entriesArr: make([]posEntry, slots),
 		}
+		remaining := d.posArena.entriesArr
 		for i, width := range widths {
-			d.posArena.allocTable(i, int(width))
+			n := 1 << width
+			d.posArena.tables[i] = posTable{entries: remaining[:n], bitLen: int(width), mask: uint16(n - 1)}
+			remaining = remaining[n:]
 		}
 		d.posDict = &d.posArena.tables[0]
 		if n, err := buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, d.posArena); err != nil {

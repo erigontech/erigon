@@ -1399,7 +1399,7 @@ func TestGetterNextRejectsUnderflowedWordLen(t *testing.T) {
 	require.Zero(t, offset)
 }
 
-func TestDecompressorTruncatedDictVarint(t *testing.T) {
+func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
 	// A 0x80 byte starts a varint that never terminates; 0x01 is a complete one-byte varint.
 	patternDict := func(dict ...byte) []byte {
 		aux := make([]byte, 24+len(dict)+8)                       // trailing bytes hold the position dict size
@@ -1413,21 +1413,30 @@ func TestDecompressorTruncatedDictVarint(t *testing.T) {
 		copy(aux[32:], dict)
 		return aux
 	}
+	withWord := func(data []byte) []byte {
+		binary.BigEndian.PutUint64(data, 1)
+		return append(data, 0)
+	}
 
 	for name, tc := range map[string]struct {
 		file   []byte
 		reason string
 	}{
-		"patternDepth":  {patternDict(0x80), "invalid pattern depth varint"},
-		"patternLength": {patternDict(0x01, 0x80), "invalid pattern length varint"},
-		"positionDepth": {positionDict(0x80), "invalid position depth varint"},
-		"positionValue": {positionDict(0x01, 0x80), "invalid position varint"},
+		"patternDepth":      {patternDict(0x80), "invalid pattern depth varint"},
+		"patternLength":     {patternDict(0x01, 0x80), "invalid pattern length varint"},
+		"positionDepth":     {positionDict(0x80), "invalid position depth varint"},
+		"positionValue":     {positionDict(0x01, 0x80), "invalid position varint"},
+		"trailingPatterns":  {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
+		"trailingPositions": {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fpath := filepath.Join(t.TempDir(), name)
 			require.NoError(t, os.WriteFile(fpath, tc.file, 0o644))
 
 			d, err := NewDecompressor(fpath)
+			if d != nil {
+				d.Close()
+			}
 			require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
 			require.Nil(t, d)
 
@@ -1505,31 +1514,4 @@ func TestHuffmanSubtableWidths(t *testing.T) {
 	const slots = 512 + 2 + 512 + 2
 	require.Equal(t, slots, cap(d.patArena.slots))
 	require.Equal(t, slots, cap(d.posArena.entriesArr))
-}
-
-func TestDecompressorRejectsTrailingLeaves(t *testing.T) {
-	for _, tc := range []struct {
-		name                string
-		patterns, positions []byte
-	}{
-		{"patterns", []byte{0, 1, 'a', 1, 1, 'b'}, nil},
-		{"positions", nil, []byte{0, 1, 1, 0}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var header [24]byte
-			binary.BigEndian.PutUint64(header[:], 1)
-			binary.BigEndian.PutUint64(header[16:], uint64(len(tc.patterns)))
-			data := append(header[:], tc.patterns...)
-			data = binary.BigEndian.AppendUint64(data, uint64(len(tc.positions)))
-			data = append(data, tc.positions...)
-			path := filepath.Join(t.TempDir(), "trailing.seg")
-			require.NoError(t, os.WriteFile(path, append(data, 0), 0o644))
-			d, err := NewDecompressor(path)
-			if d != nil {
-				d.Close()
-			}
-			require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
-			require.Nil(t, d)
-		})
-	}
 }
