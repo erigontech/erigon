@@ -162,6 +162,21 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigHasNoMainnetBootNodes(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+
+	_, networkCfg, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Empty(t, networkCfg.BootNodes)
+
+	CaplinConfig{BootstrapNodes: []string{"boot"}}.ApplyNetworkOverrides(&networkCfg)
+	require.Equal(t, []string{"boot"}, networkCfg.BootNodes)
+
+	mainnetCfg, _ := GetConfigsByNetwork(chainspec.MainnetChainID)
+	require.Equal(t, MainnetBootstrapNodes, mainnetCfg.BootNodes)
+}
+
 func TestCustomConfigBlankGloasEpochIsUnscheduled(t *testing.T) {
 	const earlierForks = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
 	for _, preset := range []string{"mainnet", "minimal"} {
