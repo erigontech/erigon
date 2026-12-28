@@ -47,6 +47,15 @@ func TestCountRepeats(t *testing.T) {
 	require.Equal(t, []int32{63, 32, 1, 64, 31, 0, 39}, positions)
 }
 
+func TestCompressLongCommonPrefix(t *testing.T) {
+	data := make([]byte, 256)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	word := testWord{data: data, compressed: true}
+	assertSameOutputEveryWorkerCount(t, []testWord{word, word}, 0x8d851d9d, 1, 4)
+}
+
 func TestCompressEmptyDict(t *testing.T) {
 	logger := log.New()
 	tmpDir := t.TempDir()
