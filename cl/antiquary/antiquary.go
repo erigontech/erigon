@@ -564,6 +564,13 @@ func (s *Antiquary) removeBlockOverlaps() {
 	}
 }
 
+func (s *Antiquary) GenesisBlockRoot() (common.Hash, error) {
+	if s.genesisState.Slot() != 0 {
+		return common.Hash{}, nil
+	}
+	return s.genesisState.BlockRoot()
+}
+
 func (s *Antiquary) NotifyBackfilled() {
 	// we set up the range for [lowestRawSlot, finalized]
 	s.backfilled.Store(true) // this is the lowest slot not in snapshots

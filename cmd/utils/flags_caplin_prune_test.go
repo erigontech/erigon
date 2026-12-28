@@ -201,9 +201,10 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		plural              = " are deprecated and go away in the next release; "
 		blocksForm          = "use --caplin.prune.distance=keep-all"
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
-		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
+		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; it backfills one blob serving window"
 		blockDownload       = "; forward sync waits for missing beacon blocks back to the start of the blob serving window"
-		allBlocks           = "; this also downloads and keeps all beacon blocks"
+		allBlocks           = "; this also downloads and keeps all beacon blocks; forward sync waits for missing beacon blocks back to Bellatrix or existing snapshots"
+		fullColumns         = "; this keeps data columns for 131072 slots instead of 1000"
 		columnDefault       = "; the default column window can turn lazy blob storage back on for supernodes"
 		pruningEffect       = ": without it, Caplin deletes expired blob folders except those kept as history"
 		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form"
@@ -233,14 +234,22 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"--caplin.states-archive, --caplin.blobs-archive-from-slot" + plural + "use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all --caplin.prune.sidecars=from:9000000",
 		},
 		{"--caplin.blobs-archive-from-slot=0", "--caplin.blobs-archive-from-slot" + singular + "use " + sidecarsAll},
-		{"--caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "use --caplin.prune.sidecars=200000" + columnsCost + blockDownload},
+		{"--caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "use --caplin.prune.sidecars=200000" + columnsCost + blockDownload + "; this keeps blobs for 200000 slots instead of one serving window"},
 		{
 			"--caplin.columns-keep-slots=2000000",
-			"--caplin.columns-keep-slots" + singular + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000" + columnsCost + allBlocks,
+			"--caplin.columns-keep-slots" + singular + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000" + columnsCost + allBlocks + "; this keeps blobs for 2000000 slots instead of one serving window",
 		},
 		{"--caplin.columns-keep-slots=0", "--caplin.columns-keep-slots" + singular + "use no new flag"},
 		{"--caplin.columns-keep-slots=131072", "--caplin.columns-keep-slots" + singular + "use no new flag" + columnDefault},
-		{"--caplin.columns-keep-slots=1000", "--caplin.columns-keep-slots" + singular + "use no new flag" + columnDefault},
+		{"--caplin.columns-keep-slots=1000", "--caplin.columns-keep-slots" + singular + "use no new flag" + columnDefault + fullColumns},
+		{
+			"--caplin.blobs-archive --caplin.columns-keep-slots=1000",
+			"--caplin.blobs-archive, --caplin.columns-keep-slots" + plural + "use " + sidecarsAll + fullColumns,
+		},
+		{
+			"--caplin.blobs-immediate-backfill --caplin.columns-keep-slots=1000",
+			"--caplin.columns-keep-slots, --caplin.blobs-immediate-backfill" + plural + "use --caplin.prune.sidecars=131072" + fullColumns + blockDownload,
+		},
 		{
 			"--caplin.blobs-archive --caplin.columns-keep-slots=200000",
 			"--caplin.blobs-archive, --caplin.columns-keep-slots" + plural + "use " + sidecarsAll + columnsBeyondWindow,
@@ -419,6 +428,14 @@ func TestCaplinColumnWarningWithShorterColumnWindow(t *testing.T) {
 
 	_, logs = parseCaplin(t, chainspec.MainnetChainID, custom, genesis, "--caplin.columns-keep-slots=200", "--caplin.blobs-archive")
 	require.Contains(t, logs, "--caplin.columns-keep-slots has no new form with a blob archive")
+}
+
+func TestCaplinColumnWarningWithoutBlockBackfill(t *testing.T) {
+	custom, genesis := caplinDevnetFlags(t, t.TempDir(), "DEPOSIT_NETWORK_ID: 99999\n")
+	_, logs := parseCaplin(t, chainspec.MainnetChainID, custom, genesis, "--caplin.columns-keep-slots=2000000")
+	require.Contains(t, logs, "--caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000")
+	require.Contains(t, logs, "this network does not backfill all beacon blocks; forward sync waits for missing beacon blocks back to the start of the blob serving window")
+	require.NotContains(t, logs, "downloads and keeps all beacon blocks")
 }
 
 func TestCaplinSnapshotGenerationFlagHasNoDeprecationWarning(t *testing.T) {

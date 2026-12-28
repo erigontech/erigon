@@ -2053,7 +2053,7 @@ func TestBackwardBeaconDownloaderRechecksStoredFloorAfterInvalidGloasSuccessor(t
 	t.Cleanup(d.reqInterval.Stop)
 	d.SetExpectedRoot(root)
 	d.SetSlotToDownload(slot)
-	d.SetStoredBlockFloor(cfg.BlobSidecarServeRangeStartSlot(slot))
+	d.SetStoredBlockFloor(cfg.BlobSidecarServeRangeStartSlot(slot), common.Hash{})
 	d.SetNeverSkip(false)
 	d.SetCurrentSlotSampler(func() uint64 { return slot + 2 })
 	d.SetHTTPFallbackURL(server.URL)
@@ -2444,7 +2444,9 @@ func TestBackwardBeaconDownloaderDoesNotSkipUnknownGloasPayload(t *testing.T) {
 			beaconCfg:    gloasFromGenesisConfig(),
 			expectedRoot: common.Hash{0xaa},
 		}
-		require.False(t, withoutEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withoutEngine.expectedRoot))
+		canSkip, finished := withoutEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withoutEngine.expectedRoot)
+		require.False(t, canSkip)
+		require.False(t, finished)
 
 		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 		withEngine := &BackwardBeaconDownloader{
@@ -2452,7 +2454,9 @@ func TestBackwardBeaconDownloaderDoesNotSkipUnknownGloasPayload(t *testing.T) {
 			beaconCfg:    gloasFromGenesisConfig(),
 			expectedRoot: common.Hash{0xaa},
 		}
-		require.False(t, withEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withEngine.expectedRoot))
+		canSkip, finished = withEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withEngine.expectedRoot)
+		require.False(t, canSkip)
+		require.False(t, finished)
 		return nil
 	}))
 }
@@ -2493,7 +2497,7 @@ func TestBackwardBeaconDownloaderSkipsGloasPayloadProvenEmptyBySuccessor(t *test
 	downloader.engine = engine
 	downloader.SetExpectedRoot(storedRoot)
 	downloader.SetSlotToDownload(stored.Block.Slot)
-	downloader.SetStoredBlockFloor(stored.Block.Slot)
+	downloader.SetStoredBlockFloor(stored.Block.Slot, common.Hash{})
 	downloader.prevBatchTopBlock = successor
 	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
@@ -3794,7 +3798,7 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
 
-			downloader.SetStoredBlockFloor(segmentEnd - 1)
+			downloader.SetStoredBlockFloor(segmentEnd-1, common.Hash{})
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.False(t, downloader.Finished())
@@ -3819,6 +3823,23 @@ func TestBackwardBeaconDownloaderProgressIsBelowTheChildWhenANewBlockArrives(t *
 
 	require.NoError(t, b.processResponses(t.Context(), blocks))
 	require.Equal(t, map[uint64]uint64{10: 11, 8: 10, 7: 8}, childSlots)
+}
+
+func TestBackwardBeaconDownloaderAdvancesPastTheGenesisChild(t *testing.T) {
+	child := makeDenebBlock(2)
+	child.Block.ParentRoot = hash(0x99)
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	b := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &clparams.MainnetBeaconConfig)
+	b.SetSlotToDownload(2)
+	b.SetExpectedRoot(root)
+	b.SetStoredBlockFloor(1, child.Block.ParentRoot)
+	b.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		return false, nil
+	})
+	require.NoError(t, b.processResponses(t.Context(), []*cltypes.SignedBeaconBlock{child}))
+	require.True(t, b.Finished())
+	require.Equal(t, uint64(1), b.Progress())
 }
 
 func TestBackwardBeaconDownloaderSkipClearsOldCanonicalRootsBelowEachChild(t *testing.T) {
