@@ -69,9 +69,10 @@ var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 // systemHistoryLength is the ring buffer length of the EIP-4788 and EIP-2935 system contracts.
 const systemHistoryLength = 8191
 
-// systemCallWrites returns the storage slots that child's EIP-4788 and EIP-2935 system calls write. The EIP-2935 ring
-// writes a slot again after systemHistoryLength blocks and the EIP-4788 ring after at least systemHistoryLength seconds,
-// so both slots are usually cold when the block arrives.
+// systemCallWrites returns the storage slots that child's system calls write: the timestamp and root slots of EIP-4788,
+// and from Prague the block hash slot of EIP-2935. The EIP-2935 ring writes a slot again after systemHistoryLength
+// blocks and the EIP-4788 ring after at least systemHistoryLength seconds, so these slots are usually cold when the
+// block arrives.
 func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAccessList {
 	slot := func(index uint64) types.SlotChanges {
 		return types.SlotChanges{Slot: accounts.InternKey(uint256.NewInt(index).Bytes32())}

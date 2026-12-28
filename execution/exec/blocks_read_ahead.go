@@ -489,17 +489,19 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
+	txnsHeld := make(chan struct{})
 	var credits errgroup.Group
 	if accounts := blockCredits(header, body); len(accounts) > 0 {
-		// warmTxns holds the read transactions that the workers count allows, so this pass does not wait for more.
+		// warmTxns holds the read transactions that the workers count allows, so this pass takes only free ones.
 		credits.Go(func() error {
-			return bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, accounts, nil, balCodeWarmupNone, min(workers, len(accounts)))
+			<-txnsHeld
+			return bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, accounts, nil, balCodeWarmupNone, workers)
 		})
 	}
-	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
+	if err := bra.warmTxns(ctx, db, body.Transactions, workers, func() { close(txnsHeld) }); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
-	if err := credits.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := credits.Wait(); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, kv.ErrReadTxLimitExceeded) {
 		log.Warn("[warmBody] block credits failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 }
@@ -647,30 +649,36 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 	return wg.Wait()
 }
 
-func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, workers int) error {
+// warmTxns calls held once every worker holds its read transaction or failed to begin one.
+func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, workers int, held func()) error {
 	if len(txns) == 0 {
+		held()
 		return nil
 	}
 	txnLen := len(txns)
-	if workers > txnLen {
-		workers = txnLen
-	}
 	// Pre-divide work: each worker gets a dedicated range of transactions
 	txnsPerWorker := (txnLen + workers - 1) / workers
+	workers = (txnLen + txnsPerWorker - 1) / txnsPerWorker
+	var beginning atomic.Int32
+	beginning.Store(int32(workers))
+	begun := func() {
+		if beginning.Add(-1) == 0 {
+			held()
+		}
+	}
 	wg, workerCtx := errgroup.WithContext(ctx)
 	for w := 0; w < workers; w++ {
 		start := w * txnsPerWorker
 		end := min(start+txnsPerWorker, txnLen)
-		if start >= txnLen {
-			break
-		}
 		wg.Go(func() error {
 			startTime := time.Now()
 			tx, err := db.BeginRo(workerCtx)
 			if err != nil {
+				begun()
 				return err
 			}
 			defer tx.Rollback()
+			begun()
 			ttx, ok := tx.(kv.TemporalTx)
 			if !ok {
 				return errors.New("transaction warmup requires a temporal read transaction")
