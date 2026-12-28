@@ -163,7 +163,10 @@ const (
 	prefetchAttempts        = 3
 )
 
-var prefetchAttemptTimeout = 10 * time.Second
+var (
+	prefetchAttemptTimeout = 10 * time.Second
+	p2pRangeDeadline       = 10 * time.Second
+)
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
 func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, acceptAttesterSlashings bool) func(*cltypes.SignedBeaconBlock) error {
@@ -485,7 +488,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 		requestSent.Store(true)
 	}
 
-	p2pDeadline := time.NewTimer(10 * time.Second)
+	p2pDeadline := time.NewTimer(p2pRangeDeadline)
 	defer p2pDeadline.Stop()
 
 	for {
@@ -519,7 +522,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 
 		case <-p2pDeadline.C:
 			if b.httpFallbackURL == "" {
-				p2pDeadline.Reset(10 * time.Second)
+				p2pDeadline.Reset(p2pRangeDeadline)
 				continue
 			}
 			blocks, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
@@ -532,7 +535,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 			if err != nil {
 				log.Debug("[BackwardBeaconDownloader] HTTP fallback also failed", "err", err)
 			}
-			p2pDeadline.Reset(10 * time.Second)
+			p2pDeadline.Reset(p2pRangeDeadline)
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -432,18 +433,19 @@ func TestTraceTimeoutCannotExceedTheServerTimeout(t *testing.T) {
 }
 
 func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
-	t.Parallel()
-	code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
-	config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
+	synctest.Test(t, func(t *testing.T) {
+		code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
+		config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
 
-	tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
-	require.NoError(t, err)
-	defer cancel()
+		tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
+		require.NoError(t, err)
+		defer cancel()
 
-	require.Eventually(t, func() bool {
-		_, err := tracer.GetResult()
-		return err != nil
-	}, 5*time.Second, 10*time.Millisecond, "the server timeout must stop the tracer")
+		require.Eventually(t, func() bool {
+			_, err := tracer.GetResult()
+			return err != nil
+		}, 5*time.Second, 10*time.Millisecond, "the server timeout must stop the tracer")
+	})
 }
 
 func TestAssembleTracerStructLoggerHonoursTheClientTimeout(t *testing.T) {

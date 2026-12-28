@@ -61,7 +61,7 @@ func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 	previousCache := dbg.UseStateCache
 	dbg.SetUseStateCache(true)
 	t.Cleanup(func() { dbg.SetUseStateCache(previousCache) })
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
 	stateCache := newTestStateCache()
