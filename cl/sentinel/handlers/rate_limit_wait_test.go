@@ -453,13 +453,13 @@ func TestStreamHandlersServeFiveRequestsOfOnePeerAtATime(t *testing.T) {
 				}
 				for _, stream := range second {
 					if tc.laterChunks == 0 {
-						require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Bytes())
+						require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), stream.response.Bytes())
 					} else {
 						require.Len(t, responseChunkEnds(t, stream.response.Bytes()), tc.laterChunks)
 					}
 					require.Equal(t, tc.laterEnd, stream.ended)
 					require.Equal(t, tc.laterDeadline, stream.streamEnd)
-					require.Equal(t, tc.laterChunks == 0, stream.reset)
+					require.False(t, stream.reset)
 					require.True(t, stream.closed)
 				}
 				require.Len(t, responseChunkEnds(t, otherPeer.response.Bytes()), slowLinkChunks)
@@ -517,8 +517,8 @@ func TestStreamHandlersThatReadTheDBNeedASlot(t *testing.T) {
 			stream := f.serveWithoutFreeSlot(t, tc)
 
 			require.Equal(t, maxRateLimitWait, stream.ended)
-			require.True(t, stream.reset)
-			require.Equal(t, []byte{ResourceUnavailablePrefix}, stream.response.Bytes())
+			require.False(t, stream.reset)
+			require.Equal(t, errorResponse(t, ResourceUnavailablePrefix), stream.response.Bytes())
 		})
 	}
 }
