@@ -1734,7 +1734,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocks, failFast, logger)
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocksFromZero, failFast, logger)
 		case integrity.CaplinState:
 			floors, err := loadCaplinFloors()
 			if err != nil {

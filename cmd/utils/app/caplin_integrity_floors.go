@@ -26,11 +26,10 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/snaptype"
 )
 
 type caplinIntegrityFloors struct {
-	blocks         uint64
+	blocksFromZero bool
 	statesFromZero bool
 	blobs          uint64
 	blobArchive    bool
@@ -41,15 +40,12 @@ func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.Beac
 	if !retention.Sidecars.Archive {
 		blobFloor = beaconCfg.BlobBackfillFloor(currentSlot, retention.Sidecars)
 	}
-	floors := caplinIntegrityFloors{
+	return caplinIntegrityFloors{
+		blocksFromZero: retention.Blocks,
 		statesFromZero: retention.States,
 		blobs:          max(blobsFromSlot, blobFloor),
 		blobArchive:    retention.Sidecars.Archive,
 	}
-	if !retention.Blocks {
-		floors.blocks = snaptype.RoundUpToCaplinMergeLimit(beaconCfg.BlockServeRangeStartSlot(currentSlot))
-	}
-	return floors
 }
 
 func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *clparams.BeaconChainConfig, loadGenesisTime func() (*uint64, error), blobsFromSlot uint64, logger log.Logger) (caplinIntegrityFloors, error) {
@@ -67,7 +63,7 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 		}
 	}
 	if retention == nil {
-		return caplinIntegrityFloors{statesFromZero: true, blobs: blobsFromSlot, blobArchive: true}, nil
+		return caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobs: blobsFromSlot, blobArchive: true}, nil
 	}
 	genesisTime, err := loadGenesisTime()
 	if err != nil {
@@ -78,6 +74,6 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 	}
 	currentSlot := eth_clock.NewEthereumClock(*genesisTime, common.Hash{}, beaconCfg).GetCurrentSlot()
 	floors := caplinFloorsAt(*retention, beaconCfg, currentSlot, blobsFromSlot)
-	logger.Info("[integrity] using Caplin retention", "flags", retention.Flags(), "blocksFrom", floors.blocks, "blobsFrom", floors.blobs)
+	logger.Info("[integrity] using Caplin retention", "flags", retention.Flags(), "blobsFrom", floors.blobs)
 	return floors, nil
 }

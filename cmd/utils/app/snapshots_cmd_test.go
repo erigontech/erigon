@@ -2200,7 +2200,7 @@ func TestCaplinBlocksFollowsStoredRetention(t *testing.T) {
 		wantErr        string
 	}{
 		{"window", window, 0, ""},
-		{"recent genesis", window, uint64(time.Now().Unix()), lateStart},
+		{"recent genesis", window, uint64(time.Now().Unix()), ""},
 		{"keep-all", keepAll, 0, lateStart},
 		{"no stored retention", nil, 0, lateStart},
 	} {
