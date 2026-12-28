@@ -24,6 +24,7 @@ import (
 	"slices"
 	"time"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/spf13/afero"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/credentials"
@@ -56,6 +57,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
+	"github.com/erigontech/erigon/cl/phase1/network/partialcolumns"
 	"github.com/erigontech/erigon/cl/phase1/network/registry"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/stages"
@@ -452,6 +454,16 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
+	var partialColumns *partialcolumns.Node
+	var pubsubOptions []pubsub.Option
+	if config.PartialColumns {
+		if beaconConfig.DataColumnSidecarSubnetCount == beaconConfig.NumberOfColumns {
+			partialColumns = partialcolumns.NewNode(ctx, beaconConfig, ethClock.GetCurrentSlot)
+			pubsubOptions = partialColumns.PubsubOptions()
+		} else {
+			logger.Warn("[Caplin] --caplin.partial-columns has no effect, because it needs one gossip topic for each data column")
+		}
+	}
 	p2p, err := clp2p.NewP2Pmanager(ctx, &clp2p.P2PConfig{
 		IpAddr:         config.CaplinDiscoveryAddr,
 		Port:           int(config.CaplinDiscoveryPort),
@@ -474,6 +486,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		MaxPeerCount:         config.MaxPeerCount,
 		DisableIPBlockLimits: config.DisableIPBlockLimits,
 		TrustedCIDRs:         config.TrustedCIDRs,
+		PubsubOptions:        pubsubOptions,
 	}, logger, ethClock)
 	if err != nil {
 		return err
@@ -568,6 +581,19 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	payloadAttestationService := services.NewPayloadAttestationService(ctx, forkChoice, ethClock, networkConfig, epbsPool, emitters, batchSignatureVerifier)
 	proposerPreferencesService := services.NewProposerPreferencesService(syncedDataManager, forkChoice, ethClock, beaconConfig, epbsPool, emitters)
 	executionPayloadBidService := services.NewExecutionPayloadBidService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, epbsPool, emitters, validatorParameters)
+	if partialColumns != nil {
+		partialColumns.Start(p2p.Pubsub(), emitters, partialcolumns.Deps{
+			Custody:    peerDasState,
+			ForkChoice: forkChoice,
+			Blocks:     blockService,
+			Columns:    dataColumnSidecarService,
+			Topics:     gossipManager,
+			Syncing:    syncedDataManager.Syncing,
+			PeerUseful: p2p.MarkPeerUseful,
+		})
+		gossipManager.SetPartialColumns(partialColumns)
+		blockService.SetELColumnsDone(partialColumns.RequestColumns)
+	}
 	registry.RegisterGossipServices(
 		gossipManager,
 		forkChoice,

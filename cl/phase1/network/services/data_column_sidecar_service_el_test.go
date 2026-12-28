@@ -11,7 +11,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	dasmock "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/gossip"
+	blobmock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
@@ -283,4 +285,32 @@ func TestClaimColumnsForANonImportableBlockClaimsNothing(t *testing.T) {
 
 	require.Empty(t, *published)
 	require.False(t, service.seenGloas.contains(gloasSeenKey(sidecar)))
+}
+
+func TestImportColumnsStoresAndPublishes(t *testing.T) {
+	service, publisher, _ := newGloasClaimTestService(t)
+	published := recordPublishes(publisher)
+	ctrl := gomock.NewController(t)
+	storage := blobmock.NewMockDataColumnStorage(ctrl)
+	service.columnSidecarStorage = storage
+	peerDas := dasmock.NewMockPeerDas(ctrl)
+	service.forkChoice.(*forkchoicemock.ForkChoiceStorageMock).MockPeerDas = peerDas
+	fresh, seen := elBuiltGloasSidecar(100, 3), elBuiltGloasSidecar(100, 5)
+	service.seenGloas.claim(seenGloasSidecarKey{beaconBlockRoot: elTestBlockRoot, index: 5})
+	columns := []*cltypes.DataColumnSidecar{fresh, seen}
+
+	storage.EXPECT().WriteColumnSidecarsBatch(gomock.Any(), elTestBlockRoot, columns).Return(errors.New("disk full"))
+	require.Error(t, service.ImportColumns(t.Context(), columns))
+	require.Empty(t, *published)
+	require.False(t, service.seenGloas.contains(seenGloasSidecarKey{beaconBlockRoot: elTestBlockRoot, index: 3}), "a gossip copy can still be stored")
+
+	gomock.InOrder(
+		storage.EXPECT().WriteColumnSidecarsBatch(gomock.Any(), elTestBlockRoot, columns).Return(nil).Call,
+		peerDas.EXPECT().TryScheduleRecover(uint64(100), elTestBlockRoot).DoAndReturn(func(uint64, common.Hash) error {
+			require.Empty(t, *published)
+			return errors.New("the columns are stored, so they are published")
+		}).Call,
+	)
+	require.NoError(t, service.ImportColumns(t.Context(), columns))
+	requirePublished(t, *published, fresh)
 }

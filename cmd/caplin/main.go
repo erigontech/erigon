@@ -126,6 +126,7 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.
 	return clparams.CaplinConfig{
 		EnableFastConfirmation:    cfg.EnableFastConfirmation,
 		AcceptAttesterSlashings:   cfg.AcceptAttesterSlashings,
+		PartialColumns:            cfg.PartialColumns,
 		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),
 		SentinelPort:              uint64(cliCtx.Int(sentinelflags.SentinelServerPort.Name)),
 		CaplinDiscoveryAddr:       cfg.Addr,

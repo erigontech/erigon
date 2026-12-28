@@ -15,6 +15,7 @@ import (
 
 	clparams "github.com/erigontech/erigon/cl/clparams"
 	cltypes "github.com/erigontech/erigon/cl/cltypes"
+	das "github.com/erigontech/erigon/cl/das"
 	peer "github.com/libp2p/go-libp2p/core/peer"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -120,6 +121,44 @@ func (c *MockDataColumnSidecarServiceDecodeGossipMessageCall) DoAndReturn(f func
 	return c
 }
 
+// ImportColumns mocks base method.
+func (m *MockDataColumnSidecarService) ImportColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ImportColumns", ctx, sidecars)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ImportColumns indicates an expected call of ImportColumns.
+func (mr *MockDataColumnSidecarServiceMockRecorder) ImportColumns(ctx, sidecars any) *MockDataColumnSidecarServiceImportColumnsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ImportColumns", reflect.TypeOf((*MockDataColumnSidecarService)(nil).ImportColumns), ctx, sidecars)
+	return &MockDataColumnSidecarServiceImportColumnsCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceImportColumnsCall wrap *gomock.Call
+type MockDataColumnSidecarServiceImportColumnsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceImportColumnsCall) Return(arg0 error) *MockDataColumnSidecarServiceImportColumnsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceImportColumnsCall) Do(f func(context.Context, []*cltypes.DataColumnSidecar) error) *MockDataColumnSidecarServiceImportColumnsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceImportColumnsCall) DoAndReturn(f func(context.Context, []*cltypes.DataColumnSidecar) error) *MockDataColumnSidecarServiceImportColumnsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Names mocks base method.
 func (m *MockDataColumnSidecarService) Names() []string {
 	m.ctrl.T.Helper()
@@ -154,6 +193,45 @@ func (c *MockDataColumnSidecarServiceNamesCall) Do(f func() []string) *MockDataC
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockDataColumnSidecarServiceNamesCall) DoAndReturn(f func() []string) *MockDataColumnSidecarServiceNamesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// PreparePartial mocks base method.
+func (m *MockDataColumnSidecarService) PreparePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PreparePartial", ctx, columnIndex, groupID, sidecar)
+	ret0, _ := ret[0].([]das.PartialCell)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// PreparePartial indicates an expected call of PreparePartial.
+func (mr *MockDataColumnSidecarServiceMockRecorder) PreparePartial(ctx, columnIndex, groupID, sidecar any) *MockDataColumnSidecarServicePreparePartialCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreparePartial", reflect.TypeOf((*MockDataColumnSidecarService)(nil).PreparePartial), ctx, columnIndex, groupID, sidecar)
+	return &MockDataColumnSidecarServicePreparePartialCall{Call: call}
+}
+
+// MockDataColumnSidecarServicePreparePartialCall wrap *gomock.Call
+type MockDataColumnSidecarServicePreparePartialCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServicePreparePartialCall) Return(arg0 []das.PartialCell, arg1 error) *MockDataColumnSidecarServicePreparePartialCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServicePreparePartialCall) Do(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error)) *MockDataColumnSidecarServicePreparePartialCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServicePreparePartialCall) DoAndReturn(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error)) *MockDataColumnSidecarServicePreparePartialCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

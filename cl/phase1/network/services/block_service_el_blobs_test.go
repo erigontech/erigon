@@ -1351,3 +1351,38 @@ func TestGloasELImportPublishesClaimedColumnsAfterTheImportContextExpires(t *tes
 	require.Equal(t, [][]*cltypes.DataColumnSidecar{built}, columns.claimedPublished)
 	require.Equal(t, []error{nil}, columns.claimedContextErr)
 }
+
+func TestELColumnsDone(t *testing.T) {
+	for name, test := range map[string]struct {
+		blobs     int
+		available bool
+		engineErr error
+		importErr error
+		want      []string
+	}{
+		"columns imported":    {blobs: 1, want: []string{"claim", "publish claimed", "publish", "done"}},
+		"columns available":   {blobs: 1, available: true, want: []string{"done"}},
+		"no blobs in the EL":  {blobs: 1, engineErr: errors.New("unavailable"), want: []string{"done"}},
+		"import failed":       {blobs: 1, importErr: errors.New("write failed"), want: []string{"claim", "publish claimed", "publish", "done"}},
+		"block without blobs": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, engine, peerDas, columns := setupELBlobsBlockService(t)
+			block, root, _ := elBlobsTestBlock(t, clparams.GloasVersion, test.blobs)
+			peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(test.available, nil).AnyTimes()
+			engine.EXPECT().GetBlobs(gomock.Any(), gomock.Any(), gomock.Any()).Return([][]byte{{1}}, [][][]byte{{{1}}}, test.engineErr).AnyTimes()
+			peerDas.EXPECT().ImportColumnsFromBlobs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ *cltypes.SignedBeaconBlock, _ [][]byte, _ [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error) {
+					claim(nil)
+					return nil, test.importErr
+				}).AnyTimes()
+			b.SetELColumnsDone(func(doneRoot common.Hash, slot uint64) {
+				require.Equal(t, root, doneRoot)
+				require.Equal(t, block.Block.Slot, slot)
+				columns.order = append(columns.order, "done")
+			})
+			b.importColumnsFromELBlobs(t.Context(), block)
+			require.Equal(t, test.want, columns.order)
+		})
+	}
+}

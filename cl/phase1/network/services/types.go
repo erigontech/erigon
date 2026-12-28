@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/das"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/common"
 )
@@ -20,6 +21,11 @@ type BlockService interface {
 	ReleaseGossipReservation(*cltypes.SignedBeaconBlock)
 	ScheduleBlockForLaterProcessing(*cltypes.SignedBeaconBlock)
 	SchedulePublishedBlockForLaterProcessing(*cltypes.SignedBeaconBlock, func(context.Context) error) PublishedBlockJob
+	// PublishedBlock returns a block that this node published and that still waits for its import.
+	PublishedBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool)
+	// SetELColumnsDone sets the function called when the import of a block's columns from the EL's blobs ended, with or
+	// without columns. Call it before the service runs.
+	SetELColumnsDone(done func(root common.Hash, slot uint64))
 }
 
 //go:generate mockgen -typed=true -destination=./mock_services/blob_sidecars_service_mock.go -package=mock_services . BlobSidecarsService
@@ -68,6 +74,11 @@ type DataColumnSidecarService interface {
 	// message, an ErrIgnore ignores it and any other error rejects it. The caller must not modify the sidecar's header
 	// afterwards.
 	ValidatePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) error
+	// PreparePartial is ValidatePartial without the KZG verification. It returns the cells left to verify.
+	PreparePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error)
+	// ImportColumns stores verified Gloas columns of one block that came in cells, and publishes the ones that were not
+	// seen yet. After an error, nothing was published.
+	ImportColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) error
 }
 
 //go:generate mockgen -typed=true -destination=./mock_services/attester_slashing_service_mock.go -package=mock_services . AttesterSlashingService

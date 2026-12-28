@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
 
@@ -407,4 +408,21 @@ func TestNewP2PManagerRejectsPartialStartupWhenQUICPortIsOccupied(t *testing.T) 
 	reboundTCP, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: tcpPort})
 	require.NoError(t, err)
 	require.NoError(t, reboundTCP.Close())
+}
+
+func TestNewP2PManagerPubsubOptions(t *testing.T) {
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
+	require.NoError(t, err)
+	networkConfigCopy := *networkConfig
+	networkConfigCopy.BootNodes = nil
+	optionErr := errors.New("option used")
+	cfg := &P2PConfig{
+		NetworkConfig: &networkConfigCopy,
+		BeaconConfig:  beaconConfig,
+		IpAddr:        "127.0.0.1",
+		TmpDir:        t.TempDir(),
+		PubsubOptions: []pubsub.Option{func(*pubsub.PubSub) error { return optionErr }},
+	}
+	_, err = NewP2Pmanager(t.Context(), cfg, log.New(), eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig))
+	require.ErrorIs(t, err, optionErr)
 }

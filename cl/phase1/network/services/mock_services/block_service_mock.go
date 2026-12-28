@@ -16,6 +16,7 @@ import (
 	clparams "github.com/erigontech/erigon/cl/clparams"
 	cltypes "github.com/erigontech/erigon/cl/cltypes"
 	services "github.com/erigontech/erigon/cl/phase1/network/services"
+	common "github.com/erigontech/erigon/common"
 	peer "github.com/libp2p/go-libp2p/core/peer"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -195,6 +196,45 @@ func (c *MockBlockServiceProcessMessageCall) DoAndReturn(f func(context.Context,
 	return c
 }
 
+// PublishedBlock mocks base method.
+func (m *MockBlockService) PublishedBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PublishedBlock", root)
+	ret0, _ := ret[0].(*cltypes.SignedBeaconBlock)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// PublishedBlock indicates an expected call of PublishedBlock.
+func (mr *MockBlockServiceMockRecorder) PublishedBlock(root any) *MockBlockServicePublishedBlockCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishedBlock", reflect.TypeOf((*MockBlockService)(nil).PublishedBlock), root)
+	return &MockBlockServicePublishedBlockCall{Call: call}
+}
+
+// MockBlockServicePublishedBlockCall wrap *gomock.Call
+type MockBlockServicePublishedBlockCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBlockServicePublishedBlockCall) Return(arg0 *cltypes.SignedBeaconBlock, arg1 bool) *MockBlockServicePublishedBlockCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBlockServicePublishedBlockCall) Do(f func(common.Hash) (*cltypes.SignedBeaconBlock, bool)) *MockBlockServicePublishedBlockCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBlockServicePublishedBlockCall) DoAndReturn(f func(common.Hash) (*cltypes.SignedBeaconBlock, bool)) *MockBlockServicePublishedBlockCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ReleaseGossipReservation mocks base method.
 func (m *MockBlockService) ReleaseGossipReservation(arg0 *cltypes.SignedBeaconBlock) {
 	m.ctrl.T.Helper()
@@ -301,6 +341,42 @@ func (c *MockBlockServiceSchedulePublishedBlockForLaterProcessingCall) Do(f func
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBlockServiceSchedulePublishedBlockForLaterProcessingCall) DoAndReturn(f func(*cltypes.SignedBeaconBlock, func(context.Context) error) services.PublishedBlockJob) *MockBlockServiceSchedulePublishedBlockForLaterProcessingCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetELColumnsDone mocks base method.
+func (m *MockBlockService) SetELColumnsDone(done func(common.Hash, uint64)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetELColumnsDone", done)
+}
+
+// SetELColumnsDone indicates an expected call of SetELColumnsDone.
+func (mr *MockBlockServiceMockRecorder) SetELColumnsDone(done any) *MockBlockServiceSetELColumnsDoneCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetELColumnsDone", reflect.TypeOf((*MockBlockService)(nil).SetELColumnsDone), done)
+	return &MockBlockServiceSetELColumnsDoneCall{Call: call}
+}
+
+// MockBlockServiceSetELColumnsDoneCall wrap *gomock.Call
+type MockBlockServiceSetELColumnsDoneCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBlockServiceSetELColumnsDoneCall) Return() *MockBlockServiceSetELColumnsDoneCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBlockServiceSetELColumnsDoneCall) Do(f func(func(common.Hash, uint64))) *MockBlockServiceSetELColumnsDoneCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBlockServiceSetELColumnsDoneCall) DoAndReturn(f func(func(common.Hash, uint64))) *MockBlockServiceSetELColumnsDoneCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

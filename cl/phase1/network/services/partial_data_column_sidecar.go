@@ -50,6 +50,11 @@ func (s *dataColumnSidecarService) ValidatePartial(ctx context.Context, columnIn
 	return nil
 }
 
+func (s *dataColumnSidecarService) PreparePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
+	cells, _, err := s.preparePartial(ctx, columnIndex, groupID, sidecar)
+	return cells, err
+}
+
 // preparePartial applies every gossip rule except the KZG verification. It returns the cells left to verify and the
 // commitments of their block. A Fulu message with only a header has no cells.
 func (s *dataColumnSidecarService) preparePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, *solid.ListSSZ[*cltypes.KZGCommitment], error) {

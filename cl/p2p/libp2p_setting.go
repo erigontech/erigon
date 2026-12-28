@@ -81,7 +81,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
 		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
-	return append(psOpts, p.cfg.PubsubOptions...), nil
+	return psOpts, nil
 }
 
 func gossipMessageHasPriority(m *pubsub.Message) bool {

@@ -1015,6 +1015,10 @@ var (
 		Name:  "caplin.accept-attester-slashings",
 		Usage: "Accept attester slashings from ATTESTER_SLASHINGS_DISABLED_EPOCH on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
 	}
+	CaplinPartialColumnsFlag = cli.BoolFlag{
+		Name:  "caplin.partial-columns",
+		Usage: "Experimental: from Gloas on, peers that support it send the cells of data columns only on request, instead of full columns. This can save bandwidth.",
+	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
 		Usage: "disable speculative payload preparation while keeping the validator API and normal block production enabled",
@@ -1921,6 +1925,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	cfg.CaplinConfig.EnableFastConfirmation = ctx.Bool(EnableFastConfirmationFlag.Name)
 	cfg.CaplinConfig.AcceptAttesterSlashings = ctx.Bool(CaplinAcceptAttesterSlashingsFlag.Name)
+	cfg.CaplinConfig.PartialColumns = ctx.Bool(CaplinPartialColumnsFlag.Name)
 	cfg.CaplinConfig.EnableEngineAPI = ctx.Bool(CaplinUseEngineApiFlag.Name)
 	cfg.CaplinConfig.DisableIPBlockLimits = ctx.Bool(CaplinIPBlockLimitsDisableFlag.Name)
 	trustedCIDRs := ctx.StringSlice(CaplinIPBlockLimitsTrustedCIDRsFlag.Name)

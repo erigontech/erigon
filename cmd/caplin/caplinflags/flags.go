@@ -43,6 +43,7 @@ var CliFlags = []cli.Flag{
 	&utils.EnableFastConfirmationFlag,
 	&utils.CaplinPayloadPreparationDisableFlag,
 	&utils.CaplinAcceptAttesterSlashingsFlag,
+	&utils.CaplinPartialColumnsFlag,
 	&utils.BeaconApiAllowMethodsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,

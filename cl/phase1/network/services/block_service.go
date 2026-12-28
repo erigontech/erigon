@@ -279,6 +279,7 @@ type blockService struct {
 	engine               execution_client.ExecutionEngine
 	dataColumns          elColumnsPublisher
 	startELColumnsImport func(context.Context, *cltypes.SignedBeaconBlock)
+	elColumnsDone        func(root common.Hash, slot uint64) // may be nil
 	startGossipImport    func(func())
 	importSlots          chan struct{}
 	gossipImportTimeout  time.Duration
@@ -687,6 +688,13 @@ func (b *blockService) importColumnsFromELBlobs(ctx context.Context, block *clty
 	if needsRetry && startsELColumnsImportAfterAdmission(block) {
 		b.elBlobRetryRoots.Add(blockRoot, struct{}{})
 	}
+	if b.elColumnsDone != nil && blockRoot != (common.Hash{}) {
+		b.elColumnsDone(blockRoot, block.Block.Slot)
+	}
+}
+
+func (b *blockService) SetELColumnsDone(done func(root common.Hash, slot uint64)) {
+	b.elColumnsDone = done
 }
 
 func (b *blockService) retryELColumnsImport(ctx context.Context, blockRoot common.Hash) {
@@ -1593,6 +1601,20 @@ func (b *blockService) ScheduleBlockForLaterProcessing(block *cltypes.SignedBeac
 func (b *blockService) SchedulePublishedBlockForLaterProcessing(block *cltypes.SignedBeaconBlock, store func(context.Context) error) PublishedBlockJob {
 	job, generation := b.scheduleBlockForLaterProcessing(block, store, true, false)
 	return &publishedBlockJobHandle{job: job, generation: generation}
+}
+
+func (b *blockService) PublishedBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	value, ok := b.blocksScheduledForLaterExecution.Load([32]byte(root))
+	if !ok {
+		return nil, false
+	}
+	job := value.(*blockJob)
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if job.store == nil || job.terminal {
+		return nil, false
+	}
+	return job.block, true
 }
 
 func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {

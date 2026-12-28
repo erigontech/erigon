@@ -523,6 +523,18 @@ func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars 
 	s.ClaimColumns(sidecars)(ctx)
 }
 
+func (s *dataColumnSidecarService) ImportColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) error {
+	slot, blockRoot := sidecars[0].Slot, sidecars[0].BeaconBlockRoot
+	if err := s.columnSidecarStorage.WriteColumnSidecarsBatch(ctx, blockRoot, sidecars); err != nil {
+		return err
+	}
+	if err := s.forkChoice.GetPeerDas().TryScheduleRecover(slot, blockRoot); err != nil {
+		log.Warn("failed to schedule recover", "err", err, "slot", slot, "blockRoot", blockRoot)
+	}
+	s.PublishColumns(ctx, sidecars)
+	return nil
+}
+
 func (s *dataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
 	s.startELColumnsImport = start
 }

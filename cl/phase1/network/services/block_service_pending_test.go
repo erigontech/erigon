@@ -1914,3 +1914,33 @@ func TestLoopRunsReadyImportWhileOlderPendingWritesKeepFailing(t *testing.T) {
 		require.True(t, blockPersisted(t, service, root))
 	})
 }
+
+func TestPublishedBlock(t *testing.T) {
+	api, block, _, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
+	service := api.(*blockService)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	_, ok := service.PublishedBlock(root)
+	require.False(t, ok)
+
+	service.ScheduleBlockForLaterProcessing(block)
+	_, ok = service.PublishedBlock(root)
+	require.False(t, ok, "a block of another node")
+
+	result := forkchoice.ErrParentEnvelopePending
+	service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error { return result })
+	job := serviceJob(t, service, root)
+	for range 2 {
+		published, ok := service.PublishedBlock(root)
+		require.True(t, ok)
+		require.Same(t, block, published)
+		service.processScheduledBlock(t.Context(), root, job, time.Now())
+		require.ErrorIs(t, job.lastAttempt.err, result)
+	}
+
+	job.mu.Lock()
+	job.terminateLocked(forkchoice.ErrBlockInvalid)
+	job.mu.Unlock()
+	_, ok = service.PublishedBlock(root)
+	require.False(t, ok)
+}

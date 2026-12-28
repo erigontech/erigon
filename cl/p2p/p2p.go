@@ -188,7 +188,7 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 	if err != nil {
 		return nil, err
 	}
-	p.pubsub, err = pubsub.NewGossipSub(p2pCtx, host, psOpts...)
+	p.pubsub, err = pubsub.NewGossipSub(p2pCtx, host, append(psOpts, cfg.PubsubOptions...)...)
 	if err != nil {
 		return nil, err
 	}

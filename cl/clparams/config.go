@@ -47,6 +47,7 @@ var LatestFinalizedStateFileName = "finalized.ssz_snappy"
 type CaplinConfig struct {
 	EnableFastConfirmation  bool
 	AcceptAttesterSlashings bool
+	PartialColumns          bool // exchange the cells of Gloas data columns with peers
 	// Archive related config
 	Retention                 CaplinRetention
 	ImmediateBlobsBackfilling bool
