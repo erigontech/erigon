@@ -736,11 +736,8 @@ func TestSendBlockRequestWithoutBlocksInTheRange(t *testing.T) {
 			receivedByRoot := make(chan []*cltypes.SignedBeaconBlock, 1)
 			b.sendBlockRequest(t.Context(), 100, 10, root, received, receivedByRoot, &requestSent)
 
-			var got []*cltypes.SignedBeaconBlock
-			if len(receivedByRoot) > 0 {
-				got = <-receivedByRoot
-			}
-			require.Equal(t, tc.wantBlocks, got)
+			close(receivedByRoot)
+			require.Equal(t, tc.wantBlocks, <-receivedByRoot)
 			require.Empty(t, received)
 			require.Equal(t, tc.wantBlocks != nil, requestSent.Load())
 			require.Equal(t, tc.wantEmpty, b.emptyResponses.Load())
