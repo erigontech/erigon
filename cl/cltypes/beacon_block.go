@@ -584,7 +584,9 @@ func (b *BeaconBody) ensureNilFields() {
 		if b.VRFProof == nil {
 			b.VRFProof = &VRFProof{}
 		}
-		b.SignedExecutionPayloadBid.pq = true
+		if !b.SignedExecutionPayloadBid.pq {
+			b.SignedExecutionPayloadBid.pq = true
+		}
 		if b.SignedExecutionPayloadBid.XMSSSignature == nil {
 			b.SignedExecutionPayloadBid.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
 		}

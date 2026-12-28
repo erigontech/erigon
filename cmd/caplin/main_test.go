@@ -24,6 +24,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
+	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
 )
@@ -57,4 +58,16 @@ func TestCaplinSentinelBindFlags(t *testing.T) {
 			require.NoError(t, cmd.Run(t.Context(), append([]string{"caplin"}, test.args...)))
 		})
 	}
+}
+
+func TestCaplinNATFlag(t *testing.T) {
+	cmd := &cli.Command{
+		Flags: caplinflags.CliFlags,
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			config := newCaplinConfig(cmd, &caplincli.CaplinCliCfg{SentinelCliCfg: &sentinelcli.SentinelCliCfg{}})
+			require.Equal(t, "extip:203.0.113.114", config.CaplinNAT)
+			return nil
+		},
+	}
+	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--caplin.nat=extip:203.0.113.114"}))
 }

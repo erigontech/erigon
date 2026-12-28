@@ -3590,9 +3590,9 @@ Useful when:
 
 ## Caplin (consensus layer) NAT
 
-If you are running Erigon with the embedded Caplin consensus layer, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
+If you are running Caplin, embedded in Erigon or as the standalone `caplin` command, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
 
-This flag sets the external address advertised in the **discv5 Ethereum Node Record (ENR)** and **libp2p multiaddrs**; the socket itself still binds to `--caplin.discovery.addr`. It accepts the same values as `--nat`:
+This flag sets the external address advertised in the **discv5 Ethereum Node Record (ENR)** and **libp2p multiaddrs**; the socket itself still binds to `--caplin.discovery.addr`. In the standalone command, it binds to `--discovery.addr`, which is `127.0.0.1` by default. `--caplin.nat` accepts the same values as `--nat`:
 
 | Value | Behavior |
 | --- | --- |
@@ -3609,6 +3609,12 @@ UPnP and NAT-PMP gateway discovery do not cross Docker's default bridge network,
 
 ```bash
 --nat extip:203.0.113.114 --caplin.nat extip:203.0.113.114
+```
+
+The standalone `caplin` command does not have `--nat`. Give it the bind address and the external IP:
+
+```bash
+--discovery.addr 0.0.0.0 --caplin.nat extip:203.0.113.114
 ```
 :::
 
