@@ -52,6 +52,7 @@ var CliFlags = []cli.Flag{
 	&utils.CaplinIPBlockLimitsDisableFlag,
 	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,
+	&utils.CaplinNATFlag,
 }
 
 var (
