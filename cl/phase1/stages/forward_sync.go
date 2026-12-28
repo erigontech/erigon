@@ -487,8 +487,6 @@ func setHeadStateFromForkChoice(cfg *Cfg, logger log.Logger) {
 }
 
 // anchorEnvelopeMatches reports whether env is the execution payload envelope for anchorRoot.
-// The checkpoint endpoint serves the server's current finalized envelope, which may be for a
-// newer block than a local resume anchor; a non-matching envelope must not be accepted.
 func anchorEnvelopeMatches(env *cltypes.SignedExecutionPayloadEnvelope, anchorRoot common.Hash) bool {
 	return env != nil && env.Message != nil && env.Message.BeaconBlockRoot == anchorRoot
 }
@@ -629,6 +627,9 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 	fromDisk := env != nil
 	if fromDisk {
 		cfg.gloasHeldAnchor = heldAnchorEnvelope{}
+		if err := validate(env); err != nil {
+			return fmt.Errorf("invalid anchor envelope: %w", err)
+		}
 	} else {
 		if child != nil {
 			checked, err := childProposerSignature(cfg.beaconCfg, anchorState, child)()
@@ -648,13 +649,12 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 			httpCtx, cancel = context.WithTimeout(fetchCtx, time.Until(deadline)/2)
 			defer cancel()
 		}
-		httpEnv := checkpoint_sync.FetchFinalizedEnvelope(httpCtx, cfg.beaconCfg, cfg.caplinConfig)
-		if anchorEnvelopeMatches(httpEnv, anchorRoot) {
+		env = checkpoint_sync.FetchAnchorEnvelope(httpCtx, cfg.beaconCfg, cfg.caplinConfig, anchorRoot, validate)
+		if env != nil {
 			log.Info("[Caplin] Anchor envelope fetched via HTTP checkpoint sync", "anchorSlot", anchorSlot)
-			env = httpEnv
 		} else {
 			// Fall back to P2P (root-specific request)
-			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
+			log.Info("[Caplin] HTTP anchor envelope unavailable, trying P2P...", "anchorSlot", anchorSlot)
 			envMap, _, err := network2.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
 				if cause := context.Cause(fetchCtx); cause != nil {
@@ -666,11 +666,8 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 		}
 	}
 	if env == nil {
-		log.Info("[Caplin] Anchor envelope not received (block may be EMPTY)", "anchorSlot", anchorSlot)
+		log.Info("[Caplin] Anchor envelope unavailable", "anchorSlot", anchorSlot, "anchorRoot", anchorRoot)
 		return nil // Not fatal — if EMPTY, envelope doesn't exist
-	}
-	if err := validate(env); err != nil {
-		return fmt.Errorf("invalid anchor envelope: %w", err)
 	}
 
 	// Ordinary envelope import needs the block body. Checking the envelope against the

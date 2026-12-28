@@ -172,17 +172,12 @@ func stateWithinResumeHorizon(localSlot, genesisTime, nowUnix, secondsPerSlot, h
 	return currentSlot-localSlot <= horizonSlots
 }
 
-// FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
-func FetchFinalizedEnvelope(ctx context.Context, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig) *cltypes.SignedExecutionPayloadEnvelope {
+// FetchAnchorEnvelope asks only the custom endpoints, if remote checkpoint sync is enabled.
+func FetchAnchorEnvelope(ctx context.Context, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) *cltypes.SignedExecutionPayloadEnvelope {
 	if !RemoteCheckpointSyncEnabled(caplinConfig) {
 		return nil
 	}
 
 	syncer := NewRemoteCheckpointSync(beaconCfg, caplinConfig.NetworkId, common.Hash{}).(*RemoteCheckpointSync)
-	envelope, err := syncer.FetchFinalizedEnvelope(ctx)
-	if err != nil {
-		log.Warn("[Checkpoint Sync] Could not fetch finalized envelope (non-fatal)", "err", err)
-		return nil
-	}
-	return envelope
+	return syncer.FetchAnchorEnvelope(ctx, root, validate)
 }
