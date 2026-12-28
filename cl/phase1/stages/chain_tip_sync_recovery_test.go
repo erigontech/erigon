@@ -1943,6 +1943,7 @@ func (f *ancestorLookupFixture) tickTo(slot uint64) {
 func (f *ancestorLookupFixture) pinCurrentSlot(slot *uint64) {
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(f.t))
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return *slot }).AnyTimes()
+	clock.EXPECT().GenesisTime().Return(uint64(0)).AnyTimes()
 	f.cfg.ethClock = clock
 }
 

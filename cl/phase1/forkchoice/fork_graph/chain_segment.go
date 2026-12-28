@@ -111,11 +111,11 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
 		log.Debug("block below anchor slot", "slot", block.Slot, "hash", blockRoot)
-		f.markBelowAnchor(blockRoot, block.Slot)
+		f.markBelowAnchor(blockRoot, block.Slot, false)
 		return nil, BelowAnchor, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.markBelowAnchor(blockRoot, block.Slot)
+		f.markBelowAnchor(blockRoot, block.Slot, false)
 		return nil, BelowAnchor, nil
 	}
 
@@ -315,10 +315,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 		return nil, PreValidated, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		if s.err == nil && s.transitionErr == nil {
-			f.clearFailedTransition(s.blockRoot, block.Slot)
-		}
-		f.markBelowAnchor(s.blockRoot, block.Slot)
+		f.markBelowAnchor(s.blockRoot, block.Slot, s.err == nil && s.transitionErr == nil)
 		return nil, BelowAnchor, nil
 	}
 
