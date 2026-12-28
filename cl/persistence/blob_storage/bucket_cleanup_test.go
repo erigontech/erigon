@@ -197,6 +197,55 @@ func TestPendingBucketsIncludeRetirementsDuringADeletion(t *testing.T) {
 	})
 }
 
+type afterRootListingFS struct {
+	afero.Fs
+	hook func()
+}
+
+func (fs *afterRootListingFS) Open(name string) (afero.File, error) {
+	f, err := fs.Fs.Open(name)
+	if err != nil || name != "." || fs.hook == nil {
+		return f, err
+	}
+	return &afterListingFile{File: f, hook: fs.hook}, nil
+}
+
+type afterListingFile struct {
+	afero.File
+	hook func()
+}
+
+func (f *afterListingFile) Readdir(n int) ([]os.FileInfo, error) {
+	infos, err := f.File.Readdir(n)
+	f.hook()
+	return infos, err
+}
+
+func TestPendingBucketsIncludeARetirementDuringTheListing(t *testing.T) {
+	fs := &afterRootListingFS{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
+	makeBuckets(t, fs, "1")
+	store := newBucketStore(t, fs)
+	store.kind = "listing-test"
+	store.wakeCleanup = make(chan struct{}, 1)
+	retired := make(chan error, 1)
+	fs.hook = func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			retired <- store.retireBucket("1")
+		}()
+		// The retirement either finishes here or has to wait for the listing.
+		select {
+		case <-done:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	store.cleanRetiredBuckets(t.Context())
+	require.NoError(t, <-retired)
+	require.Equal(t, []string{".pruning-1"}, rootEntryNames(t, fs.Fs))
+	require.Equal(t, uint64(1), bucketsPending.WithLabelValues(store.kind).GetValueUint64())
+}
+
 type panicOnceUnlinkFS struct {
 	afero.Fs
 	panicked bool

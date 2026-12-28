@@ -71,8 +71,11 @@ type bucketStore struct {
 	dropRows    func(roots []common.Hash) error
 	wakeCleanup chan<- struct{}
 	kind        string // metric and log label of the cleanup worker
-	onPrune     func(uint64)
-	stopped     func() error
+	// pendingMu makes the pending gauge follow the retired directories: a rename and its count do not
+	// fall between the listing and the reset of the gauge.
+	pendingMu sync.Mutex
+	onPrune   func(uint64)
+	stopped   func() error
 }
 
 func (b *bucketStore) init(fs afero.Fs) {

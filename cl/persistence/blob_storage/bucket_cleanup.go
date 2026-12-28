@@ -101,7 +101,7 @@ func (b *bucketStore) retireBucket(name string) error {
 	if err != nil {
 		return err
 	}
-	if err := b.fs.Rename(name, retired); err != nil {
+	if err := b.renameRetired(name, retired); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // another prune already detached it
 		}
@@ -111,12 +111,21 @@ func (b *bucketStore) retireBucket(name string) error {
 		}
 		return err
 	}
-	bucketsPending.WithLabelValues(b.kind).Inc()
 	select {
 	case b.wakeCleanup <- struct{}{}:
 	default:
 	}
 	return nil
+}
+
+func (b *bucketStore) renameRetired(name, retired string) error {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	err := b.fs.Rename(name, retired)
+	if err == nil {
+		bucketsPending.WithLabelValues(b.kind).Inc()
+	}
+	return err
 }
 
 // freeRetiredName gives each generation of a bucket its own name, since a restart can leave an older
@@ -140,7 +149,10 @@ func (b *bucketStore) freeRetiredName(name string) (string, error) {
 	}
 }
 
+// retiredBuckets lists the retired directories and resets the pending gauge to their number.
 func (b *bucketStore) retiredBuckets() ([]string, error) {
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
 		return nil, err
@@ -151,6 +163,7 @@ func (b *bucketStore) retiredBuckets() ([]string, error) {
 			names = append(names, entry.Name())
 		}
 	}
+	bucketsPending.WithLabelValues(b.kind).Set(float64(len(names)))
 	return names, nil
 }
 
@@ -169,8 +182,6 @@ func (b *bucketStore) cleanRetiredBuckets(ctx context.Context) {
 		}
 		return
 	}
-	pending := bucketsPending.WithLabelValues(b.kind)
-	pending.Set(float64(len(buckets)))
 	for _, bucket := range buckets {
 		start := time.Now()
 		err = b.deleteRetiredBucket(ctx, bucket)
@@ -183,7 +194,7 @@ func (b *bucketStore) cleanRetiredBuckets(ctx context.Context) {
 			log.Warn("[blob_storage] Will retry retired bucket cleanup", "store", b.kind, "bucket", bucket, "err", err)
 			continue
 		}
-		pending.Dec()
+		bucketsPending.WithLabelValues(b.kind).Dec()
 		bucketLastSuccess.WithLabelValues(b.kind).Set(float64(time.Now().Unix()))
 	}
 }
