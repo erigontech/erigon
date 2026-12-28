@@ -930,6 +930,38 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	requirePrunedHistoryCode(t, err)
 	require.Nil(t, witness)
+
+	missing := rpc.BlockNumberOrHashWithNumber(1_000_000)
+	_, err = api.GetWitness(ctx, missing)
+	require.ErrorContains(t, err, "block not found")
+	_, err = newDebugApiForTest(m).ExecutionWitness(ctx, missing, nil)
+	require.ErrorContains(t, err, "block not found")
+	require.NotErrorIs(t, err, state.ErrPruned)
+}
+
+func TestGetWitnessCommitmentNotAtParentBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testGetWitnessCommitmentNotAtParentBlock)
+}
+
+func testGetWitnessCommitmentNotAtParentBlock(t *testing.T, v3 bool) {
+	m, _ := chainWithoutStoredCommitmentHistory(t, v3)
+	ctx := t.Context()
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	at := rpc.BlockNumberOrHashWithNumber(1)
+
+	_, witnessErr := ethAPI.GetWitness(ctx, at)
+	_, txWitnessErr := ethAPI.GetTxWitness(ctx, at, 0)
+	_, executionWitnessErr := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	for name, err := range map[string]error{
+		"eth_getWitness":         witnessErr,
+		"eth_getTxWitness":       txWitnessErr,
+		"debug_executionWitness": executionWitnessErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, err, "commitment trie for block 1")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 func TestGetWitnessRejectsPrunedCommitmentHistory(t *testing.T) {

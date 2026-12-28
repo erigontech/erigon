@@ -217,9 +217,9 @@ A node without commitment history that runs the head-capture witness cache
 (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
 `requested block is outside the head-capture witness cache window` instead, for every
 block above genesis. `commitment history pruned` gives the start of commitment history
-and the first transaction number of the requested block.
-The `requires commitment history` and `commitment history pruned` errors have the code `4444`
-(`Pruned history unavailable`).
+and the first transaction number of the requested block. `commitment trie for block ... is at
+block ...` means the commitment history does not reach the parent block. These errors, except
+the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth\_fillTransaction
 
