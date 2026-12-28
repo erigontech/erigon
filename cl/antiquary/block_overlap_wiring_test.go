@@ -1400,20 +1400,24 @@ func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 
 func TestFailedDumpKeepsMarkerWhenSegmentRemainsOnDisk(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
+	a.ctx = ctx
 	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000)
-	renamed := filepath.Join(a.dirs.Snap, "v1.1-000020000-000030000-beaconblocks.seg")
+	linked := filepath.Join(a.dirs.Snap, "v1.1-000020000-000030000-beaconblocks.seg")
 	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 		if r.Msg == "[Snapshot BeaconBlocks] Compress" {
-			require.NoError(t, os.Link(segment.Path+".tmp", renamed))
-			require.NoError(t, os.Rename(a.dirs.Tmp, a.dirs.Tmp+".moved"))
+			require.NoError(t, os.Link(segment.Path+".tmp", linked))
+			cancel()
 		}
 		return false
 	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
 
 	err := a.antiquate()
-	require.ErrorContains(t, err, "idx:")
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.FileExists(t, renamed)
+	require.ErrorContains(t, err, "idx: context canceled")
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoFileExists(t, segment.Path)
+	require.FileExists(t, linked)
 	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
 
