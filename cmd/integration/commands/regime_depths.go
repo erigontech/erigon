@@ -54,7 +54,13 @@ with silent regime-coverage loss.`,
 		ctx := cmd.Context()
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
+		// regime-depths only reads — TxNums, the head block, and the
+		// commitment file names. Opening it read-write and applying
+		// migrations means it cannot be pointed at a datadir worth keeping,
+		// which is the state a boundary target is most worth computing for.
+		// Default is unchanged so the soak's Phase 3.5 keeps its behaviour.
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata).Readonly(regimeDepthsReadonly),
+			!regimeDepthsReadonly, logger)
 		if err != nil {
 			return fmt.Errorf("open DB: %w", err)
 		}
@@ -360,8 +366,12 @@ func scanCommitmentKVFiles(domainDir string, stepSize uint64) ([]commitmentKV, e
 	return out, nil
 }
 
+var regimeDepthsReadonly bool
+
 func init() {
 	withDataDir(cmdRegimeDepths)
 	withChain(cmdRegimeDepths)
+	cmdRegimeDepths.Flags().BoolVar(&regimeDepthsReadonly, "readonly", false,
+		"open the datadir read-only and skip migrations; safe against a datadir being kept or one a node holds open")
 	rootCmd.AddCommand(cmdRegimeDepths)
 }
