@@ -1610,6 +1610,23 @@ func TestPostEnvelopeConsensusModeWithoutBlobDataReadsStoredColumns(t *testing.T
 	require.True(t, f.consensusCheckBlobData)
 }
 
+func TestPostBareEnvelopeStoredDuringImport(t *testing.T) {
+	for _, invalidated := range []bool{false, true} {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		f.expirePendingLocal()
+		f.storeCustodyColumns()
+		f.wrapImport(func(context.Context, func() error) error {
+			f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+			f.payloadInvalidated = invalidated
+			return forkchoice.ErrIgnore
+		})
+		response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		_, recorded := f.forkchoice.ExecutionPayloadReceivedAt[f.root]
+		require.Equal(t, !invalidated, recorded)
+	}
+}
+
 func TestPostEnvelopeWithoutBlobDataNotifiesArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 2)
 	f.handler.emitters = beaconevents.NewEventEmitter()

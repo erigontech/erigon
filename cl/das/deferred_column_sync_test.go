@@ -107,6 +107,13 @@ func attempts(queue *deferredColumnSyncs, root common.Hash) int {
 	return 0
 }
 
+func (q *deferredColumnSyncs) isBackfill(root common.Hash) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	e := q.entries[root]
+	return e != nil && e.backfillOnly
+}
+
 // The backoff grows by a slot per failed round and stays at an epoch once it gets there; the
 // queue reports that point, and the worker then gives up only a root that is no longer canonical.
 func TestDeferredColumnSyncQueueCapsTheBackoffAtAnEpoch(t *testing.T) {

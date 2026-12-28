@@ -1393,7 +1393,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			sameEnvelope := signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope)
 			// Sync may have stored this exact envelope while the POST was in validation.
 			// Keep the earlier receipt even when a fresh consensus claim is rejected.
-			if sameEnvelope {
+			if sameEnvelope && !a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash) {
 				a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
 			}
 			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {

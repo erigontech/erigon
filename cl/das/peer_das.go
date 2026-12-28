@@ -2102,7 +2102,7 @@ func (d *peerdas) publishFetchedColumns(ctx context.Context, sidecars []*cltypes
 	byBlock := make(map[resolvedColumn][]*cltypes.DataColumnSidecar)
 	for i, sidecar := range sidecars {
 		block := resolved[i]
-		if stored[i] && (block.slot == currentSlot || currentSlot > 0 && block.slot == currentSlot-1) && !d.blocksToCheckSync.isBackfill(block.blockRoot) {
+		if stored[i] && (block.slot == currentSlot || currentSlot > 0 && block.slot == currentSlot-1) && d.blocksToCheckSync.canPublish(block.blockRoot, sidecar) {
 			byBlock[block] = append(byBlock[block], sidecar)
 		}
 	}
@@ -2632,12 +2632,18 @@ func (q *deferredColumnSyncs) activeLen() int {
 	return n
 }
 
-// isBackfill reports whether only custody backfill requested the root.
-func (q *deferredColumnSyncs) isBackfill(root common.Hash) bool {
+func (q *deferredColumnSyncs) canPublish(root common.Hash, sidecar *cltypes.DataColumnSidecar) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	return e != nil && e.backfillOnly
+	if e == nil {
+		return true
+	}
+	if e.backfillOnly {
+		return false
+	}
+	// A live request can join after the download captured an unverified backfill signature.
+	return sidecar.Version() >= clparams.GloasVersion || sidecar.SignedBlockHeader.Signature == e.block.BlockSignature()
 }
 
 // A live request may join a backfill after the round fails. Check the

@@ -1901,6 +1901,44 @@ func TestRunDownloadPublishesLiveRootWithBackfill(t *testing.T) {
 	}
 }
 
+func TestRunDownloadLiveRequestJoinsFuluBackfill(t *testing.T) {
+	for _, match := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := publishTestConfig()
+			signed, root, _, columns := recoverableFuluDataAtSlot(t, &cfg, 40)
+			block := fetchedBlock{slot: 40, root: root, columns: columns}
+			r := newByRootRound(t, &cfg, 40, newPublishTestStore(&cfg), []fetchedBlock{block}, columns[:2]...)
+			backfill := &backfillColumnBlock{newColumnSyncBlock(signed, root)}
+			q := &r.d.blocksToCheckSync
+			q.add(root, backfill, time.Time{})
+			roots, blocks := q.due(time.Now(), 0)
+			q.start(roots)
+			req, err := initializeDownloadRequest(blocks, &cfg, r.store, map[cltypes.CustodyIndex]bool{0: true, 1: true})
+			require.NoError(t, err)
+			r.req = req
+
+			live := backfill.columnSyncBlock
+			if !match {
+				live.signature[0] ^= 1
+			}
+			r.sentinel.columnRequested = make(chan struct{})
+			r.sentinel.releaseColumn = make(chan struct{})
+			go func() {
+				<-r.sentinel.columnRequested
+				q.add(root, &live, time.Time{})
+				close(r.sentinel.releaseColumn)
+			}()
+			published := r.run(t)
+			r.requireStored(t, block, 0, 1)
+			if match {
+				require.Equal(t, map[common.Hash][]uint64{root: {0, 1}}, r.byRoot(t, published))
+			} else {
+				require.Empty(t, published)
+			}
+		})
+	}
+}
+
 func TestRunDownloadDoesNotPublishABackfilledRoot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := publishTestConfig()
