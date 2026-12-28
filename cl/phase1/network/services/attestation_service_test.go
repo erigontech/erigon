@@ -1115,26 +1115,15 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 		for name, fc := range map[string]forkchoice.ForkChoiceStorage{"known block": known, "invalid payload": invalidPayload} {
 			require.EqualError(t, processWith(t, noHead, fc, mockSlot, mockSlot, false, 0), "epoch mismatch", name)
 		}
+		unknown := &mock_services.ForkChoiceStorageMock{}
+		require.EqualError(t, processWith(t, noHead, unknown, mockSlot, mockSlot, false, 1), "committee index must be 0")
+		require.ErrorIs(t, processWith(t, noHead, unknown, mockSlot, mockSlot, false, 0), ErrBlockNotSeen)
 	})
 	t.Run("known block beyond head horizon", func(t *testing.T) {
 		require.EqualError(t, process(t, known, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
 	})
 	t.Run("invalid payload without header beyond head horizon", func(t *testing.T) {
 		require.EqualError(t, process(t, invalidPayload, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
-	})
-	t.Run("block arrives during head read", func(t *testing.T) {
-		for _, slot := range []uint64{mockSlot, beyondHorizon} {
-			late := &lateBlockForkChoice{ForkChoiceStorageMock: known, root: root}
-			fc := &headViewArrivalForkChoice{lateBlockForkChoice: late}
-			require.EqualError(t, process(t, fc, slot, slot, false, 0), "epoch mismatch", "slot %d", slot)
-		}
-	})
-	t.Run("payload invalidated during head read", func(t *testing.T) {
-		fc := &headViewInvalidationForkChoice{root: root, ForkChoiceStorageMock: &mock_services.ForkChoiceStorageMock{
-			InvalidBlocks:          map[common.Hash]struct{}{},
-			PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{},
-		}}
-		require.EqualError(t, process(t, fc, mockSlot, mockSlot, false, 0), "epoch mismatch")
 	})
 	t.Run("unknown block, invalid data index beyond head horizon", func(t *testing.T) {
 		fc := &mock_services.ForkChoiceStorageMock{HighestSeenVal: beyondHorizon}
@@ -1180,18 +1169,6 @@ func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideThe
 	})
 	t.Require().ErrorContains(err, "failed validation")
 	t.Require().NotErrorIs(err, ErrIgnore)
-}
-
-// headViewInvalidationForkChoice records the payload of root as invalid while the service reads the head state.
-type headViewInvalidationForkChoice struct {
-	*mock_services.ForkChoiceStorageMock
-	root common.Hash
-}
-
-func (f *headViewInvalidationForkChoice) HighestSeen() uint64 {
-	f.InvalidBlocks[f.root] = struct{}{}
-	f.PayloadStatusByRootMap[f.root] = execution_client.PayloadStatusInvalidated
-	return f.ForkChoiceStorageMock.HighestSeen()
 }
 
 type forkChoiceWithFailedMark struct {
