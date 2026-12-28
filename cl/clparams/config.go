@@ -1408,6 +1408,7 @@ const (
 
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
+	networkConfig.BootNodes = nil
 	b, err := os.ReadFile(configFile) // just pass the file name
 	if err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
