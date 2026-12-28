@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -45,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -146,10 +146,11 @@ func NewBackwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, sn 
 		b.requestBlocksByRoot = rpc.SendBeaconBlocksByRootReq
 		b.requestEnvelopes = func(ctx context.Context, roots [][32]byte, blocks ...*cltypes.SignedBeaconBlock) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
 			blockByRoot := blockLookup(blocks)
-			return RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			envelopes, _, err := RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 				block, _ := blockByRoot(envelope.Message.BeaconBlockRoot)
 				return b.validateGloasEnvelope(block, envelope)
 			}, rpc.BanPeerForInvalidData, blocks...)
+			return envelopes, err
 		}
 	}
 	return b
@@ -646,13 +647,7 @@ func (b *BackwardBeaconDownloader) blockByRoot(ctx context.Context, root common.
 		b.banPeerOnError(peerId, err, start, count)
 		return nil
 	}
-	if blk := blockWithRoot(blocks, root); blk != nil {
-		return []*cltypes.SignedBeaconBlock{blk}
-	}
-	if len(blocks) > 0 && peerId != "" && b.rpc != nil {
-		b.rpc.BanPeer(peerId)
-	}
-	return nil
+	return blocks
 }
 
 // processResponses processes downloaded blocks in reverse order.
@@ -1206,7 +1201,13 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err != nil {
 			return err
 		}
-		if slot == nil || *slot == 0 {
+		if slot == nil {
+			break
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
+			return err
+		}
+		if *slot == 0 {
 			break
 		}
 
@@ -1255,20 +1256,6 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		} else {
 			prevBatchTopBlock = nil
 		}
-
-		// Clean up non-canonical slots
-		newSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, expectedRoot)
-		if err != nil {
-			return err
-		}
-		if newSlot == nil || *newSlot == 0 {
-			continue
-		}
-		for i := *newSlot + 1; i < *slot; i++ {
-			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(i)); err != nil {
-				return err
-			}
-		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1299,6 +1286,15 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 			return false
 		}
 		if blockHash == (common.Hash{}) {
+			return false
+		}
+	} else {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
+		if err != nil {
+			log.Warn("Failed to read beacon block body", "err", err)
+			return false
+		}
+		if len(body) == 0 {
 			return false
 		}
 	}

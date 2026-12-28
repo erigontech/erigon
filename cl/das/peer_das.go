@@ -84,6 +84,7 @@ type PeerDas interface {
 	IsArchivedMode() bool
 	StateReader() peerdasstate.PeerDasStateReader
 	SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error
+	SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash)
 	SetForkChoice(forkChoice BlockGetter) // [New in Gloas:EIP7732]
 	// SetColumnPublisher sets how recovered columns are published. It must be called before Start.
 	SetColumnPublisher(publish func(ctx context.Context, sidecars []*cltypes.DataColumnSidecar))
@@ -636,8 +637,6 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 		return err
 	}
 	d.pruneBlobRecoveriesBelow(slot)
-	// A partial failure still advances the floor: pruneBelow attempts every bucket, so it
-	// leaves stragglers rather than an untouched store, and the floor only understates them.
 	// The prune floor does not mean the columns above it are stored, so advertise the earliest
 	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
 	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
@@ -2377,11 +2376,28 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	return nil
 }
 
+func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {
+	kzgCommitments := block.GetBlobKzgCommitments()
+	if kzgCommitments == nil || kzgCommitments.Len() == 0 {
+		return
+	}
+	slot := block.Block.Slot
+	start := d.ethClock.GetSlotTime(slot).Add(time.Duration(d.payloadDueMs()) * time.Millisecond)
+	if now := time.Now(); now.After(start) {
+		start = now
+	}
+	firstAttempt, slotEnd := start.Add(d.deferredColumnSyncDelay(block)), d.ethClock.GetSlotTime(slot+1)
+	if firstAttempt.Before(slotEnd) {
+		d.blocksToCheckSync.addUntil(blockRoot, block, firstAttempt, slotEnd)
+	}
+}
+
 // deferredColumnSync is a block queued for the column sync worker, with its retry state.
 type deferredColumnSync struct {
 	block       cltypes.ColumnSyncableSignedBlock
 	attempts    int
 	nextAttempt time.Time
+	expires     time.Time
 	inFlight    bool
 	// atMaxBackoff marks a root retried once per maximum backoff, which may never complete.
 	atMaxBackoff bool
@@ -2399,20 +2415,47 @@ type deferredColumnSyncs struct {
 	wake    chan struct{}
 }
 
-// add queues root with its first attempt at firstAttempt, unless it is queued already.
 func (q *deferredColumnSyncs) add(root common.Hash, block cltypes.ColumnSyncableSignedBlock, firstAttempt time.Time) {
+	q.addUntil(root, block, firstAttempt, time.Time{})
+}
+
+func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyncableSignedBlock, firstAttempt, expires time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.entries == nil {
 		q.entries = map[common.Hash]*deferredColumnSync{}
 	}
-	if _, ok := q.entries[root]; !ok {
-		q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt}
+	e := q.entries[root]
+	switch {
+	case e == nil:
+		q.entries[root] = &deferredColumnSync{block: block, nextAttempt: firstAttempt, expires: expires}
+	case !e.expires.IsZero() && expires.IsZero():
+		if e.nextAttempt.Before(firstAttempt) {
+			firstAttempt = e.nextAttempt
+		}
+		*e = deferredColumnSync{block: block, nextAttempt: firstAttempt, inFlight: e.inFlight}
 	}
 }
 
-// due drops the roots below serveRangeStart and returns the roots that are not in a round and
-// whose next attempt is due.
+func (q *deferredColumnSyncs) startBeforeEnvelope(root common.Hash) (*deferredColumnSync, time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	e := q.entries[root]
+	if e == nil || e.expires.IsZero() {
+		return nil, time.Time{}
+	}
+	e.inFlight = true
+	return e, e.expires
+}
+
+func (q *deferredColumnSyncs) release(round []*deferredColumnSync) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, e := range round {
+		e.inFlight = false
+	}
+}
+
 func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]common.Hash, []cltypes.ColumnSyncableSignedBlock) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -2422,6 +2465,11 @@ func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]comm
 		slot := e.block.GetSlot()
 		if slot < serveRangeStart {
 			log.Debug("[syncColumnDataWorker] block left the data-column serve range, removing from sync queue", "slot", slot, "blockRoot", root)
+			delete(q.entries, root)
+			continue
+		}
+		if !e.expires.IsZero() && !now.Before(e.expires) {
+			log.Debug("[syncColumnDataWorker] the slot of the block ended before its envelope was checked, removing from sync queue", "slot", slot, "blockRoot", root)
 			delete(q.entries, root)
 			continue
 		}
@@ -2472,11 +2520,8 @@ func (q *deferredColumnSyncs) retryLater(root common.Hash, now time.Time, slot t
 	}
 }
 
-// holdable reports whether a recovery missing columns of the entry's block should hold for the by-root sync, which it
-// should once per queued root, for a first attempt that has not failed and a block with many blobs. A root queued by
-// the custody backfill never holds, since its columns are not published.
 func (e *deferredColumnSync) holdable() (hold bool, blobs int) {
-	if e == nil || e.prioritised || e.storageRetry || e.attempts > 0 {
+	if e == nil || !e.expires.IsZero() || e.prioritised || e.storageRetry || e.attempts > 0 {
 		return false, 0
 	}
 	if _, backfilled := e.block.(*backfillColumnBlock); backfilled {
@@ -2569,9 +2614,7 @@ func (d *peerdas) deferredColumnSyncDelay(block cltypes.ColumnSyncableSignedBloc
 
 // custodyGrace is half the window in which a custody node needs every custody column; the by-root
 // fetch gets the other half. Before Gloas the columns decide whether the node attests to the
-// block, so the window ends at the attestation deadline. From Gloas they decide the envelope and
-// the PTC's blob_data_available vote, and the root is queued when its envelope is processed, so
-// the window runs from the payload deadline to the PTC deadline.
+// block, so the window ends at the attestation deadline.
 func (d *peerdas) custodyGrace(gloas bool) time.Duration {
 	cfg := d.beaconConfig
 	if !gloas {
@@ -2633,6 +2676,25 @@ func (d *peerdas) columnSyncRoundFailed(ctx context.Context, root common.Hash, s
 	}
 }
 
+func (d *peerdas) downloadDeferredColumns(ctx context.Context, blocks []cltypes.ColumnSyncableSignedBlock) {
+	var err error
+	if d.IsArchivedMode() {
+		err = d.DownloadColumnsAndRecoverBlobs(ctx, blocks)
+	} else {
+		err = d.DownloadOnlyCustodyColumns(ctx, blocks)
+	}
+	if err != nil {
+		log.Warn("[syncColumnDataWorker] failed to download column data", "blocks_count", len(blocks), "err", err)
+	}
+}
+
+func (d *peerdas) syncColumnDataUntil(ctx context.Context, round []*deferredColumnSync, blocks []cltypes.ColumnSyncableSignedBlock, expires time.Time) {
+	defer d.blocksToCheckSync.release(round)
+	roundCtx, cancel := context.WithDeadline(ctx, expires)
+	defer cancel()
+	d.downloadDeferredColumns(roundCtx, blocks)
+}
+
 // syncColumnDataWorker fetches the custody columns gossip did not deliver. Download rounds run
 // off the ticker with a per-root in-flight marker, so one root nobody serves cannot stall the
 // others.
@@ -2666,6 +2728,9 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		}
 		blocks := []cltypes.ColumnSyncableSignedBlock{}
 		roots := []common.Hash{}
+		var early []*deferredColumnSync
+		var earlyBlocks []cltypes.ColumnSyncableSignedBlock
+		var slotEnd time.Time
 		for i, root := range dueRoots {
 			block := due[i]
 			available, err := d.IsDataAvailable(block.GetSlot(), root)
@@ -2677,9 +2742,16 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 				log.Trace("[syncColumnDataWorker] column data is already available, removing from sync queue", "slot", block.GetSlot(), "blockRoot", root)
 				d.blocksToCheckSync.forget(root)
 			default:
+				if e, expires := d.blocksToCheckSync.startBeforeEnvelope(root); e != nil {
+					early, earlyBlocks, slotEnd = append(early, e), append(earlyBlocks, block), expires
+					continue
+				}
 				blocks = append(blocks, block)
 				roots = append(roots, root)
 			}
+		}
+		if len(early) > 0 {
+			go d.syncColumnDataUntil(ctx, early, earlyBlocks, slotEnd)
 		}
 		if len(blocks) == 0 {
 			continue
@@ -2689,15 +2761,7 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		go func() {
 			roundCtx, cancel := context.WithTimeout(ctx, d.slotDuration())
 			defer cancel()
-			var err error
-			if d.IsArchivedMode() {
-				err = d.DownloadColumnsAndRecoverBlobs(roundCtx, blocks)
-			} else {
-				err = d.DownloadOnlyCustodyColumns(roundCtx, blocks)
-			}
-			if err != nil {
-				log.Warn("[syncColumnDataWorker] failed to download column data", "blocks_count", len(blocks), "err", err)
-			}
+			d.downloadDeferredColumns(roundCtx, blocks)
 			for i, root := range roots {
 				available, err := d.IsDataAvailable(blocks[i].GetSlot(), root)
 				if err != nil {

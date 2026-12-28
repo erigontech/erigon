@@ -45,7 +45,7 @@ import (
 type ForkChoiceStorageMock struct {
 	HeadLate                              bool
 	PreparationImports                    forkchoice.PayloadPreparationImports
-	ProposerLookaheadVal                  solid.Uint64VectorSSZ
+	ProposerLookaheadVal                  map[common.Hash]solid.Uint64VectorSSZ
 	AttestationDataFn                     func(common.Hash, uint64) (solid.AttestationData, bool)
 	Ancestors                             map[uint64]forkchoice.ForkChoiceNode
 	AncestorFn                            func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode
@@ -931,7 +931,7 @@ func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cl
 	return f.Envelopes[blockRoot], nil
 }
 
-func (f *ForkChoiceStorageMock) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
+func (f *ForkChoiceStorageMock) IsBlobDataAvailable(blockRoot common.Hash) bool {
 	return true
 }
 
@@ -1063,8 +1063,9 @@ func (f *ForkChoiceStorageMock) GetPendingPartialWithdrawals(blockRoot common.Ha
 	return v, ok
 }
 
-func (f *ForkChoiceStorageMock) GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool) {
-	return f.ProposerLookaheadVal, f.ProposerLookaheadVal != nil
+func (f *ForkChoiceStorageMock) GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool) {
+	v, ok := f.ProposerLookaheadVal[blockRoot]
+	return v, ok
 }
 
 // GetRecentExecutionPayloadStatus returns the validation status of a recently validated execution payload.

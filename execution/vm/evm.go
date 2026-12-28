@@ -20,6 +20,7 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -71,6 +72,10 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
 	if !delegated {
 		return code, nil
+	}
+	if evm.depth == 0 && evm.FrameContext != nil && bytes.Equal(code.Bytes, types.FrameKeyedAccountCode) {
+		// A frame at a keyed account runs the default code: nothing is loaded from the delegate.
+		return accounts.EmptyCode, nil
 	}
 	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
@@ -186,7 +191,11 @@ type EVM struct {
 	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
+	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
+	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
+	// the same code skips the shared cache. At most maxJumpDests entries, emptied when the block changes.
+	jumpDests map[accounts.CodeHash]bitvec
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
@@ -286,6 +295,9 @@ func (evm *EVM) ResetBetweenBlocks(blockCtx evmtypes.BlockContext, txCtx evmtype
 // ResetForSystemCall prepares the EVM for another system call while preserving
 // cancellation. System calls within a task share that task's cancellation state.
 func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
+	if blockCtx.BlockNumber != evm.Context.BlockNumber {
+		clear(evm.jumpDests)
+	}
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts

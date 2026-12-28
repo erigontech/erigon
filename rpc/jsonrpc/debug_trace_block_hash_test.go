@@ -526,7 +526,7 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			return hexutil.Encode(got), err
 		}},
 		"graphql call": {ancestorHashes, func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
-			got, err := NewGraphQLAPI(base, db, ethAPI(db), nil, &rpccfg.GraphQLApiConfig{GasCap: 1_000_000}).Call(ctx, rpc.BlockNumber(block.NumberU64()), callArgs)
+			got, err := NewGraphQLAPI(base, db, ethAPI(db), nil, &rpccfg.GraphQLApiConfig{GasCap: 1_000_000}).Call(ctx, latest, callArgs)
 			if err != nil {
 				return nil, err
 			}

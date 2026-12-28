@@ -130,8 +130,8 @@ func sidecarIndices(t *testing.T, data []json.RawMessage) []string {
 func TestBlobEndpointsDoNotBuildBlobsFromColumnsWhenStorageHasThem(t *testing.T) {
 	f := setupLazyBlobsTest(t, false)
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
-		sidecars:             []*cltypes.BlobSidecar{{Index: 0, Blob: cltypes.Blob{1}}, {Index: 1, Blob: cltypes.Blob{2}}, {Index: 2, Blob: cltypes.Blob{3}}},
+		header:   f.header,
+		sidecars: []*cltypes.BlobSidecar{{Index: 0, Blob: cltypes.Blob{1}}, {Index: 1, Blob: cltypes.Blob{2}}, {Index: 2, Blob: cltypes.Blob{3}}},
 	}
 
 	for _, endpoint := range []string{"blob_sidecars", "blobs"} {

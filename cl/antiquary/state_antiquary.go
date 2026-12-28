@@ -121,73 +121,6 @@ func (s *Antiquary) readHistoricalProcessingProgress(ctx context.Context) (progr
 	return
 }
 
-func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
-	if stateSn == nil || validatorsTable.Slot() != 0 {
-		return false, nil
-	}
-	if err := stateSn.OpenFolder(); err != nil {
-		return false, err
-	}
-	throughSlot := stateSn.BlocksAvailable()
-	if throughSlot == 0 {
-		return false, nil
-	}
-	stateSnRoTx := stateSn.View()
-	defer stateSnRoTx.Close()
-	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", throughSlot)
-	logTicker := time.NewTicker(10 * time.Second)
-	defer logTicker.Stop()
-	start := time.Now()
-	for slot := uint64(0); slot <= throughSlot; slot++ {
-		select {
-		case <-logTicker.C:
-			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, throughSlot))
-		default:
-		}
-		seg, ok := stateSnRoTx.VisibleSegment(slot, kv.StateEvents)
-		if !ok {
-			return false, fmt.Errorf("segment not found for slot %d", slot)
-		}
-		buf, err := seg.Get(slot)
-		if err != nil {
-			return false, err
-		}
-		if len(buf) == 0 {
-			continue
-		}
-		event := state_accessors.NewStateEventsFromBytes(buf)
-		if err := state_accessors.ReplayEvents(
-			func(validatorIndex uint64, validator solid.ValidatorView) error {
-				return validatorsTable.AddValidator(validator, validatorIndex, slot)
-			},
-			func(validatorIndex uint64, exitEpoch uint64) error {
-				return validatorsTable.AddExitEpoch(validatorIndex, slot, exitEpoch)
-			},
-			func(validatorIndex uint64, withdrawableEpoch uint64) error {
-				return validatorsTable.AddWithdrawableEpoch(validatorIndex, slot, withdrawableEpoch)
-			},
-			func(validatorIndex uint64, withdrawalCredentials common.Hash) error {
-				return validatorsTable.AddWithdrawalCredentials(validatorIndex, slot, withdrawalCredentials)
-			},
-			func(validatorIndex uint64, activationEpoch uint64) error {
-				return validatorsTable.AddActivationEpoch(validatorIndex, slot, activationEpoch)
-			},
-			func(validatorIndex uint64, activationEligibilityEpoch uint64) error {
-				return validatorsTable.AddActivationEligibility(validatorIndex, slot, activationEligibilityEpoch)
-			},
-			func(validatorIndex uint64, slashed bool) error {
-				return validatorsTable.AddSlashed(validatorIndex, slot, slashed)
-			},
-			event,
-		); err != nil {
-			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
-		}
-	}
-	validatorsTable.SetSlot(throughSlot)
-	logger.Info("[Antiquary] Filled static validators table", "slots", throughSlot, "elapsed", time.Since(start))
-	return true, nil
-}
-
 const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
 
 // seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
@@ -227,7 +160,7 @@ func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (u
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
-	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
+	refilledStaticValidators, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, s.logger, s.stateSn, s.validatorsTable)
 	if err != nil {
 		return err
 	}
