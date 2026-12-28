@@ -78,7 +78,7 @@ func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, 
 		accumulated += votes[curr]
 		votes[curr] = 0 // make sure we don't double count
 		weights[curr] += accumulated
-		if f.cutOffByInvalidation(curr) {
+		if f.refusedByInvalidation(curr) {
 			accumulated = 0
 		}
 		header, has := f.forkGraph.GetHeader(curr)

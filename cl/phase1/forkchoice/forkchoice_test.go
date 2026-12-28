@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -852,9 +853,17 @@ func TestNewForkChoiceStoreSeedsAnchorExecutionHash(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			require.Equal(t, tc.want, store.GetEth1Hash(anchorRoot))
-			require.Equal(t, tc.want, store.GetFinalizedExecutionHash(anchorRoot))
-			require.Equal(t, tc.want, store.GetFinalizedExecutionHash(common.Hash{}))
+			requireAnchorHashes := func() {
+				t.Helper()
+				require.Equal(t, tc.want, store.GetEth1Hash(anchorRoot))
+				require.Equal(t, tc.want, store.GetEth1Hash(common.Hash{}))
+				require.Equal(t, tc.want, store.GetFinalizedExecutionHash(anchorRoot))
+				require.Equal(t, tc.want, store.GetFinalizedExecutionHash(common.Hash{}))
+			}
+			requireAnchorHashes()
+			// A long walk can evict the seeded entries.
+			store.eth2Roots.Purge()
+			requireAnchorHashes()
 		})
 	}
 }
@@ -3133,11 +3142,73 @@ func TestRejectedPayloadHashCutsOffPreGloasChild(t *testing.T) {
 		require.Equal(t, []ForkChoiceNode{{Root: root, PayloadStatus: cltypes.PayloadStatusPending}}, invalidated)
 	})
 
+	t.Run("last published head", func(t *testing.T) {
+		f, _, root := setup(t)
+		f.selectedHead.Store(nil)
+		f.lastPublishedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}})
+		require.True(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic))
+	})
+
 	t.Run("weight tree", func(t *testing.T) {
 		f, justified, _ := setup(t)
 		f.gloasWeightTree.ensureTopology(justified.Root)
 		require.Empty(t, f.gloasWeightTree.nodes[justified.Root].children)
 	})
+}
+
+// The justified chain is kept when its hash is rejected, so only the hash shows later that
+// get_head refuses the block.
+func TestHasImportedDescendantAfterSkipsRejectedPreGloasPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		grandchild bool
+	}{
+		{name: "child of the head root"},
+		{name: "grandchild behind a valid child", grandchild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, parentHash := newForkBoundaryTree(t)
+			f, parentRoot := v.store, v.justified.Root
+			valid, rejected := common.Hash{2}, common.Hash{3}
+			if tc.grandchild {
+				parentHash = v.addInlinePayload(t, valid, parentRoot, 40, parentHash, false).BlockHash
+				parentRoot = valid
+			}
+			payload := v.addInlinePayload(t, rejected, parentRoot, 41, parentHash, false)
+			require.True(t, f.HasImportedDescendantAfter(v.justified.Root, 40))
+
+			f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: rejected})
+			require.True(t, f.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+			require.False(t, f.IsBlockInvalid(rejected))
+			f.justifiedCheckpoint.Store(v.justified)
+
+			head, _, err := f.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, parentRoot, head.Root)
+			require.False(t, f.HasImportedDescendantAfter(v.justified.Root, 40))
+		})
+	}
+}
+
+// get_head refuses a block for its rejected payload hash, so the votes for it must not count for its parent.
+func TestGetHeadIgnoresVotesForRejectedPreGloasPayload(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	parent, sibling, rejected := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	parentHash := v.addInlinePayload(t, parent, v.justified.Root, 40, validHash, false).BlockHash
+	v.addInlinePayload(t, sibling, v.justified.Root, 40, common.Hash{11}, false)
+	payload := v.addInlinePayload(t, rejected, parent, 41, parentHash, false)
+
+	f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: rejected})
+	require.True(t, f.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.False(t, f.IsBlockInvalid(rejected))
+	f.justifiedCheckpoint.Store(v.justified)
+
+	f.headSet = map[common.Hash]struct{}{sibling: {}, rejected: {}}
+	head, _, weights, err := f.selectHeadLocked(v.justified, map[common.Hash]uint64{rejected: 10, sibling: 5}, f.Slot())
+	require.NoError(t, err)
+	require.Equal(t, sibling, head)
+	require.Zero(t, weights[parent])
 }
 
 func TestPruneFollowsTheParentLinkOfAnInvalidatedPayload(t *testing.T) {
@@ -3209,6 +3280,102 @@ func TestGloasHeadVerdictReachesThroughPrunedForwardSyncedPayload(t *testing.T) 
 			requireCachedValidPayload(t, v.store, parent.BlockHash)
 		})
 	}
+}
+
+// Retained blocks name the first and the last payload of the chain, so a verdict on the last one
+// still needs the links through the pruned blocks between them.
+func TestPruneKeepsParentLinksBetweenNamedPayloads(t *testing.T) {
+	for _, valid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			// Like the production graph, this one marks no status for a pruned root.
+			v.store.forkGraph = optimisticTestGraph{
+				payloadVoteForkGraph: payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads},
+				cfg:                  v.store.beaconCfg,
+				blocks:               v.graph.blocks,
+			}
+			roots := []common.Hash{{1}, {2}, {3}, {4}}
+			payloads := make([]*cltypes.Eth1Block, len(roots))
+			parentRoot, parentHash := v.justified.Root, validHash
+			for i, root := range roots {
+				payloads[i] = v.addInlinePayload(t, root, parentRoot, uint64(40+i), parentHash, false)
+				parentRoot, parentHash = root, payloads[i].BlockHash
+			}
+			first, last := payloads[0], payloads[3]
+			v.addForkBoundaryBlock(common.Hash{5}, v.justified.Root, 65, &cltypes.Eth1Block{BlockHash: common.Hash{15}, ParentHash: first.BlockHash})
+			for _, root := range roots[:3] {
+				delete(v.graph.blocks, root)
+			}
+
+			v.store.pruneOptimisticPayloads()
+
+			if !valid {
+				require.True(t, v.store.ApplyGloasHeadVerdict(last.BlockHash, false, &execution_client.InvalidPayloadError{LatestValidHash: validHash}))
+				require.True(t, v.store.executionHashMarkedInvalid(first.BlockHash))
+				return
+			}
+			require.False(t, v.store.ApplyGloasHeadVerdict(last.BlockHash, true, nil))
+			requireCachedValidPayload(t, v.store, first.BlockHash)
+		})
+	}
+}
+
+// A payload the engine rejects for a wrong block hash can claim any hash and parent hash,
+// so the retained parent links can form a cycle.
+func TestGloasHeadVerdictEndsOnParentLinkCycle(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	f := v.store
+	first, second, reported, descendant := common.Hash{21}, common.Hash{22}, common.Hash{23}, common.Hash{24}
+	for i, link := range []struct{ hash, parent common.Hash }{
+		{first, second}, {second, first}, {reported, first}, {descendant, reported},
+	} {
+		f.trackOptimisticPayloadLocked(common.Hash{byte(i + 2)}, &cltypes.Eth1Block{BlockHash: link.hash, ParentHash: link.parent}, payloadInBeaconBlock)
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- f.ApplyGloasHeadVerdict(reported, false, &execution_client.InvalidPayloadError{LatestValidHash: validHash})
+	}()
+	select {
+	case discard := <-done:
+		require.True(t, discard)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the walk over the parent links does not end")
+	}
+
+	require.True(t, f.executionHashMarkedInvalid(reported))
+	require.True(t, f.executionHashMarkedInvalid(descendant))
+	require.False(t, f.executionHashMarkedInvalid(first))
+	require.False(t, f.executionHashMarkedInvalid(second))
+}
+
+func TestKeepNamedChainsEndsOnParentLinkCycle(t *testing.T) {
+	link := func(parent common.Hash, roots map[common.Hash]payloadSource) *optimisticPayload {
+		return &optimisticPayload{parentHash: &parent, roots: roots}
+	}
+	forwardSynced := map[common.Hash]payloadSource{{9}: hashCheckedInline}
+	// Behind the forward-synced {1} the walk looks for another named link in an unnamed cycle.
+	// From {4} it follows a cycle through the named link itself.
+	links := map[common.Hash]*optimisticPayload{
+		{1}: link(common.Hash{2}, forwardSynced),
+		{2}: link(common.Hash{3}, nil),
+		{3}: link(common.Hash{2}, nil),
+		{4}: link(common.Hash{5}, nil),
+		{5}: link(common.Hash{4}, nil),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		keepNamedChains(links, map[common.Hash]struct{}{{1}: {}, {4}: {}})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("the walk over the parent links does not end")
+	}
+
+	require.ElementsMatch(t, []common.Hash{{2}, {3}}, slices.Collect(maps.Keys(links)))
 }
 
 func TestGloasRejectionKeepsJustifiedForwardSyncedCopy(t *testing.T) {

@@ -750,8 +750,8 @@ const (
 	// An optimistic NewPayload reply applies to this beacon root. Another bid can
 	// use the same hash, and checkpoint sync can store an envelope before the EL replies.
 	envelopeAcceptedByEL
-	// The sources of forward-synced copies come last. Pruning does not follow the parent
-	// link of a payload that has only such copies.
+	// The sources of forward-synced copies come last. Pruning follows the parent link of a
+	// payload that has only such copies just to reach another named payload.
 	hashCheckedInline
 	// This copy does not produce its claimed hash, so it has no parent link and cannot become VALID.
 	mismatchedInline
@@ -970,44 +970,35 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
 		return
 	}
-	keepChain := func(hash common.Hash) {
-		for {
-			link, ok := linksToPrune[hash]
-			if !ok {
-				return
-			}
-			delete(linksToPrune, hash)
-			if link.parentHash == nil || onlyForwardSynced(link) {
-				return
-			}
-			hash = *link.parentHash
-		}
-	}
+	// Names are collected first, so the result does not depend on iteration order.
+	named := make(map[common.Hash]struct{})
+	name := func(hash common.Hash) { named[hash] = struct{}{} }
 	if bid := f.anchorExecutionPayloadBid; bid != nil {
-		keepChain(bid.BlockHash)
-		keepChain(bid.ParentBlockHash)
+		name(bid.BlockHash)
+		name(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
 	f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
-			keepChain(bid.Message.BlockHash)
-			keepChain(bid.Message.ParentBlockHash)
+			name(bid.Message.BlockHash)
+			name(bid.Message.ParentBlockHash)
 		} else if payload := block.Body.ExecutionPayload; payload != nil {
 			delete(hashOnlyVerdictsToPrune, payload.BlockHash)
-			keepChain(payload.BlockHash)
-			keepChain(payload.ParentHash)
+			name(payload.BlockHash)
+			name(payload.ParentHash)
 		}
 	})
 	if len(f.blockImportsInFlight) != 0 {
 		for hash, link := range linksToPrune {
 			for root := range link.roots {
 				if _, importing := f.blockImportsInFlight[root]; importing {
-					keepChain(hash)
+					name(hash)
 					break
 				}
 			}
 		}
 	}
+	keepNamedChains(linksToPrune, named)
 	for hash := range hashOnlyVerdictsToPrune {
 		f.invalidatedExecutionPayloads.Delete(hash)
 	}
@@ -1022,6 +1013,58 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		default:
 			f.invalidatedExecutionPayloads.Delete(hash)
 		}
+	}
+}
+
+// keepNamedChains removes from links the named payloads and the ancestors that stay with them.
+// Behind a payload with only forward-synced copies, ancestors stay only if the chain reaches
+// another named link.
+func keepNamedChains(links map[common.Hash]*optimisticPayload, named map[common.Hash]struct{}) {
+	// reaches memoizes whether the chain from a hash gets to a named link.
+	reaches := make(map[common.Hash]bool)
+	reachesNamed := func(hash common.Hash) bool {
+		var path []common.Hash
+		result := false
+		for {
+			if known, ok := reaches[hash]; ok {
+				result = known
+				break
+			}
+			link, ok := links[hash]
+			if !ok {
+				break
+			}
+			if _, result = named[hash]; result {
+				break
+			}
+			reaches[hash] = false // ends a cycle
+			path = append(path, hash)
+			if link.parentHash == nil {
+				break
+			}
+			hash = *link.parentHash
+		}
+		for _, passed := range path {
+			reaches[passed] = result
+		}
+		return result
+	}
+	kept := make(map[common.Hash]bool)
+	for hash := range named {
+		for {
+			link, ok := links[hash]
+			if !ok || kept[hash] {
+				break
+			}
+			kept[hash] = true
+			if link.parentHash == nil || (onlyForwardSynced(link) && !reachesNamed(*link.parentHash)) {
+				break
+			}
+			hash = *link.parentHash
+		}
+	}
+	for hash := range kept {
+		delete(links, hash)
 	}
 }
 

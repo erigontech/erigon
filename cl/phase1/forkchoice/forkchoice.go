@@ -227,6 +227,8 @@ type ForkChoiceStore struct {
 	eth2Roots             *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
 	validatedHead         common.Hash
 	verifiedFinalizedSlot atomic.Uint64
+	// The fork graph has no block for the anchor, so eth2Roots cannot be refilled after eviction.
+	anchorExecutionHash common.Hash
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
@@ -525,6 +527,7 @@ func NewForkChoiceStore(
 		equivocatingIndicies:           make([]byte, anchorState.ValidatorLength(), anchorState.ValidatorLength()*2),
 		latestMessages:                 newLatestMessagesStore(anchorState.ValidatorLength()),
 		eth2Roots:                      eth2Roots,
+		anchorExecutionHash:            anchorExecutionHash,
 		engine:                         engine,
 		operationsPool:                 operationsPool,
 		beaconCfg:                      anchorState.BeaconConfig(),
@@ -724,7 +727,7 @@ func (f *ForkChoiceStore) ClearStallObserved() {
 func (f *ForkChoiceStore) HasImportedDescendantAfter(root common.Hash, slot uint64) bool {
 	var pending []common.Hash
 	for _, child := range f.children(root) {
-		if !f.cutOffByInvalidation(child) && f.reachableFromSelectedHead(root, child) {
+		if !f.refusedByInvalidation(child) && f.reachableFromSelectedHead(root, child) {
 			pending = append(pending, child)
 		}
 	}
@@ -752,6 +755,15 @@ func (f *ForkChoiceStore) HasImportedDescendantAfter(root common.Hash, slot uint
 	return false
 }
 
+// refusedByInvalidation reports whether get_head refuses root because of an invalidation.
+func (f *ForkChoiceStore) refusedByInvalidation(root common.Hash) bool {
+	if f.cutOffByInvalidation(root) {
+		return true
+	}
+	block, ok := f.forkGraph.GetBlock(root)
+	return ok && block != nil && block.Block != nil && f.invalidPreGloasBlock(root, block.Version(), block)
+}
+
 // markViableUncutBlocks collects the viable blocks of the subtree, skipping children an
 // invalidation cut off. A block whose children are all cut off is judged as a leaf, as get_head
 // judges its EMPTY node.
@@ -762,7 +774,7 @@ func (f *ForkChoiceStore) markViableUncutBlocks(blockRoot common.Hash, blocks ma
 	}
 	anyChild, anyViable := false, false
 	for _, child := range f.children(blockRoot) {
-		if f.cutOffByInvalidation(child) {
+		if f.refusedByInvalidation(child) {
 			continue
 		}
 		anyChild = true
@@ -879,6 +891,10 @@ func (f *ForkChoiceStore) blockExecutionHashLocked(eth2Root common.Hash) common.
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
 			return payload.BlockHash
 		}
+	}
+	// The zero root stands for the genesis checkpoint.
+	if eth2Root == (common.Hash{}) || eth2Root == f.forkGraph.AnchorRoot() {
+		return f.anchorExecutionHash
 	}
 	return common.Hash{}
 }
@@ -1962,7 +1978,7 @@ func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*published
 		head = f.selectedHead.Load()
 		if head == nil {
 			head = f.lastPublishedHead.Load()
-			if head == nil || f.cutOffByInvalidation(head.Root) {
+			if head == nil || f.refusedByInvalidation(head.Root) {
 				return head, true
 			}
 			if head.PayloadStatus == cltypes.PayloadStatusFull && !f.isPayloadAvailable(head.Root) {
