@@ -400,7 +400,6 @@ func singleBlockBeaconAPI(t *testing.T, slot uint64) (string, *clparams.BeaconCh
 		w.Header().Set("Eth-Consensus-Version", "phase0")
 		_, _ = w.Write(encoded)
 	}))
-	t.Cleanup(beaconAPI.Close)
 	previousClient := beaconAPIClient
 	beaconAPIClient = beaconAPI.Client()
 	t.Cleanup(func() { beaconAPIClient = previousClient })

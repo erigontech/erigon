@@ -441,9 +441,13 @@ func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
 		require.NoError(t, err)
 		defer cancel()
 
-		synctest.Sleep(time.Second)
+		synctest.Sleep(time.Second - time.Nanosecond)
 		_, err = tracer.GetResult()
-		require.Error(t, err, "the server timeout must stop the tracer")
+		require.NoError(t, err, "the tracer must run until the server timeout")
+
+		synctest.Sleep(time.Nanosecond)
+		_, err = tracer.GetResult()
+		require.ErrorIs(t, err, ErrTraceTimeout, "the server timeout must stop the tracer")
 	})
 }
 
