@@ -42,7 +42,8 @@ const (
 	verifyCallCost = 12
 	// verifyBudgetBase and verifyBudgetPerCell give the KZG work allowed for one block, in cells. Verifying every cell
 	// once in full batches costs about 1 per cell. The rest is for small batches and invalid cells. With the interval
-	// below, valid cells that arrive one by one do not use it up within the two slots in which peers exchange them.
+	// below, valid cells that arrive one by one do not use it up within the two slots of 12 seconds in which peers
+	// exchange them.
 	verifyBudgetBase    = 4800
 	verifyBudgetPerCell = 4
 	// verifySearchBudget is the extra KZG work allowed for one block to find the columns of invalid cells. It is small,

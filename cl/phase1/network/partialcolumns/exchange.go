@@ -536,7 +536,7 @@ func (x *exchange) publish(ref columnRef) error {
 		return func(yield func(peer.ID, partialmessages.PublishAction) bool) {
 			if column.missing > 0 {
 				// If the column was completed in the meantime, it is published again. If its block was dropped, there is
-				// nothing to tell. Peers outside the mesh can be new here, and they only get complete columns.
+				// nothing to tell. Peers outside the mesh can be new here, and new ones only hear about complete columns.
 				if missing, _ := x.assembler.missing(ref.root, ref.column); missing == 0 {
 					return
 				}
