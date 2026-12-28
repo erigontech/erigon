@@ -56,7 +56,6 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	if len(uris) == 0 {
 		return nil, errors.New("no uris for checkpoint sync")
 	}
-	uris = r.freshestFirst(ctx, uris)
 
 	fetchBeaconState := func(uri string) (*state.CachingBeaconState, error) {
 		uri = normalizeCheckpointURL(uri)
@@ -130,13 +129,21 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		return beaconState, nil
 	}
 
-	// Try all uris until one succeeds
-	var err, mismatch error
-	var beaconState *state.CachingBeaconState
-	for _, uri := range uris {
-		beaconState, err = fetchBeaconState(uri)
+	var lastErr, mismatch error
+	var best *state.CachingBeaconState
+	for _, endpoint := range r.freshestFirst(ctx, uris) {
+		candidate, err := fetchBeaconState(endpoint.uri)
 		if err == nil {
-			return beaconState, nil
+			if best == nil || candidate.Slot() > best.Slot() {
+				best = candidate
+			}
+			epoch := candidate.Slot() / r.beaconConfig.SlotsPerEpoch
+			if !endpoint.probed || epoch >= endpoint.finalizedEpoch {
+				return best, nil
+			}
+			log.Warn("[Checkpoint Sync] Beacon state is older than reported", "uri", endpoint.uri,
+				"stateEpoch", epoch, "finalizedEpoch", endpoint.finalizedEpoch)
+			continue
 		}
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -144,12 +151,16 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
 			mismatch = err
 		}
-		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
+		lastErr = err
+		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", endpoint.uri, "err", err)
+	}
+	if best != nil {
+		return best, nil
 	}
 	if mismatch != nil {
 		return nil, mismatch
 	}
-	return nil, err
+	return nil, lastErr
 }
 
 type checkpointEndpoint struct {
@@ -158,9 +169,9 @@ type checkpointEndpoint struct {
 	probed         bool
 }
 
-func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string) []string {
-	if len(uris) < 2 {
-		return uris
+func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string) []checkpointEndpoint {
+	if len(uris) == 1 {
+		return []checkpointEndpoint{{uri: uris[0]}}
 	}
 	endpoints := make([]checkpointEndpoint, len(uris))
 	var wg sync.WaitGroup
@@ -187,11 +198,7 @@ func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string)
 		}
 		return cmp.Compare(b.finalizedEpoch, a.finalizedEpoch)
 	})
-	ordered := make([]string, len(endpoints))
-	for i, e := range endpoints {
-		ordered[i] = e.uri
-	}
-	return ordered
+	return endpoints
 }
 
 func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI string) (uint64, error) {
@@ -321,7 +328,7 @@ func splitCheckpointURL(stateURI string) (base, stateId, query string) {
 	if hasQuery {
 		query = "?" + rawQuery
 	}
-	base, _, _ = strings.Cut(stateURI, "/eth/")
+	base, _, _ = strings.CutLast(stateURI, "/eth/")
 	return base, stateURI[strings.LastIndex(stateURI, "/")+1:], query
 }
 

@@ -300,7 +300,8 @@ func TestFreshestFirstRanksEpochZeroBeforeFailedProbe(t *testing.T) {
 	failed := newCheckpointEndpoint(t, "", http.NotFound)
 	zero := newCheckpointEndpoint(t, finalizedAt(0), http.NotFound)
 	syncer := &RemoteCheckpointSync{timeout: time.Second}
-	require.Equal(t, []string{zero, failed}, syncer.freshestFirst(t.Context(), []string{failed, zero}))
+	got := syncer.freshestFirst(t.Context(), []string{failed, zero})
+	require.Equal(t, []checkpointEndpoint{{uri: zero, probed: true}, {uri: failed}}, got)
 }
 
 func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
