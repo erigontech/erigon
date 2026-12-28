@@ -125,7 +125,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
-		require.NoError(t, recent.beaconBlocksByRangeHandler(stream))
+		require.NoError(t, runHandler(t, &recent, stream, recent.beaconBlocksByRangeHandler))
 		require.Equal(t, []uint64{42, 43}, readBlocksByRangeSlots(t, stream, recent.ethClock))
 	})
 
