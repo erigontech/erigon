@@ -91,21 +91,47 @@ func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestFinalityWithoutGapKeepsThreeEpochs(t *testing.T) {
+func TestFinalityPruneSlot(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
-	store := newBlockAttestationStore(t, blocks, anchor, false)
-	anchorRoot, err := anchor.BlockRoot()
-	require.NoError(t, err)
-	finalized := solid.Checkpoint{Epoch: state.Epoch(anchor) + 4}
-	finalized.Root = importEmptyBlock(t, store, anchorRoot, store.computeStartSlotAtEpoch(finalized.Epoch))
-	finalizedState, err := store.GetStateAtBlockRoot(finalized.Root)
-	require.NoError(t, err)
-	require.NoError(t, store.DumpBeaconStateOnDisk(finalizedState))
+	slotsPerEpoch := anchor.BeaconConfig().SlotsPerEpoch
+	finalizedEpoch := state.Epoch(anchor) + 6
+	finalizedSlot := finalizedEpoch * slotsPerEpoch
+	for _, test := range []struct {
+		name           string
+		storedSlot     uint64
+		storeFinalized bool
+		lowestSlot     uint64
+	}{
+		{name: "stored state in the last three epochs", storedSlot: finalizedSlot - 2*slotsPerEpoch, lowestSlot: finalizedSlot - 3*slotsPerEpoch},
+		{name: "older stored state", storedSlot: finalizedSlot - 5*slotsPerEpoch, lowestSlot: finalizedSlot - 5*slotsPerEpoch + 1},
+		{name: "stored finalized state", storedSlot: finalizedSlot - 5*slotsPerEpoch, storeFinalized: true, lowestSlot: finalizedSlot - 3*slotsPerEpoch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newBlockAttestationStore(t, blocks, anchor, false)
+			anchorRoot, err := anchor.BlockRoot()
+			require.NoError(t, err)
+			storedRoot := importEmptyBlock(t, store, anchorRoot, test.storedSlot)
+			finalized := solid.Checkpoint{Epoch: finalizedEpoch, Root: importEmptyBlock(t, store, storedRoot, finalizedSlot)}
+			headRoot := importEmptyBlock(t, store, finalized.Root, finalizedSlot+4)
+			storedRoots := []common.Hash{storedRoot, headRoot}
+			if test.storeFinalized {
+				storedRoots = append(storedRoots, finalized.Root)
+			}
+			for _, root := range storedRoots {
+				blockState, err := store.GetStateAtBlockRoot(root)
+				require.NoError(t, err)
+				require.NoError(t, store.DumpBeaconStateOnDisk(blockState))
+			}
 
-	store.mu.Lock()
-	store.updateCheckpoints(finalized, finalized)
-	store.mu.Unlock()
-	store.drainQueuedWork()
+			store.mu.Lock()
+			store.updateCheckpoints(finalized, finalized)
+			store.mu.Unlock()
+			store.drainQueuedWork()
 
-	require.Equal(t, store.computeStartSlotAtEpoch(finalized.Epoch-3), store.forkGraph.LowestAvailableSlot())
+			require.Equal(t, test.lowestSlot, store.forkGraph.LowestAvailableSlot())
+			finalizedState, err := store.GetStateAtBlockRoot(finalized.Root)
+			require.NoError(t, err)
+			require.NotNil(t, finalizedState)
+		})
+	}
 }
