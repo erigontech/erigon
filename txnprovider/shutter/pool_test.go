@@ -773,15 +773,7 @@ func (h *PoolTestHandle) SimulateLogEvents(ctx context.Context, logs []types.Log
 }
 
 func (h *PoolTestHandle) SimulateInitialEonRead(t *testing.T, ekg testhelpers.EonKeyGeneration) {
-	ksmAddr := common.HexToAddress(h.config.KeyperSetManagerContractAddress)
-	ksmAbi, err := abi.JSON(strings.NewReader(shuttercontracts.KeyperSetManagerABI))
-	require.NoError(t, err)
-	numKeyperSetsRes, err := ksmAbi.Methods["getNumKeyperSets"].Outputs.PackValues([]any{uint64(1)})
-	require.NoError(t, err)
-	h.SimulateCallResult(ksmAddr, numKeyperSetsRes)
-	activationBlockRes, err := ksmAbi.Methods["getKeyperSetActivationBlock"].Outputs.PackValues([]any{ekg.ActivationBlock})
-	require.NoError(t, err)
-	h.SimulateCallResult(ksmAddr, activationBlockRes)
+	simulateFirstKeyperSet(t, h, ekg.ActivationBlock)
 	h.SimulateNewEonRead(t, ekg)
 }
 
