@@ -983,6 +983,28 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
+func (t *attestationTestSuite) TestAttestationRejectsWrongTargetEpochBeforeFinalizedAncestor() {
+	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	data.Target.Epoch = epoch + 1
+	t.currentSlotCall.AnyTimes()
+	committee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		return committee, headState.CommitteeCount(epoch), nil
+	}
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	t.mockForkChoice.Ancestors[data.Target.Epoch*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+	finalized := solid.Checkpoint{Epoch: epoch - 1, Root: common.Hash{0x73}}
+	t.mockForkChoice.FinalizedCheckpointVal = finalized
+	t.mockForkChoice.Ancestors[finalized.Epoch*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: common.Hash{0x74}}
+
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{AttesterIndex: uint64(committee[0]), Data: data},
+	})
+	t.Require().EqualError(err, "epoch mismatch")
+}
+
 func TestAttestationTargetEpoch(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.ElectraVersion, clparams.GloasVersion} {
 		cfg := forkBoundaryConfig(version)
