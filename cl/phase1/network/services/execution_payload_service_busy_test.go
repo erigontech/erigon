@@ -157,12 +157,14 @@ func TestExecutionPayloadServiceIgnoresBusyEnvelopeWhenHeadMapsBuilderIndexToAno
 	require.Zero(t, service.pending.count.Load())
 }
 
-func TestExecutionPayloadServiceRejectsBusyEnvelopeThatDoesNotMatchItsBlock(t *testing.T) {
+func TestExecutionPayloadServiceIgnoresBusyEnvelopeThatDoesNotMatchItsBlock(t *testing.T) {
 	const builder = 1
 	for name, change := range map[string]func(*cltypes.ExecutionPayloadEnvelope){
 		"slot":        func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.SlotNumber-- },
 		"block hash":  func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.BlockHash = common.Hash{9} },
 		"parent root": func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.ParentBeaconBlockRoot = common.Hash{9} },
+		"prev randao": func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.PrevRandao = common.Hash{9} },
+		"gas limit":   func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.GasLimit++ },
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, fcu := newBusyAdmissionService(t, newTestEnvelopeHeadState())
@@ -172,7 +174,7 @@ func TestExecutionPayloadServiceRejectsBusyEnvelopeThatDoesNotMatchItsBlock(t *t
 			change(envelope.Message)
 			signEnvelope(envelope, testEnvelopeKey("builder", builder))
 
-			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 			require.Zero(t, service.pending.count.Load())
 		})
 	}
