@@ -37,7 +37,7 @@ func openFixture(t *testing.T, kvPath string, compress seg.FileCompression) (*Bt
 	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvPath, compress)
 	require.NoError(t, err)
 	require.NotNil(t, bt.bplus.prefixLo, "prefix seed table must be built")
-	require.NotNil(t, bt.bplus.nodeOfft, "node offset cache must be built")
+	require.Positive(t, bt.bplus.numNodes())
 	return bt, seg.NewReader(kv.MakeGetter(), compress), func() { bt.Close(); kv.Close() }
 }
 

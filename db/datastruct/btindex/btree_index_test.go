@@ -718,6 +718,7 @@ func TestDecodeNodes(t *testing.T) {
 	for _, keys := range [][][]byte{
 		nil,
 		{[]byte("a")},
+		{[]byte("a"), []byte("b")},
 		{[]byte("a"), []byte("bcd"), bytes.Repeat([]byte{0xff}, 300)},
 	} {
 		var buf bytes.Buffer
@@ -734,11 +735,12 @@ func TestDecodeNodes(t *testing.T) {
 			require.Nil(t, got.nodeOfft)
 			continue
 		}
-		require.Len(t, got.nodeOfft, len(keys))
-		bp := &BpsTree{keysBlob: buf.Bytes(), nodeOfft: got.nodeOfft, nodeStride: M}
+		require.Equal(t, len(keys), got.count)
+		got.stride = M
+		bp := &BpsTree{keysBlob: buf.Bytes(), pivots: got}
 		for i := range keys {
 			require.Equal(t, uint64(i)*M, bp.nodeDi(i)) // di recomputed, not stored
-			require.True(t, bytes.Equal(keys[i], bp.nodeKey(i)))
+			require.Equal(t, keys[i], bp.nodeKey(i))
 		}
 	}
 }
@@ -763,7 +765,8 @@ func TestDecodeListNodesV0_Validation(t *testing.T) {
 	nd, _, err := decodeListNodesV0(build(0, 32, 64, 96))
 	require.NoError(t, err)
 	require.Equal(t, uint64(32), nd.stride)
-	require.Len(t, nd.nodeOfft, 4)
+	require.Equal(t, 4, nd.count)
+	require.Nil(t, nd.nodeOfft)
 
 	// di0==0 is required, so stride=di1 can't underflow; corrupt progressions are rejected
 	for name, dis := range map[string][]uint64{

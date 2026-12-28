@@ -20,8 +20,6 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 )
 
-// The pivot offsets are decoded at open time into nodeOfft. Decoding and
-// lookups must be correct for both the v0 (legacy list) and v2 (footer) layouts.
 func Test_BtreeIndex_NodeOfft_V0_V2(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
@@ -63,6 +61,13 @@ func checkLookups(t *testing.T, dataPath string, compress seg.FileCompression) {
 	}
 	require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
 	for _, m := range []uint64{1, 2, 32, 64, 256} {
+		fixed := true
+		for i := int(m); i < len(keys); i += int(m) {
+			if len(keys[i]) != len(keys[0]) {
+				fixed = false
+				break
+			}
+		}
 		for _, layout := range []string{"v0", "v2"} {
 			t.Run(fmt.Sprintf("%s/M%d", layout, m), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "index.bt")
@@ -74,7 +79,8 @@ func checkLookups(t *testing.T, dataPath string, compress seg.FileCompression) {
 				bt, err := OpenBtreeIndexWithDecompressor(path, g)
 				require.NoError(t, err)
 				defer bt.Close()
-				require.NotEmpty(t, bt.bplus.nodeOfft, "pivot offsets must be decoded at open time")
+				require.Equal(t, (len(keys)-1)/int(m)+1, bt.bplus.numNodes())
+				require.Equal(t, fixed, bt.bplus.nodeOfft == nil, "only mixed pivots need offsets")
 				require.Equal(t, BtPrefixSeed, bt.bplus.prefixLo != nil)
 
 				for _, x := range probes {
