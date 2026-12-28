@@ -62,6 +62,7 @@ type ConsensusHandlers struct {
 	me                 *enode.LocalNode
 	netCfg             *clparams.NetworkConfig
 	blobsStorage       blob_storage.BlobStorage
+	blobSegments       freezeblocks.BlobSegmentReader
 	dataColumnStorage  blob_storage.DataColumnStorage
 	peerdasStateReader peerdasstate.PeerDasStateReader
 	enableBlocks       bool
@@ -98,6 +99,7 @@ func NewConsensusHandlers(
 	hs *handshake.HandShaker,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
 	blobsStorage blob_storage.BlobStorage,
+	blobSegments freezeblocks.BlobSegmentReader,
 	dataColumnStorage blob_storage.DataColumnStorage,
 	peerDasStateReader peerdasstate.PeerDasStateReader,
 	enabledBlocks bool,
@@ -117,6 +119,7 @@ func NewConsensusHandlers(
 		me:                 me,
 		netCfg:             netCfg,
 		blobsStorage:       blobsStorage,
+		blobSegments:       blobSegments,
 		dataColumnStorage:  dataColumnStorage,
 		peerdasStateReader: peerDasStateReader,
 		envelopeRebuilder:  rebuilder,

@@ -141,7 +141,7 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
 	return &slowLinkFixture{
-		handlers:  NewConsensusHandlers(t.Context(), store, indiciesDB, h, &clparams.NetworkConfig{}, nil, cfg, nil, nil, fc, nil, nil, nil, true, nil),
+		handlers:  NewConsensusHandlers(t.Context(), store, indiciesDB, h, &clparams.NetworkConfig{}, nil, cfg, nil, nil, fc, nil, nil, nil, nil, true, nil),
 		blocks:    store,
 		fc:        fc,
 		roots:     roots,
