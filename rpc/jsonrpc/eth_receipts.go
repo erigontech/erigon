@@ -657,6 +657,10 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil // waiting for spec: not error, see Geth and https://github.com/erigontech/erigon/issues/1645
 		}
+		// Receipts are kept and derived by canonical height only, so a non-canonical block has none.
+		if !numberOrHash.RequireCanonical && errors.As(err, &rpchelper.NonCanonicalHashError{}) {
+			return nil, nil
+		}
 		return nil, err
 	}
 
