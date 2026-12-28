@@ -893,12 +893,15 @@ func TestBlobRecoveryKeepsColumnsWhenEveryReadFailsAfterTheRetries(t *testing.T)
 		var recovered atomic.Bool
 		fs := &faultyColumnFs{}
 		g := startRecoveryOnFaultyColumns(t, 64, fs)
+		fs.openErr = func(name string) error {
+			if strings.HasSuffix(name, "_0") {
+				attempts.Add(1)
+			}
+			return nil
+		}
 		fs.readErr = func(name string) error {
 			if recovered.Load() {
 				return nil
-			}
-			if strings.HasSuffix(name, "_0") {
-				attempts.Add(1)
 			}
 			if attempts.Load() > maxUnreadableColumnRetries || strings.HasSuffix(name, "_3") {
 				return syscall.EIO
@@ -2134,4 +2137,98 @@ func TestBlobsFromColumnsIgnoresTheAdvertisedSlotInitializedAtStartup(t *testing
 	require.Equal(t, uint64(recoveryTestSlot+1), g.d.state.GetEarliestAvailableSlot())
 
 	g.requireBlobsRebuilt(t)
+}
+
+func TestBlobRecoveryKeepsAPackWithFewReadableColumns(t *testing.T) {
+	for _, readable := range []int{1, 30, 60} {
+		t.Run(fmt.Sprint(readable), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var fs *unreadablePackFs
+				g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) {
+					var first bytes.Buffer
+					require.NoError(t, ssz_snappy.EncodeAndWrite(&first, r.columns[readable]))
+					fs = &unreadablePackFs{Fs: afero.NewMemMapFs(), first: first.Bytes()}
+					r.d.columnStorage = blob_storage.NewDataColumnStore(fs, r.d.beaconConfig, beaconevents.NewEventEmitter())
+					require.NoError(t, r.d.columnStorage.WriteColumnSidecarsBatch(t.Context(), r.root, r.columns[:100]))
+				})
+				fs.failing.Store(true)
+
+				g.schedule(t)
+				requireBlobRecoveryReleased(t, g.d, g.root)
+
+				g.requireListedColumns(t, 100)
+				fs.failing.Store(false)
+				g.schedule(t)
+				requireBlobRecoveryReleased(t, g.d, g.root)
+				g.requireAllColumnsStored(t)
+				g.requireColumnsReadable(t)
+			})
+		})
+	}
+}
+
+func TestBlobRecoveryRemovesOnlyColumnsThatFailedEveryAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		fs := &faultyColumnFs{}
+		g := startRecoveryOnFaultyColumns(t, 64, fs)
+		fs.openErr = func(name string) error {
+			if strings.HasSuffix(name, "_0") {
+				attempts.Add(1)
+			}
+			return nil
+		}
+		fs.readErr = func(name string) error {
+			if strings.HasSuffix(name, "_3") || attempts.Load() > maxUnreadableColumnRetries && !strings.HasSuffix(name, "_0") {
+				return syscall.EIO
+			}
+			return nil
+		}
+
+		g.schedule(t)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+
+		g.requireListedColumns(t, 63)
+		require.EqualValues(t, 1, fs.removes.Load(), "removals")
+	})
+}
+
+func TestBlobRecoveryKeepsRetryingAnUnreadableColumnAfterAnotherColumnIsRemoved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, fs := startRecoveryWithUnreadableColumnOf(t, 64, math.MaxInt32)
+		path := fmt.Sprintf("%d/%s_%d", recoveryTestSlot/10_000, g.root, 5)
+		require.NoError(t, afero.WriteFile(fs.Fs, path, []byte{0xff, 0xff, 0xff, 0xff}, 0o644))
+
+		g.schedule(t)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+
+		require.EqualValues(t, maxUnreadableColumnRetries+1, fs.reads.Load(), "reads of the unreadable column")
+		g.requireListedColumns(t, 62)
+	})
+}
+
+func TestBlobRecoveryKeepsAnUnreadableColumnWhenTheBlobsAreStoredDuringTheRetryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, fs := startRecoveryWithUnreadableColumnOf(t, 64, 0, func(r *recoveryRun) {
+			r.d.caplinConfig.ColumnKeepSlots = 1
+		})
+		require.False(t, g.d.lazyBlobSidecars(recoveryTestSlot))
+		indices := make([]uint64, len(g.blobs))
+		for i := range indices {
+			indices[i] = uint64(i)
+		}
+		_, sidecars, err := g.blobsFromColumns(indices, true)
+		require.NoError(t, err)
+		fs.failures.Store(math.MaxInt32)
+
+		g.schedule(t)
+		require.Eventually(t, func() bool { return fs.reads.Load() == 1 }, 30*time.Second, 10*time.Millisecond)
+		synctest.Wait()
+		require.NoError(t, g.d.blobStorage.WriteBlobSidecars(t.Context(), g.root, sidecars))
+		requireBlobRecoveryReleased(t, g.d, g.root)
+
+		require.EqualValues(t, 1, fs.reads.Load(), "reads of the unreadable column")
+		require.Zero(t, fs.removes.Load(), "removals of the unreadable column")
+		g.requireListedColumns(t, 64)
+	})
 }
