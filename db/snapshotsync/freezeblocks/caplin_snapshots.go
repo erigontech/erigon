@@ -550,11 +550,6 @@ func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint6
 		}
 	}()
 
-	if idx := sn.Src().Index(); idx != nil {
-		if _, err := slotOffset(idx, slot); err != nil {
-			return nil, 0, common.Hash{}, err
-		}
-	}
 	buf, err := sn.Get(slot)
 	if err != nil {
 		return nil, 0, common.Hash{}, err
