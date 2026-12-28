@@ -17,13 +17,12 @@
 package forkchoice
 
 import (
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
@@ -189,68 +188,80 @@ func TestVoteBeforeTheDeferredFirstGloasSlotStart(t *testing.T) {
 	require.Equal(t, LatestMessage{Slot: last - 1, Root: common.Hash{1}}, message)
 }
 
+func newHezeStoreBeforeIzar(slot uint64) (f *ForkChoiceStore, first uint64) {
+	f = newPendingVotesTestStore(true)
+	f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 3
+	f.beaconCfg.InitializeForkSchedule()
+	f.setTimeWithSlotStartsRun(slot * f.beaconCfg.SecondsPerSlot * 1000)
+	return f, f.beaconCfg.IzarForkEpoch * f.beaconCfg.SlotsPerEpoch
+}
+
 func TestHezeVotesAtIzarFork(t *testing.T) {
 	const first = 3 * 32
 	for _, tc := range []struct {
-		name       string
-		slot       uint64
-		beforeVote func(*ForkChoiceStore)
+		name          string
+		slotStartsRun uint64
+		clock         uint64
+		slot          uint64
+		want          bool
 	}{
-		{name: "pending", slot: first - 1, beforeVote: func(*ForkChoiceStore) {}},
-		{name: "late", slot: first - 1, beforeVote: func(f *ForkChoiceStore) { f.tickToSlot(first) }},
-		{name: "late, before the first Izar slot start runs", slot: first - 2, beforeVote: func(f *ForkChoiceStore) {
-			f.timeMs.Store(first * f.beaconCfg.SecondsPerSlot * 1000)
-		}},
+		{name: "queued in the last Heze slot", slotStartsRun: first - 1, clock: first - 1, slot: first - 1},
+		{name: "late", slotStartsRun: first, clock: first, slot: first - 1},
+		{name: "late, before the first Izar slot start runs", slotStartsRun: first - 1, clock: first, slot: first - 2},
+		{name: "queued before both slot starts run late", slotStartsRun: first - 2, clock: first - 2, slot: first - 2, want: true},
+		{name: "late, before both slot starts run", slotStartsRun: first - 2, clock: first, slot: first - 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newPendingVotesTestStore(true)
-			f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 3
-			f.beaconCfg.InitializeForkSchedule()
-			require.Equal(t, uint64(first), f.beaconCfg.IzarForkEpoch*f.beaconCfg.SlotsPerEpoch)
-			f.setTimeWithSlotStartsRun((first - 1) * f.beaconCfg.SecondsPerSlot * 1000)
+			f, izarSlot := newHezeStoreBeforeIzar(tc.slotStartsRun)
+			require.Equal(t, uint64(first), izarSlot)
+			f.timeMs.Store(tc.clock * f.beaconCfg.SecondsPerSlot * 1000)
 
-			tc.beforeVote(f)
 			f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
 				Slot: tc.slot, BeaconBlockRoot: common.Hash{1}, Target: solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch - 1},
 			}}, []uint64{0})
-			f.tickToSlot(first)
+			f.timeMs.Store(first * f.beaconCfg.SecondsPerSlot * 1000)
+			f.mu.Lock()
+			f.runSlotStartsLocked(first)
 
 			require.Empty(t, f.pendingVotes)
 			message, has := f.getLatestMessage(0)
-			require.False(t, has, "counted Heze vote at Izar: %+v", message)
+			require.Equal(t, tc.want, has, "%+v", message)
 		})
 	}
 }
 
+type clockMovingForkGraph struct {
+	*getFinalizedExecutionHashForkGraph
+	moveClock func()
+}
+
+func (g *clockMovingForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	g.moveClock()
+	return g.getFinalizedExecutionHashForkGraph.GetBlock(root)
+}
+
 func TestVotesOfOneAttestationAreNotSplitAtTheIzarFork(t *testing.T) {
-	const validators = 20_000
-	indices := make([]uint64, validators)
-	for i := range indices {
-		indices[i] = uint64(i)
-	}
-	for round := range 40 {
-		f := newPendingVotesTestStore(true)
-		f.beaconCfg.HezeForkEpoch, f.beaconCfg.IzarForkEpoch = 0, 3
-		f.beaconCfg.InitializeForkSchedule()
-		first := f.beaconCfg.IzarForkEpoch * f.beaconCfg.SlotsPerEpoch
-		f.setTimeWithSlotStartsRun((first - 1) * f.beaconCfg.SecondsPerSlot * 1000)
-
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			time.Sleep(time.Duration(round) * 50 * time.Microsecond)
+	f, first := newHezeStoreBeforeIzar(3*32 - 1)
+	root := common.Hash{1}
+	moved := false
+	f.forkGraph = &clockMovingForkGraph{
+		getFinalizedExecutionHashForkGraph: &getFinalizedExecutionHashForkGraph{blocks: map[common.Hash]*cltypes.SignedBeaconBlock{root: testSignedBeaconBlock(f.beaconCfg, 1, common.Hash{})}},
+		moveClock: func() {
+			moved = true
 			f.timeMs.Store(first * f.beaconCfg.SecondsPerSlot * 1000)
-		})
-		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
-			Slot: first - 2, BeaconBlockRoot: common.Hash{1}, Target: solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch - 1},
-		}}, indices)
-		wg.Wait()
+		},
+	}
+	f.gloasWeightTree.state = &checkpointState{beaconConfig: f.beaconCfg, balances: []uint64{32, 32}, actives: []byte{3}, slasheds: []byte{0}, validatorSetSize: 2}
+	f.gloasWeightTree.nodes[root] = &gloasWeightNode{}
+	f.gloasWeightTree.allDirty = false
 
-		counted := 0
-		for _, index := range indices {
-			if _, has := f.getLatestMessage(index); has {
-				counted++
-			}
-		}
-		require.Contains(t, []int{0, validators}, counted, "round %d", round)
+	f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+		Slot: first - 2, BeaconBlockRoot: root, Target: solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch - 1},
+	}}, []uint64{0, 1})
+
+	require.True(t, moved, "the clock must move during the update")
+	for index := range uint64(2) {
+		_, has := f.getLatestMessage(index)
+		require.True(t, has, "vote %d", index)
 	}
 }
