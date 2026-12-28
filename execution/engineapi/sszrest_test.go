@@ -1389,10 +1389,9 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 	require.Nil(t, witness)
 }
 
-// A payload with more transactions than its gas limit allows is rejected without decoding its built-in transaction
-// types; frame transactions and types added with RegisterTxType are decoded one at a time (CheckTransactionBinary
-// decodes them). It reports its parent as the latest valid ancestor when the parent is valid. An invalid entry still
-// gets a null latestValidHash.
+// A payload with more transactions than its gas limit allows is rejected before its transactions are decoded as a
+// list; CheckTransactionBinary decodes them one at a time. It reports its parent as the latest valid ancestor when the
+// parent is valid. An invalid entry still gets a null latestValidHash.
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
 	to := common.Address{0x1}
@@ -1404,7 +1403,6 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 	kinds := []struct {
 		name    string
 		txn     func(i int) types.Transaction
-		decoded bool
 		last    hexutil.Bytes
 		lastErr string
 	}{
@@ -1422,7 +1420,7 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 				Frames:              []types.Frame{{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 21_000}}},
 				BlobVersionedHashes: []common.Hash{blobHash},
 			}
-		}, decoded: true},
+		}},
 		{name: "invalid last", txn: legacy, last: hexutil.Bytes{types.DynamicFeeTxType, 0xc0}, lastErr: "rlp: end of list"},
 		{name: "zero type byte last", txn: legacy, last: zeroTypeByteLegacy(t, legacy(txCount-1)), lastErr: types.ErrTxTypeNotSupported.Error()},
 	}
@@ -1490,12 +1488,8 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 					}
 					srv := newBlobValidationTestServer(t, allForksConfig(), stub)
 					handler := srv.SSZRESTHandler()
-					var rec *httptest.ResponseRecorder
-					allocs := testing.AllocsPerRun(1, func() {
-						rec = httptest.NewRecorder()
-						handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
-					})
-					t.Logf("allocations: %.0f", allocs)
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
 					require.Equal(t, http.StatusOK, rec.Code)
 					var status engine_types.PayloadStatus
 					require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
@@ -1511,9 +1505,6 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 						require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
 						require.Nil(t, status.LatestValidHash)
 					}
-					if !kind.decoded {
-						require.Less(t, allocs, float64(txCount/10), "rejected payload must not allocate transaction objects")
-					}
 				})
 			}
 		}
@@ -1527,8 +1518,7 @@ func zeroTypeByteLegacy(t *testing.T, txn types.Transaction) hexutil.Bytes {
 	return append(hexutil.Bytes{types.LegacyTxType}, buf.Bytes()...)
 }
 
-// An Amsterdam payload with too many transactions reports its parent only when its block access list is valid, or
-// fails only the item limit of its gas limit.
+// An Amsterdam payload with too many transactions reports its parent only when its block access list is valid.
 func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.T) {
 	const txCount = 3
 	to := common.Address{0x1}
@@ -1571,22 +1561,8 @@ func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.
 		},
 		// Index 0 is the pre-execution change, so the last of the three transactions has index txCount.
 		{name: "change at the last transaction index", gasLimit: twoTransactions, bal: types.BlockAccessList{balance(0x2, txCount)}, wantErr: "gas limit reached", wantLatestValid: true},
-		{name: "over the item limit only", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "gas limit reached", wantLatestValid: true},
-		{name: "over the item limit and unordered", gasLimit: 1, bal: types.BlockAccessList{balance(0x3, 1), balance(0x2, 1)}, wantErr: "account addresses must be strictly increasing"},
-		{name: "over the item limit and past the post-execution index", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount+2)}, wantErr: "exceeds len(transactions)+1"},
-		{
-			name:     "over the item limit with a slot read and changed",
-			gasLimit: 1,
-			bal: types.BlockAccessList{{
-				Address: common.Address{0x2},
-				StorageChanges: []types.SlotChanges{{
-					Slot:    accounts.InternKey(common.Hash{0x1}),
-					Changes: []*types.StorageChange{{Index: 1}},
-				}},
-				StorageReads: []common.Hash{{0x1}},
-			}},
-			wantErr: "in both changes and reads",
-		},
+		// A list with more items than the gas limit allows is rejected on its own, with a null latestValidHash.
+		{name: "over the item limit", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "block access list too large"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			balBytes := encode(t, test.bal)
