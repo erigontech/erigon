@@ -456,20 +456,20 @@ func TestValidPayloadCoversPrunedParentPayload(t *testing.T) {
 	requireOptimistic(t, store, false, notValidatedRoot)
 }
 
-func TestSideForkBlockKeepsFlagWhenPruned(t *testing.T) {
+func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 	sideRoot, finalizedRoot := common.Hash{9}, common.Hash{3}
 	for _, tc := range []struct {
-		name     string
-		sideSlot uint64
-		retained bool
-		pruned   bool
-		prepare  func(*ForkChoiceStore, *optimisticTestGraph)
+		name                 string
+		sideSlot             uint64
+		optimistic           bool
+		optimisticAfterPrune bool
+		prepare              func(*ForkChoiceStore, *optimisticTestGraph)
 	}{
 		{"unverified", 2, true, true, func(*ForkChoiceStore, *optimisticTestGraph) {}},
-		{"verified", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+		{"finalized block verified, side block loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.OnHeadPayloadValidated(finalizedRoot, graph.blocks[finalizedRoot].Block.Body.ExecutionPayload.BlockHash)
 		}},
-		{"verified up to its slot", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+		{"finalized chain verified up to its slot, side block loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.OnHeadPayloadValidated(common.Hash{2}, graph.blocks[common.Hash{2}].Block.Body.ExecutionPayload.BlockHash)
 		}},
 		{"verified below its slot, finalized block after skipped slots", 2, true, true, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
@@ -490,7 +490,7 @@ func TestSideForkBlockKeepsFlagWhenPruned(t *testing.T) {
 			}
 			writeExecutionHash(t, store, sideRoot, common.Hash{})
 		}},
-		{"side block with a NOT_VALIDATED answer", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+		{"side block with a NOT_VALIDATED answer, finalized block verified, loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			addNotValidatedBlock(t, store, graph, sideRoot, graph.blocks[sideRoot])
 			store.OnHeadPayloadValidated(finalizedRoot, graph.blocks[finalizedRoot].Block.Body.ExecutionPayload.BlockHash)
 		}},
@@ -518,10 +518,10 @@ func TestSideForkBlockKeepsFlagWhenPruned(t *testing.T) {
 			store.finalizedCheckpoint.Store(finalized)
 			store.onNewFinalized(finalized)
 
-			requireOptimistic(t, store, tc.retained, sideRoot)
+			requireOptimistic(t, store, tc.optimistic, sideRoot)
 			require.NoError(t, graph.Prune(max(3, tc.sideSlot+1)))
 			require.NotContains(t, graph.blocks, sideRoot)
-			requireOptimistic(t, store, tc.pruned, sideRoot)
+			requireOptimistic(t, store, tc.optimisticAfterPrune, sideRoot)
 		})
 	}
 }
