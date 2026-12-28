@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,11 +35,14 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -73,6 +77,73 @@ func readTxLimitCtx(t *testing.T, ctx context.Context) context.Context {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// oneReadTxDB refuses a read tx while another one is open, and blocks if the caller would wait for it.
+type oneReadTxDB struct {
+	kv.TemporalRoDB
+	open atomic.Bool
+}
+
+type oneReadTx struct {
+	kv.TemporalTx
+	release func()
+}
+
+func (tx *oneReadTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *oneReadTx) Rollback() {
+	tx.TemporalTx.Rollback()
+	tx.release()
+}
+
+func (db *oneReadTxDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if !db.open.CompareAndSwap(false, true) {
+		if kv.IsNonBlockingAcquire(ctx) {
+			return nil, kv.ErrReadTxLimitExceeded
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the caller rolls it back.
+	if err != nil {
+		return nil, err
+	}
+	return &oneReadTx{tx, sync.OnceFunc(func() { db.open.Store(false) })}, nil
+}
+
+// TestRequestsAnswerWithOneReadTx pins that a request which needs several read txs answers when it can only have one at
+// a time, also when it would wait for the next one while holding the first.
+func TestRequestsAnswerWithOneReadTx(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	withLogs, _ := createLogIndexTestModule(t)
+	from, to := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7"), common.Address{1}
+	for name, call := range map[string]func(ctx context.Context, base *BaseAPI, db kv.TemporalRoDB) (any, error){
+		"eth_feeHistory": func(ctx context.Context, base *BaseAPI, db kv.TemporalRoDB) (any, error) {
+			return newEthApiForTest(base, db, nil, nil).FeeHistory(ctx, 2, rpc.LatestBlockNumber, []float64{10, 50})
+		},
+		"eth_fillTransaction": func(ctx context.Context, base *BaseAPI, db kv.TemporalRoDB) (any, error) {
+			return newEthApiForTest(base, db, stubTxPoolClient{}, nil).FillTransaction(ctx, ethapi.CallArgs{From: &from, To: &to})
+		},
+		"overlay_getLogs": func(ctx context.Context, base *BaseAPI, db kv.TemporalRoDB) (any, error) {
+			return NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, db, 25)).GetLogs(ctx, filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(1)}, nil, nil)
+		},
+	} {
+		m := m
+		if name == "overlay_getLogs" {
+			m = withLogs
+		}
+		t.Run(name, func(t *testing.T) {
+			got, err := call(readTxLimitCtx(t, m.Ctx), newBaseApiForTest(m), &oneReadTxDB{TemporalRoDB: m.DB})
+			require.NoError(t, err)
+			want, err := call(m.Ctx, newBaseApiForTest(m), m.DB)
+			require.NoError(t, err)
+			require.NotEmpty(t, want)
+			require.Equal(t, want, got)
+		})
+	}
 }
 
 // TestTraceBlockUnderReadTxLimit pins that debug_traceBlock answers with the read txs it
@@ -439,6 +510,8 @@ type openTxCountingDB struct {
 	failErr error
 	mu      sync.Mutex
 	txs     []*countedTx
+	// beforeHistoryRead, when set, runs before every history read of a tx.
+	beforeHistoryRead func()
 }
 
 // rollbackLeaked rolls back the txs left open, so a failing test can still close the db.
@@ -461,6 +534,17 @@ func (tx *countedTx) Rollback() {
 		tx.db.open.Add(-1)
 		tx.TemporalTx.Rollback()
 	})
+}
+
+func (tx *countedTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *countedTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if tx.db.beforeHistoryRead != nil {
+		tx.db.beforeHistoryRead()
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
 }
 
 func (db *openTxCountingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
@@ -497,5 +581,26 @@ func TestReplayTxnsParallelRollsBackOnOpenError(t *testing.T) {
 			return nil, nil
 		})
 	require.ErrorIs(t, err, errOpen)
+	require.Zero(t, db.open.Load())
+}
+
+// TestOverlayGetLogsWorkerReleasesReadTx pins that a replay worker of overlay_getLogs rolls back its read tx when it
+// is done, not when the request ends: the first history read waits until only the request and one worker hold a tx.
+// With one CPU there is one worker and nothing to wait for.
+func TestOverlayGetLogsWorkerReleasesReadTx(t *testing.T) {
+	m, _ := createLogIndexTestModule(t)
+	db := &openTxCountingDB{TemporalRoDB: m.DB, failErr: kv.ErrReadTxLimitExceeded}
+	db.left.Store(3) // the request and two workers
+	t.Cleanup(db.rollbackLeaked)
+	ctx := readTxLimitCtx(t, m.Ctx)
+	db.beforeHistoryRead = sync.OnceFunc(func() {
+		for db.open.Load() > 2 && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+	})
+	base := newBaseApiForTest(m)
+	logs, err := NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, db, 25)).GetLogs(ctx, filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(1)}, nil, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
 	require.Zero(t, db.open.Load())
 }
