@@ -379,8 +379,7 @@ func (e *EngineServer) rejectBadBlock(ctx context.Context, blockHash, parentHash
 
 // checkOverGasLimitTransactions returns an error for a transaction that decoding would reject, and
 // misc.ErrMismatchBlobHashes as hashErr when their blob versioned hashes differ from a non-nil expected list. The
-// built-in transaction types are checked without decoding; frame transactions and types added with RegisterTxType
-// are decoded one at a time by CheckTransactionBinary.
+// transactions are decoded one at a time by CheckTransactionBinary, so memory in use stays bounded.
 func checkOverGasLimitTransactions(raw []hexutil.Bytes, expected []common.Hash) (hashErr, err error) {
 	var count int
 	blobHash := func(h common.Hash) {
@@ -568,9 +567,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, &rpc.UnsupportedForkError{Message: "Unsupported fork"}
 	}
 
-	// A payload with more transactions than its gas limit allows is INVALID. Its built-in transaction types are
-	// checked without decoding, so memory stays bounded; frame transactions and types added with RegisterTxType are
-	// decoded one at a time (CheckTransactionBinary decodes them). The block hash and blob hash checks below still
+	// A payload with more transactions than its gas limit allows is INVALID. Its transactions are decoded one at a
+	// time (CheckTransactionBinary), so memory in use stays bounded. The block hash and blob hash checks below still
 	// run before the latest valid ancestor is reported.
 	var gasLimitErr error
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
@@ -628,14 +626,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return invalidTransactionStatus, nil
 	}
 	if blockAccessListErr != nil {
-		if gasLimitErr == nil || !errors.Is(blockAccessListErr, types.ErrBlockAccessListTooLarge) {
-			return invalidPayloadStatus(blockAccessListErr), nil
-		}
-		// The gas limit already rejects the payload, so a list that only has too many items for it does not change
-		// the answer.
-		if err := types.CheckBlockAccessListBytes(*req.BlockAccessList, len(req.Transactions)); err != nil {
-			return invalidPayloadStatus(err), nil
-		}
+		return invalidPayloadStatus(blockAccessListErr), nil
 	}
 	if sendersRecovery != nil {
 		e.executionService.AddSendersRecovery(blockHash, sendersRecovery)
