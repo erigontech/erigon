@@ -864,16 +864,16 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, cause.Error(), cause)
 			continue
 		}
-		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
-			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
-			time.Sleep(time.Millisecond)
-			continue
-		}
-
 		if _, ok := cfg.forkChoice.GetHeader(blockRoot); ok {
 			if block.Block.Slot >= args.targetSlot {
 				return true
 			}
+			continue
+		}
+
+		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
+			time.Sleep(time.Millisecond)
 			continue
 		}
 
@@ -1365,9 +1365,9 @@ type anchorEnvelopeRecoverer func(context.Context) error
 
 // A checkpoint can cross the fork on skipped slots. Its state then contains
 // a bid copied from the last inline payload, which has no envelope.
-func anchorBlockPredatesGloas(anchor *state.CachingBeaconState) bool {
+func anchorHasNoEnvelope(anchor *state.CachingBeaconState) bool {
 	cfg := anchor.BeaconConfig()
-	return state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
+	return anchor.Slot() == cfg.GenesisSlot || state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
 }
 
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
@@ -1391,10 +1391,10 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
-	var predatesGloas bool
+	var noEnvelope bool
 	var anchorBid *cltypes.ExecutionPayloadBid
 	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
-		predatesGloas = anchorBlockPredatesGloas(s)
+		noEnvelope = anchorHasNoEnvelope(s)
 		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
 			anchorBid = bid.Copy()
 		}
@@ -1402,7 +1402,7 @@ func ensureAnchorEnvelopeForChild(
 	}); err != nil {
 		return false
 	}
-	if predatesGloas {
+	if noEnvelope {
 		return true
 	}
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
