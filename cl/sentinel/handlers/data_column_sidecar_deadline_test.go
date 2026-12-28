@@ -245,7 +245,7 @@ func (f *columnHandlerFixture) prepareByRoots(t *testing.T, roots ...common.Hash
 func (f *columnHandlerFixture) serveByRoot(t *testing.T) error {
 	t.Helper()
 	f.prepareByRoot(t)
-	return f.handlers.dataColumnSidecarsByRootHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRootHandler)
 }
 
 // serveByRange requests the fixture's columns of two stored blocks through the ByRange handler.
@@ -260,7 +260,7 @@ func (f *columnHandlerFixture) serveByRange(t *testing.T) error {
 	require.NoError(t, tx.Commit())
 
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{Count: 2, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
-	return f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler)
 }
 
 func (f *columnHandlerFixture) queueRequest(t *testing.T, request ssz.EncodableSSZ, proto string) {

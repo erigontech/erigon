@@ -1041,7 +1041,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 		conn:     &remotePeerConn{peerID: peer.ID("history-peer")},
 		protocol: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1),
 	}
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.executionPayloadEnvelopesByRangeHandler))
 	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, stream.response.Bytes(), beaconCfg))
 	require.Len(t, rebuilder.called, 2)
 }
@@ -1385,7 +1385,7 @@ func (s *rootHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte {
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, s.roots))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRootHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRootHandler))
 	return s.response.Bytes()
 }
 
@@ -1394,7 +1394,7 @@ func (s *rangeHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte 
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: s.startSlot, Count: s.count}))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRangeHandler))
 	return s.response.Bytes()
 }
 
