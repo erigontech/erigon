@@ -159,11 +159,11 @@ func TestPeerReadsTheResourceUnavailableResponse(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	c := &ConsensusHandlers{ctx: t.Context(), host: server, rateLimiter: newPeerRateLimiter()}
-	server.SetStreamHandler(communication.PingProtocolV1, c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
+	server.SetStreamHandler(protocol.ID(communication.PingProtocolV1), c.wrapStreamHandler(communication.PingProtocolV1, func(network.Stream) error {
 		return ErrResourceUnavailable
 	}))
 	require.NoError(t, client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
-	stream, err := client.NewStream(t.Context(), server.ID(), communication.PingProtocolV1)
+	stream, err := client.NewStream(t.Context(), server.ID(), protocol.ID(communication.PingProtocolV1))
 	require.NoError(t, err)
 	require.NoError(t, stream.CloseWrite())
 
