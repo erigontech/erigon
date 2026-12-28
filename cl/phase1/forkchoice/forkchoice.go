@@ -1144,7 +1144,7 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			}
 			justifiedCheckpoint, finalizedCheckpoint = f.JustifiedCheckpoint(), f.FinalizedCheckpoint()
 		}
-		blockHash, _ := f.eth2Roots.Get(blockRoot)
+		blockHash := f.finalizedExecutionHashLocked(blockRoot)
 
 		forkNodes = append(forkNodes, ForkNode{
 			Weight:         weight,
@@ -1153,14 +1153,46 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			JustifiedEpoch: justifiedCheckpoint.Epoch,
 			FinalizedEpoch: finalizedCheckpoint.Epoch,
 			Slot:           header.Slot,
-			Validity:       "valid",
+			Validity:       f.nodeValidity(blockRoot, blockHash),
 			ExecutionBlock: blockHash,
 		})
 	}
 	slices.SortFunc(forkNodes, func(a, b ForkNode) int {
 		return cmp.Compare(a.Slot, b.Slot)
 	})
+	// A block that builds on an invalid block is invalid too. The justified root and its ancestors may
+	// not be exported, so check them first.
+	invalid := make(map[common.Hash]bool)
+	justifiedRoot := f.JustifiedCheckpoint().Root
+	for root := justifiedRoot; !invalid[justifiedRoot]; {
+		header, has := f.forkGraph.GetHeader(root)
+		if !has {
+			break
+		}
+		invalid[justifiedRoot] = f.nodeValidity(root, f.finalizedExecutionHashLocked(root)) == "invalid"
+		root = header.ParentRoot
+	}
+	for i := range forkNodes {
+		node := &forkNodes[i]
+		if invalid[node.BlockRoot] || invalid[node.ParentRoot] {
+			node.Validity = "invalid"
+		}
+		invalid[node.BlockRoot] = node.Validity == "invalid"
+	}
 	return forkNodes
+}
+
+// nodeValidity returns the validity of a PENDING node as the Beacon API names it. In Gloas that is the
+// validity of the parent payload: a block whose own payload is rejected still has its EMPTY variant.
+func (f *ForkChoiceStore) nodeValidity(root, executionHash common.Hash) string {
+	switch {
+	case f.cutOffByInvalidation(root), f.executionHashMarkedInvalid(executionHash):
+		return "invalid"
+	case f.IsRootOptimistic(root):
+		return "optimistic"
+	default:
+		return "valid"
+	}
 }
 
 func (f *ForkChoiceStore) Synced() bool {
