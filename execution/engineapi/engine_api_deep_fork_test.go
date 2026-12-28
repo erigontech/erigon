@@ -47,6 +47,8 @@ func TestNewPayloadOnForkBelowUnwindableBlock(t *testing.T) {
 		eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
 			Logger: testlog.Logger(t, log.LvlError), DataDir: t.TempDir(),
 			Genesis: genesis, CoinbaseKey: key, NoEmptyBlock1: true,
+			// Changesets for every block, the default without batched commitments, leave no block below the unwind limit.
+			EthConfigTweaker: func(cfg *ethconfig.Config) { cfg.Sync.AlwaysGenerateChangesets = false },
 		})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, eat.Close()) })
