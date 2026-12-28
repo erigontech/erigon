@@ -553,7 +553,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 
 func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
-	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	cfg, graph, anchorRoot, child, empty, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
@@ -574,7 +574,7 @@ func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture,
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
 	cfg.chainTipRejections.lastLog = time.Now()
-	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, envelope: envelope, key: testProposerKey(t)}
+	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, empty: empty, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
 	cfg.caplinConfig.DisabledCheckpointSync = true
 	return f, store, engine
@@ -617,6 +617,11 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 			f.graph.parentState.SetLatestBlockHeader(&header)
 			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
 			bid.Slot = test.blockSlot
+			child, childParentHash := f.full, bid.BlockHash
+			if test.blockSlot == 0 {
+				bid.BlockHash = common.Hash{}
+				child, childParentHash = f.empty, f.graph.parentState.GetLatestBlockHash()
+			}
 			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
 			require.NoError(t, f.graph.parentState.SetSlot(test.stateSlot))
 			f.graph.current = store.AnchorRoot()
@@ -625,13 +630,13 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 			require.Equal(t, test.stateSlot, anchor.Slot())
 			require.Equal(t, test.blockSlot, anchor.LatestBlockHeader().Slot)
 			require.Equal(t, test.blockSlot, anchor.GetLatestExecutionPayloadBid().Slot)
-			require.Equal(t, bid.BlockHash, f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash)
+			require.Equal(t, childParentHash, child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash)
 
 			recover := func(context.Context) error {
 				t.Error("the anchor has no envelope to recover")
 				return nil
 			}
-			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, f.full))
+			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, child))
 			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 
 			require.Zero(t, f.sentinel.calls)
