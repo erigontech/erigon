@@ -106,7 +106,7 @@ Useful when:
 
 ## Caplin (consensus layer) NAT
 
-If you are running Erigon with the embedded Caplin consensus layer, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
+If you are running Caplin, embedded in Erigon or as the standalone `caplin` command, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
 
 This flag sets the external address advertised in the **discv5 Ethereum Node Record (ENR)** and **libp2p multiaddrs**; the socket itself still binds to `--caplin.discovery.addr`. It accepts the same values as `--nat`:
 
