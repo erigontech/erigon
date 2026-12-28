@@ -17,6 +17,7 @@ func BenchmarkNestedFrameParallelColdPool(b *testing.B) {
 			envs := make([]*nestedFrameEnv, 10)
 			for i := range envs {
 				envs[i] = newNestedFrameEnv(b, 251, 3, vm.GAS, vm.GAS, vm.SSTORE)
+				envs[i].requireDepth(b, 251)
 			}
 			for b.Loop() {
 				if gc {
@@ -43,7 +44,7 @@ func BenchmarkNestedFrameFreshGoroutine(b *testing.B) {
 			e := newNestedFrameEnv(b, depth, 3, vm.GAS, vm.POP)
 			// The leaf gets about 200k gas after 63/64 of the gas went down each level.
 			e.cfg.GasLimit = uint64(200_000 * math.Pow(64.0/63.0, float64(depth)))
-			e.run(b)
+			e.requireDepth(b, depth)
 			var err error
 			stack := stackAfter(func() { err = e.call() })
 			if err != nil {
@@ -61,19 +62,24 @@ func BenchmarkNestedFrameFreshGoroutine(b *testing.B) {
 	}
 }
 
-// stackAfter runs f on a new goroutine and returns how much the goroutine stacks grew while it is parked after f.
+// stackAfter runs f on a new goroutine and returns how much the goroutine stacks grew while it is
+// parked after f. StackInuse counts all goroutines, so it takes the largest of three tries and
+// counts a shrink as no growth.
 func stackAfter(f func()) uint64 {
-	var ms goruntime.MemStats
-	goruntime.GC()
-	idle, ran, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	go func() { idle <- struct{}{}; <-release }()
-	<-idle
-	goruntime.ReadMemStats(&ms)
-	base := ms.StackInuse
-	go func() { f(); ran <- struct{}{}; <-release }()
-	<-ran
-	goruntime.ReadMemStats(&ms)
-	grown := ms.StackInuse - base
-	close(release)
-	return grown
+	var grown int64
+	for range 3 {
+		var ms goruntime.MemStats
+		goruntime.GC()
+		idle, ran, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		go func() { idle <- struct{}{}; <-release }()
+		<-idle
+		goruntime.ReadMemStats(&ms)
+		base := int64(ms.StackInuse)
+		go func() { f(); ran <- struct{}{}; <-release }()
+		<-ran
+		goruntime.ReadMemStats(&ms)
+		grown = max(grown, int64(ms.StackInuse)-base)
+		close(release)
+	}
+	return uint64(grown)
 }

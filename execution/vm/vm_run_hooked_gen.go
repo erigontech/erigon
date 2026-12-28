@@ -30,9 +30,9 @@ func (evm *EVM) runHooked(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 		pc   = uint64(0) // program counter
 		cost mdgas.MdGasCost
 		// copies used by tracer
-		pcCopy uint64 // needed for the deferred Tracer
+		pcCopy uint64 // the pc of a failed op, for traceFailedOp
 		oldGas mdgas.MdGas
-		logged bool   // deferred Tracer should ignore already logged steps
+		logged bool   // the opcode hook already logged this op
 		res    []byte // result of the opcode execution function
 		tracer = evm.config.Tracer
 	)

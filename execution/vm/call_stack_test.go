@@ -88,9 +88,10 @@ func TestPooledFramesHoldNoHandles(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, fs)
 	require.Empty(t, fs.frames)
-	f := fs.frames[:1][0]
-	require.True(t, f.caller.IsNil(), "caller handle kept")
-	require.True(t, f.addr.IsNil(), "callee handle kept")
+	for _, f := range fs.frames[:2] { // the outer call and the nested one
+		require.True(t, f.caller.IsNil(), "caller handle kept")
+		require.True(t, f.addr.IsNil(), "callee handle kept")
+	}
 }
 
 func TestCalleeStartsWithoutReturnData(t *testing.T) {

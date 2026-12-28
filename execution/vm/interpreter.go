@@ -594,24 +594,59 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	if len(contract.Code) == 0 {
 		return nil, gas, mdgas.MdGasUsage{}, nil
 	}
+	loop := evm.pickLoop()
 	evm.pushFrame(STOP, contract.caller, contract.addr, gas, 0, false, &contract, input, readOnly)
-	return evm.runFrames()
+	return evm.runFrames(loop)
 }
 
-// runFrames runs the top frame, and the frames its calls push, in one loop until the top frame ends.
-func (evm *EVM) runFrames() (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	if len(evm.callStack.frames) == 1 {
-		defer func() { evm.txOutput = nil }()
-	}
+// frameLoop says which loop runs frames: run if zero, else runHooked or runTraced with its arguments.
+type frameLoop uint8
+
+const (
+	loopHooked frameLoop = 1 << iota
+	loopTraced
+	loopDebug // runTraced's debug argument
+	loopTrace // runTraced's trace argument
+)
+
+// pickLoop returns the loop that the current tracer and debug settings need. It is picked before a
+// frame is pushed, so a panic here leaves no frame behind.
+func (evm *EVM) pickLoop() frameLoop {
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
 	// Contract proofs must consult their restricted jump table for every opcode.
 	// Both generated loops inline some instructions that proofs forbid.
 	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
-		return evm.runTraced(debug, trace)
+		loop := loopTraced
+		if debug {
+			loop |= loopDebug
+		}
+		if trace {
+			loop |= loopTrace
+		}
+		return loop
 	}
 	if debug {
+		return loopHooked
+	}
+	return 0
+}
+
+// runFrames runs the top frame, and the frames its calls push, in loop until the top frame ends.
+// A callee runs in the caller's loop only if it needs the same loop, so a hook that changes the
+// tracer while frames run gets a loop of its own for the next callee.
+func (evm *EVM) runFrames(loop frameLoop) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	if len(evm.callStack.frames) == 1 {
+		defer func() { evm.txOutput = nil }()
+	}
+	outer := evm.loop
+	evm.loop = loop
+	defer func() { evm.loop = outer }()
+	switch {
+	case loop&loopTraced != 0:
+		return evm.runTraced(loop&loopDebug != 0, loop&loopTrace != 0)
+	case loop == loopHooked:
 		return evm.runHooked(true, false)
 	}
 	return evm.run(false, false)
@@ -649,10 +684,10 @@ func (evm *EVM) runTraced(debug, trace bool) (ret []byte, gasRemaining mdgas.MdG
 		pc   = uint64(0) // program counter
 		cost mdgas.MdGasCost
 		// copies used by tracer
-		pcCopy  uint64 // needed for the deferred Tracer
+		pcCopy  uint64 // the pc of a failed op, for traceFailedOp
 		oldGas  mdgas.MdGas
 		callGas mdgas.MdGasCost
-		logged  bool   // deferred Tracer should ignore already logged steps
+		logged  bool   // the opcode hook already logged this op
 		res     []byte // result of the opcode execution function
 		tracer  = evm.config.Tracer
 	)
@@ -848,6 +883,7 @@ func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallCo
 	// The callee's operand stack is released before the caller takes the result, so hooks that run
 	// code meanwhile build on the caller's stack.
 	evm.popFrame(ctx)
+	evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
 	parent := frames[len(frames)-2].child
 	if f.typ == CREATE || f.typ == CREATE2 {
 		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
@@ -859,9 +895,19 @@ func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallCo
 
 // endRoot ends the frame runFrames started, after its code stopped with ret and err.
 func (evm *EVM) endRoot(ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	ret, gasRemaining, gasUsed, err := evm.endFrame(&evm.callStack.frames[len(evm.callStack.frames)-1], ctx, ret, err)
+	f := evm.callStack.frames[len(evm.callStack.frames)-1]
+	ret, gasRemaining, gasUsed, err := evm.endFrame(&f, ctx, ret, err)
 	evm.popFrame(ctx)
+	evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
 	return ret, gasRemaining, gasUsed, err
+}
+
+// traceFrameExit reports the end of frame f after it was popped, so the exit hook runs with the
+// caller's depth and read-only flag.
+func (evm *EVM) traceFrameExit(f *callFrame, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, ret []byte, err error) {
+	if f.gasTracing {
+		evm.captureEnd(evm.depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
+	}
 }
 
 // endFrame ends the call or create of frame f, whose code in ctx stopped with ret and err: the code
@@ -891,9 +937,6 @@ func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) 
 	}
 	evm.intraBlockState.PopSnapshot(f.snapshot)
 	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
-	if f.gasTracing {
-		evm.captureEnd(depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
-	}
 	return ret, gasRemaining, gasUsed, err
 }
 
@@ -910,20 +953,22 @@ func (evm *EVM) popFrame(ctx *CallContext) {
 	evm.depth--
 }
 
-// unwindCallFrames releases the frames a loop left open when it panicked and pops their snapshots,
-// as the deferred end of a recursive call does. A snapshot that endFrame already popped is no
-// longer on top, so popping it again does nothing.
+// unwindCallFrames releases the frames a loop left open when it panicked, pops their snapshots and
+// reports their exits, as the deferred end of a recursive call does. A frame pops its snapshot only
+// as the last step before it leaves the stack, so each snapshot here is still open.
 func (evm *EVM) unwindCallFrames(base int) {
 	for n := len(evm.callStack.frames) - 1; n >= base; n-- {
-		f := &evm.callStack.frames[n]
+		f := evm.callStack.frames[n]
 		if f.typ != STOP {
 			evm.intraBlockState.PopSnapshot(f.snapshot)
 		}
 		evm.popFrame(f.child)
+		evm.traceFrameExit(&f, f.gas, mdgas.MdGasUsage{}, nil, nil)
 	}
 }
 
-// traceFailedOp reports the op that ended a frame with err, unless the opcode hook already logged it.
+// traceFailedOp reports the op that ended a frame with err: to the opcode hook if it did not log the
+// op yet, else to the fault hook.
 func (evm *EVM) traceFailedOp(tracer *tracing.Hooks, logged bool, pc uint64, op OpCode, oldGas mdgas.MdGas, cost mdgas.MdGasCost, ctx *CallContext, err error) {
 	switch {
 	case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):

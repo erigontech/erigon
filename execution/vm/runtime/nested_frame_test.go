@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	goruntime "runtime"
 	"testing"
@@ -83,17 +84,22 @@ func (e *nestedFrameEnv) call() error {
 	return err
 }
 
-func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
-	e := newNestedFrameEnv(t, 250, 3, vm.GAS, vm.GAS, vm.SSTORE)
+// requireDepth fails unless the chain of e reaches the leaf, at depth+1.
+func (e *nestedFrameEnv) requireDepth(tb testing.TB, depth uint16) {
 	deepest := 0
-	e.cfg.EVMConfig.Tracer = &tracing.Hooks{OnEnter: func(depth int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
-		deepest = max(deepest, depth)
+	e.cfg.EVMConfig.Tracer = &tracing.Hooks{OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+		deepest = max(deepest, d)
 	}}
 	e.env = NewEnv(e.cfg)
-	e.run(t)
-	require.Equal(t, 251, deepest, "the chain reaches the leaf")
+	e.run(tb)
+	require.Equal(tb, int(depth)+1, deepest, "the chain reaches the leaf")
 	e.cfg.EVMConfig.Tracer = nil
 	e.env = NewEnv(e.cfg)
+}
+
+func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
+	e := newNestedFrameEnv(t, 250, 3, vm.GAS, vm.GAS, vm.SSTORE)
+	e.requireDepth(t, 250)
 
 	goruntime.GC()
 	goruntime.GC()
@@ -102,6 +108,22 @@ func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
 	e.run(t)
 	goruntime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "a frame holding a few stack items must not cost a whole 32 KB operand stack")
+}
+
+func TestDeepCallChainKeepsGoStackFlat(t *testing.T) {
+	const depth = 500
+	e := newNestedFrameEnv(t, depth, 3, vm.GAS, vm.POP)
+	e.cfg.GasLimit = uint64(200_000 * math.Pow(64.0/63.0, depth))
+	goFrames := 0
+	e.cfg.EVMConfig.Tracer = &tracing.Hooks{OnEnter: func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+		if d == depth {
+			goFrames = goruntime.Callers(0, make([]uintptr, 10_000))
+		}
+	}}
+	e.env = NewEnv(e.cfg)
+	e.run(t)
+	require.Positive(t, goFrames, "the chain reaches the depth")
+	require.Less(t, goFrames, 100, "Go frames under a call at depth %d", depth)
 }
 
 // holdAndCallCode holds held+1 copies of its depth word, calls next with depth-1
@@ -233,19 +255,18 @@ func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 				require.NoError(t, cfg.State.SetCode(addr(i), p.Bytes(), tracing.CodeChangeUnspecified))
 			}
 			env := NewEnv(cfg)
-			call := func() (rec any) {
-				defer func() { rec = recover() }()
-				_, _, _, err := env.Call(cfg.Origin, addr(0), nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
-				require.NoError(t, err)
-				return nil
+			var err error
+			call := func() {
+				_, _, _, err = env.Call(cfg.Origin, addr(0), nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
 			}
 			snapshot := cfg.State.PushSnapshot()
 			cfg.State.PopSnapshot(snapshot)
-			require.Equal(t, "boom", call(), "the hook's panic reaches the caller")
+			require.PanicsWithValue(t, "boom", call, "the hook's panic reaches the caller")
 			require.Equal(t, snapshot, cfg.State.PushSnapshot(), "the unwound frames popped their snapshots")
 			cfg.State.PopSnapshot(snapshot)
 			depths = nil
-			require.Nil(t, call(), "the EVM runs after a recovered panic")
+			require.NotPanics(t, call, "the EVM runs after a recovered panic")
+			require.NoError(t, err)
 			if tc.create {
 				require.Equal(t, []int{0, 1, 2}, depths)
 			} else {
@@ -299,7 +320,7 @@ func TestPanicInExitHookTracesNoFault(t *testing.T) {
 		require.NoError(t, cfg.State.CreateAccount(addr, true))
 		require.NoError(t, cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified))
 	}
-	require.Panics(t, func() {
+	require.PanicsWithValue(t, "boom", func() {
 		_, _, _, _ = NewEnv(cfg).Call(cfg.Origin, caller, nil, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
 	})
 	require.Empty(t, faults)

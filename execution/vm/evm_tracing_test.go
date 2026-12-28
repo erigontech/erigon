@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"math/big"
 	"slices"
 	"strconv"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -684,15 +686,17 @@ func TestGasChangeV2FailedStaticCallRefundsNoAccount(t *testing.T) {
 	reverter := common.HexToAddress("0x1001")
 	code := []byte{
 		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP),
-		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP), byte(STOP),
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL),
+		byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN), // return the STATICCALL result
 	}
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetBalance(caller, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(reverter), []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
-	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
 	require.NoError(t, err)
+	require.Equal(t, make([]byte, 32), ret, "the STATICCALL failed")
 	balance, err := ts.GetBalance(empty)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), balance.Uint64(), "the CALL created the account")
@@ -942,4 +946,115 @@ func TestOpcodeHookGetsNoErrorAcrossFrames(t *testing.T) {
 	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.Positive(t, ops)
+}
+
+func newHookTestEVM(t *testing.T, hooks *tracing.Hooks, codes map[uint16][]byte) (*EVM, *state.TransactionState) {
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	for addr, code := range codes {
+		require.NoError(t, ts.SetCode(accounts.InternAddress(common.BigToAddress(new(big.Int).SetUint64(uint64(addr)))), code, tracing.CodeChangeUnspecified))
+	}
+	return NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks}), ts
+}
+
+func callHookTestEVM(evm *EVM) error {
+	_, _, _, err := evm.Call(accounts.ZeroAddress, accounts.InternAddress(common.HexToAddress("0x1000")), nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	return err
+}
+
+func TestCallFromOpcodeHookRunsBesideTheCallee(t *testing.T) {
+	callee := accounts.InternAddress(common.HexToAddress("0x1001"))
+	var evm *EVM
+	var hookErr error
+	called := false
+	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+		if depth == 2 && OpCode(op) == SSTORE && !called {
+			called = true
+			_, _, _, hookErr = evm.StaticCall(callee, accounts.InternAddress(common.HexToAddress("0x1002")), nil, mdgas.MdGas{Execution: 10_000})
+		}
+	}}
+	evm, ts := newHookTestEVM(t, hooks, map[uint16][]byte{
+		0x1000: append(callerOf(0x01), byte(POP)),
+		0x1001: {byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, // slot 0 = 1
+		0x1002: {byte(PUSH0), byte(POP)},
+	})
+	require.NoError(t, callHookTestEVM(evm))
+	require.True(t, called)
+	require.NoError(t, hookErr)
+	v, err := ts.GetState(callee, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64(), "the callee's SSTORE ran after the hook's call")
+}
+
+func TestPanicReportsExitsOfOpenCalls(t *testing.T) {
+	var exits []int
+	hooks := &tracing.Hooks{
+		OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if depth == 2 {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) { exits = append(exits, d) },
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.Equal(t, []int{1, 0}, exits)
+}
+
+func TestExitHookRunsAtTheCallerDepth(t *testing.T) {
+	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP)}
+	var evm *EVM
+	var depths []int
+	var readOnly []bool
+	hooks := &tracing.Hooks{OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+		depths, readOnly = append(depths, evm.depth), append(readOnly, evm.readOnly)
+	}}
+	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: staticCall, 0x1001: {byte(PUSH0), byte(POP)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, []int{1, 0}, depths)
+	require.Equal(t, []bool{false, false}, readOnly)
+}
+
+func TestOpcodeHookInstalledOnEnterTracesTheCallee(t *testing.T) {
+	calleeOps := 0
+	hooks := &tracing.Hooks{}
+	hooks.OnEnter = func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+		if d == 1 {
+			hooks.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+				if depth == 2 {
+					calleeOps++
+				}
+			}
+		}
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, 3, calleeOps, "PUSH0, POP and the STOP past the end")
+}
+
+func TestExitHookSnapshotSurvivesItsPanic(t *testing.T) {
+	var ts *state.TransactionState
+	hookSnapshot := -1
+	hooks := &tracing.Hooks{OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+		if d == 1 {
+			hookSnapshot = ts.PushSnapshot()
+			panic("boom")
+		}
+	}}
+	var evm *EVM
+	evm, ts = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.NotPanics(t, func() { ts.RevertToSnapshot(hookSnapshot, nil) })
+}
+
+func TestPanicPickingTheLoopLeavesNoFrame(t *testing.T) {
+	traceInstructions := dbg.TraceInstructions
+	dbg.TraceInstructions = true
+	t.Cleanup(func() { dbg.TraceInstructions = traceInstructions })
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = []byte{byte(PUSH0), byte(POP)}
+	require.Panics(t, func() { _, _, _, _ = evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, true) })
+	require.Zero(t, evm.depth)
+	require.False(t, evm.readOnly)
 }

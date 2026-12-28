@@ -193,6 +193,10 @@ type EVM struct {
 
 	spareFrame *CallContext // a finished nested frame's context, see putCallContext
 	callStack  *callStack   // active call frames and their operand stacks, from callStackPool
+	// loopCall is set by a call or create opcode right before it calls the EVM. Only such a call
+	// leaves its callee to the running loop; a call from a hook runs the callee in a loop of its own.
+	loopCall bool
+	loop     frameLoop // the loop that runs the frames, see runFrames
 	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
 	// the same code skips the shared cache. At most maxJumpDests entries, emptied when the block changes.
 	jumpDests map[accounts.CodeHash]bitvec
@@ -398,6 +402,8 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 
 // call is Call for opCall, which passes its frame's memo of the last callee.
 func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -525,11 +531,12 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// The contract is a scoped environment for this execution context only.
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
+		loop := evm.pickLoop()
 		evm.pushFrame(CALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		if depth > 0 {
+		if loopCall && loop == evm.loop {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
-		return evm.runFrames()
+		return evm.runFrames(loop)
 	}
 	if err == nil && depth == 0 {
 		err = evm.commitPendingDelegations()
@@ -551,6 +558,8 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -618,11 +627,12 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
+		loop := evm.pickLoop()
 		evm.pushFrame(CALLCODE, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		if depth > 0 {
+		if loopCall && loop == evm.loop {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
-		return evm.runFrames()
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -636,6 +646,8 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -694,11 +706,12 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	case code.Len() > 0:
 		contract := Contract{caller: callerAddress, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
+		loop := evm.pickLoop()
 		evm.pushFrame(DELEGATECALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
-		if depth > 0 {
+		if loopCall && loop == evm.loop {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
-		return evm.runFrames()
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -711,6 +724,8 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -783,11 +798,12 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
 		entered = true
+		loop := evm.pickLoop()
 		evm.pushFrame(STATICCALL, caller, addr, gas, snapshot, gasTracing, &contract, input, true)
-		if depth > 0 {
+		if loopCall && loop == evm.loop {
 			return nil, gasRemaining, gasUsed, errEnterFrame
 		}
-		return evm.runFrames()
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -795,7 +811,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	return ret, gasRemaining, gasUsed, err
 }
 
-// callFrame is a call or create whose code the loop runs. The frame below it is its caller.
+// callFrame is code the loop runs: a call, a create or a Run. The frame below it is its caller.
 type callFrame struct {
 	typ             OpCode // STOP for the frame Run pushes: code without a call around it
 	caller          accounts.Address
@@ -811,7 +827,7 @@ type callFrame struct {
 	chargeNewAccount bool
 }
 
-// pushFrame records a call or create whose code the loop runs, builds the context for that code and enters it.
+// pushFrame enters the code of contract in a new frame.
 func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
 	child := evm.getCallContext(contract, input, gas)
 	_, child.slots.on = evm.intraBlockState.ReadStamp()
@@ -922,6 +938,8 @@ func (evm *EVM) createPrepared(caller accounts.Address, codeAndHash *codeAndHash
 }
 
 func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *codeAndHash, gas mdgas.MdGas, value uint256.Int, address accounts.Address, typ OpCode, incrementNonce bool, bailout bool, preparation *createPreparation) (ret []byte, createAddress accounts.Address, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	gasRemaining = gas
 	// With EIP-3860, nested creations select the replacement when calculating
 	// the initcode charge, before gas is forwarded to the constructor.
@@ -1027,11 +1045,12 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		return ret, address, gasRemaining, gasUsed, err
 	}
 	entered = true
+	loop := evm.pickLoop()
 	evm.pushFrame(typ, caller, address, gas, snapshot, gasTracing, &contract, nil, false)
-	if depth > 0 {
+	if loopCall && loop == evm.loop {
 		return nil, address, gasRemaining, gasUsed, errEnterFrame
 	}
-	ret, gasRemaining, gasUsed, err = evm.runFrames()
+	ret, gasRemaining, gasUsed, err = evm.runFrames(loop)
 	return ret, address, gasRemaining, gasUsed, err
 }
 
