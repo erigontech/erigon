@@ -17,6 +17,7 @@
 package cltypes
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -171,4 +172,9 @@ func TestEth1BlockJSONRejectsGloasWithdrawalsOverLimit(t *testing.T) {
 
 	decoded := NewEth1Block(clparams.GloasVersion, &cfg)
 	require.Error(t, decoded.UnmarshalJSON(encoded))
+}
+
+func TestUnmarshalJSONWithoutBeaconConfig(t *testing.T) {
+	require.ErrorContains(t, json.Unmarshal([]byte(`{}`), &Eth1Block{}), "execution payload is not part of this fork")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{}`), &ExecutionRequests{}), "execution requests are not part of this fork")
 }

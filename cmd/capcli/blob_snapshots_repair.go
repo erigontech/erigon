@@ -125,10 +125,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
 	fill := &BlobArchiveStoreFill{Endpoints: r.Endpoints}
 	blocks := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
 	count := freezeblocks.BlobCountFromBlocks(ctx, sn, blocks)
@@ -145,10 +141,10 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 			}
 			defer closeStore()
 			fill.FromSlot, fill.ToSlot = start, end-1
-			if err := fill.fill(ctx, db, blocks, store, 0); err != nil {
+			if err := fill.fill(ctx, db, blocks, store, nil); err != nil {
 				return err
 			}
-			if err := dumpBlobSegment(ctx, db, store, start, salt, staging, count); err != nil {
+			if err := dumpBlobSegment(ctx, db, store, start, 0, staging, count); err != nil {
 				return err
 			}
 			for _, file := range []string{name, snaptype.BlobSidecars.IdxFileNames(start, end)[0]} {

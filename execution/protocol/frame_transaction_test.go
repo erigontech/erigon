@@ -17,10 +17,13 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/ecdsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -29,7 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/leansphincs"
-	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -133,7 +136,8 @@ func TestDefaultPayerVerification(t *testing.T) {
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			if tc.claimFor != (common.Address{}) {
-				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tc.claimFor[:]), Message: ctx.SigningHash()})
+				claimKey, claimMsg := common.BytesToHash(tc.claimFor[:]), ctx.SigningHash()
+				ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]))
 			}
 			_, _, err := evm.ExecuteTransactionFrame()
 			if tc.accept {
@@ -153,7 +157,7 @@ func TestDefaultPayerVerification(t *testing.T) {
 }
 
 func setDelegateInput(wallet common.Address) []byte {
-	return append([]byte{0xca, 0x5e, 0xb5, 0xe1}, wallet[:]...)
+	return append([]byte{0}, wallet[:]...)
 }
 
 func TestDefaultSetDelegate(t *testing.T) {
@@ -178,9 +182,10 @@ func TestDefaultSetDelegate(t *testing.T) {
 		{name: "new sender", newAccount: true, data: setDelegate, budget: emptySenderBudget},
 		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: emptySenderBudget},
 		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: revertBudget, wantErr: vm.ErrExecutionReverted},
-		{name: "selector without address", data: setDelegate[:4], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "selector without address", data: setDelegate[:1], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "default account delegate", data: setDelegateInput(types.FrameDefaultAccount), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{
 			name: "insufficient execution gas", data: setDelegate,
 			budget:  mdgas.MdGas{Execution: fundedSenderBudget.Execution - 1, State: fundedSenderBudget.State},
@@ -219,7 +224,8 @@ func TestDefaultSetDelegate(t *testing.T) {
 			if tc.wrongHash {
 				message[0] ^= 1
 			}
-			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: tx.SenderAddress.Hash(), Message: message})
+			claimKey := tx.SenderAddress.Hash()
+			ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], message[:]))
 			out, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Empty(t, out)
@@ -242,12 +248,308 @@ func TestDefaultSetDelegate(t *testing.T) {
 	}
 }
 
+func setKeyedAccount(t testing.TB, ts *state.TransactionState, account accounts.Address, verifier common.Address, key []byte) {
+	t.Helper()
+	require.NoError(t, ts.SetCode(account, types.FrameKeyedAccountCode, tracing.CodeChangeUnspecified))
+	for i, word := range types.EncodeFrameAccountKey(verifier, key) {
+		require.NoError(t, ts.SetState(account, types.FrameKeySlot(i), word))
+	}
+}
+
+func TestKeyedAccountSetDelegate(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	sender := accounts.InternAddress(tx.SenderAddress)
+	verifier, key := common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32)
+	wallet := common.HexToAddress("0x2222")
+	setKeyedAccount(t, ts, sender, verifier, key)
+	const entryGas = 100
+	execution := entryGas + 2*params.ColdStorageAccessCostEIP8038 + params.AccountWriteCostEIP8038
+	tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: setDelegateInput(wallet), Limits: mdgas.MdGas{Execution: execution}}}
+	ts.AddAddressToAccessList(sender)
+	ctx := ts.NewFrameContext(tx, uint256.Int{})
+	evm.FrameContext = ctx
+	ctx.SenderApproved = true
+	hash := ctx.SigningHash()
+	ctx.RecordClaim(types.NewFrameClaim(verifier, key, hash[:]))
+	_, left, err := evm.ExecuteTransactionFrame()
+	require.NoError(t, err, "replacing the indicator of a keyed account charges no state gas")
+	require.Zero(t, left)
+	code, err := ts.GetCode(sender)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(accounts.InternAddress(wallet)), code)
+}
+
+func TestFrameAtKeyedAccountLoadsNothingFromDefaultAccount(t *testing.T) {
+	keyed, caller := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
+	defaultAccount := accounts.InternAddress(types.FrameDefaultAccount)
+	for _, tc := range []struct {
+		name       string
+		mode       uint8
+		target     common.Address
+		gas        uint64
+		wantLoaded bool
+	}{
+		{name: "DEFAULT frame", mode: types.FrameDefault, target: keyed, gas: params.ColdAccountAccessCostEIP8038},
+		{name: "SENDER frame", mode: types.FrameSender, target: keyed, gas: params.ColdAccountAccessCostEIP8038},
+		{name: "call from a contract", mode: types.FrameSender, target: caller, gas: 50_000, wantLoaded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			setKeyedAccount(t, ts, accounts.InternAddress(keyed), common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(caller), program.New().Call(nil, keyed, 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{{Mode: tc.mode, Target: &tc.target, Limits: mdgas.MdGas{Execution: tc.gas}}}
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			_, _, err := evm.ExecuteTransactionFrame()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantLoaded, ts.AddressInAccessList(defaultAccount))
+			reads := ts.Reads()
+			_, codeRead := reads.GetCode(defaultAccount)
+			require.Equal(t, tc.wantLoaded, codeRead)
+		})
+	}
+}
+
+func TestCallOutsideFrameLoadsDelegateOfKeyedAccount(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	keyed := accounts.InternAddress(common.HexToAddress("0x2000"))
+	setKeyedAccount(t, ts, keyed, common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32))
+	_, _, _, err := evm.Call(accounts.InternAddress(tx.SenderAddress), keyed, nil, mdgas.MdGas{Execution: 50_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	reads := ts.Reads()
+	_, codeRead := reads.GetCode(accounts.InternAddress(types.FrameDefaultAccount))
+	require.True(t, codeRead)
+}
+
+func TestKeyedAccountVerification(t *testing.T) {
+	const entryGas = 100
+	coldSload := params.ColdStorageAccessCostEIP8038
+	contractVerifier := common.HexToAddress("0x9999")
+	key := func(n int) []byte { return bytes.Repeat([]byte{7}, n) }
+	for _, tc := range []struct {
+		name       string
+		verifier   common.Address
+		stored     []byte // key in the account's storage
+		claimed    []byte // key of the recorded claim; nil records a secp256k1 claim for the address
+		wide       bool   // the claim's msg is the 40-byte signature hash
+		code       []byte
+		gas        uint64
+		wantErr    error
+		wantSloads uint64
+	}{
+		{name: "32-byte key", verifier: types.FrameSecp256k1Verifier, stored: key(32), claimed: key(32), wantSloads: 2},
+		{name: "leanSPHINCS key and wide hash", verifier: types.FrameLeanSphincsVerifier, stored: key(40), claimed: key(40), wide: true, wantSloads: 2},
+		{name: "43-byte key fits two words", verifier: contractVerifier, stored: key(43), claimed: key(43), wantSloads: 2},
+		{name: "44-byte key needs three words", verifier: contractVerifier, stored: key(44), claimed: key(44), wantSloads: 3},
+		{name: "64-byte key", verifier: contractVerifier, stored: key(64), claimed: key(64), wantSloads: 3},
+		{name: "claim for another key", verifier: contractVerifier, stored: key(32), claimed: key(33), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "ECDSA key is off", verifier: contractVerifier, stored: key(32), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "stored key too short", verifier: contractVerifier, stored: key(31), claimed: key(31), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "stored key too long", verifier: contractVerifier, stored: key(65), claimed: key(65), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "no stored key", verifier: common.Address{}, wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "gas below the key reads", verifier: contractVerifier, stored: key(44), claimed: key(44), gas: entryGas + 3*coldSload - 1, wantErr: vm.ErrOutOfGas},
+		{
+			name: "EIP-7702 delegation to the default account", verifier: contractVerifier, stored: key(32), claimed: key(32),
+			code: types.AddressToDelegation(accounts.InternAddress(types.FrameDefaultAccount)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			setKeyedAccount(t, ts, sender, tc.verifier, tc.stored)
+			if tc.code != nil {
+				require.NoError(t, ts.SetCode(sender, tc.code, tracing.CodeChangeUnspecified))
+			}
+			gas := tc.gas
+			if gas == 0 {
+				gas = 50_000
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: gas}}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			wide := ctx.WideSigningHash()
+			msg := wide[:32]
+			if tc.wide {
+				msg = wide[:]
+			}
+			if tc.claimed != nil {
+				ctx.RecordClaim(types.NewFrameClaim(tc.verifier, tc.claimed, msg))
+			} else {
+				address := tx.SenderAddress.Hash()
+				ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, address[:], msg))
+			}
+			_, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.wantErr)
+			// An EIP-7702 delegation runs the empty code at the default account, which does not call APPROVE.
+			require.Equal(t, tc.wantErr == nil && tc.code == nil, ctx.SenderApproved)
+			if errors.Is(tc.wantErr, vm.ErrOutOfGas) {
+				require.Zero(t, left)
+			} else if tc.code == nil {
+				require.Equal(t, gas-entryGas-tc.wantSloads*coldSload, left)
+			}
+		})
+	}
+}
+
+func setKeyInput(verifier common.Address, key []byte) []byte {
+	return append(append([]byte{1}, verifier[:]...), key...)
+}
+
+func TestDefaultSetKey(t *testing.T) {
+	const entryGas = 100
+	const indicatorGas = 9000
+	coldSload := params.ColdStorageAccessCostEIP8038
+	warmRead := params.WarmStorageReadCostEIP2929
+	slotWrite := params.StorageWriteCostEIP8038
+	newVerifier := types.FrameLeanSphincsVerifier
+	oldVerifier := common.HexToAddress("0x9999")
+	key := func(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
+	oldKey, newKey := key(5, 32), key(7, 40)
+
+	for _, tc := range []struct {
+		name          string
+		keyed         bool   // the sender is a keyed account under oldVerifier and oldKey
+		empty         bool   // the sender has no balance, nonce or code
+		data          []byte // nil means set-key to newVerifier and newKey
+		newKey        []byte
+		noCurrentKey  bool // no claim for the current key
+		noNewKey      bool // no claim for the new key
+		budget        mdgas.MdGas
+		wantErr       error
+		wantCause     string
+		wantExecution uint64 // execution gas the frame spends
+		wantState     uint64
+	}{
+		{
+			name:          "account without code becomes keyed",
+			wantExecution: entryGas + indicatorGas + 2*(coldSload+slotWrite),
+			wantState:     params.StateGasAuthBase + 2*params.StateGasPerStorageSet,
+		},
+		{
+			name: "empty account becomes keyed", empty: true,
+			wantExecution: entryGas + indicatorGas + 2*(coldSload+slotWrite),
+			wantState:     params.StateGasNewAccount + params.StateGasAuthBase + 2*params.StateGasPerStorageSet,
+		},
+		// The old key is written in this transaction, so replacing a word is a
+		// dirty SSTORE: it pays the warm access only.
+		{
+			name: "keyed account replaces its key", keyed: true,
+			wantExecution: entryGas + 2*coldSload + 2*warmRead,
+		},
+		{
+			name: "longer key takes a third word", keyed: true, newKey: key(7, 44),
+			wantExecution: entryGas + 2*coldSload + 2*warmRead + coldSload + slotWrite,
+			wantState:     params.StateGasPerStorageSet,
+		},
+		{name: "new key is not proven", noNewKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "current key is not proven", noCurrentKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "current stored key is not proven", keyed: true, noCurrentKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas + 2*coldSload},
+		{name: "key of 31 bytes", data: setKeyInput(newVerifier, key(7, 31)), wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "key of 65 bytes", data: setKeyInput(newVerifier, key(7, 65)), wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{
+			name:    "execution gas below the second key word",
+			budget:  mdgas.MdGas{Execution: entryGas + indicatorGas + 2*(coldSload+slotWrite) - 1, State: 1_000_000},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name:    "state gas below the second key word",
+			budget:  mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet - 1},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "execution gas at the SSTORE sentry", keyed: true,
+			budget:  mdgas.MdGas{Execution: entryGas + 2*coldSload + params.SstoreSentryGasEIP2200, State: 1_000_000},
+			wantErr: vm.ErrOutOfGas, wantCause: "reentrancy sentry",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			if tc.keyed {
+				setKeyedAccount(t, ts, sender, oldVerifier, oldKey)
+			}
+			if tc.empty {
+				require.NoError(t, ts.SetBalance(sender, uint256.Int{}, tracing.BalanceChangeUnspecified))
+			}
+			wantKey := newKey
+			if tc.newKey != nil {
+				wantKey = tc.newKey
+			}
+			data := tc.data
+			if data == nil {
+				data = setKeyInput(newVerifier, wantKey)
+			}
+			budget := tc.budget
+			if budget == (mdgas.MdGas{}) {
+				budget = mdgas.MdGas{Execution: 100_000, State: 1_000_000}
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: data, Limits: budget}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			hash := ctx.SigningHash()
+			if !tc.noCurrentKey {
+				if tc.keyed {
+					ctx.RecordClaim(types.NewFrameClaim(oldVerifier, oldKey, hash[:]))
+				} else {
+					address := tx.SenderAddress.Hash()
+					ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, address[:], hash[:]))
+				}
+			}
+			if !tc.noNewKey {
+				ctx.RecordClaim(types.NewFrameClaim(newVerifier, wantKey, hash[:]))
+			}
+			snapshot := ts.PushSnapshot()
+			out, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantCause != "" {
+				require.ErrorContains(t, err, tc.wantCause)
+			}
+			require.Empty(t, out)
+			if tc.wantErr != nil {
+				ts.RevertToSnapshot(snapshot, err)
+			}
+			ts.PopSnapshot(snapshot)
+			if errors.Is(tc.wantErr, vm.ErrOutOfGas) {
+				require.Zero(t, left)
+			} else {
+				require.Equal(t, budget.Execution-tc.wantExecution, left)
+				require.Equal(t, budget.State-tc.wantState, ctx.StateGasLeft())
+			}
+			code, err := ts.GetCode(sender)
+			require.NoError(t, err)
+			wantVerifier, wantStored := newVerifier, wantKey
+			if tc.wantErr != nil {
+				wantVerifier, wantStored = oldVerifier, oldKey
+				if !tc.keyed {
+					require.Empty(t, code)
+					return
+				}
+			}
+			require.Equal(t, types.FrameKeyedAccountCode, code)
+			for i, want := range types.EncodeFrameAccountKey(wantVerifier, wantStored) {
+				got, err := ts.GetState(sender, types.FrameKeySlot(i))
+				require.NoError(t, err)
+				require.Equal(t, want, got, "key word %d", i)
+			}
+		})
+	}
+}
+
 func TestDefaultSetDelegateDispatch(t *testing.T) {
 	wallet := common.HexToAddress("0x2222")
 	other := common.HexToAddress("0x4444")
 	setDelegate := setDelegateInput(wallet)
 	anotherSelector := setDelegateInput(wallet)
-	anotherSelector[3]++
+	anotherSelector[0] = 3
 	budget := mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase}
 	for _, tc := range []struct {
 		name       string
@@ -273,7 +575,8 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			for _, account := range []common.Address{tx.SenderAddress, other} {
-				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: account.Hash(), Message: ctx.SigningHash()})
+				claimKey, claimMsg := account.Hash(), ctx.SigningHash()
+				ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]))
 			}
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.NoError(t, err, "the frame runs the target's code, or empty code")
@@ -343,22 +646,33 @@ func TestContractProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			proof := (types.FrameClaim{Verifier: verifier, Key: key, Message: tc.message}).ProofFrame([]byte{0xaa}, 15_000)
+			proof := types.NewFrameClaim(verifier, key[:], tc.message[:]).ProofFrame([]byte{0xaa}, 15_000)
 			tx.Frames = []types.Frame{proof, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 12_000}}}
 			wantMessage := tc.message
 			if wantMessage == (common.Hash{}) {
 				wantMessage = tx.SigningHash(nil)
 			}
-			// The verifier accepts only this claim and witness. Its return bytes do not affect validity.
-			verifierCode := program.New().Op(vm.GAS, vm.POP, vm.CALLDATASIZE).AssertEq(65).
-				Push0().Op(vm.CALLDATALOAD).Push(key).Op(vm.EQ).AssertEq(1).
-				Push(32).Op(vm.CALLDATALOAD).Push(wantMessage).Op(vm.EQ).AssertEq(1).
-				Push(64).Op(vm.CALLDATALOAD).Push(248).Op(vm.SHR).AssertEq(0xaa).
+			// The verifier receives the resolved claim and the proof: 32, 32, key, msg, 0xaa.
+			// It accepts only this input. Its return bytes do not affect validity.
+			verifierCode := program.New().Op(vm.GAS, vm.POP, vm.CALLDATASIZE).AssertEq(67).
+				Push0().Op(vm.CALLDATALOAD).Push(240).Op(vm.SHR).AssertEq(0x2020).
+				Push(2).Op(vm.CALLDATALOAD).Push(key).Op(vm.EQ).AssertEq(1).
+				Push(34).Op(vm.CALLDATALOAD).Push(wantMessage).Op(vm.EQ).AssertEq(1).
+				Push(66).Op(vm.CALLDATALOAD).Push(248).Op(vm.SHR).AssertEq(0xaa).
 				StaticCall(uint256.NewInt(500), common.HexToAddress("0x04"), 0, 0, 0, 0).AssertEq(1).Return(0, 32).Bytes()
 			state := evm.TransactionState()
 			require.NoError(t, state.SetCode(accounts.InternAddress(verifier), verifierCode, tracing.CodeChangeUnspecified))
-			authorize := program.New().Push(wantMessage).Push(key).Push(verifier).Op(vm.HASCLAIM).AssertEq(1).
-				Push0().Push(key).Push(verifier).Op(vm.HASCLAIM).AssertEq(0).
+			// Code can query the claim by its resolved message. A zero message
+			// queries the signing hash, so it matches only that claim.
+			wantZero := uint64(0)
+			if tc.message == (common.Hash{}) {
+				wantZero = 1
+			}
+			resolved, zero, other := wantMessage, common.Hash{}, common.HexToHash("0x99")
+			authorize := program.New().
+				Mstore(types.EncodeFrameClaim(key[:], resolved[:]), 0).Push(types.FrameClaim32Size).Push0().Push(verifier).Op(vm.HASCLAIM).AssertEq(1).
+				Mstore(types.EncodeFrameClaim(key[:], zero[:]), 0).Push(types.FrameClaim32Size).Push0().Push(verifier).Op(vm.HASCLAIM).AssertEq(wantZero).
+				Mstore(types.EncodeFrameClaim(key[:], other[:]), 0).Push(types.FrameClaim32Size).Push0().Push(verifier).Op(vm.HASCLAIM).AssertEq(0).
 				Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
 			require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 			validation, err := ValidateFrameTransaction(evm, tx)
@@ -376,56 +690,85 @@ func TestContractProof(t *testing.T) {
 	}
 }
 
-func TestLeanSphincsProof(t *testing.T) {
-	input, err := os.ReadFile("../../common/crypto/leansphincs/testdata/top-leaf.bin")
+func TestMixedSignatureProofs(t *testing.T) {
+	// The EIP's mixed-signature vector proves a secp256k1 claim over the 32-byte signature
+	// hash and a 160-bit leanSPHINCS claim over the 40-byte one, then lets the sender's
+	// code approve if both claims hold.
+	data, err := os.ReadFile("../types/testdata/frame-mixed-signatures.json")
 	require.NoError(t, err)
-	require.Len(t, input, leansphincs.MessageSize+leansphincs.PublicKeySize+leansphincs.SignatureSize)
-	message, witness := input[:leansphincs.MessageSize], input[leansphincs.MessageSize:]
-	claim := types.FrameClaim{
-		Verifier: types.FrameLeanSphincsVerifier,
-		Key:      crypto.Keccak256Hash(witness[:leansphincs.PublicKeySize]),
-		Message:  common.Hash(message[:length.Hash]),
+	var vector struct {
+		RawTransaction hexutil.Bytes
+		ResolvedClaims []hexutil.Bytes
 	}
-	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
-	authorize := program.New().Push(claim.Message).Push(claim.Key).Push(claim.Verifier).Op(vm.HASCLAIM).AssertEq(1).
-		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
-	tx.Frames = []types.Frame{
-		claim.ProofFrame(witness, 21_300),
-		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
-		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+	require.NoError(t, json.Unmarshal(data, &vector))
+	decoded, err := types.DecodeTransaction(vector.RawTransaction)
+	require.NoError(t, err)
+	tx := decoded.(*types.FrameTransaction)
+	require.Equal(t, types.FrameLeanSphincsVerifier, *tx.Frames[1].Target)
+
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	cfg.ChainID = &tx.ChainID
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	evm := newTestEVM(ts, cfg, 30_000_000)
+	sender := accounts.InternAddress(tx.SenderAddress)
+	require.NoError(t, ts.SetNonce(sender, tx.Nonce, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetBalance(sender, *new(uint256.Int).Lsh(uint256.NewInt(1), 100), tracing.BalanceChangeUnspecified))
+	authorize := program.New()
+	for i, claim := range vector.ResolvedClaims {
+		authorize.Mstore(claim, 0).Push(len(claim)).Push0().Push(*tx.Frames[i].Target).Op(vm.HASCLAIM).AssertEq(1)
 	}
+	authorize.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	require.NoError(t, ts.SetCode(sender, authorize.Bytes(), tracing.CodeChangeUnspecified))
+
 	validation, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
-	require.EqualValues(t, 42, validation.Deadline)
-	require.NotContains(t, validation.Dependencies, claim.Verifier)
+	require.NotContains(t, validation.Dependencies, types.FrameLeanSphincsVerifier)
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
-	require.Equal(t, tx.Frames[0].Limits, result.FrameReceipts[0].GasUsed)
+	for i := range 3 {
+		require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[i].Status, "frame %d", i)
+	}
+	require.Equal(t, tx.Frames[1].Limits, result.FrameReceipts[1].GasUsed)
 
-	tx.Frames[0].Limits.Execution--
-	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: insufficient execution gas")
-	tx.Frames[0].Limits.Execution++
-	tx.Frames[0].Data[0] ^= 1
-	_, err = ValidateFrameTransaction(evm, tx)
-	require.ErrorContains(t, err, "verification frame 0 failed: invalid native proof")
-	tx.Frames[0].Data[0] ^= 1
-	proof := tx.Frames[0].Data[types.FrameProofHeaderSize:]
-	for _, i := range []int{0, len(proof) - 1} {
-		proof[i] ^= 1
-		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-		proof[i] ^= 1
+	// The proof bytes are not signed: changing one invalidates only the leanSPHINCS proof.
+	// The claim and the proof length are signed, so changing either invalidates both proofs.
+	lean := &tx.Frames[1]
+	for _, tc := range []struct {
+		offset int
+		frame  string
+	}{
+		{2 + 2*leansphincs.MessageSize, "verification frame 1"},
+		{len(lean.Data) - 1, "verification frame 1"},
+		{2, "verification frame 0"},
+		{2 + 2*leansphincs.MessageSize - 1, "verification frame 0"},
+	} {
+		lean.Data[tc.offset] ^= 1
+		require.ErrorContains(t, tx.Validate(), tc.frame+" failed: invalid native proof", "byte %d", tc.offset)
+		lean.Data[tc.offset] ^= 1
 	}
-	// A cached proof must not authorize a shorter or longer witness.
-	for _, changed := range [][]byte{witness[:len(witness)-1], append(witness, 0)} {
-		tx.Frames[0] = claim.ProofFrame(changed, 21_300)
-		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof", "witness length %d", len(changed))
-	}
-	tx.Frames[0] = claim.ProofFrame(witness, 21_300)
 	require.NoError(t, tx.Validate())
+
+	// A cached proof must not authorize a shorter or longer one. A literal msg keeps the
+	// claim independent of the signature hash, so only the proof length changes.
+	claim := vector.ResolvedClaims[1]
+	literal := &types.FrameTransaction{ChainID: tx.ChainID, Frames: []types.Frame{*lean}}
+	literal.Frames[0].Data = append(slices.Clone(claim), lean.Data[len(claim):]...)
+	require.NoError(t, literal.Validate())
+	full := literal.Frames[0].Data
+	for _, changed := range [][]byte{full[:len(full)-1], append(slices.Clone(full), 0)} {
+		literal.Frames[0].Data = changed
+		require.ErrorContains(t, literal.Validate(), "verification frame 0 failed: invalid native proof", "length %d", len(changed))
+	}
+
+	// The verifier needs its full cost after the access charge, checked before verification.
+	short := &types.FrameTransaction{ChainID: tx.ChainID, Frames: []types.Frame{*lean}}
+	short.Frames[0].Limits.Execution = params.WarmStorageReadCostEIP2929 + params.LeanSphincsVerifyGas - 1
+	require.ErrorContains(t, short.Validate(), "verification frame 0 failed: insufficient execution gas")
+	short.Frames[0].Limits.Execution++
+	require.ErrorContains(t, short.Validate(), "verification frame 0 failed: invalid native proof")
 }
 
 func TestProofRestrictions(t *testing.T) {
@@ -452,7 +795,8 @@ func TestProofRestrictions(t *testing.T) {
 			if tc.code != nil {
 				require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tc.target), tc.code, tracing.CodeChangeUnspecified))
 			}
-			tx.Frames = []types.Frame{(types.FrameClaim{Verifier: tc.target, Key: common.Hash{1}}).ProofFrame(nil, tc.gas)}
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			tx.Frames = []types.Frame{types.NewFrameClaim(tc.target, claimKey[:], claimMsg[:]).ProofFrame(nil, tc.gas)}
 			_, err := applyFrameTest(t, evm, tx)
 			require.ErrorContains(t, err, "verification frame 0 failed")
 		})
@@ -468,8 +812,9 @@ func TestProofRejectsEcrecover(t *testing.T) {
 	ts := evm.TransactionState()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	claimKey, claimMsg := common.Hash{1}, common.Hash{}
 	tx.Frames = []types.Frame{
-		(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
+		types.NewFrameClaim(verifier, claimKey[:], claimMsg[:]).ProofFrame(nil, 60_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
 
@@ -501,7 +846,8 @@ func TestProofContextInstructions(t *testing.T) {
 				}
 				ibs := evm.TransactionState()
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code.Bytes(), tracing.CodeChangeUnspecified))
-				claim := types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}, Message: common.Hash{2}}
+				claimKey, claimMsg := common.Hash{1}, common.Hash{2}
+				claim := types.NewFrameClaim(tx.SenderAddress, claimKey[:], claimMsg[:])
 				tx.Frames = []types.Frame{claim.ProofFrame(nil, 10_000)}
 				tx.Frames[0].Target = nil // An omitted verifier resolves to the sender.
 				evm.FrameContext = ibs.NewFrameContext(tx, uint256.Int{})
@@ -634,7 +980,8 @@ func TestProofDataIsPrivate(t *testing.T) {
 		t.Run(op.String(), func(t *testing.T) {
 			code := program.New().Push0().Push0().Push0().Push0().Op(op).Bytes()
 			evm, tx := introspectionEnv(t, code)
-			tx.Frames[0] = (types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame([]byte{1}, 5000)
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			tx.Frames[0] = types.NewFrameClaim(common.Address{1}, claimKey[:], claimMsg[:]).ProofFrame([]byte{1}, 5000)
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, vm.ErrFrameParameter)
 		})
@@ -749,7 +1096,7 @@ func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
-	tx.Fees.MaxFee.SetAllOne()
+	tx.Fees.MaxFee.Lsh(uint256.NewInt(1), 128).SubUint64(&tx.Fees.MaxFee, 1)
 	evm.Context.BaseFee.SetAllOne()
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, types.ErrFrameFeeBudget)
@@ -769,6 +1116,50 @@ func TestFrameTransactionContractApproval(t *testing.T) {
 	nonce, err := evm.TransactionState().GetNonce(sender)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
+}
+
+func TestFrameApproveHaltsInStaticCallOutsideVerify(t *testing.T) {
+	t.Parallel()
+	const innerGas = 5_000
+	// With calldata the code calls APPROVE; without, it calls itself with STATICCALL.
+	code := program.New().Op(vm.CALLDATASIZE)
+	approveJump := code.Size()
+	code.Push(0).Op(vm.JUMPI).
+		Push0().Push0().Push(1).Push0().Op(vm.ADDRESS).Push(innerGas).Op(vm.STATICCALL, vm.STOP)
+	_, approvePC := code.Jumpdest()
+	code.Bytes()[approveJump+1] = byte(approvePC)
+	code.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	for _, tc := range []struct {
+		name     string
+		mode     uint8
+		wantHalt bool
+	}{
+		{"default frame", types.FrameDefault, true},
+		{"verify frame", types.FrameVerify, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			sender := accounts.InternAddress(tx.SenderAddress)
+			require.NoError(t, evm.TransactionState().SetCode(sender, code.Bytes(), tracing.CodeChangeUnspecified))
+			var innerErr error
+			config := evm.Config()
+			config.Tracer = &tracing.Hooks{OnExitV2: func(depth int, _ []byte, _ mdgas.MdGasUsage, err error, _ bool) {
+				if depth == 2 {
+					innerErr = err
+				}
+			}}
+			evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), config, evm.ChainRules())
+			tx.Frames = []types.Frame{{Mode: tc.mode, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 50_000}}}
+			_, err := applyFrameTest(t, evm, tx)
+			if tc.wantHalt {
+				require.ErrorIs(t, innerErr, vm.ErrWriteProtection)
+				require.Error(t, err)
+			} else {
+				require.NoError(t, innerErr)
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {
@@ -1556,13 +1947,14 @@ func TestFrameTransactionRecordsTraceAddresses(t *testing.T) {
 
 func prependSenderProof(t *testing.T, tx *types.FrameTransaction, key *ecdsa.PrivateKey) {
 	t.Helper()
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:])}
+	claimKey, claimMsg := common.BytesToHash(tx.SenderAddress[:]), common.Hash{}
+	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:])
 	proof := claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	witness := tx.Frames[0].Data[types.FrameProofHeaderSize:]
+	witness := tx.Frames[0].Data[types.FrameClaim32Size:]
 	witness[0] = sig[crypto.RecoveryIDOffset]
 	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 }

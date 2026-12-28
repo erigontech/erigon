@@ -31,6 +31,7 @@ import (
 	"math/big"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -590,16 +591,17 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
+func validEcrecoverVector(t *testing.T) []byte {
+	t.Helper()
+	fixtures, err := loadJson("ecRecover")
+	require.NoError(t, err)
+	i := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, i)
+	return common.FromHex(fixtures[i].Input)
+}
+
 func TestPrecompilesAppendTheirOutput(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	hash := crypto.Keccak256([]byte(t.Name()))
-	sig, err := crypto.Sign(hash, key)
-	require.NoError(t, err)
-	ecInput := make([]byte, 128)
-	copy(ecInput, hash)
-	ecInput[63] = sig[64] + 27
-	copy(ecInput[64:], sig[:64])
+	ecInput := validEcrecoverVector(t)
 	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
 	modexp := func(base, exp, mod []byte) []byte {
 		size := func(b []byte) []byte { return common.LeftPadBytes([]byte{byte(len(b))}, 32) }
@@ -833,6 +835,58 @@ func TestPrecompileCacheKeyNormalizes(t *testing.T) {
 	require.Equal(t, declared, key, "bytes past the declared operands must not split entries")
 }
 
+func requireCached(t *testing.T, p PrecompiledContract, input []byte, output, cached bool) {
+	t.Helper()
+	domain := [21]byte{211}
+	binary.BigEndian.PutUint64(domain[1:], cacheTestID.Add(1))
+	c := newCachedPrecompile(p, precompileCacheKey(p), domain)
+	want, err := p.Run(input)
+	require.NoError(t, err)
+	require.Equal(t, output, len(want) != 0, "non-empty output")
+	for range 2 {
+		got, err := c.Run(input)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, cached, cachedPrecompileHit(c, input), "result in the cache")
+	}
+}
+
+func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
+	order := crypto.S256().Params().N.Bytes()
+	valid := validEcrecoverVector(t)
+	with := func(offset int, b ...byte) []byte {
+		in := bytes.Clone(valid)
+		copy(in[offset:], b)
+		return in
+	}
+	for _, p := range []PrecompiledContract{&ecrecover{}, &ecrecoverAccountCode{}} {
+		for _, tc := range []struct {
+			name           string
+			input          []byte
+			output, cached bool
+		}{
+			{"valid", valid, true, true},
+			{"r not on the curve", with(64, common.LeftPadBytes([]byte{5}, 32)...), false, true},
+			{"v too low", with(63, 26), false, false},
+			{"v too high", with(63, 29), false, false},
+			{"v padding", with(32, 1), false, false},
+			{"zero r", with(64, make([]byte, 32)...), false, false},
+			{"r equal to the order", with(64, order...), false, false},
+			{"zero s", with(96, make([]byte, 32)...), false, false},
+			{"s equal to the order", with(96, order...), false, false},
+			{"empty", nil, false, false},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
+				requireCached(t, p, tc.input, tc.output, tc.cached)
+			})
+		}
+	}
+}
+
+func TestFailedP256VerifyIsCached(t *testing.T) {
+	requireCached(t, &p256Verify{}, make([]byte, 160), false, true)
+}
+
 func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
 	for hexAddr, fixture := range precompileSuccessVectors {
 		addr := common.HexToAddress(hexAddr)
@@ -1014,10 +1068,17 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(base, []byte{3}, full(32, 0xc5))
 		f.Add(base, make([]byte, 40), full(32, 0xc5))
 	}
+	for _, n := range []int{511, 512, 1024} {
+		for _, e := range []int{15, 16, 32} {
+			f.Add(full(n, 0xa7), full(e, 0x9b), full(n, 0xc5))
+			f.Add(full(n, 0xa7), full(e, 0x9b), full(n, 0xc4))
+			f.Add(full(n, 0xa7), append([]byte{0}, full(e, 0x9b)...), append(full(1024-n, 0), full(n, 0xc5)...))
+		}
+	}
 	f.Add([]byte{2}, []byte{3}, []byte{})
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
-		if len(base) > 1024 || len(exp) > 512 || len(mod) > 512 {
+		if len(base) > 1024 || len(exp) > 1024 || len(mod) > 1024 {
 			return
 		}
 		got, err := p.Run(modExpInput(base, exp, mod))
@@ -1029,6 +1090,28 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.True(t, bytes.Equal(want, got), "base %x exp %x mod %x: want %x got %x", base, exp, mod, want, got)
 	})
+}
+
+func TestLargeModExpPrefersBigInt(t *testing.T) {
+	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
+	pow2 := append([]byte{0x80}, make([]byte, 511)...)
+	amd64 := runtime.GOARCH == "amd64"
+	for _, tc := range []struct {
+		name     string
+		exp, mod []byte
+		want     bool
+	}{
+		{"odd 512-byte modulus, 16-byte exponent", full(16, 0x9b), full(512, 0xc5), amd64},
+		{"padded odd modulus", append([]byte{0}, full(16, 0x9b)...), append(full(8, 0), full(512, 0xc5)...), amd64},
+		{"even modulus", full(16, 0x9b), full(512, 0xc4), false},
+		{"power-of-two modulus", full(512, 0xff), pow2, false},
+		{"511-byte modulus", full(16, 0x9b), full(511, 0xc5), false},
+		{"15-byte exponent", full(15, 0x9b), full(512, 0xc5), false},
+		{"padded 504-byte modulus", full(16, 0x9b), append(full(8, 0), full(504, 0xc5)...), false},
+		{"padded 15-byte exponent", append([]byte{0}, full(15, 0x9b)...), full(512, 0xc5), false},
+	} {
+		require.Equal(t, tc.want, largeModExpPrefersBigInt(tc.exp, tc.mod), tc.name)
+	}
 }
 
 // Writers whose keys share one slot replace each other's results while they read them back: a hit

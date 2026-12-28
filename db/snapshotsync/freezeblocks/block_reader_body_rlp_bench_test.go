@@ -19,11 +19,9 @@ package freezeblocks
 import (
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -127,69 +125,4 @@ func newBodyRlpDBFixture(t testing.TB, body *types.Body, wrapped bool) bodyRlpBe
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
 	return bodyRlpBenchmarkFixture{blockReader: NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()), tx: tx, height: blockHeight}
-}
-
-func MakeBodyRlpTransactions(t testing.TB) types.Transactions {
-	t.Helper()
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	signer := types.LatestSignerForChainID(uint256.NewInt(1))
-	to := common.Address{1}
-	data := make([]byte, 128)
-	dynamicFee := func(nonce uint64) types.DynamicFeeTransaction {
-		return types.DynamicFeeTransaction{
-			CommonTx: types.CommonTx{Nonce: nonce, To: &to, GasLimit: 1_000_000, Data: data},
-			ChainID:  *uint256.NewInt(1),
-			TipCap:   *uint256.NewInt(1),
-			FeeCap:   *uint256.NewInt(2),
-		}
-	}
-	txns := make(types.Transactions, 0, 200)
-	nonce := uint64(0)
-	add := func(txn types.Transaction) {
-		txns = append(txns, types.MustSignNewTx(key, *signer, txn))
-		nonce++
-	}
-
-	for range 120 {
-		txn := dynamicFee(nonce)
-		add(&txn)
-	}
-	for range 40 {
-		add(types.NewTransaction(nonce, to, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), data))
-	}
-	accessList := types.AccessList{
-		{Address: common.Address{2}, StorageKeys: []common.Hash{{3}, {4}}},
-		{Address: common.Address{5}, StorageKeys: []common.Hash{{6}, {7}}},
-	}
-	for range 20 {
-		txn := &types.AccessListTx{
-			LegacyTx: types.LegacyTx{
-				CommonTx: types.CommonTx{Nonce: nonce, To: &to, GasLimit: 1_000_000, Data: data},
-				GasPrice: *uint256.NewInt(1),
-			},
-			ChainID:    *uint256.NewInt(1),
-			AccessList: accessList,
-		}
-		add(txn)
-	}
-	for range 10 {
-		txn := &types.BlobTx{
-			DynamicFeeTransaction: dynamicFee(nonce),
-			MaxFeePerBlobGas:      *uint256.NewInt(3),
-			BlobVersionedHashes:   []common.Hash{{1}, {1, 2}},
-		}
-		add(txn)
-	}
-	for range 10 {
-		txn := &types.SetCodeTransaction{
-			DynamicFeeTransaction: dynamicFee(nonce),
-			Authorizations: []types.Authorization{
-				{ChainID: *uint256.NewInt(1), Address: common.Address{8}, Nonce: nonce},
-				{ChainID: *uint256.NewInt(1), Address: common.Address{9}, Nonce: nonce + 1},
-			},
-		}
-		add(txn)
-	}
-	return txns
 }

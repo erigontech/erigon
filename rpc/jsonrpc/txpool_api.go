@@ -18,14 +18,17 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
 
@@ -77,6 +80,16 @@ func (api *TxPoolAPIImpl) Content(ctx context.Context) (TxPoolContent, error) {
 	return content, nil
 }
 
+var errNoPoolTxnSender = errors.New("txpool reply has no sender")
+
+// poolTxnSender converts the sender of a pooled transaction. A remote txpool can leave it unset.
+func poolTxnSender(sender *typesproto.H160) (common.Address, error) {
+	if sender.GetHi() == nil {
+		return common.Address{}, errNoPoolTxnSender
+	}
+	return gointerfaces.ConvertH160toAddress(sender), nil
+}
+
 // poolContent returns the pool's transactions grouped by sender and split into pending and queued.
 func (api *TxPoolAPIImpl) poolContent(ctx context.Context) (pending, queued map[common.Address][]types.Transaction, err error) {
 	reply, err := api.pool.All(ctx, &txpoolproto.AllRequest{})
@@ -91,7 +104,11 @@ func (api *TxPoolAPIImpl) poolContent(ctx context.Context) (pending, queued map[
 		if err != nil {
 			return nil, nil, fmt.Errorf("decoding transaction from: %x: %w", reply.Txs[i].RlpTx, err)
 		}
-		addr := gointerfaces.ConvertH160toAddress(reply.Txs[i].Sender)
+		addr, err := poolTxnSender(reply.Txs[i].Sender)
+		if err != nil {
+			return nil, nil, fmt.Errorf("transaction %x: %w", txn.Hash(), err)
+		}
+		txn.SetSender(accounts.InternAddress(addr))
 		switch reply.Txs[i].TxnType {
 		// Base fee sub-pool transactions are nonce-ready and otherwise valid, waiting only for the
 		// base fee to drop, which is what Geth keeps in its pending list, so they are pending here too.
@@ -118,13 +135,14 @@ func (api *TxPoolAPIImpl) ContentFrom(ctx context.Context, addr common.Address) 
 	pending := make([]types.Transaction, 0, 4)
 	queued := make([]types.Transaction, 0, 4)
 	for i := range reply.Txs {
-		if gointerfaces.ConvertH160toAddress(reply.Txs[i].Sender) != addr {
+		if sender, err := poolTxnSender(reply.Txs[i].Sender); err != nil || sender != addr {
 			continue
 		}
 		txn, err := types.DecodeWrappedTransaction(reply.Txs[i].RlpTx)
 		if err != nil {
 			return nil, fmt.Errorf("decoding transaction from: %x: %w", reply.Txs[i].RlpTx, err)
 		}
+		txn.SetSender(accounts.InternAddress(addr))
 
 		switch reply.Txs[i].TxnType {
 		case txpoolproto.AllReply_PENDING, txpoolproto.AllReply_BASE_FEE:

@@ -976,3 +976,17 @@ func compareBlockTransactions(b, bg *OtsBlockTransactions) bool {
 	}
 	return true
 }
+
+func latencyPercentiles(samplesMicros []int) (p50, p90, p99 float64) {
+	n := len(samplesMicros)
+	if n == 0 {
+		return 0, 0, 0
+	}
+
+	sorted := slices.Clone(samplesMicros)
+	slices.Sort(sorted)
+	p50 = float64(sorted[n/2]) / 1000
+	p90 = float64(sorted[n*90/100]) / 1000
+	p99 = float64(sorted[n*99/100]) / 1000
+	return p50, p90, p99
+}
