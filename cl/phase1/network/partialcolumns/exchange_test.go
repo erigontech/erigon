@@ -577,6 +577,23 @@ func TestExchangeDoesNotResendQueuedCells(t *testing.T) {
 	})
 }
 
+func TestExchangeResendsLostColumnsTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a, b := n.add("a", 1, 2, 3), n.add("b", 1, 2, 3)
+		n.connect(a, b)
+		a.lose = func(_ peer.ID, rpc *pb.PartialMessagesExtension) bool { return len(rpc.PartialMessage) > 0 }
+		a.importBlock(testRoot)
+		b.importBlock(testRoot)
+		for column := range uint64(3) {
+			a.offer(testColumn(column + 1))
+		}
+		require.Len(t, n.sentCells(), 3)
+		wait(repeatInterval + refreshInterval)
+		require.Len(t, n.sentCells(), 6, "a resend does not delay the ones of other columns")
+	})
+}
+
 func TestExchangeLimitsQueuedCells(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
@@ -753,8 +770,8 @@ func TestExchangeRejectsInvalidMessages(t *testing.T) {
 		"metadata with two sizes":  {groupID: testGroupID, metadata: encodeTestMetadata(t, bits(3), bits(4)), invalid: true},
 		"metadata above the limit": {groupID: testGroupID, metadata: encodeTestMetadata(t, bits(tooManyBlobs), bits(tooManyBlobs)), invalid: true},
 		"malformed sidecar":        {groupID: testGroupID, sidecar: cells[:100], invalid: true},
-		"sidecar above the limit":  {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, maxSidecarSize(int(tooManyBlobs)-1)+1), invalid: true},
-		"sidecar at the limit":     {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, maxSidecarSize(int(tooManyBlobs)-1))},
+		"sidecar above the limit":  {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, sidecarSize(int(tooManyBlobs)-1, int(tooManyBlobs)-1)+1), invalid: true},
+		"sidecar at the limit":     {groupID: groupIDOf(common.Hash{9}, testSlot), sidecar: make([]byte, sidecarSize(int(tooManyBlobs)-1, int(tooManyBlobs)-1))},
 		"trailing bytes":           {groupID: testGroupID, sidecar: append(slices.Clone(cells), 0), invalid: true},
 		"no cells":                 {groupID: testGroupID, sidecar: encodeTestCells(t), invalid: true},
 		"invalid cell":             {groupID: testGroupID, sidecar: encodeTestCells(t, badCell(1, 0)), invalid: true},
@@ -846,10 +863,12 @@ func TestExchangeWaitsForExecutionClient(t *testing.T) {
 				wait(1)
 				test.news(a)
 				synctest.Wait()
-				for !a.told(2, "b") {
-					wait(time.Millisecond)
+				if test.want > time.Since(start) {
+					wait(test.want - time.Since(start) - 1)
+					require.False(t, a.told(2, "b"))
+					wait(1)
 				}
-				require.Equal(t, test.want, time.Since(start))
+				require.True(t, a.told(2, "b"))
 				require.Empty(t, a.pending)
 			})
 		})
@@ -948,7 +967,7 @@ func TestInspectRPCCutsLongGroupID(t *testing.T) {
 		rpc := &pubsub.RPC{RPC: pb.RPC{Partial: &pb.PartialMessagesExtension{GroupID: id}}}
 		require.NoError(t, inspectRPC("a", rpc))
 		require.Equal(t, id[:min(length, groupIDLength+1)], rpc.Partial.GroupID)
-		require.LessOrEqual(t, cap(rpc.Partial.GroupID), max(length, 2*groupIDLength), "the long array can be freed")
+		require.LessOrEqual(t, cap(rpc.Partial.GroupID), 2*groupIDLength, "the long array can be freed")
 	}
 	_, err := decodeGroupID(append(slices.Clone(testGroupID), 0))
 	require.Error(t, err)
@@ -1141,39 +1160,45 @@ func TestPeerStateUpdate(t *testing.T) {
 	require.Equal(t, bits(3, 2), p.requests)
 }
 
+func batchWrittenAt(now time.Time) *outboundBatch {
+	batch := &outboundBatch{}
+	batch.written.Store(&now)
+	return batch
+}
+
 func TestPeerStateResends(t *testing.T) {
 	column := &columnSnapshot{cells: testColumnCells(0, 1, 2)}
 	have, all := column.have(), bits(3, 0, 1, 2)
 	now := time.Now()
 	p := &peerState{}
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count())
+	require.Zero(t, p.wantedCells(column).Count())
 	p.update(bits(3), bits(3, 0), now)
-	require.Equal(t, bits(3, 0), p.wantedCells(column, time.Time{}, true))
-	p.delivered(have, bits(3, 0), now)
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count())
+	require.Equal(t, bits(3, 0), p.wantedCells(column))
+	p.delivered(have, bits(3, 0), batchWrittenAt(now), now)
+	require.Zero(t, p.wantedCells(column).Count())
 
 	now = now.Add(resendAfter - 1)
 	p.update(bits(3), all, now)
-	require.Equal(t, bits(3, 1, 2), p.wantedCells(column, time.Time{}, true))
-	p.delivered(have, bits(3, 1, 2), now)
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count())
+	require.Equal(t, bits(3, 1, 2), p.wantedCells(column))
+	p.delivered(have, bits(3, 1, 2), batchWrittenAt(now), now)
+	require.Zero(t, p.wantedCells(column).Count())
 
 	now = now.Add(1)
 	p.update(bits(3), bits(3, 1, 2), now)
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count(), "the peer does not request the old cell any more")
+	require.Zero(t, p.wantedCells(column).Count(), "the peer does not request the old cell any more")
 	p.update(bits(3, 1), all, now)
-	require.Equal(t, bits(3, 0), p.wantedCells(column, time.Time{}, true), "the other cells were sent just now")
+	require.Equal(t, bits(3, 0), p.wantedCells(column), "the other cells were sent just now")
 	for range maxResends {
-		require.Equal(t, bits(3, 0), p.wantedCells(column, time.Time{}, true))
-		p.delivered(have, bits(3, 0), now)
-		require.Zero(t, p.wantedCells(column, time.Time{}, true).Count(), "only after the peer requests it again")
+		require.Equal(t, bits(3, 0), p.wantedCells(column))
+		p.delivered(have, bits(3, 0), batchWrittenAt(now), now)
+		require.Zero(t, p.wantedCells(column).Count(), "only after the peer requests it again")
 		p.update(all, all, now)
 		p.update(bits(3, 1, 2), all, now)
-		require.Zero(t, p.wantedCells(column, time.Time{}, true).Count(), "a peer that lost the cell has to wait too")
+		require.Zero(t, p.wantedCells(column).Count(), "a peer that lost the cell has to wait too")
 		now = now.Add(resendAfter)
 		p.update(bits(3, 1, 2), all, now)
 	}
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count())
+	require.Zero(t, p.wantedCells(column).Count())
 }
 
 func testColumnCells(blobs ...int) []*cltypes.Cell {
@@ -1189,12 +1214,12 @@ func TestPeerStateIgnoresWrongLength(t *testing.T) {
 	now := time.Now()
 	p := &peerState{}
 	p.update(bits(3), bits(3, 0), now)
-	p.delivered(column.have(), bits(3, 0), now)
+	p.delivered(column.have(), bits(3, 0), batchWrittenAt(now), now)
 	p.update(bits(4, 0, 1), bits(4, 0, 1, 2, 3), now)
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count())
+	require.Zero(t, p.wantedCells(column).Count())
 	require.False(t, p.offers(bits(3)))
 	p.update(bits(3), bits(3, 0), now)
-	require.Zero(t, p.wantedCells(column, time.Time{}, true).Count(), "cell 0 was sent just now")
+	require.Zero(t, p.wantedCells(column).Count(), "cell 0 was sent just now")
 }
 
 func TestGroupID(t *testing.T) {
@@ -1221,7 +1246,7 @@ func TestColumnOfTopic(t *testing.T) {
 	}
 }
 
-func TestMaxSizes(t *testing.T) {
+func TestEncodedSizes(t *testing.T) {
 	for _, blobs := range []int{1, 7, 8, 21} {
 		column := &columnSnapshot{version: clparams.GloasVersion}
 		for blob := range blobs {
@@ -1230,7 +1255,10 @@ func TestMaxSizes(t *testing.T) {
 		}
 		encoded, err := column.encodeCells(column.have())
 		require.NoError(t, err)
-		require.Len(t, encoded, maxSidecarSize(blobs))
+		require.Len(t, encoded, sidecarSize(blobs, blobs))
+		encoded, err = column.encodeCells(bits(uint64(blobs), 0))
+		require.NoError(t, err)
+		require.Len(t, encoded, sidecarSize(blobs, 1))
 
 		metadata, err := encodeMetadata(clparams.GloasVersion, column.have())
 		require.NoError(t, err)

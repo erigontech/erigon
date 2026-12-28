@@ -27,72 +27,68 @@ import (
 
 func TestOutboundLimits(t *testing.T) {
 	o := newOutbound()
-	require.False(t, o.reserve("a", 1), "no stream")
+	require.Nil(t, o.reserve("a", 1), "no stream")
 	o.open("a")
-	require.True(t, o.reserve("a", maxOutboundBytesPerPeer))
-	require.False(t, o.reserve("a", 1))
-	o.release("a", 1)
-	require.True(t, o.reserve("a", 1))
+	require.NotNil(t, o.reserve("a", maxOutboundBytesPerPeer))
+	require.Nil(t, o.reserve("a", 1))
+	o.remove("a", 1)
+	require.NotNil(t, o.reserve("a", 1))
 
 	for id := 'b'; o.bytes < maxOutboundBytes; id++ {
 		o.open(peer.ID(id))
-		require.True(t, o.reserve(peer.ID(id), maxOutboundBytesPerPeer))
+		require.NotNil(t, o.reserve(peer.ID(id), maxOutboundBytesPerPeer))
 	}
 	o.open("z")
-	require.False(t, o.reserve("z", 1), "limit of all peers")
+	require.Nil(t, o.reserve("z", 1), "limit of all peers")
 	o.close("a")
-	require.True(t, o.reserve("z", maxOutboundBytesPerPeer))
+	require.NotNil(t, o.reserve("z", maxOutboundBytesPerPeer))
 }
 
 func TestOutboundReconnect(t *testing.T) {
 	o := newOutbound()
 	o.open("other")
-	require.True(t, o.reserve("other", 5))
+	require.NotNil(t, o.reserve("other", 5))
 	o.open("a")
 	stream := o.stream("a")
-	require.True(t, o.reserve("a", 100))
+	require.NotNil(t, o.reserve("a", 100))
 	o.close("a")
 	require.Equal(t, 5, o.bytes)
 	require.Nil(t, o.stream("a"))
-	o.written("a", 100)
+	o.remove("a", 100)
 	require.Equal(t, 5, o.bytes)
 
 	o.open("a")
 	require.NotSame(t, stream, o.stream("a"))
-	require.True(t, o.reserve("a", 10))
-	o.written("a", 100) // of the old stream
+	require.NotNil(t, o.reserve("a", 10))
+	o.remove("a", 100) // of the old stream
 	require.Equal(t, 5, o.bytes, "the cells of other peers still count")
-	o.written("a", 10)
+	o.remove("a", 10)
 	require.Equal(t, 5, o.bytes)
 
-	require.True(t, o.reserve("a", 10))
+	require.NotNil(t, o.reserve("a", 10))
 	o.open("a")
 	require.Equal(t, 5, o.bytes, "the earlier stream was not reported as closed")
 }
 
-func TestOutboundIdle(t *testing.T) {
+func TestOutboundBatches(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := newOutbound()
-		_, idle := o.idle("a")
-		require.False(t, idle, "no stream")
 		o.open("a")
-		since, idle := o.idle("a")
-		require.True(t, idle)
-		require.Zero(t, since)
+		first := o.reserve("a", 10)
+		require.Same(t, first, o.reserve("a", 5))
+		o.remove("a", 10)
+		require.False(t, first.writtenBefore(time.Now()), "cells of the batch are still queued")
+		time.Sleep(time.Second)
+		o.remove("a", 5)
+		written := time.Now()
+		require.True(t, first.writtenBefore(written))
+		require.False(t, first.writtenBefore(written.Add(-1)))
 
-		require.True(t, o.reserve("a", 10))
-		require.True(t, o.reserve("a", 5))
-		o.written("a", 10)
-		_, idle = o.idle("a")
-		require.False(t, idle)
 		time.Sleep(time.Second)
-		o.written("a", 5)
-		want := time.Now()
-		time.Sleep(time.Second)
-		require.True(t, o.reserve("a", 5))
-		o.release("a", 5)
-		since, idle = o.idle("a")
-		require.True(t, idle)
-		require.Equal(t, want, since, "cells that were not sent do not count")
+		second := o.reserve("a", 5)
+		o.remove("a", 5)
+		require.True(t, second.writtenBefore(time.Now()))
+		require.False(t, second.writtenBefore(written))
+		require.True(t, first.writtenBefore(written), "later cells do not change it")
 	})
 }

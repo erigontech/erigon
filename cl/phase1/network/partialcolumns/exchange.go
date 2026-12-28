@@ -167,7 +167,7 @@ func newExchange(ctx context.Context, beacon *clparams.BeaconChainConfig, curren
 		beacon:         beacon,
 		currentSlot:    currentSlot,
 		maxBlobs:       maxBlobs,
-		maxMessageSize: maxSidecarSize(int(maxBlobs)),
+		maxMessageSize: sidecarSize(int(maxBlobs), int(maxBlobs)),
 		outbound:       newOutbound(),
 		received:       make(chan cellMessage, maxQueuedMessages),
 		wake:           make(chan struct{}, 1),
@@ -180,9 +180,10 @@ func newExchange(ctx context.Context, beacon *clparams.BeaconChainConfig, curren
 	}
 }
 
-// maxSidecarSize is the size of an encoded sidecar with all cells: three offsets, the bitlist, the cells and the proofs.
-func maxSidecarSize(blobs int) int {
-	return 3*4 + blobs/8 + 1 + blobs*(cltypes.BytesPerCell+length.Bytes48)
+// sidecarSize is the size of an encoded sidecar: three offsets, a bitlist with one bit for each blob, the cells and the
+// proofs.
+func sidecarSize(blobs, cells int) int {
+	return 3*4 + blobs/8 + 1 + cells*(cltypes.BytesPerCell+length.Bytes48)
 }
 
 // pubsubOptions returns the options that the pubsub given to start must have.
@@ -529,11 +530,17 @@ func (x *exchange) publish(ref columnRef) error {
 				}
 				var cells bitfield.Bitlist
 				if requestsPartial(id) {
-					idleSince, idle := x.outbound.idle(id)
-					cells = p.wantedCells(column, idleSince, idle)
+					cells = p.wantedCells(column)
+				}
+				var batch *outboundBatch
+				size := sidecarSize(len(column.cells), int(cells.Count()))
+				if cells.Count() > 0 {
+					batch = x.outbound.reserve(id, size)
 				}
 				action := partialmessages.PublishAction{EncodedPartsMetadata: metadata}
-				if cells.Count() > 0 {
+				if batch == nil {
+					cells = nil // above a limit, the next refresh tries again
+				} else {
 					// Always with the metadata: Lighthouse can drop cells of a peer whose metadata it does not know.
 					message, ok := encoded[string(cells)]
 					if !ok {
@@ -541,22 +548,18 @@ func (x *exchange) publish(ref columnRef) error {
 							encoded[string(cells)] = message
 						}
 					}
-					if x.outbound.reserve(id, len(message)) {
-						action.EncodedPartialMessage = message
-					} else {
-						cells = nil // the next refresh tries again
-					}
+					action.EncodedPartialMessage = message
 				}
-				if cells.Count() == 0 && !p.needsMetadata(column, have, time.Now()) {
+				if batch == nil && !p.needsMetadata(column, have, time.Now()) {
 					continue
 				}
 				x.queued = false
 				next := yield(id, action)
 				if x.queued {
-					p.delivered(have, cells, time.Now())
+					p.delivered(have, cells, batch, time.Now())
 					sentCellsCounter.AddInt(int(cells.Count()))
-				} else { // the outbound queue was full, and the next refresh tries again
-					x.outbound.release(id, len(action.EncodedPartialMessage))
+				} else if batch != nil { // the outbound queue was full, and the next refresh tries again
+					x.outbound.remove(id, size)
 				}
 				if !next {
 					return
@@ -619,7 +622,7 @@ func (t sendTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 // SendRPCCompleted runs on the goroutine that writes to the peer. It can run before SendRPC for the same RPC.
 func (t sendTracer) SendRPCCompleted(rpc *pubsub.RPC, p peer.ID, _ time.Duration) {
 	if size := len(rpc.GetPartial().GetPartialMessage()); size > 0 {
-		t.outbound.written(p, size)
+		t.outbound.remove(p, size)
 	}
 }
 

@@ -18,6 +18,7 @@ package partialcolumns
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -39,8 +40,18 @@ type outbound struct {
 
 // outboundStream identifies one outbound stream to a peer. Its fields are guarded by outbound.mu.
 type outboundStream struct {
-	bytes   int
-	emptied time.Time // when the last queued cells were written, zero before that
+	bytes int
+	batch *outboundBatch // the last one, nil before the first cells
+}
+
+// outboundBatch is the cells that were queued for a peer from one time without queued cells to the next.
+type outboundBatch struct {
+	written atomic.Pointer[time.Time] // nil while some of the cells are queued
+}
+
+func (b *outboundBatch) writtenBefore(t time.Time) bool {
+	written := b.written.Load()
+	return written != nil && !written.After(t)
 }
 
 func newOutbound() *outbound {
@@ -72,53 +83,35 @@ func (o *outbound) stream(id peer.ID) *outboundStream {
 	return o.streams[id]
 }
 
-// reserve counts cells that are about to be queued for the peer. It returns false if they are above a limit.
-func (o *outbound) reserve(id peer.ID, size int) bool {
+// reserve counts cells that are about to be queued for the peer. It returns nil if they are above a limit.
+func (o *outbound) reserve(id peer.ID, size int) *outboundBatch {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.streams[id]
 	if s == nil || s.bytes+size > maxOutboundBytesPerPeer || o.bytes+size > maxOutboundBytes {
-		return false
+		return nil
+	}
+	if s.bytes == 0 {
+		s.batch = &outboundBatch{}
 	}
 	s.bytes += size
 	o.bytes += size
-	return true
+	return s.batch
 }
 
-// release takes back a reservation for cells that were not queued.
-func (o *outbound) release(id peer.ID, size int) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.remove(o.streams[id], size)
-}
-
-// idle reports whether no cells are queued for the peer, and since when.
-func (o *outbound) idle(id peer.ID) (since time.Time, ok bool) {
+// remove takes off cells that were written, or that were not queued after reserve.
+func (o *outbound) remove(id peer.ID, size int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.streams[id]
-	if s == nil || s.bytes > 0 {
-		return time.Time{}, false
-	}
-	return s.emptied, true
-}
-
-// written notes that queued cells were written to the stream.
-func (o *outbound) written(id peer.ID, size int) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if s := o.streams[id]; o.remove(s, size) && s.bytes == 0 {
-		s.emptied = time.Now()
-	}
-}
-
-// remove returns whether some of the bytes were counted for the stream.
-func (o *outbound) remove(s *outboundStream, size int) bool {
-	if s == nil {
-		return false
+	if s == nil || s.bytes == 0 {
+		return
 	}
 	size = min(size, s.bytes)
 	s.bytes -= size
 	o.bytes -= size
-	return size > 0
+	if s.bytes == 0 {
+		now := time.Now()
+		s.batch.written.Store(&now)
+	}
 }

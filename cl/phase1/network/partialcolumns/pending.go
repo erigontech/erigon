@@ -55,7 +55,7 @@ func (x *exchange) requestColumns(root common.Hash, slot uint64) {
 
 // offerColumn takes an encoded full column that the node validated or built, so that peers can request its cells.
 func (x *exchange) offerColumn(encoded []byte, version clparams.StateVersion) error {
-	sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
+	sidecar := &cltypes.DataColumnSidecar{}
 	if err := sidecar.DecodeSSZ(encoded, int(version)); err != nil {
 		return err
 	}
