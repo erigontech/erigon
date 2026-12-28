@@ -1036,6 +1036,36 @@ func TestGloasForkChoiceYieldsWhenJustifiedFallbackUsesRejectedPayload(t *testin
 	require.Zero(t, cfg.committedRoot)
 }
 
+func TestForkChoiceRetryReportsHeadReadFailure(t *testing.T) {
+	cfg, graph, headRoot, headBlock, envelope, _ := newGloasCanonicalForkChoiceFixture(t, true)
+	// Move the justified checkpoint to a block whose state no head read has loaded yet.
+	addBlock := func(parentRoot common.Hash, slot uint64) common.Hash {
+		t.Helper()
+		block := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+		block.Block.ParentRoot, block.Block.Slot = parentRoot, slot
+		block.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = envelope.Message.Payload.BlockHash
+		require.NoError(t, graph.parentState.SetSlot(slot))
+		cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(slot * cfg.beaconCfg.SecondsPerSlot))
+		require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), block, false, false, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		return root
+	}
+	slot := headBlock.Block.Slot + cfg.beaconCfg.SlotsPerEpoch
+	checkpoint := solid.Checkpoint{Epoch: slot / cfg.beaconCfg.SlotsPerEpoch, Root: addBlock(headRoot, slot)}
+	graph.parentState.SetCurrentJustifiedCheckpoint(checkpoint)
+	addBlock(checkpoint.Root, slot+cfg.beaconCfg.SlotsPerEpoch)
+	require.Equal(t, checkpoint, cfg.forkChoice.JustifiedCheckpoint())
+	headErr := errors.New("replay failed")
+	graph.failReplayCall(0, headErr)
+	fcuErr := errors.New("rejected")
+
+	err := cfg.retryAfterHeadRejection(forkChoiceUpdate{beaconRoot: headRoot, executionHead: common.Hash{1}}, fcuErr)
+
+	require.ErrorIs(t, err, fcuErr)
+	require.ErrorIs(t, err, headErr)
+}
+
 func TestComputeForkChoiceFallsBackForUnresolvedGloasHead(t *testing.T) {
 	executionHash := common.Hash{0x41}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))

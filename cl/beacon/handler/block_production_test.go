@@ -4808,6 +4808,33 @@ func produceBodyWithBundle(t *testing.T, version clparams.StateVersion, bundle *
 	return body, err
 }
 
+// Before Gloas a rejected head is an ordinary forkchoice update error.
+func TestProduceBeaconBodyKeepsFuluHeadRejectionOutOfGloasVerdict(t *testing.T) {
+	_, blocks, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	h.beaconChainCfg.FuluForkEpoch = 1
+	h.beaconChainCfg.InitializeForkSchedule()
+	fcu.ApplyGloasHeadVerdictFn = func(common.Hash, bool, error) bool {
+		t.Error("a Fulu verdict reached ApplyGloasHeadVerdict")
+		return true
+	}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.FuluVersion).
+		Return(nil, false, execution_client.ErrInvalidEnvelope)
+	h.engine = engine
+
+	baseBlock := blocks[len(blocks)-1].Block
+	baseBlockRoot, err := baseBlock.HashSSZ()
+	require.NoError(t, err)
+
+	_, _, err = h.produceBeaconBody(
+		t.Context(), baseBlock.Slot, baseBlockRoot, postState, baseBlock.Slot+1,
+		common.Bytes96{0xc0}, common.Hash{},
+	)
+
+	require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+	require.NotErrorIs(t, err, errForkChoiceHeadChanged)
+}
+
 func TestProduceBeaconBodyAcceptsMissingBlobsBundleBeforeDeneb(t *testing.T) {
 	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
 
