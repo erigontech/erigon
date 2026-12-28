@@ -904,16 +904,23 @@ func (f *readdirFailingFile) Readdir(n int) ([]os.FileInfo, error) {
 }
 
 func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *testing.T) {
-	mem := afero.NewMemMapFs()
-	s := newBatchHarness(t, mem).storage
-	writeLoose(t, s, common.Hash{1}, 35_000)
-	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_123, 0, 1)))
-	writeLoose(t, s, common.Hash{3}, 45_500)
+	for _, test := range []struct {
+		name                string
+		looseSlot, packSlot uint64
+	}{
+		{name: "the earliest column is loose", looseSlot: 35_000, packSlot: 35_123},
+		{name: "the earliest column is packed", looseSlot: 35_123, packSlot: 35_000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mem := afero.NewMemMapFs()
+			s := newBatchHarness(t, mem).storage
+			writeLoose(t, s, common.Hash{1}, test.looseSlot)
+			require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(test.packSlot, 0, 1)))
+			writeLoose(t, s, common.Hash{3}, 45_500)
 
-	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot()
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, uint64(35_000), slot)
+			requireEarliest(t, newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage, 35_000)
+		})
+	}
 }
 
 func TestEarliestStoredSlotFollowsARemovalThroughAnotherSlotOfTheBucket(t *testing.T) {

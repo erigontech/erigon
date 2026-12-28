@@ -591,6 +591,40 @@ func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
 	require.Equal(t, uint64(15_000), state.GetEarliestAvailableSlot())
 }
 
+func TestDownloadRequestAsksForTheColumnsOfACorruptPackSkippedByTheEarliestSlotScan(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	initTestBeaconConfig(&cfg)
+	const slot = 35_123
+	root := common.Hash{1}
+	fs := afero.NewMemMapFs()
+	store := blob_storage.NewDataColumnStore(fs, &cfg, beaconevents.NewEventEmitter())
+	column := func(index uint64) *cltypes.DataColumnSidecar {
+		sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.FuluVersion)
+		sidecar.Index = index
+		sidecar.SignedBlockHeader.Header.Slot = slot
+		return sidecar
+	}
+	require.NoError(t, store.WriteColumnSidecarsBatch(t.Context(), root, []*cltypes.DataColumnSidecar{column(1), column(2)}))
+	require.NoError(t, store.WriteColumnSidecars(t.Context(), root, 0, column(0)))
+	saved, err := store.GetSavedColumnIndex(t.Context(), slot, root)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 1, 2}, saved)
+	packPath := fmt.Sprintf("%d/packs/%s.pack", slot/10_000, root)
+	packBytes, err := afero.ReadFile(fs, packPath)
+	require.NoError(t, err)
+	packBytes[0] ^= 0xff
+	require.NoError(t, afero.WriteFile(fs, packPath, packBytes, 0o644))
+
+	d := &peerdas{state: peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}), columnStorage: store}
+	require.NoError(t, d.PruneBelow(5_000))
+
+	req, err := initializeDownloadRequestFromRecoveryDetails(
+		[]*blobRecoveryMetadata{{blockRoot: root, slot: slot}}, nil, &cfg, store,
+		map[cltypes.CustodyIndex]bool{0: true, 1: true, 2: true})
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]bool{1: true, 2: true}, req.downloadTable[downloadTableEntry{blockRoot: root, slot: slot}])
+}
+
 func TestPeerDasPruneBelowKeepsTheLocalReadFloorWhenTheCutoffMovesBack(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	initTestBeaconConfig(&cfg)

@@ -472,6 +472,8 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 			return
 		}
 		if _, done := peeked[root.String()]; done {
+			// The pack may be corrupt and is not opened here, so the next lookup must check it.
+			s.bitmaps.forget(root)
 			return
 		}
 		pk, err := s.openPackFile(packs + "/" + f.Name())
