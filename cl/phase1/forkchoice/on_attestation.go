@@ -128,6 +128,10 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	if izarEpoch := f.beaconCfg.IzarForkEpoch; izarEpoch > 0 && target.Epoch == izarEpoch {
+		lastHezeSlot := izarEpoch*f.beaconCfg.SlotsPerEpoch - 1
+		dependentSlot = lastHezeSlot
+	}
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -359,6 +363,9 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 		f.queueVotes(message, indices)
 		return
 	}
+	if message.Epoch < f.firstVoteEpoch() {
+		return
+	}
 	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
 	for _, index := range indices {
 		f.applyLatestMessage(index, message, gloas)
@@ -391,12 +398,22 @@ func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
 		return
 	}
 	gloas := f.prepareVoteUpdate(currentSlot)
+	firstEpoch := f.firstVoteEpoch()
 	for index, message := range pending {
-		f.applyLatestMessage(index, message, gloas)
+		if message.Epoch >= firstEpoch {
+			f.applyLatestMessage(index, message, gloas)
+		}
 	}
 	delete(f.pendingVotes, slot)
 	clear(pending)
 	f.drainedVotes = pending
+}
+
+func (f *ForkChoiceStore) firstVoteEpoch() uint64 {
+	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.IzarForkEpoch {
+		return 0
+	}
+	return f.beaconCfg.IzarForkEpoch
 }
 
 func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
@@ -408,9 +425,6 @@ func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
 }
 
 func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage, gloas bool) {
-	if message.Epoch < f.beaconCfg.IzarForkEpoch && f.computeEpochAtSlot(f.Slot()) >= f.beaconCfg.IzarForkEpoch {
-		return
-	}
 	if f.isUnequivocating(index) {
 		return
 	}
