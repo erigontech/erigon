@@ -1241,7 +1241,7 @@ func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {
 	historyEnd, _ := coverageEndFrom(ht.files, frontier)
 	idxEnd, _ := coverageEndFrom(ht.iit.files, frontier)
 	if end := min(historyEnd, idxEnd); prg.TxTo > end {
-		return fmt.Errorf("gap between snapshot files and DB for history %s: readable files end at txNum %d but the DB was pruned up to %d; if only accessor files are missing, run `erigon snapshots index --datadir <datadir>` to rebuild them, otherwise run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", ht.h.FilenameBase, end, prg.TxTo)
+		return fmt.Errorf("%w for history %s: readable files end at txNum %d but the DB was pruned up to %d; if only accessor files are missing, run `erigon snapshots index --datadir <datadir>` to rebuild them, otherwise run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", ErrFilesDBGap, ht.h.FilenameBase, end, prg.TxTo)
 	}
 	return nil
 }

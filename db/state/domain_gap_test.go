@@ -121,7 +121,9 @@ func TestDomain_RmStateLatestHole(t *testing.T) {
 	require.Equal(t, v1, got, "stale value served from below the hole")
 
 	// The gap check catches what GetLatest cannot.
-	require.ErrorContains(t, drt.checkFilesDBGap(tx), "gap between snapshot files and DB")
+	gapErr := drt.checkFilesDBGap(tx)
+	require.ErrorContains(t, gapErr, "gap between snapshot files and DB")
+	require.ErrorIs(t, gapErr, ErrFilesDBGap, "a set-level gap must be identifiable, not only readable")
 }
 
 // TestInvertedIndex_RmStateLatestHole verifies the standalone-index gap check with
@@ -167,7 +169,9 @@ func TestInvertedIndex_RmStateLatestHole(t *testing.T) {
 	ic = ii.beginForTests()
 	defer ic.Close()
 	require.Less(t, ic.files.EndTxNum(), filesEnd, "newest file dropped")
-	require.ErrorContains(t, ic.checkFilesDBGap(tx), "gap between snapshot files and DB")
+	gapErr := ic.checkFilesDBGap(tx)
+	require.ErrorContains(t, gapErr, "gap between snapshot files and DB")
+	require.ErrorIs(t, gapErr, ErrFilesDBGap, "a set-level gap must be identifiable, not only readable")
 }
 
 // TestDomain_UnwindTruncatedVisibleSetIsNotAGap reproduces the soak failure of
@@ -320,4 +324,47 @@ func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
 	defer drt.Close()
 	require.NoError(t, drt.checkFilesDBGap(tx),
 		"every value the DB pruned is in a .kv file; sparser history is not a hole in them")
+}
+
+// TestHistory_FilesDBGapIsIdentifiable covers the history variant of the gap
+// check, which reports READABLE coverage: a history file whose accessor has not
+// been built yet does not count, so the readable end sits below the files on
+// disk while the DB prune mark has already moved past it. That is the shape
+// seen in a running node, and the one the lifecycle must not charge to the file
+// it happened to be building.
+func TestHistory_FilesDBGapIsIdentifiable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const aggStep = uint64(4)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	k := []byte("gap-key")
+	drt := d.beginForTests()
+	w := drt.NewWriter(db)
+	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	drt.Close()
+
+	require.NoError(t, d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+
+	drt = d.beginForTests()
+	defer drt.Close()
+	require.NoError(t, drt.ht.checkFilesDBGap(tx), "healthy: prune mark within readable coverage")
+
+	// Move the history prune mark past where the readable files end.
+	historyEnd, _ := coverageEndFrom(drt.ht.files, drt.ht.h.readFrontier.Load())
+	require.NoError(t, SavePruneValProgress(tx, drt.ht.h.ValuesTable,
+		&prune.Stat{TxFrom: 0, TxTo: historyEnd + aggStep}))
+
+	gapErr := drt.ht.checkFilesDBGap(tx)
+	require.ErrorIs(t, gapErr, ErrFilesDBGap, "a set-level gap must be identifiable, not only readable")
+	require.ErrorContains(t, gapErr, "readable files end at")
 }

@@ -130,3 +130,20 @@ func TestProductionIndexBuilder_E2FailureStillBuildsE3(t *testing.T) {
 	require.True(t, e3Called, "E3 accessors must be built even when E2 fails")
 	require.ErrorIs(t, err, e2Err, "the E2 failure must still be reported")
 }
+
+// A files-DB gap is a property of the datadir's coverage, not of whichever
+// file happened to trigger the sweep. Charged as a per-file failure it would
+// quarantine good files on the fifth sweep, and a quarantined file stays
+// skipped until a ChangeSet arrives for it.
+func TestAsPause_AFilesDBGapDoesNotBlameTheTriggeringFile(t *testing.T) {
+	err := asPause(fmt.Errorf("can't build missed indices: %w", state.ErrFilesDBGap))
+	require.ErrorIs(t, err, validation.ErrPause)
+	require.ErrorIs(t, err, state.ErrFilesDBGap, "the cause must survive the pause wrap")
+}
+
+func TestAsPause_AnUnrelatedBuildFailureStillCountsAgainstTheFile(t *testing.T) {
+	cause := errors.New("recsplit: corrupt index")
+	err := asPause(cause)
+	require.NotErrorIs(t, err, validation.ErrPause)
+	require.ErrorIs(t, err, cause)
+}

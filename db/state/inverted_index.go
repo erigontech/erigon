@@ -917,8 +917,8 @@ func (iit *InvertedIndexRoTx) checkFilesDBGap(tx kv.Tx) error {
 	}
 	// On-disk coverage, not the visible set — see DomainRoTx.checkFilesDBGap.
 	if filesEnd := iit.ii.dirtyFilesEndTxNumMinimax(); prg.TxTo > filesEnd {
-		return fmt.Errorf("gap between snapshot files and DB for index %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset`?",
-			iit.ii.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
+		return fmt.Errorf("%w for index %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset`?",
+			ErrFilesDBGap, iit.ii.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
 	}
 	return nil
 }

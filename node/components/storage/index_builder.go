@@ -127,16 +127,19 @@ func (b *productionIndexBuilder) BuildMissedIndices(ctx context.Context, primary
 	return nil
 }
 
-// asPause marks the build failures that resolve themselves, so the driver
-// retries the file instead of counting it toward quarantine. A bootstrap scan
-// runs before the inputs it needs have all arrived — each salt lands as a file
-// of its own, and the segments are still downloading — and it fails for every
-// file at once, so treating those as final strands the whole set.
+// asPause marks the build failures the driver must retry rather than count
+// toward quarantine. Two reasons qualify. A bootstrap scan runs before the
+// inputs it needs have all arrived — each salt lands as a file of its own, and
+// the segments are still downloading — and it fails for every file at once, so
+// treating those as final strands the whole set. A files-DB gap is a fact about
+// the datadir's coverage rather than about the file being built, so it must not
+// be charged to whichever file happened to trigger the sweep.
 func asPause(err error) error {
 	switch {
 	case errors.Is(err, snaptype.ErrSaltNotFound),
 		errors.Is(err, state.ErrStateSaltNotFound),
-		errors.Is(err, snapshotsync.ErrSegmentsNotReady):
+		errors.Is(err, snapshotsync.ErrSegmentsNotReady),
+		errors.Is(err, state.ErrFilesDBGap):
 		return fmt.Errorf("%w: %w", validation.ErrPause, err)
 	}
 	return err

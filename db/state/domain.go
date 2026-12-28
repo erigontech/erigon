@@ -2314,6 +2314,11 @@ func (dt *DomainRoTx) CanPruneUntil(tx kv.Tx, untilTx uint64) bool {
 	return canHistory || canDomain
 }
 
+// ErrFilesDBGap marks the datadir having been pruned past what its files
+// cover. It is a property of the file set, so a caller sweeping one file at a
+// time must not charge it to whichever file happened to trigger the check.
+var ErrFilesDBGap = errors.New("gap between snapshot files and DB")
+
 func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
 	prg, err := GetPruneValProgress(tx, []byte(dt.d.ValuesTable))
 	if err != nil {
@@ -2326,8 +2331,8 @@ func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
 	// history either: history has its own prune mark and is routinely
 	// sparser. The question here is whether these values are THERE.
 	if filesEnd := dt.d.dirtyFiles.EndTxNumMax(); prg.TxTo > filesEnd {
-		return fmt.Errorf("gap between snapshot files and DB for domain %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset` (or `integration stage_custom_trace --reset` for custom-trace domains)?",
-			dt.d.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
+		return fmt.Errorf("%w for domain %s: files end at txNum %d but the DB was pruned up to %d — [%d, %d) is in neither. Maybe you removed snapshot files (e.g. `snapshots rm-state --latest`) but forgot to run `integration stage_exec --reset` (or `integration stage_custom_trace --reset` for custom-trace domains)?",
+			ErrFilesDBGap, dt.d.FilenameBase, filesEnd, prg.TxTo, filesEnd, prg.TxTo)
 	}
 	return nil
 }
