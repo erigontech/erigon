@@ -464,7 +464,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
 				&cltypes.BeaconBlocksByRangeRequest{StartSlot: tc.start, Count: tc.count, Step: 1})
 
-			require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+			require.NoError(t, runHandler(t, c, stream, c.beaconBlocksByRangeHandler))
 
 			if tc.start > forkChoice.HeadSlotVal {
 				require.Zero(t, forkChoice.AncestorCalls.Load(), "the range starts after the head")
