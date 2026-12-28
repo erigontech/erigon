@@ -40,6 +40,7 @@ import (
 type gossipNode struct {
 	*exchange
 	host      host.Host
+	join      func() // starts the exchange and subscribes to the topic
 	topic     *pubsub.Topic
 	completed chan []byte // encoded columns that the exchange completed
 	full      chan []byte // full columns from other peers, also duplicates
@@ -57,27 +58,29 @@ func (t recvTracer) RecvRPC(rpc *pubsub.RPC) {
 		t.full <- m.Data
 	}
 }
-func (recvTracer) SendRPC(*pubsub.RPC, peer.ID)             {}
-func (recvTracer) OnNewOutboundStream(peer.ID, protocol.ID) {}
-func (recvTracer) OnClosedOutboundStream(peer.ID)           {}
+func (recvTracer) SendRPC(*pubsub.RPC, peer.ID)                         {}
+func (recvTracer) SendRPCCompleted(*pubsub.RPC, peer.ID, time.Duration) {}
+func (recvTracer) OnNewOutboundStream(peer.ID, protocol.ID)             {}
+func (recvTracer) OnClosedOutboundStream(peer.ID)                       {}
 
 func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, partial bool) *gossipNode {
 	h, err := network.GenPeer()
 	require.NoError(t, err)
 	node := &gossipNode{host: h, completed: make(chan []byte, 10), full: make(chan []byte, 10), delivered: make(chan []byte, 10)}
-	node.exchange = newExchange(t.Context(), exchangeConfig{
-		beacon:      &clparams.MainnetBeaconConfig,
-		currentSlot: func() uint64 { return testSlot },
-		block:       func(common.Hash) (blockInfo, error) { return block, nil },
-		topic:       func(_, column uint64) (string, bool) { return testTopic(column), true },
-		cells:       testPrepare(block.commitments.Len()),
+	node.exchange = newExchange(t.Context(), &clparams.MainnetBeaconConfig, func() uint64 { return testSlot })
+
+	funcs := nodeFuncs{
+		block: func(common.Hash) (blockInfo, bool, error) { return block, true, nil },
+		topic: func(_, column uint64) (string, bool) { return testTopic(column), true },
+		cells: testPrepare(block.commitments.Len()),
 		complete: func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error {
 			encoded, err := columns[0].EncodeSSZ(nil)
 			assert.NoError(t, err)
 			node.completed <- encoded
 			return node.topic.Publish(ctx, encoded)
 		},
-	})
+		useful: func(peer.ID) {},
+	}
 
 	options := []pubsub.Option{
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
@@ -92,23 +95,25 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 	}
 	ps, err := pubsub.NewGossipSub(t.Context(), h, options...)
 	require.NoError(t, err)
-	node.topic, err = ps.Join(testTopic(1), topicOptions...)
-	require.NoError(t, err)
-	subscription, err := node.topic.Subscribe()
-	require.NoError(t, err)
-	go func() {
-		for {
-			m, err := subscription.Next(t.Context())
-			if err != nil {
-				return
-			}
-			if m.ReceivedFrom != h.ID() {
-				node.delivered <- m.Data
-			}
+	node.join = func() {
+		if partial {
+			node.start(ps, funcs)
 		}
-	}()
-	if partial {
-		node.start(ps)
+		node.topic, err = ps.Join(testTopic(1), topicOptions...)
+		require.NoError(t, err)
+		subscription, err := node.topic.Subscribe()
+		require.NoError(t, err)
+		go func() {
+			for {
+				m, err := subscription.Next(t.Context())
+				if err != nil {
+					return
+				}
+				if m.ReceivedFrom != h.ID() {
+					node.delivered <- m.Data
+				}
+			}
+		}()
 	}
 	return node
 }
@@ -140,12 +145,16 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		connect(a, b)
 		connect(b, c)
 		connect(c, plain)
+		wait(time.Second) // the streams open before the exchange starts
+		for _, node := range []*gossipNode{a, b, c, plain} {
+			node.join()
+		}
 		wait(3 * time.Second)
 
 		for _, node := range []*gossipNode{a, b, c} {
-			require.NoError(t, node.addBlock(testRoot))
+			node.addBlock(testRoot, testSlot)
 		}
-		require.NoError(t, a.addColumn(column))
+		offerColumn(t, a.exchange, column)
 		wait(time.Second)
 		for _, node := range []*gossipNode{b, c} {
 			require.Len(t, node.completed, 1)
@@ -156,13 +165,15 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		require.Equal(t, encoded, <-plain.delivered)
 
 		late := newGossipNode(t, network, block, true)
+		late.join()
 		connect(b, late)
-		require.NoError(t, late.addBlock(testRoot))
+		late.addBlock(testRoot, testSlot)
 		wait(3 * time.Second)
 		require.Len(t, late.completed, 1)
 
 		for _, node := range []*gossipNode{a, b, c, late} {
 			require.Empty(t, node.full, "nodes with partial messages do not get the full column")
+			require.Zero(t, node.outbound.bytes, "pubsub reports every sent message")
 		}
 		require.Len(t, plain.full, 1, "the full column comes only once")
 		require.NoError(t, network.Close())

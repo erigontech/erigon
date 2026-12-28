@@ -35,19 +35,16 @@ const (
 	// The intervals are a bit shorter than full refreshes, so that a refresh does not come just before the end of one.
 	repeatInterval      = 3*refreshInterval - 100*time.Millisecond
 	quickRepeatInterval = refreshInterval - 100*time.Millisecond
-	// A peer that still requests a cell this long after the node queued it for sending probably did not get it. Then the
-	// cell is sent again, at most maxResends times.
+	// A peer that still requests a cell this long after the node sent it probably did not get it. Then the cell is sent
+	// again, at most maxResends times.
 	resendAfter = time.Second
 	maxResends  = 2
 )
 
 var errNonCanonicalSSZ = errors.New("non-canonical SSZ")
 
-// outboundStream identifies one outbound stream to a peer.
-type outboundStream struct{ _ byte }
-
 type sentCell struct {
-	at    time.Time // the last time
+	at    time.Time // when it was queued for sending the last time
 	times int
 }
 
@@ -74,18 +71,21 @@ func (p *peerState) update(available, requests bitfield.Bitlist, now time.Time) 
 	p.available, p.requests, p.requestedAt = available, requests, now
 }
 
-// wantedCells returns the cells of the column that the peer requests, without those that can still be on their way.
-func (p *peerState) wantedCells(column *columnSnapshot) bitfield.Bitlist {
+// wantedCells returns the cells of the column that the peer requests, without those that can still be on their way. idle
+// reports whether no cells are queued for the peer, and idleSince since when.
+func (p *peerState) wantedCells(column *columnSnapshot, idleSince time.Time, idle bool) bitfield.Bitlist {
 	wanted := bitfield.NewBitlist(uint64(len(column.cells)))
 	if p.requests.Len() != wanted.Len() {
 		return wanted
 	}
+	mayResend := idle && p.requestedAt.Sub(idleSince) >= resendAfter
 	for i, cell := range column.cells {
 		blob := uint64(i)
 		if cell == nil || !p.requests.BitAt(blob) || p.available.BitAt(blob) {
 			continue
 		}
-		if i < len(p.sent) && (p.sent[i].times > maxResends || p.requestedAt.Sub(p.sent[i].at) < resendAfter) {
+		if i < len(p.sent) && p.sent[i].times > 0 &&
+			(!mayResend || p.sent[i].times > maxResends || p.requestedAt.Sub(p.sent[i].at) < resendAfter) {
 			continue
 		}
 		wanted.SetBitAt(blob, true)
