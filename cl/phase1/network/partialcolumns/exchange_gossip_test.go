@@ -18,7 +18,6 @@ package partialcolumns
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,7 +25,10 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsub_pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -39,23 +41,39 @@ type gossipNode struct {
 	*exchange
 	host      host.Host
 	topic     *pubsub.Topic
-	completed chan []byte  // encoded columns that the exchange completed
-	full      atomic.Int32 // full columns from other peers
+	completed chan []byte // encoded columns that the exchange completed
+	full      chan []byte // full columns from other peers, also duplicates
+	delivered chan []byte // full columns from other peers that the subscription got
 }
+
+// recvTracer hands over the full messages of every RPC.
+type recvTracer struct {
+	sendTracer
+	full chan<- []byte
+}
+
+func (t recvTracer) RecvRPC(rpc *pubsub.RPC) {
+	for _, m := range rpc.Publish {
+		t.full <- m.Data
+	}
+}
+func (recvTracer) SendRPC(*pubsub.RPC, peer.ID)             {}
+func (recvTracer) OnNewOutboundStream(peer.ID, protocol.ID) {}
+func (recvTracer) OnClosedOutboundStream(peer.ID)           {}
 
 func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, partial bool) *gossipNode {
 	h, err := network.GenPeer()
 	require.NoError(t, err)
-	node := &gossipNode{host: h, completed: make(chan []byte, 10)}
+	node := &gossipNode{host: h, completed: make(chan []byte, 10), full: make(chan []byte, 10), delivered: make(chan []byte, 10)}
 	node.exchange = newExchange(t.Context(), exchangeConfig{
 		beacon:      &clparams.MainnetBeaconConfig,
 		currentSlot: func() uint64 { return testSlot },
 		block:       func(common.Hash) (blockInfo, error) { return block, nil },
 		topic:       func(_, column uint64) (string, bool) { return testTopic(column), true },
-		cells:       testPrepare,
+		cells:       testPrepare(block.commitments.Len()),
 		complete: func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error {
 			encoded, err := columns[0].EncodeSSZ(nil)
-			require.NoError(t, err)
+			assert.NoError(t, err)
 			node.completed <- encoded
 			return node.topic.Publish(ctx, encoded)
 		},
@@ -64,6 +82,7 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 	options := []pubsub.Option{
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
 		pubsub.WithNoAuthor(),
+		pubsub.WithRawTracer(recvTracer{full: node.full}),
 		pubsub.WithMessageIdFn(func(m *pubsub_pb.Message) string { return string(m.Data) }),
 	}
 	var topicOptions []pubsub.TopicOpt
@@ -84,7 +103,7 @@ func newGossipNode(t *testing.T, network mocknet.Mocknet, block blockInfo, parti
 				return
 			}
 			if m.ReceivedFrom != h.ID() {
-				node.full.Add(1)
+				node.delivered <- m.Data
 			}
 		}
 	}()
@@ -132,7 +151,9 @@ func TestExchangeOverGossipsub(t *testing.T) {
 			require.Len(t, node.completed, 1)
 			require.Equal(t, encoded, <-node.completed)
 		}
-		require.EqualValues(t, 1, plain.full.Load(), "a node without partial messages gets the full column")
+		require.Len(t, plain.full, 1, "a node without partial messages gets the full column")
+		require.Len(t, plain.delivered, 1)
+		require.Equal(t, encoded, <-plain.delivered)
 
 		late := newGossipNode(t, network, block, true)
 		connect(b, late)
@@ -141,8 +162,9 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		require.Len(t, late.completed, 1)
 
 		for _, node := range []*gossipNode{a, b, c, late} {
-			require.Zero(t, node.full.Load(), "nodes with partial messages do not get the full column")
+			require.Empty(t, node.full, "nodes with partial messages do not get the full column")
 		}
+		require.Len(t, plain.full, 1, "the full column comes only once")
 		require.NoError(t, network.Close())
 	})
 }

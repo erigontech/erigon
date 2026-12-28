@@ -35,8 +35,8 @@ const (
 	// The intervals are a bit shorter than full refreshes, so that a refresh does not come just before the end of one.
 	repeatInterval      = 3*refreshInterval - 100*time.Millisecond
 	quickRepeatInterval = refreshInterval - 100*time.Millisecond
-	// A peer that still requests a cell this long after it was sent probably did not get it. Then the cell is sent again,
-	// at most maxResends times.
+	// A peer that still requests a cell this long after the node queued it for sending probably did not get it. Then the
+	// cell is sent again, at most maxResends times.
 	resendAfter = time.Second
 	maxResends  = 2
 )
@@ -63,7 +63,7 @@ type peerState struct {
 
 	sent []sentCell // one for each blob, or nil before the first cell
 
-	told    bitfield.Bitlist // the cells that the peer knows the node has
+	told    bitfield.Bitlist // the cells that the node has, as last sent to the peer; the message can still get lost
 	toldAt  time.Time
 	repeats int
 }
@@ -102,23 +102,16 @@ func (p *peerState) needsMetadata(column *columnSnapshot, have bitfield.Bitlist,
 		return false
 	}
 	interval := repeatInterval
-	if p.repeats == 0 || p.offers(column) {
+	if p.repeats == 0 || p.offers(have) {
 		interval = quickRepeatInterval
 	}
 	return now.Sub(p.toldAt) >= interval
 }
 
 // offers reports whether the peer has a cell that the node misses.
-func (p *peerState) offers(column *columnSnapshot) bool {
-	if p.available.Len() != uint64(len(column.cells)) {
-		return false
-	}
-	for blob, cell := range column.cells {
-		if cell == nil && p.available.BitAt(uint64(blob)) {
-			return true
-		}
-	}
-	return false
+func (p *peerState) offers(have bitfield.Bitlist) bool {
+	all, err := have.Contains(p.available)
+	return err == nil && !all
 }
 
 // delivered notes a message with the metadata and the given cells that is on its way to the peer.
@@ -167,7 +160,7 @@ func decodeMetadata(data []byte, maxBlobs uint64) (available, requests bitfield.
 	if limit := maxMetadataSize(int(maxBlobs)); len(data) > limit {
 		return nil, nil, fmt.Errorf("parts metadata has %d bytes, want at most %d", len(data), limit)
 	}
-	metadata := cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion)
+	metadata := &cltypes.PartialDataColumnPartsMetadata{}
 	if err := decodeCanonicalSSZ(metadata, data, clparams.GloasVersion); err != nil {
 		return nil, nil, err
 	}

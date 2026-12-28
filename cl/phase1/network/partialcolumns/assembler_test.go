@@ -990,7 +990,7 @@ func TestAssemblerSnapshot(t *testing.T) {
 
 		cell := testCell(1, 1)
 		require.Equal(t, &columnSnapshot{
-			root: testRoot, slot: 10, version: clparams.GloasVersion, index: 1,
+			slot: 10, version: clparams.GloasVersion,
 			cells: []*cltypes.Cell{nil, cell.Cell}, proofs: []*cltypes.KZGProof{nil, cell.Proof}, missing: 1,
 		}, before, "a snapshot does not change later")
 		after, _ := h.snapshot(testRoot, 1)
