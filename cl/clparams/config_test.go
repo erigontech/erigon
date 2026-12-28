@@ -104,6 +104,17 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigRejectsZeroSlotsPerEpoch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: "+preset+"\nSLOTS_PER_EPOCH: 0\n"), 0o600))
+			_, _, err := CustomConfig(path)
+			require.ErrorContains(t, err, "SLOTS_PER_EPOCH must be positive")
+		})
+	}
+}
+
 func TestCustomConfigReadsSlotDuration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	for _, test := range []struct {
