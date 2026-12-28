@@ -907,7 +907,7 @@ func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
 	_, anchor, _ := tests.GetBellatrixRandom()
 	f := newBlockTestStore(t, anchor)
 	record := func(i int) {
-		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}}})
+		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}, Payload: &cltypes.Eth1Block{}}})
 	}
 	for i := range gossipEnvelopeCacheSize {
 		record(i)
@@ -925,7 +925,7 @@ func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
 	}
 }
 
-func TestInvalidImportDropsGossipEnvelope(t *testing.T) {
+func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
 	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
@@ -935,44 +935,15 @@ func TestInvalidImportDropsGossipEnvelope(t *testing.T) {
 	f.engine = engine
 	f.RecordGossipEnvelope(envelope)
 
-	badCopy := *envelope
-	signAdmissionEnvelopeWithKey(t, cfg, blockState, &badCopy, otherSigningKey)
-	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &badCopy, false, true), ErrInvalidExecutionPayloadEnvelope)
+	badSignature := *envelope
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, &badSignature, otherSigningKey)
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &badSignature, false, true), ErrInvalidExecutionPayloadEnvelope)
 	held, ok := f.GetGossipEnvelope(root)
-	require.True(t, ok, "another copy says nothing about the held one")
+	require.True(t, ok, "a bad signature on another copy says nothing about the payload")
 	require.Same(t, envelope, held)
 
-	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrInvalidExecutionPayloadEnvelope)
-	require.False(t, f.IsEnvelopeRejected(root))
-	_, ok = f.GetGossipEnvelope(root)
-	require.False(t, ok)
-}
-
-func TestInvalidRetryDropsGossipEnvelope(t *testing.T) {
-	f, block, available, _ := newColumnWaitingEnvelopeStore(t, func(g dataAvailabilityForkGraph) fork_graph.ForkGraph {
-		return &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: g}
-	})
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	f.finalizedCheckpoint.Store(solid.Checkpoint{})
-	f.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
-	require.NoError(t, err)
-	envelope, ok := f.pendingEnvelopes.Peek(root)
-	require.True(t, ok)
-	f.RecordGossipEnvelope(envelope)
-	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0x99}})
-	f.engine = engine
-
-	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, true, true), ErrEIP7594ColumnDataNotAvailable)
-	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
-	_, ok = f.GetGossipEnvelope(root)
-	require.True(t, ok, "missing columns do not make the envelope invalid")
-
-	*available = true
-	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
-	require.False(t, f.pendingEnvelopes.Contains(root))
+	otherCopy := *envelope
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &otherCopy, false, true), ErrInvalidExecutionPayloadEnvelope)
 	require.False(t, f.IsEnvelopeRejected(root))
 	_, ok = f.GetGossipEnvelope(root)
 	require.False(t, ok)

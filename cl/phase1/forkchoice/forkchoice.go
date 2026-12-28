@@ -682,7 +682,11 @@ func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExe
 }
 
 func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
-	return f.gossipEnvelopes.Peek(blockRoot)
+	signedEnvelope, ok := f.gossipEnvelopes.Peek(blockRoot)
+	if !ok || f.executionHashMarkedInvalid(signedEnvelope.Message.Payload.BlockHash) {
+		return nil, false
+	}
+	return signedEnvelope, true
 }
 
 func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
