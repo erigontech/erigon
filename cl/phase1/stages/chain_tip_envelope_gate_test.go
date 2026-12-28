@@ -550,9 +550,13 @@ func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
 }
 
 func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
-	f, _, _ := newAnchorGateFixture(t)
+	f, store, _ := newAnchorGateFixture(t)
 	hits := countCheckpointRequests(t, f.cfg)
 	require.NoError(t, f.graph.parentState.SetSlot(f.cfg.beaconCfg.GenesisSlot))
+	f.graph.current = store.AnchorRoot()
+	anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
+	require.NoError(t, err)
+	require.Equal(t, f.cfg.beaconCfg.GenesisSlot, anchor.Slot())
 
 	require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
