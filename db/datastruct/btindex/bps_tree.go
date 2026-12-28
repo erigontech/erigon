@@ -68,7 +68,7 @@ func NewBpsTreeWithNodes(kv *seg.Reader, offt *eliasfano32.EliasFano, m uint64, 
 	bt.setPrefixIndex(nd)
 	if envAssertBTKeys {
 		for i := range bt.numNodes() {
-			if cmp := bt.compareKey(kv, bt.nodeKey(i), bt.nodeDi(i)); cmp != 0 {
+			if cmp, _ := bt.compareKey(kv, bt.nodeKey(i), bt.nodeDi(i)); cmp != 0 {
 				panic(fmt.Errorf("key mismatch at di=%d i=%d cmp=%d", bt.nodeDi(i), i, cmp))
 			}
 			kv.Skip() // skip value
@@ -132,12 +132,13 @@ func (b *BpsTree) nodeDi(i int) uint64 { return uint64(i) * b.nodeStride }
 // Returns Compare(key, fileKey): 0 on match, <0 if key < fileKey, >0 if key > fileKey.
 // On match, g is advanced past the key (ready to read value). On mismatch, g position is reset.
 // Panics if di >= offt.Count().
-func (b *BpsTree) compareKey(g *seg.Reader, key []byte, di uint64) int {
+func (b *BpsTree) compareKey(g *seg.Reader, key []byte, di uint64) (int, uint64) {
 	if di >= b.offt.Count() {
 		panic(fmt.Errorf("compareKey: di=%d >= count=%d, file: %s", di, b.offt.Count(), g.FileName()))
 	}
-	g.Reset(b.offt.GetProbe(di, g.Probe()))
-	return g.MatchCmp(key)
+	offset := b.offt.GetProbe(di, g.Probe())
+	g.Reset(offset)
+	return g.MatchCmp(key), offset
 }
 
 type cursorGetter func(k, v []byte, di uint64, g *seg.Reader) *Cursor
@@ -436,7 +437,7 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 	var m uint64
 	var cmp int
 
-	l, r, at, found := b.interpNarrow(g, seekKey, klo, khi, l, r)
+	l, r, at, _, found := b.interpNarrow(g, seekKey, klo, khi, l, r)
 	if found {
 		if err := cur.resetNoRead(at, g); err != nil {
 			return nil, err
@@ -475,7 +476,7 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 			return cur, nil
 		}
 
-		cmp = b.compareKey(g, seekKey, m)
+		cmp, _ = b.compareKey(g, seekKey, m)
 		if b.trace {
 			fmt.Printf("[%d %d] cmp: %d\n", l, r, cmp)
 		}
@@ -545,39 +546,19 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 		defer func() { fmt.Printf("found %x [%d %d]\n", key, l, r) }()
 	}
 
-	var cmp int
-	var m uint64
-	l, r, m, found := b.interpNarrow(g, key, klo, khi, l, r)
+	l, r, _, offset, found := b.interpNarrow(g, key, klo, khi, l, r)
 	if found {
-		return true, b.offt.GetProbe(m, g.Probe()), nil
+		return true, offset, nil
 	}
-	for l < r {
-		m = (l + r) >> 1
-		if r-l <= DefaultBtreeStartSkip {
-			m = l
-			if offset == 0 {
-				offset = b.offt.GetProbe(m, g.Probe())
-				g.Reset(offset)
-			}
-			if cmp = g.MatchCmp(key); cmp < 0 {
-				return false, 0, err
-			} else if cmp > 0 {
-				// on non-match MatchCmp resets position; skip key+value to advance
-				g.Skip()
-				g.Skip()
-				l++
-				continue
-			}
-			return true, b.offt.GetProbe(m, g.Probe()), nil
-		}
-
-		cmp = b.compareKey(g, key, m)
+	for l < r && r-l > DefaultBtreeStartSkip {
+		m := (l + r) >> 1
+		cmp, off := b.compareKey(g, key, m)
 		switch {
 		case cmp == 0:
 			if !g.HasNext() {
 				return false, 0, fmt.Errorf("pair %d/%d key not found in %s", m, b.offt.Count(), g.FileName())
 			}
-			return true, b.offt.GetProbe(m, g.Probe()), nil
+			return true, off, nil
 		case cmp < 0:
 			r = m
 		default:
@@ -588,35 +569,51 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 		}
 	}
 
+	if l < r {
+		offset = b.offt.GetProbe(l, g.Probe())
+		g.Reset(offset)
+		for ; l < r; l++ {
+			if cmp := g.MatchCmp(key); cmp < 0 {
+				return false, 0, nil
+			} else if cmp > 0 {
+				// on non-match MatchCmp resets position; skip key+value to advance
+				g.Skip()
+				offset, _ = g.Skip()
+				continue
+			}
+			return true, offset, nil
+		}
+	}
 	if l >= b.offt.Count() {
 		return false, 0, nil
 	}
-	cmp = b.compareKey(g, key, l)
+	cmp, offset := b.compareKey(g, key, l)
 	if cmp != 0 {
 		return false, 0, nil
 	}
 	if !g.HasNext() {
 		return false, 0, fmt.Errorf("pair %d/%d key not found in %s", l, b.offt.Count(), g.FileName())
 	}
-	return true, b.offt.GetProbe(l, g.Probe()), nil
+	return true, offset, nil
 }
 
 // Interpolation search narrows the window with position estimates from the
 // bound keys; after BtInterpBudget probes fall back to binary. at is meaningful
 // only when found; on the not-found return g is left at the last probe.
-func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64) (nl, nr, at uint64, found bool) {
+func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64) (nl, nr, at, offset uint64, found bool) {
 	if !BtInterp || len(klo) == 0 || len(khi) == 0 {
-		return l, r, 0, false
+		return l, r, 0, 0, false
 	}
 	var kmArr, kloArr, khiArr [64]byte // stack; spills to heap only for keys > 64B
 	km := kmArr[:0]
 	for probes := uint64(0); l < r && r-l > DefaultBtreeStartSkip && probes < BtInterpBudget; probes++ {
 		m := interpMid(key, klo, khi, l, r)
-		g.Reset(b.offt.GetProbe(m, g.Probe()))
+		offset = b.offt.GetProbe(m, g.Probe())
+		g.Reset(offset)
 		km, _ = g.Next(km[:0])
 		switch cmp := bytes.Compare(key, km); {
 		case cmp == 0:
-			return l, r, m, true
+			return l, r, m, offset, true
 		case cmp < 0:
 			r = m
 			khi = append(khiArr[:0], km...)
@@ -625,7 +622,7 @@ func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64)
 			klo = append(kloArr[:0], km...)
 		}
 	}
-	return l, r, 0, false
+	return l, r, 0, 0, false
 }
 
 // interpMid estimates the index of searchKey within [l,r) by linear interpolation on
