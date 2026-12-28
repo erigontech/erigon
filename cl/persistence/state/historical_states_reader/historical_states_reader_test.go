@@ -61,10 +61,7 @@ func replayGloasFixture(t *testing.T, gloas tests.GloasFixture, fullValidation, 
 
 	live, err := preState.Copy()
 	require.NoError(t, err)
-	var expected map[uint64]*state.CachingBeaconState
-	if keepStates {
-		expected = make(map[uint64]*state.CachingBeaconState, len(blocks))
-	}
+	expected := make(map[uint64]*state.CachingBeaconState, len(blocks))
 	for _, block := range blocks {
 		require.NoError(t, transition.TransitionState(live, block, nil, fullValidation))
 		if keepStates {
