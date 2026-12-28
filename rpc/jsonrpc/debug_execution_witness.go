@@ -856,7 +856,7 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+		return nil, fmt.Errorf("%w: debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	info, err := api.resolveWitnessBlock(ctx, tx, blockNrOrHash)
@@ -1152,7 +1152,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 			return nil, err
 		}
 		if firstTxNumInBlock < commitmentStartingTxNum {
-			return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
+			return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
 		}
 	}
 

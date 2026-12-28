@@ -218,6 +218,8 @@ A node without commitment history that runs the head-capture witness cache
 `requested block is outside the head-capture witness cache window` instead, for every
 block above genesis. `commitment history pruned` gives the start of commitment history
 and the first transaction number of the requested block.
+The `requires commitment history` and `commitment history pruned` errors have the code `4444`
+(`Pruned history unavailable`).
 
 ### eth\_fillTransaction
 

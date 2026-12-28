@@ -919,11 +919,61 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
 	got, err := api.GetWitness(ctx, at)
 	require.ErrorContains(t, err, "eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, got)
+
+	got, err = api.GetTxWitness(ctx, at, 0)
+	requirePrunedHistoryCode(t, err)
 	require.Nil(t, got)
 
 	witness, err := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
 	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
 	require.Nil(t, witness)
+}
+
+func TestGetWitnessRejectsPrunedCommitmentHistory(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	debugAPI := newDebugApiForTest(m)
+
+	const blockNumber = 3
+	var firstTxNum uint64
+	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		firstTxNum, err = ethAPI._txNumReader.Min(ctx, tx, blockNumber)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(blockNumber)
+	calls := map[string]func() error{
+		"eth_getWitness":         func() error { _, err := ethAPI.GetWitness(ctx, at); return err },
+		"eth_getTxWitness":       func() error { _, err := ethAPI.GetTxWitness(ctx, at, 0); return err },
+		"debug_executionWitness": func() error { _, err := debugAPI.ExecutionWitness(ctx, at, nil); return err },
+	}
+	setCommitmentStart := func(txNum uint64) {
+		db := historyFloorDB{TemporalRoDB: m.DB, starts: map[kv.Domain]uint64{kv.CommitmentDomain: txNum}}
+		ethAPI.db, debugAPI.db = db, db
+	}
+
+	setCommitmentStart(firstTxNum)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setCommitmentStart(firstTxNum + 1)
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorContains(t, err, "commitment history pruned")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 // A witness whose state nodes are wrong is caught only by the stateless replay, so the
