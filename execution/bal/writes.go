@@ -54,12 +54,7 @@ func Changed[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint32
 	return ok
 }
 
-// ToWriteSet returns the latest BAL changes at or before maxTxIndex as state writes.
-func ToWriteSet(blockAccessList types.BlockAccessList, maxTxIndex uint32) *state.WriteSet {
-	return ToWriteSetAfter(blockAccessList, -1, maxTxIndex)
-}
-
-// ToWriteSetAfter is ToWriteSet limited to fields whose latest change at or before maxTxIndex is after afterTxIndex.
+// ToWriteSetAfter returns as state writes the BAL fields whose latest change at or before maxTxIndex is after afterTxIndex.
 func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, maxTxIndex uint32) *state.WriteSet {
 	writes := &state.WriteSet{}
 	for i := range blockAccessList {

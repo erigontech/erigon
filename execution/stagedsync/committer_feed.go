@@ -41,6 +41,7 @@ func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commit
 // compute-ahead folds of a block hash each key once.
 type balKeys struct {
 	accounts  [][32]byte // zero for an account the BAL only reads
+	changed   int
 	slots     [][32]byte // every account's StorageChanges, concatenated
 	slotStart []int      // account i's slots are slots[slotStart[i]:slotStart[i+1]]
 }
@@ -51,12 +52,13 @@ func hashBALKeys(list types.BlockAccessList) *balKeys {
 	msgs := make([][]byte, 0, len(list))
 	for i := range list {
 		ac := &list[i]
-		if len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges)+len(ac.StorageChanges) > 0 {
+		if writesAccount(ac) {
 			changed = append(changed, i)
 			msgs = append(msgs, ac.Address[:])
 		}
 		k.slotStart[i+1] = k.slotStart[i] + len(ac.StorageChanges)
 	}
+	k.changed = len(msgs)
 	hashed := make([][32]byte, len(msgs))
 	keccak.SumMany256(msgs, hashed)
 	for n, i := range changed {
@@ -76,23 +78,20 @@ func hashBALKeys(list types.BlockAccessList) *balKeys {
 	return k
 }
 
+func writesAccount(ac *types.AccountChanges) bool {
+	return len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges)+len(ac.StorageChanges) > 0
+}
+
 // prefetchBAL queues the branch walk of every account and slot the BAL changes.
 func (cc *commitmentCalculator) prefetchBAL(list types.BlockAccessList, keys *balKeys) {
 	for i := range list {
-		ac := &list[i]
-		queued := len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges) > 0
-		if queued {
-			cc.queueBranch(keys.accounts[i][:], nil)
+		if !writesAccount(&list[i]) {
+			continue
 		}
-		for j := range ac.StorageChanges {
-			if len(ac.StorageChanges[j].Changes) == 0 {
-				continue
-			}
-			if !queued {
-				cc.queueBranch(keys.accounts[i][:], nil)
-				queued = true
-			}
-			cc.queueBranch(keys.accounts[i][:], keys.slots[keys.slotStart[i]+j][:])
+		account := keys.accounts[i][:]
+		cc.queueBranch(account, nil)
+		for j := keys.slotStart[i]; j < keys.slotStart[i+1]; j++ {
+			cc.queueBranch(account, keys.slots[j][:])
 		}
 	}
 }
@@ -104,6 +103,17 @@ type feedBuffer struct {
 	values  []byte
 }
 
+func (f *feedBuffer) appendSlot(view *state.VersionMapView, addr accounts.Address, slot accounts.StorageKey, hash [32]byte) {
+	at := len(f.values)
+	if val, ok := view.GetStorage(addr, slot); ok && !val.IsZero() {
+		n := val.ByteLen()
+		f.values = f.values[:at+n]
+		val.WriteToSlice(f.values[at:])
+	}
+	end := len(f.values)
+	f.slots = append(f.slots, commitment.FeedSlot{Hash: hash, Value: f.values[at:end:end]})
+}
+
 // emitBALFeed is accumulateTouched over bal.ToWriteSetAfter(list, afterTxIndex, maxTxIndex) followed by
 // emitTouchedFeed, walking the BAL once with its keys hashed beforehand.
 func (cc *commitmentCalculator) emitBALFeed(view *state.VersionMapView, list types.BlockAccessList, keys *balKeys, afterTxIndex int64, maxTxIndex uint32) error {
@@ -112,8 +122,8 @@ func (cc *commitmentCalculator) emitBALFeed(view *state.VersionMapView, list typ
 	}
 	f := &cc.feed
 	// The feed points into updates, slots and values, so none of them may grow while it is built.
-	f.Accounts = slices.Grow(f.Accounts[:0], len(list))
-	f.updates = slices.Grow(f.updates[:0], len(list))
+	f.Accounts = slices.Grow(f.Accounts[:0], keys.changed)
+	f.updates = slices.Grow(f.updates[:0], keys.changed)
 	f.slots = slices.Grow(f.slots[:0], len(keys.slots))
 	f.values = slices.Grow(f.values[:0], length.Hash*len(keys.slots))
 	for i := range list {
@@ -128,14 +138,7 @@ func (cc *commitmentCalculator) emitBALFeed(view *state.VersionMapView, list typ
 			if addr.IsNil() {
 				addr = accounts.InternAddress(ac.Address)
 			}
-			at := len(f.values)
-			if val, ok := view.GetStorage(addr, sc.Slot); ok && !val.IsZero() {
-				n := val.ByteLen()
-				f.values = f.values[:at+n]
-				val.WriteToSlice(f.values[at:])
-			}
-			end := len(f.values)
-			f.slots = append(f.slots, commitment.FeedSlot{Hash: keys.slots[keys.slotStart[i]+j], Value: f.values[at:end:end]})
+			f.appendSlot(view, addr, sc.Slot, keys.slots[keys.slotStart[i]+j])
 		}
 		if len(f.slots) == start && !bal.Changed(ac.BalanceChanges, afterTxIndex, maxTxIndex) &&
 			!bal.Changed(ac.NonceChanges, afterTxIndex, maxTxIndex) && !bal.Changed(ac.CodeChanges, afterTxIndex, maxTxIndex) {
@@ -171,14 +174,7 @@ func (cc *commitmentCalculator) emitTouchedFeed(view *state.VersionMapView) erro
 		u := &f.updates[len(f.updates)-1]
 		start := len(f.slots)
 		for slot, slotHash := range cc.touchedStorage[addr] {
-			at := len(f.values)
-			if val, ok := view.GetStorage(addr, slot); ok && !val.IsZero() {
-				n := val.ByteLen()
-				f.values = f.values[:at+n]
-				val.WriteToSlice(f.values[at:])
-			}
-			end := len(f.values)
-			f.slots = append(f.slots, commitment.FeedSlot{Hash: [32]byte(slotHash), Value: f.values[at:end:end]})
+			f.appendSlot(view, addr, slot, [32]byte(slotHash))
 		}
 		end := len(f.slots)
 		f.Accounts = append(f.Accounts, commitment.FeedAccount{Hash: [32]byte(hashed), Update: u, Slots: f.slots[start:end:end]})

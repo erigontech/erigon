@@ -18,6 +18,7 @@ package stagedsync
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
@@ -300,4 +301,12 @@ func TestHashBALKeysSkipsReadOnlyAccounts(t *testing.T) {
 	})
 	require.Zero(t, keys.accounts[0])
 	require.Equal(t, [32]byte(crypto.Keccak256Hash(written[:])), keys.accounts[1])
+}
+
+func TestEmitBALFeedReturnsBaseReadError(t *testing.T) {
+	list := types.BlockAccessList{{Address: common.Address{19: 1}, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}}}
+	boom := errors.New("boom")
+	view := state.NewVersionMap(nil).View(5, &failingAccountReader{mapStateReader: newMapStateReader(), err: boom})
+	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+	require.ErrorIs(t, cc.emitBALFeed(view, list, hashBALKeys(list), -1, math.MaxUint32), boom)
 }

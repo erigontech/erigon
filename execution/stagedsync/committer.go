@@ -781,7 +781,7 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 		err = cc.emitBALFeed(cc.foldView(vm, t.lastTxNum, base), req.bal, keys, afterTxIndex, maxTxIndex)
 	} else {
 		cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
-		err = cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
+		err = cc.emitTouched(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	}
 	cc.clearFoldedKeys()
 	if err != nil {

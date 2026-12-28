@@ -189,24 +189,27 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 		hasFirstBlock:  true,
 		firstBlockNum:  100,
 	}
-	balanceOnly, storageOnly, readOnly := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}
-	slotA, slotB := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2})
+	balanceOnly, storageOnly, readOnly, storageToo := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}, common.Address{19: 4}
+	slotA, slotB, slotC := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2}), accounts.InternKey(common.Hash{31: 3})
 	change := []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}
 	bal := types.BlockAccessList{
 		{Address: balanceOnly, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}},
 		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
 		{Address: readOnly, StorageReads: []common.Hash{slotA.Value()}},
+		{Address: storageToo, StorageChanges: []types.SlotChanges{{Slot: slotC, Changes: change}}},
 	}
 
 	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: bal})
 
 	hash := keccak.Sum256
-	sa, sb := slotA.Value(), slotB.Value()
+	sa, sb, sc := slotA.Value(), slotB.Value(), slotC.Value()
 	want := []prefetchItem{
 		{account: hash(balanceOnly[:])},
 		{account: hash(storageOnly[:])},
 		{account: hash(storageOnly[:]), slot: hash(sa[:]), storage: true},
 		{account: hash(storageOnly[:]), slot: hash(sb[:]), storage: true},
+		{account: hash(storageToo[:])},
+		{account: hash(storageToo[:]), slot: hash(sc[:]), storage: true},
 	}
 	var got []prefetchItem
 	for len(p.work) > 0 {
