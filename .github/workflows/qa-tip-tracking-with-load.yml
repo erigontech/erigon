@@ -99,6 +99,10 @@ jobs:
       run: |
         make clean
 
+    - name: Require GCC 14 or newer
+      if: matrix.client == 'erigon'
+      uses: ./.github/actions/check-gcc
+
     - name: Build Erigon
       if: matrix.client == 'erigon'
       run: |
@@ -252,7 +256,7 @@ jobs:
           branch_name=$GITHUB_REF_NAME
          else
           branch_name="release"
-          commit=$(git -C $GETH_INSTALL_DIR rev-parse --short HEAD)
+          commit=$(git -c safe.directory="$GETH_INSTALL_DIR" -C "$GETH_INSTALL_DIR" rev-parse --short HEAD || echo no-version)
         fi
         
         # Detect the pre-built db version
@@ -307,6 +311,14 @@ jobs:
       with:
         name: fd-leak-analysis
         path: ${{ github.workspace }}/fd-leak-analysis-${{ env.CHAIN }}.md
+
+    - name: Upload goroutine stacks
+      if: failure() && matrix.client == 'erigon'
+      uses: actions/upload-artifact@v7
+      with:
+        name: goroutine-stacks-${{ steps.pre_test_step.outcome == 'failure' && 'reference' || 'testbed' }}
+        path: ${{ github.workspace }}/goroutine-stacks.txt
+        if-no-files-found: ignore
 
     - name: Delete Erigon Testbed Data Directory
       if: always() && matrix.client == 'erigon' && steps.save_datadir_step.outputs.datadir_saved == 'true'

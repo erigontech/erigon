@@ -61,13 +61,12 @@ func sstore(slot, value byte) []byte {
 // deployStateGasContracts installs the setter/clearer pair, the two setters that
 // fail after spilling, plus a caller running callerCode, and returns the caller
 // and the state it was deployed into.
-func deployStateGasContracts(t *testing.T, callerCode []byte) (accounts.Address, *state.IntraBlockState) {
+func deployStateGasContracts(t *testing.T, callerCode []byte) (accounts.Address, *state.TransactionState) {
 	t.Helper()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	tx, domains := temporaltest.NewTestTxSD(t, db)
 	reader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	statedb := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	statedb.SetNoMaterialize(true)
 	t.Cleanup(statedb.Close)
 
 	deploy := func(at uint16, code []byte) accounts.Address {

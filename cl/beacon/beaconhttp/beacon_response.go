@@ -47,6 +47,10 @@ func NewNoContentResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true}
 }
 
+func NewOKResponse() *BeaconResponse {
+	return &BeaconResponse{noContent: true, statusCode: http.StatusOK}
+}
+
 func NewAcceptedResponse() *BeaconResponse {
 	return &BeaconResponse{noContent: true, statusCode: http.StatusAccepted}
 }
@@ -110,25 +114,47 @@ func (r *BeaconResponse) WithVersion(version clparams.StateVersion) (out *Beacon
 	return out
 }
 
-func (b *BeaconResponse) MarshalJSON() ([]byte, error) {
-	o := map[string]any{
-		"data": b.Data,
-	}
-	if b.Finalized != nil {
-		o["finalized"] = *b.Finalized
-	}
-	if b.Version != nil {
-		o["version"] = b.Version.String()
-	}
-	if b.ExecutionOptimistic != nil {
-		o["execution_optimistic"] = *b.ExecutionOptimistic
-	}
-	maps.Copy(o, b.Extra)
-	return json.Marshal(o)
+type beaconResponseJSON struct {
+	Data                any    `json:"data"`
+	ExecutionOptimistic *bool  `json:"execution_optimistic,omitempty"`
+	Finalized           *bool  `json:"finalized,omitempty"`
+	Version             string `json:"version,omitempty"`
 }
 
-func (b *BeaconResponse) EncodeSSZ(xs []byte) ([]byte, error) {
-	marshaler, ok := b.Data.(ssz.Marshaler)
+func (r *BeaconResponse) jsonFields() any {
+	if len(r.Extra) == 0 {
+		out := beaconResponseJSON{
+			Data:                r.Data,
+			ExecutionOptimistic: r.ExecutionOptimistic,
+			Finalized:           r.Finalized,
+		}
+		if r.Version != nil {
+			out.Version = r.Version.String()
+		}
+		return out
+	}
+	o := map[string]any{
+		"data": r.Data,
+	}
+	if r.Finalized != nil {
+		o["finalized"] = *r.Finalized
+	}
+	if r.Version != nil {
+		o["version"] = r.Version.String()
+	}
+	if r.ExecutionOptimistic != nil {
+		o["execution_optimistic"] = *r.ExecutionOptimistic
+	}
+	maps.Copy(o, r.Extra)
+	return o
+}
+
+func (r *BeaconResponse) MarshalJSON() ([]byte, error) {
+	return json.Marshal(r.jsonFields())
+}
+
+func (r *BeaconResponse) EncodeSSZ(xs []byte) ([]byte, error) {
+	marshaler, ok := r.Data.(ssz.Marshaler)
 	if !ok {
 		return nil, NewEndpointError(http.StatusBadRequest, ErrorSszNotSupported)
 	}
@@ -139,8 +165,8 @@ func (b *BeaconResponse) EncodeSSZ(xs []byte) ([]byte, error) {
 	return encoded, nil
 }
 
-func (b *BeaconResponse) EncodingSizeSSZ() int {
-	marshaler, ok := b.Data.(ssz.Marshaler)
+func (r *BeaconResponse) EncodingSizeSSZ() int {
+	marshaler, ok := r.Data.(ssz.Marshaler)
 	if !ok {
 		return 9
 	}

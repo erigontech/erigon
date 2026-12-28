@@ -32,14 +32,20 @@ const (
 	MaxBlockGasLimit     uint64 = 0x7fffffffffffffff // Maximum the block gas limit may ever be.
 	MaxTxnGasLimit       uint64 = 16_777_216         // See EIP-7825: Transaction Gas Limit Cap.
 	GenesisGasLimit      uint64 = 4712388            // Gas limit of the Genesis block.
+	MaxTxnTotalGasLimit  uint64 = 4_294_967_295      // See EIP-8037: TX_MAX_TOTAL_GAS_LIMIT.
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
 	CallNewAccountGas     uint64 = 25000 // Paid for CALL when the destination address didn't exist prior.
 	TxGas                 uint64 = 21000 // Per transaction not creating a contract. NOTE: Not payable on data of calls between transactions.
 	TxGasContractCreation uint64 = 53000 // Per transaction that creates a contract. NOTE: Not payable on data of calls between transactions.
-	TxAAGas               uint64 = 15000 // Per account abstraction transaction
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
+
+	FrameIntrinsicGas uint64 = 12_000
+	// A protocol verifier accepts only a valid proof of one fixed length, so its
+	// proof cannot carry arbitrary data and pays a lower floor than other bytes.
+	FrameProofFloorGasPerByte uint64 = 48
+	FrameOverheadGas          uint64 = 475
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.
@@ -201,9 +207,13 @@ const (
 	P256VerifyGas        uint64 = 3450
 	P256VerifyGasEIP7951 uint64 = 6900
 
+	// EIP-8141 prices native proof verification independently of precompiles.
+	// The warm account access at frame entry is charged separately.
+	Secp256k1VerifyGasEIP8141 uint64 = 3_000
+	LeanSphincsVerifyGas      uint64 = 23_500
+
 	// EIP-2935: Historical block hashes in state
-	BlockHashHistoryServeWindow uint64 = 8191
-	BlockHashOldWindow          uint64 = 256
+	BlockHashOldWindow uint64 = 256
 
 	// EIP-7702: Set EOA account code
 	SetCodeMagicPrefix  = byte(0x05)
@@ -254,11 +264,17 @@ const (
 	TxValueCostEIP2780       uint64 = 6_000  // TX_VALUE_COST: recipient balance write and EIP-7708 transfer log
 	ColdAccountAccessEIP2780 uint64 = 3_000  // COLD_ACCOUNT_ACCESS: recipient account touch
 	CreateAccessEIP2780      uint64 = CreateAccessEIP8038
+
+	MaxTransactionsBytesPerInclusionListEIP7805 uint64 = 8192 // MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST
 )
 
-// EIP-7702: Set EOA account code
-var DelegatedDesignationPrefix = []byte{0xef, 0x01, 0x00}
-var DelegatedCodeHash = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
+// Both delegation indicators point to the code to execute. EIP-7702 keeps
+// ECDSA authorization enabled, while EIP-7851 disables it.
+var (
+	DelegatedDesignationPrefix    = []byte{0xef, 0x01, 0x00}
+	ECDSADisabledDelegationPrefix = []byte{0xef, 0x01, 0x01}
+	DelegatedCodeHash             = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
+)
 
 // SystemAddress is where the system-transaction is sent from as per EIP-4788
 var SystemAddress = accounts.InternAddress(common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe"))
@@ -280,9 +296,7 @@ var Bls12381MSMDiscountTableG1 = [128]uint64{1000, 949, 848, 797, 764, 750, 738,
 
 var Bls12381MSMDiscountTableG2 = [128]uint64{1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717, 711, 704, 699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646, 643, 640, 637, 634, 632, 629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607, 606, 604, 602, 600, 598, 597, 595, 593, 592, 590, 589, 587, 586, 584, 583, 582, 580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568, 567, 566, 565, 563, 562, 561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549, 548, 547, 546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535, 534, 533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524}
 
-var (
-	GenesisDifficulty = uint256.NewInt(131072) // Difficulty of the Genesis block.
-)
+var GenesisDifficulty = uint256.NewInt(131072) // Difficulty of the Genesis block.
 
 // EIP-8282 - The Builder Deposit Addresses
 // Nick's-method derived address from the builder deposit contract deployment transaction.
@@ -294,6 +308,22 @@ var BuilderDepositAddress = accounts.InternAddress(
 // Nick's-method derived address from the builder exit contract deployment transaction.
 var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
+)
+
+// EIP-8483 - The validator and builder PQ registration addresses, deployed
+// through the EIP-7997 CREATE2 factory.
+var ValidatorPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483"),
+)
+
+var BuilderPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483"),
+)
+
+// EIP-8483 - The leanXMSS verifier the registration contracts call. Their
+// bytecode hardcodes this address.
+var LeanXMSSVerifierAddress = accounts.InternAddress(
+	common.HexToAddress("0x0435CdB9d078c10dD7bf49838f916C1A260c8483"),
 )
 
 // See EIP-7840: Add blob schedule to EL config files

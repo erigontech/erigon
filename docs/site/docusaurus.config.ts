@@ -12,7 +12,7 @@ const archivedVersions: string[] = require('./versions.json');
 // The docs series this branch publishes; also scopes the {ERIGON_VERSION}
 // lookup below. The `label: 'vX.Y'` literal is rewritten at each cutover.
 const currentDocsVersion = {
-  label: 'v3.6',
+  label: 'v3.10',
   badge: false,
 };
 
@@ -76,8 +76,8 @@ export default async function createConfig(): Promise<Config> {
     markdown: {mermaid: true},
     themes: ['@docusaurus/theme-mermaid'],
 
-    // Both lists reach src/theme/Root.tsx, which uses them to keep the llms.txt
-    // descriptor off the routes the index does not cover.
+    // archivedVersions reaches src/theme/Root.tsx, which uses it to keep the
+    // llms.txt descriptor off versions the current index does not cover.
     customFields: {latestVersion, archivedVersions},
 
     headTags: [

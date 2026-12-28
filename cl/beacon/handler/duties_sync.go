@@ -18,7 +18,7 @@ package handler
 
 import (
 	"cmp"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -36,18 +36,40 @@ type syncDutyResponse struct {
 	ValidatorSyncCommitteeIndicies []string       `json:"validator_sync_committee_indices"`
 }
 
+var errSyncCommitteeDisabled = errors.New("sync committees are disabled")
+
+func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointError {
+	if !a.beaconChainCfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
+		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("%w at epoch %d", errSyncCommitteeDisabled, epoch))
+	}
+	return nil
+}
+
 func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(a.refuseLaggingHead(), err)
+	}
+	currentEpoch := a.ethClock.GetCurrentEpoch()
+	forkErr := cmp.Or(a.requireSyncCommittee(currentEpoch), a.requireSyncCommittee(epoch))
+	if forkErr == nil {
+		if err := a.refuseLaggingHead(); err != nil {
+			return nil, err
+		}
 	}
 
 	// compute the sync committee period
 	period := epoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
+	if period > currentEpoch/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync duties: epoch %d is too far in the future", epoch))
+	}
 
 	var idxsStr []string
-	if err := json.NewDecoder(r.Body).Decode(&idxsStr); err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required.", err))
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
+	}
+	if forkErr != nil {
+		return nil, forkErr
 	}
 	if len(idxsStr) == 0 {
 		return newBeaconResponse([]string{}).WithOptimistic(a.forkchoiceStore.IsHeadOptimistic()), nil
@@ -74,8 +96,7 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	}
 	defer tx.Rollback()
 
-	// Try to find a slot in the epoch or close to it
-	startSlotAtEpoch := (epoch * a.beaconChainCfg.SlotsPerEpoch) - (a.beaconChainCfg.SlotsPerEpoch - 1)
+	periodStartSlot := period * a.beaconChainCfg.SlotsPerEpoch * a.beaconChainCfg.EpochsPerSyncCommitteePeriod
 
 	// Now try reading the sync committee
 	syncCommittee, _, ok := a.forkchoiceStore.GetSyncCommittees(period)
@@ -88,7 +109,7 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	if !ok {
 		syncCommittee, err = state_accessors.ReadCurrentSyncCommittee(
 			state_accessors.GetValFnTxAndSnapshot(tx, snRoTx),
-			a.beaconChainCfg.RoundSlotToSyncCommitteePeriod(startSlotAtEpoch),
+			periodStartSlot,
 		)
 		if syncCommittee == nil {
 			log.Warn("could not find sync committee for epoch", "epoch", epoch, "period", period)
@@ -119,11 +140,11 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	}
 	// Now we can iterate over the sync committee and fill the response
 	for idx, committeeParticipantPublicKey := range syncCommittee.GetCommittee() {
-		committeeParticipantIndex, _, err := a.syncedData.ValidatorIndexByPublicKey(committeeParticipantPublicKey)
+		committeeParticipantIndex, found, err := a.syncedData.ValidatorIndexByPublicKey(committeeParticipantPublicKey)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not find validator with public key %x: %w", committeeParticipantPublicKey, err))
 		}
-		if _, ok := dutiesSet[committeeParticipantIndex]; !ok {
+		if _, ok := dutiesSet[committeeParticipantIndex]; !found || !ok {
 			continue
 		}
 		dutiesSet[committeeParticipantIndex].ValidatorSyncCommitteeIndicies = append(

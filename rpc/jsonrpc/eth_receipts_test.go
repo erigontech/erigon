@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
@@ -37,20 +39,12 @@ func logsWithIndexes(n int) types.Logs {
 	return logs
 }
 
-func rpcLogsWithIndexes(n int) types.RPCLogs {
-	logs := make(types.RPCLogs, n)
-	for i, l := range logsWithIndexes(n) {
-		logs[i] = &types.RPCLog{Log: *l}
-	}
-	return logs
-}
-
 func TestAppendRPCLogs(t *testing.T) {
 	const blockTime = 42
 
 	cases := []struct {
 		name        string
-		logs        types.RPCLogs
+		logs        types.Logs
 		receiptLogs types.Logs
 		maxResults  int
 		wantLen     int
@@ -60,14 +54,14 @@ func TestAppendRPCLogs(t *testing.T) {
 		{name: "below limit", receiptLogs: logsWithIndexes(3), maxResults: 5, wantLen: 3},
 		{name: "at limit", receiptLogs: logsWithIndexes(3), maxResults: 3, wantLen: 3},
 		{name: "above limit", receiptLogs: logsWithIndexes(4), maxResults: 3, wantErr: true},
-		{name: "limit counts logs appended earlier", logs: rpcLogsWithIndexes(2), receiptLogs: logsWithIndexes(2), maxResults: 3, wantErr: true},
-		{name: "nothing to append at limit", logs: rpcLogsWithIndexes(2), maxResults: 2, wantLen: 2},
+		{name: "limit counts logs appended earlier", logs: logsWithIndexes(2), receiptLogs: logsWithIndexes(2), maxResults: 3, wantErr: true},
+		{name: "nothing to append at limit", logs: logsWithIndexes(2), maxResults: 2, wantLen: 2},
 		{name: "cap at math.MaxInt", receiptLogs: logsWithIndexes(3), maxResults: math.MaxInt, wantLen: 3},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, nil, nil, blockTime, tc.maxResults)
+			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, types.NewLogFilter(nil, nil), blockTime, tc.maxResults)
 			if tc.wantErr {
 				require.Nil(t, got)
 				var rpcErr rpc.Error
@@ -79,9 +73,41 @@ func TestAppendRPCLogs(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, got, tc.wantLen)
 			for i, l := range got[len(tc.logs):] {
-				assert.Equal(t, tc.receiptLogs[i].Index, l.Log.Index)
-				assert.Equal(t, hexutil.Uint64(blockTime), l.BlockTimestamp)
+				assert.Equal(t, tc.receiptLogs[i].Index, l.Index)
+				assert.Equal(t, hexutil.Uint64(blockTime), *l.BlockTimestamp)
 			}
 		})
 	}
+}
+
+// Every receipt of every block of the test chain carries the hash of its txn. Some blocks have
+// four or more txns, so on amd64 with AVX2 the four-lane keccak kernel runs.
+func TestGetBlockReceiptsTxnHashes(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	maxTxns := 0
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := []common.Hash{}
+		for _, txn := range block.Transactions() {
+			want = append(want, txn.Hash())
+		}
+		maxTxns = max(maxTxns, len(want))
+		receipts, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(num)))
+		require.NoError(t, err)
+		got := []common.Hash{}
+		for _, r := range receipts {
+			got = append(got, r.TransactionHash)
+		}
+		require.Equal(t, want, got, "block %d", num)
+	}
+	require.GreaterOrEqual(t, maxTxns, 4, "no block has four txns")
 }

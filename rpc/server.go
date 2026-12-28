@@ -26,28 +26,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
-
-// CodecOption specifies which type of messages a codec supports.
-//
-// Deprecated: this option is no longer honored by Server.
-type CodecOption int
-
-const (
-	// OptionMethodInvocation is an indication that the codec supports RPC method calls
-	OptionMethodInvocation CodecOption = 1 << iota
-
-	// OptionSubscriptions is an indication that the codec supports RPC notifications
-	OptionSubscriptions = 1 << iota // support pub sub
-)
 
 // Server is an RPC server.
 type Server struct {
@@ -62,8 +50,13 @@ type Server struct {
 	traceRequests       bool // Whether to print requests at INFO level
 	debugSingleRequest  bool // Whether to print requests at INFO level
 	batchLimit          int  // Maximum number of requests in a batch
+	subscriptionLimit   int  // Maximum number of concurrent subscriptions per connection; 0 = unlimited
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
+	ingress             ingressBudget
+	bodyLimit           int64
+	trustContentLength  bool
+	bodyBuf             *bodyBuffer
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -71,8 +64,13 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 	if batchConcurrency == 0 {
 		batchConcurrency = minBatchConcurrency
 	}
-	server := &Server{services: serviceRegistry{logger: logger}, idgen: randomIDGenerator(), codecs: mapset.NewSet[ServerCodec](), batchConcurrency: batchConcurrency,
-		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold}
+	server := &Server{
+		services: serviceRegistry{logger: logger}, idgen: randomIDGenerator(), codecs: mapset.NewSet[ServerCodec](), batchConcurrency: batchConcurrency,
+		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
+		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
+		ingress:           ingressBudget{limit: defaultIngressBudget},
+		bodyLimit:         MaxRequestContentLength,
+	}
 	server.run.Store(true)
 	// Register the default service providing meta information about the RPC service such
 	// as the services and methods it offers.
@@ -93,80 +91,168 @@ func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
 }
 
+// SetBodyLimit sets the largest HTTP request body this server reads.
+func (s *Server) SetBodyLimit(limit int64) {
+	s.bodyLimit = limit
+}
+
+// SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
+// the bytes arrive. Use it only where the peer is authenticated before ServeHTTP.
+func (s *Server) SetTrustContentLength(trust bool) {
+	s.trustContentLength = trust
+}
+
+// SetReuseBodyBuffer keeps the largest HTTP request body buffer for later requests, for as long
+// as the Server is reachable. Use it only where no method keeps a slice of its params after it
+// returns.
+func (s *Server) SetReuseBodyBuffer() {
+	s.bodyBuf = &bodyBuffer{}
+}
+
+// bodyBuffer holds the largest request body buffer given back between requests, so a small
+// request served alongside a large one does not displace it. A nil bodyBuffer holds nothing.
+type bodyBuffer struct{ p atomic.Pointer[[]byte] }
+
+func (b *bodyBuffer) take() []byte {
+	if b == nil {
+		return nil
+	}
+	if p := b.p.Swap(nil); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (b *bodyBuffer) put(buf []byte) {
+	if b == nil {
+		return
+	}
+	for {
+		old := b.p.Load()
+		if old != nil && cap(*old) >= cap(buf) {
+			return
+		}
+		if b.p.CompareAndSwap(old, &buf) {
+			return
+		}
+	}
+}
+
+// SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
+func (s *Server) SetSubscriptionLimit(limit int) {
+	s.subscriptionLimit = limit
+}
+
 // RegisterName creates a service for the given receiver type under the given name. When no
 // methods on the given receiver match the criteria to be either a RPC method or a
 // subscription an error is returned. Otherwise a new service is created and added to the
 // service collection this server provides to clients.
 func (s *Server) RegisterName(name string, receiver any) error {
-	return s.services.registerName(name, receiver)
+	return s.services.registerName(name, receiver, nil)
+}
+
+// RegisterAPI registers api.Service under api.Namespace, limited to api.Iface when set.
+// It fails when api.Service does not implement api.Iface, so a renamed or mistyped method
+// is not withheld silently.
+func (s *Server) RegisterAPI(api API) error {
+	return s.services.registerName(api.Namespace, api.Service, api.Iface)
 }
 
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
-//
-// Note that codec options are no longer supported.
-func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
-	s.ServeCodecWithContext(context.Background(), codec, options)
+func (s *Server) ServeCodec(codec ServerCodec) {
+	s.ServeCodecWithContext(context.Background(), codec)
 }
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
-// kv.WithNonBlockingAcquire) propagate to every method call on the connection.
-func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec, options CodecOption) {
+// kv.WithRequestAcquire) propagate to every method call on the connection.
+func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
-	// Don't serve if server is stopped.
+	// Check run only after Add: a Stop that misses the codec in its close pass
+	// must have flipped run already.
+	s.codecs.Add(codec)
+	defer s.codecs.Remove(codec)
 	if !s.run.Load() {
 		return
 	}
 
-	// Add the codec to the set so it can be closed by Stop.
-	s.codecs.Add(codec)
-	defer s.codecs.Remove(codec)
+	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
+	for {
+		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
+		if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
+			h.handleBatchTooLarge(tooLarge, codec.takeRelease())
+			continue
+		}
+		if err != nil {
+			// The connection is gone, so there is no point in finishing calls that
+			// are still being served on it. Cancel them before waiting for them.
+			h.cancelRoot()
+			h.close(err, nil)
+			return
+		}
+		release := codec.takeRelease()
+		if batch {
+			h.handleBatch(msgs, release)
+		} else {
+			h.handleMsg(msgs[0], nil, release)
+		}
+	}
+}
 
-	c := initClientWithBaseCtx(connCtx, codec, s.idgen, &s.services, s.batchLimit, s.logger)
-	<-codec.closed()
-	c.Close()
+// newConnHandler builds the handler of one connection, so every transport applies the
+// server's allow list and limits.
+func (s *Server) newConnHandler(ctx context.Context, conn jsonWriter) *handler {
+	return newHandler(ctx, conn, s.idgen, &s.services, s.subscriptionLimit, s.methodAllowList, s.batchConcurrency, s.traceRequests, s.logger, s.rpcSlowLogThreshold)
 }
 
 // serveSingleRequest reads and processes a single RPC request from the given codec. This
-// is used to serve HTTP connections. Subscriptions and reverse calls are not allowed in
-// this mode.
-func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stream jsonstream.Stream) *jsonrpcMessage {
+// is used to serve HTTP connections. Subscriptions are not allowed in this mode.
+func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stream *jsonstream.Stream) *jsonrpcMessage {
 	// Don't serve if server is stopped.
 	if !s.run.Load() {
 		return nil
 	}
 
-	h := newHandler(ctx, codec, s.idgen, &s.services, s.batchLimit, s.methodAllowList, s.batchConcurrency, s.traceRequests, s.logger, s.rpcSlowLogThreshold)
+	h := s.newConnHandler(ctx, codec)
 	h.allowSubscribe = false
+	h.inlineCalls = true
 	defer h.close(io.EOF, nil)
 
-	reqs, batch, err := codec.ReadBatch()
-	if err != nil {
-		if !errors.Is(err, io.EOF) {
-			return errorMessage(&invalidMessageError{"parse error"})
-		}
+	reqs, batch, err := codec.ReadBatch(s.batchLimit)
+	if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
+		h.handleBatchTooLarge(tooLarge, codec.takeRelease())
 		return nil
 	}
+	if err != nil {
+		switch {
+		case errors.Is(err, io.EOF):
+			return nil
+		case errors.Is(err, errServerOverloaded):
+			SetOverloadedFlag(ctx)
+			return errorMessage(err)
+		}
+		return errorMessage(&invalidMessageError{"parse error"})
+	}
+	release := codec.takeRelease()
 	if batch {
-		h.handleBatch(reqs)
+		h.handleBatch(reqs, release)
 	} else {
-		h.handleMsg(reqs[0], stream)
+		h.handleMsg(reqs[0], stream, release)
 	}
 	return nil
 }
 
-// Stop stops reading new requests, waits for stopPendingRequestTimeout to allow pending
-// requests to finish, then closes all codecs which will cancel pending requests and
+// Stop stops reading new requests and closes all codecs, which cancels pending requests and
 // subscriptions.
 func (s *Server) Stop() {
 	if s.run.CompareAndSwap(true, false) {
 		s.logger.Info("RPC server shutting down")
 		s.codecs.Each(func(c ServerCodec) bool {
 			c.Close()
-			return true
+			return false
 		})
 	}
 }

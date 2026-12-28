@@ -20,10 +20,9 @@
 package trie
 
 import (
-	"io"
+	"errors"
 
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
-	"github.com/erigontech/erigon/execution/rlp"
 )
 
 // Keybytes represent a packed encoding of hex sequences
@@ -33,15 +32,6 @@ type Keybytes struct {
 	Data        []byte
 	Odd         bool
 	Terminating bool
-}
-
-// Nibbles returns the number of nibbles.
-func (x *Keybytes) Nibbles() int {
-	n := len(x.Data) * 2
-	if x.Odd {
-		n--
-	}
-	return n
 }
 
 // ToHex translates from KEYBYTES to HEX encoding.
@@ -56,7 +46,7 @@ func (x *Keybytes) ToCompact() []byte {
 		l++
 	}
 
-	var compact = make([]byte, l)
+	compact := make([]byte, l)
 
 	if x.Terminating {
 		compact[0] = 0x20
@@ -76,8 +66,12 @@ func (x *Keybytes) ToCompact() []byte {
 }
 
 // CompactToKeybytes translates from COMPACT to KEYBYTES encoding.
-func CompactToKeybytes(c []byte) Keybytes {
+// The compact encoding always has a flag byte, so an empty input is an error.
+func CompactToKeybytes(c []byte) (Keybytes, error) {
 	var k Keybytes
+	if len(c) == 0 {
+		return k, errors.New("compact key must not be empty")
+	}
 	k.Odd = (c[0] & 0x10) != 0
 	k.Terminating = (c[0] & 0x20) != 0
 
@@ -91,20 +85,5 @@ func CompactToKeybytes(c []byte) Keybytes {
 		k.Data = c[1:]
 	}
 
-	return k
-}
-
-// EncodeRLP implements rlp.Encoder and encodes Keybytes in the COMPACT encoding.
-func (x *Keybytes) EncodeRLP(w io.Writer) error {
-	return rlp.Encode(w, x.ToCompact())
-}
-
-// DecodeRLP implements rlp.Decoder and decodes Keybytes from the COMPACT encoding.
-func (x *Keybytes) DecodeRLP(s *rlp.Stream) error {
-	var compact []byte
-	if err := s.Decode(&compact); err != nil {
-		return err
-	}
-	*x = CompactToKeybytes(compact)
-	return nil
+	return k, nil
 }

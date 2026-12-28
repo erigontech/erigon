@@ -28,6 +28,8 @@ import (
 	"github.com/c2h5oh/datasize"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -50,8 +52,10 @@ type remoteOpts struct {
 	version     gointerfaces.Version
 }
 
-var _ kv.TemporalTx = (*tx)(nil)
-var _ kv.TemporalRoDB = (*DB)(nil)
+var (
+	_ kv.TemporalTx   = (*tx)(nil)
+	_ kv.TemporalRoDB = (*DB)(nil)
+)
 
 type DB struct {
 	remoteKV     remoteproto.KVClient
@@ -62,15 +66,16 @@ type DB struct {
 }
 
 type tx struct {
-	stream             remoteproto.KV_TxClient
-	ctx                context.Context
-	streamCancelFn     context.CancelFunc
-	db                 *DB
-	statelessCursors   map[string]kv.Cursor
-	cursors            []*remoteCursor
-	streams            []kv.Closer
-	viewID, id         uint64
-	streamingRequested bool
+	stream                 remoteproto.KV_TxClient
+	ctx                    context.Context
+	streamCancelFn         context.CancelFunc
+	db                     *DB
+	statelessCursors       map[string]kv.Cursor
+	cursors                []*remoteCursor
+	streams                []kv.Closer
+	viewID, id             uint64
+	historyFilesGeneration *uint64
+	rolledBack             bool
 }
 
 type remoteCursor struct {
@@ -176,7 +181,11 @@ func (db *DB) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 	default:
 	}
 
-	if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
+	if kv.IsNonBlockingAcquire(ctx) {
+		if !db.roTxsLimiter.TryAcquire(1) {
+			return nil, kv.ErrReadTxLimitExceeded
+		}
+	} else if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
 		return nil, fmt.Errorf("remotedb.DB.BeginRo: roTxsLimiter error %w", semErr)
 	}
 
@@ -198,7 +207,24 @@ func (db *DB) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		streamCancelFn()
 		return nil, err
 	}
-	return &tx{ctx: ctx, db: db, stream: stream, streamCancelFn: streamCancelFn, viewID: msg.ViewId, id: msg.TxId}, nil
+	remoteTx := &tx{ctx: ctx, db: db, streamCancelFn: streamCancelFn, viewID: msg.ViewId, id: msg.TxId, historyFilesGeneration: msg.HistoryFilesGeneration}
+	remoteTx.stream = &txViewStream{KV_TxClient: stream, tx: remoteTx}
+	return remoteTx, nil
+}
+
+type txViewStream struct {
+	remoteproto.KV_TxClient
+	tx *tx
+}
+
+func (s *txViewStream) Recv() (*remoteproto.Pair, error) {
+	pair, err := s.KV_TxClient.Recv()
+	// Legacy replies omit both fields; do not replace their initial view ID with zero.
+	if err == nil && pair.ViewId != 0 {
+		s.tx.viewID = pair.ViewId
+		s.tx.historyFilesGeneration = pair.HistoryFilesGeneration
+	}
+	return pair, err
 }
 
 func (db *DB) Debug() kv.TemporalDebugDB {
@@ -292,7 +318,7 @@ func (db *DB) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) (err e
 }
 
 func (tx *tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
-	panic("not implemented")
+	return nil
 }
 
 func (tx *tx) AggTx() any {
@@ -300,7 +326,18 @@ func (tx *tx) AggTx() any {
 }
 
 func (tx *tx) Debug() kv.TemporalDebugTx {
+	// A missing generation is not generation zero: older servers cannot identify
+	// pinned history files, so their reads must not enter a shared cache.
+	if tx.historyFilesGeneration != nil {
+		return historyFilesDebugTx{tx}
+	}
 	return kv.TemporalDebugTx(tx)
+}
+
+type historyFilesDebugTx struct{ *tx }
+
+func (tx historyFilesDebugTx) HistoryFilesGeneration() uint64 {
+	return *tx.historyFilesGeneration
 }
 
 func (tx *tx) FreezeInfo() kv.FreezeInfo {
@@ -340,6 +377,14 @@ func (tx *tx) TraceKey(domain kv.Domain, k []byte, fromTxNum, toTxNum uint64) (s
 }
 
 func (tx *tx) HistoryKeyTxNumRange(name kv.Domain, fromTs, toTs int, asc order.By, limit int) (stream.KU64, error) {
+	panic("not implemented")
+}
+
+func (tx *tx) HistoryCoverageStart(name kv.Domain) uint64 {
+	panic("not implemented")
+}
+
+func (tx *tx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64) (bool, error) {
 	panic("not implemented")
 }
 
@@ -412,6 +457,10 @@ func (tx *tx) Commit() error {
 }
 
 func (tx *tx) Rollback() {
+	if tx.rolledBack {
+		return
+	}
+	tx.rolledBack = true
 	// don't close opened cursors - just close stream, server will cleanup everything well
 	tx.closeGrpcStream()
 	tx.db.roTxsLimiter.Release(1)
@@ -741,31 +790,15 @@ func (tx *tx) closeGrpcStream() {
 	}
 	defer tx.streamCancelFn() // hard cancel stream if graceful wasn't successful
 
-	if tx.streamingRequested {
-		// if streaming is in progress, can't use `CloseSend` - because
-		// server will not read it right not - it busy with streaming data
-		// TODO: set flag 'tx.streamingRequested' to false when got terminator from server (nil key or os.EOF)
-		tx.streamCancelFn()
-	} else {
-		// try graceful close stream
-		err := tx.stream.CloseSend()
-		if err != nil {
-			doLog := !grpcutil.IsEndOfStream(err)
-			if doLog {
-				log.Warn("couldn't send msg CloseSend to server", "err", err)
-			}
-		} else {
-			_, err = tx.stream.Recv()
-			if err != nil {
-				doLog := !grpcutil.IsEndOfStream(err)
-				if doLog {
-					log.Warn("received unexpected error from server after CloseSend", "err", err)
-				}
-			}
+	// try graceful close stream
+	if err := tx.stream.CloseSend(); err != nil {
+		if !grpcutil.IsEndOfStream(err) {
+			log.Warn("couldn't send msg CloseSend to server", "err", err)
 		}
+	} else if _, err := tx.stream.Recv(); err != nil && !grpcutil.IsEndOfStream(err) {
+		log.Warn("received unexpected error from server after CloseSend", "err", err)
 	}
 	tx.stream = nil
-	tx.streamingRequested = false
 }
 
 func (c *remoteCursor) Close() {
@@ -852,12 +885,14 @@ func (c *remoteCursorDupSort) LastDup() ([]byte, error) {
 
 // Temporal Methods
 
-func (tx *tx) HistoryStartFrom(name kv.Domain) uint64 {
+// HistoryStartFrom preserves remote lookup errors. Returning (0, nil) on failure
+// would remove the on-disk lower bound from history availability checks.
+func (tx *tx) HistoryStartFrom(name kv.Domain) (uint64, error) {
 	reply, err := tx.db.remoteKV.HistoryStartFrom(tx.ctx, &remoteproto.HistoryStartFromReq{TxId: tx.id, Domain: uint32(name)})
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	return reply.StartFrom
+	return reply.StartFrom, nil
 }
 
 func (tx *tx) StepSize() uint64 {
@@ -939,6 +974,36 @@ func (tx *tx) IndexRange(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc or
 		reply, err := tx.db.remoteKV.IndexRange(tx.ctx, req)
 		if err != nil {
 			return nil, "", err
+		}
+		return reply.Timestamps, reply.NextPageToken, nil
+	}), nil
+}
+
+func (tx *tx) IndexJoin(q kv.IndexQuery) (stream.U64, error) {
+	req := &remoteproto.IndexJoinReq{TxId: tx.id, Clauses: make([]*remoteproto.IndexJoinClause, len(q.Clauses)), FromTs: int64(q.FromTs), ToTs: int64(q.ToTs), OrderAscend: bool(q.Asc)}
+	for i, clause := range q.Clauses {
+		keys := make([]*remoteproto.IndexJoinKey, len(clause))
+		for j, k := range clause {
+			keys[j] = &remoteproto.IndexJoinKey{Table: k.Idx.String(), K: k.Key}
+		}
+		req.Clauses[i] = &remoteproto.IndexJoinClause{Keys: keys}
+	}
+	// The first page is fetched eagerly to detect servers older than IndexJoin before returning a stream.
+	first, err := tx.db.remoteKV.IndexJoin(tx.ctx, req)
+	if status.Code(err) == codes.Unimplemented {
+		return kv.JoinIndexRanges(q, tx.IndexRange)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stream.PaginateU64(func(pageToken string) (arr []uint64, nextPageToken string, err error) {
+		reply := first
+		first = nil
+		if reply == nil {
+			req.PageToken = pageToken
+			if reply, err = tx.db.remoteKV.IndexJoin(tx.ctx, req); err != nil {
+				return nil, "", err
+			}
 		}
 		return reply.Timestamps, reply.NextPageToken, nil
 	}), nil

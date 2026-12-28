@@ -22,6 +22,7 @@ package rpc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"os"
@@ -52,7 +53,7 @@ func TestServerRegisterName(t *testing.T) {
 		t.Fatalf("Expected service calc to be registered")
 	}
 
-	wantCallbacks := 12
+	wantCallbacks := 10
 	if len(svc.callbacks) != wantCallbacks {
 		t.Errorf("Expected %d callbacks for service 'service', got %d", wantCallbacks, len(svc.callbacks))
 	}
@@ -92,7 +93,7 @@ func runTestScript(t *testing.T, file string, logger log.Logger) {
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	readbuf := bufio.NewReader(clientConn)
 	for line := range strings.SplitSeq(string(content), "\n") {
 		line = strings.TrimSpace(line)
@@ -177,5 +178,69 @@ func TestServerShortLivedConn(t *testing.T) {
 			t.Fatalf("wrong response: %s", buf[:n])
 		}
 		conn.Close()
+	}
+}
+
+type waitService struct {
+	started chan struct{}
+	done    chan struct{}
+}
+
+func newWaitService() *waitService {
+	return &waitService{started: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (s *waitService) Wait(ctx context.Context) error {
+	close(s.started)
+	<-ctx.Done()
+	close(s.done)
+	return ctx.Err()
+}
+
+func (s *waitService) awaitDone(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("call context not canceled after the connection was closed")
+	}
+}
+
+// A call still running on a persistent connection is canceled when the client
+// disconnects.
+func TestServerCancelCallsOnDisconnect(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	svc := newWaitService()
+	server := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, logger, 100)
+	defer server.Stop()
+	if err := server.RegisterName("test", svc); err != nil {
+		t.Fatal(err)
+	}
+	client := DialInProc(server, logger)
+	go func() { _ = client.Call(nil, "test_wait") }()
+	<-svc.started
+	client.Close()
+	svc.awaitDone(t)
+}
+
+type closeCountingCodec struct {
+	ServerCodec
+	closes int
+}
+
+func (c *closeCountingCodec) Close() { c.closes++ }
+
+func TestServerStopClosesEveryCodec(t *testing.T) {
+	server := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, log.New(), 100)
+	codecs := []*closeCountingCodec{{}, {}, {}}
+	for _, c := range codecs {
+		server.codecs.Add(c)
+	}
+	server.Stop()
+	for i, c := range codecs {
+		if c.closes != 1 {
+			t.Errorf("codec %d closed %d times, want 1", i, c.closes)
+		}
 	}
 }

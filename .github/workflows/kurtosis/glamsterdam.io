@@ -4,7 +4,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     supernode: true
     count: 3
 global_log_level: 'debug'
@@ -32,6 +31,6 @@ ethereum_genesis_generator_params:
   image: ethpandaops/ethereum-genesis-generator:6.1.4
 additional_services: [spamoor, assertoor]
 assertoor_params:
-  run_stability_check: false  # re-enable once go-eth2-client supports alpha.8 (#21442)
+  run_stability_check: true
   run_block_proposal_check: true
   image: ethpandaops/assertoor:v0.1.3

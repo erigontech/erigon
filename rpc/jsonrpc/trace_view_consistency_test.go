@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -36,11 +37,11 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
-	"github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -125,8 +126,8 @@ func TestTraceCallUsesCommittedState(t *testing.T) {
 	result, err := api.Call(m.Ctx, TraceCallParam{
 		From: &bankAddress,
 		To:   &contractAddress,
-		Data: input,
-	}, []string{TraceTypeTrace}, &latest, nil)
+		Data: &input,
+	}, []string{TraceTypeTrace}, &latest, nil, nil)
 	require.NoError(t, err)
 
 	expected := make(hexutil.Bytes, 32)
@@ -154,7 +155,7 @@ func TestTraceCallUsesCommittedHeader(t *testing.T) {
 
 	contractAddress := common.Address{3}
 	coinbaseCode := hexutil.Bytes{byte(vm.COINBASE), 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
-	traceConfig := &config.TraceConfig{
+	traceConfig := &TraceCallConfig{
 		StateOverrides: &ethapi.StateOverrides{
 			accounts.InternAddress(contractAddress): {Code: &coinbaseCode},
 		},
@@ -164,7 +165,7 @@ func TestTraceCallUsesCommittedHeader(t *testing.T) {
 	result, err := api.Call(m.Ctx, TraceCallParam{
 		From: &m.Address,
 		To:   &contractAddress,
-	}, []string{TraceTypeTrace}, &requestedBlock, traceConfig)
+	}, []string{TraceTypeTrace}, &requestedBlock, traceConfig, nil)
 	require.NoError(t, err)
 
 	expected := make(hexutil.Bytes, 32)
@@ -181,12 +182,12 @@ func TestAdHocTracesRejectNonCanonicalBlockHash(t *testing.T) {
 	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
 	t.Run("trace_call", func(t *testing.T) {
-		_, err := traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selector, nil)
+		_, err := traceAPI.Call(m.Ctx, TraceCallParam{}, []string{TraceTypeTrace}, &selector, nil, nil)
 		require.ErrorContains(t, err, "is not currently canonical")
 	})
 
 	t.Run("trace_callMany", func(t *testing.T) {
-		_, err := traceAPI.CallMany(m.Ctx, json.RawMessage("[]"), &selector, nil)
+		_, err := traceAPI.CallMany(m.Ctx, json.RawMessage("[]"), &selector, nil, nil)
 		require.ErrorContains(t, err, "is not currently canonical")
 	})
 
@@ -202,19 +203,11 @@ func TestAdHocTracesRejectNonCanonicalBlockHash(t *testing.T) {
 
 func TestTraceFilterRejectsNonCanonicalBlockHash(t *testing.T) {
 	base, m, _ := newOverlayAheadTestAPI(t)
-	sideHeader := writeNonCanonicalTestBlock(t, m)
-	selector := rpc.BlockNumberOrHashWithHash(sideHeader.Hash(), false)
+	sideHash := writeNonCanonicalTestBlock(t, m).Hash()
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 
-	t.Run("fromBlock", func(t *testing.T) {
-		err := api.Filter(m.Ctx, TraceFilterRequest{FromBlock: &selector}, nil, nil, jsonstream.New(io.Discard))
-		require.ErrorContains(t, err, "is not currently canonical")
-	})
-
-	t.Run("toBlock", func(t *testing.T) {
-		err := api.Filter(m.Ctx, TraceFilterRequest{ToBlock: &selector}, nil, nil, jsonstream.New(io.Discard))
-		require.ErrorContains(t, err, "is not currently canonical")
-	})
+	err := api.Filter(m.Ctx, TraceFilterRequest{BlockHash: &sideHash}, nil, jsonstream.New(io.Discard))
+	requireResourceNotFound(t, err, fmt.Sprintf("block not found: %x", sideHash))
 }
 
 func TestTraceBlockUsesCommittedBlockBody(t *testing.T) {
@@ -222,7 +215,7 @@ func TestTraceBlockUsesCommittedBlockBody(t *testing.T) {
 	base._blockReader = rejectOverlayBlockReader{FullBlockReader: base._blockReader}
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 
-	result, err := api.Block(m.Ctx, rpc.LatestBlockNumber, nil, nil)
+	result, err := api.Block(m.Ctx, rpc.LatestBlockNumber, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -234,7 +227,7 @@ func TestReplayBlockTransactionsUsesCommittedBlockBody(t *testing.T) {
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	result, err := api.ReplayBlockTransactions(m.Ctx, latest, []string{TraceTypeTrace}, nil, nil)
+	result, err := api.ReplayBlockTransactions(m.Ctx, latest, []string{TraceTypeTrace}, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -256,7 +249,7 @@ func TestSimulateV1UsesCommittedBlockBody(t *testing.T) {
 	api := newEthApiForTest(base, m.DB, nil, nil)
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 
-	result, err := api.SimulateV1(m.Ctx, request, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	result, err := api.SimulateV1(m.Ctx, request, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -270,7 +263,7 @@ func TestSimulateV1RejectsNonCanonicalBlockHash(t *testing.T) {
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 	selector := rpc.BlockNumberOrHashWithHash(sideHeader.Hash(), false)
 
-	_, err := api.SimulateV1(m.Ctx, request, selector)
+	_, err := api.SimulateV1(m.Ctx, request, new(selector))
 	require.ErrorContains(t, err, "is not currently canonical")
 }
 
@@ -284,7 +277,7 @@ func TestSimulateV1IgnoresNewerSharedBranchCache(t *testing.T) {
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	baseline, err := api.SimulateV1(m.Ctx, request, latest)
+	baseline, err := api.SimulateV1(m.Ctx, request, new(latest))
 	require.NoError(t, err)
 	require.Len(t, baseline, 1)
 	expectedRoot := baseline[0].StateRoot
@@ -293,7 +286,7 @@ func TestSimulateV1IgnoresNewerSharedBranchCache(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	provider, ok := roTx.AggTx().(commitment.BranchCacheProvider)
+	provider, ok := roTx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
 	branchCache := provider.BranchCache()
 	require.NotNil(t, branchCache)
@@ -303,13 +296,13 @@ func TestSimulateV1IgnoresNewerSharedBranchCache(t *testing.T) {
 	_, snapshotTxNum, err := rawdbv3.TxNums.Last(roTx)
 	require.NoError(t, err)
 	rootKey := nibbles.HexToCompact(nil)
-	newerRootBranch := make(commitment.BranchData, 4)
+	newerRootBranch := make(branch.BranchData, 4)
 	branchCache.Put(rootKey, newerRootBranch, 0, snapshotTxNum+1)
 	cachedRootBranch, _, ok := branchCache.Get(rootKey)
 	require.True(t, ok)
 	require.Equal(t, []byte(newerRootBranch), cachedRootBranch)
 
-	result, err := api.SimulateV1(m.Ctx, request, latest)
+	result, err := api.SimulateV1(m.Ctx, request, new(latest))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	require.Equal(t, expectedRoot, result[0].StateRoot)
@@ -340,7 +333,7 @@ func TestCommittedStateMethodsRejectPendingTag(t *testing.T) {
 	t.Run("eth_simulateV1", func(t *testing.T) {
 		_, err := api.SimulateV1(m.Ctx, SimulationRequest{
 			BlockStateCalls: []SimulatedBlock{{}},
-		}, pending)
+		}, new(pending))
 		require.EqualError(t, err, "pending state is not supported")
 	})
 
@@ -351,6 +344,11 @@ func TestCommittedStateMethodsRejectPendingTag(t *testing.T) {
 
 	t.Run("eth_getTxWitness", func(t *testing.T) {
 		_, err := api.GetTxWitness(m.Ctx, pending, 0)
+		require.EqualError(t, err, "pending state is not supported")
+	})
+
+	t.Run("eth_getAccount", func(t *testing.T) {
+		_, err := api.GetAccount(m.Ctx, m.Address, &pending)
 		require.EqualError(t, err, "pending state is not supported")
 	})
 
@@ -398,7 +396,7 @@ func TestTraceTransactionUsesCommittedTxnLookup(t *testing.T) {
 	base._txnReader = rejectOverlayTxnReader{TxnReader: base._txnReader}
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 
-	result, err := api.Transaction(m.Ctx, common.Hash{1}, nil, nil)
+	result, err := api.Transaction(m.Ctx, common.Hash{1}, nil)
 
 	require.NoError(t, err)
 	require.Nil(t, result)
@@ -440,7 +438,7 @@ func TestTraceBlockUsesUncachedCommittedState(t *testing.T) {
 	base.stateCache = rejectStateCache{}
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 
-	_, err := api.Block(m.Ctx, rpc.LatestBlockNumber, nil, nil)
+	_, err := api.Block(m.Ctx, rpc.LatestBlockNumber, nil)
 
 	require.NoError(t, err)
 }
@@ -461,7 +459,7 @@ func TestReplayTransactionUsesUncachedCommittedState(t *testing.T) {
 	base.stateCache = rejectStateCache{}
 	api := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{})
 
-	result, err := api.ReplayTransaction(m.Ctx, common.HexToHash(debugTraceTransactionTests[0].txHash), []string{TraceTypeTrace}, nil, nil)
+	result, err := api.ReplayTransaction(m.Ctx, common.HexToHash(debugTraceTransactionTests[0].txHash), []string{TraceTypeTrace}, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)

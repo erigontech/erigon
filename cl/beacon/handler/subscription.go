@@ -18,10 +18,10 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -29,8 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -44,8 +42,12 @@ type ValidatorSyncCommitteeSubscriptionsRequest struct {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		err.WriteTo(w)
+		return
+	}
 	var req []ValidatorSyncCommitteeSubscriptionsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -54,43 +56,40 @@ func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.Respons
 		return
 	}
 
-	// process each sub request
+	// Validate every request before subscribing to any subnet.
+	syncnets := make([][]uint64, len(req))
+	for i, subRequest := range req {
+		if subRequest.DEBUG {
+			for subnet := uint64(0); subnet < a.beaconChainCfg.SyncCommitteeSubnetCount; subnet++ {
+				syncnets[i] = append(syncnets[i], subnet)
+			}
+			continue
+		}
+		if subRequest.SyncCommitteeIndicies == nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("request %d: sync_committee_indices is required", i)).WriteTo(w)
+			return
+		}
+		sn, err := a.syncCommitteeSubnets(subRequest.SyncCommitteeIndicies)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("request %d: %w", i, err)).WriteTo(w)
+			return
+		}
+		syncnets[i] = sn
+	}
+	registryLength, _ := a.validatorRegistryLength()
 	for _, subRequest := range req {
+		if subRequest.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(subRequest.ValidatorIndex)
+		}
+	}
+
+	for i, subRequest := range req {
 		expiry := a.ethClock.GetSlotTime(subRequest.UntilEpoch * a.beaconChainCfg.SlotsPerEpoch)
 		if expiry.Before(time.Now()) {
 			continue
 		}
-
-		var syncnets []uint64
-		if subRequest.DEBUG {
-			for i := 0; i < int(a.beaconChainCfg.SyncCommitteeSubnetCount); i++ {
-				syncnets = append(syncnets, uint64(i))
-			}
-		} else {
-			if err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
-				sn, err := subnets.ComputeSubnetsForSyncCommittee(headState, subRequest.ValidatorIndex)
-				if err != nil {
-					return err
-				}
-				syncnets = sn
-				return nil
-			}); err != nil {
-				beaconhttp.WrapEndpointError(err).WriteTo(w)
-				return
-			}
-		}
-
-		// subscribe to subnets
-		for _, subnet := range syncnets {
-			/*if _, err := a.sentinel.SetSubscribeExpiry(r.Context(), &sentinelproto.RequestSubscribeExpiry{
-				Topic:          gossip.TopicNameSyncCommittee(int(subnet)),
-				ExpiryUnixSecs: uint64(expiry.Unix()),
-			}); err != nil {
-				beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-				return
-			}*/
-			topicName := gossip.TopicNameSyncCommittee(int(subnet))
-			if err := a.gossipManager.SubscribeWithExpiry(topicName, expiry); err != nil {
+		for _, subnet := range syncnets[i] {
+			if err := a.gossipManager.SubscribeWithExpiry(gossip.TopicNameSyncCommittee(int(subnet)), expiry); err != nil {
 				beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 				return
 			}
@@ -99,9 +98,28 @@ func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.Respons
 	w.WriteHeader(http.StatusOK)
 }
 
+// syncCommitteeSubnets maps the validator's positions in the sync committee to their subnets, each once.
+func (a *ApiHandler) syncCommitteeSubnets(indices []string) ([]uint64, error) {
+	subcommitteeSize := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
+	var syncnets []uint64
+	for _, s := range indices {
+		index, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid sync committee index %q: %w", s, err)
+		}
+		if index >= a.beaconChainCfg.SyncCommitteeSize {
+			return nil, fmt.Errorf("sync committee index %d is out of range", index)
+		}
+		if subnet := index / subcommitteeSize; !slices.Contains(syncnets, subnet) {
+			syncnets = append(syncnets, subnet)
+		}
+	}
+	return syncnets, nil
+}
+
 func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.ResponseWriter, r *http.Request) {
-	req := []*cltypes.BeaconCommitteeSubscription{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r, maxValidatorObjectListRequestSize)
+	if err != nil {
 		log.Error("failed to decode request", "err", err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -109,6 +127,18 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 	if len(req) == 0 {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty request")).WriteTo(w)
 		return
+	}
+	for _, sub := range req {
+		if sub.CommitteesAtSlot == 0 || sub.CommitteesAtSlot > a.beaconChainCfg.MaxCommitteesPerSlot || sub.CommitteeIndex >= sub.CommitteesAtSlot {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid committee_index %d or committees_at_slot %d", sub.CommitteeIndex, sub.CommitteesAtSlot)).WriteTo(w)
+			return
+		}
+	}
+	registryLength, _ := a.validatorRegistryLength()
+	for _, sub := range req {
+		if sub.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)
+		}
 	}
 	for _, sub := range req {
 		if err := a.committeeSub.AddAttestationSubscription(context.Background(), sub); err != nil {
@@ -154,9 +184,16 @@ func parseSyncCommitteeContribution(r *http.Request) (slot, subcommitteeIndex ui
 }
 
 func (a *ApiHandler) GetEthV1ValidatorSyncCommitteeContribution(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		return nil, err
+	}
 	slot, subCommitteeIndex, beaconBlockRoot, err := parseSyncCommitteeContribution(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	return newBeaconResponse(a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)), nil
+	contribution, err := a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return newBeaconResponse(contribution), nil
 }

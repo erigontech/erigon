@@ -25,10 +25,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"math/rand"
 	"reflect"
 	"testing"
 
-	"github.com/go-test/deep"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,7 +38,8 @@ import (
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
-	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/jsonstream/ethjsontest"
 )
 
 func TestBlockDecodingNestedRLPExtra(t *testing.T) {
@@ -63,7 +64,6 @@ func TestBlockDecodingNestedRLPExtra(t *testing.T) {
 	check("Time", block.Time(), uint64(1426516743))
 
 	ourBlockEnc, err := rlp.EncodeToBytes(&block)
-
 	if err != nil {
 		t.Fatal("encode error: ", err)
 	}
@@ -121,7 +121,7 @@ func TestBlockAccessListNotInEncoding(t *testing.T) {
 	}
 
 	hashBefore := decoded.Hash()
-	bal := BlockAccessList{{Address: accounts.InternAddress(common.Address{1})}}
+	bal := BlockAccessList{{Address: common.Address{1}}}
 	block := NewBlockFromNetwork(decoded.HeaderNoCopy(), decoded.Body(), NewBlockAccessListSidecar(bal))
 	if got := block.BlockAccessList(); !reflect.DeepEqual(got, bal) {
 		t.Errorf("BAL mismatch: got %v want %v", got, bal)
@@ -173,7 +173,7 @@ func TestWithBlockAccessListSidecarPreservesCaches(t *testing.T) {
 	block.binaryTransactions = BinaryTransactions{{1, 2, 3}}
 	block.size.Store(123)
 	sidecar := NewBlockAccessListSidecar(BlockAccessList{{
-		Address: accounts.InternAddress(common.Address{1}),
+		Address: common.Address{1},
 	}})
 
 	withSidecar := block.WithBlockAccessListSidecar(sidecar)
@@ -495,8 +495,7 @@ func TestAuRaHeaderEncoding(t *testing.T) {
 	var decoded Header
 	require.NoError(t, rlp.DecodeBytes(encoded, &decoded))
 
-	deep.CompareUnexportedFields = true
-	require.Nil(t, deep.Equal(&header, &decoded))
+	require.Equal(t, &header, &decoded)
 }
 
 // TestDecodeHeader_HoistedReuseAcrossAuRaTransition exercises the hoisted
@@ -698,8 +697,18 @@ func TestCopyTxs(t *testing.T) {
 		}
 	}
 
+	frame := NewTRand().RandFrameTransaction(true)
+	frame.NonceKeys.raw = &rlp.RawValue{0xc2, 1, 2}
+	frame.BlobVersionedHashes = []common.Hash{{1}}
+	txs = append(txs, frame)
+
 	copies := CopyTxs(txs)
-	assert.Equal(t, txs, copies)
+	require.Equal(t, txs, copies)
+	copied := copies[len(copies)-1].(*FrameTransaction)
+	copied.Frames[0].Data[FrameClaim32Size] ^= 1
+	(*copied.NonceKeys.raw)[1]++
+	assert.NotEqual(t, frame.Frames, copied.Frames)
+	assert.NotEqual(t, frame.NonceKeys, copied.NonceKeys)
 }
 
 func TestCopyHeader(t *testing.T) {
@@ -817,4 +826,77 @@ func TestHeaderMarshalJSONQuantities(t *testing.T) {
 	enc, err = json.Marshal(h)
 	require.NoError(t, err)
 	require.Contains(t, string(enc), `"baseFeePerGas":null`)
+}
+
+// headerWithEveryFieldSet fills every field, so no optional one is skipped.
+func headerWithEveryFieldSet() *Header {
+	hash := common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+	num := uint64(7)
+	return &Header{
+		ParentHash:            hash,
+		UncleHash:             hash,
+		Coinbase:              common.HexToAddress("0x1234567890123456789012345678901234567890"),
+		Root:                  hash,
+		TxHash:                hash,
+		ReceiptHash:           hash,
+		Bloom:                 Bloom{1, 2, 3},
+		Difficulty:            *uint256.NewInt(0x2000),
+		Number:                *uint256.NewInt(0x18c5467),
+		GasLimit:              30_000_000,
+		GasUsed:               21_000,
+		Time:                  1_700_000_000,
+		Extra:                 []byte{0xde, 0xad},
+		MixDigest:             hash,
+		Nonce:                 EncodeNonce(42),
+		AuRaStep:              5,
+		AuRaSeal:              []byte{9, 9},
+		BaseFee:               uint256.NewInt(1_000_000_000),
+		WithdrawalsHash:       &hash,
+		BlobGasUsed:           &num,
+		ExcessBlobGas:         &num,
+		ParentBeaconBlockRoot: &hash,
+		RequestsHash:          &hash,
+		BlockAccessListHash:   &hash,
+		SlotNumber:            &num,
+	}
+}
+
+func TestHeaderMarshalFastJSONTo(t *testing.T) {
+	t.Parallel()
+	full := headerWithEveryFieldSet()
+	empty := &Header{}
+	noOptionals := &Header{Number: *uint256.NewInt(1), Difficulty: *uint256.NewInt(0), Extra: []byte{}, AuRaSeal: []byte{}}
+
+	for name, h := range map[string]*Header{"full": full, "empty": empty, "noOptionals": noOptionals} {
+		t.Run(name, func(t *testing.T) {
+			hash := h.Hash()
+			want, err := ethjsontest.ExpectedJSON(h, ethjsontest.Computed{Name: "hash", Raw: `"` + hash.Hex() + `"`})
+			require.NoError(t, err)
+			got, err := jsonstream.Marshal(h)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(got))
+
+			// gen_header_json.go is hand-maintained, so hold it to the tags as well.
+			generated, err := json.Marshal(h)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(generated))
+		})
+	}
+}
+
+func TestBlockSizeMatchesEncoding(t *testing.T) {
+	t.Parallel()
+	tr := &TRand{rnd: rand.New(rand.NewSource(1))}
+	var txs []Transaction
+	for _, txType := range []int{LegacyTxType, AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType, FrameTxType} {
+		for range 3 {
+			txs = append(txs, requireTo(tr.RandTransaction(txType)))
+		}
+	}
+	for _, withdrawals := range [][]*Withdrawal{nil, {}, tr.RandWithdrawals(4)} {
+		block := NewBlockFromStorage(common.Hash{}, tr.RandHeader(), txs, tr.RandHeaders(2), withdrawals, nil)
+		encoded, err := rlp.EncodeToBytes(block)
+		require.NoError(t, err)
+		require.Equal(t, common.StorageSize(len(encoded)), block.Size())
+	}
 }

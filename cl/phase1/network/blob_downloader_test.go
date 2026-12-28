@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
@@ -75,102 +76,131 @@ func expectSidecarFilesPresent(blobStorage *blobstoragemock.MockBlobStorage) {
 		Return(true, nil).AnyTimes()
 }
 
+func TestNewBlobHistoryDownloaderRequiresClock(t *testing.T) {
+	require.PanicsWithValue(t, "ethClock is required", func() {
+		NewBlobHistoryDownloader(
+			t.Context(),
+			&clparams.MainnetBeaconConfig,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			false,
+			0,
+			false,
+			log.New(),
+		)
+	})
+}
+
 // A historical fulu block whose PeerDAS data columns are served by no peer (older
 // than the network custody window) makes DownloadColumnsAndRecoverBlobs block until
 // its context is cancelled. Column recovery must be bounded per block so the archive
 // blob backfill cannot hang forever holding the index read tx.
 func TestBlobHistoryDownloaderFuluColumnRecoveryIsBounded(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	peerDas := mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().
-		DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, _ []cltypes.ColumnSyncableSignedBlock) error {
-			<-ctx.Done() // never recovers — unblocks only when the per-attempt ctx expires
-			return ctx.Err()
-		}).
-		AnyTimes()
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().
+			DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ []cltypes.ColumnSyncableSignedBlock) error {
+				<-ctx.Done() // never recovers — unblocks only when the per-attempt ctx expires
+				return ctx.Err()
+			}).
+			AnyTimes()
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil)
 
-	b := &BlobHistoryDownloader{
-		ctx:                   context.Background(),
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
-		columnBackfillTimeout: 50 * time.Millisecond,
-		logger:                log.New(),
-	}
+		b := &BlobHistoryDownloader{
+			ctx:                   context.Background(),
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 50 * time.Millisecond,
+			logger:                log.New(),
+		}
 
-	fulu := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	fulu.Block.Slot = 100
-	fulu.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		fulu := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		fulu.Block.Slot = 100
+		fulu.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
 
-	done := make(chan struct{})
-	go func() {
-		b.recoverFuluColumns([]*cltypes.SignedBeaconBlock{fulu})
-		close(done)
-	}()
+		blocks := rootedBlocks(t, fulu)
+		done := make(chan struct{})
+		go func() {
+			b.recoverFuluColumns(blocks)
+			close(done)
+		}()
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("recoverFuluColumns hung — unbounded PeerDAS column recovery")
-	}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("recoverFuluColumns hung — unbounded PeerDAS column recovery")
+		}
+	})
 }
 
 func TestBlobHistoryDownloaderFuluInitialStorageCheckUsesBlockTimeout(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	peerDas := mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
-		<-ctx.Done()
-		return 0, ctx.Err()
-	})
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	downloader := &BlobHistoryDownloader{
-		ctx:                   ctx,
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
-		columnBackfillTimeout: 20 * time.Millisecond,
-		logger:                log.New(),
-	}
-	done := make(chan bool, 1)
-	go func() { done <- downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}) }()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		downloader := &BlobHistoryDownloader{
+			ctx:                   ctx,
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 20 * time.Millisecond,
+			logger:                log.New(),
+		}
+		blocks := rootedBlocks(t, block)
+		done := make(chan bool, 1)
+		go func() { done <- downloader.recoverFuluColumns(blocks) }()
 
-	bounded := false
-	select {
-	case result := <-done:
-		bounded = !result
-	case <-time.After(100 * time.Millisecond):
-		cancel()
-		<-done
-	}
-	require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+		bounded := false
+		select {
+		case result := <-done:
+			bounded = !result
+		case <-time.After(100 * time.Millisecond):
+			cancel()
+			<-done
+		}
+		require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+	})
 }
 
 func TestBlobHistoryDownloaderMixedBatchAttemptsFuluAfterDenebFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
 
-	deneb := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
-	deneb.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	fulu := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	downloader := &BlobHistoryDownloader{
-		ctx:                   t.Context(),
-		beaconCfg:             &clparams.MainnetBeaconConfig,
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		columnBackfillTimeout: time.Second,
-		logger:                log.New(),
-	}
+		deneb := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+		deneb.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		fulu := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		downloader := &BlobHistoryDownloader{
+			ctx:                   t.Context(),
+			beaconCfg:             &clparams.MainnetBeaconConfig,
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			columnBackfillTimeout: time.Second,
+			logger:                log.New(),
+		}
 
-	require.False(t, downloader.processBatch([]*cltypes.SignedBeaconBlock{deneb, fulu}))
+		require.False(t, downloader.processBatch(rootedBlocks(t, deneb, fulu)))
+	})
 }
 
 func TestBlobHistoryDownloaderMixedBatchCancellationDoesNotStartFulu(t *testing.T) {
@@ -188,7 +218,7 @@ func TestBlobHistoryDownloaderMixedBatchCancellationDoesNotStartFulu(t *testing.
 		logger:                log.New(),
 	}
 
-	require.False(t, downloader.processBatch([]*cltypes.SignedBeaconBlock{deneb, fulu}))
+	require.False(t, downloader.processBatch(rootedBlocks(t, deneb, fulu)))
 }
 
 func TestBlobHistoryDownloaderIncompleteFuluRecoveryWithholdsCompletionUntilRetry(t *testing.T) {
@@ -204,7 +234,7 @@ func TestBlobHistoryDownloaderIncompleteFuluRecoveryWithholdsCompletionUntilRetr
 	var countReads atomic.Int32
 	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(context.Context, common.Hash) (uint32, error) {
-			if countReads.Add(1) >= 4 {
+			if countReads.Add(1) >= 5 {
 				return 1, nil
 			}
 			return 0, nil
@@ -241,6 +271,61 @@ func TestBlobHistoryDownloaderIncompleteFuluRecoveryWithholdsCompletionUntilRetr
 	require.Equal(t, int32(1), notified.Load())
 }
 
+func TestBlobHistoryDownloaderBatchesFuluColumnRecovery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	peerDas := mock_services.NewMockPeerDas(ctrl)
+	blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	blockA.Block.Slot = 101
+	blockA.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	blockB.Block.Slot = 100
+	blockB.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	blocks := rootedBlocks(t, blockA, blockB)
+
+	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, requested []cltypes.ColumnSyncableSignedBlock) error {
+			require.Len(t, requested, 2, "all incomplete blocks should share one PeerDAS call")
+			require.Equal(t, []uint64{101, 100}, []uint64{requested[0].GetSlot(), requested[1].GetSlot()})
+			return nil
+		})
+	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+	reads := make(map[common.Hash]int)
+	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, root common.Hash) (uint32, error) {
+			reads[root]++
+			if reads[root] == 1 {
+				return 0, nil
+			}
+			return 1, nil
+		},
+	).AnyTimes()
+	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ uint64, root common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
+			switch root {
+			case blocks[0].root:
+				return []*cltypes.BlobSidecar{storedFuluSidecar(blockA, 0)}, true, nil
+			case blocks[1].root:
+				return []*cltypes.BlobSidecar{storedFuluSidecar(blockB, 0)}, true, nil
+			default:
+				return nil, false, nil
+			}
+		},
+	).AnyTimes()
+	downloader := &BlobHistoryDownloader{
+		ctx:                   t.Context(),
+		rpc:                   boundaryPeerCounter(1),
+		blobStorage:           blobStorage,
+		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+		columnBackfillTimeout: time.Second,
+		verifyBlobSidecars: func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error {
+			return nil
+		},
+		logger: log.New(),
+	}
+
+	require.True(t, downloader.recoverFuluColumns(blocks))
+}
+
 func TestBlobHistoryDownloaderCompletedFuluRecoveryMeetsDurablePostcondition(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	peerDas := mock_services.NewMockPeerDas(ctrl)
@@ -264,7 +349,7 @@ func TestBlobHistoryDownloaderCompletedFuluRecoveryMeetsDurablePostcondition(t *
 		logger: log.New(),
 	}
 
-	require.True(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.True(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderFuluRecoveryDoesNotDeleteConcurrentCompletion(t *testing.T) {
@@ -313,7 +398,7 @@ func TestBlobHistoryDownloaderFuluRecoveryDoesNotDeleteConcurrentCompletion(t *t
 		logger: log.New(),
 	}
 
-	require.True(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.True(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 	fresh := blob_storage.NewBlobStore(db, fs)
 	sidecars, found, err := fresh.ReadBlobSidecars(t.Context(), block.Block.Slot, root)
 	require.NoError(t, err)
@@ -348,8 +433,101 @@ func TestBlobHistoryDownloaderFuluRecoveryWaitsForAsyncPersistence(t *testing.T)
 		logger: log.New(),
 	}
 
-	require.True(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.True(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 	require.GreaterOrEqual(t, reads.Load(), int32(3))
+}
+
+func TestBlobHistoryDownloaderPrecheckErrorRequeuesOnlyIncompleteWork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	peerDas := mock_services.NewMockPeerDas(ctrl)
+	blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	blockA.Block.Slot = 103
+	blockA.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	blockB.Block.Slot = 102
+	blockB.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	blockC := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	blockC.Block.Slot = 101
+	blockC.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	blocks := rootedBlocks(t, blockA, blockB, blockC)
+	storage := blobstoragemock.NewMockBlobStorage(ctrl)
+	wantErr := errors.New("temporary storage read failure")
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), blocks[0].root).Return(uint32(0), nil)
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), blocks[1].root).Return(uint32(1), nil)
+	storage.EXPECT().ReadBlobSidecars(gomock.Any(), blockB.GetSlot(), blocks[1].root).
+		Return([]*cltypes.BlobSidecar{storedFuluSidecar(blockB, 0)}, true, nil)
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), blocks[2].root).Return(uint32(0), wantErr)
+
+	downloader := &BlobHistoryDownloader{
+		ctx:           t.Context(),
+		blobStorage:   storage,
+		peerDasGetter: staticPeerDasGetter{pd: peerDas},
+		verifyBlobSidecars: func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error {
+			return nil
+		},
+		logger: log.New(),
+	}
+
+	require.False(t, downloader.recoverFuluColumns(blocks))
+	require.Len(t, downloader.retryRanges, 1)
+	require.True(t, downloader.retryRanges[0].contains(blockA.GetSlot()))
+	require.True(t, downloader.retryRanges[0].contains(blockC.GetSlot()))
+	require.False(t, downloader.retryRanges[0].contains(blockB.GetSlot()))
+	require.Equal(t, uint64(2), downloader.retryRanges[0].workCount())
+}
+
+func TestBlobHistoryDownloaderFinalDurabilityCheckUsesFreshContextPerCandidate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, blocks []cltypes.ColumnSyncableSignedBlock) error {
+				require.Len(t, blocks, 2)
+				<-ctx.Done()
+				return nil
+			},
+		)
+
+		blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		blockA.Block.Slot = 101
+		blockA.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		blockB.Block.Slot = 100
+		blockB.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		blocks := rootedBlocks(t, blockA, blockB)
+		completeRoot := blocks[1].root
+		reads := make(map[common.Hash]int)
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, root common.Hash) (uint32, error) {
+				reads[root]++
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				if root == completeRoot && reads[root] >= 3 {
+					return 1, nil
+				}
+				return 0, nil
+			},
+		).AnyTimes()
+		blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), completeRoot).
+			Return([]*cltypes.BlobSidecar{storedFuluSidecar(blockB, 0)}, true, nil).AnyTimes()
+
+		downloader := &BlobHistoryDownloader{
+			ctx:                   t.Context(),
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 5 * time.Millisecond,
+			verifyBlobSidecars: func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error {
+				return nil
+			},
+			logger: log.New(),
+		}
+
+		require.False(t, downloader.recoverFuluColumns(blocks))
+		require.Equal(t, []blobRetryRange{{start: blockA.GetSlot(), end: blockA.GetSlot(), cursor: blockA.GetSlot()}}, downloader.retryRanges)
+	})
 }
 
 func TestBlobHistoryDownloaderFuluRecoveryRejectsStaleCommitmentCount(t *testing.T) {
@@ -357,8 +535,8 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsStaleCommitmentCount(t *testing
 	peerDas := mock_services.NewMockPeerDas(ctrl)
 	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(nil)
 	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil).Times(2)
-	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, false, nil).Times(2)
+	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil).AnyTimes()
+	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, false, nil).AnyTimes()
 
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
 	block.Block.Slot = 100
@@ -372,7 +550,7 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsStaleCommitmentCount(t *testing
 		logger:                log.New(),
 	}
 
-	require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderFuluTransientReadErrorDoesNotRemoveStorage(t *testing.T) {
@@ -390,7 +568,7 @@ func TestBlobHistoryDownloaderFuluTransientReadErrorDoesNotRemoveStorage(t *test
 		logger:                log.New(),
 	}
 
-	require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderFuluRecoveryRetainsPartialCommitmentCount(t *testing.T) {
@@ -413,7 +591,7 @@ func TestBlobHistoryDownloaderFuluRecoveryRetainsPartialCommitmentCount(t *testi
 		logger:                log.New(),
 	}
 
-	require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderFuluRecoveryRetainsExcessCommitmentCount(t *testing.T) {
@@ -436,7 +614,7 @@ func TestBlobHistoryDownloaderFuluRecoveryRetainsExcessCommitmentCount(t *testin
 		logger:                log.New(),
 	}
 
-	require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderCountEqualFuluSkipsDeepScanValidation(t *testing.T) {
@@ -501,7 +679,7 @@ func TestBlobHistoryDownloaderRetriesRecoveryAfterDurablePostcheckFailure(t *tes
 	readCalls := 0
 	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), block.Block.Slot, gomock.Any()).DoAndReturn(func(context.Context, uint64, common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
 		readCalls++
-		if readCalls <= 2 {
+		if readCalls <= 4 {
 			return []*cltypes.BlobSidecar{invalidSidecar}, true, nil
 		}
 		return []*cltypes.BlobSidecar{validSidecar}, true, nil
@@ -518,7 +696,7 @@ func TestBlobHistoryDownloaderRetriesRecoveryAfterDurablePostcheckFailure(t *tes
 
 	require.NoError(t, downloader.downloadOnce(false))
 	require.NoError(t, downloader.downloadOnce(false))
-	require.Equal(t, 3, readCalls)
+	require.Equal(t, 5, readCalls)
 }
 
 func TestBlobHistoryDownloaderConservesEveryIncompleteFuluBlockAcrossPasses(t *testing.T) {
@@ -560,8 +738,10 @@ func TestBlobHistoryDownloaderConservesEveryIncompleteFuluBlockAcrossPasses(t *t
 			peerDas := mock_services.NewMockPeerDas(ctrl)
 			peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, requested []cltypes.ColumnSyncableSignedBlock) error {
-					require.Len(t, requested, 1)
-					attempts[requested[0].GetSlot()]++
+					require.NotEmpty(t, requested)
+					for _, block := range requested {
+						attempts[block.GetSlot()]++
+					}
 					return nil
 				},
 			).AnyTimes()
@@ -670,8 +850,8 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsInvalidStoredSidecars(t *testin
 			sidecar := storedFuluSidecar(block, 0)
 			mutate(sidecar)
 			blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil)
-			blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil)
-			blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return([]*cltypes.BlobSidecar{sidecar}, true, nil)
+			blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil).AnyTimes()
+			blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return([]*cltypes.BlobSidecar{sidecar}, true, nil).AnyTimes()
 			downloader := &BlobHistoryDownloader{
 				ctx:                   t.Context(),
 				rpc:                   boundaryPeerCounter(1),
@@ -684,7 +864,7 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsInvalidStoredSidecars(t *testin
 				logger: log.New(),
 			}
 
-			require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+			require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 		})
 	}
 }
@@ -698,8 +878,8 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsFailedStoredSidecarVerification
 	block.Block.Slot = 100
 	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
 	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil)
-	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return([]*cltypes.BlobSidecar{storedFuluSidecar(block, 0)}, true, nil)
+	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil).AnyTimes()
+	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return([]*cltypes.BlobSidecar{storedFuluSidecar(block, 0)}, true, nil).AnyTimes()
 	downloader := &BlobHistoryDownloader{
 		ctx:                   t.Context(),
 		rpc:                   boundaryPeerCounter(1),
@@ -712,7 +892,7 @@ func TestBlobHistoryDownloaderFuluRecoveryRejectsFailedStoredSidecarVerification
 		logger: log.New(),
 	}
 
-	require.False(t, downloader.recoverFuluColumns([]*cltypes.SignedBeaconBlock{block}))
+	require.False(t, downloader.recoverFuluColumns(rootedBlocks(t, block)))
 }
 
 func TestBlobHistoryDownloaderFuluBlockWithoutBlobsCompletes(t *testing.T) {
@@ -783,7 +963,7 @@ func TestDenebRecoveryBatchAccumulatesComplementaryPartialsAndStoresCompleteGrou
 	ctrl := gomock.NewController(t)
 	storage := blobstoragemock.NewMockBlobStorage(ctrl)
 	block, req, sidecars := denebRecoveryFixture(t, 2)
-	batch, err := newDenebRecoveryBatch([]*cltypes.SignedBeaconBlock{block}, req)
+	batch, err := newDenebRecoveryBatch(rootedBlocks(t, block), req)
 	require.NoError(t, err)
 	batch.verifier = func([]*cltypes.BlobSidecar, func(*cltypes.SignedBeaconBlockHeader) error) error { return nil }
 
@@ -805,7 +985,7 @@ func TestDenebRecoveryBatchAccumulatesComplementaryPartialsAndStoresCompleteGrou
 
 func TestDenebRecoveryBatchAcceptsUsefulOverlapFromInflightRequest(t *testing.T) {
 	block, req, sidecars := denebRecoveryFixture(t, 2)
-	batch, err := newDenebRecoveryBatch([]*cltypes.SignedBeaconBlock{block}, req)
+	batch, err := newDenebRecoveryBatch(rootedBlocks(t, block), req)
 	require.NoError(t, err)
 	batch.verifier = func([]*cltypes.BlobSidecar, func(*cltypes.SignedBeaconBlockHeader) error) error { return nil }
 
@@ -823,7 +1003,7 @@ func TestDenebRecoveryBatchRetriesStorageWithoutRefetch(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	storage := blobstoragemock.NewMockBlobStorage(ctrl)
 	block, req, sidecars := denebRecoveryFixture(t, 1)
-	batch, err := newDenebRecoveryBatch([]*cltypes.SignedBeaconBlock{block}, req)
+	batch, err := newDenebRecoveryBatch(rootedBlocks(t, block), req)
 	require.NoError(t, err)
 	batch.verifier = func([]*cltypes.BlobSidecar, func(*cltypes.SignedBeaconBlockHeader) error) error { return nil }
 	storage.EXPECT().WriteBlobSidecars(gomock.Any(), req.Get(0).BlockRoot, sidecars).Return(errors.New("temporary write failure"))
@@ -865,7 +1045,7 @@ func TestDenebRecoveryBatchRetriesStorageWithoutRefetch(t *testing.T) {
 
 func TestDenebRecoveryBatchInvalidResponsesDoNotPoisonAccumulator(t *testing.T) {
 	block, req, sidecars := denebRecoveryFixture(t, 2)
-	batch, err := newDenebRecoveryBatch([]*cltypes.SignedBeaconBlock{block}, req)
+	batch, err := newDenebRecoveryBatch(rootedBlocks(t, block), req)
 	require.NoError(t, err)
 	batch.verifier = func([]*cltypes.BlobSidecar, func(*cltypes.SignedBeaconBlockHeader) error) error { return nil }
 
@@ -968,7 +1148,7 @@ func TestBlobHistoryDownloaderPostchecksPersistedDenebGroupAfterRequestCancellat
 		logger:      log.New(),
 	}
 
-	require.False(t, downloader.recoverDenebBlobs([]*cltypes.SignedBeaconBlock{blockA, blockB}))
+	require.False(t, downloader.recoverDenebBlobs(rootedBlocks(t, blockA, blockB)))
 	require.Len(t, downloader.retryRanges, 1)
 	require.Equal(t, blockA.Block.Slot, downloader.retryRanges[0].start)
 	require.Equal(t, blockB.Block.Slot, downloader.retryRanges[0].end)
@@ -1000,7 +1180,7 @@ func TestBlobHistoryDownloaderMixedDenebBatchIgnoresZeroCommitmentStorage(t *tes
 				logger:      log.New(),
 			}
 
-			require.True(t, downloader.recoverDenebBlobs(blocks))
+			require.True(t, downloader.recoverDenebBlobs(rootedBlocks(t, blocks...)))
 		})
 	}
 }
@@ -1020,6 +1200,7 @@ func validDenebRecoverySidecars(t *testing.T, slot uint64, count int) (*cltypes.
 	require.NoError(t, err)
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	block.Block.Slot = slot
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
 	for range count {
 		block.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitment))
 	}
@@ -1100,18 +1281,17 @@ func TestCollectIncompleteBlocksSkipsSlotsCompleteUnderTheCanonicalRoot(t *testi
 	downloader.blobStorage = blobStorage
 	// Override the fixture's root for this slot so it is not the block's own hash.
 	require.NoError(t, downloader.indiciesDB.(kv.RwDB).Update(context.Background(), func(tx kv.RwTx) error {
-		return beacon_indicies.MarkRootCanonical(context.Background(), tx, slot, canonical)
+		return beacon_indicies.MarkRootCanonical(tx, slot, canonical)
 	}))
 
-	batch, _, err := downloader.collectIncompleteBlocks(slot, slot)
+	batch, _, err := downloader.collectIncompleteBlocks(slot, slot, 0)
 	require.NoError(t, err)
 	require.Empty(t, batch, "a slot already complete in the store must not be queued for download")
 }
 
-// PruneBelow removes sidecar files but leaves their BlockRootToKzgCommitments rows, so a datadir
-// pruned as non-archive and later reopened with --caplin.blobs-archive carries counts that no file
-// backs. A matching count is then not evidence the store can serve the slot, and skipping it lets
-// the pass report completion and move its target past work an archive node still owes.
+// A BlockRootToKzgCommitments row does not prove its sidecar files are on disk, so a matching count
+// is not evidence the store can serve the slot, and skipping it lets the pass report completion and
+// move its target past work an archive node still owes.
 func TestCollectIncompleteBlocksQueuesArchiveSlotsWhoseFilesWerePruned(t *testing.T) {
 	block, sidecar := validDenebRecoverySidecar(t, 100)
 	blockRoot, err := block.Block.HashSSZ()
@@ -1120,9 +1300,8 @@ func TestCollectIncompleteBlocksQueuesArchiveSlotsWhoseFilesWerePruned(t *testin
 	fs := afero.NewMemMapFs()
 	storage := blob_storage.NewBlobStore(db, fs)
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), blockRoot, []*cltypes.BlobSidecar{sidecar}))
-	require.NoError(t, storage.PruneBelow(10_000))
+	require.NoError(t, fs.RemoveAll("0"))
 
-	// The count row survives pruning; the file does not.
 	count, err := storage.KzgCommitmentsCount(t.Context(), blockRoot)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), count)
@@ -1134,7 +1313,7 @@ func TestCollectIncompleteBlocksQueuesArchiveSlotsWhoseFilesWerePruned(t *testin
 	downloader.blobStorage = storage
 	downloader.archiveBlobs = true
 
-	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot)
+	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot, 0)
 	require.NoError(t, err)
 	require.Len(t, batch, 1, "an archive slot whose sidecar files are gone must stay queued")
 }
@@ -1165,14 +1344,14 @@ func TestCollectIncompleteBlocksQueuesArchiveSlotsMissingALaterSidecarFile(t *te
 	downloader.blobStorage = storage
 	downloader.archiveBlobs = true
 
-	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot)
+	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot, 0)
 	require.NoError(t, err)
 	require.Len(t, batch, 1, "a partially stored archive slot must stay queued")
 }
 
-// A non-archive node prunes on purpose, so a missing file below its retention window is expected and
-// must not be re-queued. Only the archive path treats a count-equal slot with no file as work.
-func TestCollectIncompleteBlocksLeavesPrunedNonArchiveSlotsAlone(t *testing.T) {
+// A retention expansion can make a previously pruned bucket mandatory again after restart, while
+// a commitment-count row whose files are gone still makes the slot look complete.
+func TestCollectIncompleteBlocksQueuesPrunedNonArchiveSlotInsideSelectedRange(t *testing.T) {
 	block, sidecar := validDenebRecoverySidecar(t, 100)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -1180,13 +1359,184 @@ func TestCollectIncompleteBlocksLeavesPrunedNonArchiveSlotsAlone(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	storage := blob_storage.NewBlobStore(db, fs)
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), blockRoot, []*cltypes.BlobSidecar{sidecar}))
-	require.NoError(t, storage.PruneBelow(10_000))
+	require.NoError(t, fs.RemoveAll("0"))
+	storage = blob_storage.NewBlobStore(db, fs)
 
 	downloader := newBoundaryDownloader(t, block.Block.Slot, 0, block.Block.Slot, &boundaryBlockReader{block: block})
 	downloader.blobStorage = storage
 	downloader.archiveBlobs = false
 
-	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot)
+	batch, _, err := downloader.collectIncompleteBlocks(block.Block.Slot, block.Block.Slot, 0)
 	require.NoError(t, err)
-	require.Empty(t, batch, "a non-archive node must not re-queue what it deliberately pruned")
+	require.Len(t, batch, 1, "a selected non-archive slot whose sidecar file is gone must stay queued")
+}
+
+func TestCollectIncompleteBlocksSkipsFuluSlotsBeforeDataColumnServeRange(t *testing.T) {
+	const slot = uint64(100)
+	ctrl := gomock.NewController(t)
+	storage := blobstoragemock.NewMockBlobStorage(ctrl)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	block.Block.Slot = slot
+	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	downloader := newBoundaryDownloader(t, slot, 0, slot, &boundaryBlockReader{block: block})
+	downloader.blobStorage = storage
+	downloader.archiveBlobs = false
+
+	batch, _, err := downloader.collectIncompleteBlocks(slot, slot, slot+1)
+	require.NoError(t, err)
+	require.Empty(t, batch)
+
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(1), nil)
+	storage.EXPECT().BlobSidecarExists(gomock.Any(), slot, gomock.Any(), uint64(0)).Return(false, nil)
+	batch, _, err = downloader.collectIncompleteBlocks(slot, slot, slot)
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+}
+
+// Blocks reach the downloader through ReadBeaconBlockBodyBySlot, which decodes them without their
+// execution payload for both the snapshot and the database path, so hashing one yields a root that
+// never existed on chain. Peers index columns and sidecars by the real root, so a request built
+// from the self-hash matches nothing and every recovery times out.
+func TestRecoverFuluColumnsRequestsTheCanonicalRoot(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	const slot = 100
+	canonical := common.HexToHash("0xc0ffee")
+
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	block.Block.Slot = slot
+	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	selfHash, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, canonical, common.Hash(selfHash), "fixture must separate the two roots")
+
+	var requested []common.Hash
+	peerDas := mock_services.NewMockPeerDas(ctrl)
+	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, blocks []cltypes.ColumnSyncableSignedBlock) error {
+			for _, b := range blocks {
+				root, err := b.BlockHashSSZ()
+				require.NoError(t, err)
+				requested = append(requested, root)
+			}
+			return nil
+		}).AnyTimes()
+
+	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil).AnyTimes()
+	blobStorage.EXPECT().BlobSidecarExists(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, false, nil).AnyTimes()
+
+	downloader := &BlobHistoryDownloader{
+		ctx:                   t.Context(),
+		beaconCfg:             &clparams.MainnetBeaconConfig,
+		rpc:                   boundaryPeerCounter(1),
+		blobStorage:           blobStorage,
+		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+		columnBackfillTimeout: 200 * time.Millisecond,
+		logger:                log.New(),
+	}
+
+	downloader.recoverFuluColumns([]incompleteBlock{{block: block, root: canonical}})
+
+	require.NotEmpty(t, requested, "the column request was never issued")
+	require.Equal(t, canonical, requested[0],
+		"columns must be requested under the canonical root, not the payload-stripped hash")
+}
+
+// The Deneb path builds by-root identifiers, so it carries the same defect and needs the same root.
+func TestBlobsIdentifiersUseTheSuppliedRoot(t *testing.T) {
+	const slot = 100
+	canonical := common.HexToHash("0xc0ffee")
+
+	block, _ := validDenebRecoverySidecar(t, slot)
+	selfHash, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, canonical, common.Hash(selfHash), "fixture must separate the two roots")
+
+	ids, err := blobsIdentifiersFromRootedBlocks([]incompleteBlock{{block: block, root: canonical}}, &clparams.MainnetBeaconConfig)
+	require.NoError(t, err)
+	require.Positive(t, ids.Len(), "no identifiers were produced")
+	require.Equal(t, canonical, ids.Get(0).BlockRoot,
+		"identifiers must carry the canonical root, not the payload-stripped hash")
+}
+
+// rootedBlocks pairs each block with its own hash, which is what these fixtures use as the
+// canonical root. Tests that need the two to differ construct incompleteBlock directly.
+func rootedBlocks(t *testing.T, blocks ...*cltypes.SignedBeaconBlock) []incompleteBlock {
+	t.Helper()
+	out := make([]incompleteBlock, 0, len(blocks))
+	for _, b := range blocks {
+		root, err := b.Block.HashSSZ()
+		require.NoError(t, err)
+		out = append(out, incompleteBlock{block: b, root: root})
+	}
+	return out
+}
+
+// PeerDAS reads the proposer signature off the block to reject columns whose header signature does
+// not match. It used to do that with a type switch on the concrete block types, so a wrapper
+// silently disabled the check; the signature is part of the interface now, and the wrapper must
+// carry the wrapped block's own.
+func TestRootedColumnBlockPreservesTheSignature(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+	block.Block.Slot = 100
+	block.Signature = common.Bytes96{0xaa, 0xbb, 0xcc}
+
+	var wrapped cltypes.ColumnSyncableSignedBlock = rootedColumnBlock{
+		SignedBeaconBlock: block,
+		root:              common.HexToHash("0xc0ffee"),
+	}
+
+	require.Equal(t, block.Signature, wrapped.BlockSignature(),
+		"the wrapper must expose the wrapped block's signature, or PeerDAS cannot reject a mismatched column")
+
+	root, err := wrapped.BlockHashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, common.HexToHash("0xc0ffee"), common.Hash(root), "and still override the root")
+}
+
+// Response grouping is keyed on the canonical root, so a fixture whose two roots are equal would
+// keep passing if the map were rebuilt from the block's own hash. This one separates them.
+func TestNewDenebRecoveryBatchGroupsOnTheCanonicalRoot(t *testing.T) {
+	const slot = 100
+	canonical := common.HexToHash("0xc0ffee")
+
+	block, _ := validDenebRecoverySidecar(t, slot)
+	selfHash, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, canonical, common.Hash(selfHash), "fixture must separate the two roots")
+
+	items := []incompleteBlock{{block: block, root: canonical}}
+	req, err := blobsIdentifiersFromRootedBlocks(items, &clparams.MainnetBeaconConfig)
+	require.NoError(t, err)
+
+	batch, err := newDenebRecoveryBatch(items, req)
+	require.NoError(t, err)
+	require.Contains(t, batch.groups, canonical, "the group must be keyed on the canonical root")
+	require.NotContains(t, batch.groups, common.Hash(selfHash), "never on the payload-stripped hash")
+	require.NotNil(t, batch.groups[canonical].block, "the group must resolve back to its block")
+}
+
+// The retry path re-reads a block by slot, so it has to re-resolve the canonical root too; the
+// block it gets back is payload-stripped like any other and cannot supply it.
+func TestReadRetryBlockReturnsTheCanonicalRoot(t *testing.T) {
+	const slot = 100
+	canonical := common.HexToHash("0xc0ffee")
+
+	block, _ := validDenebRecoverySidecar(t, slot)
+	selfHash, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, canonical, common.Hash(selfHash), "fixture must separate the two roots")
+
+	downloader := newBoundaryDownloader(t, slot, 0, slot, &boundaryBlockReader{block: block})
+	require.NoError(t, downloader.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, slot, canonical)
+	}))
+
+	got, _, err := downloader.readRetryBlock(slot)
+	require.NoError(t, err)
+	require.NotNil(t, got.block)
+	root := got.root
+	require.Equal(t, canonical, root, "the retry must carry the indexed root, not the block's own hash")
+	require.NotEqual(t, common.Hash(selfHash), root)
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/datastruct/existence"
+	"github.com/erigontech/erigon/db/datastruct/posidx"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/db/recsplit"
@@ -68,6 +69,19 @@ func (df *DirtyFiles) copy() *DirtyFiles {
 	return &DirtyFiles{*df.BTreeG.Copy()}
 }
 
+// Replaced files must be retired with the outgoing visible generation, without
+// deleting the paths now owned by their replacements.
+func (df *DirtyFiles) replace(item *FilesItem) retiredFiles {
+	if item == nil {
+		return nil
+	}
+	previous, replaced := df.Set(item)
+	if !replaced || previous == item {
+		return nil
+	}
+	return retiredFiles{previous}
+}
+
 func (df *DirtyFiles) CloseItems(items []*FilesItem) {
 	for _, item := range items {
 		df.Delete(item)
@@ -92,9 +106,11 @@ func (df *DirtyFiles) CloseIf(predicate func(*FilesItem) bool) {
 func (df *DirtyFiles) MadvNormal() {
 	df.Scan(func(f *FilesItem) bool { f.MadvNormal(); return true })
 }
+
 func (df *DirtyFiles) DisableReadAhead() {
 	df.Scan(func(f *FilesItem) bool { f.DisableReadAhead(); return true })
 }
+
 func (df *DirtyFiles) EnableReadAhead() {
 	df.Scan(func(f *FilesItem) bool { f.EnableReadAhead(); return true })
 }
@@ -120,13 +136,13 @@ func (df *DirtyFiles) endTxNumMinimax(current uint64) uint64 {
 type FilesItem struct {
 	decompressor         *seg.Decompressor
 	index                *recsplit.Index
+	vAccessor            *posidx.Index // v2 .vi; a v1 .vi opens into `index`
 	bindex               *btindex.BtIndex
 	existence            *existence.Filter
 	startTxNum, endTxNum uint64 //[startTxNum, endTxNum)
 
 	// version is the file's parsed on-disk version, used as a per-file regime marker.
-	version  version.Version
-	refcount atomic.Int32
+	version version.Version
 
 	canDelete atomic.Bool
 }
@@ -135,8 +151,7 @@ func newFilesItem(startTxNum, endTxNum uint64) *FilesItem {
 	return &FilesItem{startTxNum: startTxNum, endTxNum: endTxNum}
 }
 
-// retiredFiles will close in near future (or deleted from disk). `retiredFiles` already was removed from `dirtyFiles` list.
-// See `mvcc.RetireReason`
+// retiredFiles holds mappings detached from dirtyFiles and awaiting reclamation.
 type retiredFiles []*FilesItem
 
 func (i *FilesItem) Segment() *seg.Decompressor { return i.decompressor }
@@ -149,16 +164,21 @@ func (i *FilesItem) ExistenceFilter() *existence.Filter { return i.existence }
 func (i *FilesItem) MadvNormal() {
 	i.decompressor.MadvNormal()
 	i.index.MadvNormal()
+	i.vAccessor.MadvNormal()
 	//i.bindex.MadvNormal()
 	//i.existence.MadvNormal()
 }
+
 func (i *FilesItem) EnableReadAhead() {
 	i.decompressor.MadvSequential()
 	i.index.MadvSequential()
+	i.vAccessor.MadvSequential()
 }
+
 func (i *FilesItem) DisableReadAhead() {
 	i.decompressor.DisableReadAhead()
 	i.index.DisableReadAhead()
+	i.vAccessor.DisableReadAhead()
 	//i.bindex.DisableReadAhead()
 	//i.existence.DisableReadAhead()
 }
@@ -217,6 +237,8 @@ func (i *FilesItem) closeFiles() {
 	i.decompressor = nil
 	i.index.Close()
 	i.index = nil
+	i.vAccessor.Close()
+	i.vAccessor = nil
 	i.bindex.Close()
 	i.bindex = nil
 	i.existence.Close()
@@ -229,6 +251,9 @@ func (i *FilesItem) FilePaths(basePath string) (relativePaths []string) {
 	}
 	if i.index != nil {
 		relativePaths = append(relativePaths, i.index.FilePath())
+	}
+	if i.vAccessor != nil {
+		relativePaths = append(relativePaths, i.vAccessor.FilePath())
 	}
 	if i.bindex != nil {
 		relativePaths = append(relativePaths, i.bindex.FilePath())
@@ -263,6 +288,17 @@ func (i *FilesItem) closeFilesAndRemove() {
 			log.Trace("remove after close", "err", err, "file", i.index.FileName())
 		}
 		i.index = nil
+	}
+	if i.vAccessor != nil {
+		path := i.vAccessor.FilePath()
+		i.vAccessor.Close()
+		if err := dir.RemoveFile(path); err != nil {
+			log.Trace("remove after close", "err", err, "file", path)
+		}
+		if err := dir.RemoveFile(path + ".torrent"); err != nil {
+			log.Trace("remove after close", "err", err, "file", path)
+		}
+		i.vAccessor = nil
 	}
 	if i.bindex != nil {
 		i.bindex.Close()
@@ -338,17 +374,15 @@ func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext str
 		//   1-2.kv: [8, 16)
 		startTxNum, endTxNum := startStep*stepSize, endStep*stepSize
 
-		var newFile = newFilesItem(startTxNum, endTxNum)
+		newFile := newFilesItem(startTxNum, endTxNum)
 		res = append(res, newFile)
 	}
 	return res
 }
 
-// retire removes outs from dirtyFiles; the caller still owns outs and must attach it
-// to the outgoing visible generation itself. Physical reclaim happens once the last
-// reader of that generation closes — so readers still pinning these files are never
-// surprised.
-func retire(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, outs []*FilesItem, filenameBase string, logger log.Logger) {
+// retire detaches matching entries from dirtyFiles. The caller must attach the
+// returned files to the outgoing visible generation.
+func retire(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, outs []*FilesItem, filenameBase string, logger log.Logger) (detached []*FilesItem) {
 	// canDelete decides whether reclaim also deletes the file from disk, or only closes it.
 	var canDelete bool
 	switch reason {
@@ -363,12 +397,17 @@ func retire(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, outs []*FilesItem,
 		if out == nil {
 			panic("must not happen: " + filenameBase)
 		}
-		out.canDelete.Store(canDelete)
+		if cur, ok := dirtyFiles.Get(out); !ok || cur != out { // retired from another (older) view, maybe replaced
+			continue
+		}
 		dirtyFiles.Delete(out)
+		out.canDelete.Store(canDelete)
+		detached = append(detached, out)
 		if filenameBase == traceFileLife && out.decompressor != nil {
 			logger.Warn("[agg.dbg] retire", "f", out.decompressor.FileName(), "reason", reason)
 		}
 	}
+	return detached
 }
 
 // openDirtyDataFile opens the matching data file and records its version.
@@ -400,7 +439,7 @@ func openDirtyDataFile(item *FilesItem, mask string, dirEntries []string, dirPat
 // openDirtyAccessor opens a matching, supported accessor.
 // Missing accessors do not invalidate the item, and matching or opening failures
 // are tolerated because accessors can be rebuilt from the data file.
-func openDirtyAccessor(mask string, dirEntries []string, dirPath string, ver version.Versions, open func(fPath string) error, tag string, logger log.Logger) {
+func openDirtyAccessor(mask string, dirEntries []string, dirPath string, ver version.Versions, open func(fPath string, fileVer version.Version) error, tag string, logger log.Logger) {
 	fPath, fileVer, found, err := version.MatchVersionedFile(mask, dirEntries, dirPath)
 	if err != nil {
 		logger.Debug("[agg] "+tag, "err", err, "f", mask)
@@ -413,7 +452,7 @@ func openDirtyAccessor(mask string, dirEntries []string, dirPath string, ver ver
 	fName := filepath.Base(fPath)
 	ver.MustSupport(fileVer, fName)
 
-	if err := open(fPath); err != nil {
+	if err := open(fPath, fileVer); err != nil {
 		logger.Debug("[agg] "+tag, "err", err, "f", fName)
 	}
 }
@@ -439,20 +478,20 @@ func (d *Domain) openDirtyFiles(ctx context.Context, dirEntries []string) error 
 		}
 
 		if item.index == nil && d.Accessors.Has(statecfg.AccessorHashMap) {
-			openDirtyAccessor(d.kviAccessorFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVI, func(fPath string) (err error) {
+			openDirtyAccessor(d.kviAccessorFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVI, func(fPath string, _ version.Version) (err error) {
 				item.index, err = d.openHashMapAccessor(fPath)
 				return err
 			}, tag, d.logger)
 		}
 		if item.bindex == nil && d.Accessors.Has(statecfg.AccessorBTree) {
-			openDirtyAccessor(d.kvBtAccessorFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorBT, func(fPath string) (err error) {
-				item.bindex, err = btindex.OpenBtreeIndexWithDecompressor(fPath, d.dataReader(item.decompressor))
+			openDirtyAccessor(d.kvBtAccessorFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorBT, func(fPath string, _ version.Version) (err error) {
+				item.bindex, err = d.openBtIndex(fPath, d.dataReader(item.decompressor))
 				return err
 			}, tag, d.logger)
 		}
 		if item.existence == nil && d.Accessors.Has(statecfg.AccessorExistence) {
-			openDirtyAccessor(d.kvExistenceIdxFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string) (err error) {
-				item.existence, err = d.openExistenceFilter(fPath)
+			openDirtyAccessor(d.kvExistenceIdxFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string, _ version.Version) (err error) {
+				item.existence, err = d.openExistenceFilter(fPath, fromStep)
 				return err
 			}, tag, d.logger)
 		}
@@ -484,9 +523,13 @@ func (h *History) openDirtyFiles(ctx context.Context, dataEntries, accessorEntri
 			}
 		}
 
-		if item.index == nil {
-			openDirtyAccessor(h.vAccessorFileNameMask(fromStep, toStep), accessorEntries, h.dirs.SnapAccessors, h.FileVersion.AccessorVI, func(fPath string) (err error) {
-				item.index, err = h.openHashMapAccessor(fPath)
+		if item.index == nil && item.vAccessor == nil {
+			openDirtyAccessor(h.vAccessorFileNameMask(fromStep, toStep), accessorEntries, h.dirs.SnapAccessors, h.FileVersion.AccessorVI, func(fPath string, fileVer version.Version) (err error) {
+				if fileVer.Less(version.V2_0) {
+					item.index, err = recsplit.OpenIndex(fPath)
+					return err
+				}
+				item.vAccessor, err = posidx.Open(fPath)
 				return err
 			}, tag, h.logger)
 		}
@@ -519,7 +562,7 @@ func (ii *InvertedIndex) openDirtyFiles(ctx context.Context, dataEntries, access
 		}
 
 		if item.index == nil {
-			openDirtyAccessor(ii.efAccessorFileNameMask(fromStep, toStep), accessorEntries, ii.dirs.SnapAccessors, ii.FileVersion.AccessorEFI, func(fPath string) (err error) {
+			openDirtyAccessor(ii.efAccessorFileNameMask(fromStep, toStep), accessorEntries, ii.dirs.SnapAccessors, ii.FileVersion.AccessorEFI, func(fPath string, _ version.Version) (err error) {
 				item.index, err = ii.openHashMapAccessor(fPath)
 				return err
 			}, tag, ii.logger)
@@ -640,7 +683,7 @@ func checkForVisibility(item *FilesItem, l statecfg.Accessors, trace bool) (canB
 		//panic(fmt.Errorf("btindex nil: %s", item.decompressor.FileName()))
 		return false
 	}
-	if l.Has(statecfg.AccessorHashMap) && item.index == nil {
+	if l.Has(statecfg.AccessorHashMap) && item.index == nil && item.vAccessor == nil {
 		if trace {
 			log.Warn("[dbg] checkForVisibility: RecSplit not opened", "f", item.decompressor.FileName())
 		}
@@ -705,11 +748,13 @@ func (files visibleFiles) MadvNormal() {
 		f.src.MadvNormal()
 	}
 }
+
 func (files visibleFiles) EnableReadAhead() {
 	for _, f := range files {
 		f.src.EnableReadAhead()
 	}
 }
+
 func (files visibleFiles) DisableReadAhead() {
 	for _, f := range files {
 		f.src.DisableReadAhead()
@@ -743,6 +788,7 @@ func (files visibleFiles) LatestMergedRange(stepSize uint64) MergeRange {
 	}
 	return MergeRange{}
 }
+
 func (files visibleFiles) String(stepSize uint64) string {
 	res := make([]string, 0, len(files))
 	for _, file := range files {
@@ -750,16 +796,9 @@ func (files visibleFiles) String(stepSize uint64) string {
 	}
 	return strings.Join(res, ",")
 }
+
 func (files visibleFiles) Len() int {
 	return len(files)
-}
-
-func (files visibleFiles) VisibleFiles() []VisibleFile {
-	res := make([]VisibleFile, 0, len(files))
-	for _, file := range files {
-		res = append(res, file)
-	}
-	return res
 }
 
 // dirListing holds a directory path and its pre-read entry names.
@@ -828,7 +867,5 @@ func closeWhatNotInList(dirtyFiles *DirtyFiles, fNames []string) {
 }
 
 func retireFilesNotInList(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, fNames []string, filenameBase string, logger log.Logger) retiredFiles {
-	outs := filesNotInList(dirtyFiles, fNames)
-	retire(reason, dirtyFiles, outs, filenameBase, logger)
-	return outs
+	return retire(reason, dirtyFiles, filesNotInList(dirtyFiles, fNames), filenameBase, logger)
 }

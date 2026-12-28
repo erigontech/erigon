@@ -18,11 +18,15 @@ package trie
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -217,13 +221,23 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 	if len(nodes) == 0 {
 		return nil, nil
 	}
-	hasher := newHasher(false)
-	defer returnHasherToPool(hasher)
-	byHash := make(map[common.Hash][]byte, len(nodes))
+	byHash := make(map[string][]byte, len(nodes))
 	for _, n := range nodes {
-		byHash[crypto.Keccak256Hash(n)] = n
+		h := crypto.Keccak256Hash(n)
+		byHash[string(h[:])] = n
 	}
 	rootHash := crypto.Keccak256Hash(nodes[0])
+	return WitnessNodesForKeysByHash(byHash, rootHash[:], hexKeys, true)
+}
+
+// WitnessNodesForKeysByHash is WitnessNodesForKeysFromNodes over nodes already indexed by their hash.
+func WitnessNodesForKeysByHash(byHash map[string][]byte, root []byte, hexKeys [][]byte, produceExclusionProofs bool) ([][]byte, error) {
+	if len(byHash) == 0 {
+		return nil, nil
+	}
+	hasher := newHasher(false)
+	defer returnHasherToPool(hasher)
+	rootHash := common.BytesToHash(root)
 
 	seen := make(map[string]struct{})
 	var out [][]byte
@@ -254,7 +268,7 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 	// node shared by many proof paths is decoded a single time (nil node if blinded).
 	decoded := make(map[common.Hash]Node)
 	nodeAt := func(h common.Hash) (Node, []byte, error) {
-		rlp, ok := byHash[h]
+		rlp, ok := byHash[string(h[:])]
 		if !ok {
 			return nil, nil, nil
 		}
@@ -279,7 +293,7 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 		return nodeAt(common.BytesToHash(hn.hash))
 	}
 
-	if _, ok := byHash[rootHash]; !ok {
+	if _, ok := byHash[string(rootHash[:])]; !ok {
 		return nil, fmt.Errorf("witness root %x absent from node set", rootHash)
 	}
 	for _, key := range hexKeys {
@@ -300,15 +314,21 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 				if terminating {
 					nKey = nKey[:len(nKey)-1]
 				}
+				if !produceExclusionProofs && bytes.Equal(nKey, k) {
+					node = nil
+					break
+				}
 				if len(k) < len(nKey) || !bytes.Equal(nKey, k[:len(nKey)]) {
-					behind, behindRLP, err := resolve(n.Val)
-					if err != nil {
-						return nil, err
-					}
-					switch behind.(type) {
-					case *FullNode, *ShortNode:
-						if err := emit(behind, behindRLP); err != nil {
+					if produceExclusionProofs {
+						behind, behindRLP, err := resolve(n.Val)
+						if err != nil {
 							return nil, err
+						}
+						switch behind.(type) {
+						case *FullNode, *ShortNode:
+							if err := emit(behind, behindRLP); err != nil {
+								return nil, err
+							}
 						}
 					}
 					node = nil
@@ -328,7 +348,7 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 				if !insideStorage && len(k) > 0 {
 					if vn, ok := n.Val.(ValueNode); ok {
 						var acc accounts.Account
-						if decErr := acc.DecodeForHashing(vn); decErr == nil && acc.Root != EmptyRoot && acc.Root != (common.Hash{}) {
+						if decErr := acc.DecodeForHashing(vn); decErr == nil && acc.Root != empty.RootHash && acc.Root != (common.Hash{}) {
 							sn, srlp, sErr := nodeAt(acc.Root)
 							if sErr != nil {
 								return nil, sErr
@@ -409,7 +429,10 @@ func decodeShort(elems []byte) (*ShortNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	kb := CompactToKeybytes(kbuf)
+	kb, err := CompactToKeybytes(kbuf)
+	if err != nil {
+		return nil, err
+	}
 	if kb.Terminating {
 		val, _, err := rlp.SplitString(rest)
 		if err != nil {
@@ -548,12 +571,14 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 		return fmt.Errorf("could not verify proof: %w", err)
 	}
 
+	balance := cmp.Or(proof.Balance, new(hexutil.U256))
+
 	if value == nil {
 		// A nil value proves the account does not exist.
 		switch {
 		case proof.Nonce != 0:
 			return errors.New("account is not in state, but has non-zero nonce")
-		case proof.Balance.ToInt().Sign() != 0:
+		case !(*uint256.Int)(balance).IsZero():
 			return errors.New("account is not in state, but has balance")
 		case proof.StorageHash != common.Hash{}:
 			return errors.New("account is not in state, but has non-empty storage hash")
@@ -566,7 +591,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 
 	expected, err := rlp.EncodeToBytes([]any{
 		uint64(proof.Nonce),
-		proof.Balance.ToInt().Bytes(),
+		(*uint256.Int)(balance).Bytes(),
 		proof.StorageHash,
 		proof.CodeHash,
 	})
@@ -588,18 +613,21 @@ func VerifyStorageProof(storageRoot common.Hash, proof accounts.StorProofResult)
 	return VerifyStorageProofByHash(storageRoot, storageKey, proof)
 }
 
-// VerifyAccountProofByHash will verify a storage proof under the assumption
+// VerifyStorageProofByHash verifies a storage proof under the assumption
 // that the pre-image of the storage key hashes to the provided keyHash.
 // Consequently, the Key of the proof is ignored in the validation.
 func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proof accounts.StorProofResult) error {
-	if storageRoot == EmptyRoot || storageRoot == (common.Hash{}) {
-		if proof.Value.ToInt().Sign() != 0 {
+	if proof.Value == nil {
+		proof.Value = new(hexutil.U256)
+	}
+	if storageRoot == empty.RootHash || storageRoot == (common.Hash{}) {
+		if !(*uint256.Int)(proof.Value).IsZero() {
 			return errors.New("empty storage root cannot have non-zero values")
 		}
 		// if storage root is zero (0000000) then we should have an empty proof
 		// if it corresponds to empty storage tree, having value EmptyRoot above
 		// then proof should be RLP encoding of empty proof (0x80)
-		if storageRoot == EmptyRoot {
+		if storageRoot == empty.RootHash {
 			for i := range proof.Proof {
 				if len(proof.Proof[i]) != 1 || proof.Proof[i][0] != 0x80 {
 					return errors.New("empty storage root should have RLP encoding of empty proof")
@@ -624,9 +652,8 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 	}
 
 	var expected []byte
-	if value != nil {
-		// A non-nil value proves the storage does exist.
-		expected, err = rlp.EncodeToBytes(proof.Value.ToInt().Bytes())
+	if value != nil || !(*uint256.Int)(proof.Value).IsZero() {
+		expected, err = rlp.EncodeToBytes((*uint256.Int)(proof.Value).Bytes())
 		if err != nil {
 			return err
 		}
@@ -636,35 +663,5 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 		return fmt.Errorf("storage value from proof (%x) does not match expected (%x)", value, expected)
 	}
 
-	return nil
-}
-
-type proofNode struct {
-	hash common.Hash
-	node Node
-}
-
-// proofMap creates a map from hash to proof node
-func orderedProofNodes(proof []hexutil.Bytes) (res []proofNode, err error) {
-	for _, proofB := range proof {
-		hash := crypto.Keccak256Hash(proofB)
-		node, err := decodeNode(proofB)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, proofNode{hash, node})
-	}
-	return res, nil
-}
-
-// Print proof to human readable format
-func PrintProof(proof []hexutil.Bytes) error {
-	proofNodes, err := orderedProofNodes(proof)
-	if err != nil {
-		return err
-	}
-	for i, proofNode := range proofNodes {
-		fmt.Printf("Level %d: hash=%x -> %s\n", i, proofNode.hash, proofNode.node.String())
-	}
 	return nil
 }

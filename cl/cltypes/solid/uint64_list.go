@@ -32,15 +32,15 @@ func NewUint64ListSSZ(limit int) Uint64ListSSZ {
 	}
 }
 
-func (h uint64ListSSZ) MarshalJSON() ([]byte, error) {
-	return json.Marshal(h.u)
+func (arr uint64ListSSZ) MarshalJSON() ([]byte, error) {
+	return arr.u.MarshalJSON()
 }
 
-func (h uint64ListSSZ) UnmarshalJSON(buf []byte) error {
-	return json.Unmarshal(buf, h.u)
+func (arr uint64ListSSZ) UnmarshalJSON(buf []byte) error {
+	return json.Unmarshal(buf, arr.u)
 }
 
-func (h *uint64ListSSZ) Static() bool {
+func (arr *uint64ListSSZ) Static() bool {
 	return false
 }
 
@@ -58,8 +58,10 @@ func (arr *uint64ListSSZ) Clear() {
 	arr.u.Clear()
 }
 
+// Bytes returns a copy of the SSZ encoding.
 func (arr *uint64ListSSZ) Bytes() []byte {
-	return arr.u.u[:arr.u.l*8]
+	out, _ := arr.u.EncodeSSZ(nil)
+	return out
 }
 
 func (arr *uint64ListSSZ) CopyTo(target IterableSSZ[uint64]) {
@@ -82,6 +84,10 @@ func (arr *uint64ListSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
 }
 
+func (arr *uint64ListSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
+}
+
 func (arr *uint64ListSSZ) Length() int {
 	return arr.u.Length()
 }
@@ -92,6 +98,14 @@ func (arr *uint64ListSSZ) Cap() int {
 
 func (arr *uint64ListSSZ) HashSSZ() ([32]byte, error) {
 	return arr.u.HashListSSZ()
+}
+
+func (arr *uint64ListSSZ) HashSSZProgressive() ([32]byte, error) {
+	return arr.u.HashListSSZProgressive()
+}
+
+func (arr *uint64ListSSZ) SetProgressiveHashing(enabled bool) {
+	arr.u.SetProgressiveHashing(enabled)
 }
 
 func (arr *uint64ListSSZ) Clone() clonable.Clonable {

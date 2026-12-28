@@ -20,22 +20,31 @@
 package blockgen_test
 
 import (
+	"encoding/json"
 	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tests/testforks"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
@@ -145,49 +154,54 @@ func TestGenerateChain(t *testing.T) {
 		hashPacket = append(hashPacket, block.Hash())
 	}
 
-	b, err := rlp.EncodeToBytes(&eth.GetReceiptsPacket66{
-		RequestId:         1,
-		GetReceiptsPacket: hashPacket,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	m.ReceiveWg.Add(1)
-	for _, err = range m.Send(&sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_RECEIPTS_66, Data: b, PeerId: m.PeerId}) {
+	var receipts eth.ReceiptsRLPPacket
+	for requestID := uint64(1); len(receipts) < len(hashPacket); requestID++ {
+		pendingHashes := hashPacket[len(receipts):]
+		b, err := rlp.EncodeToBytes(&eth.GetReceiptsPacket66{
+			RequestId:         requestID,
+			GetReceiptsPacket: pendingHashes,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-	}
 
-	m.ReceiveWg.Wait()
+		m.ReceiveWg.Add(1)
+		for _, err = range m.Send(&sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_RECEIPTS_66, Data: b, PeerId: m.PeerId}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 
-	msg, err := m.SentMessage(0)
-	if err != nil {
-		t.Fatal(err)
-	}
+		m.ReceiveWg.Wait()
 
-	if sentryproto.MessageId_RECEIPTS_66 != msg.Id {
-		t.Errorf("receipt id %d do not match the expected id %d", msg.Id, sentryproto.MessageId_RECEIPTS_66)
+		msg, err := m.SentMessage(int(requestID - 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Id != sentryproto.MessageId_RECEIPTS_66 {
+			t.Fatalf("receipt id %d does not match the expected id %d", msg.Id, sentryproto.MessageId_RECEIPTS_66)
+		}
+
+		var resp eth.ReceiptsRLPPacket66
+		if err = rlp.DecodeBytes(msg.GetData(), &resp); err != nil {
+			t.Fatalf("failed to decode receipts response: %v", err)
+		}
+		if resp.RequestId != requestID {
+			t.Fatalf("wrong request id: got %d, want %d", resp.RequestId, requestID)
+		}
+		if received := len(resp.ReceiptsRLPPacket); received == 0 || received > len(pendingHashes) {
+			t.Fatalf("expected 1 to %d receipt entries, got %d", len(pendingHashes), received)
+		}
+		receipts = append(receipts, resp.ReceiptsRLPPacket...)
 	}
 
 	// Decode the response and verify receipt counts per block (structure test).
 	// Block 1 has 1 tx, block 2 has 2 txs, blocks 3-5 have no txs with receipts.
-	var resp eth.ReceiptsRLPPacket66
-	if err = rlp.DecodeBytes(msg.GetData(), &resp); err != nil {
-		t.Fatalf("failed to decode receipts response: %v", err)
-	}
-	if resp.RequestId != 1 {
-		t.Errorf("wrong request id: got %d, want 1", resp.RequestId)
-	}
-	if len(resp.ReceiptsRLPPacket) != 5 {
-		t.Fatalf("expected 5 receipt entries, got %d", len(resp.ReceiptsRLPPacket))
-	}
 	var block1Receipts, block2Receipts types.Receipts
-	if err = rlp.DecodeBytes(resp.ReceiptsRLPPacket[0], &block1Receipts); err != nil {
+	if err = rlp.DecodeBytes(receipts[0], &block1Receipts); err != nil {
 		t.Fatalf("failed to decode block 1 receipts: %v", err)
 	}
-	if err = rlp.DecodeBytes(resp.ReceiptsRLPPacket[1], &block2Receipts); err != nil {
+	if err = rlp.DecodeBytes(receipts[1], &block2Receipts); err != nil {
 		t.Fatalf("failed to decode block 2 receipts: %v", err)
 	}
 	if len(block1Receipts) != 1 {
@@ -202,7 +216,6 @@ func TestGenerateChain(t *testing.T) {
 	if len(block2Receipts) > 1 && block2Receipts[1].CumulativeGasUsed != 42000 {
 		t.Errorf("block 2 receipt 2 cumulative gas: got %d, want 42000", block2Receipts[1].CumulativeGasUsed)
 	}
-
 }
 
 func TestGenerateChainAttachesBlockAccessList(t *testing.T) {
@@ -222,4 +235,191 @@ func TestGenerateChainAttachesBlockAccessList(t *testing.T) {
 	if got, want := bal.Hash(), block.BlockAccessListHash(); want == nil || got != *want {
 		t.Fatalf("block access list hash mismatch: got %s, want %v", got, want)
 	}
+}
+
+func TestBogotaPQRegistrationAddressOverrides(t *testing.T) {
+	genesis := chainspec.DeveloperGenesisBlock()
+	genesis.Config.AmsterdamTime = common.NewUint64(0)
+	genesis.Config.BogotaTime = common.NewUint64(10)
+	validatorAddr, builderAddr := common.Address{0xa1}, common.Address{0xb1}
+	genesis.Config.ValidatorPQRegistrationContract = &validatorAddr
+	genesis.Config.BuilderPQRegistrationContract = &builderAddr
+
+	// The head and record data default to zero, so a tail of one gives each queue one all-zero registration.
+	queueTailSlot := common.HexToHash("0x03")
+	queuedAccount := func(code []byte) types.GenesisAccount {
+		return types.GenesisAccount{
+			Balance: new(big.Int),
+			Nonce:   1,
+			Code:    code,
+			Storage: map[common.Hash]common.Hash{queueTailSlot: common.HexToHash("0x01")},
+		}
+	}
+	genesis.Alloc[validatorAddr] = queuedAccount(misc.ValidatorPQRegistrationRequestCode)
+	genesis.Alloc[builderAddr] = queuedAccount(misc.BuilderPQRegistrationRequestCode)
+
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	// Each record contains the sender address, BLS public key, PQ data and, for validators, the sweep threshold.
+	want := types.FlatRequests{
+		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+80+2)},
+		{Type: types.BuilderPQRegistrationRequestType, RequestData: make([]byte, 20+48+40)},
+	}
+	require.Equal(t, want.Hash(), blocks.TopBlock.RequestsHash())
+}
+
+func TestBogotaPQRegistrationPredeployFailures(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(10)
+	for _, contract := range []struct {
+		name string
+		addr common.Address
+	}{
+		{"validator", params.ValidatorPQRegistrationAddress.Value()},
+		{"builder", params.BuilderPQRegistrationAddress.Value()},
+	} {
+		for _, tc := range []struct {
+			name    string
+			code    []byte
+			wantErr string
+		}{
+			{"no code", nil, "Empty Code"},
+			{"revert", []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}, vm.ErrExecutionReverted.Error()},
+		} {
+			t.Run(contract.name+"/"+tc.name, func(t *testing.T) {
+				m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+					Config: cfg,
+					Alloc: types.GenesisAlloc{
+						contract.addr: {Balance: new(big.Int), Nonce: 1, Code: tc.code},
+					},
+				}))
+				_, err := m.GenerateChain(1, nil)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, common.Bytes2Hex(contract.addr[:]))
+			})
+		}
+	}
+}
+
+func TestBogotaIgnoresLegacyZeroNonceStorageAccounts(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(20)
+	require.NoError(t, json.Unmarshal([]byte(`{"zeroNonceStorageAccounts":["0x0000000000000000000000000000000000008253"]}`), config))
+	target := common.HexToAddress("0x8253")
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: config,
+		Alloc: types.GenesisAlloc{
+			target: {Balance: big.NewInt(100), Storage: map[common.Hash]common.Hash{{}: common.HexToHash("0x42")}},
+		},
+	}))
+	blocks, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+
+	activationBlock := blocks.Blocks[1]
+	require.EqualValues(t, 20, activationBlock.Time())
+	for _, change := range activationBlock.BlockAccessList() {
+		require.NotEqual(t, target, change.Address, "activation must not access the listed account")
+	}
+
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ts := state.New(m.NewStateReader(tx))
+	defer ts.Close()
+	address := accounts.InternAddress(target)
+	nonce, err := ts.GetNonce(address)
+	require.NoError(t, err)
+	require.Zero(t, nonce)
+	slot, err := ts.GetState(address, accounts.ZeroKey)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(0x42), slot)
+}
+
+func TestGenerateChainWithdrawalsAtShanghai(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config:    testforks.Forks["ParisToShanghaiAtTime15k"].Copy(),
+		Timestamp: 14_985,
+	}))
+	blocks, err := m.GenerateChainWithTimeOffsets(m.Genesis, []int64{0, -5}, nil)
+	require.NoError(t, err)
+	require.Nil(t, blocks.Blocks[0].WithdrawalsHash())
+	require.NotNil(t, blocks.Blocks[1].WithdrawalsHash())
+	require.NoError(t, m.InsertChain(blocks))
+}
+
+func TestGenerateChainSystemCallBlockHash(t *testing.T) {
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}
+	genesis := &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 60_000_000, Alloc: types.GenesisAlloc{
+		params.BeaconRootsAddress.Value(): {Code: code, Nonce: 1, Balance: new(big.Int)},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	pack, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ts := state.New(m.NewStateReader(tx))
+	defer ts.Close()
+	got, err := ts.GetState(params.BeaconRootsAddress, accounts.ZeroKey)
+	require.NoError(t, err)
+	want := pack.Blocks[0].Hash().U256()
+	require.Equal(t, want, got)
+}
+
+func TestGenerateChainSystemCallOlderBlockHash(t *testing.T) {
+	code := []byte{byte(vm.PUSH1), 3, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}
+	genesis := &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 60_000_000, Alloc: types.GenesisAlloc{
+		params.BeaconRootsAddress.Value(): {Code: code, Nonce: 1, Balance: new(big.Int)},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	pack, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ts := state.New(m.NewStateReader(tx))
+	defer ts.Close()
+	got, err := ts.GetState(params.BeaconRootsAddress, accounts.ZeroKey)
+	require.NoError(t, err)
+	want := pack.Blocks[0].Hash().U256()
+	require.Equal(t, want, got)
+}
+
+type hashRecordingWriter struct {
+	*state.NoopWriter
+	got uint256.Int
+}
+
+func (w *hashRecordingWriter) WriteAccountStorage(addr accounts.Address, incarnation uint64, key accounts.StorageKey, original, value uint256.Int) error {
+	if addr == params.BeaconRootsAddress && key == accounts.ZeroKey {
+		w.got = value
+	}
+	return nil
+}
+
+func TestExecuteBlockEphemerallySystemCallBlockHash(t *testing.T) {
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}
+	genesis := &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 60_000_000, Alloc: types.GenesisAlloc{
+		params.BeaconRootsAddress.Value(): {Code: code, Nonce: 1, Balance: new(big.Int)},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	pack, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	want := pack.Blocks[0].Hash()
+	header := &types.Header{Number: *uint256.NewInt(3), GasLimit: 60_000_000, ParentBeaconBlockRoot: new(common.Hash)}
+	block := types.NewBlock(header, nil, nil, nil, nil, nil)
+	writer := &hashRecordingWriter{NoopWriter: state.NewNoopWriter()}
+	_, err = protocol.ExecuteBlockEphemerally(chain.TestChainOsakaConfig, &vm.Config{StatelessExec: true}, func(n uint64) (common.Hash, error) {
+		require.Equal(t, uint64(1), n)
+		return want, nil
+	}, merge.New(ethash.NewFaker()), block, m.NewStateReader(tx), writer, nil, nil, log.New())
+	require.NoError(t, err)
+	require.Equal(t, want.U256(), writer.got)
 }

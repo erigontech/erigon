@@ -39,10 +39,16 @@ var CliFlags = []cli.Flag{
 	&CustomGenesisState,
 	&utils.DataDirFlag,
 	&utils.BeaconApiAllowCredentialsFlag,
+	&utils.BeaconApiPreserveGraffitiFlag,
+	&utils.EnableFastConfirmationFlag,
+	&utils.CaplinPayloadPreparationDisableFlag,
+	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.BeaconApiAllowMethodsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinMaxPeerCount,
+	&utils.CaplinIPBlockLimitsDisableFlag,
+	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,
 }
 

@@ -19,7 +19,6 @@ package shutter_test
 import (
 	"context"
 	"crypto/ecdsa"
-	"fmt"
 	"math/big"
 	"runtime"
 	"testing"
@@ -32,7 +31,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/common/testlog"
@@ -238,31 +236,23 @@ func initBlockBuildingUniverse(ctx context.Context, t *testing.T) blockBuildingU
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		err := eat.Close()
-		require.NoError(t, err)
+		require.NoError(t, eat.Close())
 	})
 	// prepare shutter config for the next engine api tester
-	shutterPort, err := freeport.NextFreePort()
+	// start up shutter test decryption key sender p2p node
+	decryptionKeySender, err := testhelpers.DialDecryptionKeysSender(ctx, logger)
 	require.NoError(t, err)
-	decryptionKeySenderPort, err := freeport.NextFreePort()
-	require.NoError(t, err)
-	decryptionKeySenderPrivKey, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	decryptionKeySenderPrivKeyBytes := make([]byte, 32)
-	decryptionKeySenderPrivKey.D.FillBytes(decryptionKeySenderPrivKeyBytes)
-	decryptionKeySenderP2pPrivKey, err := libp2pcrypto.UnmarshalSecp256k1PrivateKey(decryptionKeySenderPrivKeyBytes)
-	require.NoError(t, err)
-	decryptionKeySenderPeerId, err := peer.IDFromPrivateKey(decryptionKeySenderP2pPrivKey)
-	require.NoError(t, err)
-	decryptionKeySenderPeerAddr := fmt.Sprintf("/ip4/127.0.0.1/tcp/%d/p2p/%s", decryptionKeySenderPort, decryptionKeySenderPeerId)
+	t.Cleanup(func() {
+		require.NoError(t, decryptionKeySender.Close())
+	})
 	contractDeployerPrivKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	contractDeployer := crypto.PubkeyToAddress(contractDeployerPrivKey.PublicKey)
 	chainIdU256 := genesis.Config.ChainID
 	shutterConfig := shuttercfg.ConfigByChainName(chainspec.Chiado.Config.ChainName)
-	shutterConfig.BootstrapNodes = []string{decryptionKeySenderPeerAddr}
+	shutterConfig.BootstrapNodes = []string{decryptionKeySender.PeerAddr()}
 	shutterConfig.PrivateKey = eat.NodeKey
-	shutterConfig.ListenPort = uint64(shutterPort)
+	shutterConfig.ListenPort = 0
 	shutterConfig.InstanceId = 1234567890
 	shutterConfig.ChainId = chainIdU256
 	shutterConfig.SecondsPerSlot = 1
@@ -338,13 +328,6 @@ func initBlockBuildingUniverse(ctx context.Context, t *testing.T) blockBuildingU
 		"ksm", contractsDeployment.KsmAddr,
 		"keyBroadcast", contractsDeployment.KeyBroadcastAddr,
 	)
-	// start up shutter test decryption key sender p2p node
-	decryptionKeySender, err := testhelpers.DialDecryptionKeysSender(ctx, logger, decryptionKeySenderPort, decryptionKeySenderP2pPrivKey)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		err := decryptionKeySender.Close()
-		require.NoError(t, err)
-	})
 	// now that we've deployed all shutter contracts - we can restart erigon with shutter enabled
 	require.NoError(t, eat.Close())
 	eat, err = engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{

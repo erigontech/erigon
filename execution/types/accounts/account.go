@@ -85,13 +85,13 @@ func (a *Account) EncodingLengthForHashing() uint {
 }
 
 func (a *Account) EncodeForStorage(buffer []byte) {
-	var fieldSet = 0 // start with first bit set to 0
-	var pos = 1
+	fieldSet := 0 // start with first bit set to 0
+	pos := 1
 	if a.Nonce > 0 {
 		fieldSet = 1
 		nonceBytes := common.BitLenToByteLen(bits.Len64(a.Nonce))
 		buffer[pos] = byte(nonceBytes)
-		var nonce = a.Nonce
+		nonce := a.Nonce
 		for i := nonceBytes; i > 0; i-- {
 			buffer[pos+i] = byte(nonce)
 			nonce >>= 8
@@ -113,7 +113,7 @@ func (a *Account) EncodeForStorage(buffer []byte) {
 		fieldSet |= 4
 		incarnationBytes := common.BitLenToByteLen(bits.Len64(a.Incarnation))
 		buffer[pos] = byte(incarnationBytes)
-		var incarnation = a.Incarnation
+		incarnation := a.Incarnation
 		for i := incarnationBytes; i > 0; i-- {
 			buffer[pos+i] = byte(incarnation)
 			incarnation >>= 8
@@ -199,7 +199,7 @@ func (a *Account) EncodeForHashing(buffer []byte) {
 
 	nonceBytes := rlp.U64Len(a.Nonce) - 1
 
-	var structLength = uint(balanceBytes + nonceBytes + 2)
+	structLength := uint(balanceBytes + nonceBytes + 2)
 	structLength += 66 // Two 32-byte arrays + 2 prefixes
 
 	var pos int
@@ -223,7 +223,7 @@ func (a *Account) EncodeForHashing(buffer []byte) {
 		buffer[pos] = byte(a.Nonce)
 	} else {
 		buffer[pos] = byte(128 + nonceBytes)
-		var nonce = a.Nonce
+		nonce := a.Nonce
 		for i := nonceBytes; i > 0; i-- {
 			buffer[pos+i] = byte(nonce)
 			nonce >>= 8
@@ -256,11 +256,7 @@ func (a *Account) EncodeForHashing(buffer []byte) {
 
 // Copy makes `a` a full, independent (meaning that if the `image` changes in any way, it does not affect `a`) copy of the account `image`.
 func (a *Account) Copy(image *Account) {
-	a.Nonce = image.Nonce
-	a.Balance.Set(&image.Balance)
-	copy(a.Root[:], image.Root[:])
-	a.CodeHash = image.CodeHash
-	a.Incarnation = image.Incarnation
+	*a = *image
 }
 
 func (a *Account) Empty() bool {
@@ -272,7 +268,8 @@ func (a *Account) DecodeForHashing(enc []byte) error {
 	if pos+length != len(enc) {
 		return fmt.Errorf(
 			"malformed RLP for Account(%x): prefixLength(%d) + dataLength(%d) != sliceLength(%d)",
-			enc, pos, length, len(enc))
+			enc, pos, length, len(enc),
+		)
 	}
 	if !structure {
 		return fmt.Errorf(
@@ -329,7 +326,8 @@ func (a *Account) DecodeForHashing(enc []byte) error {
 		}
 
 		if newPos+balanceBytes > len(enc) {
-			return fmt.Errorf("malformed RLP for Account.Balance(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
+			return fmt.Errorf(
+				"malformed RLP for Account.Balance(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
 				enc[pos],
 				newPos-pos, balanceBytes, len(enc)-pos,
 			)
@@ -360,7 +358,8 @@ func (a *Account) DecodeForHashing(enc []byte) error {
 		}
 
 		if newPos+rootBytes > len(enc) {
-			return fmt.Errorf("malformed RLP for Account.Root(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
+			return fmt.Errorf(
+				"malformed RLP for Account.Root(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
 				enc[pos],
 				newPos-pos, rootBytes, len(enc)-pos,
 			)
@@ -387,7 +386,8 @@ func (a *Account) DecodeForHashing(enc []byte) error {
 		}
 
 		if newPos+codeHashBytes > len(enc) {
-			return fmt.Errorf("malformed RLP for Account.CodeHash(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
+			return fmt.Errorf(
+				"malformed RLP for Account.CodeHash(%x): prefixLength(%d) + dataLength(%d) >= sliceLength(%d)",
 				enc[pos:newPos+codeHashBytes],
 				newPos-pos, codeHashBytes, len(enc)-pos,
 			)
@@ -450,8 +450,8 @@ func (a *Account) DecodeForStorage(enc []byte) error {
 		return nil
 	}
 
-	var fieldSet = enc[0]
-	var pos = 1
+	fieldSet := enc[0]
+	pos := 1
 
 	if fieldSet&1 > 0 {
 		decodeLength := int(enc[pos])
@@ -459,7 +459,8 @@ func (a *Account) DecodeForStorage(enc []byte) error {
 		if len(enc) < pos+decodeLength+1 {
 			return fmt.Errorf(
 				"malformed CBOR for Account.Nonce: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 
 		a.Nonce = common.BytesToUint64(enc[pos+1 : pos+decodeLength+1])
@@ -472,7 +473,8 @@ func (a *Account) DecodeForStorage(enc []byte) error {
 		if len(enc) < pos+decodeLength+1 {
 			return fmt.Errorf(
 				"malformed CBOR for Account.Nonce: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 
 		a.Balance.SetBytes(enc[pos+1 : pos+decodeLength+1])
@@ -485,7 +487,8 @@ func (a *Account) DecodeForStorage(enc []byte) error {
 		if len(enc) < pos+decodeLength+1 {
 			return fmt.Errorf(
 				"malformed CBOR for Account.Incarnation: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 
 		a.Incarnation = common.BytesToUint64(enc[pos+1 : pos+decodeLength+1])
@@ -504,7 +507,8 @@ func (a *Account) DecodeForStorage(enc []byte) error {
 		if len(enc) < pos+decodeLength+1 {
 			return fmt.Errorf(
 				"malformed CBOR for Account.CodeHash: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 		var codeHashValue common.Hash
 		copy(codeHashValue[:], enc[pos+1:pos+decodeLength+1])
@@ -522,16 +526,17 @@ func DecodeIncarnationFromStorage(enc []byte) (uint64, error) {
 		return 0, nil
 	}
 
-	var fieldSet = enc[0]
-	var pos = 1
+	fieldSet := enc[0]
+	pos := 1
 
-	//looks for the position incarnation is at
+	// looks for the position incarnation is at
 	if fieldSet&1 > 0 {
 		decodeLength := int(enc[pos])
 		if len(enc) < pos+decodeLength+1 {
 			return 0, fmt.Errorf(
 				"malformed CBOR for Account.Nonce: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 		pos += decodeLength + 1
 	}
@@ -541,7 +546,8 @@ func DecodeIncarnationFromStorage(enc []byte) (uint64, error) {
 		if len(enc) < pos+decodeLength+1 {
 			return 0, fmt.Errorf(
 				"malformed CBOR for Account.Nonce: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 		pos += decodeLength + 1
 	}
@@ -549,11 +555,12 @@ func DecodeIncarnationFromStorage(enc []byte) (uint64, error) {
 	if fieldSet&4 > 0 {
 		decodeLength := int(enc[pos])
 
-		//checks if the ending position is correct if not returns 0
+		// checks if the ending position is correct if not returns 0
 		if len(enc) < pos+decodeLength+1 {
 			return 0, fmt.Errorf(
 				"malformed CBOR for Account.Incarnation: %s, Length %d",
-				enc[pos+1:], decodeLength)
+				enc[pos+1:], decodeLength,
+			)
 		}
 
 		incarnation := common.BytesToUint64(enc[pos+1 : pos+decodeLength+1])
@@ -561,13 +568,11 @@ func DecodeIncarnationFromStorage(enc []byte) (uint64, error) {
 	}
 
 	return 0, nil
-
 }
 
 func (a *Account) SelfCopy() *Account {
-	newAcc := NewAccount()
-	newAcc.Copy(a)
-	return &newAcc
+	c := *a
+	return &c
 }
 
 func (a *Account) DecodeRLP(s *rlp.Stream) error {
@@ -603,69 +608,65 @@ func (a *Account) Equals(acc *Account) bool {
 		a.Incarnation == acc.Incarnation
 }
 
+func v3Field(enc []byte, pos int) ([]byte, int, bool) {
+	if pos >= len(enc) {
+		return nil, pos, false
+	}
+	end := pos + 1 + int(enc[pos])
+	if end > len(enc) {
+		return nil, pos, false
+	}
+	return enc[pos+1 : end], end, true
+}
+
 // DeserialiseV3 - method to deserialize accounts in Erigon22 history
 func DeserialiseV3(a *Account, enc []byte) error {
 	a.Reset()
 	//if len(enc) == 0 {
 	//	return nil
 	//}
+	var fields [4][]byte
 	pos := 0
-	nonceBytes := int(enc[pos])
-	pos++
-	if nonceBytes > 0 {
-		a.Nonce = common.BytesToUint64(enc[pos : pos+nonceBytes])
-		pos += nonceBytes
+	for i := range fields {
+		var ok bool
+		if fields[i], pos, ok = v3Field(enc, pos); !ok {
+			return fmt.Errorf("invalid account encoding at byte %d", pos)
+		}
 	}
-	balanceBytes := int(enc[pos])
-	pos++
-	if balanceBytes > 0 {
-		a.Balance.SetBytes(enc[pos : pos+balanceBytes])
-		pos += balanceBytes
+	nonce, balance, codeHash, incarnation := fields[0], fields[1], fields[2], fields[3]
+	if len(nonce) > 0 {
+		a.Nonce = common.BytesToUint64(nonce)
 	}
-	codeHashBytes := int(enc[pos])
-	pos++
-	if codeHashBytes > 0 {
+	if len(balance) > 0 {
+		a.Balance.SetBytes(balance)
+	}
+	if len(codeHash) > 0 {
 		var codeHashValue common.Hash
-		copy(codeHashValue[:], enc[pos:pos+codeHashBytes])
+		copy(codeHashValue[:], codeHash)
 		a.CodeHash = InternCodeHash(codeHashValue)
-		pos += codeHashBytes
 	}
-	if pos >= len(enc) {
-		return fmt.Errorf("deserialse2: %d >= %d ", pos, len(enc))
-	}
-	incBytes := int(enc[pos])
-	pos++
-	if incBytes > 0 {
-		a.Incarnation = common.BytesToUint64(enc[pos : pos+incBytes])
+	if len(incarnation) > 0 {
+		a.Incarnation = common.BytesToUint64(incarnation)
 	}
 	return nil
 }
 
-// DeserialiseV3CodeHash extracts just the codeHash field from a
-// SerialiseV3-encoded account, skipping the full decode (balance parse,
-// codeHash interning) that DeserialiseV3 pays. It parses only up to and
-// including the codeHash field — later fields are not validated. Returns a
-// subslice of enc — valid only while enc is — or nil when the record is
-// malformed up to that field or the account has no code (including
-// non-canonical spellings of the empty or zero sentinel, which
-// CodeHash.IsEmpty treats as no-code).
+// DeserialiseV3CodeHash returns the code hash as a subslice of enc.
+// It skips the nonce and balance using their length prefixes and ignores
+// later fields. It returns nil for a missing, truncated, zero or empty code
+// hash, or if the encoded hash length differs from 32 bytes.
 func DeserialiseV3CodeHash(enc []byte) []byte {
 	pos := 0
 	for range 2 { // skip the length-prefixed nonce and balance fields
-		if pos >= len(enc) {
+		var ok bool
+		if _, pos, ok = v3Field(enc, pos); !ok {
 			return nil
 		}
-		pos += 1 + int(enc[pos])
 	}
-	if pos >= len(enc) {
+	h, _, ok := v3Field(enc, pos)
+	if !ok || len(h) != length.Hash {
 		return nil
 	}
-	codeHashBytes := int(enc[pos])
-	pos++
-	if codeHashBytes != length.Hash || pos+codeHashBytes > len(enc) {
-		return nil
-	}
-	h := enc[pos : pos+codeHashBytes]
 	if ch := common.Hash(h); ch == (common.Hash{}) || ch == empty.CodeHash {
 		return nil
 	}
@@ -698,7 +699,7 @@ func SerialiseV3(a *Account) []byte {
 	} else {
 		nonceBytes := common.BitLenToByteLen(bits.Len64(a.Nonce))
 		value[pos] = byte(nonceBytes)
-		var nonce = a.Nonce
+		nonce := a.Nonce
 		for i := nonceBytes; i > 0; i-- {
 			value[pos+i] = byte(nonce)
 			nonce >>= 8
@@ -730,7 +731,7 @@ func SerialiseV3(a *Account) []byte {
 	} else {
 		incBytes := common.BitLenToByteLen(bits.Len64(a.Incarnation))
 		value[pos] = byte(incBytes)
-		var inc = a.Incarnation
+		inc := a.Incarnation
 		for i := incBytes; i > 0; i-- {
 			value[pos+i] = byte(inc)
 			inc >>= 8

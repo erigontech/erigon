@@ -28,16 +28,18 @@ import (
 )
 
 type SentinelCliCfg struct {
-	Port           uint     `json:"port"`
-	Addr           string   `json:"address"`
-	ServerAddr     string   `json:"server_addr"`
-	ServerProtocol string   `json:"server_protocol"`
-	ServerTcpPort  uint     `json:"server_tcp_port"`
-	LogLvl         uint     `json:"log_level"`
-	NoDiscovery    bool     `json:"no_discovery"`
-	LocalDiscovery bool     `json:"local_discovery"`
-	Bootnodes      []string `json:"bootnodes"`
-	StaticPeers    []string `json:"static_peers"`
+	Port              uint     `json:"port"`
+	Addr              string   `json:"address"`
+	ServerAddr        string   `json:"server_addr"`
+	ServerProtocol    string   `json:"server_protocol"`
+	ServerTcpPort     uint     `json:"server_tcp_port"`
+	ServerQUICPort    uint     `json:"server_quic_port"`
+	ServerQUICDisable bool     `json:"server_quic_disable"`
+	LogLvl            uint     `json:"log_level"`
+	NoDiscovery       bool     `json:"no_discovery"`
+	LocalDiscovery    bool     `json:"local_discovery"`
+	Bootnodes         []string `json:"bootnodes"`
+	StaticPeers       []string `json:"static_peers"`
 }
 
 func SetupSentinelCli(ctx *cli.Command) (*SentinelCliCfg, error) {
@@ -49,15 +51,21 @@ func SetupSentinelCli(ctx *cli.Command) (*SentinelCliCfg, error) {
 	cfg.Port = uint(ctx.Int(sentinelflags.SentinelDiscoveryPort.Name))
 	cfg.Addr = ctx.String(sentinelflags.SentinelDiscoveryAddr.Name)
 	cfg.ServerTcpPort = uint(ctx.Uint(sentinelflags.SentinelTcpPort.Name))
+	cfg.ServerQUICPort = uint(ctx.Uint(sentinelflags.SentinelQUICPort.Name))
+	cfg.ServerQUICDisable = ctx.Bool(sentinelflags.SentinelQUICDisable.Name)
 
 	verbosity := ctx.String(logging.LogVerbosityFlag.Name)
 	lvl, err := logging.GetLogLevel(verbosity)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --%s value %q: %w", logging.LogVerbosityFlag.Name, verbosity, err)
 	}
-	cfg.LogLvl = uint(lvl)
-	if cfg.LogLvl == uint(log.LvlInfo) || cfg.LogLvl == 0 {
-		cfg.LogLvl = uint(log.LvlDebug)
+	cfg.LogLvl = uint(log.LvlDebug)
+	if ctx.IsSet(logging.LogConsoleVerbosityFlag.Name) {
+		if console, err := logging.GetLogLevel(ctx.String(logging.LogConsoleVerbosityFlag.Name)); err == nil {
+			cfg.LogLvl = uint(console)
+		}
+	} else if ctx.IsSet(logging.LogVerbosityFlag.Name) {
+		cfg.LogLvl = uint(lvl)
 	}
 	cfg.NoDiscovery = ctx.Bool(sentinelflags.NoDiscovery.Name)
 	cfg.LocalDiscovery = ctx.Bool(sentinelflags.LocalDiscovery.Name)

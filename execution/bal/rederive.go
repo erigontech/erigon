@@ -18,6 +18,7 @@ package bal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -34,86 +35,116 @@ import (
 // GetHeaderFunc returns a header by hash+number. Used for BLOCKHASH resolution.
 type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error)
 
-// RederiveBlockAccessList re-derives a block's Block Access List by replaying
-// the whole block — init system calls, every transaction, and finalize.
+// RederiveBlockAccessList replays the whole block — init system calls, every
+// transaction, and finalize — and returns the versioned I/O its Block Access
+// List is built from.
 //
-// The caller provides an ibs whose state reader is positioned before the
+// The caller provides a TransactionState whose state reader is positioned before the
 // block's init system call (history reader at txIndex -1) and which has a
-// VersionMap set so reads are recorded, mirroring the block builder.
+// VersionMap set so reads are recorded, mirroring the block builder. A failure
+// of the block wraps rules.ErrInvalidBlock; any other error is the node's.
 func RederiveBlockAccessList(
 	ctx context.Context,
 	cfg *chain.Config,
 	engine rules.Engine,
 	chainReader rules.ChainReader,
-	stateReader state.StateReader,
 	getHeader GetHeaderFunc,
 	header *types.Header,
 	txns types.Transactions,
 	uncles []*types.Header,
 	withdrawals types.Withdrawals,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	logger log.Logger,
-) (types.BlockAccessList, error) {
+) (*state.VersionedIO, error) {
 	blockNum := header.Number.Uint64()
 	balIO := &state.VersionedIO{}
-	noopWriter := state.NewNoopWriter()
-	ibs.SetTxContext(blockNum, -1)
-	hashFn := protocol.GetHashFn(header, getHeader)
+	var hashFn func(uint64) (common.Hash, error)
+	if getHeader != nil {
+		hashFn = protocol.GetHashFn(header, getHeader)
+	} else {
+		hashFn = protocol.GetHashFnFromChain(header, chainReader)
+	}
+	// phaseErr returns the error of the phase that just ran. The node's own
+	// failures come first: the EVM folds failed state reads and header lookups
+	// into failed calls, and the executor recovers panics into errors.
+	phaseErr := func(cur *state.TransactionState, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if readErr := cur.StateReadError(); readErr != nil {
+			return readErr
+		}
+		if errors.Is(err, protocol.ErrExecPanic) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", rules.ErrInvalidBlock, err)
+		}
+		return nil
+	}
 	blockContext := protocol.NewEVMBlockContext(header, hashFn, engine, accounts.NilAddress, cfg)
 	blockRules := blockContext.Rules(cfg)
-	err := protocol.InitializeBlockExecution(engine, chainReader, header, cfg, ibs, noopWriter, logger, nil)
-	if err != nil {
+	// record folds the phase that just ran into balIO and publishes its writes
+	// to the versionMap so the next phase observes them across the reset — the
+	// cross-tx carrier the parallel executor and block builder also use. Without
+	// it a later tx's balance write (e.g. the accumulating coinbase fee) can't
+	// see the running value and the per-tx BAL change is lost.
+	record := func(cur *state.TransactionState) error {
+		writes, err := cur.FinalizedWrites(blockRules)
+		if err != nil {
+			return err
+		}
+		cur.MergeTxIOInto(balIO, writes)
+		cur.FlushWritesToVersionMap(writes)
+		cur.ResetIO()
+		return nil
+	}
+	// Each phase runs in a fresh per-transaction state over the one shared block store,
+	// not a single reused state re-pointed across the block; record() publishes each
+	// phase's writes to that store so the next phase reads them.
+	bs, reader := ts.BlockState(), ts.StateReader()
+	runPhase := func(txIndex int, run func(cur *state.TransactionState) error) error {
+		cur := state.AcquireExec(reader, bs, blockNum, txIndex)
+		defer state.ReleaseExec(cur)
+		if err := phaseErr(cur, run(cur)); err != nil {
+			return err
+		}
+		return record(cur)
+	}
+
+	if err := runPhase(-1, func(cur *state.TransactionState) error {
+		return protocol.InitializeBlockExecutionWithHash(engine, chainReader, header, cfg, cur, logger, nil, hashFn)
+	}); err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: initialize block %d: %w", blockNum, err)
 	}
-	initWrites := ibs.FinalizedWrites(blockRules)
-	ibs.MergeTxIOInto(balIO, initWrites)
-	// Publish this phase's writes to the versionMap so the next phase observes
-	// them across the ResetVersionedIO below — the cross-tx carrier the parallel
-	// executor and block builder also use. Without it a later tx's balance write
-	// (e.g. the accumulating coinbase fee) can't see the running value and the
-	// per-tx BAL change is lost.
-	ibs.FlushWritesToVersionMap(initWrites)
-	ibs.ResetVersionedIO()
 	gasUsed := new(protocol.GasUsed)
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(cfg.GetMaxBlobGasPerBlock(header.Time))
 	vmCfg := vm.Config{}
 	receipts := make(types.Receipts, 0, len(txns))
 	for i, txn := range txns {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
-		stopCancelWatch := context.AfterFunc(ctx, evm.Cancel)
-		receipt, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, noopWriter, header, txn, gasUsed, vmCfg, evm)
-		if err != nil {
+		var receipt *types.Receipt
+		if err := runPhase(i, func(cur *state.TransactionState) error {
+			evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+			stopCancelWatch := context.AfterFunc(ctx, evm.Cancel)
+			var err error
+			receipt, err = protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txn, gasUsed, vmCfg, evm)
 			stopCancelWatch()
+			return err
+		}); err != nil {
 			return nil, fmt.Errorf("bal.RederiveBlockAccessList: replay tx %d of block %d: %w", i, blockNum, err)
 		}
-		stopCancelWatch()
-		if evm.Cancelled() {
-			return nil, fmt.Errorf("bal.RederiveBlockAccessList: execution aborted replaying tx %d of block %d: %w", i, blockNum, ctx.Err())
-		}
-		txWrites := ibs.FinalizedWrites(blockRules)
-		ibs.MergeTxIOInto(balIO, txWrites)
-		ibs.FlushWritesToVersionMap(txWrites)
-		ibs.ResetVersionedIO()
 		receipts = append(receipts, receipt)
 	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	finState := state.AcquireExec(reader, bs, blockNum, len(txns))
+	defer state.ReleaseExec(finState)
+	_, _, err := protocol.FinalizeBlockExecutionWithHash(engine, header, txns, uncles, cfg, finState, receipts, withdrawals, chainReader, false, logger, hashFn)
+	if err = phaseErr(finState, err); err != nil {
+		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}
-	ibs.SetTxContext(blockNum, len(txns))
-	ibs.ResetVersionedIO()
-	_, _, err = protocol.FinalizeBlockExecution(engine, stateReader, header, txns, uncles, noopWriter, cfg, ibs, receipts, withdrawals, chainReader, false, logger, nil)
+	finalWrites, err := finState.FinalizedWrites(blockRules)
 	if err != nil {
 		return nil, fmt.Errorf("bal.RederiveBlockAccessList: finalize block %d: %w", blockNum, err)
 	}
-	finalWrites := ibs.FinalizedWrites(blockRules)
-	ibs.MergeTxIOInto(balIO, finalWrites)
-	return balIO.AsBlockAccessList(), nil
+	finState.MergeTxIOInto(balIO, finalWrites)
+	return balIO, nil
 }

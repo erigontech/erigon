@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -38,6 +39,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 )
 
 const (
@@ -75,47 +78,54 @@ func (n *BlockNonce) UnmarshalText(input []byte) error {
 }
 
 //()go:generate gencodec -type Header -field-override headerMarshaling -out gen_header_json.go
+//go:generate go run github.com/erigontech/erigon/cmd/tools/jsongen -type Header -out gen_header_fastjson.go -computed writeComputedJSON
 
 // Header represents a block header in the Ethereum blockchain.
 // DESCRIBED: docs/programmers_guide/guide.md#organising-ethereum-state-into-a-merkle-tree
 type Header struct {
-	ParentHash  common.Hash    `json:"parentHash"       gencodec:"required"`
-	UncleHash   common.Hash    `json:"sha3Uncles"       gencodec:"required"`
-	Coinbase    common.Address `json:"miner"`
-	Root        common.Hash    `json:"stateRoot"        gencodec:"required"`
-	TxHash      common.Hash    `json:"transactionsRoot" gencodec:"required"`
-	ReceiptHash common.Hash    `json:"receiptsRoot"     gencodec:"required"`
-	Bloom       Bloom          `json:"logsBloom"        gencodec:"required"`
-	Difficulty  uint256.Int    `json:"difficulty"       gencodec:"required"`
-	Number      uint256.Int    `json:"number"           gencodec:"required"`
-	GasLimit    uint64         `json:"gasLimit"         gencodec:"required"`
-	GasUsed     uint64         `json:"gasUsed"          gencodec:"required"`
-	Time        uint64         `json:"timestamp"        gencodec:"required"`
-	Extra       []byte         `json:"extraData"        gencodec:"required"`
-	MixDigest   common.Hash    `json:"mixHash"` // prevRandao after EIP-4399
-	Nonce       BlockNonce     `json:"nonce"`
+	ParentHash  common.Hash    `json:"parentHash"       gencodec:"required" ethjson:"data"`
+	UncleHash   common.Hash    `json:"sha3Uncles"       gencodec:"required" ethjson:"data"`
+	Coinbase    common.Address `json:"miner" ethjson:"data"`
+	Root        common.Hash    `json:"stateRoot"        gencodec:"required" ethjson:"data"`
+	TxHash      common.Hash    `json:"transactionsRoot" gencodec:"required" ethjson:"data"`
+	ReceiptHash common.Hash    `json:"receiptsRoot"     gencodec:"required" ethjson:"data"`
+	Bloom       Bloom          `json:"logsBloom"        gencodec:"required" ethjson:"data"`
+	Difficulty  uint256.Int    `json:"difficulty"       gencodec:"required" ethjson:"quantity"`
+	Number      uint256.Int    `json:"number"           gencodec:"required" ethjson:"quantity"`
+	GasLimit    uint64         `json:"gasLimit"         gencodec:"required" ethjson:"quantity"`
+	GasUsed     uint64         `json:"gasUsed"          gencodec:"required" ethjson:"quantity"`
+	Time        uint64         `json:"timestamp"        gencodec:"required" ethjson:"quantity"`
+	Extra       []byte         `json:"extraData"        gencodec:"required" ethjson:"data"`
+	MixDigest   common.Hash    `json:"mixHash" ethjson:"data"` // prevRandao after EIP-4399
+	Nonce       BlockNonce     `json:"nonce" ethjson:"data"`
 	// AuRa extensions (alternative to MixDigest & Nonce)
-	AuRaStep uint64 `json:"auraStep,omitempty"`
-	AuRaSeal []byte `json:"auraSeal,omitempty"`
+	AuRaStep uint64 `json:"auraStep,omitempty" ethjson:"quantity"`
+	AuRaSeal []byte `json:"auraSeal,omitempty" ethjson:"data"`
 
-	BaseFee         *uint256.Int `json:"baseFeePerGas"`   // EIP-1559
-	WithdrawalsHash *common.Hash `json:"withdrawalsRoot"` // EIP-4895
+	BaseFee         *uint256.Int `json:"baseFeePerGas" ethjson:"quantity"` // EIP-1559
+	WithdrawalsHash *common.Hash `json:"withdrawalsRoot" ethjson:"data"`   // EIP-4895
 
 	// BlobGasUsed & ExcessBlobGas were added by EIP-4844 and are ignored in legacy headers.
-	BlobGasUsed   *uint64 `json:"blobGasUsed"`
-	ExcessBlobGas *uint64 `json:"excessBlobGas"`
+	BlobGasUsed   *uint64 `json:"blobGasUsed" ethjson:"quantity"`
+	ExcessBlobGas *uint64 `json:"excessBlobGas" ethjson:"quantity"`
 
-	ParentBeaconBlockRoot *common.Hash `json:"parentBeaconBlockRoot"` // EIP-4788
+	ParentBeaconBlockRoot *common.Hash `json:"parentBeaconBlockRoot" ethjson:"data"` // EIP-4788
 
-	RequestsHash        *common.Hash `json:"requestsHash"`        // EIP-7685
-	BlockAccessListHash *common.Hash `json:"blockAccessListHash"` // EIP-7928
+	RequestsHash        *common.Hash `json:"requestsHash" ethjson:"data"`        // EIP-7685
+	BlockAccessListHash *common.Hash `json:"blockAccessListHash" ethjson:"data"` // EIP-7928
 
-	SlotNumber *uint64 `json:"slotNumber"` // EIP-7843
+	SlotNumber *uint64 `json:"slotNumber,omitempty" ethjson:"quantity"` // EIP-7843
 	// by default all headers are immutable
 	// but assembling/mining may use `NewEmptyHeaderForAssembling` to create temporary mutable Header object
 	// then pass it to `block.WithSeal(header)` - to produce new block with immutable `Header`
 	mutable bool
 	hash    atomic.Pointer[common.Hash]
+}
+
+// writeComputedJSON writes the reply's hash, which Header derives rather than stores.
+func (h *Header) writeComputedJSON(s *jsonstream.Stream) {
+	hash := h.Hash()
+	ethjson.Data(s, "hash", hash[:])
 }
 
 // NewEmptyHeaderForAssembling - returns mutable header object - for assembling/sealing/etc...
@@ -835,7 +845,7 @@ type Block struct {
 
 // Copy transaction senders from body into the transactions
 func (b *Body) SendersToTxs(senders []common.Address) {
-	if senders == nil {
+	if len(senders) == 0 {
 		return
 	}
 	for i, txn := range b.Transactions {
@@ -1022,71 +1032,71 @@ func (bfs *BodyForStorage) DecodeRLP(s *rlp.Stream) error {
 	return s.ListEnd()
 }
 
-func (bb Body) EncodingSize() int {
-	payloadSize, _, _, _ := bb.payloadSize()
+func (b Body) EncodingSize() int {
+	payloadSize, _, _, _ := b.payloadSize()
 	return payloadSize
 }
 
-func (bb Body) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
+func (b Body) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
 	// size of Transactions
-	txsLen += EncodingSizeGenericList(bb.Transactions)
+	txsLen += EncodingSizeGenericList(b.Transactions)
 	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
 
 	// size of Uncles
-	unclesLen += EncodingSizeGenericList(bb.Uncles)
+	unclesLen += EncodingSizeGenericList(b.Uncles)
 	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
 
 	// size of Withdrawals
-	if bb.Withdrawals != nil {
-		withdrawalsLen += EncodingSizeGenericList(bb.Withdrawals)
+	if b.Withdrawals != nil {
+		withdrawalsLen += EncodingSizeGenericList(b.Withdrawals)
 		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
 	}
 
 	return payloadSize, txsLen, unclesLen, withdrawalsLen
 }
 
-func (bb Body) EncodeRLP(w io.Writer) error {
-	payloadSize, txsLen, unclesLen, withdrawalsLen := bb.payloadSize()
+func (b Body) EncodeRLP(w io.Writer) error {
+	payloadSize, txsLen, unclesLen, withdrawalsLen := b.payloadSize()
 
-	b := rlp.NewEncodingBuf()
-	defer b.Release()
+	buf := rlp.NewEncodingBuf()
+	defer buf.Release()
 	// prefix
-	if err := rlp.EncodeListPrefix(payloadSize, w, b[:]); err != nil {
+	if err := rlp.EncodeListPrefix(payloadSize, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Transactions
-	if err := encodeRLPGeneric(bb.Transactions, txsLen, w, b[:]); err != nil {
+	if err := encodeRLPGeneric(b.Transactions, txsLen, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Uncles
-	if err := encodeRLPGeneric(bb.Uncles, unclesLen, w, b[:]); err != nil {
+	if err := encodeRLPGeneric(b.Uncles, unclesLen, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Withdrawals
-	if bb.Withdrawals != nil {
-		if err := encodeRLPGeneric(bb.Withdrawals, withdrawalsLen, w, b[:]); err != nil {
+	if b.Withdrawals != nil {
+		if err := encodeRLPGeneric(b.Withdrawals, withdrawalsLen, w, buf[:]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (bb *Body) DecodeRLP(s *rlp.Stream) error {
+func (b *Body) DecodeRLP(s *rlp.Stream) error {
 	_, err := s.List()
 	if err != nil {
 		return err
 	}
 	// decode Transactions
-	if err := decodeTxns(&bb.Transactions, s); err != nil {
+	if err := decodeTxns(&b.Transactions, s); err != nil {
 		return err
 	}
 	// decode Uncles
-	if err := decodeUncles(&bb.Uncles, s); err != nil {
+	if err := decodeUncles(&b.Uncles, s); err != nil {
 		return err
 	}
 	// decode Withdrawals
-	bb.Withdrawals = []*Withdrawal{}
-	if err := decodeWithdrawals(&bb.Withdrawals, s); err != nil {
+	b.Withdrawals = []*Withdrawal{}
+	if err := decodeWithdrawals(&b.Withdrawals, s); err != nil {
 		return err
 	}
 
@@ -1146,7 +1156,7 @@ func NewBlock(header *Header, txs []Transaction, uncles []*Header, receipts []*R
 	}
 
 	b.header.ParentBeaconBlockRoot = header.ParentBeaconBlockRoot
-	b.header.mutable = false //Force immutability of block and header. Use `NewBlockForAsembling` if you need mutable block
+	b.header.mutable = false // Force immutability of block and header. Use `NewBlockForAsembling` if you need mutable block
 	return b
 }
 
@@ -1155,6 +1165,13 @@ func NewBlockForAsembling(header *Header, txs []Transaction, uncles []*Header, r
 	b := NewBlock(header, txs, uncles, receipts, withdrawals, bal)
 	b.header.mutable = true
 	return b
+}
+
+// NewHeaderFromStorage caches hash, the key the header was read under, so Hash() does not hash
+// the RLP again.
+func NewHeaderFromStorage(hash common.Hash, header *Header) *Header {
+	header.hash.Store(&hash)
+	return header
 }
 
 // NewBlockFromStorage like NewBlock but used to create Block object when read it from DB
@@ -1257,88 +1274,113 @@ func CopyHeader(h *Header) *Header {
 }
 
 // DecodeRLP decodes the Ethereum
-func (bb *Block) DecodeRLP(s *rlp.Stream) error {
+func (b *Block) DecodeRLP(s *rlp.Stream) error {
 	size, err := s.List()
 	if err != nil {
 		return err
 	}
-	bb.size.Store(uint64(rlp.ListLen(int(size))))
+	b.size.Store(uint64(rlp.ListLen(int(size))))
 
 	// decode header
 	var h Header
 	if err := h.DecodeRLP(s); err != nil {
 		return err
 	}
-	bb.header = &h
+	b.header = &h
 
 	// decode Transactions
-	if err := decodeTxns((*[]Transaction)(&bb.transactions), s); err != nil {
+	if err := decodeTxns((*[]Transaction)(&b.transactions), s); err != nil {
 		return err
 	}
 	// decode Uncles
-	if err := decodeUncles(&bb.uncles, s); err != nil {
+	if err := decodeUncles(&b.uncles, s); err != nil {
 		return err
 	}
 	// decode Withdrawals
-	bb.withdrawals = []*Withdrawal{}
-	if err := decodeWithdrawals(&bb.withdrawals, s); err != nil {
+	b.withdrawals = []*Withdrawal{}
+	if err := decodeWithdrawals(&b.withdrawals, s); err != nil {
 		return err
 	}
 	return s.ListEnd()
 }
 
-func (bb *Block) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
-	// size of Header
-	headerLen := bb.header.EncodingSize()
-	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
-
-	// size of Transactions
-	txsLen += EncodingSizeGenericList(bb.transactions)
-	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
-
-	// size of Uncles
-	unclesLen += EncodingSizeGenericList(bb.uncles)
-	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
-
-	// size of Withdrawals
-	if bb.withdrawals != nil {
-		withdrawalsLen += EncodingSizeGenericList(bb.withdrawals)
-		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
-	}
-
+func (b *Block) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
+	txsLen = EncodingSizeGenericList(b.transactions)
+	payloadSize, unclesLen, withdrawalsLen = blockPayloadSize(b.header, txsLen, b.uncles, b.withdrawals)
 	return payloadSize, txsLen, unclesLen, withdrawalsLen
 }
 
-func (bb *Block) EncodingSize() int {
-	payloadSize, _, _, _ := bb.payloadSize()
+// blockPayloadSize is the payload size of a block whose txn list content takes txsLen bytes.
+func blockPayloadSize(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) (payloadSize, unclesLen, withdrawalsLen int) {
+	headerLen := header.EncodingSize()
+	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
+	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
+
+	unclesLen = EncodingSizeGenericList(uncles)
+	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
+
+	if withdrawals != nil {
+		withdrawalsLen = EncodingSizeGenericList(withdrawals)
+		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
+	}
+	return payloadSize, unclesLen, withdrawalsLen
+}
+
+// BlockSizeWithTxnsLen is Size for a block read without its txns, whose encodings in the block's
+// txn list take txsLen bytes (see TxnLenInBlock).
+func BlockSizeWithTxnsLen(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) uint64 {
+	payloadSize, _, _ := blockPayloadSize(header, txsLen, uncles, withdrawals)
+	return uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+}
+
+// SplitTxnHashes returns b without its txns, the hashes of its txns and its size.
+func SplitTxnHashes(b *Block) (*Block, []common.Hash, uint64) {
+	txnHashes := make([]common.Hash, len(b.transactions))
+	for i, txn := range b.transactions {
+		txnHashes[i] = txn.Hash()
+	}
+	return NewBlockFromStorage(b.Hash(), b.header, nil, b.uncles, b.withdrawals, nil), txnHashes, uint64(b.Size())
+}
+
+// TxnLenInBlock is the length that the stored encoding of a txn takes in a block's txn list: a
+// typed txn stored in its binary encoding is wrapped in an RLP string there.
+func TxnLenInBlock(stored []byte) int {
+	if len(stored) == 0 || stored[0] >= 0x80 {
+		return len(stored)
+	}
+	return rlp.StringLen(stored)
+}
+
+func (b *Block) EncodingSize() int {
+	payloadSize, _, _, _ := b.payloadSize()
 	return payloadSize
 }
 
 // EncodeRLP serializes b into the Ethereum RLP block format.
-func (bb *Block) EncodeRLP(w io.Writer) error {
-	payloadSize, txsLen, unclesLen, withdrawalsLen := bb.payloadSize()
+func (b *Block) EncodeRLP(w io.Writer) error {
+	payloadSize, txsLen, unclesLen, withdrawalsLen := b.payloadSize()
 
-	b := rlp.NewEncodingBuf()
-	defer b.Release()
+	buf := rlp.NewEncodingBuf()
+	defer buf.Release()
 	// prefix
-	if err := rlp.EncodeListPrefix(payloadSize, w, b[:]); err != nil {
+	if err := rlp.EncodeListPrefix(payloadSize, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Header
-	if err := bb.header.EncodeRLP(w); err != nil {
+	if err := b.header.EncodeRLP(w); err != nil {
 		return err
 	}
 	// encode Transactions
-	if err := encodeRLPGeneric(bb.transactions, txsLen, w, b[:]); err != nil {
+	if err := encodeRLPGeneric(b.transactions, txsLen, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Uncles
-	if err := encodeRLPGeneric(bb.uncles, unclesLen, w, b[:]); err != nil {
+	if err := encodeRLPGeneric(b.uncles, unclesLen, w, buf[:]); err != nil {
 		return err
 	}
 	// encode Withdrawals
-	if bb.withdrawals != nil {
-		if err := encodeRLPGeneric(bb.withdrawals, withdrawalsLen, w, b[:]); err != nil {
+	if b.withdrawals != nil {
+		if err := encodeRLPGeneric(b.withdrawals, withdrawalsLen, w, buf[:]); err != nil {
 			return err
 		}
 	}
@@ -1400,10 +1442,9 @@ func (b *Block) HeaderNoCopy() *Header { return b.header }
 
 // Body returns the non-header content of the block.
 func (b *Block) Body() *Body {
-	bd := &Body{Transactions: b.transactions, Uncles: b.uncles, Withdrawals: b.withdrawals}
-	bd.SendersFromTxs()
-	return bd
+	return &Body{Transactions: b.transactions, Uncles: b.uncles, Withdrawals: b.withdrawals}
 }
+
 func (b *Block) SendersToTxs(senders []common.Address) {
 	if len(senders) == 0 {
 		return
@@ -1420,9 +1461,114 @@ func rlpFromBinaryTxn(binaryTxn []byte) []byte {
 	if len(binaryTxn) == 0 || binaryTxn[0] >= 0x80 {
 		return binaryTxn
 	}
-	wrapped := make([]byte, rlp.StringLen(binaryTxn))
-	rlp.EncodeStringToBuf(binaryTxn, wrapped)
-	return wrapped
+	return appendRlpFromBinaryTxn(nil, binaryTxn)
+}
+
+// BinaryFromStoredTxn is the inverse of rlpFromBinaryTxn: it returns the binary (canonical
+// EIP-2718) encoding of a stored transaction, a subslice of stored, without decoding its fields.
+// Only the framing is checked, never a field's content, so this is weaker than DecodeTransaction:
+// a record with the right envelope and field count but a non-canonical field is returned as it is.
+func BinaryFromStoredTxn(stored []byte) ([]byte, error) {
+	binary := stored
+	if TypedTransactionMarshalledAsRlpString(stored) {
+		content, rest, err := rlp.SplitString(stored)
+		if err != nil {
+			return nil, err
+		}
+		if len(rest) > 0 {
+			return nil, fmt.Errorf("stored txn: %d bytes after the wrapped transaction", len(rest))
+		}
+		if len(content) == 0 || content[0] >= 0x80 {
+			return nil, errors.New("stored txn: wrapped content is not a typed transaction")
+		}
+		binary = content
+	}
+	if err := checkTxnShape(binary); err != nil {
+		return nil, err
+	}
+	return binary, nil
+}
+
+func AppendRlpFromStoredTxn(dst, stored []byte) ([]byte, error) {
+	binary, err := BinaryFromStoredTxn(stored)
+	if err != nil {
+		return dst, err
+	}
+	if stored[0] >= 0x80 {
+		return append(dst, stored...), nil
+	}
+	return appendRlpFromBinaryTxn(dst, binary), nil
+}
+
+func appendRlpFromBinaryTxn(dst, binaryTxn []byte) []byte {
+	n := len(dst)
+	size := rlp.StringLen(binaryTxn)
+	dst = slices.Grow(dst, size)[:n+size]
+	rlp.EncodeStringToBuf(binaryTxn, dst[n:])
+	return dst
+}
+
+// txnFieldCount is how many RLP fields each transaction type carries. An unknown type is not
+// listed, so checkTxnShape decodes it in full rather than guessing.
+var txnFieldCount = map[byte]int{
+	LegacyTxType:     9,
+	AccessListTxType: 11,
+	DynamicFeeTxType: 12,
+	BlobTxType:       14,
+	SetCodeTxType:    13,
+	FrameTxType:      FrameTxPayloadFields,
+}
+
+// checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the
+// right number of well-formed RLP fields, and nothing after them. The fields are not read, so their
+// contents are not checked. A type it does not know is decoded instead, so a new transaction type is
+// served only once it is understood.
+func checkTxnShape(binary []byte) error {
+	if len(binary) == 0 {
+		return errors.New("stored txn: empty")
+	}
+	txnType := byte(LegacyTxType)
+	fields := binary
+	if binary[0] < 0x80 { // EIP-2718 type byte, and legacy is the absence of one
+		if binary[0] == LegacyTxType {
+			return errors.New("stored txn: 0x00 is not a transaction type")
+		}
+		txnType, fields = binary[0], binary[1:]
+	}
+	want, known := txnFieldCount[txnType]
+	if !known {
+		_, err := DecodeTransaction(binary)
+		return err
+	}
+	content, rest, err := rlp.SplitList(fields)
+	if err != nil {
+		return fmt.Errorf("stored txn: %w", err)
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf("stored txn: %d bytes after the field list", len(rest))
+	}
+	n := 0
+	for len(content) > 0 {
+		if n++; n > want {
+			return fmt.Errorf("stored txn: type %d has more than %d fields", txnType, want)
+		}
+		if _, _, content, err = rlp.Split(content); err != nil {
+			return fmt.Errorf("stored txn: field %d: %w", n-1, err)
+		}
+	}
+	if n != want {
+		return fmt.Errorf("stored txn: type %d has %d fields, want %d", txnType, n, want)
+	}
+	return nil
+}
+
+// BinaryRawBody is b with its transactions in their binary (canonical EIP-2718) encoding.
+func (b *Body) BinaryRawBody() (*RawBody, error) {
+	txs, err := MarshalTransactionsBinary(b.Transactions)
+	if err != nil {
+		return nil, err
+	}
+	return &RawBody{Transactions: txs, Uncles: b.Uncles, Withdrawals: b.Withdrawals}, nil
 }
 
 // RawBody creates a RawBody based on the block. It is not very efficient, so
@@ -1460,16 +1606,15 @@ func (b *Body) RawBody() *RawBody {
 	return br
 }
 
-// Size returns the true RLP encoded storage size of the block, either by encoding
-// and returning it, or returning a previously cached value.
+// Size returns the RLP-encoded size of the block, computed from the encoding
+// lengths or taken from the cached value.
 func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	c := writeCounter(0)
-	_ = rlp.Encode(&c, b)
-	b.size.Store(uint64(c))
-	return common.StorageSize(c)
+	size := uint64(rlp.ListLen(b.EncodingSize()))
+	b.size.Store(size)
+	return common.StorageSize(size)
 }
 
 // SanityCheck can be used to prevent that unbounded fields are
@@ -1500,13 +1645,6 @@ func (b *Block) HashCheck(fullCheck bool) error {
 	return nil
 }
 
-type writeCounter common.StorageSize
-
-func (c *writeCounter) Write(b []byte) (int, error) {
-	*c += writeCounter(len(b))
-	return len(b), nil
-}
-
 func CalcUncleHash(uncles []*Header) common.Hash {
 	if len(uncles) == 0 {
 		return empty.UncleHash
@@ -1524,14 +1662,18 @@ func CopyTxs(in Transactions) Transactions {
 		panic(fmt.Errorf("DecodeTransactions failed: %w", err))
 	}
 	for i, txn := range in {
-		if txWrapper, ok := txn.(*BlobTxWrapper); ok {
+		switch txWrapper := txn.(type) {
+		case *BlobTxWrapper:
 			blobTx := out[i].(*BlobTx)
 			out[i] = &BlobTxWrapper{
-				Tx:          blobTx.copyData(),
-				Commitments: txWrapper.Commitments.copy(),
-				Blobs:       txWrapper.Blobs.copy(),
-				Proofs:      txWrapper.Proofs.copy(),
+				Tx:             blobTx.copyData(),
+				WrapperVersion: txWrapper.WrapperVersion,
+				Commitments:    txWrapper.Commitments.copy(),
+				Blobs:          txWrapper.Blobs.copy(),
+				Proofs:         txWrapper.Proofs.copy(),
 			}
+		case *FrameTxWrapper:
+			out[i] = &FrameTxWrapper{FrameTransaction: out[i].(*FrameTransaction), WrapperVersion: txWrapper.WrapperVersion, Blobs: txWrapper.Blobs.copy(), Commitments: txWrapper.Commitments.copy(), Proofs: txWrapper.Proofs.copy()}
 		}
 	}
 	return out
@@ -1667,48 +1809,33 @@ func decodeTxns(appendList *[]Transaction, s *rlp.Stream) error {
 }
 
 func decodeUncles(appendList *[]*Header, s *rlp.Stream) error {
-	var err error
-	if _, err = s.List(); err != nil {
+	if _, err := s.List(); err != nil {
 		return err
 	}
-	for err == nil {
+	for s.MoreDataInList() {
 		var u Header
-		if err = u.DecodeRLP(s); err != nil {
-			break
+		if err := u.DecodeRLP(s); err != nil {
+			return err
 		}
 		*appendList = append(*appendList, &u)
 	}
-	return checkErrListEnd(s, err)
+	return s.ListEnd()
 }
 
 func decodeWithdrawals(appendList *[]*Withdrawal, s *rlp.Stream) error {
-	var err error
-	if _, err = s.List(); err != nil {
+	if _, err := s.List(); err != nil {
 		if errors.Is(err, rlp.EOL) {
 			*appendList = nil
 			return nil // EOL, check for ListEnd is in calling function
 		}
 		return fmt.Errorf("read Withdrawals: %w", err)
 	}
-	for err == nil {
+	for s.MoreDataInList() {
 		var w Withdrawal
-		if err = w.DecodeRLP(s); err != nil {
-			break
+		if err := w.DecodeRLP(s); err != nil {
+			return err
 		}
 		*appendList = append(*appendList, &w)
 	}
-	return checkErrListEnd(s, err)
-}
-
-func checkErrListEnd(s *rlp.Stream, err error) error {
-	// Match the bare EOL sentinel only. A wrapped EOL (e.g. a nested decoder
-	// returning fmt.Errorf("...: %w", rlp.EOL) on malformed input) is a real
-	// error and must propagate, not be treated as a clean end-of-list.
-	if err != rlp.EOL { //nolint:errorlint // intentional bare sentinel check
-		return err
-	}
-	if err := s.ListEnd(); err != nil {
-		return err
-	}
-	return nil
+	return s.ListEnd()
 }

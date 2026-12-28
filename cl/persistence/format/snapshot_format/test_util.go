@@ -28,16 +28,12 @@ type MockBlockReader struct {
 	Block *cltypes.Eth1Block
 }
 
-func (t *MockBlockReader) Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
-	return t.Block.Withdrawals, nil
-}
-
-func (t *MockBlockReader) Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error) {
-	return t.Block.Transactions, nil
+func (t *MockBlockReader) TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return t.Block.Transactions, t.Block.Withdrawals, nil
 }
 
 func (t *MockBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {
 }
 
-func (t *MockBlockReader) CacheBody(blockNumber uint64, transactions [][]byte, withdrawals []*types.Withdrawal) {
+func (t *MockBlockReader) CacheBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {
 }

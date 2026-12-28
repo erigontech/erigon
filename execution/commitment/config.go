@@ -3,7 +3,6 @@ package commitment
 import "github.com/erigontech/erigon/common/dbg"
 
 const (
-	DefaultMaxDeferredUpdates     = 50_000
 	DefaultRebuildShardMaxSteps   = 64
 	DefaultKeyReferencingMinSteps = 2
 )
@@ -13,7 +12,6 @@ type TrieConfig struct {
 	DeferBranchUpdates     bool
 	LeaveDeferredForCaller bool
 	EnableTrieWarmup       bool
-	CsvMetricsFilePrefix   string // empty falls back to the env var
 
 	MemoizationOff bool
 	// 0 = use dbg.TipTrieWarmupers (env TIP_TRIE_WARMUPERS)

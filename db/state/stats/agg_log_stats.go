@@ -2,7 +2,6 @@ package stats
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 
 	"github.com/erigontech/erigon/common"
@@ -43,14 +42,13 @@ func LogStats(at *state.AggregatorRoTx, tx kv.Tx, logger log.Logger, tx2block fu
 		return
 	}
 
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 	logger.Info("[snapshots:history] Stat",
 		"blocks", common.PrettyCounter(domainBlockNumProgress+1),
 		"step2blockNum", strings.Join(str, ","),
 		"txs", common.PrettyCounter(at.Agg().EndTxNumMinimax()),
 		"first_history_idx_in_db", firstHistoryIndexBlockInDB,
-		"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+		"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 
 	warnUnevenIIAvailability(at, tx, logger, tx2block)
 }
@@ -60,11 +58,17 @@ func LogStats(at *state.AggregatorRoTx, tx kv.Tx, logger log.Logger, tx2block fu
 // makes filtered eth_getLogs/trace_filter silently incomplete in the gap.
 func warnUnevenIIAvailability(at *state.AggregatorRoTx, tx kv.Tx, logger log.Logger, tx2block func(txNum uint64) (uint64, error)) {
 	// same definition of "state history starts here" as state.StateHistoryStartTxNum
-	historyStartTxNum := min(
-		at.HistoryStartFrom(kv.AccountsDomain, tx),
-		at.HistoryStartFrom(kv.StorageDomain, tx),
-		at.HistoryStartFrom(kv.CodeDomain, tx),
-	)
+	var historyStartTxNum uint64
+	for i, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
+		start, err := at.HistoryStartFrom(domain, tx)
+		if err != nil {
+			logger.Debug("[snapshots:history] Stat", "err", err)
+			return
+		}
+		if i == 0 || start < historyStartTxNum {
+			historyStartTxNum = start
+		}
+	}
 	var late []string
 	for id := range at.InvertedIndicesLen() {
 		name := at.InvertedIndexName(id)

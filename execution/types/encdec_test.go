@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"reflect"
@@ -32,8 +33,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 const RUNS = 1000 // for local tests increase this number
@@ -216,12 +217,41 @@ func (tr *TRand) RandAuthorizations(size int) []Authorization {
 	return auths
 }
 
+func (tr *TRand) RandFrameTransaction(withProof bool) *FrameTransaction {
+	tx := &FrameTransaction{
+		ChainID:       *uint256.NewInt(*tr.RandUint64()),
+		Nonce:         *tr.RandUint64(),
+		SenderAddress: tr.RandAddress(),
+		Fees:          FrameFees{MaxFee: *uint256.NewInt(100), TipCap: *uint256.NewInt(1)},
+	}
+	if withProof {
+		claimKey, claimMsg := tr.RandHash(), tr.RandHash()
+		claim := NewFrameClaim(tr.RandAddress(), claimKey[:], claimMsg[:])
+		witness := tr.RandBytes(tr.RandIntInRange(1, 100))
+		tx.Frames = append(tx.Frames, claim.ProofFrame(witness, 10_000))
+	}
+	tx.Frames = append(tx.Frames, Frame{
+		Mode:   FrameDefault,
+		Limits: mdgas.MdGas{Execution: 100_000},
+		Data:   tr.RandBytes(tr.RandIntInRange(0, 100)),
+	})
+	return tx
+}
+
 func (tr *TRand) RandTransaction(_type int) Transaction {
 	var txType int
 	if _type == -1 {
-		txType = tr.RandIntInRange(0, 6) // LegacyTxType, AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType, AccountAbstractionTxType
+		txType = []int{0, 1, 2, 3, 4, 6}[tr.RandIntInRange(0, 6)]
 	} else {
 		txType = _type
+	}
+	if txType == FrameTxType {
+		tx := tr.RandFrameTransaction(tr.RandBoolean())
+		if tr.RandBoolean() {
+			// Non-empty nonce keys are invalid but must survive decoding and copying.
+			tx.NonceKeys.raw = &rlp.RawValue{0xc2, 1, 2}
+		}
+		return tx
 	}
 	var to *common.Address
 	if tr.RandIntInRange(0, 10)%2 == 0 {
@@ -287,29 +317,6 @@ func (tr *TRand) RandTransaction(_type int) Transaction {
 			},
 			Authorizations: tr.RandAuthorizations(tr.RandIntInRange(0, 5)),
 		}
-	case AccountAbstractionTxType:
-		senderAddress, paymaster, deployer := tr.RandAddress(), tr.RandAddress(), tr.RandAddress()
-		return &AccountAbstractionTransaction{
-			Nonce:                       commonTx.Nonce,
-			ChainID:                     uint256.NewInt(*tr.RandUint64()),
-			Tip:                         uint256.NewInt(*tr.RandUint64()),
-			FeeCap:                      uint256.NewInt(*tr.RandUint64()),
-			GasLimit:                    commonTx.GasLimit,
-			AccessList:                  tr.RandAccessList(tr.RandIntInRange(0, 5)),
-			SenderAddress:               accounts.InternAddress(senderAddress),
-			SenderValidationData:        tr.RandBytes(tr.RandIntInRange(128, 1024)),
-			Authorizations:              tr.RandAuthorizations(tr.RandIntInRange(0, 5)),
-			ExecutionData:               tr.RandBytes(tr.RandIntInRange(128, 1024)),
-			Paymaster:                   &paymaster,
-			PaymasterData:               tr.RandBytes(tr.RandIntInRange(128, 1024)),
-			Deployer:                    &deployer,
-			DeployerData:                tr.RandBytes(tr.RandIntInRange(128, 1024)),
-			BuilderFee:                  uint256.NewInt(*tr.RandUint64()),
-			ValidationGasLimit:          *tr.RandUint64(),
-			PaymasterValidationGasLimit: *tr.RandUint64(),
-			PostOpGasLimit:              *tr.RandUint64(),
-			NonceKey:                    uint256.NewInt(*tr.RandUint64()),
-		}
 	default:
 		fmt.Printf("unexpected txType %v", txType)
 		panic("unexpected txType")
@@ -328,14 +335,6 @@ func (tr *TRand) RandTransactions(size int) []Transaction {
 	txns := make([]Transaction, size)
 	for i := range size {
 		txns[i] = tr.RandTransaction(-1)
-	}
-	return txns
-}
-
-func (tr *TRand) RandRawTransactions(size int) [][]byte {
-	txns := make([][]byte, size)
-	for i := range size {
-		txns[i] = tr.RandBytes(tr.RandIntInRange(1, 512))
 	}
 	return txns
 }
@@ -372,24 +371,6 @@ func (tr *TRand) RandRawBody() *RawBody {
 		Transactions: tr.RandRLPTransactions(tr.RandIntInRange(1, 6)),
 		Uncles:       tr.RandHeaders(tr.RandIntInRange(1, 6)),
 		Withdrawals:  tr.RandWithdrawals(tr.RandIntInRange(1, 6)),
-	}
-}
-
-func (tr *TRand) RandRawBlock(setNil bool) *RawBlock {
-	if setNil {
-		return &RawBlock{
-			Header: tr.RandHeader(),
-			Body: &RawBody{
-				Uncles:      nil,
-				Withdrawals: nil,
-				// Deposits:     nil,
-			},
-		}
-	}
-
-	return &RawBlock{
-		Header: tr.RandHeader(),
-		Body:   tr.RandRawBody(),
 	}
 }
 
@@ -474,6 +455,12 @@ func compareTransactions(t *testing.T, a, b Transaction) {
 	check(t, "Tx.V", v1, v2)
 	check(t, "Tx.R", r1, r2)
 	check(t, "Tx.S", s1, s2)
+	if frame, ok := a.(*FrameTransaction); ok {
+		other := b.(*FrameTransaction)
+		check(t, "Tx.SenderAddress", frame.SenderAddress, other.SenderAddress)
+		check(t, "Tx.NonceKeys", frame.NonceKeys, other.NonceKeys)
+		check(t, "Tx.Frames", frame.Frames, other.Frames)
+	}
 }
 
 func compareHeaders(t *testing.T, a, b []*Header) error {
@@ -747,32 +734,87 @@ func (tr *TRand) randReceiptWithLogs(logs Logs) *Receipt {
 	}
 }
 
-func TestReceiptForStorageRoundTrip(t *testing.T) {
+// storedReceiptRLP is the storage encoding of a receipt.
+type storedReceiptRLP struct {
+	Type              uint8
+	PostStateOrStatus []byte
+	CumulativeGasUsed uint64
+	FirstLogIndex     uint32 // Logs have their own incremental Index within block. To allow calc it without re-executing whole block - can store it in Receipt
+
+	Logs []rlpStorageLog
+
+	TransactionIndex uint
+	ContractAddress  common.Address
+	GasUsed          uint64
+}
+
+// TestReceiptEncodersMatchReflection checks the hand-written encoders against the reflection
+// encoding: the consensus encoder against receiptRLP, and ReceiptForStorage against storedReceiptRLP,
+// the stored layout DecodeRLP reads, whose bytes it also decodes back.
+func TestReceiptEncodersMatchReflection(t *testing.T) {
 	tr := NewTRand()
 
 	failed := tr.RandReceipt()
-	failed.PostState = nil
-	failed.Status = ReceiptStatusFailed
-
+	failed.PostState, failed.Status = nil, ReceiptStatusFailed
 	success := tr.RandReceipt()
-	success.PostState = nil
-	success.Status = ReceiptStatusSuccessful
-
+	success.PostState, success.Status = nil, ReceiptStatusSuccessful
 	noLogs := tr.RandReceipt()
-	noLogs.Logs = Logs{}
-	noLogs.FirstLogIndexWithinBlock = 7
-
+	noLogs.Logs = nil
 	emptyLog := tr.RandReceipt()
 	emptyLog.Logs = Logs{{Address: tr.RandAddress()}}
+	manyLogs := tr.RandReceipt()
+	for range 300 {
+		manyLogs.Logs = append(manyLogs.Logs, &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash()}, Data: tr.RandBytes(70)})
+	}
+	zeros := &Receipt{Type: DynamicFeeTxType}
+	emptyLogs := tr.RandReceipt()
+	emptyLogs.Logs = Logs{}
+	emptyLogs.FirstLogIndexWithinBlock = 7
+	// RLP prefix edges: short/long strings and lists, integer byte-length boundaries.
+	prefixEdges := &Receipt{Type: BlobTxType, Logs: Logs{
+		{Address: tr.RandAddress(), Data: tr.RandBytes(55)},
+		{Address: tr.RandAddress(), Data: tr.RandBytes(56)},
+		{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash(), tr.RandHash(), tr.RandHash(), tr.RandHash()}, Data: tr.RandBytes(65536)},
+	}}
+	cases := []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog, manyLogs, zeros, emptyLogs, prefixEdges}
+	for _, v := range []uint64{127, 128, math.MaxUint32, math.MaxUint64} {
+		cases = append(cases, &Receipt{
+			Type: LegacyTxType, CumulativeGasUsed: v, FirstLogIndexWithinBlock: uint32(min(v, math.MaxUint32)),
+			TransactionIndex: uint(v), GasUsed: v, ContractAddress: tr.RandAddress(),
+		})
+	}
 
-	for i, r := range []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog} {
+	for i, r := range cases {
 		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
-			var buf bytes.Buffer
-			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&buf))
+			var consensus bytes.Buffer
+			data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
+			require.NoError(t, data.encode(&consensus))
+			wantConsensus, err := rlp.EncodeToBytes(data)
+			require.NoError(t, err)
+			require.Equal(t, wantConsensus, consensus.Bytes())
+
+			var got bytes.Buffer
+			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got))
+
+			logs := make([]rlpStorageLog, len(r.Logs))
+			for j, l := range r.Logs {
+				logs[j] = rlpStorageLog{Address: l.Address, Topics: l.Topics, Data: l.Data}
+			}
+			want, err := rlp.EncodeToBytes(&storedReceiptRLP{
+				Type:              r.Type,
+				PostStateOrStatus: r.statusEncoding(),
+				CumulativeGasUsed: r.CumulativeGasUsed,
+				FirstLogIndex:     r.FirstLogIndexWithinBlock,
+				Logs:              logs,
+				TransactionIndex:  r.TransactionIndex,
+				ContractAddress:   r.ContractAddress,
+				GasUsed:           r.GasUsed,
+			})
+			require.NoError(t, err)
+			require.Equal(t, want, got.Bytes())
 
 			var dec ReceiptForStorage
-			require.NoError(t, rlp.DecodeBytes(buf.Bytes(), &dec))
-
+			require.NoError(t, rlp.DecodeBytes(got.Bytes(), &dec))
 			require.Equal(t, r.Type, dec.Type)
 			require.Equal(t, r.PostState, dec.PostState)
 			require.Equal(t, r.Status, dec.Status)

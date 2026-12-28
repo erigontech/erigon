@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -42,8 +43,9 @@ import (
 const reorgTooDeepDepth = 3
 
 type ExecutionClientDirect struct {
-	chainRW chainreader.ChainReaderWriterEth1
-	txpool  txpoolproto.TxpoolClient
+	EnableFastConfirmation bool
+	chainRW                chainreader.ChainReaderWriterEth1
+	txpool                 txpoolproto.TxpoolClient
 }
 
 func NewExecutionClientDirect(chainRW chainreader.ChainReaderWriterEth1, txpool txpoolproto.TxpoolClient) (*ExecutionClientDirect, error) {
@@ -64,6 +66,8 @@ func (cc *ExecutionClientDirect) NewPayload(
 		return PayloadStatusValidated, nil
 	}
 
+	defer cc.chainRW.BeginPayload()()
+
 	var requestsHash common.Hash
 	if payload.Version() >= clparams.ElectraVersion {
 		requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
@@ -81,14 +85,36 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	body := payload.Body()
-	txs, err := types.DecodeTransactions(body.Transactions)
+	txs, err := DecodePayloadTransactions(payload)
 	if err != nil {
 		// invalid block
 		return PayloadStatusInvalidated, err
 	}
 
+	if payload.Version() >= clparams.DenebVersion {
+		if versionedHashes == nil {
+			return PayloadStatusNone, misc.ErrNilBlobHashes
+		}
+		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
+		if blockErr != nil {
+			cc.chainRW.ScheduleBadBlockPurge(payload.BlockHash, payload.BlockNumber)
+		}
+		if hashErr != nil {
+			return PayloadStatusInvalidated, hashErr
+		}
+		if blockErr != nil {
+			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
+			if lookupErr != nil {
+				return PayloadStatusNone, lookupErr
+			}
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
+		}
+	}
+
+	cc.chainRW.StartSendersRecovery(ctx, payload.BlockHash, header, txs)
 	startInsertBlock := time.Now()
-	if err := cc.chainRW.InsertBlock(ctx, types.NewBlockFromStorageWithBinaryTxs(payload.BlockHash, header, txs, body.Transactions, nil, body.Withdrawals, bal)); err != nil {
+	block := types.NewBlockFromStorageWithBinaryTxs(payload.BlockHash, header, txs, body.Transactions, nil, body.Withdrawals, bal)
+	if err := cc.chainRW.InsertBlock(ctx, block); err != nil {
 		if errors.Is(err, types.ErrBlockExceedsMaxRlpSize) {
 			return PayloadStatusInvalidated, err
 		}
@@ -97,19 +123,21 @@ func (cc *ExecutionClientDirect) NewPayload(
 	monitor.ObserveExecutionClientInsertingBlocks(startInsertBlock)
 
 	headHeader := cc.chainRW.CurrentHeader(ctx)
+	if headHeader == nil && ctx.Err() != nil {
+		return PayloadStatusNone, ctx.Err()
+	}
 	if headHeader == nil || header.Number.Uint64() > headHeader.Number.Uint64()+1 {
 		// can't validate yet
 		return PayloadStatusNotValidated, nil
 	}
 
-	// check if the block is too deep in the reorg accounting for underflow
-	if headHeader.Number.Uint64() > reorgTooDeepDepth && header.Number.Uint64() < headHeader.Number.Uint64()-reorgTooDeepDepth {
+	if header.Number.Uint64() < notValidatedBelow(headHeader) {
 		// reorg too deep
 		return PayloadStatusNotValidated, nil
 	}
 
 	startValidateChain := time.Now()
-	status, _, _, err := cc.chainRW.ValidateChain(ctx, payload.BlockHash, payload.BlockNumber)
+	status, _, ancestorHash, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -117,7 +145,14 @@ func (cc *ExecutionClientDirect) NewPayload(
 	// check status
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
-		return PayloadStatusInvalidated, errors.New("bad block")
+		var latestValidHash *common.Hash
+		if status == execmodule.ExecutionStatusBadBlock {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, ancestorHash)
+			if err != nil {
+				return PayloadStatusNone, err
+			}
+		}
+		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
@@ -126,32 +161,82 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
-	status, _, _, err := cc.chainRW.UpdateForkChoice(ctx, head, safe, finalized)
-	if err != nil {
-		return nil, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
-	}
-	if status == execmodule.ExecutionStatusInvalidForkchoice {
-		return nil, errors.New("forkchoice was invalid")
-	}
-	if status == execmodule.ExecutionStatusBadBlock {
-		return nil, errors.New("bad block as forkchoice")
-	}
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
 	if attr == nil {
-		return nil, nil
+		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
+		return nil, err
 	}
-	// Retry AssembleBlock if the EL is busy (semaphore contention with
-	// fork choice commits). This is common in single-process dev mode
-	// where the CL and EL share the same process.
-	idBytes := make([]byte, 8)
-	id, err := retryAssembleBlock(ctx, 30, 200*time.Millisecond, func(ctx context.Context) (uint64, error) {
+	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
+		return nil, err
+	}
+	// The forkchoice update answers before its commit releases the execution semaphore, so the
+	// build that follows it is usually busy for tens of milliseconds.
+	id, err := retryAssembleBlock(ctx, 30, 10*time.Millisecond, 200*time.Millisecond, func(ctx context.Context) (uint64, error) {
 		return cc.chainRW.AssembleBlock(ctx, head, attr)
 	})
 	if err != nil {
 		return nil, err
 	}
-	binary.LittleEndian.PutUint64(idBytes, id)
-	return idBytes, nil
+	return encodeDirectPayloadID(id), nil
+}
+
+// ForkChoiceUpdateHead reports whether the execution layer has validated the chain
+// through the requested block. It can confirm a canonical block below the finalized
+// height without moving the current head.
+func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
+	if err != nil {
+		return false, err
+	}
+	if result.Status == execmodule.ExecutionStatusSuccess {
+		return true, nil
+	}
+	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
+		return false, ErrForkChoiceUpdateBusy
+	}
+	if !cc.EnableFastConfirmation {
+		return false, nil
+	}
+	switch result.Status {
+	case execmodule.ExecutionStatusBusy:
+		return false, ErrForkChoiceUpdateTimeout
+	case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
+		return false, ErrForkChoiceUpdateSyncing
+	default:
+		return false, fmt.Errorf("forkchoice update failed: %s", result.Status)
+	}
+}
+
+func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (execmodule.ForkChoiceResult, error) {
+	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
+	if err != nil {
+		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
+	}
+	switch result.Status {
+	case execmodule.ExecutionStatusInvalidForkchoice:
+		return result, errors.New("forkchoice was invalid")
+	case execmodule.ExecutionStatusBadBlock:
+		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
+			return result, errors.New("bad block as forkchoice")
+		}
+
+		parent := result.RejectedHeaders.ParentHash
+		var latestValidHash *common.Hash
+		// A matching LatestValidHash confirms the parent. Otherwise, check again
+		// because execution may have validated the parent since caching the rejection.
+		if result.LatestValidHash == parent {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
+		} else {
+			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
+		}
+		if err != nil {
+			return result, err
+		}
+		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
+	case execmodule.ExecutionStatusReorgTooDeep:
+		return result, errors.New("forkchoice reorg is too deep")
+	}
+	return result, nil
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {
@@ -159,12 +244,34 @@ func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head com
 	if err != nil {
 		return nil, err
 	}
-	idBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(idBytes, id)
-	return idBytes, nil
+	return encodeDirectPayloadID(id), nil
 }
 
-func retryAssembleBlock(ctx context.Context, attempts int, delay time.Duration, assemble func(context.Context) (uint64, error)) (uint64, error) {
+// Direct execution-module payload IDs use little-endian uint64 encoding. Engine API payload IDs
+// are a separate wire format.
+func encodeDirectPayloadID(id uint64) []byte {
+	idBytes := make([]byte, 8)
+	binary.LittleEndian.PutUint64(idBytes, id)
+	return idBytes
+}
+
+func decodeDirectPayloadID(id []byte) uint64 {
+	return binary.LittleEndian.Uint64(id)
+}
+
+// assembleRetryDelay doubles the delay from first on each retry, up to maxDelay.
+func assembleRetryDelay(retry int, first, maxDelay time.Duration) time.Duration {
+	delay := first
+	for range retry {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maxDelay)
+}
+
+func retryAssembleBlock(ctx context.Context, attempts int, firstDelay, maxDelay time.Duration, assemble func(context.Context) (uint64, error)) (uint64, error) {
 	if attempts <= 0 {
 		return 0, errors.New("assemble block requires at least one attempt")
 	}
@@ -185,7 +292,7 @@ func retryAssembleBlock(ctx context.Context, attempts int, delay time.Duration, 
 		if attempt+1 == attempts {
 			break
 		}
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(assembleRetryDelay(attempt, firstDelay, maxDelay))
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -199,6 +306,23 @@ func retryAssembleBlock(ctx context.Context, attempts int, delay time.Duration, 
 		}
 	}
 	return 0, err
+}
+
+// SkipsValidationBelow returns the block number below which NewPayload inserts a block but answers
+// NotValidated without validating it, or 0 when it validates every block. It follows the EL head;
+// known is false when the head cannot be read.
+func (cc *ExecutionClientDirect) SkipsValidationBelow(ctx context.Context) (below uint64, known bool) {
+	head := cc.chainRW.CurrentHeader(ctx)
+	return notValidatedBelow(head), head != nil
+}
+
+// notValidatedBelow returns the block number below which a block is more than reorgTooDeepDepth
+// below head, too deep to validate, or 0.
+func notValidatedBelow(head *types.Header) uint64 {
+	if head == nil || head.Number.Uint64() <= reorgTooDeepDepth {
+		return 0
+	}
+	return head.Number.Uint64() - reorgTooDeepDepth
 }
 
 func (cc *ExecutionClientDirect) SupportInsertion() bool {
@@ -215,6 +339,10 @@ func (cc *ExecutionClientDirect) InsertBlock(ctx context.Context, block *types.B
 
 func (cc *ExecutionClientDirect) CurrentHeader(ctx context.Context) (*types.Header, error) {
 	return cc.chainRW.CurrentHeader(ctx), nil
+}
+
+func (cc *ExecutionClientDirect) GetHeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
+	return cc.chainRW.HeaderByHash(ctx, hash)
 }
 
 func (cc *ExecutionClientDirect) IsCanonicalHash(ctx context.Context, hash common.Hash) (bool, error) {
@@ -235,6 +363,10 @@ func (cc *ExecutionClientDirect) GetBodiesByHashes(ctx context.Context, hashes [
 	return cc.chainRW.GetBodiesByHashes(ctx, hashes)
 }
 
+func (cc *ExecutionClientDirect) GetPayloadBodiesByHash(ctx context.Context, hashes []common.Hash) ([]*engine_types.ExecutionPayloadBodyV2, error) {
+	return cc.chainRW.GetPayloadBodiesByHash(ctx, hashes)
+}
+
 func (cc *ExecutionClientDirect) FrozenBlocks(ctx context.Context) uint64 {
 	frozenBlocks, _ := cc.chainRW.FrozenBlocks(ctx)
 	return frozenBlocks
@@ -245,7 +377,7 @@ func (cc *ExecutionClientDirect) HasBlock(ctx context.Context, hash common.Hash)
 }
 
 func (cc *ExecutionClientDirect) GetAssembledBlock(ctx context.Context, idBytes []byte, _ clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
-	return cc.chainRW.GetAssembledBlock(ctx, binary.LittleEndian.Uint64(idBytes))
+	return cc.chainRW.GetAssembledBlock(ctx, decodeDirectPayloadID(idBytes))
 }
 
 func (cc *ExecutionClientDirect) HasGapInSnapshots(ctx context.Context) bool {

@@ -20,6 +20,8 @@ import (
 	"maps"
 
 	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/execution/tracing"
 )
 
 func MemoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
@@ -35,3 +37,5 @@ func UnregisterPrecompiles(chainID *uint256.Int) {
 		chainSets.Store(&next)
 	}
 }
+
+func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }

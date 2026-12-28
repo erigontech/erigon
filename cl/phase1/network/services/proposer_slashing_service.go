@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -27,7 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
 	st "github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -39,7 +40,7 @@ type proposerSlashingService struct {
 	beaconCfg         *clparams.BeaconChainConfig
 	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
-	cache             *lru.Cache[uint64, struct{}]
+	seenProposers     sync.Map
 }
 
 func NewProposerSlashingService(
@@ -49,16 +50,11 @@ func NewProposerSlashingService(
 	ethClock eth_clock.EthereumClock,
 	emitters *beaconevents.EventEmitter,
 ) *proposerSlashingService {
-	cache, err := lru.New[uint64, struct{}]("proposer_slashing", proposerSlashingCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &proposerSlashingService{
 		operationsPool:    operationsPool,
 		syncedDataManager: syncedDataManager,
 		beaconCfg:         beaconCfg,
 		ethClock:          ethClock,
-		cache:             cache,
 		emitters:          emitters,
 	}
 }
@@ -73,7 +69,7 @@ func (s *proposerSlashingService) IsMyGossipMessage(name string) bool {
 
 func (s *proposerSlashingService) DecodeGossipMessage(_ peer.ID, data []byte, version clparams.StateVersion) (*cltypes.ProposerSlashing, error) {
 	obj := &cltypes.ProposerSlashing{}
-	if err := obj.DecodeSSZ(data, int(version)); err != nil {
+	if err := decodeGossipSSZ(obj, data, version); err != nil {
 		return nil, err
 	}
 	return obj, nil
@@ -82,16 +78,19 @@ func (s *proposerSlashingService) DecodeGossipMessage(_ peer.ID, data []byte, ve
 func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *uint64, msg *cltypes.ProposerSlashing) error {
 	// https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/p2p-interface.md#proposer_slashing
 
-	// [IGNORE] The proposer slashing is the first valid proposer slashing received for the proposer with index proposer_slashing.signed_header_1.message.proposer_index
-	pIndex := msg.Header1.Header.ProposerIndex
-	if _, ok := s.cache.Get(pIndex); ok {
-		return nil
-	}
-
-	if s.operationsPool.ProposerSlashingsPool.Has(pool.ComputeKeyForProposerSlashing(msg)) {
-		return nil
+	if msg == nil || msg.Header1 == nil || msg.Header1.Header == nil {
+		return errors.New("proposer slashing is missing signed_header_1 or its message")
 	}
 	h1 := msg.Header1.Header
+	pIndex := h1.ProposerIndex
+	if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
+		if _, seen := s.seenProposers.Load(pIndex); seen {
+			return ErrIgnore
+		}
+	}
+	if msg.Header2 == nil || msg.Header2.Header == nil {
+		return errors.New("proposer slashing is missing signed_header_2 or its message")
+	}
 	h2 := msg.Header2.Header
 
 	// Verify header slots match
@@ -114,7 +113,14 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 		if err != nil {
 			return fmt.Errorf("unable to retrieve state: %w", err)
 		}
-		if !proposer.IsSlashable(s.ethClock.GetCurrentEpoch()) {
+		// Gossip is bounded by the wall clock, API submissions by the state they are validated on.
+		// The head can lag an epoch boundary, so checking gossip against the state would reject a
+		// slashable proposer and get the forwarding peer banned.
+		checkEpoch := st.Epoch(state)
+		if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
+			checkEpoch = s.ethClock.GetCurrentEpoch()
+		}
+		if !proposer.IsSlashable(checkEpoch) {
 			return fmt.Errorf("proposer is not slashable: %v", proposer)
 		}
 
@@ -125,7 +131,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 				return fmt.Errorf("unable to get domain: %w", err)
 			}
 			pk := proposer.PublicKey()
-			signingRoot, err := computeSigningRoot(signedHeader, domain)
+			signingRoot, err := computeSigningRoot(signedHeader.Header, domain)
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
@@ -138,8 +144,10 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			}
 		}
 
+		if _, loaded := s.seenProposers.LoadOrStore(pIndex, struct{}{}); loaded {
+			return ErrIgnore
+		}
 		s.operationsPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(msg), msg)
-		s.cache.Add(pIndex, struct{}{})
 		s.emitters.Operation().SendProposerSlashing(msg)
 		return nil
 	})

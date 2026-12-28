@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
 )
 
 // HTTPTimeouts represents the configuration params for the HTTP RPC server.
@@ -57,15 +58,17 @@ var DefaultHTTPTimeouts = HTTPTimeouts{
 	IdleTimeout:  120 * time.Second,
 }
 
-const DefaultEvmCallTimeout = 5 * time.Minute
-const DefaultOverlayGetLogsTimeout = 5 * time.Minute
-const DefaultOverlayReplayBlockTimeout = 10 * time.Second
-const DefaultRpcTxSyncDefaultTimeout = 25 * time.Second
-const DefaultRpcTxSyncMaxTimeout = 1 * time.Minute
-const DefaultGasCap = 50_000_000
+const (
+	DefaultEvmCallTimeout            = 5 * time.Minute
+	DefaultOverlayGetLogsTimeout     = 5 * time.Minute
+	DefaultOverlayReplayBlockTimeout = 10 * time.Second
+	DefaultRpcTxSyncDefaultTimeout   = 25 * time.Second
+	DefaultRpcTxSyncMaxTimeout       = 1 * time.Minute
+	DefaultGasCap                    = 200_000_000
+	DefaultSubscriptionLimit         = 1024 // concurrent subscriptions one connection may hold, as in reth
+)
 
 type BaseApiConfig struct {
-	SingleNodeMode    bool
 	EvmCallTimeout    time.Duration // 0 → DefaultEvmCallTimeout
 	Dirs              datadir.Dirs
 	BlockRangeLimit   int
@@ -83,6 +86,9 @@ type EthApiConfig struct {
 	SubscribeLogsChannelSize    int
 	RpcTxSyncDefaultTimeout     time.Duration
 	RpcTxSyncMaxTimeout         time.Duration
+	// GasPriceOracle configures the eth_gasPrice / eth_maxPriorityFeePerGas
+	// oracle; nil means ethconfig.Defaults.GPO.
+	GasPriceOracle *gaspricecfg.Config
 }
 
 // DebugApiConfig defines the configurable parameters for the debug_ namespace
@@ -99,7 +105,6 @@ func DefaultDebugApiConfig() *DebugApiConfig {
 
 // TraceApiConfig defines the configurable parameters for the trace_ namespace
 type TraceApiConfig struct {
-	MaxTraces     uint64
 	GasCap        uint64
 	Compatibility bool // Bug for bug compatibility with OpenEthereum
 }

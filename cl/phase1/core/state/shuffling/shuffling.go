@@ -20,16 +20,23 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/log/v3"
 )
 
-func ComputeProposerIndex(b *raw.BeaconState, indices []uint64, seed [32]byte) (uint64, error) {
+// ErrNoValidatorsToSelect is wrapped by every error reporting a validator selection
+// (proposer, sync committee, PTC) with no validator to pick from, so callers can check one name.
+var ErrNoValidatorsToSelect = errors.New("no validators to select")
+
+// ErrEmptyProposerIndices is returned when a proposer is computed from an empty index list.
+var ErrEmptyProposerIndices = fmt.Errorf("ComputeProposerIndex: indices must not be empty: %w", ErrNoValidatorsToSelect)
+
+func ComputeProposerIndex[T uint32 | uint64](b *raw.BeaconState, indices []T, seed [32]byte) (uint64, error) {
 	if len(indices) == 0 {
-		return 0, nil
+		return 0, ErrEmptyProposerIndices
 	}
 	if b.Version() >= clparams.ElectraVersion {
 		return computeProposerIndexElectra(b, indices, seed)
@@ -46,7 +53,7 @@ func ComputeProposerIndex(b *raw.BeaconState, indices []uint64, seed [32]byte) (
 		if err != nil {
 			return 0, err
 		}
-		candidateIndex := indices[shuffled]
+		candidateIndex := uint64(indices[shuffled])
 		if candidateIndex >= uint64(b.ValidatorLength()) {
 			return 0, fmt.Errorf("candidate index out of range: %d for validator set of length: %d", candidateIndex, b.ValidatorLength())
 		}
@@ -64,7 +71,7 @@ func ComputeProposerIndex(b *raw.BeaconState, indices []uint64, seed [32]byte) (
 	}
 }
 
-func computeProposerIndexElectra(b *raw.BeaconState, indices []uint64, seed [32]byte) (uint64, error) {
+func computeProposerIndexElectra[T uint32 | uint64](b *raw.BeaconState, indices []T, seed [32]byte) (uint64, error) {
 	maxRandomValue := uint64(1<<16 - 1)
 	maxEffBal := b.BeaconConfig().MaxEffectiveBalanceForVersion(b.Version())
 	i := uint64(0)
@@ -82,7 +89,7 @@ func computeProposerIndexElectra(b *raw.BeaconState, indices []uint64, seed [32]
 		if err != nil {
 			return 0, err
 		}
-		candidateIndex := indices[shuffled]
+		candidateIndex := uint64(indices[shuffled])
 		// [Modified in Electra]
 		// random_bytes = hash(seed + uint_to_bytes(i // 16))
 		// offset = i % 16 * 2
@@ -107,7 +114,9 @@ func computeProposerIndexElectra(b *raw.BeaconState, indices []uint64, seed [32]
 	}
 }
 
-func ComputeProposerIndices(b *raw.BeaconState, epoch uint64, seed [32]byte, indices []uint64) ([]uint64, error) {
+var ErrNoUnslashedProposers = fmt.Errorf("ComputeProposerIndices: no unslashed validators: %w", ErrNoValidatorsToSelect)
+
+func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64, seed [32]byte, indices []T) ([]uint64, error) {
 	startSlot := epoch * b.BeaconConfig().SlotsPerEpoch
 	proposerIndices := make([]uint64, b.BeaconConfig().SlotsPerEpoch)
 
@@ -119,39 +128,44 @@ func ComputeProposerIndices(b *raw.BeaconState, epoch uint64, seed [32]byte, ind
 			return nil, err
 		}
 		if len(indices) == 0 {
-			return nil, errors.New("ComputeProposerIndices: no unslashed validators")
+			return nil, ErrNoUnslashedProposers
 		}
 	}
 	// Generate seed for each slot
-	input := make([]byte, 40)
-	copy(input, seed[:])
-	for i := uint64(0); i < b.BeaconConfig().SlotsPerEpoch; i++ {
-		// Hash seed + slot to get per-slot seed
-		binary.LittleEndian.PutUint64(input[32:], startSlot+i)
-		slotSeed := crypto.Sha256(input)
-
-		if clVersion >= clparams.GloasVersion {
-			indicies, err := ComputeBalanceWeightedSelection(b, indices, slotSeed, 1, true)
-			if err != nil {
-				return nil, err
+	var wg sync.WaitGroup
+	errs := make([]error, len(proposerIndices))
+	for i := range proposerIndices {
+		wg.Go(func() {
+			var input [40]byte
+			copy(input[:], seed[:])
+			// Hash seed + slot to get per-slot seed
+			binary.LittleEndian.PutUint64(input[32:], startSlot+uint64(i))
+			slotSeed := crypto.Sha256(input[:])
+			if clVersion >= clparams.GloasVersion {
+				selected, err := ComputeBalanceWeightedSelection(b, indices, slotSeed, 1, true)
+				errs[i] = err
+				if err == nil {
+					proposerIndices[i] = selected[0]
+				}
+			} else {
+				// Compute proposer index for this slot
+				proposerIndices[i], errs[i] = ComputeProposerIndex(b, indices, slotSeed)
 			}
-			proposerIndices[i] = indicies[0]
-		} else {
-			// Compute proposer index for this slot
-			proposerIndex, err := ComputeProposerIndex(b, indices, slotSeed)
-			if err != nil {
-				return nil, err
-			}
-			proposerIndices[i] = proposerIndex
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
 
 	return proposerIndices, nil
 }
 
-func ComputeUnslashedBalanceWeightedSelection(
+func ComputeUnslashedBalanceWeightedSelection[T uint32 | uint64](
 	s *raw.BeaconState,
-	indices []uint64,
+	indices []T,
 	seed [32]byte,
 	size uint64,
 	shuffleIndices bool,
@@ -161,12 +175,12 @@ func ComputeUnslashedBalanceWeightedSelection(
 		return nil, err
 	}
 	if len(indices) == 0 {
-		return nil, errors.New("ComputeUnslashedBalanceWeightedSelection: no unslashed validators")
+		return nil, fmt.Errorf("ComputeUnslashedBalanceWeightedSelection: no unslashed validators: %w", ErrNoValidatorsToSelect)
 	}
 	return ComputeBalanceWeightedSelection(s, indices, seed, size, shuffleIndices)
 }
 
-func ComputeUnslashedBalanceWeightedProposerIndex(s *raw.BeaconState, indices []uint64, seed [32]byte) (uint64, error) {
+func ComputeUnslashedBalanceWeightedProposerIndex[T uint32 | uint64](s *raw.BeaconState, indices []T, seed [32]byte) (uint64, error) {
 	selected, err := ComputeUnslashedBalanceWeightedSelection(s, indices, seed, 1, true)
 	if err != nil {
 		return 0, err
@@ -177,16 +191,16 @@ func ComputeUnslashedBalanceWeightedProposerIndex(s *raw.BeaconState, indices []
 // ComputeBalanceWeightedSelection returns `size` validator indices sampled by effective balance,
 // using `indices` as candidates. If `shuffleIndices` is true, candidate indices are sampled
 // from `indices` by shuffling; otherwise `indices` is traversed in order.
-func ComputeBalanceWeightedSelection(
+func ComputeBalanceWeightedSelection[T uint32 | uint64](
 	s *raw.BeaconState,
-	indices []uint64,
+	indices []T,
 	seed [32]byte,
 	size uint64,
 	shuffleIndices bool,
 ) ([]uint64, error) {
 	total := uint64(len(indices))
 	if total == 0 {
-		return nil, errors.New("ComputeBalanceWeightedSelection: indices must not be empty")
+		return nil, fmt.Errorf("ComputeBalanceWeightedSelection: indices must not be empty: %w", ErrNoValidatorsToSelect)
 	}
 
 	var preInputs [][32]byte
@@ -218,7 +232,7 @@ func ComputeBalanceWeightedSelection(
 				return nil, fmt.Errorf("ComputeBalanceWeightedSelection: %w", err)
 			}
 		}
-		candidateIndex := indices[nextIndex]
+		candidateIndex := uint64(indices[nextIndex])
 
 		// Inline balance-weighted acceptance with cached hashing.
 		// Spec: random_byte = hash(seed + uint_to_bytes(i // 16))[2*(i%16) : 2*(i%16)+2]
@@ -243,8 +257,8 @@ func ComputeBalanceWeightedSelection(
 	return selected, nil
 }
 
-func filterSlashedValidators(s *raw.BeaconState, indices []uint64) ([]uint64, error) {
-	filtered := make([]uint64, 0, len(indices))
+func filterSlashedValidators[T uint32 | uint64](s *raw.BeaconState, indices []T) ([]T, error) {
+	filtered := make([]T, 0, len(indices))
 	for _, index := range indices {
 		validator, err := s.ValidatorForValidatorIndex(int(index))
 		if err != nil {
@@ -255,27 +269,4 @@ func filterSlashedValidators(s *raw.BeaconState, indices []uint64) ([]uint64, er
 		}
 	}
 	return filtered, nil
-}
-
-// ComputeBalanceWeightedAcceptance returns whether to accept the selection of the validator at `index`,
-// with probability proportional to its effective balance, using randomness derived from `seed` and `i`.
-func ComputeBalanceWeightedAcceptance(s *raw.BeaconState, index uint64, seed [32]byte, i uint64) bool {
-	maxRandomValue := uint64(1<<16 - 1)
-
-	var buf [40]byte
-	copy(buf[:32], seed[:])
-	binary.LittleEndian.PutUint64(buf[32:], i/16)
-	randomBytes := crypto.Sha256(buf[:])
-
-	offset := (i % 16) * 2
-	randomValue := uint64(binary.LittleEndian.Uint16(randomBytes[offset : offset+2]))
-
-	validator, err := s.ValidatorForValidatorIndex(int(index))
-	if err != nil {
-		log.Warn("ComputeBalanceWeightedAcceptance: unable to get validator", "index", index, "err", err)
-		return false
-	}
-	effectiveBalance := validator.EffectiveBalance()
-
-	return effectiveBalance*maxRandomValue >= s.BeaconConfig().MaxEffectiveBalanceElectra*randomValue
 }

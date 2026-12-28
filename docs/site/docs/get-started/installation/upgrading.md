@@ -12,8 +12,39 @@ Updating to the latest version of Erigon gives you access to the latest features
 ## General Recommendations Before Upgrade
 
 * **Read Release Notes**: Carefully review the [Release Notes](https://github.com/erigontech/erigon/releases) for breaking changes and new features relevant to your setup.
-* **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`.
+* **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`. Also stop every other process that uses the same `datadir`, such as a local `rpcdaemon`.
 * **Backup**: Always back up your `datadir` before performing major upgrades.
+
+## Upgrading to 3.10
+
+The first start on 3.10 converts the existing `chaindata/` to a new layout. The snapshot files do not change. Before that start, check the following:
+
+* **Stop a local `rpcdaemon`**: the conversion needs exclusive access to `chaindata/`. If an `rpcdaemon --datadir` or another tool still has it open, Erigon does not start. Upgrade `rpcdaemon` together with `erigon`, because an older one refuses the converted datadir.
+* **Free disk space**: the conversion needs space in `chaindata/` for a second copy of the latest-state tables and of the transaction lookup table, and in `temp/` for temporary files of the largest of these tables. If it fails, the old `chaindata/` stays usable.
+* **Standalone `rpcdaemon` and `txpool`**: the private gRPC API changes, so upgrade them together with `erigon` even when they run on another machine.
+* **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
+* **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](../../fundamentals/database).
+* **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
+* **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
+* **Light client API**: in Caplin light client responses and events from Capella until Gloas, the execution payload header is now `execution`, not `execution_payload_header`. Clients that read the old key must read `execution`.
+* **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
+* **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
+* **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
+* **Caplin blob history**: a node without `--caplin.blobs-no-pruning` and `--caplin.blobs-archive` no longer deletes every expired blob folder. At its first start, Caplin keeps the folders in `<datadir>/caplin/blobs` that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. These can be left from earlier runs with one of the two flags, or from a stop of more than about one window. Caplin does not free their disk space. To free it, stop the node and delete the folders with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. With a non-zero `--caplin.blobs-archive-from-slot` this does not apply.
+* **Caplin network check at start**: Caplin compares the genesis validators root of its stored genesis state, its local finalized state and each checkpoint state with the network it runs. A `<datadir>/caplin` folder of another beacon network stops the start. First check `--chain`, `--datadir` or the custom genesis. Remove `<datadir>/caplin` (not `<datadir>/snapshots/caplin`) and resync only if they are correct. A checkpoint endpoint that serves a state of another network counts as a failed endpoint; if no endpoint serves a valid state, Caplin starts from a usable local finalized state of this network. With checkpoint sync off, a local finalized state file that exists but cannot be read now stops the start; before, Caplin started from genesis. `erigon` now exits when the embedded Caplin stops with an error; before, it logged the error and kept running.
+
+## Upgrading from 3.6 to 3.7
+
+{/* llms-pinned-version: [v3.7.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.7.0) */}
+
+A 3.6.x node upgrades to 3.7 in place: there is no database migration and no re-sync, except for the Caplin case below. Before restarting on the new version, check the following:
+
+* **CPU baseline**: amd64 binaries and Docker images now require the `x86-64-v2` baseline (SSE4.2, POPCNT). The separate `amd64v2` tarball and `linux/amd64/v2` Docker platform are gone; use the standard amd64 artifacts. Building from source requires Go 1.26 or newer. See [Hardware Requirements](../hardware-requirements).
+* **Removed flags**: `--fcu.background.commit` and `--experimental.streaming-commitment` now prevent startup. Remove them from your startup arguments.
+* **Caplin with checkpoint sync disabled**: nodes running `--caplin.checkpoint-sync.disable` re-sync Caplin from genesis on upgrade unless a finalized state is saved locally. Allow checkpoint sync during the upgrade to avoid the replay.
+* **Receipts**: fresh datadirs now keep receipts by default (`--prune.include-receipts`). An existing datadir keeps the setting it was created with; changing it requires a fresh datadir. See [Pruning Modes](../../fundamentals/pruning-modes).
+* **Polygon**: Polygon chain names, datadirs and `--bor.*` / `--polygon.*` flags are no longer accepted. Use [0xPolygon/erigon](https://github.com/0xPolygon/erigon).
+* **JSON-RPC**: several endpoints are stricter or return renamed fields. Review the [v3.7.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.7.0) if you run applications against the RPC.
 
 ## Managing your Data
 
@@ -27,10 +58,10 @@ Erigon 3.1 introduces a new snapshot format while continuing to support the old 
 ### Snapshots Upgrade Options
 
 * `erigon snapshots update-to-new-ver-format --datadir /your/datadir`: converts your existing snapshots in place to the latest format, **keeping your data**. Quicker, but you won't get the full performance benefits of freshly built snapshots.
-* `erigon snapshots reset --datadir /your/datadir`: **destructive** — deletes `chaindata/` (and any leftover `heimdall/` and `polygon-bridge/` directories from a former Polygon datadir) and removes any snapshot files **not** in the preverified set (locally generated files, and torrents with a mismatched hash). Preverified snapshots already on disk are **kept**; on the next start Erigon downloads only **missing or incorrect** snapshots and rebuilds state.
+* `erigon snapshots reset --datadir /your/datadir`: **destructive** — deletes `chaindata/` (and any leftover `heimdall/` and `polygon-bridge/` directories from a former Polygon datadir) and removes any snapshot files **not** in the preverified set (locally generated files), unless `--keep-local-snapshots` is set. A `.torrent` with a mismatched hash is removed and its data file kept. On the next start Erigon re-hashes every preverified snapshot without a matching `.torrent`, downloads only **missing or differing** pieces, and rebuilds state.
 
 :::warning
-`erigon snapshots reset` does **not** reuse your `chaindata/` — it deletes the chaindata DB (and any leftover Polygon aux directories) and any locally generated or mismatched snapshots, then rebuilds state on the next start (downloading only missing or incorrect snapshots). Back up your `--datadir` first, and prefer `update-to-new-ver-format` if you want to keep your current data.
+`erigon snapshots reset` does **not** reuse your `chaindata/` — it deletes the chaindata DB (and any leftover Polygon aux directories) and any locally generated snapshots, then rebuilds state on the next start (downloading only missing or differing pieces). Back up your `--datadir` first, and prefer `update-to-new-ver-format` if you want to keep your current data.
 :::
 
 Choose `update-to-new-ver-format` to convert your data in place, or `reset` for a clean reset to the preverified snapshot set.
@@ -61,9 +92,9 @@ If upgrading snapshots(`3.0`to `3.1`) now happens automatically, you should foll
 **WARNING**: This algorithm will remove incompatible `3.1` snapshot files because they are not backward-compatible.
 :::
 
-1. Make sure that you're running Erigon on 3.1.x version, use `erigon --version`.
-2. Run `erigon snapshots reset-to-old-ver-format --datadir /your/datadir` to reset your snapshots to old format.
-3. `git checkout v3.0.x` to checkout to preferred `3.0` version. For example now latest: `git checkout v3.0.15`
+1. Make sure that you're running Erigon on a 3.1.x version; check with `erigon --version`.
+2. Run `erigon snapshots reset-to-old-ver-format --datadir /your/datadir` to reset your snapshots to the old format.
+3. `git checkout v3.0.x` to check out the preferred `3.0` version. For example, the current latest is: `git checkout v3.0.15`
 4. Run your old version of Erigon.
 
 ## Upgrading your Erigon Installation
@@ -76,7 +107,7 @@ Follow the below instructions depending on your installation method:
 
 ### Pre-built Binaries (only Linux and macOS)
 
-Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), do the [checksum](./#install-prebuilt) and reinstall it, no other operation needed.
+Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), verify the [checksum](./#install-prebuilt), and reinstall it; no other operation is needed.
 
 ### Docker
 

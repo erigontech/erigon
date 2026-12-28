@@ -1,6 +1,7 @@
 package scalar
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -19,18 +20,44 @@ func MarshalUint64(v uint64) graphql.Marshaler {
 func UnmarshalUint64(v any) (uint64, error) {
 	switch val := v.(type) {
 	case string:
+		digits, base := val, 10
 		if len(val) > 2 && val[0] == '0' && (val[1] == 'x' || val[1] == 'X') {
-			return strconv.ParseUint(val[2:], 16, 64)
+			digits, base = val[2:], 16
 		}
-		return strconv.ParseUint(val, 10, 64)
+		u, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return 0, fmt.Errorf("type Long has an invalid value %q: %w", val, err)
+		}
+		return u, nil
+	case json.Number:
+		return UnmarshalUint64(val.String())
 	case int64:
 		if val < 0 {
-			return 0, fmt.Errorf("Long cannot be negative: %d", val)
+			return 0, fmt.Errorf("type Long cannot be negative: %d", val)
 		}
 		return uint64(val), nil
 	case float64:
-		return uint64(val), nil
+		return 0, fmt.Errorf("type Long must be an integer, got float %v", val)
 	default:
-		return graphql.UnmarshalUint64(v)
+		u, err := graphql.UnmarshalUint64(v)
+		if err != nil {
+			return 0, fmt.Errorf("type Long: %w", err)
+		}
+		return u, nil
 	}
+}
+
+type BigInt = string
+
+func MarshalBigInt(v string) graphql.Marshaler {
+	return graphql.MarshalString(v)
+}
+
+// UnmarshalBigInt rejects float literals: they arrive as float64, which has
+// already lost precision for large amounts.
+func UnmarshalBigInt(v any) (string, error) {
+	if val, ok := v.(float64); ok {
+		return "", fmt.Errorf("type BigInt must be an integer: %v", val)
+	}
+	return graphql.UnmarshalString(v)
 }

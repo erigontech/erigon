@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -59,10 +60,14 @@ var hashEncodeTests = []struct {
 	hashCount   int
 	expectedErr bool
 }{
-	{payloadStr: "e1a0595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328",
-		hashesStr: "595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328", hashCount: 1, expectedErr: false},
-	{hashesStr: fmt.Sprintf("%x", toHashes(1, 2, 3)),
-		payloadStr: "f863a00100000000000000000000000000000000000000000000000000000000000000a00200000000000000000000000000000000000000000000000000000000000000a00300000000000000000000000000000000000000000000000000000000000000", hashCount: 3, expectedErr: false},
+	{
+		payloadStr: "e1a0595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328",
+		hashesStr:  "595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328", hashCount: 1, expectedErr: false,
+	},
+	{
+		hashesStr:  fmt.Sprintf("%x", toHashes(1, 2, 3)),
+		payloadStr: "f863a00100000000000000000000000000000000000000000000000000000000000000a00200000000000000000000000000000000000000000000000000000000000000a00300000000000000000000000000000000000000000000000000000000000000", hashCount: 3, expectedErr: false,
+	},
 }
 
 func TestEncodeHash(t *testing.T) {
@@ -83,8 +88,10 @@ var gpt66EncodeTests = []struct {
 	requestID   uint64
 	expectedErr bool
 }{
-	{payloadStr: "e68306f854e1a0595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328",
-		hashesStr: "595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328", hashCount: 1, requestID: 456788, expectedErr: false},
+	{
+		payloadStr: "e68306f854e1a0595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328",
+		hashesStr:  "595e27a835cd79729ff1eeacec3120eeb6ed1464a04ec727aaca734ead961328", hashCount: 1, requestID: 456788, expectedErr: false,
+	},
 }
 
 // TestEncodeGPT66 tests the encoding of GetPoolTransactions66 packet
@@ -300,9 +307,9 @@ func TestEIP7702BatchPoisoning(t *testing.T) {
 			r.Equal(byte(DynamicFeeTxnType), slots.Txns[0].TxType())
 			r.Equal(byte(DynamicFeeTxnType), slots.Txns[2].TxType())
 
-			// SetCode tx is accepted, but its single auth tuple was skipped.
-			// Gas billing still sees the original auth list (length 1) because
-			// per EIP-7702 the sender pays for every tuple regardless of validity.
+			// Invalid authorization signatures must not reject the transaction or its
+			// siblings. Preserve the full list because EIP-7702 charges intrinsic gas
+			// for every tuple; recovery is deferred until pool admission.
 			setCodeSlot := slots.Txns[1]
 			r.Equal(byte(SetCodeTxnType), setCodeSlot.TxType())
 			r.Len(setCodeSlot.Txn.GetAuthorizations(), 1)
@@ -346,4 +353,168 @@ func TestTransactionsPacket(t *testing.T) {
 			require.Empty(slots.IsLocal)
 		})
 	}
+}
+
+func TestTransactionPacketCountLimit(t *testing.T) {
+	legacy := hexutil.MustDecodeHex("c98080808080801b0101")
+	txns := make([][]byte, maxTransactionsPerPacket+1)
+	for i := range txns {
+		txns[i] = legacy
+		if i%2 != 0 {
+			txns[i] = tpEncodeTests[0].txns[0]
+		}
+	}
+	tests := []struct {
+		name        string
+		count       int
+		known       bool
+		invalidTail bool
+	}{
+		{name: "empty"},
+		{name: "at limit", count: maxTransactionsPerPacket},
+		{name: "at limit known", count: maxTransactionsPerPacket, known: true},
+		{name: "over limit", count: maxTransactionsPerPacket + 1},
+		{name: "over limit known", count: maxTransactionsPerPacket + 1, known: true},
+		{name: "invalid past limit", count: maxTransactionsPerPacket + 1, invalidTail: true},
+	}
+	for _, pooled := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("pooled=%t/%s", pooled, tt.name), func(t *testing.T) {
+				ctx := NewTxnParseContext(*uint256.NewInt(5)).ChainIDRequired()
+				decoded, checked := 0, 0
+				ctx.ValidateRLP(func(txn []byte) error {
+					decoded++
+					return ValidateSerializedTxn(txn)
+				})
+				validateHash := func([]byte) error {
+					checked++
+					if tt.known {
+						return ErrRejected
+					}
+					return nil
+				}
+				var slots TxnSlots
+				var payload []byte
+				var pos int
+				var err error
+				if pooled {
+					payload = EncodePooledTransactions66(txns[:tt.count], 1, nil)
+					if tt.invalidTail {
+						payload[len(payload)-len(legacy)] = 0xff
+					}
+					var requestID uint64
+					requestID, pos, err = ParsePooledTransactions66(payload, 0, ctx, &slots, validateHash)
+					require.Equal(t, uint64(1), requestID)
+				} else {
+					payload = EncodeTransactions(txns[:tt.count], nil)
+					if tt.invalidTail {
+						payload[len(payload)-len(legacy)] = 0xff
+					}
+					pos, err = ParseTransactions(payload, 0, ctx, &slots, validateHash)
+				}
+				if tt.count > maxTransactionsPerPacket {
+					require.ErrorIs(t, err, ErrParseTxn)
+					require.ErrorContains(t, err, "too many transactions")
+					require.Zero(t, decoded)
+					require.Zero(t, checked)
+					require.Equal(t, TxnSlots{}, slots)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, len(payload), pos)
+				require.Equal(t, tt.count, decoded)
+				require.Equal(t, tt.count, checked)
+				expected := tt.count
+				if tt.known {
+					expected = 0
+				}
+				require.Len(t, slots.Txns, expected)
+				require.NoError(t, slots.Valid())
+			})
+		}
+	}
+}
+
+func TestTransactionPacketAuthorizationLimit(t *testing.T) {
+	const (
+		firstHalf = maxRemoteAuthorizations / 2
+		remaining = maxRemoteAuthorizations - firstHalf
+	)
+	minTuple, err := rlp.EncodeToBytes(&types.Authorization{})
+	require.NoError(t, err)
+	require.Equal(t, (p2pTxPacketLimit+txnMaxSize)/len(minTuple), maxRemoteAuthorizations)
+
+	first := remoteSetCodeTxn(t, 0, firstHalf).Rlp
+	fillsRemainder := remoteSetCodeTxn(t, 1, remaining).Rlp
+	oneAuth := remoteSetCodeTxn(t, 2, 1).Rlp
+	exceedsRemainder := remoteSetCodeTxn(t, 3, remaining+1).Rlp
+	malformed := append(bytes.Clone(oneAuth), 0)
+	ordinary := tpEncodeTests[1].txns[0]
+	outbound := [][]byte{remoteSetCodeTxn(t, 0, 3_700).Rlp, remoteSetCodeTxn(t, 1, 4_800).Rlp}
+	require.Less(t, len(outbound[0]), p2pTxPacketLimit)
+	require.NoError(t, ValidateSerializedTxn(outbound[1]))
+
+	tests := []struct {
+		name        string
+		validateRLP func([]byte) error
+		txns        [][]byte
+		want        [][]byte
+	}{
+		{
+			name:        "outbound batch with a large final transaction",
+			validateRLP: ValidateSerializedTxn,
+			txns:        outbound,
+			want:        outbound,
+		},
+		{
+			name:        "ordinary transaction after budget is spent",
+			validateRLP: ValidateSerializedTxn,
+			txns:        [][]byte{first, fillsRemainder, oneAuth, ordinary},
+			want:        [][]byte{first, fillsRemainder, ordinary},
+		},
+		{
+			name:        "budget applies without an RLP validator",
+			validateRLP: nil,
+			txns:        [][]byte{first, fillsRemainder, oneAuth, ordinary},
+			want:        [][]byte{first, fillsRemainder, ordinary},
+		},
+		{
+			name:        "over-budget transaction is skipped before decoding",
+			validateRLP: ValidateSerializedTxn,
+			txns:        [][]byte{first, fillsRemainder, malformed, ordinary},
+			want:        [][]byte{first, fillsRemainder, ordinary},
+		},
+		{
+			name:        "later transaction fits remaining budget",
+			validateRLP: ValidateSerializedTxn,
+			txns:        [][]byte{first, exceedsRemainder, fillsRemainder},
+			want:        [][]byte{first, fillsRemainder},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := NewTxnParseContext(*uint256.NewInt(1))
+			ctx.WithSender(false)
+			ctx.ValidateRLP(tt.validateRLP)
+			payload := EncodeTransactions(tt.txns, nil)
+			var slots TxnSlots
+			pos, err := ParseTransactions(payload, 0, ctx, &slots, nil)
+			require.NoError(t, err)
+			require.Equal(t, len(payload), pos)
+			require.NoError(t, slots.Valid())
+			require.Len(t, slots.Txns, len(tt.want))
+			for i, want := range tt.want {
+				require.Equal(t, crypto.Keccak256Hash(want), common.Hash(slots.Txns[i].IDHash))
+			}
+		})
+	}
+}
+
+func TestTransactionPacketOversizedSetCode(t *testing.T) {
+	over := remoteSetCodeTxn(t, 0, maxRemoteAuthorizations+1).Rlp
+	payload := EncodeTransactions([][]byte{over}, nil)
+	ctx := NewTxnParseContext(*uint256.NewInt(1))
+	ctx.ValidateRLP(ValidateSerializedTxn)
+	_, err := ParseTransactions(payload, 0, ctx, &TxnSlots{}, nil)
+	require.ErrorIs(t, err, ErrRlpTooBig)
 }

@@ -17,18 +17,22 @@
 package handlers
 
 import (
+	"errors"
+
 	"github.com/libp2p/go-libp2p/core/network"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
 func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
+	start := c.now()
 	req := &cltypes.BeaconBlocksByHeadRequest{}
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, clparams.Phase0Version); err != nil {
-		return err
+	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	count := min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
@@ -36,9 +40,11 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 		return nil
 	}
 
-	if cost := int(count) - 1; !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, waited, err := c.startDBRequest(s, int(count)-1)
+	if err != nil {
+		return err
 	}
+	start = start.Add(waited)
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
 	if err != nil {
@@ -47,8 +53,14 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	defer tx.Rollback()
 
 	currentRoot := req.BeaconRoot
-	for range count {
+	for sent := range limit {
+		if c.responseBudgetSpent(start, sent) {
+			break
+		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
+		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+			block, err = nil, nil
+		}
 		if err != nil {
 			return err
 		}
@@ -65,10 +77,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			return err
 		}
 
-		if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-			return err
+		if c.responseBudgetSpent(start, sent) {
+			break
 		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
+		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
 			return err
 		}
 		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {

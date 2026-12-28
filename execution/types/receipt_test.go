@@ -140,7 +140,7 @@ func encodeAsStoredReceiptRLP(want *Receipt) ([]byte, error) {
 // rlp decoder, which failed due to a shadowing error.
 func TestTypedReceiptEncodingDecoding(t *testing.T) {
 	t.Parallel()
-	var payload = common.FromHex("f9043eb9010c01f90108018262d4b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010c01f901080182cd14b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010d01f901090183013754b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010d01f90109018301a194b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0")
+	payload := common.FromHex("f9043eb9010c01f90108018262d4b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010c01f901080182cd14b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010d01f901090183013754b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0b9010d01f90109018301a194b9010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0")
 	check := func(bundle []*Receipt) {
 		t.Helper()
 		for i, receipt := range bundle {
@@ -521,7 +521,8 @@ func TestReceiptEncode(t *testing.T) {
 	})
 
 	t.Run("Enc.EmptyLogs", func(t *testing.T) {
-		r1 := &ReceiptForStorage{FirstLogIndexWithinBlock: 1,
+		r1 := &ReceiptForStorage{
+			FirstLogIndexWithinBlock: 1,
 			Logs: Logs{
 				&Log{Index: 1},
 			},
@@ -548,44 +549,6 @@ func TestReceiptEncode(t *testing.T) {
 		require.Equal(t, len(r1.Logs), len(r2.Logs))
 		require.Equal(t, len(r1.Logs[0].Topics), len(r2.Logs[0].Topics))
 	})
-}
-
-// TestAccountAbstractionReceiptStaysUnencoded pins type 5 out of the consensus
-// receipt paths: giving it an encoding it never had moves the receipts root of
-// an RIP-7560 block. Storage is the exception, and already round-trips type 5.
-func TestAccountAbstractionReceiptStaysUnencoded(t *testing.T) {
-	t.Parallel()
-
-	r := &Receipt{
-		Type:              AccountAbstractionTxType,
-		Status:            ReceiptStatusSuccessful,
-		CumulativeGasUsed: 21000,
-		Logs: []*Log{{
-			Address: common.BytesToAddress([]byte{0x11}),
-			Topics:  []common.Hash{common.HexToHash("dead")},
-			Data:    []byte{0xff},
-		}},
-	}
-	r.Bloom = CreateBloom(Receipts{r})
-
-	_, err := r.MarshalBinary()
-	require.ErrorIs(t, err, ErrTxTypeNotSupported)
-	require.ErrorIs(t, r.EncodeRLP(new(bytes.Buffer)), ErrTxTypeNotSupported)
-	require.ErrorIs(t, r.EncodeRLP69(new(bytes.Buffer)), ErrTxTypeNotSupported)
-
-	var buf bytes.Buffer
-	Receipts{r}.EncodeIndex(0, &buf)
-	require.Empty(t, buf.Bytes())
-
-	// The empty-leaf root main derives for the same receipt.
-	require.Equal(t, common.HexToHash("0x01d05430bbe453102aa0430967e6389b1083ce3e3c04b5653034be32d99e00b6"), DeriveSha(Receipts{r}))
-
-	stored, err := rlp.EncodeToBytes((*ReceiptForStorage)(r))
-	require.NoError(t, err)
-	unstored := new(ReceiptForStorage)
-	require.NoError(t, rlp.DecodeBytes(stored, unstored))
-	require.Equal(t, r.Type, unstored.Type)
-	require.Equal(t, r.CumulativeGasUsed, unstored.CumulativeGasUsed)
 }
 
 // TestTypedReceiptDecodersAgree pins UnmarshalBinary and DecodeRLP to the same
@@ -649,8 +612,23 @@ func TestReceiptSizeCountsLogs(t *testing.T) {
 
 func TestReceiptSizeCountsRetainedPointers(t *testing.T) {
 	empty := (&Receipt{}).Size()
+	require.Equal(t, empty+int(unsafe.Sizeof(common.Address{})), (&Receipt{Payer: new(common.Address)}).Size())
+	require.Equal(t, empty+int(unsafe.Sizeof(FrameReceipt{})), (&Receipt{FrameReceipts: []FrameReceipt{{}}}).Size())
 	require.Equal(t, empty+int(unsafe.Sizeof(uint256.Int{})), (&Receipt{BlockNumber: new(uint256.Int)}).Size())
-	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), (&Receipt{Logs: Logs{{}}}).Size())
+	withLog := &Receipt{Logs: Logs{{}}, Bloom: Bloom{1}}
+	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), withLog.Size())
+}
+
+func TestReceiptSizeCountsDerivedBloom(t *testing.T) {
+	t.Parallel()
+	withBloom := &Receipt{Logs: Logs{{Address: common.Address{1}}}, Bloom: Bloom{1}}
+	derived := &Receipt{Logs: Logs{{Address: common.Address{1}}}}
+	require.Equal(t, withBloom.Size()+BloomByteLength, derived.Size())
+
+	// The weight does not change when LogsBloom derives the bloom after the receipt is weighed.
+	before := derived.Size()
+	derived.LogsBloom()
+	require.Equal(t, before, derived.Size())
 }
 
 func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {
@@ -660,26 +638,55 @@ func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Go(func() { assert.Equal(t, want, r.LogsBloom()) })
+		wg.Go(func() { assert.Equal(t, want, *r.LogsBloom()) })
 	}
 	wg.Wait()
 	require.True(t, r.Bloom.IsEmpty(), "LogsBloom must not write the shared Bloom field")
 
 	r.Logs[0].Topics[0] = common.Hash{3}
-	require.Equal(t, want, r.LogsBloom(), "a derived bloom is cached")
+	require.Equal(t, want, *r.LogsBloom(), "a derived bloom is cached")
 
 	withBloom := &Receipt{Bloom: Bloom{1}, Logs: r.Logs}
-	require.Equal(t, Bloom{1}, withBloom.LogsBloom())
+	require.Equal(t, Bloom{1}, *withBloom.LogsBloom())
+}
+
+func TestReceiptEncodingsDeriveMissingBloom(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []byte{LegacyTxType, DynamicFeeTxType} {
+		logs := Logs{{Address: common.Address{1}, Topics: []common.Hash{{2}}, Data: []byte{}}}
+		withBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+		withBloom.Bloom = CreateBloom(Receipts{withBloom})
+		withoutBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+
+		wantBin, err := withBloom.MarshalBinary()
+		require.NoError(t, err)
+		gotBin, err := withoutBloom.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, wantBin, gotBin, "MarshalBinary, type %d", typ)
+
+		wantRLP, err := rlp.EncodeToBytes(withBloom)
+		require.NoError(t, err)
+		gotRLP, err := rlp.EncodeToBytes(withoutBloom)
+		require.NoError(t, err)
+		require.Equal(t, wantRLP, gotRLP, "EncodeRLP, type %d", typ)
+
+		var wantIdx, gotIdx bytes.Buffer
+		Receipts{withBloom}.EncodeIndex(0, &wantIdx)
+		Receipts{withoutBloom}.EncodeIndex(0, &gotIdx)
+		require.Equal(t, wantIdx.Bytes(), gotIdx.Bytes(), "EncodeIndex, type %d", typ)
+	}
 }
 
 func TestReceiptDecodeClearsDerivedBloom(t *testing.T) {
 	t.Parallel()
-	next := &Receipt{Status: ReceiptStatusSuccessful, TxHash: common.Hash{9},
-		Logs: Logs{{Address: common.Address{2}, Topics: []common.Hash{{3}}, Data: []byte{}}}}
-	rlpEnc, err := rlp.EncodeToBytes(next)
+	next := &Receipt{
+		Status: ReceiptStatusSuccessful, TxHash: common.Hash{9},
+		Logs: Logs{{Address: common.Address{2}, Topics: []common.Hash{{3}}, Data: []byte{}}},
+	}
+	// A zero bloom on the wire keeps Bloom unset after the decode, so LogsBloom reads derivedBloom.
+	rlpEnc, err := rlp.EncodeToBytes(&receiptRLP{next.statusEncoding(), next.CumulativeGasUsed, Bloom{}, next.Logs})
 	require.NoError(t, err)
-	binEnc, err := next.MarshalBinary()
-	require.NoError(t, err)
+	binEnc := rlpEnc // a legacy receipt has the same RLP and binary encoding
 	jsonEnc, err := json.Marshal(next)
 	require.NoError(t, err)
 
@@ -693,7 +700,7 @@ func TestReceiptDecodeClearsDerivedBloom(t *testing.T) {
 			r := &Receipt{Logs: Logs{{Address: common.Address{1}}}}
 			_ = r.LogsBloom()
 			require.NoError(t, decode(r))
-			require.Equal(t, CreateBloom(Receipts{next}), r.LogsBloom(), "a decode must not keep the bloom derived for the old logs")
+			require.Equal(t, CreateBloom(Receipts{next}), *r.LogsBloom(), "a decode must not keep the bloom derived for the old logs")
 		})
 	}
 }

@@ -37,6 +37,12 @@ var (
 
 var _ SyncedData = (*SyncedDataManager)(nil)
 
+// copyHookForTest, when non-nil, runs inside publishHeadStateLocked's writeLock
+// section immediately before copying the incoming state. Tests use it to
+// pause a writer at a known point and prove other operations do or do not
+// block on it.
+var copyHookForTest func()
+
 type SyncedDataManager struct {
 	enabled bool
 	cfg     *clparams.BeaconChainConfig
@@ -46,14 +52,22 @@ type SyncedDataManager struct {
 
 	headState         *state.CachingBeaconState
 	previousHeadState *state.CachingBeaconState
+	spareHeadState    *state.CachingBeaconState
 
 	accessLock sync.RWMutex // lock used for accessing atomic methods
 	mu         sync.RWMutex
+	writeLock  sync.Mutex // serializes publishHeadStateLocked callers; held across the copy so writers cannot overtake each other
 }
 
 type headIdentity struct {
 	root common.Hash
 	slot uint64
+}
+
+// HeadStateVersion identifies a single head state publication. It can be retained
+// and compared after the state view ends.
+type HeadStateVersion struct {
+	identity *headIdentity
 }
 
 func NewSyncedDataManager(cfg *clparams.BeaconChainConfig, enabled bool) *SyncedDataManager {
@@ -82,54 +96,83 @@ func (s *SyncedDataManager) SelectedHead() (common.Hash, uint64, bool) {
 }
 
 // OnHeadState updates the current head state and tracks the previous state.
-func (s *SyncedDataManager) OnHeadState(newState *state.CachingBeaconState) (err error) {
+func (s *SyncedDataManager) OnHeadState(newState *state.CachingBeaconState) error {
 	if !s.enabled {
-		return
+		return nil
 	}
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.accessLock.Lock()
-	defer s.accessLock.Unlock()
-
-	// Save current state as previous state, if available.
-	if s.headState != nil {
-		if s.previousHeadState != nil {
-			err = s.headState.CopyInto(s.previousHeadState)
-		} else {
-			s.previousHeadState, err = s.headState.Copy()
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	var blkRoot common.Hash
-
-	// Update headState with the new state.
-	if s.headState == nil {
-		s.headState, err = newState.Copy()
-	} else {
-		err = newState.CopyInto(s.headState)
-	}
+	root, err := newState.BlockRoot()
 	if err != nil {
 		return err
 	}
-	blkRoot, err = newState.BlockRoot()
-	if err != nil {
-		return err
-	}
-	s.stateHead.Store(&headIdentity{root: blkRoot, slot: newState.Slot()})
-	return nil
+	return s.publishHeadStateLocked(newState, common.Hash(root))
 }
 
 // OnHeadStateWithBlockRoot updates the head state with a known block root,
 // avoiding recomputation of BlockRoot() which can produce incorrect results
 // when the state's incremental hashing cache has been dirtied by operations
 // like unrealized justification/finality processing.
-func (s *SyncedDataManager) OnHeadStateWithBlockRoot(newState *state.CachingBeaconState, blockRoot common.Hash) (err error) {
+func (s *SyncedDataManager) OnHeadStateWithBlockRoot(newState *state.CachingBeaconState, blockRoot common.Hash) error {
 	if !s.enabled {
-		return
+		return nil
+	}
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+	return s.publishHeadStateLocked(newState, blockRoot)
+}
+
+// OnOwnedHeadStateWithBlockRoot takes ownership of and publishes a state without copying it.
+func (s *SyncedDataManager) OnOwnedHeadStateWithBlockRoot(newState *state.CachingBeaconState, blockRoot common.Hash) error {
+	if !s.enabled {
+		return nil
+	}
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accessLock.Lock()
+	defer s.accessLock.Unlock()
+
+	if newState == nil {
+		return errors.New("owned head state is nil")
+	}
+	if newState == s.headState || newState == s.previousHeadState || newState == s.spareHeadState {
+		return errors.New("owned head state is already managed")
+	}
+
+	if s.spareHeadState == nil {
+		s.spareHeadState = s.previousHeadState
+	}
+	s.previousHeadState = s.headState
+	s.headState = newState
+	s.stateHead.Store(&headIdentity{root: blockRoot, slot: newState.Slot()})
+	return nil
+}
+
+// TakeSpareHeadState removes and returns the state the last head rotation dropped, or nil. The caller owns it and may
+// overwrite it.
+func (s *SyncedDataManager) TakeSpareHeadState() *state.CachingBeaconState {
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+	spare := s.spareHeadState
+	s.spareHeadState = nil
+	return spare
+}
+
+// publishHeadStateLocked materializes newState into a standalone copy and
+// swaps it in as the head state, demoting the current head state to
+// previous. Callers must hold writeLock for the duration of whatever work
+// determines blockRoot as well as this call, so a writer cannot be
+// overtaken and overwritten by a writer that started later but finishes
+// resolving its root or copying its state faster; readers only ever wait
+// for the pointer swap below.
+func (s *SyncedDataManager) publishHeadStateLocked(newState *state.CachingBeaconState, blockRoot common.Hash) error {
+	copied, err := s.copyState(newState, s.spareHeadState)
+	s.spareHeadState = nil
+	if err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -137,32 +180,32 @@ func (s *SyncedDataManager) OnHeadStateWithBlockRoot(newState *state.CachingBeac
 	s.accessLock.Lock()
 	defer s.accessLock.Unlock()
 
-	// Save current state as previous state, if available.
-	if s.headState != nil {
-		if s.previousHeadState != nil {
-			err = s.headState.CopyInto(s.previousHeadState)
-		} else {
-			s.previousHeadState, err = s.headState.Copy()
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	// Update headState with the new state.
-	if s.headState == nil {
-		s.headState, err = newState.Copy()
-	} else {
-		err = newState.CopyInto(s.headState)
-	}
-	if err != nil {
-		return err
-	}
+	s.spareHeadState = s.previousHeadState
+	s.previousHeadState = s.headState
+	s.headState = copied
 	s.stateHead.Store(&headIdentity{root: blockRoot, slot: newState.Slot()})
 	return nil
 }
 
-// ViewHeadState allows safe, read-only access to the current head state.
+// copyState performs the copy that publishHeadStateLocked swaps in. copyHookForTest,
+// when set, runs immediately before it - bundled into the same call so that
+// wherever the copy ends up relative to other locks, the hook's pause point
+// moves with it.
+func (s *SyncedDataManager) copyState(newState, dst *state.CachingBeaconState) (*state.CachingBeaconState, error) {
+	if copyHookForTest != nil {
+		copyHookForTest()
+	}
+	if dst == nil || dst.BeaconConfig() != newState.BeaconConfig() {
+		return newState.Copy()
+	}
+	return dst, newState.CopyInto(dst)
+}
+
+// ViewHeadState gives read-only access to the head state. fn must not keep the
+// state, or anything that points into its storage, after it returns: a later
+// publish may overwrite it in place. fn must not read fork-choice states: a
+// state read from disk takes this view again, and a nested read lock deadlocks
+// once a writer waits.
 func (s *SyncedDataManager) ViewHeadState(fn ViewHeadStateFn) error {
 	if !s.enabled || s.stateHead.Load() == nil {
 		return ErrNotSynced
@@ -191,6 +234,17 @@ func (s *SyncedDataManager) ViewHeadState(fn ViewHeadStateFn) error {
 	return nil
 }
 
+func (s *SyncedDataManager) ActiveValidatorCount() uint64 {
+	var count uint64
+	if err := s.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		count = uint64(len(headState.GetActiveValidatorsIndices(state.Epoch(headState))))
+		return nil
+	}); err != nil {
+		return 0
+	}
+	return count
+}
+
 func (s *SyncedDataManager) ViewHeadStateWithIdentity(fn ViewHeadStateWithIdentityFn) error {
 	return s.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		head := s.stateHead.Load()
@@ -201,7 +255,17 @@ func (s *SyncedDataManager) ViewHeadStateWithIdentity(fn ViewHeadStateWithIdenti
 	})
 }
 
-// ViewPreviousHeadState allows safe, read-only access to the previous head state.
+// ViewHeadStateWithVersion gives read-only access to a head state and its publication
+// version under the same lock. The state has the same lifetime as in ViewHeadState.
+func (s *SyncedDataManager) ViewHeadStateWithVersion(fn func(*state.CachingBeaconState, HeadStateVersion) error) error {
+	return s.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		return fn(headState, HeadStateVersion{identity: s.stateHead.Load()})
+	})
+}
+
+// ViewPreviousHeadState gives read-only access to the previous head state. fn must
+// not keep the state, or anything that points into its storage, after it returns:
+// a later publish may overwrite it in place.
 func (s *SyncedDataManager) ViewPreviousHeadState(fn ViewHeadStateFn) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -242,6 +306,21 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	return head.root, head.slot, true
 }
 
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	if !s.enabled {
+		return false
+	}
+	selected := s.selectedHead.Load()
+	if testHookAfterSelectedHeadLoad != nil {
+		testHookAfterSelectedHeadLoad()
+	}
+	published := s.stateHead.Load()
+	current := s.selectedHead.Load()
+	return selected != nil && published != nil && current != nil && selected.root == published.root && current.root == selected.root
+}
+
+var testHookAfterSelectedHeadLoad func()
+
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 	s.accessLock.RLock()
 	defer s.accessLock.RUnlock()
@@ -252,6 +331,9 @@ func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 }
 
 func (s *SyncedDataManager) UnsetHeadState() {
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.accessLock.Lock()
@@ -260,6 +342,7 @@ func (s *SyncedDataManager) UnsetHeadState() {
 	s.selectedHead.Store(nil)
 	s.headState = nil
 	s.previousHeadState = nil
+	s.spareHeadState = nil
 }
 
 func (s *SyncedDataManager) ValidatorPublicKeyByIndex(index int) (common.Bytes48, error) {
@@ -268,7 +351,11 @@ func (s *SyncedDataManager) ValidatorPublicKeyByIndex(index int) (common.Bytes48
 	if s.headState == nil {
 		return common.Bytes48{}, ErrNotSynced
 	}
-	return s.headState.ValidatorPublicKey(index)
+	pk, err := s.headState.ValidatorPublicKey(index)
+	if err != nil {
+		return common.Bytes48{}, err
+	}
+	return common.Bytes48(pk), nil
 }
 
 func (s *SyncedDataManager) ValidatorIndexByPublicKey(pubkey common.Bytes48) (uint64, bool, error) {
@@ -277,7 +364,7 @@ func (s *SyncedDataManager) ValidatorIndexByPublicKey(pubkey common.Bytes48) (ui
 	if s.headState == nil {
 		return 0, false, ErrNotSynced
 	}
-	ret, found := s.headState.ValidatorIndexByPubkey(pubkey)
+	ret, found := s.headState.ValidatorIndexByPubkey(pubkey[:])
 	return ret, found, nil
 }
 

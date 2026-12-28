@@ -27,13 +27,16 @@ func (f *fakeCaller) CallContext(ctx context.Context, result any, method string,
 		return f.err
 	}
 	if f.result != nil {
-		*(result.(*json.RawMessage)) = f.result
+		*result.(*json.RawMessage) = f.result
 	}
 	return nil
 }
 
 func callTool(t *testing.T, e *ErigonMCPServer, name string, args map[string]any) string {
 	t.Helper()
+	if args == nil {
+		args = map[string]any{} // mcp-go rejects "arguments": null against an object schema
+	}
 	argsJSON, err := json.Marshal(args)
 	require.NoError(t, err)
 	msg := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, argsJSON)
@@ -174,6 +177,12 @@ func TestToolArgMapping(t *testing.T) {
 			args:     map[string]any{"toAddress": ` ["0xabc","0xdef"]`},
 			result:   `[]`,
 			wantArgs: []any{map[string]any{"toAddress": []string{"0xabc", "0xdef"}, "count": 100}},
+		},
+		{
+			tool:     "trace_filter",
+			args:     map[string]any{"blockHash": "0xabc", "fromAddress": "0xdef"},
+			result:   `[]`,
+			wantArgs: []any{map[string]any{"blockHash": "0xabc", "fromAddress": []string{"0xdef"}, "count": 100}},
 		},
 		{
 			tool:     "trace_filter",
@@ -356,9 +365,11 @@ func TestTracerAllowlist(t *testing.T) {
 		require.Contains(t, got, "unsupported tracer")
 	}
 
-	caller.method = ""
-	callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": "prestateTracer"})
-	require.Equal(t, "debug_traceTransaction", caller.method, "built-in tracer must be accepted")
+	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer", "erc7562Tracer"} {
+		caller.method = ""
+		callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": tracer})
+		require.Equal(t, "debug_traceTransaction", caller.method, "%s: built-in tracer must be accepted", tracer)
+	}
 }
 
 // Trace tools return the node's JSON as-is; re-indenting a large trace wastes

@@ -153,7 +153,7 @@ func TestIndexLookup(t *testing.T) {
 		LeafSize:   8,
 
 		Enums:              false,
-		LessFalsePositives: true, //must not impact index when `Enums: false`
+		LessFalsePositives: true, // must not impact index when `Enums: false`
 	}
 	t.Run("v0", func(t *testing.T) {
 		test(t, cfg)
@@ -558,6 +558,9 @@ func TestResetNextSaltAfterCollision(t *testing.T) {
 		require.NoError(t, rs.AddKey(fmt.Appendf(nil, "key %d", i), uint64(i*17)))
 	}
 	require.NoError(t, rs.Build(t.Context()))
+	leaked, err := filepath.Glob(indexFile + ".*.tmp")
+	require.NoError(t, err)
+	require.Empty(t, leaked, "a failed build must not leave its temp index file")
 
 	idx := MustOpen(indexFile)
 	defer idx.Close()

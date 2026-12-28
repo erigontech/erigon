@@ -18,7 +18,9 @@
 // application caches (state, code) to a fraction of the memory actually
 // available — system RAM, cgroup limit, or GOMEMLIMIT, whichever is lowest.
 //
-// Caches do not pre-commit their full configured size. They start small and
+// Caches other than the commitment-branch tail, which at its first write takes
+// a floor and then what the envelope grants, do not pre-commit their full
+// configured size. They start small and
 // grow in steps, reserving each step's bytes from one shared envelope; a step
 // that would overflow the envelope is refused, so the cache stops growing and
 // evicts within its current size instead. A cache with a small working set (a
@@ -78,6 +80,20 @@ func (b *Budget) Reserve(n int64) bool {
 func (b *Budget) Take(n int64) {
 	if n > 0 {
 		b.used.Add(n)
+	}
+}
+
+// ReserveUpTo reserves at most n bytes, as many as are free, and returns how many it took.
+func (b *Budget) ReserveUpTo(n int64) int64 {
+	for {
+		used := b.used.Load()
+		take := min(n, b.limit-used)
+		if take <= 0 {
+			return 0
+		}
+		if b.used.CompareAndSwap(used, used+take) {
+			return take
+		}
 	}
 }
 

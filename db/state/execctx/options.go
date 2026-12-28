@@ -24,6 +24,7 @@ import (
 type sharedDomainOptions struct {
 	trieCfg              commitment.TrieConfig
 	useSharedBranchCache bool
+	localCacheUnwind     bool
 	mem                  kv.TemporalMemBatch
 	paraTrieDB           kv.TemporalRoDB
 }
@@ -65,9 +66,17 @@ func WithParaTrieDB(db kv.TemporalRoDB) SharedDomainOption {
 	return func(o *sharedDomainOptions) { o.paraTrieDB = db }
 }
 
-// WithSequentialCommitment forces the sequential HexPatriciaHashed trie regardless
-// of the experimental parallel/concurrent flags — for one-shot / empty-DB paths
-// (e.g. genesis) that wire no trie-context factory for the parallel trie.
+// WithSequentialCommitment replaces the parallel trie with the sequential
+// HexPatriciaHashed trie. It leaves commitment v3 unchanged.
 func WithSequentialCommitment() SharedDomainOption {
-	return func(o *sharedDomainOptions) { o.trieCfg.Variant = commitment.VariantHexPatriciaTrie }
+	return func(o *sharedDomainOptions) {
+		if o.trieCfg.Variant == commitment.VariantParallelHexPatricia {
+			o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
+		}
+	}
+}
+
+// WithLocalCacheUnwind defers shared-cache invalidation until adoption or commit.
+func WithLocalCacheUnwind() SharedDomainOption {
+	return func(o *sharedDomainOptions) { o.localCacheUnwind = true }
 }

@@ -1,10 +1,13 @@
 package p2p
 
 import (
+	"crypto/sha256"
+
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 // Spec:BeaconConfig()
@@ -18,45 +21,23 @@ import (
 // + message.topic + snappy_decompress(message.data))[:20]. Otherwise, set message-id to the first 20 bytes of the SHA256 hash of the concatenation
 // of the following data: MESSAGE_DOMAIN_INVALID_SNAPPY, the length of the topic byte string (encoded as little-endian uint64),
 // the topic byte string, and the raw message data: i.e. SHA256(MESSAGE_DOMAIN_INVALID_SNAPPY + uint_to_bytes(uint64(len(message.topic))) + message.topic + message.data)[:20].
-func (s *p2pManager) msgId(pmsg *pubsubpb.Message) string {
+func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
 	topic := *pmsg.Topic
-	topicLen := len(topic)
-	topicLenBytes := utils.Uint64ToLE(uint64(topicLen)) // topicLen cannot be negative
-
-	// beyond Bellatrix epoch, allow 10 Mib gossip data size
-	gossipPubSubSize := s.cfg.NetworkConfig.GossipMaxSizeBellatrix
-
-	decodedData, err := utils.DecompressSnappy(pmsg.Data, true)
-	if err != nil || uint64(len(decodedData)) > gossipPubSubSize {
-		totalLength :=
-			len(s.cfg.NetworkConfig.MessageDomainValidSnappy) +
-				len(topicLenBytes) +
-				topicLen +
-				len(pmsg.Data)
-		if uint64(totalLength) > gossipPubSubSize {
-			// this should never happen
-			msg := make([]byte, 20)
-			copy(msg, "invalid")
-			return string(msg)
-		}
-		combinedData := make([]byte, 0, totalLength)
-		combinedData = append(combinedData, s.cfg.NetworkConfig.MessageDomainInvalidSnappy[:]...)
-		combinedData = append(combinedData, topicLenBytes...)
-		combinedData = append(combinedData, topic...)
-		combinedData = append(combinedData, pmsg.Data...)
-		h := crypto.Sha256(combinedData)
-		return string(h[:20])
+	domain, payload := networkCfg.MessageDomainValidSnappy, pmsg.Data
+	if decoded, err := gossip.DecompressMessage(gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg); err != nil {
+		domain = networkCfg.MessageDomainInvalidSnappy
+	} else {
+		payload = decoded
 	}
-	totalLength := len(s.cfg.NetworkConfig.MessageDomainValidSnappy) +
-		len(topicLenBytes) +
-		topicLen +
-		len(decodedData)
+	h := sha256.New()
+	h.Write(domain[:])
+	h.Write(utils.Uint64ToLE(uint64(len(topic))))
+	h.Write([]byte(topic))
+	h.Write(payload)
+	sum := h.Sum(nil)
+	return string(sum[:20])
+}
 
-	combinedData := make([]byte, 0, totalLength)
-	combinedData = append(combinedData, s.cfg.NetworkConfig.MessageDomainValidSnappy[:]...)
-	combinedData = append(combinedData, topicLenBytes...)
-	combinedData = append(combinedData, topic...)
-	combinedData = append(combinedData, decodedData...)
-	h := crypto.Sha256(combinedData)
-	return string(h[:20])
+func (p *p2pManager) msgId(pmsg *pubsubpb.Message) string {
+	return MsgID(pmsg, p.cfg.BeaconConfig, p.cfg.NetworkConfig)
 }

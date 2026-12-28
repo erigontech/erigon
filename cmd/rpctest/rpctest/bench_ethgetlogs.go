@@ -18,12 +18,12 @@ package rpctest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
 	"math/rand"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -44,23 +44,23 @@ const maxTopicPositions = 4
 // parameters:
 // needCompare - if false - doesn't call Erigon and doesn't compare responses
 //
-//	false value - to generate vegeta files, it's faster but we can generate vegeta files for Geth and Erigon
+//	false value - to generate the pattern files (vegeta_*.txt and <method>.jsonl), it's faster
 //	recordFile stores all eth_getlogs returned with success
 //	errorFile stores information when erigon and geth doesn't return same data
-func BenchEthGetLogs(erigonURL, gethURL string, needCompare bool, blockFrom uint64, blockTo uint64, recordFile string, errorFile string) error {
+func BenchEthGetLogs(erigonURL, gethURL string, needCompare bool, blockFrom uint64, blockTo uint64, recordFile string, errorFile string) (err error) {
 	setRoutes(erigonURL, gethURL)
 
 	rec, errs, cleanup, err := openWriters(recordFile, errorFile)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer func() { err = errors.Join(err, cleanup()) }()
 
 	var resultsCh chan CallResult = nil
 	if !needCompare {
 		resultsCh = make(chan CallResult, 1000)
 		defer close(resultsCh)
-		go vegetaWrite(true, []string{"debug_getModifiedAccountsByNumber", "eth_getLogs"}, resultsCh)
+		go writePattern(true, []string{"debug_getModifiedAccountsByNumber", "eth_getLogs"}, resultsCh)
 	}
 
 	reqGen := &RequestGenerator{}
@@ -81,10 +81,10 @@ func BenchEthGetLogs(erigonURL, gethURL string, needCompare bool, blockFrom uint
 		var mag DebugModifiedAccounts
 		res = reqGen.Erigon("debug_getModifiedAccountsByNumber", reqGen.getModifiedAccountsByNumber(prevBn, bn), &mag)
 		if res.Err != nil {
-			return fmt.Errorf("Could not get modified accounts (Erigon): %w\n", res.Err)
+			return fmt.Errorf("could not get modified accounts (Erigon): %w", res.Err)
 		}
 		if mag.Error != nil {
-			return fmt.Errorf("Error getting modified accounts (Erigon): %d %s\n", mag.Error.Code, mag.Error.Message)
+			return fmt.Errorf("error getting modified accounts (Erigon): %d %s", mag.Error.Code, mag.Error.Message)
 		}
 		if res.Err == nil && mag.Error == nil {
 			accountSet := extractAccountMap(&mag)
@@ -136,7 +136,7 @@ func BenchEthGetLogs(erigonURL, gethURL string, needCompare bool, blockFrom uint
 // EthGetLogsInvariants checks that logs found by a block-wide eth_getLogs are also found
 // when the same block is queried by address or by topic. queryLimit is the server's
 // --rpc.logs.querylimit: filters wider than that are split into several requests.
-func EthGetLogsInvariants(ctx context.Context, erigonURL, gethURL string, needCompare bool, blockFrom, blockTo uint64, latest, failFast bool, queryLimit int) error {
+func EthGetLogsInvariants(ctx context.Context, erigonURL, gethURL string, blockFrom, blockTo uint64, failFast bool, queryLimit int) error {
 	setRoutes(erigonURL, gethURL)
 
 	reqGen := &RequestGenerator{}
@@ -356,9 +356,6 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 
 	go func() {
 		lastPrint := time.Now()
-		p50 := float64(0)
-		p90 := float64(0)
-		p99 := float64(0)
 		rps := float64(0)
 
 		for {
@@ -366,15 +363,8 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 			time.Sleep(time.Second)
 			m.Lock()
 
-			toPrint := make([]int, len(latency))
-			copy(toPrint, latency)
-
-			if len(toPrint) > 0 {
-				sort.Ints(toPrint)
-
-				p50 = float64(toPrint[len(toPrint)/2]) / 1000 // convert to ms
-				p90 = float64(toPrint[len(toPrint)/10*9]) / 1000
-				p99 = float64(toPrint[len(toPrint)/100*99]) / 1000
+			p50, p90, p99 := latencyPercentiles(latency)
+			if len(latency) > 0 {
 				rps = float64(finishedRequests) / float64(time.Since(lastPrint).Seconds())
 
 				lastPrint = time.Now()
@@ -383,7 +373,8 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 
 			m.Unlock()
 
-			fmt.Printf("Latency 50p: %.2fms 90p: %.2fms 99p: %.2fms RPS: %.2f req/s\n",
+			fmt.Printf(
+				"Latency 50p: %.2fms 90p: %.2fms 99p: %.2fms RPS: %.2f req/s\n",
 				p50,
 				p90,
 				p99,
@@ -391,7 +382,6 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 			)
 
 		}
-
 	}()
 
 	reqQueue := make(chan struct{}, concurentRequests)
@@ -410,7 +400,7 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 				panic(fmt.Errorf("[ethGetLogsRandomBlock] could not get logs bn %d err %s", bn, res.Err.Error()))
 			}
 			if resp.Error != nil {
-				panic(fmt.Errorf("Error getting logs (Erigon): %d %s", resp.Error.Code, resp.Error.Message))
+				panic(fmt.Errorf("error getting logs (Erigon): %d %s", resp.Error.Code, resp.Error.Message))
 			}
 
 			reqLatency := int(time.Since(launchedAt).Microseconds())

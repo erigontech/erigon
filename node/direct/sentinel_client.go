@@ -18,7 +18,6 @@ package direct
 
 import (
 	"context"
-	"io"
 
 	"google.golang.org/grpc"
 
@@ -52,12 +51,19 @@ func (s *SentinelClientDirect) GetPeers(ctx context.Context, in *sentinelproto.E
 func (s *SentinelClientDirect) BanPeer(ctx context.Context, p *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return s.server.BanPeer(ctx, p)
 }
+
+func (s *SentinelClientDirect) BanPeerForInvalidData(ctx context.Context, p *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return s.server.BanPeerForInvalidData(ctx, p)
+}
+
 func (s *SentinelClientDirect) UnbanPeer(ctx context.Context, p *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return s.server.UnbanPeer(ctx, p)
 }
+
 func (s *SentinelClientDirect) RewardPeer(ctx context.Context, p *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return s.server.RewardPeer(ctx, p)
 }
+
 func (s *SentinelClientDirect) PenalizePeer(ctx context.Context, p *sentinelproto.Peer, opts ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return s.server.PenalizePeer(ctx, p)
 }
@@ -99,7 +105,7 @@ type SentinelSubscribeGossipC struct {
 func (c *SentinelSubscribeGossipC) Recv() (*sentinelproto.GossipData, error) {
 	m, ok := <-c.ch
 	if !ok || m == nil {
-		return nil, io.EOF
+		return nil, endOf(c.ctx)
 	}
 	return m.r, m.err
 }
@@ -117,13 +123,12 @@ type gossipReply struct {
 }
 
 func (s *SentinelSubscribeGossipS) Send(m *sentinelproto.GossipData) error {
-	s.ch <- &gossipReply{r: m}
-	return nil
+	return sendOrDone(s.ctx, s.ch, &gossipReply{r: m})
 }
 func (s *SentinelSubscribeGossipS) Context() context.Context { return s.ctx }
 func (s *SentinelSubscribeGossipS) Err(err error) {
 	if err == nil {
 		return
 	}
-	s.ch <- &gossipReply{err: err}
+	_ = sendOrDone(s.ctx, s.ch, &gossipReply{err: err})
 }

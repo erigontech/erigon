@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/urfave/cli/v3"
 
@@ -61,8 +63,11 @@ func commands() []*cli.Command {
 		(&RetrieveHistoricalState{}).command(),
 		(&ChainEndpoint{}).command(),
 		(&ArchiveSanitizer{}).command(),
+		(&CompareRoots{}).command(),
 		(&BenchmarkNode{}).command(),
 		(&BlobArchiveStoreCheck{}).command(),
+		(&BlobArchiveStoreFill{}).command(),
+		(&BlobSnapshotsRepair{}).command(),
 		(&DumpBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshotsCount{}).command(),
@@ -202,6 +207,21 @@ func (a *ArchiveSanitizer) command() *cli.Command {
 	}
 }
 
+func (c *CompareRoots) command() *cli.Command {
+	return &cli.Command{
+		Name:  "compare-roots",
+		Usage: "compare Beacon API state roots and request times for the same slots",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "ref", Usage: "reference Beacon API URL", Required: true, Destination: &c.Ref},
+			&cli.StringFlag{Name: "target", Usage: "target Beacon API URL", Required: true, Destination: &c.Target},
+			&cli.Uint64Flag{Name: "from", Usage: "first slot (inclusive)", Required: true, Destination: &c.From},
+			&cli.Uint64Flag{Name: "to", Usage: "end slot (exclusive)", Required: true, Destination: &c.To},
+			&cli.StringFlag{Name: "out-csv", Usage: "output CSV file", Required: true, Destination: &c.OutCSV},
+		},
+		Action: func(ctx context.Context, _ *cli.Command) error { return c.Run(ctx) },
+	}
+}
+
 func (b *BenchmarkNode) command() *cli.Command {
 	baseURL := &cli.StringFlag{Name: "base-url", Usage: "base url", Value: "http://localhost:5555"}
 	endpoint := &cli.StringFlag{Name: "endpoint", Usage: "endpoint", Value: "/eth/v1/beacon/states/{slot}/validators"}
@@ -230,6 +250,7 @@ func (b *BenchmarkNode) command() *cli.Command {
 
 var (
 	blobStoreCheckFromSlotFlag = &cli.Uint64Flag{Name: "from-slot", Usage: "from slot"}
+	blobStoreCheckMinSlotFlag  = &cli.Uint64Flag{Name: "min-slot", Usage: "lowest slot to check (inclusive, defaults to the Deneb slot)"}
 	blobStoreCheckRemoveFlag   = &cli.BoolFlag{
 		Name:  "remove-mismatched",
 		Usage: "delete the stored sidecars and index entry of every mismatched slot instead of only reporting it",
@@ -242,15 +263,79 @@ func (b *BlobArchiveStoreCheck) fromCmd(cmd *cli.Command) error {
 		return err
 	}
 	b.FromSlot = cmd.Uint64(blobStoreCheckFromSlotFlag.Name)
+	b.MinSlot = cmd.Uint64(blobStoreCheckMinSlotFlag.Name)
 	b.RemoveMismatched = cmd.Bool(blobStoreCheckRemoveFlag.Name)
 	return nil
+}
+
+var (
+	blobStoreFillEndpointFlag = &cli.StringSliceFlag{Name: "endpoint", Usage: "beacon API URL to fetch blob sidecars from; repeat it to fall back to further endpoints"}
+	blobStoreFillFromSlotFlag = &cli.Uint64Flag{Name: "from-slot", Usage: "first slot to fill", Required: true}
+	blobStoreFillToSlotFlag   = &cli.Uint64Flag{Name: "to-slot", Usage: "last slot to fill", Required: true}
+	blobStoreFillDryRunFlag   = &cli.BoolFlag{Name: "dry-run", Usage: "only report the slots whose sidecars are missing or invalid; with --endpoint, also find the first slot each endpoint serves, a few requests"}
+)
+
+func (b *BlobArchiveStoreFill) fromCmd(cmd *cli.Command) error {
+	b.chainCfg.fromCmd(cmd)
+	if err := b.outputFolder.fromCmd(cmd); err != nil {
+		return err
+	}
+	b.Endpoints = cmd.StringSlice(blobStoreFillEndpointFlag.Name)
+	b.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
+	b.ToSlot = cmd.Uint64(blobStoreFillToSlotFlag.Name)
+	b.DryRun = cmd.Bool(blobStoreFillDryRunFlag.Name)
+	return nil
+}
+
+func (b *BlobArchiveStoreFill) command() *cli.Command {
+	return &cli.Command{
+		Name:  "blob-archive-store-fill",
+		Usage: "refill missing or invalid blob sidecars of a slot range from beacon API endpoints; stop the node first, erigon or standalone caplin",
+		Flags: []cli.Flag{
+			&cliutils.ChainFlag, &cliutils.DataDirFlag,
+			blobStoreFillEndpointFlag, blobStoreFillFromSlotFlag, blobStoreFillToSlotFlag, blobStoreFillDryRunFlag,
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if err := b.fromCmd(cmd); err != nil {
+				return err
+			}
+			return b.Run(ctx)
+		},
+	}
+}
+
+func (r *BlobSnapshotsRepair) command() *cli.Command {
+	endpoint := &cli.StringSliceFlag{Name: blobStoreFillEndpointFlag.Name, Usage: blobStoreFillEndpointFlag.Usage, Required: true}
+	to := &cli.Uint64Flag{Name: blobStoreFillToSlotFlag.Name, Usage: "first slot after the last segment to repair", Required: true}
+	return &cli.Command{
+		Name:  "blob-snapshots-repair",
+		Usage: "on a stopped node, rebuild whole frozen blob segments from beacon API endpoints and rewrite their pinned entries in preverified.toml. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in <datadir>/blob-repair/, or in snapshots/blob-repair/ when snapshots/ is on another filesystem than the datadir.",
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, endpoint, blobStoreFillFromSlotFlag, to},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			r.chainCfg.fromCmd(cmd)
+			if err := r.outputFolder.fromCmd(cmd); err != nil {
+				return err
+			}
+			r.Endpoints = cmd.StringSlice(endpoint.Name)
+			r.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
+			r.ToSlot = cmd.Uint64(to.Name)
+			signal.Ignore(syscall.SIGPIPE)
+			signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+			if !signal.Ignored(syscall.SIGHUP) {
+				signals = append(signals, syscall.SIGHUP)
+			}
+			ctx, stop := signal.NotifyContext(ctx, signals...)
+			defer stop()
+			return r.Run(ctx)
+		},
+	}
 }
 
 func (b *BlobArchiveStoreCheck) command() *cli.Command {
 	return &cli.Command{
 		Name:  "blob-archive-store-check",
 		Usage: "blob archive store check",
-		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, blobStoreCheckFromSlotFlag, blobStoreCheckRemoveFlag},
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, blobStoreCheckFromSlotFlag, blobStoreCheckMinSlotFlag, blobStoreCheckRemoveFlag},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			if err := b.fromCmd(cmd); err != nil {
 				return err
@@ -261,16 +346,20 @@ func (b *BlobArchiveStoreCheck) command() *cli.Command {
 }
 
 func (c *DumpBlobsSnapshots) command() *cli.Command {
+	from := &cli.Uint64Flag{Name: "from", Usage: "slot to start dumping from, a segment boundary; defaults to the segment holding the Deneb fork"}
+	overwrite := &cli.BoolFlag{Name: "overwrite", Usage: "rewrite current-version segments already on disk; refuse ranges pinned by the preverified lock or covered by other-version segments"}
 	return &cli.Command{
 		Name:  "dump-blobs-snapshots",
-		Usage: "dump blobs snapshots",
-		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, toSlotFlag},
+		Usage: "dump the blob segments missing from disk and from the preverified lock, up to the frozen beacon-block frontier; existing segments are skipped without verification, even if damaged: run 'erigon snapshots integrity --check=CaplinBlobSidecars' to check them, then use --overwrite to repair eligible segments",
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, from, toSlotFlag, overwrite},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			c.chainCfg.fromCmd(cmd)
 			if err := c.outputFolder.fromCmd(cmd); err != nil {
 				return err
 			}
+			c.From = cmd.Uint64(from.Name)
 			c.To = cmd.Uint64(toSlotFlag.Name)
+			c.Overwrite = cmd.Bool(overwrite.Name)
 			return c.Run(ctx)
 		},
 	}

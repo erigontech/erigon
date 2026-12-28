@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -43,6 +45,147 @@ func TestUpgradeAndExpectedWithdrawals(t *testing.T) {
 	w, err := GetExpectedWithdrawals(s, Epoch(s))
 	require.NoError(t, err)
 	assert.Empty(t, w.Withdrawals)
+}
+
+func TestUpgradeToAltairClearsPhase0ValidatorData(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
+
+	hasPhase0Data := false
+	for i := range s.ValidatorLength() {
+		current, err := s.ValidatorMinCurrentInclusionDelayAttestation(i)
+		require.NoError(t, err)
+		previous, err := s.ValidatorMinPreviousInclusionDelayAttestation(i)
+		require.NoError(t, err)
+		hasPhase0Data = hasPhase0Data || current != nil || previous != nil
+	}
+	require.True(t, hasPhase0Data)
+
+	require.NoError(t, s.UpgradeToAltair())
+	requireNoPhase0ValidatorData(t, s)
+}
+
+func TestReinitCachesInitializesValidatorPhase0DataOnlyAtPhase0(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
+	s.ValidatorSet().ClearPhase0Data()
+	s.SetVersion(clparams.AltairVersion)
+
+	require.NoError(t, s.reinitCaches(nil))
+	requireNoPhase0ValidatorData(t, s)
+}
+
+func requireNoPhase0ValidatorData(t *testing.T, s *CachingBeaconState) {
+	t.Helper()
+	for i := range s.ValidatorLength() {
+		current, err := s.ValidatorMinCurrentInclusionDelayAttestation(i)
+		require.NoError(t, err)
+		require.Nil(t, current)
+		previous, err := s.ValidatorMinPreviousInclusionDelayAttestation(i)
+		require.NoError(t, err)
+		require.Nil(t, previous)
+	}
+}
+
+func TestUpgradeToGloasStateRootMatchesDecodedState(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
+	require.NoError(t, s.UpgradeToAltair())
+	require.NoError(t, s.UpgradeToBellatrix())
+	require.NoError(t, s.UpgradeToCapella())
+	require.NoError(t, s.UpgradeToDeneb())
+	require.NoError(t, s.UpgradeToElectra())
+	require.NoError(t, s.UpgradeToFulu())
+	s.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{ValidatorIndex: 1, Amount: 2, WithdrawableEpoch: 3})
+	s.AppendPendingConsolidation(&solid.PendingConsolidation{SourceIndex: 4, TargetIndex: 5})
+	_, err := s.HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpgradeToGloas())
+	actual, err := s.HashSSZ()
+	require.NoError(t, err)
+	encoded, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	fresh := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, fresh.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	expected, err := fresh.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+}
+
+func gloasStateForHezeUpgrade(t *testing.T) *CachingBeaconState {
+	t.Helper()
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
+	require.NoError(t, s.UpgradeToAltair())
+	require.NoError(t, s.UpgradeToBellatrix())
+	require.NoError(t, s.UpgradeToCapella())
+	require.NoError(t, s.UpgradeToDeneb())
+	require.NoError(t, s.UpgradeToElectra())
+	require.NoError(t, s.UpgradeToFulu())
+	require.NoError(t, s.UpgradeToGloas())
+	return s
+}
+
+func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t)
+	s.SetEth1Data(&cltypes.Eth1Data{DepositCount: 5, BlockHash: common.Hash{1}})
+	require.NoError(t, s.AddEth1DataVote(&cltypes.Eth1Data{DepositCount: 6}))
+	s.SetEth1DepositIndex(7)
+	s.SetDepositRequestsStartIndex(7)
+	preBidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	preVersion := s.Fork().CurrentVersion
+	_, err = s.HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Equal(t, clparams.HezeVersion, s.Version())
+	require.Equal(t, common.Bytes4(utils.Uint32ToBytes4(uint32(s.BeaconConfig().HezeForkVersion))), s.Fork().CurrentVersion)
+	require.Equal(t, preVersion, s.Fork().PreviousVersion)
+	require.Equal(t, Epoch(s.BeaconState), s.Fork().Epoch)
+
+	bidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, preBidRoot, bidRoot)
+
+	actual, err := s.HashSSZ()
+	require.NoError(t, err)
+	encoded, err := s.EncodeSSZ(nil)
+	require.NoError(t, err)
+	fresh := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, fresh.DecodeSSZ(encoded, int(clparams.HezeVersion)))
+	expected, err := fresh.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+	require.Equal(t, fresh.Eth1Data(), s.Eth1Data())
+	require.Equal(t, fresh.Eth1DataVotes().Len(), s.Eth1DataVotes().Len())
+	require.Equal(t, fresh.Eth1DepositIndex(), s.Eth1DepositIndex())
+	require.Equal(t, fresh.GetDepositRequestsStartIndex(), s.GetDepositRequestsStartIndex())
+}
+
+func TestUpgradeToHezeStartsWithEmptyPQRegistrations(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t)
+	s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{})
+	preBidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Zero(t, s.GetValidatorPQRegistrations().Len())
+	require.Zero(t, s.GetBuilderPQRegistrations().Len())
+	bidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, preBidRoot, bidRoot)
+}
+
+func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
+	s := gloasStateForHezeUpgrade(t)
+	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())
+	require.NotEqual(t, s.Eth1DepositIndex(), s.GetDepositRequestsStartIndex())
+
+	require.NoError(t, s.UpgradeToHeze())
+	require.Equal(t, clparams.HezeVersion, s.Version())
 }
 
 // TestUpgradeToElectraPropagatesQueueExcessActiveBalanceError pins that a

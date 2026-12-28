@@ -13,11 +13,12 @@ type DomainCfg struct {
 	Compression seg.FileCompression
 	CompressCfg seg.Cfg
 	Accessors   Accessors // list of indexes for given domain
-	ValuesTable string    // bucket to store domain values; key -> inverted_step + values (Dupsort)
+	ValuesTable string    // bucket to store domain values; inverted_step + key -> value
 	LargeValues bool
 
 	// Write shortened key references in commitment branch values; commitment domain only.
 	ReferencesInCommitmentBranches bool
+	CommitmentV3Records            bool
 
 	ExistenceFilter ExistenceFilterMode
 

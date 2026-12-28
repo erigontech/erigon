@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -72,8 +73,7 @@ func SetStatePruneProgress(tx kv.RwTx, table string, slot uint64) error {
 	return tx.Put(kv.StatesPruneProgress, []byte(table), base_encoding.Encode64ToBytes4(slot))
 }
 
-func ReadSlotData(getFn GetValFn, slot uint64, cfg *clparams.BeaconChainConfig) (*SlotData, error) {
-	sd := &SlotData{}
+func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	v, err := getFn(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
 		return nil, err
@@ -81,12 +81,16 @@ func ReadSlotData(getFn GetValFn, slot uint64, cfg *clparams.BeaconChainConfig) 
 	if len(v) == 0 {
 		return nil, nil
 	}
-	buf := bytes.NewBuffer(v)
-
-	err = sd.ReadFrom(buf, cfg)
+	if err := ValidateSlotDataWord(v); err != nil {
+		return nil, err
+	}
+	sd := &SlotData{}
+	err = sd.decode(clparams.StateVersion(v[0]), v[9:])
 	return sd, err
 }
 
+// ReadEpochData reads the epoch row stored at slot; callers pass an epoch-start slot.
+// ProposerLookahead is nil for a pre-upgrade row; see IsPreUpgradeEpochBoundary.
 func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconChainConfig) (*EpochData, error) {
 	ed := &EpochData{
 		BeaconConfig: beaconConfig,
@@ -99,9 +103,12 @@ func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconCha
 	if len(v) == 0 {
 		return nil, nil
 	}
+	if IsPreUpgradeEpochBoundary(beaconConfig, slot) && ValidateEpochDataWord(v, clparams.ElectraVersion, beaconConfig) == nil {
+		ed.Version = clparams.ElectraVersion
+	}
 	buf := bytes.NewBuffer(v)
 
-	err = ed.ReadFrom(buf)
+	err = ed.Deserialize(buf)
 	return ed, err
 }
 
@@ -157,18 +164,25 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 	defer cursor.Close()
 
 	var buf bytes.Buffer
-	for k, v, err := cursor.First(); err == nil && k != nil; k, v, err = cursor.Next() {
+	k, v, err := cursor.First()
+	for ; err == nil && k != nil; k, v, err = cursor.Next() {
+		if len(k) != 4 {
+			return fmt.Errorf("%w at index %d", ErrValidatorTableTruncated, len(out.validatorTable))
+		}
+		if base_encoding.Decode64FromBytes4(k) != uint64(len(out.validatorTable)) {
+			break
+		}
 		staticValidator := &StaticValidator{}
 		buf.Reset()
 		if _, err := buf.Write(v); err != nil {
 			return err
 		}
-		if err := staticValidator.ReadFrom(&buf); err != nil {
+		if err := staticValidator.Deserialize(&buf); err != nil {
 			return err
 		}
 		out.validatorTable = append(out.validatorTable, staticValidator)
 	}
-	if err != nil { //nolint:govet
+	if err != nil {
 		return err
 	}
 	slot, err := GetStateProcessingProgress(tx)
@@ -176,6 +190,7 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 		return err
 	}
 	out.slot = slot
+	out.repairPending = true
 	return err
 }
 
@@ -190,4 +205,16 @@ func ReadActiveIndicies(getFn GetValFn, slot uint64) ([]uint64, error) {
 	}
 	buf := bytes.NewBuffer(v)
 	return base_encoding.ReadRabbits(nil, buf)
+}
+
+func LoadStaticValidatorTable(tx kv.Tx, archiveStates, replayEnabled bool) (*StaticValidatorTable, error) {
+	table := NewStaticValidatorTable()
+	table.archiveStatesDisabled = !archiveStates
+	table.SetReplayEnabled(replayEnabled)
+	if archiveStates {
+		if err := ReadValidatorsTable(tx, table); err != nil {
+			return nil, err
+		}
+	}
+	return table, nil
 }

@@ -39,16 +39,32 @@ import (
 	"github.com/anacrolix/torrent"
 	pp "github.com/anacrolix/torrent/peer_protocol"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snapcfg"
 )
 
-// DefaultPieceSize - Erigon serves many big files, bigger pieces will reduce
-// amount of network announcements, but can't go over 2Mb. TODO: This is definitely not true.
-// see https://wiki.theory.org/BitTorrentSpecification#Metainfo_File_Structure
-const DefaultPieceSize = 2 * 1024 * 1024
+// DefaultPieceSize is the default piece length of metainfo that Erigon creates. Torrent client memory grows
+// with the number of pieces, and snapshot files reach hundreds of GiB.
+const DefaultPieceSize = 16 << 20
+
+const LegacyPieceSize = 2 << 20
+
+// PieceSize is the piece length used for new metainfo. Override it with DOWNLOADER_PIECE_SIZE. A
+// different piece length gives a different infohash for the same file.
+var PieceSize = pieceSizeFromEnv()
+
+// BEP 52 requires a power of two of at least 16 KiB. The upper bound is the largest power of two
+// that libtorrent (which loads pieces under 512 MiB) accepts.
+func pieceSizeFromEnv() int64 {
+	size := int64(dbg.EnvDataSize("DOWNLOADER_PIECE_SIZE", DefaultPieceSize))
+	if size < 16<<10 || size > 256<<20 || size&(size-1) != 0 {
+		panic(fmt.Sprintf("DOWNLOADER_PIECE_SIZE must be a power of two from 16KB to 256MB, got %d bytes", size))
+	}
+	return size
+}
 
 // DefaultNetworkChunkSize - how much data request per 1 network call to peer.
 // BitTorrent client default: 16Kb
@@ -99,7 +115,9 @@ type Cfg struct {
 	// TODO: Can we get rid of this?
 	ChainName string
 
-	ClientConfig   *torrent.ClientConfig
+	ClientConfig *torrent.ClientConfig
+	// WaitPublicIp, if set, blocks until ClientConfig.PublicIp4/6 are final.
+	WaitPublicIp   func()
 	TorrentLogFile io.Closer
 
 	MdbxWriteMap bool
@@ -126,16 +144,16 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// better don't increase because erigon periodically producing "new seedable files" - and adding them to downloader.
 	// it must not impact chain tip sync - so, limit resources to minimum by default.
 	// but when downloader is started as a separated process - rise it to max
-	//torrentConfig.PieceHashersPerTorrent = dbg.EnvInt("DL_HASHERS", min(16, max(2, runtime.NumCPU()-2)))
+	// torrentConfig.PieceHashersPerTorrent = dbg.EnvInt("DL_HASHERS", min(16, max(2, runtime.NumCPU()-2)))
 
-	torrentConfig.MinDialTimeout = 6 * time.Second    //default: 3s
-	torrentConfig.HandshakesTimeout = 8 * time.Second //default: 4s
+	torrentConfig.MinDialTimeout = 6 * time.Second    // default: 3s
+	torrentConfig.HandshakesTimeout = 8 * time.Second // default: 4s
 
 	// This needs to be at least the chunk size of requests we expect to service for peers. This has
 	// been as high as 8 MiB unintentionally, but the piece size for all previous torrents has been
 	// 2 MiB. Therefore, 2 MiB is required to service those nodes. TODO: Reevaluate this in Erigon
 	// 3.2 when there are no 3.0 users.
-	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, DefaultPieceSize)
+	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, LegacyPieceSize)
 
 	// enable dht. TODO: We want DHT.
 	torrentConfig.NoDHT = true
@@ -243,7 +261,8 @@ func New(
 	var torrentLogCloser io.Closer
 	torrentLogFile, err := os.OpenFile(
 		filepath.Join(dirs.DataDir, "logs", "torrent.log"),
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644,
+	)
 	if err == nil {
 		sw := &safeWriter{w: torrentLogFile}
 		torrentLogCloser = sw
@@ -253,7 +272,8 @@ func New(
 				AddSource:   true,
 				Level:       min(erigonToSlogLevel(verbosity), slog.LevelWarn),
 				ReplaceAttr: nil,
-			}))
+			}),
+		)
 	} else {
 		log.Error("error opening torrent log file", "err", err)
 	}
@@ -263,9 +283,9 @@ func New(
 	// Check torrent slogger levels and how they route through to erigon log, and anywhere else.
 	for _, level := range []slog.Level{
 		slog.LevelDebug,
-		//slog.LevelInfo,
-		//slog.LevelWarn,
-		//slog.LevelError,
+		// slog.LevelInfo,
+		// slog.LevelWarn,
+		// slog.LevelError,
 	} {
 		err = torrentConfig.Slogger.Handler().Handle(ctx, slog.NewRecord(time.Now(), level, "test torrent config slogger level", 0))
 		if err != nil {
@@ -279,7 +299,8 @@ func New(
 		// Only for deprecated analog.Logger stuff, if it comes up.
 		"anacrolix", analogLevel.LogString(),
 		// This should be the one applied to more modern logging in anacrolix/torrent.
-		"slog", slogLevel)
+		"slog", slogLevel,
+	)
 
 	cfg := Cfg{
 		Dirs:              dirs,
@@ -332,13 +353,15 @@ func LoadSnapshotsHashes(ctx context.Context, dirs datadir.Dirs, chainName strin
 		if err != nil {
 			return err
 		}
-		snapcfg.SetToml(chainName, haveToml, true)
+		if err := snapcfg.SetToml(chainName, haveToml, true); err != nil {
+			return fmt.Errorf("%s: %w", preverifiedPath, err)
+		}
 	} else {
 		// Fetch the snapshot hashes from the web
 		err := snapcfg.LoadRemotePreverified(ctx, chainName, forceChainTomlURL)
 		if err != nil {
 			log.Root().Crit("Snapshot hashes for supported networks was not loaded. Please check your network connection and/or GitHub status here https://www.githubstatus.com/", "chain", chainName, "err", err)
-			return fmt.Errorf("failed to fetch remote snapshot hashes for chain %s", chainName)
+			return fmt.Errorf("failed to fetch remote snapshot hashes for chain %s: %w", chainName, err)
 		}
 	}
 	cfg.Local = initialDownloadComplete
@@ -366,7 +389,7 @@ func getIpv6Enabled() bool {
 			return false
 		}
 		fileContent := strings.TrimSpace(string(file))
-		return fileContent != "0"
+		return fileContent == "0"
 	}
 
 	// TODO hotfix: for platforms other than linux disable ipv6

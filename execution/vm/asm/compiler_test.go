@@ -29,6 +29,14 @@ func TestCompiler(t *testing.T) {
 		input, output string
 	}{
 		{
+			input:  "SELFDESTRUCT\nselfdestruct\n",
+			output: "ffff",
+		},
+		{
+			input:  "STOP\nstop\n",
+			output: "0000",
+		},
+		{
 			input: `
 	GAS
 	label:
@@ -71,5 +79,22 @@ func TestCompiler(t *testing.T) {
 		if output != test.output {
 			t.Errorf("incorrect output\ninput: %sgot:  %s\nwant: %s\n", test.input, output, test.output)
 		}
+	}
+}
+
+func TestCompilerRejectsUnknownOpcode(t *testing.T) {
+	t.Parallel()
+	for _, mnemonic := range []string{"SENDALL", "sendall", "STPO"} {
+		t.Run(mnemonic, func(t *testing.T) {
+			c := NewCompiler(false)
+			c.Feed(Lex([]byte(mnemonic+"\n"), false))
+			output, errs := c.Compile()
+			if len(errs) == 0 {
+				t.Fatalf("expected compilation error for %q, got bytecode %q", mnemonic, output)
+			}
+			if output != "" {
+				t.Errorf("unknown opcode emitted bytecode %q", output)
+			}
+		})
 	}
 }

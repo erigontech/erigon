@@ -20,23 +20,58 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/gointerfaces"
-	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
-	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
+// frameBlobBaseFee is used to format transactions. A stored invalid header can
+// have an unrepresentable blob fee and must still be available for inspection.
+func (api *BaseAPI) frameBlobBaseFee(ctx context.Context, tx kv.Tx, header *types.Header, txns ...types.Transaction) (*uint256.Int, error) {
+	if header.ExcessBlobGas == nil {
+		return nil, nil
+	}
+	for _, txn := range txns {
+		if txn.Type() != types.FrameTxType || txn.GetBlobGas() == 0 {
+			continue
+		}
+		config, err := api.chainConfig(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		fee, err := misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
+		if err != nil {
+			return nil, nil
+		}
+		return &fee, nil
+	}
+	return nil, nil
+}
+
+func (api *BaseAPI) canonicalFrameGasPriceInputs(ctx context.Context, tx kv.TemporalTx, header *types.Header, txn types.Transaction, index int) (blobBaseFee *uint256.Int, gasUsed uint64, err error) {
+	if txn.Type() != types.FrameTxType {
+		return nil, 0, nil
+	}
+	blobBaseFee, err = api.frameBlobBaseFee(ctx, tx, header, txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	gasUsed, err = api.receiptsGenerator.GetReceiptGasUsed(ctx, tx, header, txn, index)
+	return blobBaseFee, gasUsed, err
+}
+
 // GetTransactionByHash implements eth_getTransactionByHash. Returns information about a transaction given the transaction's hash.
-func (api *APIImpl) GetTransactionByHash(ctx context.Context, txnHash common.Hash) (*ethapi.RPCTransaction, error) {
+func (api *APIImpl) GetTransactionByHash(ctx context.Context, txnHash common.Hash) (_ *ethapi.RPCTransaction, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -88,39 +123,28 @@ func (api *APIImpl) GetTransactionByHash(ctx context.Context, txnHash common.Has
 			return nil, nil
 		}
 
-		return ethapi.NewRPCTransaction(txn, blockHash, blockTime, blockNum, uint64(txnIndex), baseFee), nil
-	}
-
-	curHeader := rawdb.ReadCurrentHeader(tx)
-	if curHeader == nil {
-		return nil, nil
-	}
-
-	// No finalized transaction, try to retrieve it from the pool
-	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
-	if err != nil {
-		return nil, err
-	}
-	if len(reply.RlpTxs[0]) > 0 {
-		txn, err := types.DecodeWrappedTransaction(reply.RlpTxs[0])
+		blobFee, gasUsed, err := api.canonicalFrameGasPriceInputs(ctx, tx, header, txn, txnIndex)
 		if err != nil {
 			return nil, err
 		}
-
-		// if no transaction was found in the txpool then we return nil and an error warning that we didn't find the transaction by the hash
-		if txn == nil {
-			return nil, nil
-		}
-
-		return newRPCPendingTransaction(txn, curHeader, chainConfig), nil
+		return ethapi.NewRPCTransaction(txn, blockHash, blockTime, blockNum, uint64(txnIndex), baseFee, blobFee, gasUsed), nil
 	}
 
-	// Transaction unknown, return as such
-	return nil, nil
+	// No finalized transaction, try to retrieve it from the pool
+	raw, err := poolRawTransaction(ctx, api.txPool, txnHash)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	pooled, err := types.DecodeWrappedTransaction(raw)
+	if err != nil {
+		return nil, err
+	}
+	return newRPCPendingTransaction(pooled), nil
 }
 
 // GetRawTransactionByHash returns the bytes of the transaction for the given hash.
-func (api *APIImpl) GetRawTransactionByHash(ctx context.Context, hash common.Hash) (hexutil.Bytes, error) {
+func (api *APIImpl) GetRawTransactionByHash(ctx context.Context, hash common.Hash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -132,52 +156,46 @@ func (api *APIImpl) GetRawTransactionByHash(ctx context.Context, hash common.Has
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, nil
-	}
-
-	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
-	if err != nil {
-		return nil, err
-	}
-
-	txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum)
-	if err != nil {
-		return nil, err
-	}
-	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txnIndex)
-	if err != nil {
-		return nil, err
-	}
-
 	if ok {
-		var buf bytes.Buffer
-		err = txn.MarshalBinary(&buf)
-		return buf.Bytes(), err
+		err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
+		if err != nil {
+			return nil, err
+		}
+
+		txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum)
+		if err != nil {
+			return nil, err
+		}
+		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txnIndex)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			var buf bytes.Buffer
+			err = txn.MarshalBinary(&buf)
+			return buf.Bytes(), err
+		}
 	}
 
 	// No finalized transaction, try to retrieve it from the pool
-	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(hash)}})
-	if err != nil {
-		return nil, err
-	}
-	if len(reply.RlpTxs[0]) > 0 {
-		return reply.RlpTxs[0], nil
-	}
-	return nil, nil
+	return poolRawTransaction(ctx, api.txPool, hash)
 }
 
 // GetTransactionByBlockHashAndIndex implements eth_getTransactionByBlockHashAndIndex. Returns information about a transaction given the block's hash and a transaction index.
-func (api *APIImpl) GetTransactionByBlockHashAndIndex(ctx context.Context, blockHash common.Hash, txIndex hexutil.Uint64) (*ethapi.RPCTransaction, error) {
+func (api *APIImpl) GetTransactionByBlockHashAndIndex(ctx context.Context, blockHash common.Hash, txIndex hexutil.Uint64) (_ *ethapi.RPCTransaction, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader, api.filters)
+	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader)
 	if err != nil {
-		return nil, nil
+		if isUnresolvedBlock(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -186,35 +204,24 @@ func (api *APIImpl) GetTransactionByBlockHashAndIndex(ctx context.Context, block
 	}
 
 	// https://www.quicknode.com/docs/ethereum/eth_getTransactionByBlockHashAndIndex
-	block, err := api.blockByHashWithSenders(ctx, tx, blockHash)
-	if err != nil {
-		return nil, err
-	}
-	if block == nil {
-		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
-	}
-
-	txs := block.Transactions()
-	idx := uint64(txIndex)
-	n := uint64(len(txs))
-	if idx >= n {
-		return nil, nil // not error
-	}
-
-	return ethapi.NewRPCTransaction(txs[txIndex], block.Hash(), block.Time(), block.NumberU64(), idx, block.BaseFee()), nil
+	return api.rpcTxnByIdxInBlock(ctx, tx, blockHash, blockNum, uint64(txIndex))
 }
 
 // GetRawTransactionByBlockHashAndIndex returns the bytes of the transaction for the given block hash and index.
-func (api *APIImpl) GetRawTransactionByBlockHashAndIndex(ctx context.Context, blockHash common.Hash, index hexutil.Uint) (hexutil.Bytes, error) {
+func (api *APIImpl) GetRawTransactionByBlockHashAndIndex(ctx context.Context, blockHash common.Hash, index hexutil.Uint) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader, api.filters)
+	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader)
 	if err != nil {
-		return nil, nil
+		if isUnresolvedBlock(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -222,19 +229,12 @@ func (api *APIImpl) GetRawTransactionByBlockHashAndIndex(ctx context.Context, bl
 		return nil, err
 	}
 
-	block, err := api.blockByHashWithSenders(ctx, tx, blockHash)
-	if err != nil {
-		return nil, err
-	}
-	if block == nil {
-		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
-	}
-
-	return newRPCRawTransactionFromBlockIndex(block, uint64(index))
+	return api.rawTxnByIdxInBlock(ctx, tx, blockHash, blockNum, uint64(index))
 }
 
 // GetTransactionByBlockNumberAndIndex implements eth_getTransactionByBlockNumberAndIndex. Returns information about a transaction given a block number and transaction index.
-func (api *APIImpl) GetTransactionByBlockNumberAndIndex(ctx context.Context, blockNr rpc.BlockNumber, txIndex hexutil.Uint) (*ethapi.RPCTransaction, error) {
+func (api *APIImpl) GetTransactionByBlockNumberAndIndex(ctx context.Context, blockNr rpc.BlockNumber, txIndex hexutil.Uint) (_ *ethapi.RPCTransaction, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -253,11 +253,15 @@ func (api *APIImpl) GetTransactionByBlockNumberAndIndex(ctx context.Context, blo
 		if uint64(txIndex) >= uint64(len(txs)) {
 			return nil, nil
 		}
-		return ethapi.NewRPCTransaction(txs[txIndex], common.Hash{}, b.Time(), 0, uint64(txIndex), b.BaseFee()), nil
+		blobFee, err := api.frameBlobBaseFee(ctx, tx, b.HeaderNoCopy(), txs[txIndex])
+		if err != nil {
+			return nil, err
+		}
+		return ethapi.NewRPCTransaction(txs[txIndex], common.Hash{}, b.Time(), 0, uint64(txIndex), b.BaseFee(), blobFee, 0), nil
 	}
 
 	// https://www.quicknode.com/docs/ethereum/eth_getTransactionByBlockNumberAndIndex
-	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader, api.filters)
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -270,26 +274,12 @@ func (api *APIImpl) GetTransactionByBlockNumberAndIndex(ctx context.Context, blo
 		return nil, err
 	}
 
-	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
-	if err != nil {
-		return nil, err
-	}
-	if block == nil {
-		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
-	}
-
-	txs := block.Transactions()
-	idx := uint64(txIndex)
-	n := uint64(len(txs))
-	if idx >= n {
-		return nil, nil // not error
-	}
-
-	return ethapi.NewRPCTransaction(txs[txIndex], hash, block.Time(), blockNum, idx, block.BaseFee()), nil
+	return api.rpcTxnByIdxInBlock(ctx, tx, hash, blockNum, uint64(txIndex))
 }
 
 // GetRawTransactionByBlockNumberAndIndex returns the bytes of the transaction for the given block number and index.
-func (api *APIImpl) GetRawTransactionByBlockNumberAndIndex(ctx context.Context, blockNr rpc.BlockNumber, index hexutil.Uint) (hexutil.Bytes, error) {
+func (api *APIImpl) GetRawTransactionByBlockNumberAndIndex(ctx context.Context, blockNr rpc.BlockNumber, index hexutil.Uint) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -307,7 +297,7 @@ func (api *APIImpl) GetRawTransactionByBlockNumberAndIndex(ctx context.Context, 
 		return newRPCRawTransactionFromBlockIndex(b, uint64(index))
 	}
 
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader, api.filters)
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -320,16 +310,57 @@ func (api *APIImpl) GetRawTransactionByBlockNumberAndIndex(ctx context.Context, 
 		return nil, err
 	}
 
-	block, err := api.blockByNumberWithSenders(ctx, tx, blockNum)
-	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
-			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
+	return api.rawTxnByIdxInBlock(ctx, tx, hash, blockNum, uint64(index))
+}
+
+// txnByIdxInBlock returns the i-th transaction of a canonical block with its header, from the
+// block cache when the whole block is there, else reading only that transaction. ok is false when
+// the block or that transaction is missing - not an error, see https://github.com/erigontech/erigon/issues/1645
+func (api *APIImpl) txnByIdxInBlock(ctx context.Context, tx kv.Tx, blockHash common.Hash, blockNum, txIdxInBlock uint64) (types.Transaction, *types.Header, bool, error) {
+	if txIdxInBlock > math.MaxInt { // the readers take an int index
+		return nil, nil, false, nil
+	}
+	if api.blocksLRU != nil {
+		if b, ok := api.blocksLRU.Get(blockHash); ok && b != nil {
+			txs := b.Transactions()
+			if txIdxInBlock >= uint64(len(txs)) {
+				return nil, nil, false, nil
+			}
+			return txs[txIdxInBlock], b.HeaderNoCopy(), true, nil
 		}
+	}
+	header, err := api.headerByHashAndNumber(ctx, tx, blockHash, blockNum)
+	if err != nil || header == nil {
+		return nil, nil, false, err
+	}
+	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, int(txIdxInBlock))
+	if err != nil || !ok {
+		return nil, nil, false, err
+	}
+	return txn, header, true, nil
+}
+
+func (api *APIImpl) rpcTxnByIdxInBlock(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, blockNum, txIdxInBlock uint64) (*ethapi.RPCTransaction, error) {
+	txn, header, ok, err := api.txnByIdxInBlock(ctx, tx, blockHash, blockNum, txIdxInBlock)
+	if err != nil || !ok {
 		return nil, err
 	}
-	if block == nil {
-		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
+	blobFee, gasUsed, err := api.canonicalFrameGasPriceInputs(ctx, tx, header, txn, int(txIdxInBlock))
+	if err != nil {
+		return nil, err
 	}
+	return ethapi.NewRPCTransaction(txn, blockHash, header.Time, blockNum, txIdxInBlock, header.BaseFee, blobFee, gasUsed), nil
+}
 
-	return newRPCRawTransactionFromBlockIndex(block, uint64(index))
+// rawTxnByIdxInBlock returns the binary encoding of the i-th transaction of a canonical block.
+func (api *APIImpl) rawTxnByIdxInBlock(ctx context.Context, tx kv.Tx, blockHash common.Hash, blockNum, txIdxInBlock uint64) (hexutil.Bytes, error) {
+	txn, _, ok, err := api.txnByIdxInBlock(ctx, tx, blockHash, blockNum, txIdxInBlock)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := txn.MarshalBinary(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }

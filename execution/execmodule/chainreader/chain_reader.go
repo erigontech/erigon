@@ -34,7 +34,9 @@ import (
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
@@ -52,6 +54,13 @@ func NewChainReaderEth1(cfg *chain.Config, executionModule execmodule.ExecutionM
 		executionModule: executionModule,
 		fcuTimeout:      fcuTimeout,
 	}
+}
+
+func (c ChainReaderWriterEth1) BeginPayload() func() {
+	if module, ok := c.executionModule.(interface{ BeginPayload() func() }); ok {
+		return module.BeginPayload()
+	}
+	return func() {}
 }
 
 func (c ChainReaderWriterEth1) Config() *chain.Config {
@@ -122,12 +131,16 @@ func (c ChainReaderWriterEth1) GetBlockByNumber(ctx context.Context, number uint
 }
 
 func (c ChainReaderWriterEth1) GetHeaderByHash(ctx context.Context, hash common.Hash) *types.Header {
-	h, err := c.executionModule.GetHeader(ctx, &hash, nil)
+	h, err := c.HeaderByHash(ctx, hash)
 	if err != nil {
 		log.Warn("[engine] GetHeaderByHash", "err", err)
 		return nil
 	}
 	return h
+}
+
+func (c ChainReaderWriterEth1) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
+	return c.executionModule.GetHeader(ctx, &hash, nil)
 }
 
 func (c ChainReaderWriterEth1) GetHeaderByNumber(ctx context.Context, number uint64) *types.Header {
@@ -208,16 +221,64 @@ func (c ChainReaderWriterEth1) IsCanonicalHash(ctx context.Context, hash common.
 	return c.executionModule.IsCanonicalHash(ctx, hash)
 }
 
+func (c ChainReaderWriterEth1) IsValidated(hash common.Hash) bool {
+	return c.executionModule.IsValidated(hash)
+}
+
+// IsKnownValid reports whether the block is executed and canonical or is in the fork validator's cache.
+func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Hash) (bool, error) {
+	canonical, err := c.IsCanonicalHash(ctx, hash)
+	if err != nil {
+		return false, err
+	}
+	return canonical || c.IsValidated(hash), nil
+}
+
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	valid, err := c.IsKnownValid(ctx, hash)
+	if err != nil || !valid {
+		return nil, err
+	}
+	return c.LatestValidHash(ctx, hash)
+}
+
+// LatestValidHash encodes a confirmed valid ancestor for the Engine API.
+// It returns nil (Engine API null) for a zero input hash or a missing header. For proof of work,
+// it returns a non-nil pointer to the zero hash. For proof of stake, it returns the ancestor's hash.
+func (c ChainReaderWriterEth1) LatestValidHash(ctx context.Context, ancestor common.Hash) (*common.Hash, error) {
+	if ancestor == (common.Hash{}) {
+		return nil, nil
+	}
+	header, err := c.HeaderByHash(ctx, ancestor)
+	if err != nil || header == nil {
+		return nil, err
+	}
+	if !misc.IsPoSHeader(header) {
+		return new(common.Hash), nil
+	}
+	return &ancestor, nil
+}
+
 func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) {
 	frozen, hasGap, err := c.executionModule.FrozenBlocks(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false
+		}
 		panic(err)
 	}
 	return frozen, hasGap
 }
 
 func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types.Block) error {
-	status, err := c.executionModule.InsertBlocks(ctx, blocks)
+	return checkInsertionResult(c.executionModule.InsertBlocks(ctx, blocks))
+}
+
+func (c ChainReaderWriterEth1) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) error {
+	return checkInsertionResult(c.executionModule.InsertBlockWithCheck(ctx, block, check))
+}
+
+func checkInsertionResult(status execmodule.ExecutionStatus, err error) error {
 	if err != nil {
 		return err
 	}
@@ -227,12 +288,23 @@ func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types
 	return nil
 }
 
+func (c ChainReaderWriterEth1) StartSendersRecovery(ctx context.Context, blockHash common.Hash, header *types.Header, txns types.Transactions) {
+	if len(txns) == 0 {
+		return
+	}
+	c.executionModule.AddSendersRecovery(blockHash, exec.StartSendersRecovery(ctx, c.executionModule.SenderCache(), types.MakeSigner(c.cfg, header.Number.Uint64(), header.Time), txns))
+}
+
 func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Block) error {
 	return c.InsertBlocks(ctx, []*types.Block{block})
 }
 
-func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, hash common.Hash, number uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
-	result, err := c.executionModule.ValidateChain(ctx, hash, number)
+func (c ChainReaderWriterEth1) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	c.executionModule.ScheduleBadBlockPurge(hash, number)
+}
+
+func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ExecutionStatus, *string, common.Hash, error) {
+	result, err := c.executionModule.ValidateChain(ctx, block)
 	if err != nil {
 		return 0, nil, common.Hash{}, err
 	}
@@ -243,19 +315,8 @@ func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, hash common.Ha
 	return result.ValidationStatus, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
-	// Apply timeout via context so the native UpdateForkChoice returns Busy on deadline exceeded.
-	timeout := c.fcuTimeout
-	if len(timeoutOverride) > 0 {
-		timeout = time.Duration(timeoutOverride[0]) * time.Millisecond
-	}
-	callCtx := ctx
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	result, err := c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash)
+func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ExecutionStatus, *string, common.Hash, error) {
+	result, err := c.UpdateForkChoiceResult(ctx, headHash, safeHash, finalizeHash)
 	if err != nil {
 		return 0, nil, common.Hash{}, err
 	}
@@ -264,6 +325,16 @@ func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, s
 		validationError = &result.ValidationError
 	}
 	return result.Status, validationError, result.LatestValidHash, nil
+}
+
+func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, reportRejected ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
+	callCtx := ctx
+	if c.fcuTimeout > 0 {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, c.fcuTimeout)
+		defer cancel()
+	}
+	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash, reportRejected...)
 }
 
 func (c ChainReaderWriterEth1) GetForkChoice(ctx context.Context) (headHash, finalizedHash, safeHash common.Hash, err error) {
@@ -325,58 +396,22 @@ func (c ChainReaderWriterEth1) GetAssembledBlock(ctx context.Context, id uint64)
 
 	br := result.Block
 	block := br.Block
-	header := block.Header()
-
-	// Encode transactions
-	encodedTxs, err := types.MarshalTransactionsBinary(block.Transactions())
+	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 
-	// Build CL Eth1Block
-	extraData := solid.NewExtraData()
-	extraData.SetBytes(header.Extra)
-	blockHash := block.Hash()
-
-	var baseFeeLE common.Hash
-	if header.BaseFee != nil {
-		_, _ = header.BaseFee.MarshalSSZAppend(baseFeeLE[:0])
+	// The beacon block producer supplies the consensus version.
+	eth1Block, err := payload.ToEth1Block(clparams.Phase0Version, &clparams.MainnetBeaconConfig)
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
-
-	eth1Block := &cltypes.Eth1Block{
-		ParentHash:    header.ParentHash,
-		FeeRecipient:  header.Coinbase,
-		StateRoot:     header.Root,
-		ReceiptsRoot:  header.ReceiptHash,
-		LogsBloom:     header.Bloom,
-		BlockNumber:   header.Number.Uint64(),
-		GasLimit:      header.GasLimit,
-		GasUsed:       header.GasUsed,
-		Time:          header.Time,
-		Extra:         extraData,
-		PrevRandao:    header.MixDigest,
-		Transactions:  solid.NewTransactionsSSZFromTransactions(encodedTxs),
-		BlockHash:     blockHash,
-		BaseFeePerGas: baseFeeLE,
+	if eth1Block.Extra == nil {
+		eth1Block.Extra = solid.NewExtraData()
 	}
-	if header.ExcessBlobGas != nil {
-		eth1Block.ExcessBlobGas = *header.ExcessBlobGas
+	if eth1Block.Withdrawals == nil {
+		eth1Block.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
 	}
-	if header.BlobGasUsed != nil {
-		eth1Block.BlobGasUsed = *header.BlobGasUsed
-	}
-
-	// Withdrawals
-	withdrawals := solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
-	for _, w := range block.Withdrawals() {
-		withdrawals.Append(&cltypes.Withdrawal{
-			Amount:    uint64(w.Amount),
-			Address:   w.Address,
-			Index:     uint64(w.Index),
-			Validator: uint64(w.Validator),
-		})
-	}
-	eth1Block.Withdrawals = withdrawals
 
 	// Blob bundle
 	blobsBundle, err := engine_types.BlobsBundleFromTransactions(block.Transactions())

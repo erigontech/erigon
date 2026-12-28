@@ -1,6 +1,7 @@
 package state
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,16 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
+
+func TestBuilderBalanceAfterWithdrawalsSaturatesWithoutOverflow(t *testing.T) {
+	validatorIndex := ConvertBuilderIndexToValidatorIndex(0)
+	withdrawals := []*cltypes.Withdrawal{
+		{Validator: validatorIndex, Amount: math.MaxUint64},
+		{Validator: validatorIndex, Amount: 1},
+	}
+
+	require.Zero(t, getBuilderBalanceAfterWithdrawals(10, 0, withdrawals))
+}
 
 func TestIsValidIndexedAttestationRejectsOversizedGloasIndicesBeforeLookup(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
@@ -37,4 +48,16 @@ func TestValidateIndexedAttestationIndicesSaturatesConfigLimit(t *testing.T) {
 func TestValidateIndexedAttestationIndicesRejectsNilConfig(t *testing.T) {
 	indices := solid.NewRawUint64List(1, []uint64{0})
 	require.Error(t, ValidateIndexedAttestationIndices(nil, clparams.GloasVersion, indices))
+}
+
+func TestGetPendingPartialWithdrawalsRejectsIndexPastInt(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := New(&cfg)
+	s.SetVersion(clparams.ElectraVersion)
+	for _, index := range []uint64{1 << 63, math.MaxUint64} {
+		s.SetPendingPartialWithdrawals(solid.NewPendingWithdrawalList(&cfg))
+		s.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{ValidatorIndex: index, Amount: 1})
+		_, _, _, err := GetPendingPartialWithdrawals(s, 0, nil)
+		require.ErrorContains(t, err, "out of range")
+	}
 }

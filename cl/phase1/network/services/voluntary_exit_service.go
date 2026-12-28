@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -28,8 +29,8 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
@@ -44,7 +45,8 @@ type voluntaryExitService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   seenValidators
+	now                    func() time.Time
 }
 
 // SignedVoluntaryExitForGossip type represents SignedVoluntaryExit with the gossip data where it's coming from.
@@ -62,10 +64,6 @@ func NewVoluntaryExitService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) VoluntaryExitService {
-	seen, err := lru.New[uint64, struct{}]("voluntary_exit_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &voluntaryExitService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -73,7 +71,7 @@ func NewVoluntaryExitService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
+		now:                    ethClock.Now,
 	}
 }
 
@@ -90,7 +88,7 @@ func (s *voluntaryExitService) DecodeGossipMessage(pid peer.ID, data []byte, ver
 		Receiver:            &sentinelproto.Peer{Pid: pid.String()},
 		SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{},
 	}
-	if err := obj.SignedVoluntaryExit.DecodeSSZ(data, int(version)); err != nil {
+	if err := decodeGossipSSZ(obj.SignedVoluntaryExit, data, version); err != nil {
 		return nil, err
 	}
 	return obj, nil
@@ -104,10 +102,19 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	voluntaryExit := msg.SignedVoluntaryExit.VoluntaryExit
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
-	if _, ok := s.seen.Get(voluntaryExit.ValidatorIndex); ok {
+	if !msg.ImmediateVerification && s.seen.contains(voluntaryExit.ValidatorIndex) {
 		return ErrIgnore
 	}
-	if s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+
+	currentEpoch := uint64(0)
+	now := s.now().Add(maximumGossipClockDisparity)
+	if !now.Before(s.ethClock.GetSlotTime(0)) {
+		currentEpoch = s.ethClock.GetEpochAtSlot(s.ethClock.GetSlotByTime(now))
+	}
+	if voluntaryExit.Epoch > currentEpoch {
+		if msg.ImmediateVerification {
+			return errors.New("exits must specify an epoch when they become valid; they are not valid before then")
+		}
 		return ErrIgnore
 	}
 
@@ -122,32 +129,40 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	if err := s.syncedDataManager.ViewHeadState(func(state *state.CachingBeaconState) error {
 		val, err := state.ValidatorForValidatorIndex(int(voluntaryExit.ValidatorIndex))
 		if err != nil {
+			return err
+		}
+		curEpoch := state.Slot() / s.beaconCfg.SlotsPerEpoch
+
+		if val.ExitEpoch() != s.beaconCfg.FarFutureEpoch {
+			if msg.ImmediateVerification {
+				return fmt.Errorf("verify exit has not been initiated. exitEpoch: %d, farFutureEpoch: %d", val.ExitEpoch(), s.beaconCfg.FarFutureEpoch)
+			}
 			return ErrIgnore
 		}
-		curEpoch := s.ethClock.GetCurrentEpoch()
-
 		// Verify the validator is active
 		// assert is_active_validator(validator, get_current_epoch(state))
 		if !val.Active(curEpoch) {
+			if !msg.ImmediateVerification && val.Active(currentEpoch) {
+				return ErrIgnore
+			}
 			return errors.New("validator is not active")
-		}
-
-		// Verify exit has not been initiated
-		// assert validator.exit_epoch == FAR_FUTURE_EPOCH
-		if val.ExitEpoch() != s.beaconCfg.FarFutureEpoch {
-			return fmt.Errorf("verify exit has not been initiated. exitEpoch: %d, farFutureEpoch: %d", val.ExitEpoch(), s.beaconCfg.FarFutureEpoch)
-		}
-
-		// Exits must specify an epoch when they become valid; they are not valid before then
-		// assert get_current_epoch(state) >= voluntary_exit.epoch
-		if curEpoch < voluntaryExit.Epoch {
-			return errors.New("exits must specify an epoch when they become valid; they are not valid before then")
 		}
 
 		// Verify the validator has been active long enough
 		// assert get_current_epoch(state) >= validator.activation_epoch + SHARD_COMMITTEE_PERIOD
-		if curEpoch < val.ActivationEpoch()+s.beaconCfg.ShardCommitteePeriod {
+		eligibleEpoch := val.ActivationEpoch() + s.beaconCfg.ShardCommitteePeriod
+		if curEpoch < eligibleEpoch {
+			if !msg.ImmediateVerification && currentEpoch >= eligibleEpoch {
+				return ErrIgnore
+			}
 			return errors.New("verify the validator has been active long enough")
+		}
+
+		if state.Version() >= clparams.ElectraVersion && eth2.GetPendingBalanceToWithdraw(state, voluntaryExit.ValidatorIndex) != 0 {
+			if msg.ImmediateVerification {
+				return errors.New("validator has pending withdrawals in the queue")
+			}
+			return ErrIgnore
 		}
 
 		// Verify signature
@@ -173,35 +188,37 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	if err != nil {
 		return err
 	}
+	restore := false
 
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedVoluntaryExit.Signature[:]},
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
-		F: func() {
-			s.storeVerifiedExit(msg.SignedVoluntaryExit)
+		Claim: func() error {
+			var err error
+			restore, err = s.seen.claimOrRestore(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
-
+	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
 	if msg.ImmediateVerification {
-		return s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-
-	// push the signatures to verify asynchronously and run final functions after that.
-	s.batchSignatureVerifier.AsyncVerifyVoluntaryExit(aggregateVerificationData)
-
-	// As the logic goes, if we return ErrIgnore there will be no peer banning and further publishing
-	// gossip data into the network by the gossip manager. That's what we want because we will be doing that ourselves
-	// in BatchSignatureVerifier service. After validating signatures, if they are valid we will publish the
-	// gossip ourselves or ban the peer which sent that particular invalid signature.
-	return nil
+	aggregateVerificationData.F = func() { store() }
+	return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 }
 
-func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) {
-	if seen, _ := s.seen.ContainsOrAdd(exit.VoluntaryExit.ValidatorIndex, struct{}{}); seen {
-		return
+func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
+	p := s.operationsPool.VoluntaryExitsPool
+	insert := p.Insert
+	if restore {
+		insert = p.InsertAfterEviction
 	}
-	s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit)
+	if !insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+		return false
+	}
+	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
+	return true
 }

@@ -64,6 +64,9 @@ func MakeApp(name string, action cli.ActionFunc, cliFlags []cli.Flag) *cli.Comma
 		// Must run here, not in Action: urfave/cli/v3 skips a parent command's
 		// Action once it dispatches to a subcommand, but Before runs for every
 		// command in the chain, including the root.
+		if err := utils.CheckCommitmentV3Env(); err != nil {
+			return ctx, err
+		}
 		configFilePath := cmd.String(utils.ConfigFlag.Name)
 		if configFilePath != "" {
 			if err := cli2.SetFlagsFromConfigFile(cmd, configFilePath); err != nil {
@@ -96,7 +99,6 @@ func MakeApp(name string, action cli.ActionFunc, cliFlags []cli.Flag) *cli.Comma
 }
 
 func appFlags(cliFlags []cli.Flag) []cli.Flag {
-
 	flags := make([]cli.Flag, 0, len(cliFlags)+len(debug.Flags)+len(utils.MetricFlags)+len(logging.Flags)+1)
 	flags = append(flags, cliFlags...)
 	flags = append(flags, debug.Flags...) // debug flags are required
@@ -145,7 +147,7 @@ func MigrateFlags(action cli.ActionFunc) cli.ActionFunc {
 func doMigrateFlags(cmd *cli.Command) {
 	// Figure out if there are any aliases of commands. If there are, we want
 	// to ignore them when iterating over the flags.
-	var aliases = make(map[string]bool)
+	aliases := make(map[string]bool)
 	for _, fl := range cmd.Flags {
 		for _, alias := range fl.Names()[1:] {
 			aliases[alias] = true

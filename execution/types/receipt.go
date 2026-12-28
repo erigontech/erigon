@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -37,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/pool"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
@@ -55,18 +55,27 @@ const (
 
 	// ReceiptStatusSuccessful is the status code of a transaction if execution succeeded.
 	ReceiptStatusSuccessful = uint64(1)
+	ReceiptStatusSkipped    = uint64(2)
 )
+
+type FrameReceipt struct {
+	Status  uint64
+	GasUsed mdgas.MdGas
+	Logs    Logs
+}
 
 // Receipt represents the results of a transaction.
 // DESCRIBED: docs/programmers_guide/guide.md#organising-ethereum-state-into-a-merkle-tree
 type Receipt struct {
 	// Consensus fields: These fields are defined by the Yellow Paper
-	Type              uint8  `json:"type,omitempty"`
-	PostState         []byte `json:"root" codec:"1"`
-	Status            uint64 `json:"status" codec:"2"`
-	CumulativeGasUsed uint64 `json:"cumulativeGasUsed" gencodec:"required"`
-	Bloom             Bloom  `json:"logsBloom"         gencodec:"required"`
-	Logs              Logs   `json:"logs"              gencodec:"required"`
+	Type              uint8           `json:"type,omitempty"`
+	PostState         []byte          `json:"root" codec:"1"`
+	Status            uint64          `json:"status" codec:"2"`
+	CumulativeGasUsed uint64          `json:"cumulativeGasUsed" gencodec:"required"`
+	Bloom             Bloom           `json:"logsBloom"         gencodec:"required"`
+	Logs              Logs            `json:"logs"              gencodec:"required"`
+	Payer             *common.Address `json:"payer,omitempty"`
+	FrameReceipts     []FrameReceipt  `json:"frameReceipts,omitempty"`
 
 	// Implementation fields: These fields are added by geth when processing a transaction.
 	// They are stored in the chain database.
@@ -93,6 +102,7 @@ type receiptMarshaling struct {
 	Status            hexutil.Uint64
 	CumulativeGasUsed hexutil.Uint64
 	GasUsed           hexutil.Uint64
+	BlobGasUsed       hexutil.Uint64
 	BlockNumber       *hexutil.U256
 	TransactionIndex  hexutil.Uint
 }
@@ -105,10 +115,31 @@ type receiptRLP struct {
 	Logs              []*Log
 }
 
-// receiptRLP69 is the post-eth/69 consensus encoding of a receipt.
-// ETH69 changed receipt encoding so all receipts (including typed) use the same
-// flat list format: [tx-type, post-state-or-status, cumulative-gas, logs].
-// This removes the type-byte envelope used in ETH68 and drops the bloom filter.
+// encode writes the same bytes as rlp.Encode, without reflection and without buffering the whole receipt.
+func (d *receiptRLP) encode(w io.Writer) error {
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	logs := Logs(d.Logs)
+	logsLen := logs.payloadSize()
+	payloadLen := rlp.StringLen(d.PostStateOrStatus) + rlp.U64Len(d.CumulativeGasUsed) + rlp.StringLen(d.Bloom[:]) + rlp.ListLen(logsLen)
+	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(d.PostStateOrStatus, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(d.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(d.Bloom[:], w, b[:]); err != nil {
+		return err
+	}
+	return logs.encodeRLP(logsLen, w, b[:])
+}
+
+// receiptRLP69 is the eth/69 wire encoding for legacy and standard typed receipts.
+// It includes the type in the list and omits the bloom filter. Frame receipts
+// use a different payload with the payer and per-frame results.
 type receiptRLP69 struct {
 	Type              uint8
 	PostStateOrStatus []byte
@@ -116,44 +147,27 @@ type receiptRLP69 struct {
 	Logs              []*Log
 }
 
-// storedReceiptRLP is the storage encoding of a receipt.
-type storedReceiptRLP struct {
-	Type              uint8
-	PostStateOrStatus []byte
-	CumulativeGasUsed uint64
-	FirstLogIndex     uint32 // Logs have their own incremental Index within block. To allow calc it without re-executing whole block - can store it in Receipt
-
-	Logs []rlpStorageLog
-
-	TransactionIndex uint
-	ContractAddress  common.Address
-	GasUsed          uint64
-}
-
-// NewReceipt creates a barebone transaction receipt, copying the init fields.
-//
-// Deprecated: create receipts using a struct literal instead.
-func NewReceipt(failed bool, cumulativeGasUsed uint64) *Receipt {
-	r := &Receipt{
-		Type:              LegacyTxType,
-		CumulativeGasUsed: cumulativeGasUsed,
+// SetLogs preserves frame boundaries and shares log objects between the combined
+// log list and frame receipts, so metadata updates apply to both.
+// The input must keep the existing per-frame log counts and order.
+func (r *Receipt) SetLogs(logs Logs) {
+	r.Logs = logs
+	for i := range r.FrameReceipts {
+		if n := len(r.FrameReceipts[i].Logs); n > 0 {
+			r.FrameReceipts[i].Logs = logs[:n:n]
+			logs = logs[n:]
+		}
 	}
-	if failed {
-		r.Status = ReceiptStatusFailed
-	} else {
-		r.Status = ReceiptStatusSuccessful
-	}
-	return r
 }
 
 // EncodeRLP implements rlp.Encoder, and flattens the consensus fields of a receipt
 // into an RLP stream. If no post state is present, byzantium fork is assumed.
 func (r *Receipt) EncodeRLP(w io.Writer) error {
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
-		return rlp.Encode(w, data)
+		return data.encode(w)
 	}
-	if !hasStandardReceiptPayload(r.Type) {
+	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return ErrTxTypeNotSupported
 	}
 	buf := pool.GetBuffer()
@@ -164,12 +178,13 @@ func (r *Receipt) EncodeRLP(w io.Writer) error {
 	return rlp.Encode(w, buf.Bytes())
 }
 
-// EncodeRLP69 implements rlp.Encoder for post-eth/69 messages, and flattens the consensus fields of a receipt
-// into an RLP stream. If no post state is present, byzantium fork is assumed.
-// ETH69 uses a uniform list encoding for all receipt types:
-//
-//	receiptₙ = [tx-type, post-state-or-status, cumulative-gas, logs]
+// EncodeRLP69 writes the eth/69 receipt format without a bloom filter.
+// Legacy and standard typed receipts encode [type, post-state-or-status, cumulative-gas, logs].
+// Frame receipts encode [type, cumulative-gas, payer, frame-receipts].
 func (r *Receipt) EncodeRLP69(w io.Writer) error {
+	if r.Type == FrameTxType {
+		return rlp.Encode(w, []any{r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
+	}
 	if r.Type != LegacyTxType && !hasStandardReceiptPayload(r.Type) {
 		return ErrTxTypeNotSupported
 	}
@@ -180,7 +195,10 @@ func (r *Receipt) EncodeRLP69(w io.Writer) error {
 // encodeTyped writes the canonical encoding of a typed receipt to w.
 func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
 	w.WriteByte(r.Type)
-	return rlp.Encode(w, data)
+	if r.Type == FrameTxType {
+		return rlp.Encode(w, &frameReceiptRLP{r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
+	}
+	return data.encode(w)
 }
 
 // MarshalBinary returns the consensus encoding of the receipt.
@@ -188,10 +206,10 @@ func (r *Receipt) MarshalBinary() ([]byte, error) {
 	if r.Type == LegacyTxType {
 		return rlp.EncodeToBytes(r)
 	}
-	if !hasStandardReceiptPayload(r.Type) {
+	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return nil, ErrTxTypeNotSupported
 	}
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	var buf bytes.Buffer
 	err := r.encodeTyped(data, &buf)
 	return buf.Bytes(), err
@@ -201,6 +219,7 @@ func (r *Receipt) MarshalBinary() ([]byte, error) {
 // It supports legacy RLP receipts and EIP-2718 typed receipts.
 func (r *Receipt) UnmarshalBinary(b []byte) error {
 	r.derivedBloom.Store(nil)
+	r.Payer, r.FrameReceipts = nil, nil
 	if len(b) > 0 && b[0] > 0x7f {
 		// It's a legacy receipt decode the RLP
 		var data receiptRLP
@@ -224,6 +243,16 @@ func (r *Receipt) setFromRLP(data receiptRLP) error {
 func (r *Receipt) decodeTyped(b []byte) error {
 	if len(b) <= 1 {
 		return errShortTypedReceipt
+	}
+	if b[0] == FrameTxType {
+		var data frameReceiptRLP
+		if err := rlp.DecodeBytes(b[1:], &data); err != nil {
+			return err
+		}
+		r.Type, r.CumulativeGasUsed, r.Payer, r.FrameReceipts = FrameTxType, data.CumulativeGasUsed, data.Payer, data.Frames
+		r.deriveFrameFields()
+		r.Bloom = CreateBloom(Receipts{r})
+		return nil
 	}
 	if !hasStandardReceiptPayload(b[0]) {
 		return ErrTxTypeNotSupported
@@ -294,6 +323,7 @@ func (r *Receipt) decodePayload(s *rlp.Stream) error {
 // from an RLP stream.
 func (r *Receipt) DecodeRLP(s *rlp.Stream) error {
 	r.derivedBloom.Store(nil)
+	r.Payer, r.FrameReceipts = nil, nil
 	kind, size, err := s.Kind()
 	if err != nil {
 		return err
@@ -318,6 +348,9 @@ func (r *Receipt) DecodeRLP(s *rlp.Stream) error {
 		b := make([]byte, size)
 		if err = s.ReadBytes(b); err != nil {
 			return fmt.Errorf("read typed receipt: %w", err)
+		}
+		if b[0] == FrameTxType {
+			return r.decodeTyped(b)
 		}
 		if !hasStandardReceiptPayload(b[0]) {
 			return ErrTxTypeNotSupported
@@ -359,27 +392,39 @@ func (r *Receipt) statusEncoding() []byte {
 
 // Size returns the approximate memory held by the receipt and its logs.
 func (r *Receipt) Size() int {
-	n := int(unsafe.Sizeof(*r)) + len(r.PostState)
+	n := int(unsafe.Sizeof(*r)) + len(r.PostState) + len(r.FrameReceipts)*int(unsafe.Sizeof(FrameReceipt{}))
+	if r.Payer != nil {
+		n += int(unsafe.Sizeof(*r.Payer))
+	}
+	for _, frame := range r.FrameReceipts {
+		n += len(frame.Logs) * int(unsafe.Sizeof((*Log)(nil)))
+	}
 	if r.BlockNumber != nil {
 		n += int(unsafe.Sizeof(*r.BlockNumber))
 	}
 	for _, l := range r.Logs {
 		n += int(unsafe.Sizeof(l)) + int(unsafe.Sizeof(*l)) + len(l.Topics)*length.Hash + len(l.Data)
 	}
+	// LogsBloom stores the bloom it derives on the heap, also after the receipt enters a byte LRU,
+	// which weighs it only once: count it up front.
+	if len(r.Logs) > 0 && r.Bloom.IsEmpty() {
+		n += BloomByteLength
+	}
 	return n
 }
 
-// LogsBloom returns Bloom, or the bloom derived from the logs and cached when Bloom is unset.
-func (r *Receipt) LogsBloom() Bloom {
+// LogsBloom returns a pointer into the receipt, or to the bloom derived from the logs and
+// cached when Bloom is unset, so a caller that only reads it copies nothing.
+func (r *Receipt) LogsBloom() *Bloom {
 	if !r.Bloom.IsEmpty() || len(r.Logs) == 0 {
-		return r.Bloom
+		return &r.Bloom
 	}
 	if b := r.derivedBloom.Load(); b != nil {
-		return *b
+		return b
 	}
 	b := CreateBloom(Receipts{r})
 	r.derivedBloom.Store(&b)
-	return b
+	return &b
 }
 
 // Copy creates a deep copy of the Receipt.
@@ -387,16 +432,33 @@ func (r *Receipt) Copy() *Receipt {
 	if r == nil {
 		return nil
 	}
+	frames := slices.Clone(r.FrameReceipts)
+	var logs Logs
+	for i := range frames {
+		frames[i].Logs = frames[i].Logs.Copy()
+		logs = append(logs, frames[i].Logs...)
+	}
+	if r.Type != FrameTxType {
+		logs = r.Logs.Copy()
+	}
+	var payer *common.Address
+	if r.Payer != nil {
+		payer = new(common.Address)
+		*payer = *r.Payer
+	}
 	return &Receipt{
 		Type:              r.Type,
 		PostState:         slices.Clone(r.PostState),
 		Status:            r.Status,
 		CumulativeGasUsed: r.CumulativeGasUsed,
 		Bloom:             r.Bloom,
-		Logs:              r.Logs.Copy(),
+		Logs:              logs,
+		Payer:             payer,
+		FrameReceipts:     frames,
 		TxHash:            r.TxHash,
 		ContractAddress:   r.ContractAddress,
 		GasUsed:           r.GasUsed,
+		BlobGasUsed:       r.BlobGasUsed,
 		BlockHash:         r.BlockHash,
 		BlockNumber:       new(uint256.Int).Set(r.BlockNumber),
 		TransactionIndex:  r.TransactionIndex,
@@ -408,12 +470,15 @@ func (r *Receipt) Copy() *Receipt {
 type ReceiptsForStorage []*ReceiptForStorage
 
 // ReceiptForStorage is a wrapper around a Receipt with RLP serialization
-// that omits the Bloom field and deserialization that re-computes it.
+// that omits the Bloom field.
 type ReceiptForStorage Receipt
 
 // EncodeRLP implements rlp.Encoder, and flattens all content fields of a receipt
 // into an RLP stream.
 func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
+	if r.Type == FrameTxType {
+		return r.encodeFrameStorage(w)
+	}
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
 	}
@@ -421,51 +486,107 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 		r.FirstLogIndexWithinBlock = uint32(r.Logs[0].Index)
 	}
 
-	s := storedReceiptScratchPool.Get().(*storedReceiptScratch)
-	defer s.release()
-
-	s.logs = slices.Grow(s.logs[:0], len(r.Logs))
-	for _, l := range r.Logs {
-		s.logs = append(s.logs, rlpStorageLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	status := (*Receipt)(r).statusEncoding()
+	logsLen := r.Logs.payloadSize()
+	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
+		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
+		rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
+	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
+		return err
 	}
-	s.rec = storedReceiptRLP{
-		Type:              r.Type,
-		PostStateOrStatus: (*Receipt)(r).statusEncoding(),
-		CumulativeGasUsed: r.CumulativeGasUsed,
-		FirstLogIndex:     r.FirstLogIndexWithinBlock,
-
-		Logs:             s.logs,
-		GasUsed:          r.GasUsed,
-		ContractAddress:  r.ContractAddress,
-		TransactionIndex: r.TransactionIndex,
+	if err := rlp.EncodeU64(uint64(r.Type), w, b[:]); err != nil {
+		return err
 	}
-	return rlp.Encode(w, &s.rec)
+	if err := rlp.EncodeString(status, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
+		return err
+	}
+	if err := r.Logs.encodeRLP(logsLen, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(r.ContractAddress[:], w, b[:]); err != nil {
+		return err
+	}
+	return rlp.EncodeU64(r.GasUsed, w, b[:])
 }
 
-// storedReceiptScratch keeps the reflection encoder's input off the heap: the
-// encoder needs an addressable struct and a log slice, and a receipt is encoded
-// once per transaction executed.
-type storedReceiptScratch struct {
-	rec  storedReceiptRLP
-	logs []rlpStorageLog
+func (r *ReceiptForStorage) encodeFrameStorage(w io.Writer) error {
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	var payer []byte
+	if r.Payer != nil {
+		payer = r.Payer[:]
+	}
+	framesLen := 0
+	for i := range r.FrameReceipts {
+		framesLen += rlp.ListLen(r.FrameReceipts[i].payloadSize())
+	}
+	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.U64Len(r.CumulativeGasUsed) + rlp.StringLen(payer) + rlp.ListLen(framesLen) +
+		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.U64Len(uint64(r.TransactionIndex)) + rlp.U64Len(r.GasUsed)
+	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.Type), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(payer, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeListPrefix(framesLen, w, b[:]); err != nil {
+		return err
+	}
+	for i := range r.FrameReceipts {
+		if err := r.FrameReceipts[i].encodeRLP(w, b[:]); err != nil {
+			return err
+		}
+	}
+	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
+		return err
+	}
+	return rlp.EncodeU64(r.GasUsed, w, b[:])
 }
 
-var storedReceiptScratchPool = sync.Pool{New: func() any { return new(storedReceiptScratch) }}
+func (r *FrameReceipt) gasPayloadSize() int {
+	return rlp.U64Len(r.GasUsed.Execution) + rlp.U64Len(r.GasUsed.State)
+}
 
-// maxPooledLogs bounds what one pooled scratch keeps alive; a receipt with an
-// outlier log count is not worth pinning its backing array in the pool.
-const maxPooledLogs = 1024
+func (r *FrameReceipt) payloadSize() int {
+	return rlp.U64Len(r.Status) + rlp.ListLen(r.gasPayloadSize()) + rlp.ListLen(r.Logs.payloadSize())
+}
 
-// release drops the borrowed topic and data slices so a pooled scratch never
-// keeps a receipt's logs alive.
-func (s *storedReceiptScratch) release() {
-	if cap(s.logs) > maxPooledLogs {
-		s.logs = nil
-	} else {
-		clear(s.logs)
+func (r *FrameReceipt) encodeRLP(w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(r.payloadSize(), w, b); err != nil {
+		return err
 	}
-	s.rec = storedReceiptRLP{}
-	storedReceiptScratchPool.Put(s)
+	if err := rlp.EncodeU64(r.Status, w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeListPrefix(r.gasPayloadSize(), w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.GasUsed.Execution, w, b); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.GasUsed.State, w, b); err != nil {
+		return err
+	}
+	return r.Logs.encodeRLP(r.Logs.payloadSize(), w, b)
 }
 
 func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
@@ -476,11 +597,21 @@ func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
 	if l == 0 {
 		return Logs{}, s.ListEnd()
 	}
-	const typicalLogSize = 128 // estimate only, append grows past it
-	preAlloc := int(min(maxDecodePreAlloc, l/typicalLogSize+1))
-	logs := make(Logs, 0, preAlloc)
+	// One arena backs every Log, so a log costs no allocation of its own.
+	// CountItems is exact for a well-formed list but counts items, not logs, so
+	// minStoredLogSize bounds what a crafted payload can size.
+	const minStoredLogSize = 24 // list header, 21-byte address, empty topics, empty data
+	var arena []Log
+	if raw := s.Peek(); uint64(len(raw)) >= l {
+		arena = make([]Log, min(rlp.CountItems(raw[:l]), int(l/minStoredLogSize)))
+	}
+	logs := make(Logs, 0, len(arena))
 	for s.MoreDataInList() {
-		log := &Log{}
+		if len(arena) == 0 {
+			arena = make([]Log, 1)
+		}
+		log := &arena[0]
+		arena = arena[1:]
 		if err := (*LogForStorage)(log).DecodeRLP(s); err != nil {
 			return nil, err
 		}
@@ -499,6 +630,9 @@ func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
 	}
 	if r.Type, err = s.Uint8(); err != nil {
 		return fmt.Errorf("read Type: %w", err)
+	}
+	if r.Type == FrameTxType {
+		return r.decodeFrameStorage(s)
 	}
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
@@ -571,14 +705,14 @@ func (rs Receipts) Copy() Receipts {
 // EncodeIndex encodes the i'th receipt to w.
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
-		if err := rlp.Encode(w, data); err != nil {
+		if err := data.encode(w); err != nil {
 			panic(err)
 		}
 		return
 	}
-	if !hasStandardReceiptPayload(r.Type) {
+	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		// Write nothing, as before. This runs under DeriveSha on the block
 		// path, so a type with no encoding here has to surface as a receipts
 		// root mismatch that rejects the block, not as a panic a peer can
@@ -603,7 +737,7 @@ func (rs Receipts) AssertLogIndex(blockNum uint64) {
 		}
 		logIndex += len(r.Logs)
 
-		//no duplicates
+		// no duplicates
 		if len(r.Logs) <= 1 {
 			continue
 		}
@@ -657,7 +791,7 @@ func (r *Receipt) DeriveFieldsV3ForSingleReceipt(txnIdx int, blockHash common.Ha
 	r.TransactionIndex = uint(txnIdx)
 
 	// The contract address can be derived from the transaction itself
-	if txn.GetTo() == nil {
+	if txn.IsContractDeploy() {
 		// If one wants to deploy a contract, one needs to send a transaction that does not have `To` field
 		// and then the address of the contract one is creating this way will depend on the `tx.From`
 		// and the nonce of the creating account (which is `tx.From`).

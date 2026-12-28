@@ -9,6 +9,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
@@ -34,7 +35,7 @@ func BenchmarkSLOADCold(b *testing.B) {
 			b.ReportAllocs()
 			// Gas: 2100 per cold SLOAD + overhead
 			vmenv := benchConfig(b, uint64(n)*2200+100_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callComplete(b, vmenv, addrContract, nil)
@@ -62,7 +63,7 @@ func BenchmarkSLOADWarm(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callOOG(b, vmenv, addrContract)
@@ -70,6 +71,41 @@ func BenchmarkSLOADWarm(b *testing.B) {
 				callOOG(b, vmenv, addrContract)
 			}
 		})
+	}
+}
+
+// BenchmarkSLOADCommitted reads storage from the DB as a noMaterialize eth_call
+// does: every iteration is a fresh tx that reads each slot once from the state
+// reader and then repeatedly from the in-tx caches.
+func BenchmarkSLOADCommitted(b *testing.B) {
+	const n, rounds = 50, 8
+	p := program.New()
+	slots := make(map[uint256.Int]uint256.Int, n)
+	for i := range n {
+		slots[*uint256.NewInt(uint64(i))] = *uint256.NewInt(0xDEAD)
+	}
+	for range rounds {
+		for i := range n {
+			p.Push(i).Op(vm.SLOAD, vm.POP)
+		}
+	}
+	code := p.Op(vm.STOP).Bytes()
+
+	b.ReportAllocs()
+	vmenv := newCommittedBenchEnv(b, 10_000_000, func(statedb *state.TransactionState) {
+		deployContract(b, statedb, addrContract, code)
+		setStorage(b, statedb, addrContract, slots)
+	})
+	statedb := vmenv.TransactionState()
+	v, err := statedb.GetState(addrContract, accounts.InternKey(uint256.NewInt(1).Bytes32()))
+	require.NoError(b, err)
+	require.EqualValues(b, 0xDEAD, v.Uint64(), "storage must come from the DB")
+	for b.Loop() {
+		statedb.Reset()
+		statedb.SetNoConflictDetection()
+		if _, _, err := prepareAndCall(vmenv, addrContract, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -89,7 +125,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*22_100+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		callComplete(b, vmenv, addrContract, nil)
 		for b.Loop() {
@@ -111,7 +147,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*5200+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callComplete(b, vmenv, addrContract, nil)
@@ -134,7 +170,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*5200+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callComplete(b, vmenv, addrContract, nil)
@@ -160,7 +196,7 @@ func BenchmarkTransientStorage(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			callOOG(b, vmenv, addrContract)
 			for b.Loop() {
@@ -187,7 +223,7 @@ func BenchmarkStorageDiversity(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, uint64(n)*2200+100_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callComplete(b, vmenv, addrContract, nil)
@@ -200,7 +236,7 @@ func BenchmarkStorageDiversity(b *testing.B) {
 
 // BenchmarkAddressDiversity measures repeated BALANCE over n distinct warm
 // accounts, the way an airdrop or batch contract walks a holder list. The sweep
-// assumes the EVM interns addresses through a 256-entry direct-mapped table and
+// assumes TransactionState interns addresses through a 256-entry direct-mapped table and
 // covers the miss side the call benchmarks never reach — they touch a handful of
 // addresses and hit every time.
 //
@@ -209,7 +245,7 @@ func BenchmarkStorageDiversity(b *testing.B) {
 // 256 and miss 64% of the time, 1024 miss 98%. The sweep is therefore one hitting
 // tier and two thrashing ones, not a fits/fills/overflows progression.
 func BenchmarkAddressDiversity(b *testing.B) {
-	require.Equal(b, 256, vm.AddressCacheSize,
+	require.Equal(b, 256, state.AddressCacheSize,
 		"the tiers below are one hitting and two thrashing only against this bucket count")
 
 	for _, n := range []int{16, 256, 1024} {
@@ -224,7 +260,7 @@ func BenchmarkAddressDiversity(b *testing.B) {
 		b.Run(fmt.Sprintf("%daccounts", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			for i, a := range addrs {
 				addr := accounts.InternAddress(a)

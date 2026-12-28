@@ -25,6 +25,11 @@ import (
 )
 
 func (b *BeaconState) CopyInto(dst *BeaconState) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	dst.version = b.version
+	dst.targetBalances = b.targetBalances
 	dst.genesisTime = b.genesisTime
 	dst.genesisValidatorsRoot = b.genesisValidatorsRoot
 	dst.slot = b.slot
@@ -61,12 +66,15 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	dst.previousJustifiedCheckpoint = b.previousJustifiedCheckpoint
 	dst.justificationBits = b.justificationBits.Copy()
 	if b.version == clparams.Phase0Version {
+		setUint64ListProgressiveHashing(dst.inactivityScores, false)
 		dst.init()
 		return nil
 	}
-	dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
-	dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
 	b.inactivityScores.CopyTo(dst.inactivityScores)
+	if b.version.HasSyncCommittee() {
+		dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
+		dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
+	}
 
 	if b.version >= clparams.BellatrixVersion {
 		if b.version >= clparams.GloasVersion {
@@ -107,9 +115,17 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 		dst.builderPendingWithdrawals = b.builderPendingWithdrawals.ShallowCopy()
 		dst.latestBlockHash = b.latestBlockHash
 		dst.payloadExpectedWithdrawals = b.payloadExpectedWithdrawals.ShallowCopy()
-		b.ptcWindow.CopyTo(dst.ptcWindow)
+		for i := 0; i < b.ptcWindow.Length(); i++ {
+			ptc := dst.ptcWindow.Get(i)
+			b.ptcWindow.Get(i).CopyTo(ptc)
+			dst.ptcWindow.Set(i, ptc)
+		}
 	}
-	dst.version = b.version
+
+	if b.version.IsHezeLineage() {
+		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
+		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()
+	}
 	// Now sync internals: copy the cached leaf hashes but mark every leaf
 	// dirty so the destination will recompute them on the next HashSSZ().
 	// This avoids propagating stale cache entries when the source state is

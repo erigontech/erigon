@@ -36,10 +36,12 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 
+	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/testutil"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	_ "github.com/erigontech/erigon/execution/tracing/tracers/js"
@@ -48,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 type callContext struct {
@@ -131,76 +134,24 @@ func testCallTracer(tracerName string, dirPath string, t *testing.T) {
 		t.Run(camel(strings.TrimSuffix(file.Name(), ".json")), func(t *testing.T) {
 			t.Parallel()
 
-			var (
-				test = new(callTracerTest)
-			)
+			test := new(callTracerTest)
 			// Call tracer test found, read if from disk
 			if blob, err := os.ReadFile(filepath.Join("testdata", dirPath, file.Name())); err != nil {
 				t.Fatalf("failed to read testcase: %v", err)
 			} else if err := json.Unmarshal(blob, test); err != nil {
 				t.Fatalf("failed to parse testcase: %v", err)
 			}
-			tx, err := types.UnmarshalTransactionFromBinary(common.FromHex(test.Input), false /* blobTxnsAreWrappedWithBlobs */)
-			if err != nil {
-				t.Fatalf("failed to parse testcase input: %v", err)
-			}
-			// Configure a blockchain with the given prestate
-			signer := types.MakeSigner(test.Genesis.Config, uint64(test.Context.Number), uint64(test.Context.Time))
-			context := evmtypes.BlockContext{
-				CanTransfer: protocol.CanTransfer,
-				Transfer:    misc.Transfer,
-				Coinbase:    accounts.InternAddress(test.Context.Miner),
-				BlockNumber: uint64(test.Context.Number),
-				Time:        uint64(test.Context.Time),
-				GasLimit:    uint64(test.Context.GasLimit),
-			}
-			if test.Context.Difficulty != nil {
-				context.Difficulty = *test.Context.Difficulty
-			}
-			if test.Context.BaseFee != nil {
-				baseFee := test.Context.BaseFee
-				context.BaseFee = *baseFee
-			}
-			rules := context.Rules(test.Genesis.Config)
-
-			m := execmoduletester.New(t)
-			dbTx, err := m.DB.BeginTemporalRw(m.Ctx)
-			require.NoError(t, err)
-			defer dbTx.Rollback()
-			statedb, err := testutil.MakePreState(rules, m.DB, dbTx, test.Genesis.Alloc, uint64(test.Context.Number))
-			require.NoError(t, err)
-			tracer, err := tracers.New(tracerName, new(tracers.Context), test.TracerConfig)
-			if err != nil {
-				t.Fatalf("failed to create call tracer: %v", err)
-			}
-			statedb.SetHooks(tracer.Hooks)
-			msg, err := tx.AsMessage(*signer, test.Context.BaseFee, rules)
-			if err != nil {
-				t.Fatalf("failed to prepare transaction for tracing: %v", err)
-			}
-			txContext := protocol.NewEVMTxContext(msg)
-			evm := vm.NewEVM(context, txContext, statedb, test.Genesis.Config, vm.Config{Tracer: tracer.Hooks})
-			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
-			vmRet, err := protocol.ApplyMessage(evm, msg, new(protocol.GasPool).AddGas(tx.GetGasLimit()).AddBlobGas(tx.GetBlobGas()), true /* refunds */, false /* gasBailout */, nil /* engine */)
-			if err != nil {
-				t.Fatalf("failed to execute transaction: %v", err)
-			}
-			tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, err)
-			// Retrieve the trace result and compare against the expected.
-			res, err := tracer.GetResult()
-			if err != nil {
-				t.Fatalf("failed to retrieve trace result: %v", err)
-			}
+			tracer, res, vmRet := traceFixtureTx(t, tracerName, test.Genesis, test.Context, test.Input, test.TracerConfig)
 			// The legacy javascript calltracer marshals json in js, which
 			// is not deterministic (as opposed to the golang json encoder).
 			if isLegacy {
 				// This is a tweak to make it deterministic. Can be removed when
 				// we remove the legacy tracer.
 				var x callTrace
-				err = json.Unmarshal(res, &x)
+				require.NoError(t, json.Unmarshal(res, &x))
+				normalized, err := json.Marshal(x)
 				require.NoError(t, err)
-				res, err = json.Marshal(x)
-				require.NoError(t, err)
+				res = normalized
 			}
 			want, err := json.Marshal(test.Result)
 			if err != nil {
@@ -208,6 +159,11 @@ func testCallTracer(tracerName string, dirPath string, t *testing.T) {
 			}
 			if string(want) != string(res) {
 				t.Fatalf("trace mismatch\n have: %v\n want: %v\n", string(res), string(want))
+			}
+			if tracer.MarshalFastJSONTo != nil {
+				fast, err := jsonstream.Marshal(fastJSON(tracer.MarshalFastJSONTo))
+				require.NoError(t, err)
+				require.Equal(t, string(res), string(fast))
 			}
 			// Sanity check: compare top call's gas used against vm result
 			type simpleResult struct {
@@ -224,11 +180,58 @@ func testCallTracer(tracerName string, dirPath string, t *testing.T) {
 	}
 }
 
+// traceFixtureTx executes the fixture transaction on top of the genesis prestate and returns the tracer with its result.
+func traceFixtureTx(t *testing.T, tracerName string, genesis *types.Genesis, callCtx *callContext, input string, tracerConfig json.RawMessage) (*tracers.Tracer, json.RawMessage, *evmtypes.ExecutionResult) {
+	t.Helper()
+	tx, err := types.UnmarshalTransactionFromBinary(common.FromHex(input), false /* blobTxnsAreWrappedWithBlobs */)
+	require.NoError(t, err)
+	signer := types.MakeSigner(genesis.Config, uint64(callCtx.Number), uint64(callCtx.Time))
+	context := evmtypes.BlockContext{
+		CanTransfer: protocol.CanTransfer,
+		Transfer:    misc.Transfer,
+		Coinbase:    accounts.InternAddress(callCtx.Miner),
+		BlockNumber: uint64(callCtx.Number),
+		Time:        uint64(callCtx.Time),
+		GasLimit:    uint64(callCtx.GasLimit),
+	}
+	if callCtx.Difficulty != nil {
+		context.Difficulty = *callCtx.Difficulty
+	}
+	if callCtx.BaseFee != nil {
+		context.BaseFee = *callCtx.BaseFee
+	}
+	rules := context.Rules(genesis.Config)
+
+	m := execmoduletester.New(t)
+	dbTx, err := m.DB.BeginTemporalRw(m.Ctx)
+	require.NoError(t, err)
+	defer dbTx.Rollback()
+	statedb, err := testutil.MakePreState(rules, m.DB, dbTx, genesis.Alloc, uint64(callCtx.Number))
+	require.NoError(t, err)
+	tracer, err := tracers.New(tracerName, new(tracers.Context), tracerConfig)
+	require.NoError(t, err)
+	statedb.SetHooks(tracer.Hooks)
+	msg, err := tx.AsMessage(*signer, callCtx.BaseFee, rules)
+	require.NoError(t, err)
+	evm := vm.NewEVM(context, protocol.NewEVMTxContext(msg), statedb, genesis.Config, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
+	vmRet, err := protocol.ApplyMessage(evm, msg, new(protocol.GasPool).AddGas(tx.GetGasLimit()).AddBlobGas(tx.GetBlobGas()), true /* refunds */, false /* gasBailout */, nil /* engine */)
+	require.NoError(t, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, err)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	return tracer, res, vmRet
+}
+
 // evmLog0 is a 5-byte EVM snippet that emits a zero-topic, zero-data LOG0.
 var evmLog0 = []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
 
 // evmRevert is a 5-byte EVM snippet that REVERTs with no return data.
 var evmRevert = []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT)}
+
+type fastJSON func(*jsonstream.Stream) error
+
+func (f fastJSON) MarshalFastJSONTo(s *jsonstream.Stream) error { return f(s) }
 
 // evmCallTo returns a 34-byte EVM snippet that CALLs a 20-byte address whose last byte is addr.
 // The return value is discarded (POP).
@@ -325,7 +328,7 @@ func TestCallTracerWithLogPositionAfterRevert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to execute transaction: %v", err)
 	}
-	tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, err)
 
 	res, err := tracer.GetResult()
 	if err != nil {
@@ -419,7 +422,7 @@ func TestCallTracerWithLogPositionMixedSubcalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to execute transaction: %v", err)
 	}
-	tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, err)
 
 	res, err := tracer.GetResult()
 	if err != nil {
@@ -527,7 +530,7 @@ func TestCallTracerWithLogPositionInCreate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to execute transaction: %v", err)
 	}
-	tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, err)
 
 	res, err := tracer.GetResult()
 	if err != nil {
@@ -550,7 +553,7 @@ func TestCallTracerWithLogPositionInCreate(t *testing.T) {
 // txn to A, A calls B with zero value. B does not already exist.
 // Expected: that enter/exit is invoked and the inner call is shown in the result
 func TestZeroValueToNotExitCall(t *testing.T) {
-	var to = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+	to := common.HexToAddress("0x00000000000000000000000000000000deadbeef")
 	privkey, err := crypto.HexToECDSA("0000000000000000deadbeef00000000000000000000000000000000deadbeef")
 	if err != nil {
 		t.Fatalf("err %v", err)
@@ -580,12 +583,12 @@ func TestZeroValueToNotExitCall(t *testing.T) {
 		Difficulty:  *uint256.NewInt(0x30000),
 		GasLimit:    uint64(6000000),
 	}
-	var code = []byte{
+	code := []byte{
 		byte(vm.PUSH1), 0x0, byte(vm.DUP1), byte(vm.DUP1), byte(vm.DUP1), // in and outs zero
 		byte(vm.DUP1), byte(vm.PUSH1), 0xff, byte(vm.GAS), // value=0,address=0xff, gas=GAS
 		byte(vm.CALL),
 	}
-	var alloc = types.GenesisAlloc{
+	alloc := types.GenesisAlloc{
 		to: types.GenesisAccount{
 			Nonce: 1,
 			Code:  code,
@@ -619,7 +622,7 @@ func TestZeroValueToNotExitCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to execute transaction: %v", err)
 	}
-	tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, err)
 	// Retrieve the trace result and compare against the etalon
 	res, err := tracer.GetResult()
 	if err != nil {
@@ -628,5 +631,123 @@ func TestZeroValueToNotExitCall(t *testing.T) {
 	wantStr := `{"from":"0x682a80a6f560eec50d54e63cbeda1c324c5f8d1b","gas":"0xc350","gasUsed":"0x54d8","to":"0x00000000000000000000000000000000deadbeef","input":"0x","calls":[{"from":"0x00000000000000000000000000000000deadbeef","gas":"0x6cbf","gasUsed":"0x0","to":"0x00000000000000000000000000000000000000ff","input":"0x","value":"0x0","type":"CALL"}],"value":"0x0","type":"CALL"}`
 	if string(res) != wantStr {
 		t.Fatalf("trace mismatch\n have: %v\n want: %v\n", string(res), wantStr)
+	}
+}
+
+// TestCallTracerNestedStateGasAmsterdam checks the execution and net state gas reported on
+// nested frames: a frame that clears a slot its caller created, a frame that creates a slot,
+// and frames that revert or run out of gas after a write.
+func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
+	var (
+		to     = common.HexToAddress("0x00000000000000000000000000000000000c0ffe")
+		clear  = common.HexToAddress("0x00000000000000000000000000000000000000dd")
+		create = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		revert = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		oog    = common.HexToAddress("0x00000000000000000000000000000000000000ee")
+		config = chain.AllProtocolChanges
+	)
+	privkey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	signer := types.LatestSigner(config)
+	tx, err := types.SignNewTx(privkey, *signer, &types.DynamicFeeTransaction{
+		ChainID:  *config.ChainID,
+		FeeCap:   *uint256.NewInt(1),
+		CommonTx: types.CommonTx{GasLimit: 0x100000, To: &to},
+	})
+	require.NoError(t, err)
+	origin, err := signer.Sender(tx)
+	require.NoError(t, err)
+	context := evmtypes.BlockContext{
+		CanTransfer: protocol.CanTransfer,
+		Transfer:    misc.Transfer,
+		Coinbase:    accounts.ZeroAddress,
+		BlockNumber: 1,
+		GasLimit:    60_000_000,
+		PrevRanDao:  &common.Hash{},
+	}
+	alloc := types.GenesisAlloc{
+		origin.Value(): {Balance: big.NewInt(1e18)},
+		// SSTORE(1, 1), DELEGATECALL clear, CALL create, CALL revert, CALL oog
+		to: {Code: common.FromHex("60016001555f5f5f5f60dd5af4505f5f5f5f5f60bb5af1505f5f5f5f5f60cc5af1505f5f5f5f5f60ee62020000f15000")},
+		// SSTORE(1, 0)
+		clear: {Code: common.FromHex("5f60015500")},
+		// SSTORE(1, 1)
+		create: {Code: common.FromHex("600160015500")},
+		// SSTORE(1, 1), REVERT
+		revert: {Code: common.FromHex("60016001555f5ffd")},
+		// The forwarded 0x20000 gas covers the first SSTORE but not the second.
+		oog: {Code: common.FromHex("6001600155600160025500")},
+	}
+	rules := context.Rules(config)
+	require.True(t, rules.IsAmsterdam)
+
+	for _, tracerName := range []string{"callTracer", "flatCallTracer"} {
+		t.Run(tracerName, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			dbTx, err := m.DB.BeginTemporalRw(m.Ctx)
+			require.NoError(t, err)
+			defer dbTx.Rollback()
+			statedb, err := testutil.MakePreState(rules, m.DB, dbTx, alloc, context.BlockNumber)
+			require.NoError(t, err)
+			tracer, err := tracers.New(tracerName, &tracers.Context{}, json.RawMessage("{}"))
+			require.NoError(t, err)
+			statedb.SetHooks(tracer.Hooks)
+			evm := vm.NewEVM(context, evmtypes.TxContext{Origin: origin}, statedb, config, vm.Config{Tracer: tracer.Hooks})
+			msg, err := tx.AsMessage(*signer, nil, rules)
+			require.NoError(t, err)
+			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
+			st := protocol.NewTxnExecutor(evm, msg, new(protocol.GasPool).AddGas(context.GasLimit))
+			vmRet, err := st.Execute(true /* refunds */, false /* gasBailout */)
+			require.NoError(t, err)
+			tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, nil)
+			res, err := tracer.GetResult()
+			require.NoError(t, err)
+
+			type gasUsage struct {
+				GasUsed        string `json:"gasUsed"`
+				RegularGasUsed string `json:"regularGasUsed"`
+				StateGasUsed   string `json:"stateGasUsed"`
+			}
+			var root gasUsage
+			var calls []gasUsage
+			if tracerName == "callTracer" {
+				var frame struct {
+					gasUsage
+					Calls []gasUsage `json:"calls"`
+				}
+				require.NoError(t, json.Unmarshal(res, &frame))
+				root, calls = frame.gasUsage, frame.Calls
+			} else {
+				var frames []struct {
+					Result *gasUsage `json:"result"`
+					Action struct {
+						Gas string `json:"gas"`
+					} `json:"action"`
+				}
+				require.NoError(t, json.Unmarshal(res, &frames))
+				require.NotEmpty(t, frames)
+				root = *frames[0].Result
+				for _, frame := range frames[1:] {
+					if frame.Result == nil {
+						// A failed call has no result in the flat trace.
+						calls = append(calls, gasUsage{})
+						continue
+					}
+					calls = append(calls, *frame.Result)
+				}
+			}
+			slot := hexutil.EncodeUint64(params.StateGasPerStorageSet)
+			want := []gasUsage{
+				{"0x69", "0x69", "-" + slot},
+				{"0x1adca", "0x2f4a", slot},
+				{"0x2f4e", "0x2f4e", "0x0"},
+				{"0x20000", "0x20000", "0x0"},
+			}
+			if tracerName == "flatCallTracer" {
+				want[3] = gasUsage{}
+			}
+			require.Equal(t, want, calls, "%s", res)
+			require.Equal(t, slot, root.StateGasUsed)
+		})
 	}
 }

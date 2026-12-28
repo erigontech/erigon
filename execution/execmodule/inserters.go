@@ -34,6 +34,8 @@ import (
 
 // flushBlockOverlayToDB flushes the block overlay to DB, bounding memory
 // during bulk inserts. Not called for single-block chain-tip inserts.
+// It drops the whole module SD: RPC and getter views fall back to the
+// FCU-published SD only while currentContext is nil.
 func (e *ExecModule) flushBlockOverlayToDB(ctx context.Context, sd *execctx.SharedDomains) error {
 	overlay := sd.BlockOverlay()
 	if overlay == nil {
@@ -50,11 +52,19 @@ func (e *ExecModule) flushBlockOverlayToDB(ctx context.Context, sd *execctx.Shar
 	if err := rwTx.Commit(); err != nil {
 		return fmt.Errorf("ethereumExecutionModule.InsertBlocks: commit overlay: %w", err)
 	}
-	sd.CloseBlockOverlay()
+	e.closeModuleContext()
 	return nil
 }
 
 func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (ExecutionStatus, error) {
+	return e.insertBlocks(ctx, blocks, nil)
+}
+
+func (e *ExecModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (ExecutionStatus, error) {
+	return e.insertBlocks(ctx, []*types.Block{block}, check)
+}
+
+func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, check func() error) (ExecutionStatus, error) {
 	// Serialize behind any in-flight exec-module op, blocking rather than failing fast with Busy.
 	start := time.Now()
 	// Timed across the whole call so the metric includes semaphore wait.
@@ -63,6 +73,12 @@ func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (E
 		return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: semaphore acquire: %w", err)
 	}
 	defer e.semaphore.Release(1)
+	if check != nil {
+		if err := check(); err != nil {
+			return 0, err
+		}
+	}
+	e.stopMempoolWarmup()
 	e.logger.Debug("ethereumExecutionModule.InsertBlocks: semaphore acquired", "wait", time.Since(start))
 	e.forkValidator.ClearWithUnwind()
 	frozenBlocks := e.blockReader.FrozenBlocks()
@@ -91,7 +107,7 @@ func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (E
 		e.lock.Unlock()
 	}
 	if sd.BlockOverlay() == nil {
-		if err := sd.InitBlockOverlay(roTx, roTx.Debug().Dirs().Tmp); err != nil {
+		if err := sd.InitBlockOverlay(roTx); err != nil {
 			return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: %w", err)
 		}
 	} else {
@@ -120,7 +136,7 @@ func (e *ExecModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (E
 			if header.BlockAccessListHash == nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: block access list provided without hash for block %d", height)
 			}
-			if err := blockAccessList.ValidateForBlock(header.GasLimit); err != nil {
+			if err := blockAccessList.ValidateForBlock(header.GasLimit, len(block.Transactions()), e.config.IsBogota(header.Time)); err != nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: validateBlockAccessList, block %d: %w", height, err)
 			}
 			blockAccessListBytes, err = blockAccessList.Bytes()

@@ -28,6 +28,7 @@ import (
 var TestFormats = spectest.Appendix{}
 
 func init() {
+	// The UnimplementedHandler entries under fork_choice and networking are tracked in https://github.com/erigontech/erigon/issues/25698.
 	TestFormats.Add("bls").
 		With("aggregate_verify", &BlsAggregateVerify{}).
 		With("aggregate", spectest.UnimplementedHandler).
@@ -60,6 +61,7 @@ func init() {
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").
 		With("get_head", &ForkChoice{}).
+		With("get_proposer_head", spectest.UnimplementedHandler).
 		With("on_block", &ForkChoice{}).
 		With("on_attestation", &ForkChoice{}).
 		With("on_payload_attestation_message", &ForkChoice{}).
@@ -99,7 +101,9 @@ func init() {
 		WithFn("payload_attestation", operationPayloadAttestationHandler).
 		WithFn("parent_execution_payload", operationParentExecutionPayloadHandler).
 		WithFn("builder_deposit_request", operationBuilderDepositRequestHandler).
-		WithFn("builder_exit_request", operationBuilderExitRequestHandler)
+		WithFn("builder_exit_request", operationBuilderExitRequestHandler).
+		WithFn("validator_pq_registration_request", operationValidatorPQRegistrationRequestHandler).
+		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler)
 	TestFormats.Add("random").
 		With("random", SanityBlocks)
 	TestFormats.Add("rewards").
@@ -115,12 +119,23 @@ func init() {
 	TestFormats.Add("ssz_generic").
 		With("", spectest.UnimplementedHandler)
 	TestFormats.Add("sync").
-		With("", spectest.UnimplementedHandler)
+		With("optimistic", &ForkChoice{})
 	TestFormats.Add("transition").
 		With("core", &TransitionCore{})
 	TestFormats.Add("networking").
 		WithFn("compute_columns_for_custody_group", TestComputeColumnsForCustodyGroup).
 		WithFn("get_custody_groups", TestGetCustodyGroups).
+		WithFn("gossip_beacon_aggregate_and_proof", serviceGossipHandler).
+		WithFn("gossip_beacon_attestation", serviceGossipHandler).
+		WithFn("gossip_beacon_block", serviceGossipHandler).
+		WithFn("gossip_blob_sidecar", serviceGossipHandler).
+		WithFn("gossip_data_column_sidecar", serviceGossipHandler).
+		WithFn("gossip_execution_payload_bid", serviceGossipHandler).
+		WithFn("gossip_execution_payload_envelope", serviceGossipHandler).
+		WithFn("gossip_partial_data_column_sidecar", serviceGossipHandler).
+		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
+		WithFn("gossip_proposer_preferences", serviceGossipHandler).
+		WithFn("gossip_voluntary_exit", serviceGossipHandler).
 		WithFn("gossip_attester_slashing", gossipAttesterSlashingHandler).
 		WithFn("gossip_bls_to_execution_change", gossipBLSToExecutionChangeHandler).
 		WithFn("gossip_proposer_slashing", gossipProposerSlashingHandler).
@@ -235,9 +250,7 @@ func addSszTests() {
 			cltypes.NewDataColumnSidecarWithVersion, withTestJson(), runAfterVersion(clparams.FuluVersion),
 		)).
 		// [New in Fulu] Partial data column types
-		With("PartialDataColumnHeader", sszStaticTestNewObjectByFunc(
-			cltypes.NewPartialDataColumnHeader, runAfterVersion(clparams.FuluVersion),
-		)).
+		With("PartialDataColumnHeader", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnHeader{})).
 		With("PartialDataColumnSidecar", sszStaticTestNewObjectByFunc(
 			cltypes.NewPartialDataColumnSidecar, runAfterVersion(clparams.FuluVersion),
 		)).
@@ -252,6 +265,10 @@ func addSszTests() {
 		With("BuilderPendingWithdrawal", sszStaticTestByEmptyObject(&cltypes.BuilderPendingWithdrawal{}, runAfterVersion(clparams.GloasVersion))).
 		With("BuilderDepositRequest", sszStaticTestByEmptyObject(&solid.BuilderDepositRequest{}, runAfterVersion(clparams.GloasVersion))).
 		With("BuilderExitRequest", sszStaticTestByEmptyObject(&solid.BuilderExitRequest{}, runAfterVersion(clparams.GloasVersion))).
+		With("ValidatorPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
 			BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		}, runAfterVersion(clparams.GloasVersion))).
@@ -262,7 +279,7 @@ func addSszTests() {
 		)).
 		With("IndexedPayloadAttestation", sszStaticTestNewObjectByFunc(
 			func(v clparams.StateVersion) *cltypes.IndexedPayloadAttestation {
-				return cltypes.NewIndexedPayloadAttestation()
+				return cltypes.NewIndexedPayloadAttestation(&clparams.MainnetBeaconConfig)
 			}, runAfterVersion(clparams.GloasVersion),
 		)).
 		With("PayloadAttestation", sszStaticTestByEmptyObject(&cltypes.PayloadAttestation{}, runAfterVersion(clparams.GloasVersion))).
@@ -287,11 +304,76 @@ func addSszTests() {
 		With("SignedProposerPreferences", sszStaticTestByEmptyObject(&cltypes.SignedProposerPreferences{
 			Message: &cltypes.ProposerPreferences{},
 		}, runAfterVersion(clparams.GloasVersion))).
+		// [New in Gloas:EIP7688] Progressive list types, taken from the production container fields.
+		With("AggregationBits", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveBitList {
+			return progressiveBitList{solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee))}
+		})).
+		With("Attestations", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.Attestation] {
+			return gloasBody(cfg).Attestations
+		})).
+		With("AttesterSlashings", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.AttesterSlashing] {
+			return gloasBody(cfg).AttesterSlashings
+		})).
+		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
+			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
+		})).
+		With("BLSToExecutionChanges", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.SignedBLSToExecutionChange] {
+			return gloasBody(cfg).ExecutionChanges
+		})).
+		With("BlobKZGCommitments", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.KZGCommitment] {
+			return &gloasBody(cfg).SignedExecutionPayloadBid.Message.BlobKzgCommitments
+		})).
+		With("BuilderDepositRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderDepositRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).BuilderDeposits
+		})).
+		With("BuilderExitRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderExitRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).BuilderExits
+		})).
+		With("BuilderPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).BuilderPQRegistrations
+		})).
+		With("ValidatorPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).ValidatorPQRegistrations
+		})).
+		With("CellsBitList", gloasListSSZStatic(func(*clparams.BeaconChainConfig) progressiveBitList {
+			return progressiveBitList{cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion).CellsPresentBitmap}
+		})).
+		With("ConsolidationRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ConsolidationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).Consolidations
+		})).
+		With("DataColumn", gloasListSSZStatic(func(*clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.Cell] {
+			return cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion).Column
+		})).
+		With("Deposits", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.Deposit] {
+			return gloasBody(cfg).Deposits
+		})).
+		With("KZGProofs", gloasListSSZStatic(func(*clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.KZGProof] {
+			return cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion).KzgProofs
+		})).
+		With("PayloadAttestations", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.PayloadAttestation] {
+			return gloasBody(cfg).PayloadAttestations
+		})).
+		With("ProposerSlashings", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.ProposerSlashing] {
+			return gloasBody(cfg).ProposerSlashings
+		})).
+		With("Transactions", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveTransactions {
+			return progressiveTransactions{cltypes.NewExecutionPayloadTransactions(clparams.GloasVersion, cfg)}
+		})).
+		With("VoluntaryExits", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.SignedVoluntaryExit] {
+			return gloasBody(cfg).VoluntaryExits
+		})).
+		With("WithdrawalRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.WithdrawalRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).Withdrawals
+		})).
+		With("Withdrawals", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.Withdrawal] {
+			return cltypes.NewExecutionPayloadWithdrawals(clparams.GloasVersion, cfg)
+		})).
 		With("DepositMessage", sszStaticTestByEmptyObject(&depositMessage{})).
 		With("Eth1Block", sszStaticTestByEmptyObject(&validatorEth1Block{})).
 		With("ForkData", sszStaticTestByEmptyObject(&forkData{})).
-		With("HistoricalBatch", spectest.UnimplementedHandler).
-		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&partialDataColumnGroupID{})).
+		With("HistoricalBatch", sszStaticTestByEmptyObject(newHistoricalBatch(int(clparams.MainnetBeaconConfig.SlotsPerHistoricalRoot)))).
+		With("NewPayloadRequest", sszStaticTestNewObjectByFunc(newNewPayloadRequest)).
+		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnGroupID{})).
 		With("PowBlock", sszStaticTestByEmptyObject(&powBlock{})).
 		With("SigningData", sszStaticTestByEmptyObject(&signingData{}))
 }

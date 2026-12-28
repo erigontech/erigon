@@ -69,11 +69,18 @@ if [[ -z "$manifest_entries" ]] && (( ${#keys[@]} > 0 )); then
 	exit 1
 fi
 
-# Clean up the in-progress iteration's tmp paths on any exit (including
+# Clean up the in-progress iteration's tmp paths and lock on any exit (including
 # Ctrl-C / SIGTERM) so a leftover .tmp doesn't accumulate across runs.
 tar_path=""
 out_dir=""
-trap 'rm -f "${tar_path}.tmp" 2>/dev/null; rm -rf "${out_dir}.tmp" 2>/dev/null' EXIT
+tmp=""
+lock_dir=""
+cleanup() {
+	[[ -z "$tmp" ]] || rm -rf "$tmp" 2>/dev/null || true
+	rm -f "${tar_path}.tmp.$$" 2>/dev/null || true
+	[[ -z "$lock_dir" ]] || release_lock
+}
+trap cleanup EXIT
 
 # ensure_tarball NAME URL WANT: download & verify $tar_path unless it already
 # matches WANT.
@@ -86,15 +93,51 @@ ensure_tarball() {
 	# Ride out transient upstream 5xx (release CDN) with exponential backoff over a 5-min window.
 	curl -fsSL --retry 10 --retry-all-errors --retry-delay 0 \
 		--retry-max-time 300 --connect-timeout 30 \
-		-o "$tar_path.tmp" "$2"
+		-o "$tar_path.tmp.$$" "$2"
 	local got
-	got=$(sha256 "$tar_path.tmp")
+	got=$(sha256 "$tar_path.tmp.$$")
 	if [[ "$got" != "$3" ]]; then
-		rm -f "$tar_path.tmp"
+		rm -f "$tar_path.tmp.$$"
 		echo "test-fixtures: $1: sha256 mismatch — want $3 got $got" >&2
 		exit 1
 	fi
-	mv "$tar_path.tmp" "$tar_path"
+	mv "$tar_path.tmp.$$" "$tar_path"
+}
+
+# acquire_lock NAME DIR: take the lock DIR that runs hold while they extract one key. The owner
+# registers as DIR/<pid>, so a waiter can tell that the owner died (even by SIGKILL) and clear the
+# lock. Only the waiter that removes the dead owner's entry clears the lock, so a waiter with an
+# old view cannot remove the lock of a newer owner. An empty lock is never removed, because its
+# owner may not have registered yet; a waiter that sees it for too long fails and names the lock.
+# Liveness is checked with kill -0: the cache must not be shared between users or containers, and
+# a reused pid makes a waiter wait for up to an hour.
+acquire_lock() {
+	local name=$1 dir=$2 owner live=0 idle=0
+	until mkdir "$dir" 2>/dev/null && mkdir "$dir/$$" 2>/dev/null; do
+		owner=$(ls -A "$dir" 2>/dev/null || true)
+		if [[ -n "$owner" && "$owner" != "$$" ]] && kill -0 "$owner" 2>/dev/null; then
+			idle=0
+			(( live > 0 )) || echo "$name: waiting for pid $owner, which holds $dir"
+			live=$((live + 1))
+		else
+			idle=$((idle + 1))
+			if [[ -n "$owner" ]]; then
+				rmdir "$dir/$owner" 2>/dev/null && rmdir "$dir" 2>/dev/null || true
+			fi
+		fi
+		if (( live > 7200 || idle > 40 )); then
+			echo "test-fixtures: $name: cannot take the lock $dir; if no other test-fixtures.sh is running, remove it and run again" >&2
+			exit 1
+		fi
+		sleep 0.5
+	done
+	lock_dir=$dir
+}
+
+release_lock() {
+	rmdir "$lock_dir/$$" "$lock_dir" 2>/dev/null || true
+	lock_dir=""
+	tmp=""
 }
 
 while IFS=$'\t' read -r name url want; do
@@ -114,11 +157,22 @@ while IFS=$'\t' read -r name url want; do
 
 	ensure_tarball "$name" "$url" "$want"
 
+	acquire_lock "$name" "$out_dir.lock"
+	# Another process may have finished extracting while this one waited.
+	if [[ -f "$sentinel" ]] && [[ "$(cat "$sentinel")" == "$want" ]]; then
+		release_lock
+		echo "$name: cached (sha256 ${want:0:12})"
+		continue
+	fi
+	tmp="$out_dir.tmp.$$"
 	echo "$name: extracting"
-	rm -rf "$out_dir.tmp" "$out_dir"
-	mkdir -p "$out_dir.tmp"
-	tar --no-same-owner --no-same-permissions -xzf "$tar_path" -C "$out_dir.tmp"
-	echo "$want" > "$out_dir.tmp/.sha256"
-	mv "$out_dir.tmp" "$out_dir"
+	# Only the lock owner creates staging directories, so any other one is left by a dead run.
+	rm -rf "$out_dir".tmp* 2>/dev/null || true
+	rm -rf "$out_dir"
+	mkdir -p "$tmp"
+	tar --no-same-owner --no-same-permissions -xzf "$tar_path" -C "$tmp"
+	echo "$want" > "$tmp/.sha256"
+	mv "$tmp" "$out_dir"
+	release_lock
 	echo "$name: ok"
 done <<< "$manifest_entries"

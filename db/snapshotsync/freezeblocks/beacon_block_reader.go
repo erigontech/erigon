@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -67,17 +68,22 @@ type BeaconSnapshotReader interface {
 	// ReadBlockBySlot reads the block at the given slot.
 	// If the block is not present, it returns nil.
 	ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error)
+	ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, frozen bool, err error)
 	ReadBlockByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlock, error)
 	ReadHeaderByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlockHeader, error)
 	// ReadBeaconBlockBodyBySlot reads a block without full execution payload data (no transactions/
 	// withdrawals). Works for both pre- and post-GLOAS blocks. Use ReadBlockBySlot when full EL
 	// data is needed.
 	ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error)
+	// ReadBlindedBlockBySlot reads the canonical block at slot as stored, before it is promoted with empty
+	// execution data, so hashing it yields the block's real roots. It returns nil if there is no block and an
+	// error for a Gloas block, which is stored full.
+	ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error)
 
 	FrozenSlots() uint64
 	// CacheBlockBody caches a recently produced block's execution body so it can
 	// be returned immediately before the EL commits to its database.
-	CacheBlockBody(blockNumber uint64, transactions [][]byte, withdrawals []*types.Withdrawal)
+	CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal)
 }
 
 type beaconSnapshotReader struct {
@@ -95,128 +101,94 @@ func (r *beaconSnapshotReader) FrozenSlots() uint64 {
 	return r.sn.BlocksAvailable()
 }
 
-func (r *beaconSnapshotReader) CacheBlockBody(blockNumber uint64, transactions [][]byte, withdrawals []*types.Withdrawal) {
+func (r *beaconSnapshotReader) CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {
 	if r.eth1Getter != nil {
-		r.eth1Getter.CacheBody(blockNumber, transactions, withdrawals)
+		r.eth1Getter.CacheBody(blockNumber, blockHash, transactions, withdrawals)
 	}
 }
 
 func (r *beaconSnapshotReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	block, _, err := r.ReadBlockBySlotWithCoverage(ctx, tx, slot)
+	return block, err
+}
+
+func (r *beaconSnapshotReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (block *cltypes.SignedBeaconBlock, frozen bool, err error) {
 	if r.eth1Getter == nil {
-		return nil, nil
+		return nil, false, nil
 	}
-	view := r.sn.View()
-	defer view.Close()
-
-	var buf []byte
-	if slot > r.sn.BlocksAvailable() {
-		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
-		if err != nil {
-			return nil, err
-		}
-		if blockRoot == (common.Hash{}) {
-			return nil, nil
-		}
-		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		seg, ok := view.BeaconBlocksSegment(slot)
-		if !ok {
-			return nil, nil
-		}
-
-		idxSlot := seg.Src().Index()
-
-		if idxSlot == nil {
-			return nil, nil
-		}
-		if slot < idxSlot.BaseDataID() {
-			return nil, fmt.Errorf("slot %d is before the base data id %d", slot, idxSlot.BaseDataID())
-		}
-		blockOffset := idxSlot.OrdinalLookup(slot - idxSlot.BaseDataID())
-
-		gg := seg.Src().MakeGetter()
-		gg.Reset(blockOffset)
-		if !gg.HasNext() {
-			return nil, nil
-		}
-
-		buf, _ = gg.Next(buf[:0])
-	}
-	if len(buf) == 0 {
-		return nil, nil
-	}
-
-	// Decompress this thing
-	reader, err := getZstdReader(bytes.NewReader(buf))
-	if err != nil {
-		return nil, err
-	}
-	defer putZstdReader(reader)
-
-	// Use pooled readers to avoid allocations.
-	return snapshot_format.ReadBlockFromSnapshot(reader, r.eth1Getter, r.cfg)
+	return readStoredBlockBySlot(r, tx, slot, func(reader io.Reader) (*cltypes.SignedBeaconBlock, error) {
+		return snapshot_format.ReadBlockFromSnapshot(reader, r.eth1Getter, r.cfg)
+	})
 }
 
 func (r *beaconSnapshotReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	block, _, err := readStoredBlockBySlot(r, tx, slot, func(reader io.Reader) (*cltypes.SignedBeaconBlock, error) {
+		return snapshot_format.ReadBeaconBlockBodyFromSnapshot(reader, r.cfg)
+	})
+	return block, err
+}
+
+func (r *beaconSnapshotReader) ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
+	block, _, err := readStoredBlockBySlot(r, tx, slot, func(reader io.Reader) (*cltypes.SignedBlindedBeaconBlock, error) {
+		return snapshot_format.ReadBlindedBlockFromSnapshot(reader, r.cfg)
+	})
+	return block, err
+}
+
+func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64, decode func(io.Reader) (*T, error)) (block *T, frozen bool, err error) {
 	view := r.sn.View()
 	defer view.Close()
 
 	var buf []byte
-	if slot > r.sn.BlocksAvailable() {
+	seg, frozen := view.BeaconBlocksSegment(slot)
+	if !frozen {
 		if tx == nil {
-			return nil, fmt.Errorf("no mdbx transaction provided for slot %d", slot)
+			return nil, false, fmt.Errorf("no mdbx transaction provided for slot %d", slot)
 		}
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if blockRoot == (common.Hash{}) {
-			return nil, nil
+			return nil, false, nil
 		}
 		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else {
-		seg, ok := view.BeaconBlocksSegment(slot)
-		if !ok {
-			return nil, nil
-		}
-
 		idxSlot := seg.Src().Index()
 
 		if idxSlot == nil {
-			return nil, nil
+			return nil, false, nil
 		}
-		if slot < idxSlot.BaseDataID() {
-			return nil, fmt.Errorf("slot %d is before the base data id %d", slot, idxSlot.BaseDataID())
+		blockOffset, err := slotOffset(idxSlot, slot)
+		if err != nil {
+			return nil, false, err
 		}
-		blockOffset := idxSlot.OrdinalLookup(slot - idxSlot.BaseDataID())
 
 		gg := seg.Src().MakeGetter()
 		gg.Reset(blockOffset)
 		if !gg.HasNext() {
-			return nil, nil
+			return nil, false, nil
 		}
 
 		buf, _ = gg.Next(buf[:0])
 	}
 	if len(buf) == 0 {
-		return nil, nil
+		return nil, frozen, nil
 	}
 
 	// Decompress this thing
 	reader, err := getZstdReader(bytes.NewReader(buf))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer putZstdReader(reader)
 
 	// Use pooled readers to avoid allocations.
-	return snapshot_format.ReadBeaconBlockBodyFromSnapshot(reader, r.cfg)
+	block, err = decode(reader)
+	return block, frozen, err
 }
 
 func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -232,8 +204,8 @@ func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, ro
 	}
 
 	var buf []byte
-	// When no snapshots are available (BlocksAvailable==0) or slot exceeds snapshot range, read from DB.
-	if r.sn.BlocksAvailable() == 0 || *slot > r.sn.BlocksAvailable() {
+	seg, frozen := view.BeaconBlocksSegment(*slot)
+	if !frozen {
 		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
 		if err != nil {
 			return nil, err
@@ -249,20 +221,15 @@ func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, ro
 			return nil, nil
 		}
 
-		seg, ok := view.BeaconBlocksSegment(*slot)
-		if !ok {
-			return nil, nil
-		}
-
 		idxSlot := seg.Src().Index()
 
 		if idxSlot == nil {
 			return nil, nil
 		}
-		if *slot < idxSlot.BaseDataID() {
-			return nil, fmt.Errorf("slot %d is before the base data id %d", slot, idxSlot.BaseDataID())
+		blockOffset, err := slotOffset(idxSlot, *slot)
+		if err != nil {
+			return nil, err
 		}
-		blockOffset := idxSlot.OrdinalLookup(*slot - idxSlot.BaseDataID())
 
 		gg := seg.Src().MakeGetter()
 		gg.Reset(blockOffset)
@@ -299,8 +266,9 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 		return nil, nil
 	}
 
-	if *slot > r.sn.BlocksAvailable() {
-		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(ctx, tx, root)
+	seg, frozen := view.BeaconBlocksSegment(*slot)
+	if !frozen {
+		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 		return h, err
 	}
 	// Find canonical block
@@ -313,6 +281,16 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 		return nil, nil
 	}
 
-	h, _, _, err := r.sn.ReadHeader(*slot, tx)
+	h, _, _, err := r.sn.readHeader(seg, *slot, tx)
 	return h, err
+}
+
+func slotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+	if slot < idx.BaseDataID() {
+		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
+	}
+	if end := idx.BaseDataID() + idx.KeyCount(); slot >= end {
+		return 0, fmt.Errorf("slot %d is at or after the index end %d", slot, end)
+	}
+	return idx.OrdinalLookup(slot - idx.BaseDataID()), nil
 }

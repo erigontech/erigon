@@ -17,16 +17,23 @@
 package network
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/btree"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/cl/blobfetch"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -35,24 +42,39 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
 const (
 	blobDownloaderInterval      = 12 * time.Second
 	blobLogInterval             = 30 * time.Second
 	blobBackfillWarningInterval = 4 * time.Minute
-	blocksBatchSize             = uint64(8)
-	blobRetryShardBits          = 10
-	maxBlobRetryRanges          = 1 << blobRetryShardBits
-	blobRetryShardShift         = 64 - blobRetryShardBits
+	// PeerDAS batches four blocks per recovery task and has eight workers.
+	blocksBatchSize = uint64(32)
+	// Retry attempts are serial, so keep their per-cycle budget independent of
+	// the larger concurrent scan batch.
+	blobRetryBatchSize    = uint64(8)
+	blobRetryCheckTimeout = time.Second
+	blobRetryShardBits    = 10
+	maxBlobRetryRanges    = 1 << blobRetryShardBits
+	blobRetryShardShift   = 64 - blobRetryShardBits
 	// bounds a fulu block's column recovery; columns past the custody window are
 	// unfetchable and would otherwise block forever.
-	blobColumnBackfillTimeout = 30 * time.Second
+	blobColumnBackfillTimeout  = 30 * time.Second
+	blobBackfillCompleteMetric = "caplin_blob_backfill_complete"
 )
+
+// Created on the first report, so a node that never runs blob backfill exports no misleading 0.
+var blobBackfillCompleteGauge = sync.OnceValue(func() metrics.Gauge {
+	return metrics.GetOrCreateGauge(blobBackfillCompleteMetric)
+})
 
 type blobRetryRange struct {
 	start          uint64
@@ -68,6 +90,30 @@ type blobRetryInterval struct {
 	end    uint64
 	cursor uint64
 }
+
+// incompleteBlock pairs a block with the canonical root the index holds for its slot.
+// ReadBeaconBlockBodyBySlot decodes blocks without their execution payload, so the block cannot
+// supply that root itself: hashing it yields one that never existed on chain, and peers serve
+// columns and sidecars by the real root.
+type incompleteBlock struct {
+	block *cltypes.SignedBeaconBlock
+	root  common.Hash
+	// payloadUnresolved marks a Gloas block whose canonical child is not indexed yet, so whether it has blobs on the
+	// network is not known.
+	payloadUnresolved bool
+	// retry marks a slot from the retry list: retries visit scattered slots in their own order, so they do not count
+	// toward an endpoint's window, which assumes the scan's descending order.
+	retry bool
+}
+
+// rootedColumnBlock supplies the canonical root to the PeerDAS column request, which otherwise
+// hashes the block it is given.
+type rootedColumnBlock struct {
+	*cltypes.SignedBeaconBlock
+	root common.Hash
+}
+
+func (r rootedColumnBlock) BlockHashSSZ() ([32]byte, error) { return r.root, nil }
 
 // SyncedChecker is an interface to check if the forkchoice is synced
 type SyncedChecker interface {
@@ -86,6 +132,8 @@ type blobPeerClient interface {
 
 type blobSnapshotReader interface {
 	FrozenBlobs() uint64
+	VisibleSegmentsMaxTo(snaptype.Enum) uint64
+	ViewSingleFile(snaptype.Type, uint64) (*snapshotsync.VisibleSegment, bool, func())
 }
 
 // BlobHistoryDownloader downloads blob history backwards from a head slot
@@ -93,11 +141,20 @@ type BlobHistoryDownloader struct {
 	ctx context.Context
 
 	beaconCfg   *clparams.BeaconChainConfig
+	ethClock    eth_clock.EthereumClock
 	rpc         blobPeerClient
 	indiciesDB  kv.RoDB
 	blobStorage blob_storage.BlobStorage
 	blockReader freezeblocks.BeaconSnapshotReader
 	sn          blobSnapshotReader
+
+	// Beacon API endpoints asked for a block's blobs before peers.
+	endpoints       []string
+	endpointWorkers int
+	endpointCPU     *semaphore.Weighted
+	endpointMu      sync.Mutex
+	endpointStates  []endpointState
+	endpointNow     func() time.Time
 
 	syncedChecker SyncedChecker
 	peerDasGetter PeerDasGetter
@@ -107,14 +164,17 @@ type BlobHistoryDownloader struct {
 	// highestBackfilledSlot is the highest slot we've successfully backfilled to
 	highestBackfilledSlot  atomic.Uint64
 	nextBackfillTargetSlot uint64
+	nextBackfillWarning    time.Time
 	denebStartSlot         uint64
 	retryRanges            []blobRetryRange
 	retryRangeCursor       uint64
 	// archiveBlobs indicates whether to archive all blobs or just recent ones
 	archiveBlobs bool
+	// archiveFromSlot bounds the archive backfill from below; zero archives from Deneb
+	archiveFromSlot uint64
 	// immediateBlobsBackfilling indicates whether to backfill blobs immediately
 	immediateBlobsBackfilling bool
-	// columnBackfillTimeout bounds each fulu block's PeerDAS column recovery
+	// columnBackfillTimeout bounds one batched Fulu PeerDAS column recovery
 	columnBackfillTimeout time.Duration
 	verifyBlobSidecars    func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error
 
@@ -147,6 +207,7 @@ func NewBlobBackfilledNotifier(notify func(bool)) *BlobBackfilledNotifier {
 func NewBlobHistoryDownloader(
 	ctx context.Context,
 	beaconCfg *clparams.BeaconChainConfig,
+	ethClock eth_clock.EthereumClock,
 	rpc *rpc.BeaconRpcP2P,
 	indiciesDB kv.RoDB,
 	blobStorage blob_storage.BlobStorage,
@@ -155,13 +216,18 @@ func NewBlobHistoryDownloader(
 	syncedChecker SyncedChecker,
 	peerDasGetter PeerDasGetter,
 	archiveBlobs bool,
+	archiveFromSlot uint64,
 	immediateBlobsBackfilling bool,
 	logger log.Logger,
 ) *BlobHistoryDownloader {
+	if ethClock == nil {
+		panic("ethClock is required")
+	}
 	targetSlot := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
 	return &BlobHistoryDownloader{
 		ctx:                       ctx,
 		beaconCfg:                 beaconCfg,
+		ethClock:                  ethClock,
 		rpc:                       rpc,
 		indiciesDB:                indiciesDB,
 		blobStorage:               blobStorage,
@@ -172,10 +238,195 @@ func NewBlobHistoryDownloader(
 		nextBackfillTargetSlot:    targetSlot,
 		denebStartSlot:            targetSlot,
 		archiveBlobs:              archiveBlobs,
+		archiveFromSlot:           archiveFromSlot,
 		immediateBlobsBackfilling: immediateBlobsBackfilling,
 		columnBackfillTimeout:     blobColumnBackfillTimeout,
 		verifyBlobSidecars:        blob_storage.VerifyBlobSidecars,
 		logger:                    logger,
+	}
+}
+
+const (
+	endpointMissesBeforeCutoff  = 4
+	endpointFailuresBeforePause = 3
+	endpointPause               = 5 * time.Minute
+)
+
+// endpointState tracks one endpoint. The pass walks down from the head and a pruned endpoint serves only the slots
+// above its window, so after endpointMissesBeforeCutoff slots in a row it did not serve, slots at or below the highest
+// of them are not asked for again in this pass; a single gap does not end the window. An endpoint that fails in other
+// ways (down, timing out, rate-limiting) costs a full retry cycle per block, so it is paused after a few failures.
+type endpointState struct {
+	unservedAt  uint64
+	misses      int
+	highestMiss uint64
+	failures    int
+	pausedUntil time.Time
+}
+
+// blobEndpointWorkers returns the configured worker count, or for 0 a quarter of cpus and at least one: each worker
+// keeps about one CPU busy while it computes a missing proof.
+func blobEndpointWorkers(configured, cpus int) int {
+	if configured > 0 {
+		return configured
+	}
+	return max(1, cpus/4)
+}
+
+// SetBlobEndpoints makes the backfill ask the beacon API endpoints for a block's blobs before peers. workers bounds the
+// missing proofs computed at a time, and twice as many blocks are fetched at a time; 0 workers picks the count from
+// GOMAXPROCS, which unlike NumCPU follows a container's CPU limit.
+func (b *BlobHistoryDownloader) SetBlobEndpoints(endpoints []string, workers int) {
+	b.endpoints = endpoints
+	cpus := runtime.GOMAXPROCS(0)
+	b.endpointWorkers = blobEndpointWorkers(workers, cpus)
+	b.endpointCPU = semaphore.NewWeighted(int64(b.endpointWorkers))
+	b.endpointStates = make([]endpointState, len(endpoints))
+	b.endpointNow = time.Now
+	hosts := make([]string, len(endpoints))
+	for i, endpoint := range endpoints {
+		hosts[i] = blobfetch.RedactEndpoint(endpoint)
+	}
+	b.logger.Info("[BlobHistoryDownloader] Blob backfill asks beacon API endpoints before peers", "endpoints", strings.Join(hosts, ","),
+		"workers", b.endpointWorkers, "auto", workers <= 0, "usableCPUs", cpus,
+		"tuning", "each worker uses about one CPU while it computes a missing proof; the default is a quarter of the usable CPUs, set --caplin.blobs-backfill-endpoint-workers to the CPUs the node can spare")
+	if b.endpointWorkers > cpus {
+		b.logger.Warn("[BlobHistoryDownloader] More blob backfill workers than usable CPUs: the backfill competes with chain-tip work",
+			"workers", b.endpointWorkers, "usableCPUs", cpus)
+	}
+}
+
+func (b *BlobHistoryDownloader) resetEndpointWindows() {
+	b.endpointMu.Lock()
+	defer b.endpointMu.Unlock()
+	for i := range b.endpointStates {
+		state := &b.endpointStates[i]
+		state.unservedAt, state.misses, state.highestMiss = 0, 0, 0
+	}
+}
+
+func (b *BlobHistoryDownloader) endpointUsable(i int, slot uint64) bool {
+	b.endpointMu.Lock()
+	defer b.endpointMu.Unlock()
+	state := &b.endpointStates[i]
+	return slot > state.unservedAt && !b.endpointNow().Before(state.pausedUntil)
+}
+
+// recordEndpointHealth counts failures as requests finish, so requests that start after a pause see it.
+func (b *BlobHistoryDownloader) recordEndpointHealth(i int, err error) {
+	b.endpointMu.Lock()
+	defer b.endpointMu.Unlock()
+	state := &b.endpointStates[i]
+	switch {
+	case err == nil || blobfetch.NotServed(err):
+		state.failures = 0
+	case b.ctx.Err() != nil:
+	default:
+		state.failures++
+		if state.failures >= endpointFailuresBeforePause {
+			state.failures = 0
+			state.pausedUntil = b.endpointNow().Add(endpointPause)
+			b.logger.Warn("[BlobHistoryDownloader] Blob backfill endpoint keeps failing, pausing it", "endpoint",
+				blobfetch.RedactEndpoint(b.endpoints[i]), "pause", endpointPause, "err", err)
+		}
+	}
+}
+
+// recordEndpointWindow counts served and unserved scan slots; the caller applies them from the newest slot down.
+func (b *BlobHistoryDownloader) recordEndpointWindow(i int, item incompleteBlock, err error) {
+	if item.retry || item.payloadUnresolved {
+		return
+	}
+	b.endpointMu.Lock()
+	defer b.endpointMu.Unlock()
+	state := &b.endpointStates[i]
+	switch {
+	case err == nil:
+		state.misses, state.highestMiss = 0, 0
+	case blobfetch.NotServed(err) && b.ctx.Err() == nil:
+		state.misses++
+		state.highestMiss = max(state.highestMiss, item.block.Block.Slot)
+		if state.misses >= endpointMissesBeforeCutoff {
+			state.unservedAt = max(state.unservedAt, state.highestMiss)
+		}
+	}
+}
+
+// fetchFromEndpoints stores the blobs of every block an endpoint serves and returns the blocks still incomplete.
+func (b *BlobHistoryDownloader) fetchFromEndpoints(batch []incompleteBlock) []incompleteBlock {
+	filled := make([]bool, len(batch))
+	var resultsMu sync.Mutex
+	var results []endpointResult
+	record := func(r endpointResult) {
+		resultsMu.Lock()
+		defer resultsMu.Unlock()
+		results = append(results, r)
+	}
+	// Requests mostly wait on the network, so twice as many run as there are workers; the CPU work they do is bounded
+	// by endpointCPU, one slot per proof.
+	var g errgroup.Group
+	g.SetLimit(2 * b.endpointWorkers)
+	for i, item := range batch {
+		g.Go(func() error {
+			filled[i] = b.fetchFromEndpoint(item, record)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	// Requests finish in any order, but a run of misses is a run of slots, so results apply from the newest slot down.
+	slices.SortStableFunc(results, func(x, y endpointResult) int {
+		return cmp.Compare(y.item.block.Block.Slot, x.item.block.Block.Slot)
+	})
+	for _, r := range results {
+		b.recordEndpointWindow(r.endpoint, r.item, r.err)
+	}
+	remaining := make([]incompleteBlock, 0, len(batch))
+	for i, item := range batch {
+		if !filled[i] {
+			remaining = append(remaining, item)
+		}
+	}
+	return remaining
+}
+
+type endpointResult struct {
+	endpoint int
+	item     incompleteBlock
+	err      error
+}
+
+func (b *BlobHistoryDownloader) fetchFromEndpoint(item incompleteBlock, record func(endpointResult)) bool {
+	slot := item.block.Block.Slot
+	for i, endpoint := range b.endpoints {
+		if b.ctx.Err() != nil {
+			return false
+		}
+		if !b.endpointUsable(i, slot) {
+			continue
+		}
+		err := blobfetch.FetchAndStore(b.ctx, b.blobStorage, endpoint, item.root, item.block, b.readBlindedBlock(slot), b.endpointCPU)
+		if errors.Is(err, blobfetch.ErrStoredBlock) {
+			b.logger.Debug("[BlobHistoryDownloader] Could not read the stored block", "slot", slot, "endpoint", blobfetch.RedactEndpoint(endpoint), "err", err)
+			continue
+		}
+		b.recordEndpointHealth(i, err)
+		record(endpointResult{endpoint: i, item: item, err: err})
+		if err == nil {
+			return true
+		}
+		b.logger.Debug("[BlobHistoryDownloader] Endpoint did not fill block", "slot", slot, "endpoint", blobfetch.RedactEndpoint(endpoint), "err", err)
+	}
+	return false
+}
+
+func (b *BlobHistoryDownloader) readBlindedBlock(slot uint64) func(context.Context) (*cltypes.SignedBlindedBeaconBlock, error) {
+	return func(ctx context.Context) (*cltypes.SignedBlindedBeaconBlock, error) {
+		tx, err := b.indiciesDB.BeginRo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		return b.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
 	}
 }
 
@@ -202,7 +453,16 @@ func (b *BlobHistoryDownloader) SetNotifyBlobBackfilled(notify *BlobBackfilledNo
 	}
 }
 
+func publishBackfillCompleted(completed bool) {
+	if completed {
+		blobBackfillCompleteGauge().SetUint64(1)
+	} else {
+		blobBackfillCompleteGauge().SetUint64(0)
+	}
+}
+
 func (b *BlobHistoryDownloader) setBackfillCompleted(completed bool) {
+	publishBackfillCompleted(completed)
 	if b.backfillCompleted.Swap(completed) == completed {
 		return
 	}
@@ -271,6 +531,8 @@ func (b *BlobHistoryDownloader) Start() {
 
 func (b *BlobHistoryDownloader) run() {
 	defer b.running.Store(false)
+	publishBackfillCompleted(b.backfillCompleted.Load())
+	b.nextBackfillWarning = time.Now().Add(blobBackfillWarningInterval)
 
 	// Do an initial download immediately
 	if err := b.downloadOnce(true); err != nil {
@@ -280,25 +542,38 @@ func (b *BlobHistoryDownloader) run() {
 	downloadTimer := time.NewTimer(blobDownloaderInterval)
 	defer downloadTimer.Stop()
 
-	warningTimer := time.NewTimer(blobBackfillWarningInterval)
-	defer warningTimer.Stop()
-
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
 		case <-downloadTimer.C:
+			b.warnBackfillIncomplete()
 			if err := b.downloadOnce(false); err != nil {
 				b.logger.Error("[BlobHistoryDownloader] Error downloading blobs", "err", err)
 			}
 			downloadTimer.Reset(blobDownloaderInterval)
-		case <-warningTimer.C:
-			if !b.backfillCompleted.Load() {
-				b.logger.Warn("[BlobHistoryDownloader] Blob backfilling is not finished, some blobs might be unavailable", "currentSlot", b.headSlot.Load(), "highestBackfilled", b.highestBackfilledSlot.Load())
-			}
-			warningTimer.Reset(blobBackfillWarningInterval)
 		}
 	}
+}
+
+func (b *BlobHistoryDownloader) warnBackfillIncomplete() {
+	if b.backfillCompleted.Load() || time.Now().Before(b.nextBackfillWarning) {
+		return
+	}
+	logCtx := []any{
+		"currentSlot", b.headSlot.Load(), "highestBackfilled", b.highestBackfilledSlot.Load(),
+		"frozenBlobsTo", b.sn.FrozenBlobs(), "frozenBlocksTo", b.sn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum()),
+	}
+	if len(b.retryRanges) > 0 {
+		var unresolved uint64
+		for i := range b.retryRanges {
+			unresolved += b.retryRanges[i].workCount()
+		}
+		logCtx = append(logCtx, "unresolvedSlots", unresolved,
+			"lowestUnresolved", b.retryRanges[0].start, "highestUnresolved", b.retryRanges[len(b.retryRanges)-1].end)
+	}
+	b.logger.Warn("[BlobHistoryDownloader] Blob backfilling is not finished, some blobs might be unavailable", logCtx...)
+	b.nextBackfillWarning = time.Now().Add(blobBackfillWarningInterval)
 }
 
 // downloadOnce performs a single download pass
@@ -307,9 +582,10 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	if currentSlot == 0 {
 		return nil // not initialized yet
 	}
+	b.resetEndpointWindows()
 	startSlot := currentSlot
 
-	if !b.peersAvailable() {
+	if !b.sourcesAvailable() {
 		return nil
 	}
 
@@ -321,22 +597,29 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	retryPending := true
 	targetSlot := b.nextBackfillTargetSlot
 	retryFloor := uint64(0)
-	// in case of non-archive mode, we only backfill the last relevant epochs
-	if !b.archiveBlobs {
-		retentionFloor := currentSlot - min(currentSlot, b.beaconCfg.MinSlotsForBlobsSidecarsRequest())
-		targetSlot = max(targetSlot, retentionFloor)
-		retryFloor = retentionFloor
+	blobRetentionFloor := uint64(0)
+	fuluRetentionFloor := uint64(0)
+	// in case of non-archive mode, we only backfill the last relevant epochs;
+	// a bounded archive stops at its start slot or the serving window, whichever is lower
+	if !b.archiveBlobs || b.archiveFromSlot > 0 {
+		retentionSlot := b.ethClock.GetCurrentSlot()
+		blobRetentionFloor = b.beaconCfg.BlobSidecarServeRangeStartSlot(retentionSlot)
+		if b.archiveBlobs {
+			blobRetentionFloor = clparams.MinBlobRetentionFloor(b.archiveFromSlot, blobRetentionFloor)
+		} else {
+			fuluRetentionFloor = b.beaconCfg.DataColumnSidecarServeRangeStartSlot(retentionSlot)
+		}
+		targetSlot = min(currentSlot, max(targetSlot, blobRetentionFloor))
+		retryFloor = blobRetentionFloor
 	}
 
 	if shouldLog {
 		b.logger.Info("[BlobHistoryDownloader] Downloading blobs backwards", "slot", currentSlot)
 	}
 
+	var scanning bool
 	for currentSlot >= targetSlot {
-		firstUnfrozenSlot := max(targetSlot, b.sn.FrozenBlobs())
-		if currentSlot < firstUnfrozenSlot {
-			break
-		}
+		b.warnBackfillIncomplete()
 		if !b.syncedChecker.Synced() {
 			if err := common.Sleep(b.ctx, 5*time.Second); err != nil {
 				return nil
@@ -344,20 +627,23 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 			continue
 		}
 		if retryPending {
-			if err := b.retryFailedRecoveries(retryFloor); err != nil {
+			if err := b.retryFailedRecoveries(retryFloor, fuluRetentionFloor); err != nil {
 				return err
 			}
 			if b.ctx.Err() != nil {
 				return nil
 			}
 			retryPending = false
-			firstUnfrozenSlot = max(targetSlot, b.sn.FrozenBlobs())
-			if currentSlot < firstUnfrozenSlot {
-				break
-			}
 		}
-
-		batch, visited, err := b.collectIncompleteBlocks(currentSlot, firstUnfrozenSlot)
+		if currentSlot, scanning = b.skipBlobSegments(currentSlot, targetSlot); !scanning {
+			break
+		}
+		// Admit a lagging head into the loop so retries can advance, but do not
+		// recreate non-archive work that has already left the blob-serving range.
+		if currentSlot < blobRetentionFloor {
+			break
+		}
+		batch, visited, err := b.collectIncompleteBlocks(currentSlot, targetSlot, fuluRetentionFloor)
 		if err != nil {
 			return err
 		}
@@ -366,26 +652,34 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 			case <-b.ctx.Done():
 				return b.ctx.Err()
 			case <-logInterval.C:
-				if shouldLog {
-					slotSec := float64(prevLogSlot-currentSlot) / time.Since(prevTime).Seconds()
-					prevLogSlot = currentSlot
-					prevTime = time.Now()
-					progress := 0.0
-					if startSlot > targetSlot {
-						progress = float64(startSlot-currentSlot) / float64(startSlot-targetSlot) * 100
-					}
-					b.logger.Info("[BlobHistoryDownloader] Downloading blobs backwards",
-						"slot", currentSlot, "to", targetSlot,
-						"slots/sec", fmt.Sprintf("%.2f", slotSec),
-						"progress", fmt.Sprintf("%.1f%%", progress),
-						"eta", utils.ETA(currentSlot-targetSlot, slotSec))
+				slotSec := float64(prevLogSlot-currentSlot) / time.Since(prevTime).Seconds()
+				prevLogSlot = currentSlot
+				prevTime = time.Now()
+				progressFloor := b.unfrozenFrom(targetSlot)
+				progress := 0.0
+				if startSlot > progressFloor {
+					processed := startSlot - min(currentSlot, startSlot)
+					progress = float64(processed) / float64(startSlot-progressFloor) * 100
 				}
+				remaining := currentSlot - min(currentSlot, progressFloor)
+				b.logger.Info("[BlobHistoryDownloader] Downloading blobs backwards",
+					"slot", currentSlot, "to", progressFloor,
+					"slots/sec", fmt.Sprintf("%.2f", slotSec),
+					"progress", fmt.Sprintf("%.1f%%", progress),
+					"eta", utils.ETA(remaining, slotSec))
 			default:
 			}
-			if !b.peersAvailable() {
+			if !b.sourcesAvailable() {
 				return nil
 			}
-			if b.processBatch(batch) {
+			if len(b.endpoints) > 0 {
+				// Without peers the blocks the endpoints left wait for the next pass, which rescans them; recovering
+				// them now would only queue every older block as a failed recovery.
+				if batch = b.fetchFromEndpoints(batch); len(batch) > 0 && !b.peersAvailable() {
+					return nil
+				}
+			}
+			if b.recoverFromPeers(batch) {
 				b.highestBackfilledSlot.Store(currentSlot)
 			}
 			if b.ctx.Err() != nil {
@@ -416,14 +710,36 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	return nil
 }
 
-func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor uint64) error {
+func (b *BlobHistoryDownloader) blobSegmentHolds(slot uint64) bool {
+	_, held, done := b.sn.ViewSingleFile(snaptype.BlobSidecars, slot)
+	done()
+	return held
+}
+
+func (b *BlobHistoryDownloader) skipBlobSegments(slot, floor uint64) (uint64, bool) {
+	for b.blobSegmentHolds(slot) {
+		if slot < snaptype.CaplinMergeLimit {
+			return slot, false
+		}
+		slot = slot/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit - 1
+	}
+	return slot, slot >= floor
+}
+
+func (b *BlobHistoryDownloader) unfrozenFrom(floor uint64) uint64 {
+	if b.blobSegmentHolds(max(floor, b.denebStartSlot)) {
+		return max(floor, b.sn.FrozenBlobs())
+	}
+	return floor
+}
+
+func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor, fuluRetentionFloor uint64) error {
 	if len(b.retryRanges) == 0 {
 		return nil
 	}
-	firstUnfrozenSlot := max(retryFloor, b.sn.FrozenBlobs())
-	b.trimRetryRanges(firstUnfrozenSlot)
-	attemptedSlots := make(map[uint64]struct{}, blocksBatchSize)
-	for range blocksBatchSize {
+	b.trimRetryRanges(b.unfrozenFrom(retryFloor))
+	attemptedSlots := make(map[uint64]struct{}, blobRetryBatchSize)
+	for range blobRetryBatchSize {
 		var slot uint64
 		found := false
 		for range len(b.retryRanges) {
@@ -445,7 +761,13 @@ func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor uint64) error {
 			break
 		}
 
-		block, err := b.readRetryBlock(slot)
+		if b.blobSegmentHolds(slot) {
+			b.resolveRetrySlot(slot)
+			continue
+		}
+
+		item, expectsBlobs, err := b.readRetryBlock(slot)
+		block, blockRoot := item.block, item.root
 		if err != nil {
 			if b.ctx.Err() != nil {
 				return nil
@@ -453,11 +775,31 @@ func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor uint64) error {
 			b.logger.Warn("[BlobHistoryDownloader] Failed to read retry block", "slot", slot, "err", err)
 			continue
 		}
-		if block == nil || block.Version() < clparams.DenebVersion || block.GetBlobKzgCommitments() == nil {
+		if block == nil {
 			b.resolveRetrySlot(slot)
 			continue
 		}
-		complete, err := b.retryBlock(block)
+		if b.outsideFuluRetention(block, slot, fuluRetentionFloor) {
+			b.resolveRetrySlot(slot)
+			continue
+		}
+		if block.Version() < clparams.DenebVersion || block.GetBlobKzgCommitments() == nil {
+			b.resolveRetrySlot(slot)
+			continue
+		}
+		if blockRoot == (common.Hash{}) {
+			// Without a canonical root the request would carry the payload-stripped hash, which no
+			// peer can answer. The slot stays queued and is never trimmed, so log it: otherwise the
+			// backfill reports incomplete forever with no output naming the cause.
+			b.logger.Warn("[BlobHistoryDownloader] Retry slot has no canonical root", "slot", slot)
+			continue
+		}
+		if !expectsBlobs {
+			b.resolveRetrySlot(slot)
+			continue
+		}
+		item.retry = true
+		complete, err := b.retryBlock(item)
 		if err != nil {
 			if b.ctx.Err() != nil {
 				return nil
@@ -475,21 +817,29 @@ func (b *BlobHistoryDownloader) retryFailedRecoveries(retryFloor uint64) error {
 	return nil
 }
 
-func (b *BlobHistoryDownloader) readRetryBlock(slot uint64) (*cltypes.SignedBeaconBlock, error) {
+// readRetryBlock reads the block at slot with its canonical root; expectsBlobs is false for a block with no blobs on
+// the network.
+func (b *BlobHistoryDownloader) readRetryBlock(slot uint64) (item incompleteBlock, expectsBlobs bool, err error) {
 	tx, err := b.indiciesDB.BeginRo(b.ctx)
 	if err != nil {
-		return nil, err
+		return item, false, err
 	}
 	defer tx.Rollback()
-	return b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, slot)
+	item.block, err = b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, slot)
+	if err != nil || item.block == nil {
+		return item, false, err
+	}
+	if item.root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, slot); err != nil || item.root == (common.Hash{}) {
+		return item, true, err
+	}
+	expected, unresolved, err := blobfetch.ExpectedBlobs(b.ctx, tx, b.blockReader, item.root, item.block)
+	item.payloadUnresolved = unresolved
+	return item, expected > 0, err
 }
 
-func (b *BlobHistoryDownloader) retryBlock(block *cltypes.SignedBeaconBlock) (bool, error) {
+func (b *BlobHistoryDownloader) retryBlock(item incompleteBlock) (bool, error) {
+	block, blockRoot := item.block, item.root
 	if block.Version() < clparams.FuluVersion {
-		blockRoot, err := block.Block.HashSSZ()
-		if err != nil {
-			return false, err
-		}
 		_, complete, err := b.storedBlobSidecarsComplete(b.ctx, block, blockRoot)
 		if err != nil {
 			b.logger.Warn("[BlobHistoryDownloader] Failed to read stored blob sidecars during retry", "slot", block.GetSlot(), "err", err)
@@ -499,7 +849,7 @@ func (b *BlobHistoryDownloader) retryBlock(block *cltypes.SignedBeaconBlock) (bo
 			return true, nil
 		}
 	}
-	return b.processBatch([]*cltypes.SignedBeaconBlock{block}), nil
+	return b.processBatch([]incompleteBlock{item}), nil
 }
 
 func (b *BlobHistoryDownloader) addRetrySlot(slot uint64) {
@@ -659,16 +1009,9 @@ func (r blobRetryRange) workCountWithoutCache() uint64 {
 	return width + 1
 }
 
-func (r blobRetryRange) intervalCount() int {
-	if r.intervals == nil {
-		return 1
-	}
-	return r.intervals.Len()
-}
-
-func (b *BlobHistoryDownloader) addRetryBlocks(blocks []*cltypes.SignedBeaconBlock) {
-	for _, block := range blocks {
-		b.addRetrySlot(block.GetSlot())
+func (b *BlobHistoryDownloader) addRetryBlocks(blocks []incompleteBlock) {
+	for _, item := range blocks {
+		b.addRetrySlot(item.block.GetSlot())
 	}
 }
 
@@ -821,6 +1164,12 @@ func (r *blobRetryRange) trimBefore(floor uint64) {
 	}
 }
 
+// sourcesAvailable reports whether a pass can fetch anything: endpoints do not need peers, and the peer steps check
+// for peers themselves.
+func (b *BlobHistoryDownloader) sourcesAvailable() bool {
+	return len(b.endpoints) > 0 || b.peersAvailable()
+}
+
 func (b *BlobHistoryDownloader) peersAvailable() bool {
 	peers, err := b.rpc.Peers()
 	if err != nil {
@@ -836,16 +1185,16 @@ func (b *BlobHistoryDownloader) peersAvailable() bool {
 
 // collectIncompleteBlocks scans backwards from currentSlot for Deneb+ blocks still
 // missing blobs. Its read tx is released before the caller's network download.
-func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot uint64) (batch []*cltypes.SignedBeaconBlock, visited uint64, err error) {
+func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot, fuluRetentionFloor uint64) (batch []incompleteBlock, visited uint64, err error) {
 	tx, err := b.indiciesDB.BeginRo(b.ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer tx.Rollback()
 
-	batch = make([]*cltypes.SignedBeaconBlock, 0, blocksBatchSize)
+	batch = make([]incompleteBlock, 0, blocksBatchSize)
 	for ; visited < blocksBatchSize; visited++ {
-		if currentSlot < visited || currentSlot-visited < targetSlot {
+		if currentSlot < visited || currentSlot-visited < targetSlot || b.blobSegmentHolds(currentSlot-visited) {
 			break
 		}
 		block, err := b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, currentSlot-visited)
@@ -858,10 +1207,14 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot 
 		if block.Version() < clparams.DenebVersion {
 			break
 		}
+		slot := currentSlot - visited
+		if b.outsideFuluRetention(block, slot, fuluRetentionFloor) {
+			continue
+		}
 		// The canonical root from the index, never block.Block.HashSSZ():
 		// ReadBeaconBlockBodyBySlot strips the execution payload, so hashing the block yields a
 		// root that never existed on chain and the blob-store lookup below always misses.
-		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, currentSlot-visited)
+		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -870,7 +1223,7 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot 
 			// canonical index, so a zero root means indexing has not caught up rather than an empty
 			// slot. Failing the pass leaves the target and completion state intact; skipping would
 			// count the slot as visited and let the pass report success with its blobs unfetched.
-			return nil, 0, fmt.Errorf("no canonical block root for slot %d: snapshot indexing has not caught up", currentSlot-visited)
+			return nil, 0, fmt.Errorf("no canonical block root for slot %d: snapshot indexing has not caught up", slot)
 		}
 		commitments := block.Block.Body.GetBlobKzgCommitments()
 		if commitments == nil {
@@ -879,12 +1232,19 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot 
 			b.logger.Warn("[BlobHistoryDownloader] skipping block with nil kzg commitments", "slot", block.Block.Slot, "version", block.Version())
 			continue
 		}
+		expected, payloadUnresolved, err := blobfetch.ExpectedBlobs(b.ctx, tx, b.blockReader, blockRoot, block)
+		if err != nil {
+			return nil, 0, err
+		}
+		if expected == 0 && commitments.Len() > 0 {
+			continue
+		}
 		blobsCount, err := b.blobStorage.KzgCommitmentsCount(b.ctx, blockRoot)
 		if err != nil {
 			return nil, 0, err
 		}
 		if commitments.Len() == int(blobsCount) {
-			available, err := b.storedSidecarsAvailable(blockRoot, currentSlot-visited, commitments.Len())
+			available, err := b.storedSidecarsAvailable(blockRoot, slot, commitments.Len())
 			if err != nil {
 				return nil, 0, err
 			}
@@ -892,20 +1252,18 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot 
 				continue
 			}
 		}
-		batch = append(batch, block)
+		batch = append(batch, incompleteBlock{block: block, root: blockRoot, payloadUnresolved: payloadUnresolved})
 	}
 	return batch, visited, nil
 }
 
-// storedSidecarsAvailable reports whether a count-equal slot is actually backed by files. Pruning
-// drops sidecar files but leaves their count rows, and a rewrite can fail partway, so on an archive
-// node a matching count alone is not evidence the store can serve the slot.
-//
-// Non-archive nodes prune on purpose, so a missing file there is expected and must not be re-queued.
+func (b *BlobHistoryDownloader) outsideFuluRetention(block *cltypes.SignedBeaconBlock, slot, retentionFloor uint64) bool {
+	return block.Version() >= clparams.FuluVersion && slot < retentionFloor
+}
+
+// storedSidecarsAvailable reports whether a count-equal slot is actually backed by files, since
+// pruning drops sidecar files but leaves their count rows.
 func (b *BlobHistoryDownloader) storedSidecarsAvailable(blockRoot common.Hash, slot uint64, commitments int) (bool, error) {
-	if !b.archiveBlobs {
-		return true, nil
-	}
 	for idx := range commitments {
 		exists, err := b.blobStorage.BlobSidecarExists(b.ctx, slot, blockRoot, uint64(idx))
 		if err != nil {
@@ -918,14 +1276,24 @@ func (b *BlobHistoryDownloader) storedSidecarsAvailable(blockRoot common.Hash, s
 	return true, nil
 }
 
-func (b *BlobHistoryDownloader) processBatch(batch []*cltypes.SignedBeaconBlock) bool {
-	fuluBlocks := make([]*cltypes.SignedBeaconBlock, 0, len(batch))
-	denebBlocks := make([]*cltypes.SignedBeaconBlock, 0, len(batch))
-	for _, block := range batch {
-		if block.Version() >= clparams.FuluVersion {
-			fuluBlocks = append(fuluBlocks, block)
+func (b *BlobHistoryDownloader) processBatch(batch []incompleteBlock) bool {
+	if len(b.endpoints) > 0 {
+		batch = b.fetchFromEndpoints(batch)
+	}
+	return b.recoverFromPeers(batch)
+}
+
+func (b *BlobHistoryDownloader) recoverFromPeers(batch []incompleteBlock) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	fuluBlocks := make([]incompleteBlock, 0, len(batch))
+	denebBlocks := make([]incompleteBlock, 0, len(batch))
+	for _, item := range batch {
+		if item.block.Version() >= clparams.FuluVersion {
+			fuluBlocks = append(fuluBlocks, item)
 		} else {
-			denebBlocks = append(denebBlocks, block)
+			denebBlocks = append(denebBlocks, item)
 		}
 	}
 	complete := true
@@ -941,30 +1309,26 @@ func (b *BlobHistoryDownloader) processBatch(batch []*cltypes.SignedBeaconBlock)
 	return complete
 }
 
-func (b *BlobHistoryDownloader) recoverDenebBlobs(blocks []*cltypes.SignedBeaconBlock) bool {
-	requestedBlocks := make([]*cltypes.SignedBeaconBlock, 0, len(blocks))
-	for _, block := range blocks {
-		if block.GetBlobKzgCommitments().Len() == 0 {
+func (b *BlobHistoryDownloader) recoverDenebBlobs(blocks []incompleteBlock) bool {
+	requestedBlocks := make([]incompleteBlock, 0, len(blocks))
+	for _, item := range blocks {
+		if item.block.GetBlobKzgCommitments().Len() == 0 {
 			continue
 		}
-		requestedBlocks = append(requestedBlocks, block)
+		requestedBlocks = append(requestedBlocks, item)
 	}
 	if len(requestedBlocks) == 0 {
 		return true
 	}
-	req, err := BlobsIdentifiersFromBlocks(requestedBlocks, b.beaconCfg)
+	req, err := blobsIdentifiersFromRootedBlocks(requestedBlocks, b.beaconCfg)
 	if err != nil {
 		b.logger.Debug("[BlobHistoryDownloader] Error generating blob identifiers", "err", err)
-		for _, block := range requestedBlocks {
-			b.addRetrySlot(block.GetSlot())
-		}
+		b.addRetryBlocks(requestedBlocks)
 		return false
 	}
 	batch, err := newDenebRecoveryBatch(requestedBlocks, req)
 	if err != nil {
-		for _, block := range requestedBlocks {
-			b.addRetrySlot(block.GetSlot())
-		}
+		b.addRetryBlocks(requestedBlocks)
 		return false
 	}
 	if !b.peersAvailable() {
@@ -988,11 +1352,8 @@ func (b *BlobHistoryDownloader) recoverDenebBlobs(blocks []*cltypes.SignedBeacon
 	}
 	requestFailed := err != nil
 	complete := !requestFailed
-	for _, block := range blocks {
-		blockRoot, err := block.Block.HashSSZ()
-		if err != nil {
-			return false
-		}
+	for _, item := range blocks {
+		block, blockRoot := item.block, item.root
 		if requestFailed {
 			group := batch.groups[blockRoot]
 			if group == nil || !group.stored {
@@ -1026,7 +1387,7 @@ type denebRecoveryBatch struct {
 	verifier func([]*cltypes.BlobSidecar, func(*cltypes.SignedBeaconBlockHeader) error) error
 }
 
-func newDenebRecoveryBatch(blocks []*cltypes.SignedBeaconBlock, req *solid.ListSSZ[*cltypes.BlobIdentifier]) (*denebRecoveryBatch, error) {
+func newDenebRecoveryBatch(blocks []incompleteBlock, req *solid.ListSSZ[*cltypes.BlobIdentifier]) (*denebRecoveryBatch, error) {
 	batch := &denebRecoveryBatch{
 		groups: make(map[common.Hash]*requestedBlobBlock, len(blocks)),
 		order:  make([]common.Hash, 0, len(blocks)),
@@ -1035,12 +1396,8 @@ func newDenebRecoveryBatch(blocks []*cltypes.SignedBeaconBlock, req *solid.ListS
 		},
 	}
 	blocksByRoot := make(map[common.Hash]*cltypes.SignedBeaconBlock, len(blocks))
-	for _, block := range blocks {
-		root, err := block.Block.HashSSZ()
-		if err != nil {
-			return nil, err
-		}
-		blocksByRoot[root] = block
+	for _, item := range blocks {
+		blocksByRoot[item.root] = item.block
 	}
 	for i := range req.Len() {
 		id := req.Get(i)
@@ -1167,20 +1524,17 @@ func (b *denebRecoveryBatch) remaining() *solid.ListSSZ[*cltypes.BlobIdentifier]
 	return remaining
 }
 
-// recoverFuluColumns recovers blobs from PeerDAS columns, bounding each attempt so
-// columns no peer still serves can't block the backfill indefinitely.
-func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []*cltypes.SignedBeaconBlock) bool {
-	completeBatch := true
-	for i, block := range blocks {
-		blockRoot, err := block.Block.HashSSZ()
-		if err != nil {
-			b.addRetryBlocks(blocks[i:])
-			b.logger.Warn("[BlobHistoryDownloader] Failed to hash recovered block", "err", err, "slot", block.GetSlot())
-			return false
-		}
+// recoverFuluColumns recovers a batch of blobs from PeerDAS columns. A single
+// PeerDAS call lets its recovery workers process blocks concurrently; the batch
+// timeout bounds the attempt so unavailable historical columns cannot block the
+// backfill indefinitely.
+func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []incompleteBlock) bool {
+	candidates := make([]incompleteBlock, 0, len(blocks))
+	for i, item := range blocks {
+		block, blockRoot := item.block, item.root
 		commitments := block.GetBlobKzgCommitments()
 		if commitments == nil {
-			b.addRetryBlocks(blocks[i:])
+			b.addRetryBlocks(blocks)
 			b.logger.Warn("[BlobHistoryDownloader] Blob recovery completed without commitments", "slot", block.GetSlot())
 			return false
 		}
@@ -1189,41 +1543,67 @@ func (b *BlobHistoryDownloader) recoverFuluColumns(blocks []*cltypes.SignedBeaco
 		}
 		ctx, cancel := context.WithTimeout(b.ctx, b.columnBackfillTimeout)
 		_, complete, err := b.storedBlobSidecarsComplete(ctx, block, blockRoot)
+		cancel()
 		if err != nil {
-			cancel()
-			b.addRetryBlocks(blocks[i:])
+			b.addRetryBlocks(append(candidates, blocks[i:]...))
 			b.logger.Warn("[BlobHistoryDownloader] Failed to read stored blobs", "err", err, "slot", block.GetSlot())
 			return false
 		}
-		if complete {
-			cancel()
-			continue
+		if !complete {
+			candidates = append(candidates, item)
 		}
-		if !b.peersAvailable() {
-			cancel()
-			b.addRetryBlocks(blocks[i:])
-			return false
-		}
-		peerDas := b.peerDasGetter.GetPeerDas()
-		err = peerDas.DownloadColumnsAndRecoverBlobs(ctx, []cltypes.ColumnSyncableSignedBlock{block})
-		if err != nil {
-			cancel()
-			b.addRetryBlocks(blocks[i:])
-			b.logger.Warn("[BlobHistoryDownloader] Error recovering blobs from block", "err", err, "slot", block.GetSlot())
-			return false
-		}
-		stored, complete, err := b.waitForStoredBlobSidecars(ctx, block, blockRoot)
+	}
+	if len(candidates) == 0 {
+		return true
+	}
+	if !b.peersAvailable() {
+		b.addRetryBlocks(candidates)
+		return false
+	}
+
+	columnBlocks := make([]cltypes.ColumnSyncableSignedBlock, 0, len(candidates))
+	for _, item := range candidates {
+		columnBlocks = append(columnBlocks, rootedColumnBlock{SignedBeaconBlock: item.block, root: item.root})
+	}
+	ctx, cancel := context.WithTimeout(b.ctx, b.columnBackfillTimeout)
+	err := b.peerDasGetter.GetPeerDas().DownloadColumnsAndRecoverBlobs(ctx, columnBlocks)
+	if err != nil {
 		cancel()
+		b.addRetryBlocks(candidates)
+		b.logger.Warn("[BlobHistoryDownloader] Error recovering blobs from block batch", "err", err, "slots", blockSlots(candidates))
+		return false
+	}
+
+	completeBatch := true
+	for _, item := range candidates {
+		stored, complete, err := b.waitForStoredBlobSidecars(ctx, item.block, item.root)
+		if err != nil && ctx.Err() != nil && b.ctx.Err() == nil {
+			// Re-check with a fresh context: the shared batch deadline must not
+			// fail a block that is already durable.
+			checkCtx, checkCancel := context.WithTimeout(b.ctx, blobRetryCheckTimeout)
+			stored, complete, err = b.storedBlobSidecarsComplete(checkCtx, item.block, item.root)
+			checkCancel()
+		}
 		if err != nil || !complete {
-			b.addRetrySlot(block.GetSlot())
+			b.addRetrySlot(item.block.GetSlot())
 			completeBatch = false
-			b.logger.Warn("[BlobHistoryDownloader] Blob recovery did not satisfy durable postcondition", "err", err, "slot", block.GetSlot(), "stored", stored, "expected", commitments.Len())
+			b.logger.Warn("[BlobHistoryDownloader] Blob recovery did not satisfy durable postcondition", "err", err, "slot", item.block.GetSlot(), "stored", stored, "expected", item.block.GetBlobKzgCommitments().Len())
 			if b.ctx.Err() != nil {
+				cancel()
 				return false
 			}
 		}
 	}
+	cancel()
 	return completeBatch
+}
+
+func blockSlots(blocks []incompleteBlock) []uint64 {
+	slots := make([]uint64, 0, len(blocks))
+	for _, item := range blocks {
+		slots = append(slots, item.block.GetSlot())
+	}
+	return slots
 }
 
 func (b *BlobHistoryDownloader) waitForStoredBlobSidecars(ctx context.Context, block *cltypes.SignedBeaconBlock, blockRoot common.Hash) (uint32, bool, error) {

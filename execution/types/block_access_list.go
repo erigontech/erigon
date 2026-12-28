@@ -16,12 +16,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
-	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/node/gointerfaces"
-	"github.com/erigontech/erigon/node/gointerfaces/executionproto"
-	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
 type BlockAccessList []AccountChanges
@@ -31,8 +28,8 @@ type BlockAccessListSidecar struct {
 	bal               BlockAccessList
 	raw               atomic.Pointer[[]byte]
 	hash              atomic.Pointer[common.Hash]
-	validated         atomic.Bool
-	validatedGasLimit atomic.Uint64
+	validatedMaxItems atomic.Pointer[uint64]
+	validatedTxCount  atomic.Pointer[int]
 }
 
 // NewBlockAccessListSidecar wraps a decoded BAL that must not be mutated afterwards.
@@ -51,7 +48,46 @@ func DecodeBlockAccessListSidecar(data []byte) (*BlockAccessListSidecar, error) 
 // DecodeBlockAccessListSidecarOwned decodes a BAL and takes ownership of its canonical RLP bytes.
 // The caller must not mutate data after the call.
 func DecodeBlockAccessListSidecarOwned(data []byte) (*BlockAccessListSidecar, error) {
-	bal, err := DecodeBlockAccessListBytes(data)
+	return decodeBlockAccessListSidecar(data, nil)
+}
+
+// DecodeBlockAccessListSidecarForHeader takes ownership of data and bounds decoded items by the block gas limit.
+func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64, bogota bool) (*BlockAccessListSidecar, error) {
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
+		remaining: BalMaxItems(gasLimit, bogota),
+		maxIndex:  math.MaxUint32,
+	})
+}
+
+// DecodeBlockAccessListSidecarForBlock also bounds change indices by the transaction count and takes ownership of data.
+func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int, bogota bool) (*BlockAccessListSidecar, error) {
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
+		remaining: BalMaxItems(gasLimit, bogota),
+		maxIndex:  uint64(txCount) + 1,
+	})
+}
+
+// balHashWhileDecodingBytes is the size from which a BAL decoded for a header is hashed on another core as it decodes.
+const balHashWhileDecodingBytes = 64 << 10
+
+// decodeBlockAccessListSidecarHashed is for a BAL checked against a header hash, which takes as long as the decode.
+func decodeBlockAccessListSidecarHashed(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
+	if len(data) < balHashWhileDecodingBytes {
+		return decodeBlockAccessListSidecar(data, budget)
+	}
+	hash := make(chan common.Hash, 1)
+	go func() { hash <- crypto.Keccak256Hash(data) }()
+	sidecar, err := decodeBlockAccessListSidecar(data, budget)
+	h := <-hash
+	if err != nil {
+		return nil, err
+	}
+	sidecar.hash.Store(&h)
+	return sidecar, nil
+}
+
+func decodeBlockAccessListSidecar(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
+	bal, err := decodeBlockAccessListBytes(data, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -109,19 +145,39 @@ func (s *BlockAccessListSidecar) cacheHash(raw []byte) common.Hash {
 	return *s.hash.Load()
 }
 
-// ValidateForBlock validates once for each distinct gas limit.
-func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64) error {
+// ValidateForHeader validates once for each distinct item limit.
+func (s *BlockAccessListSidecar) ValidateForHeader(gasLimit uint64, bogota bool) error {
 	if s == nil {
 		return nil
 	}
-	if s.validated.Load() && s.validatedGasLimit.Load() == gasLimit {
+	maxItems := BalMaxItems(gasLimit, bogota)
+	if validated := s.validatedMaxItems.Load(); validated != nil && *validated == maxItems {
 		return nil
 	}
-	if err := s.bal.ValidateForBlock(gasLimit); err != nil {
+	if err := s.bal.ValidateForHeader(gasLimit, bogota); err != nil {
 		return err
 	}
-	s.validatedGasLimit.Store(gasLimit)
-	s.validated.Store(true)
+	s.validatedMaxItems.Store(&maxItems)
+	return nil
+}
+
+// ValidateForBlock also rejects block access indices beyond len(transactions)+1, the
+// post-execution index, so a spurious change fails before the block executes. The
+// index pass is memoized for each distinct transaction count.
+func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64, txCount int, bogota bool) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.ValidateForHeader(gasLimit, bogota); err != nil {
+		return err
+	}
+	if validated := s.validatedTxCount.Load(); validated != nil && *validated == txCount {
+		return nil
+	}
+	if err := s.bal.validateBlockAccessIndices(txCount); err != nil {
+		return err
+	}
+	s.validatedTxCount.Store(&txCount)
 	return nil
 }
 
@@ -138,30 +194,52 @@ func (s *BlockAccessListSidecar) copy() *BlockAccessListSidecar {
 		hashCopy := *hash
 		cpy.hash.Store(&hashCopy)
 	}
-	if s.validated.Load() {
-		cpy.validatedGasLimit.Store(s.validatedGasLimit.Load())
-		cpy.validated.Store(true)
+	if validated := s.validatedMaxItems.Load(); validated != nil {
+		maxItems := *validated
+		cpy.validatedMaxItems.Store(&maxItems)
+	}
+	if validated := s.validatedTxCount.Load(); validated != nil {
+		txCount := *validated
+		cpy.validatedTxCount.Store(&txCount)
 	}
 	return cpy
 }
 
-// DOS protection from very large RLP inputs, remove later if unnecessary
-const (
-	maxBlockAccessListBytes     = 4 << 20 // 4 MiB, >0.93 MiB worst-case described in EIP
-	maxBlockAccessAccounts      = 1 << 19 // 524,288 accounts ~= 350 accounts per tx at 1500 tx/block
-	maxSlotChangesPerAccount    = 1 << 18 // 262,144 slots per account
-	maxStorageChangesPerSlot    = 1 << 18
-	maxStorageReadsPerAccount   = 1 << 18
-	maxIndexedChangesPerAccount = 1 << 18
+// EIP-7928: bal_items <= block_gas_limit / BalItemCost
+const BalItemCost = 2000
 
-	// EIP-7928: bal_items <= block_gas_limit / BalItemCost
-	BalItemCost = 2000
-)
+// EIP-8483: from Bogota the limit also allows this many system items.
+const BalSystemItems = 12000
+
+// BalMaxItems is the EIP-7928 limit on the items of a block access list.
+func BalMaxItems(gasLimit uint64, bogota bool) uint64 {
+	maxItems := gasLimit / BalItemCost
+	if bogota {
+		maxItems += BalSystemItems
+	}
+	return maxItems
+}
+
+type blockAccessListDecodeBudget struct {
+	remaining uint64
+	maxIndex  uint64
+}
+
+func (budget *blockAccessListDecodeBudget) takeItem() error {
+	if budget == nil {
+		return nil
+	}
+	if budget.remaining == 0 {
+		return fmt.Errorf("%w: block access list too large", ErrInvalidBlockAccessList)
+	}
+	budget.remaining--
+	return nil
+}
 
 type AccountChanges struct {
-	Address        accounts.Address
+	Address        common.Address
 	StorageChanges []SlotChanges
-	StorageReads   []accounts.StorageKey
+	StorageReads   []common.Hash
 	BalanceChanges []*BalanceChange
 	NonceChanges   []*NonceChange
 	CodeChanges    []*CodeChange
@@ -187,6 +265,8 @@ type NonceChange struct {
 	Value uint64
 }
 
+// CodeChange records an account's new code at a block access index.
+// Empty Bytecode clears the code. Unchanged code has no entry.
 type CodeChange struct {
 	Index    uint32
 	Bytecode []byte
@@ -303,7 +383,7 @@ func (ac *AccountChanges) EncodeRLP(w io.Writer) error {
 	if _, err := w.Write(b[:1]); err != nil {
 		return err
 	}
-	address := ac.Address.Value()
+	address := ac.Address
 	if _, err := w.Write(address[:]); err != nil {
 		return err
 	}
@@ -324,52 +404,46 @@ func (ac *AccountChanges) EncodeRLP(w io.Writer) error {
 }
 
 func (ac *AccountChanges) DecodeRLP(s *rlp.Stream) error {
-	if size, err := s.List(); err != nil {
+	return ac.decodeRLP(s, nil, &blockAccessListArena{})
+}
+
+func (ac *AccountChanges) decodeRLP(s *rlp.Stream, budget *blockAccessListDecodeBudget, arena *blockAccessListArena) error {
+	if _, err := s.List(); err != nil {
 		return err
-	} else if size > maxBlockAccessListBytes {
-		return fmt.Errorf("account changes payload exceeds maximum size (%d bytes)", size)
 	}
 
 	address, err := s.Addr()
 	if err != nil {
 		return fmt.Errorf("read Address: %w", err)
 	}
-	ac.Address = accounts.InternAddress(address)
-	list, err := decodeSlotChangesList(s)
+	ac.Address = address
+	slots, err := decodeSlotChangesList(s, budget, arena)
 	if err != nil {
-		return err
+		return fmt.Errorf("read StorageChanges: %w", err)
 	}
-	ac.StorageChanges = nil
-	if len(list) > 0 {
-		ac.StorageChanges = make([]SlotChanges, len(list))
-		for i, sc := range list {
-			if sc != nil {
-				ac.StorageChanges[i] = *sc
-			}
-		}
-	}
+	ac.StorageChanges = slots
 
-	reads, err := decodeStorageKeys(s)
+	reads, err := decodeStorageKeys(s, budget, arena)
 	if err != nil {
-		return err
+		return fmt.Errorf("read StorageReads: %w", err)
 	}
 	ac.StorageReads = reads
 
-	tmpBalances, err := decodeBalanceChanges(s)
+	tmpBalances, err := decodeChangeList(s, budget, &arena.balances, &arena.balancePtrs, (*BalanceChange).DecodeRLP)
 	if err != nil {
-		return err
+		return fmt.Errorf("read BalanceChanges: %w", err)
 	}
 	ac.BalanceChanges = tmpBalances
 
-	nonces, err := decodeNonceChanges(s)
+	nonces, err := decodeChangeList(s, budget, &arena.nonces, &arena.noncePtrs, (*NonceChange).DecodeRLP)
 	if err != nil {
-		return err
+		return fmt.Errorf("read NonceChanges: %w", err)
 	}
 	ac.NonceChanges = nonces
 
-	codes, err := decodeCodeChanges(s)
+	codes, err := decodeChangeList(s, budget, &arena.codes, &arena.codePtrs, (*CodeChange).DecodeRLP)
 	if err != nil {
-		return err
+		return fmt.Errorf("read CodeChanges: %w", err)
 	}
 	ac.CodeChanges = codes
 
@@ -409,6 +483,19 @@ func (ac *AccountChanges) Normalize() {
 	}
 }
 
+func (ac *AccountChanges) Equal(other *AccountChanges) bool {
+	return ac.Address == other.Address &&
+		slices.EqualFunc(ac.StorageChanges, other.StorageChanges, func(a, b SlotChanges) bool {
+			return a.Slot == b.Slot && slices.EqualFunc(a.Changes, b.Changes, func(x, y *StorageChange) bool { return *x == *y })
+		}) &&
+		slices.Equal(ac.StorageReads, other.StorageReads) &&
+		slices.EqualFunc(ac.BalanceChanges, other.BalanceChanges, func(x, y *BalanceChange) bool { return *x == *y }) &&
+		slices.EqualFunc(ac.NonceChanges, other.NonceChanges, func(x, y *NonceChange) bool { return *x == *y }) &&
+		slices.EqualFunc(ac.CodeChanges, other.CodeChanges, func(x, y *CodeChange) bool {
+			return x.Index == y.Index && bytes.Equal(x.Bytecode, y.Bytecode)
+		})
+}
+
 func (sc *SlotChanges) EncodingSize() int {
 	size := rlp.Uint256Len(hashToUint256(sc.Slot.Value())) // minimal slot key
 	changesLen := encodingSizeBlockAccessList(sc.Changes)
@@ -432,19 +519,21 @@ func (sc *SlotChanges) EncodeRLP(w io.Writer) error {
 }
 
 func (sc *SlotChanges) DecodeRLP(s *rlp.Stream) error {
-	if size, err := s.List(); err != nil {
+	return sc.decodeRLP(s, nil, &blockAccessListArena{})
+}
+
+func (sc *SlotChanges) decodeRLP(s *rlp.Stream, budget *blockAccessListDecodeBudget, arena *blockAccessListArena) error {
+	if _, err := s.List(); err != nil {
 		return err
-	} else if size > maxBlockAccessListBytes {
-		return fmt.Errorf("slot changes payload exceeds maximum size (%d bytes)", size)
 	}
 	slot, err := decodeMinimalHash(s)
 	if err != nil {
 		return fmt.Errorf("read Slot: %w", err)
 	}
 	sc.Slot = accounts.InternKey(slot)
-	changes, err := decodeStorageChanges(s)
+	changes, err := decodeChangeList(s, budget, &arena.storage, &arena.storagePtrs, (*StorageChange).DecodeRLP)
 	if err != nil {
-		return err
+		return fmt.Errorf("read Changes: %w", err)
 	}
 	sc.Changes = changes
 
@@ -646,10 +735,8 @@ func sortByIndex[T interface{ GetIndex() uint32 }](changes []T) {
 	})
 }
 
-func sortHashes(hashes []accounts.StorageKey) {
-	slices.SortFunc(hashes, func(a, b accounts.StorageKey) int {
-		return a.Cmp(b)
-	})
+func sortHashes(hashes []common.Hash) {
+	slices.SortFunc(hashes, common.Hash.Cmp)
 }
 
 type blockAccessListRLPItem interface {
@@ -690,26 +777,26 @@ func encodeBlockAccessList[T blockAccessListRLPItem](items []T, w io.Writer, buf
 	return nil
 }
 
-func encodeHashList(hashes []accounts.StorageKey, w io.Writer, buf []byte) error {
+func encodeHashList(hashes []common.Hash, w io.Writer, buf []byte) error {
 	total := 0
 	for i := range hashes {
-		total += rlp.Uint256Len(hashToUint256(hashes[i].Value()))
+		total += rlp.Uint256Len(hashToUint256(hashes[i]))
 	}
 	if err := rlp.EncodeListPrefix(total, w, buf); err != nil {
 		return err
 	}
 	for i := range hashes {
-		if err := rlp.EncodeUint256(hashToUint256(hashes[i].Value()), w, buf); err != nil {
+		if err := rlp.EncodeUint256(hashToUint256(hashes[i]), w, buf); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func encodingSizeHashList(hashes []accounts.StorageKey) int {
+func encodingSizeHashList(hashes []common.Hash) int {
 	size := 0
 	for i := range hashes {
-		size += rlp.Uint256Len(hashToUint256(hashes[i].Value()))
+		size += rlp.Uint256Len(hashToUint256(hashes[i]))
 	}
 	return rlp.ListPrefixLen(size) + size
 }
@@ -717,58 +804,185 @@ func encodingSizeHashList(hashes []accounts.StorageKey) int {
 // ErrInvalidBlockAccessList marks a well-formed but semantically invalid block access list.
 var ErrInvalidBlockAccessList = errors.New("invalid block access list")
 
-func decodeBlockAccessList(out *BlockAccessList, s *rlp.Stream) error {
+func decodeBlockAccessList(out *BlockAccessList, s *rlp.Stream, budget *blockAccessListDecodeBudget) error {
 	size, err := s.List()
 	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			// EOL at List() time means the BAL value is missing/pruned,
-			// not that an empty list (0xc0) was decoded. Return nil.
-			*out = nil
-			return nil
-		}
 		return err
 	}
-	if size > maxBlockAccessListBytes {
-		return fmt.Errorf("block access list payload exceeds maximum size (%d bytes)", size)
-	}
-	var changes []*AccountChanges
-
-	for {
+	// EIP-7928: a genuine empty list (0xc0) decodes to an initialized empty slice, not nil.
+	bal := make(BlockAccessList, 0, accountChangesCount(s.Peek(), size, budget))
+	arena := newBlockAccessListArena(s.Peek(), size, budget)
+	for s.MoreDataInList() {
+		if err := budget.takeItem(); err != nil {
+			return err
+		}
 		var ac AccountChanges
-		if err = ac.DecodeRLP(s); err != nil {
-			break
+		if err := ac.decodeRLP(s, budget, &arena); err != nil {
+			return err
 		}
-		acCopy := ac
-		changes = append(changes, &acCopy)
-		if len(changes) > maxBlockAccessAccounts {
-			err = fmt.Errorf("block access list exceeds maximum accounts (%d)", maxBlockAccessAccounts)
-			break
+		if budget != nil && len(bal) > 0 && bytes.Compare(bal[len(bal)-1].Address[:], ac.Address[:]) >= 0 {
+			return fmt.Errorf("%w: account addresses must be strictly increasing", ErrInvalidBlockAccessList)
 		}
+		bal = append(bal, ac)
 	}
-	if err := checkErrListEnd(s, err); err != nil {
+	if err := s.ListEnd(); err != nil {
 		return err
-	}
-	if len(changes) == 0 {
-		// EIP-7928: a genuine empty list (0xc0) was successfully decoded.
-		// Return an initialized empty slice, not nil.
-		*out = make(BlockAccessList, 0)
-		return nil
-	}
-	bal := make(BlockAccessList, len(changes))
-	for i, ac := range changes {
-		if ac != nil {
-			bal[i] = *ac
-		}
 	}
 	*out = bal
 	return nil
 }
 
+// minAccountChangesLen is the encoded size of an entry with no changes: list prefix, address, five empty lists.
+const minAccountChangesLen = 1 + 1 + length.Addr + 5
+
+// accountChangesCount returns how many entries a list body holds, so decoding allocates once; it is 0 when the stream
+// is not slice-backed. The count is capped by size/minAccountChangesLen and by the items the budget still allows, so a
+// malformed list cannot reserve more than it could decode.
+func accountChangesCount(body []byte, size uint64, budget *blockAccessListDecodeBudget) int {
+	if uint64(len(body)) < size {
+		return 0
+	}
+	n, err := rlp.CountValues(body[:size])
+	if err != nil {
+		return 0
+	}
+	limit := size / minAccountChangesLen
+	if budget != nil {
+		limit = min(limit, budget.remaining)
+	}
+	return int(min(uint64(n), limit))
+}
+
+// blockAccessListArena backs the lists of every entry, so decoding allocates once per kind instead of once per item.
+type blockAccessListArena struct {
+	slots       []SlotChanges
+	reads       []common.Hash
+	storage     []StorageChange
+	storagePtrs []*StorageChange
+	balances    []BalanceChange
+	balancePtrs []*BalanceChange
+	nonces      []NonceChange
+	noncePtrs   []*NonceChange
+	codes       []CodeChange
+	codePtrs    []*CodeChange
+}
+
+// newBlockAccessListArena sizes each kind from a walk of the list body. The walk only counts items present in the body,
+// at most maxIndex+1 per change list (its indices strictly increase), and the budget caps what it charges, so a
+// malformed list cannot reserve more than a valid one could hold.
+func newBlockAccessListArena(body []byte, size uint64, budget *blockAccessListDecodeBudget) blockAccessListArena {
+	if uint64(len(body)) < size {
+		return blockAccessListArena{}
+	}
+	changesPerList := math.MaxInt
+	if budget != nil {
+		changesPerList = int(min(budget.maxIndex+1, math.MaxInt))
+	}
+	c := countBlockAccessListItems(body[:size], changesPerList)
+	remaining := uint64(math.MaxUint64)
+	if budget != nil {
+		remaining = budget.remaining
+	}
+	// Slots and storage reads are charged to the budget together; change records are not charged, so each change
+	// kind is capped by the budget on its own.
+	charged := remaining
+	take := func(n int) int {
+		k := min(uint64(n), charged)
+		charged -= k
+		return int(k)
+	}
+	capped := func(n int) int { return int(min(uint64(n), remaining)) }
+	slots, reads := take(c.slots), take(c.reads)
+	storage, balances, nonces, codes := capped(c.storage), capped(c.balances), capped(c.nonces), capped(c.codes)
+	return blockAccessListArena{
+		slots:       make([]SlotChanges, 0, slots),
+		reads:       make([]common.Hash, 0, reads),
+		storage:     make([]StorageChange, 0, storage),
+		storagePtrs: make([]*StorageChange, 0, storage),
+		balances:    make([]BalanceChange, 0, balances),
+		balancePtrs: make([]*BalanceChange, 0, balances),
+		nonces:      make([]NonceChange, 0, nonces),
+		noncePtrs:   make([]*NonceChange, 0, nonces),
+		codes:       make([]CodeChange, 0, codes),
+		codePtrs:    make([]*CodeChange, 0, codes),
+	}
+}
+
+type blockAccessListItemCounts struct {
+	slots, reads, storage, balances, nonces, codes int
+}
+
+// countBlockAccessListItems counts the items of each kind; it stops at the first malformed entry, which decoding rejects.
+func countBlockAccessListItems(body []byte, changesPerList int) (c blockAccessListItemCounts) {
+	for len(body) > 0 {
+		// An entry of the minimal size holds an address and five empty lists.
+		if len(body) >= minAccountChangesLen && body[0] == 0xc0+minAccountChangesLen-1 {
+			body = body[minAccountChangesLen:]
+			continue
+		}
+		entry, rest, err := rlp.SplitList(body)
+		if err != nil {
+			return c
+		}
+		body = rest
+		if _, entry, err = rlp.SplitString(entry); err != nil {
+			return c
+		}
+		var lists [5][]byte
+		for i := range lists {
+			if lists[i], entry, err = rlp.SplitList(entry); err != nil {
+				return c
+			}
+		}
+		for slots := lists[0]; len(slots) > 0; {
+			slot, rest, err := rlp.SplitList(slots)
+			if err != nil {
+				return c
+			}
+			slots = rest
+			if _, slot, err = rlp.SplitString(slot); err != nil {
+				return c
+			}
+			changes, _, err := rlp.SplitList(slot)
+			if err != nil {
+				return c
+			}
+			if len(changes) > 0 { // the decoder rejects an empty slot, so it must not size the arena
+				c.slots++
+				c.storage += min(countValues(changes), changesPerList)
+			}
+		}
+		c.reads += countValues(lists[1])
+		c.balances += min(countValues(lists[2]), changesPerList)
+		c.nonces += min(countValues(lists[3]), changesPerList)
+		c.codes += min(countValues(lists[4]), changesPerList)
+	}
+	return c
+}
+
+func countValues(b []byte) int {
+	n, _ := rlp.CountValues(b)
+	return n
+}
+
+// clipArena returns the items appended since start as a slice that cannot grow into the next entry's items.
+func clipArena[T any](arena []T, start int) []T {
+	if len(arena) == start {
+		return nil
+	}
+	return arena[start:len(arena):len(arena)]
+}
+
 // DecodeBlockAccessListBytes decodes a syntactically valid RLP block access list.
 func DecodeBlockAccessListBytes(data []byte) (BlockAccessList, error) {
-	stream := rlp.NewStream(bytes.NewReader(data), 0)
+	return decodeBlockAccessListBytes(data, nil)
+}
+
+func decodeBlockAccessListBytes(data []byte, budget *blockAccessListDecodeBudget) (BlockAccessList, error) {
+	stream := rlp.NewBytesStream(data)
+	defer rlp.PutStream(stream)
 	var bal BlockAccessList
-	if err := decodeBlockAccessList(&bal, stream); err != nil {
+	if err := decodeBlockAccessList(&bal, stream, budget); err != nil {
 		return nil, err
 	}
 	// The payload must be exactly one RLP list; trailing bytes (e.g. 0xc000) are
@@ -807,167 +1021,90 @@ func encodeAccountChanges(list []AccountChanges, w io.Writer, b []byte) error {
 	}
 	return nil
 }
-func decodeSlotChangesList(s *rlp.Stream) ([]*SlotChanges, error) {
-	size, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
+
+func decodeSlotChangesList(s *rlp.Stream, budget *blockAccessListDecodeBudget, arena *blockAccessListArena) ([]SlotChanges, error) {
+	if _, err := s.List(); err != nil {
 		return nil, err
 	}
-	if size > maxBlockAccessListBytes {
-		return nil, fmt.Errorf("slot changes list payload exceeds maximum size (%d bytes)", size)
-	}
-	var out []*SlotChanges
-	for {
-		sc := new(SlotChanges)
-		if err = sc.DecodeRLP(s); err != nil {
-			break
+	start := len(arena.slots)
+	for s.MoreDataInList() {
+		if err := budget.takeItem(); err != nil {
+			return nil, err
 		}
-		out = append(out, sc)
-		if len(out) > maxSlotChangesPerAccount {
-			err = fmt.Errorf("storage slot change list exceeds maximum entries (%d)", maxSlotChangesPerAccount)
-			break
+		arena.slots = append(arena.slots, SlotChanges{})
+		sc := &arena.slots[len(arena.slots)-1]
+		if err := sc.decodeRLP(s, budget, arena); err != nil {
+			return nil, err
+		}
+		if budget != nil && len(sc.Changes) == 0 {
+			return nil, fmt.Errorf("%w: empty slot changes", ErrInvalidBlockAccessList)
+		}
+		if budget != nil && len(arena.slots)-start > 1 && arena.slots[len(arena.slots)-2].Slot.Cmp(sc.Slot) >= 0 {
+			return nil, fmt.Errorf("%w: slots must be strictly increasing", ErrInvalidBlockAccessList)
 		}
 	}
-	if err := checkErrListEnd(s, err); err != nil {
+	if err := s.ListEnd(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return clipArena(arena.slots, start), nil
 }
 
-func decodeStorageChanges(s *rlp.Stream) ([]*StorageChange, error) {
-	_, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
+func decodeChangeList[T any, P interface {
+	*T
+	GetIndex() uint32
+}](s *rlp.Stream, budget *blockAccessListDecodeBudget, values *[]T, ptrs *[]*T, decode func(P, *rlp.Stream) error) ([]*T, error) {
+	if _, err := s.List(); err != nil {
 		return nil, err
 	}
-	var out []*StorageChange
-	for {
-		change := new(StorageChange)
-		if err = change.DecodeRLP(s); err != nil {
-			break
+	start := len(*ptrs)
+	var lastIndex uint32
+	for s.MoreDataInList() {
+		var zero T
+		*values = append(*values, zero)
+		change := &(*values)[len(*values)-1]
+		if err := decode(change, s); err != nil {
+			return nil, err
 		}
-		out = append(out, change)
-		if len(out) > maxStorageChangesPerSlot {
-			err = fmt.Errorf("storage change list exceeds maximum entries (%d)", maxStorageChangesPerSlot)
-			break
+		if budget != nil {
+			index := P(change).GetIndex()
+			if uint64(index) > budget.maxIndex {
+				return nil, fmt.Errorf("%w: block access index %d exceeds len(transactions)+1 = %d", ErrInvalidBlockAccessList, index, budget.maxIndex)
+			}
+			if len(*ptrs) > start && index <= lastIndex {
+				return nil, fmt.Errorf("%w: indices must be strictly increasing", ErrInvalidBlockAccessList)
+			}
+			lastIndex = index
 		}
+		*ptrs = append(*ptrs, change)
 	}
-	if err := checkErrListEnd(s, err); err != nil {
+	if err := s.ListEnd(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return clipArena(*ptrs, start), nil
 }
 
-func decodeBalanceChanges(s *rlp.Stream) ([]*BalanceChange, error) {
-	_, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
+func decodeStorageKeys(s *rlp.Stream, budget *blockAccessListDecodeBudget, arena *blockAccessListArena) ([]common.Hash, error) {
+	if _, err := s.List(); err != nil {
 		return nil, err
 	}
-	var out []*BalanceChange
-	for {
-		change := new(BalanceChange)
-		if err = change.DecodeRLP(s); err != nil {
-			break
+	start := len(arena.reads)
+	for s.MoreDataInList() {
+		if err := budget.takeItem(); err != nil {
+			return nil, err
 		}
-		out = append(out, change)
-		if len(out) > maxIndexedChangesPerAccount {
-			err = fmt.Errorf("balance change list exceeds maximum entries (%d)", maxIndexedChangesPerAccount)
-			break
-		}
-	}
-	if err := checkErrListEnd(s, err); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func decodeNonceChanges(s *rlp.Stream) ([]*NonceChange, error) {
-	_, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []*NonceChange
-	for {
-		change := new(NonceChange)
-		if err = change.DecodeRLP(s); err != nil {
-			break
-		}
-		out = append(out, change)
-		if len(out) > maxIndexedChangesPerAccount {
-			err = fmt.Errorf("nonce change list exceeds maximum entries (%d)", maxIndexedChangesPerAccount)
-			break
-		}
-	}
-	if err := checkErrListEnd(s, err); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func decodeCodeChanges(s *rlp.Stream) ([]*CodeChange, error) {
-	_, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []*CodeChange
-	for {
-		change := new(CodeChange)
-		if err = change.DecodeRLP(s); err != nil {
-			break
-		}
-		out = append(out, change)
-		if len(out) > maxIndexedChangesPerAccount {
-			err = fmt.Errorf("code change list exceeds maximum entries (%d)", maxIndexedChangesPerAccount)
-			break
-		}
-	}
-	if err := checkErrListEnd(s, err); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func decodeStorageKeys(s *rlp.Stream) ([]accounts.StorageKey, error) {
-	size, err := s.List()
-	if err != nil {
-		if errors.Is(err, rlp.EOL) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if size > maxBlockAccessListBytes {
-		return nil, fmt.Errorf("storage read list payload exceeds maximum size (%d bytes)", size)
-	}
-	var hashes []accounts.StorageKey
-	for {
-		var h common.Hash
-		h, err = decodeMinimalHash(s)
+		h, err := decodeMinimalHash(s)
 		if err != nil {
-			break
+			return nil, err
 		}
-		hashes = append(hashes, accounts.InternKey(h))
-		if len(hashes) > maxStorageReadsPerAccount {
-			err = fmt.Errorf("storage read list exceeds maximum entries (%d)", maxStorageReadsPerAccount)
-			break
+		if budget != nil && len(arena.reads) > start && arena.reads[len(arena.reads)-1].Cmp(h) >= 0 {
+			return nil, fmt.Errorf("%w: storage reads must be strictly increasing", ErrInvalidBlockAccessList)
 		}
+		arena.reads = append(arena.reads, h)
 	}
-	if err := checkErrListEnd(s, err); err != nil {
+	if err := s.ListEnd(); err != nil {
 		return nil, err
 	}
-	return hashes, nil
+	return clipArena(arena.reads, start), nil
 }
 
 // hashToUint256 converts a common.Hash to a uint256.Int for minimal RLP encoding.
@@ -1000,14 +1137,11 @@ func (bal BlockAccessList) Validate() error {
 	if len(bal) == 0 {
 		return nil
 	}
-	if len(bal) > maxBlockAccessAccounts {
-		return fmt.Errorf("block access list contains too many accounts (%d > %d)", len(bal), maxBlockAccessAccounts)
-	}
 	var prev common.Address
 	var hasPrev bool
 	for i := range bal {
 		account := &bal[i]
-		address := account.Address.Value()
+		address := account.Address
 		if hasPrev && bytes.Compare(prev[:], address[:]) >= 0 {
 			return fmt.Errorf("account addresses must be strictly increasing (index %d)", i)
 		}
@@ -1020,22 +1154,58 @@ func (bal BlockAccessList) Validate() error {
 	return nil
 }
 
-// ValidateForBlock validates a block access list against its block gas limit.
-func (bal BlockAccessList) ValidateForBlock(gasLimit uint64) error {
-	err := bal.Validate()
-	if err != nil {
+// ValidateForHeader validates a block access list against its block gas limit.
+func (bal BlockAccessList) ValidateForHeader(gasLimit uint64, bogota bool) error {
+	if err := bal.ValidateMaxItems(gasLimit, bogota); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidBlockAccessList, err)
 	}
-	if err = bal.ValidateMaxItems(gasLimit); err != nil {
+	if err := bal.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidBlockAccessList, err)
 	}
 	return nil
 }
 
-// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= blockGasLimit / BalItemCost
+func (bal BlockAccessList) validateBlockAccessIndices(txCount int) error {
+	maxIndex := uint64(txCount) + 1
+	for i := range bal {
+		if err := bal[i].validateBlockAccessIndices(maxIndex); err != nil {
+			return fmt.Errorf("%w: account %s: %w", ErrInvalidBlockAccessList, bal[i].Address.Hex(), err)
+		}
+	}
+	return nil
+}
+
+func (ac *AccountChanges) validateBlockAccessIndices(maxIndex uint64) error {
+	for i := range ac.StorageChanges {
+		if err := validateMaxIndex(ac.StorageChanges[i].Changes, maxIndex); err != nil {
+			return fmt.Errorf("storage_changes: %w", err)
+		}
+	}
+	if err := validateMaxIndex(ac.BalanceChanges, maxIndex); err != nil {
+		return fmt.Errorf("balance_changes: %w", err)
+	}
+	if err := validateMaxIndex(ac.NonceChanges, maxIndex); err != nil {
+		return fmt.Errorf("nonce_changes: %w", err)
+	}
+	if err := validateMaxIndex(ac.CodeChanges, maxIndex); err != nil {
+		return fmt.Errorf("code_changes: %w", err)
+	}
+	return nil
+}
+
+func validateMaxIndex[T indexedChange](changes []T, maxIndex uint64) error {
+	for _, change := range changes {
+		if index := uint64(change.GetIndex()); index > maxIndex {
+			return fmt.Errorf("block access index %d exceeds len(transactions)+1 = %d", index, maxIndex)
+		}
+	}
+	return nil
+}
+
+// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= BalMaxItems(blockGasLimit, bogota)
 // where bal_items = count(addresses) + count(storage keys across all accounts).
-func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
-	maxItems := blockGasLimit / BalItemCost
+func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64, bogota bool) error {
+	maxItems := BalMaxItems(blockGasLimit, bogota)
 	var items uint64
 	for i := range bal {
 		items++ // each address counts as 1 item
@@ -1043,7 +1213,7 @@ func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
 		items += uint64(len(bal[i].StorageReads))
 	}
 	if items > maxItems {
-		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d / %d)", items, maxItems, blockGasLimit, BalItemCost)
+		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d)", items, maxItems, blockGasLimit)
 	}
 	return nil
 }
@@ -1065,18 +1235,18 @@ func (ac *AccountChanges) validate() error {
 			changeSlots[sc.Slot.Value()] = struct{}{}
 		}
 		for _, key := range ac.StorageReads {
-			if _, exists := changeSlots[key.Value()]; exists {
-				return fmt.Errorf("storage key %s in both changes and reads", key.Value().Hex())
+			if _, exists := changeSlots[key]; exists {
+				return fmt.Errorf("storage key %s in both changes and reads", key.Hex())
 			}
 		}
 	}
-	if err := validateBalanceChangeList(ac.BalanceChanges); err != nil {
+	if err := validateIndexedChanges(ac.BalanceChanges); err != nil {
 		return fmt.Errorf("balance_changes: %w", err)
 	}
-	if err := validateNonceChangeList(ac.NonceChanges); err != nil {
+	if err := validateIndexedChanges(ac.NonceChanges); err != nil {
 		return fmt.Errorf("nonce_changes: %w", err)
 	}
-	if err := validateCodeChangeList(ac.CodeChanges); err != nil {
+	if err := validateIndexedChanges(ac.CodeChanges); err != nil {
 		return fmt.Errorf("code_changes: %w", err)
 	}
 	return nil
@@ -1087,47 +1257,22 @@ func validateStorageChangeEntries(changes []*StorageChange) error {
 	if len(changes) == 0 {
 		return errors.New("empty slot changes")
 	}
-	if len(changes) > maxStorageChangesPerSlot {
-		return fmt.Errorf("too many storage change entries (%d > %d)", len(changes), maxStorageChangesPerSlot)
-	}
-	var lastIdx uint32
-	var hasLast bool
-	for i, change := range changes {
-		if change == nil {
-			return fmt.Errorf("entry %d is nil", i)
+	return validateIndexedChanges(changes)
+}
+
+func validateStorageReads(reads []common.Hash) error {
+	for i := 1; i < len(reads); i++ {
+		if reads[i-1].Cmp(reads[i]) >= 0 {
+			return fmt.Errorf("storage reads must be strictly increasing (index %d)", i)
 		}
-		if hasLast && change.Index <= lastIdx {
-			return fmt.Errorf("indices must be strictly increasing (index %d)", i)
-		}
-		lastIdx = change.Index
-		hasLast = true
 	}
 	return nil
 }
 
-func validateStorageReads(reads []accounts.StorageKey) error {
-	return validateHashOrdering(reads, maxStorageReadsPerAccount, "storage reads")
-}
-
-func validateBalanceChangeList(changes []*BalanceChange) error {
-	return validateIndexedChanges(changes, maxIndexedChangesPerAccount, "balance")
-}
-
-func validateNonceChangeList(changes []*NonceChange) error {
-	return validateIndexedChanges(changes, maxIndexedChangesPerAccount, "nonce")
-}
-
-func validateCodeChangeList(changes []*CodeChange) error {
-	return validateIndexedChanges(changes, maxIndexedChangesPerAccount, "code")
-}
-
 // validateIndexedChanges validates that indices are strictly increasing
-func validateIndexedChanges[T indexedChange](changes []T, maxCount int, typeName string) error {
+func validateIndexedChanges[T indexedChange](changes []T) error {
 	if len(changes) == 0 {
 		return nil
-	}
-	if len(changes) > maxCount {
-		return fmt.Errorf("too many %s changes (%d > %d)", typeName, len(changes), maxCount)
 	}
 	for i, change := range changes {
 		if change == nil {
@@ -1142,28 +1287,9 @@ func validateIndexedChanges[T indexedChange](changes []T, maxCount int, typeName
 	return nil
 }
 
-// validateHashOrdering validates that a slice of hashes is strictly increasing
-func validateHashOrdering(hashes []accounts.StorageKey, maxCount int, typeName string) error {
-	if len(hashes) == 0 {
-		return nil
-	}
-	if len(hashes) > maxCount {
-		return fmt.Errorf("too many %s (%d > %d)", typeName, len(hashes), maxCount)
-	}
-	for i := 1; i < len(hashes); i++ {
-		if hashes[i-1].Cmp(hashes[i]) >= 0 {
-			return fmt.Errorf("%s must be strictly increasing (index %d)", typeName, i)
-		}
-	}
-	return nil
-}
-
 func validateSlotChanges(slots []SlotChanges) error {
 	if len(slots) == 0 {
 		return nil
-	}
-	if len(slots) > maxSlotChangesPerAccount {
-		return fmt.Errorf("too many storage slot entries (%d > %d)", len(slots), maxSlotChangesPerAccount)
 	}
 	for i := range slots {
 		if err := validateStorageChangeEntries(slots[i].Changes); err != nil {
@@ -1191,7 +1317,7 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 	fmt.Fprintf(w, "accounts=%d", len(bal))
 	for i := range bal {
 		account := &bal[i]
-		fmt.Fprintf(w, "\n[%d] addr=%s", i, account.Address.Value().Hex())
+		fmt.Fprintf(w, "\n[%d] addr=%s", i, account.Address.Hex())
 		if len(account.StorageChanges) > 0 {
 			fmt.Fprint(w, "\n  storageChanges:")
 			for _, slotChange := range account.StorageChanges {
@@ -1217,7 +1343,7 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 				if j > 0 {
 					fmt.Fprint(w, " ")
 				}
-				fmt.Fprint(w, read.Value().Hex())
+				fmt.Fprint(w, read.Hex())
 			}
 			fmt.Fprint(w, "]")
 		}
@@ -1264,306 +1390,4 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 			fmt.Fprint(w, "]")
 		}
 	}
-}
-
-func ConvertBlockAccessListFromTypesProto(protoList []*typesproto.BlockAccessListAccount) hexutil.Bytes {
-	if protoList == nil {
-		return nil
-	}
-	bal := make(BlockAccessList, len(protoList))
-	for i, acc := range protoList {
-		bal[i] = AccountChanges{
-			Address: accounts.InternAddress(gointerfaces.ConvertH160toAddress(acc.Address)),
-		}
-		if acc.StorageChanges != nil {
-			bal[i].StorageChanges = make([]SlotChanges, len(acc.StorageChanges))
-			for j, sc := range acc.StorageChanges {
-				bal[i].StorageChanges[j] = SlotChanges{
-					Slot: accounts.InternKey(gointerfaces.ConvertH256ToHash(sc.Slot)),
-				}
-				if sc.Changes != nil {
-					bal[i].StorageChanges[j].Changes = make([]*StorageChange, len(sc.Changes))
-					for k, c := range sc.Changes {
-						val := gointerfaces.ConvertH256ToUint256Int(c.Value)
-						bal[i].StorageChanges[j].Changes[k] = &StorageChange{
-							Index: uint32(c.Index),
-							Value: *val,
-						}
-					}
-				}
-			}
-		}
-		if acc.StorageReads != nil {
-			bal[i].StorageReads = make([]accounts.StorageKey, len(acc.StorageReads))
-			for j, r := range acc.StorageReads {
-				bal[i].StorageReads[j] = accounts.InternKey(gointerfaces.ConvertH256ToHash(r))
-			}
-		}
-		if acc.BalanceChanges != nil {
-			bal[i].BalanceChanges = make([]*BalanceChange, len(acc.BalanceChanges))
-			for j, bc := range acc.BalanceChanges {
-				val := gointerfaces.ConvertH256ToUint256Int(bc.Value)
-				bal[i].BalanceChanges[j] = &BalanceChange{
-					Index: uint32(bc.Index),
-					Value: *val,
-				}
-			}
-		}
-		if acc.NonceChanges != nil {
-			bal[i].NonceChanges = make([]*NonceChange, len(acc.NonceChanges))
-			for j, nc := range acc.NonceChanges {
-				bal[i].NonceChanges[j] = &NonceChange{
-					Index: uint32(nc.Index),
-					Value: nc.Value,
-				}
-			}
-		}
-		if acc.CodeChanges != nil {
-			bal[i].CodeChanges = make([]*CodeChange, len(acc.CodeChanges))
-			for j, cc := range acc.CodeChanges {
-				bal[i].CodeChanges[j] = &CodeChange{
-					Index:    uint32(cc.Index),
-					Bytecode: cc.Data,
-				}
-			}
-		}
-	}
-	encoded, err := rlp.EncodeToBytes(bal)
-	if err != nil {
-		return nil
-	}
-	return encoded
-}
-
-func ConvertBlockAccessListToTypesProto(bal BlockAccessList) []*typesproto.BlockAccessListAccount {
-	if bal == nil {
-		return nil
-	}
-	out := make([]*typesproto.BlockAccessListAccount, 0, len(bal))
-	for ai := range bal {
-		account := &bal[ai]
-		balAccount := &typesproto.BlockAccessListAccount{
-			Address: gointerfaces.ConvertAddressToH160(account.Address.Value()),
-		}
-		for si := range account.StorageChanges {
-			storageChange := &account.StorageChanges[si]
-			slotChanges := &typesproto.BlockAccessListSlotChanges{
-				Slot: gointerfaces.ConvertHashToH256(storageChange.Slot.Value()),
-			}
-			for _, change := range storageChange.Changes {
-				if change == nil {
-					continue
-				}
-				slotChanges.Changes = append(slotChanges.Changes, &typesproto.BlockAccessListStorageChange{
-					Index: uint32(change.Index),
-					Value: gointerfaces.ConvertUint256IntToH256(&change.Value),
-				})
-			}
-			balAccount.StorageChanges = append(balAccount.StorageChanges, slotChanges)
-		}
-		for _, read := range account.StorageReads {
-			balAccount.StorageReads = append(balAccount.StorageReads, gointerfaces.ConvertHashToH256(read.Value()))
-		}
-		for _, balanceChange := range account.BalanceChanges {
-			if balanceChange == nil {
-				continue
-			}
-			val := balanceChange.Value
-			balAccount.BalanceChanges = append(balAccount.BalanceChanges, &typesproto.BlockAccessListBalanceChange{
-				Index: uint32(balanceChange.Index),
-				Value: gointerfaces.ConvertUint256IntToH256(&val),
-			})
-		}
-		for _, nonceChange := range account.NonceChanges {
-			if nonceChange == nil {
-				continue
-			}
-			balAccount.NonceChanges = append(balAccount.NonceChanges, &typesproto.BlockAccessListNonceChange{
-				Index: uint32(nonceChange.Index),
-				Value: nonceChange.Value,
-			})
-		}
-		for _, codeChange := range account.CodeChanges {
-			if codeChange == nil {
-				continue
-			}
-			data := make([]byte, len(codeChange.Bytecode))
-			copy(data, codeChange.Bytecode)
-			balAccount.CodeChanges = append(balAccount.CodeChanges, &typesproto.BlockAccessListCodeChange{
-				Index: uint32(codeChange.Index),
-				Data:  data,
-			})
-		}
-		out = append(out, balAccount)
-	}
-	return out
-}
-
-func ConvertBlockAccessListFromExecutionProto(protoList []*executionproto.BlockAccessListAccount) *hexutil.Bytes {
-	if protoList == nil {
-		return nil
-	}
-	bal, err := ConvertExecutionProtoToBlockAccessList(protoList)
-	if err != nil {
-		return nil
-	}
-	encoded, err := rlp.EncodeToBytes(bal)
-	if err != nil {
-		return nil
-	}
-	res := hexutil.Bytes(encoded)
-	return &res
-}
-
-func ConvertBlockAccessListToExecutionProto(bal BlockAccessList) []*executionproto.BlockAccessListAccount {
-	if len(bal) == 0 {
-		return nil
-	}
-	out := make([]*executionproto.BlockAccessListAccount, 0, len(bal))
-	for ai := range bal {
-		account := &bal[ai]
-		rpcAccount := &executionproto.BlockAccessListAccount{
-			Address: gointerfaces.ConvertAddressToH160(account.Address.Value()),
-		}
-		for si := range account.StorageChanges {
-			storageChange := &account.StorageChanges[si]
-			slotChanges := &executionproto.BlockAccessListSlotChanges{
-				Slot: gointerfaces.ConvertHashToH256(storageChange.Slot.Value()),
-			}
-			for _, change := range storageChange.Changes {
-				if change == nil {
-					continue
-				}
-				slotChanges.Changes = append(slotChanges.Changes, &executionproto.BlockAccessListStorageChange{
-					Index: uint32(change.Index),
-					Value: gointerfaces.ConvertUint256IntToH256(&change.Value),
-				})
-			}
-			rpcAccount.StorageChanges = append(rpcAccount.StorageChanges, slotChanges)
-		}
-		for _, read := range account.StorageReads {
-			rpcAccount.StorageReads = append(rpcAccount.StorageReads, gointerfaces.ConvertHashToH256(read.Value()))
-		}
-		for _, balanceChange := range account.BalanceChanges {
-			if balanceChange == nil {
-				continue
-			}
-			val := balanceChange.Value
-			rpcAccount.BalanceChanges = append(rpcAccount.BalanceChanges, &executionproto.BlockAccessListBalanceChange{
-				Index: uint32(balanceChange.Index),
-				Value: gointerfaces.ConvertUint256IntToH256(&val),
-			})
-		}
-		for _, nonceChange := range account.NonceChanges {
-			if nonceChange == nil {
-				continue
-			}
-			rpcAccount.NonceChanges = append(rpcAccount.NonceChanges, &executionproto.BlockAccessListNonceChange{
-				Index: uint32(nonceChange.Index),
-				Value: nonceChange.Value,
-			})
-		}
-		for _, codeChange := range account.CodeChanges {
-			if codeChange == nil {
-				continue
-			}
-			data := make([]byte, len(codeChange.Bytecode))
-			copy(data, codeChange.Bytecode)
-			rpcAccount.CodeChanges = append(rpcAccount.CodeChanges, &executionproto.BlockAccessListCodeChange{
-				Index: uint32(codeChange.Index),
-				Data:  data,
-			})
-		}
-		out = append(out, rpcAccount)
-	}
-	return out
-}
-
-func ConvertExecutionProtoToBlockAccessList(protoList []*executionproto.BlockAccessListAccount) (BlockAccessList, error) {
-	if len(protoList) == 0 {
-		return nil, nil
-	}
-	out := make(BlockAccessList, 0, len(protoList))
-	for accountIdx, account := range protoList {
-		if account == nil {
-			return nil, fmt.Errorf("blockAccessList account %d is nil", accountIdx)
-		}
-		if account.Address == nil {
-			return nil, fmt.Errorf("blockAccessList account %d missing address", accountIdx)
-		}
-		accountChanges := &AccountChanges{
-			Address: accounts.InternAddress(gointerfaces.ConvertH160toAddress(account.Address)),
-		}
-		for slotIdx, storageChange := range account.StorageChanges {
-			if storageChange == nil {
-				return nil, fmt.Errorf("blockAccessList account %d storageChanges[%d] is nil", accountIdx, slotIdx)
-			}
-			if storageChange.Slot == nil {
-				return nil, fmt.Errorf("blockAccessList account %d storageChanges[%d] missing slot", accountIdx, slotIdx)
-			}
-			slotChanges := &SlotChanges{Slot: accounts.InternKey(gointerfaces.ConvertH256ToHash(storageChange.Slot))}
-			for changeIdx, change := range storageChange.Changes {
-				if change == nil {
-					return nil, fmt.Errorf("blockAccessList account %d storageChanges[%d].changes[%d] is nil", accountIdx, slotIdx, changeIdx)
-				}
-
-				if change.Value == nil {
-					return nil, fmt.Errorf("blockAccessList account %d storageChanges[%d].changes[%d] missing value", accountIdx, slotIdx, changeIdx)
-				}
-				val := gointerfaces.ConvertH256ToUint256Int(change.Value)
-				slotChanges.Changes = append(slotChanges.Changes, &StorageChange{
-					Index: uint32(change.Index),
-					Value: *val,
-				})
-			}
-			accountChanges.StorageChanges = append(accountChanges.StorageChanges, *slotChanges)
-		}
-		for readIdx, read := range account.StorageReads {
-			if read == nil {
-				return nil, fmt.Errorf("blockAccessList account %d storageReads[%d] is nil", accountIdx, readIdx)
-			}
-			accountChanges.StorageReads = append(accountChanges.StorageReads, accounts.InternKey(gointerfaces.ConvertH256ToHash(read)))
-		}
-		for balanceIdx, balanceChange := range account.BalanceChanges {
-			if balanceChange == nil {
-				return nil, fmt.Errorf("blockAccessList account %d balanceChanges[%d] is nil", accountIdx, balanceIdx)
-			}
-
-			if balanceChange.Value == nil {
-				return nil, fmt.Errorf("blockAccessList account %d balanceChanges[%d] missing value", accountIdx, balanceIdx)
-			}
-			val := gointerfaces.ConvertH256ToUint256Int(balanceChange.Value)
-			accountChanges.BalanceChanges = append(accountChanges.BalanceChanges, &BalanceChange{
-				Index: uint32(balanceChange.Index),
-				Value: *val,
-			})
-		}
-		for nonceIdx, nonceChange := range account.NonceChanges {
-			if nonceChange == nil {
-				return nil, fmt.Errorf("blockAccessList account %d nonceChanges[%d] is nil", accountIdx, nonceIdx)
-			}
-
-			accountChanges.NonceChanges = append(accountChanges.NonceChanges, &NonceChange{
-				Index: uint32(nonceChange.Index),
-				Value: nonceChange.Value,
-			})
-		}
-		for codeIdx, codeChange := range account.CodeChanges {
-			if codeChange == nil {
-				return nil, fmt.Errorf("blockAccessList account %d codeChanges[%d] is nil", accountIdx, codeIdx)
-			}
-
-			data := make([]byte, len(codeChange.Data))
-			copy(data, codeChange.Data)
-			accountChanges.CodeChanges = append(accountChanges.CodeChanges, &CodeChange{
-				Index:    uint32(codeChange.Index),
-				Bytecode: data,
-			})
-		}
-		out = append(out, *accountChanges)
-	}
-	if err := out.Validate(); err != nil {
-		return nil, fmt.Errorf("blockAccessList validate: %w", err)
-	}
-	return out, nil
 }

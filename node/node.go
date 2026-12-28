@@ -33,10 +33,10 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gofrs/flock"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -45,11 +45,10 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/diskutils"
-	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/node/debug"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -190,7 +189,6 @@ func (n *Node) doClose(errs []error) error {
 	// Release instance directory lock.
 	n.closeDataDir()
 
-	// Unblock n.Wait.
 	close(n.stop)
 
 	// Report any errors that might have occurred.
@@ -254,6 +252,10 @@ func (n *Node) openDataDir(ctx context.Context) error {
 		n.dirLock = l
 		break
 	}
+	if err := n.config.Dirs.RenameOldVersions(false); err != nil {
+		n.closeDataDir()
+		return fmt.Errorf("failed to rename old versions: %w", err)
+	}
 
 	diskutils.CheckFilesystem(n.logger, n.config.Dirs.All()...)
 	return nil
@@ -269,9 +271,8 @@ func (n *Node) closeDataDir() {
 	}
 }
 
-// Wait blocks until the node is closed.
-func (n *Node) Wait() {
-	<-n.stop
+func (n *Node) Done() <-chan struct{} {
+	return n.stop
 }
 
 // RegisterLifecycle registers the given Lifecycle on the node.
@@ -306,13 +307,6 @@ func execWorkerCount(config *nodecfg.Config) int {
 	return cmp.Or(config.ExecWorkerCount, dbg.Exec3Workers)
 }
 
-func parallelCommitmentReaders() int {
-	if !statecfg.ExperimentalParallelCommitment {
-		return 0
-	}
-	return commitment.ParallelCommitmentReadTxs()
-}
-
 func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, name string, readonly bool, logger log.Logger) (kv.RwDB, error) {
 	switch label {
 	case dbcfg.ChainDB:
@@ -337,10 +331,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 
 	logger.Info("Opening Database", "label", name, "path", dbPath)
 	openFunc := func(exclusive bool) (kv.RwDB, error) {
-		roTxsLimiter := semaphore.NewWeighted(httpcfg.RoTxsLimit(
+		roTxsLimiter := concurrent.NewSemaphore(httpcfg.RoTxsLimit(
 			config.Http.DBReadConcurrency,
 			execWorkerCount(config),
-			parallelCommitmentReaders(),
+			v2.ParallelCommitmentReadTxs()+v3.BranchPrefetchWorkers(),
 			dbg.BALCommitmentWarmupReaders(),
 			dbg.ReadAheadWorkerReaders(),
 		))
@@ -349,8 +343,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			GrowthStep(16 * datasize.MB).
 			DBVerbosity(config.DatabaseVerbosity).RoTxsLimiter(roTxsLimiter).
 			WriteMap(config.MdbxWriteMap).
-			Readonly(readonly).
-			Exclusive(exclusive)
+			Readonly(readonly)
+		if exclusive {
+			opts = migrations.ExclusiveOpts(opts)
+		}
 
 		switch label {
 		case dbcfg.ChainDB:
@@ -395,28 +391,37 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		defer migrationsDB.Close()
 
 		migrator := migrations.NewMigrator(label)
-		if err := migrator.VerifyVersion(db, dbPath); err != nil {
+		err = migrator.VerifyVersion(db, dbPath)
+		if err != nil {
 			return nil, err
 		}
 		has, err := migrator.HasPendingMigrations(migrationsDB)
 		if err != nil {
 			return nil, err
 		}
-		if has && !dbg.OnlyCreateDB {
+		needsUpgrade, err := migrations.NeedsUpgrade(db)
+		if err != nil {
+			return nil, err
+		}
+		if needsUpgrade || has && !dbg.OnlyCreateDB {
 			logger.Info("Re-Opening DB in exclusive mode to apply migrations")
 			db.Close()
 			db, err = openFunc(true)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
 			}
-			if err := migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger); err != nil {
-				return nil, err
-			}
+			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
 			db.Close()
+			if err != nil {
+				return nil, err
+			}
 			db, err = openFunc(false)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if err := migrator.StampVersion(db, dbPath); err != nil {
+			return nil, err
 		}
 		if err := db.Update(context.Background(), func(tx kv.RwTx) (err error) {
 			return rawdb.SetErigonVersion(tx, version.VersionKeyCreated)
@@ -437,6 +442,4 @@ func StartNode(stack *Node) {
 	if err := stack.Start(); err != nil {
 		utils.Fatalf("Error starting protocol stack: %v", err)
 	}
-
-	go debug.ListenSignals(func() { stack.Close() }, stack.logger)
 }

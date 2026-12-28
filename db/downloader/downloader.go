@@ -37,7 +37,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
-	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 	"golang.org/x/sync/errgroup"
@@ -56,6 +56,7 @@ import (
 	"github.com/anacrolix/torrent/webseed"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -65,7 +66,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
-	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -119,6 +119,11 @@ type Downloader struct {
 	// Torrents that were added for download. The first time a torrent is added here, the adder is
 	// responsible for fetching metainfo and executing after-add handlers.
 	downloads map[*torrent.Torrent]struct{}
+
+	// Temporary manifest torrents must be dropped before local seeding can reuse their info hashes.
+	chainTomlTorrentLock sync.Mutex
+	chainTomlSeedPending atomic.Bool
+	chainTomlCache       *cachedChainToml
 
 	// enrUpdater is an optional callback to advertise chain.toml info-hash via discv5 ENR.
 	// Set via SetENRUpdater after P2P is available.
@@ -338,7 +343,10 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		}
 	}
 
-	m, torrentClient, err := newTorrentClient(ctx, cfg.Dirs.Snap, cfg.ClientConfig)
+	if cfg.WaitPublicIp != nil {
+		cfg.WaitPublicIp()
+	}
+	m, torrentClient, err := newTorrentClient(cfg.Dirs.Snap, cfg.ClientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
 	}
@@ -381,6 +389,7 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrents int, err error) {
 	d.log(log.LvlInfo, "Adding torrents from disk")
 	var newTorrents []*torrent.Torrent
+	var refused []error
 	defer func() {
 		d.log(log.LvlInfo, "Finished adding torrents from disk", "new", len(newTorrents))
 		go func() {
@@ -391,46 +400,76 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	}()
 	// The fs module should use forward slash style paths only. We need this guarantee for how we use
 	// the metainfo.Info.Name field for nested snapshot names.
-	err = fs.WalkDir(
-		os.DirFS(d.snapDir()),
-		".",
-		func(path string, de fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
+	snapFS := os.DirFS(d.snapDir())
+	var visitedDirs []fs.FileInfo
+	walkErr := func(path string, err error) {
+		d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+		if d.cfg.ManualDataVerification {
+			refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+		}
+	}
+	var walkFn fs.WalkDirFunc
+	walkFn = func(path string, de fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if err != nil {
+			walkErr(path, err)
+			return nil
+		}
+		if de.IsDir() {
+			fi, err := fs.Stat(snapFS, path)
 			if err != nil {
-				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				return nil
+				walkErr(path, err)
+				return fs.SkipDir
 			}
-			if de.IsDir() {
-				return nil
+			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
+				return fs.SkipDir
 			}
-			// Don't need relative file path here because we did it with os.DirFS.
-			name, ok := strings.CutSuffix(path, ".torrent")
-			if !ok {
-				return nil
-			}
-			t, complete, new, err := d.addTorrentIfComplete(name)
-			if err != nil {
-				d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
-				return nil
-			}
-			if !complete {
-				d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
-					"name", name)
-				incompleteTorrents++
-			}
-			if new {
-				newTorrents = append(newTorrents, t)
+			visitedDirs = append(visitedDirs, fi)
+			return nil
+		}
+		if !de.Type().IsRegular() && !strings.HasSuffix(path, ".torrent") {
+			fi, err := fs.Stat(snapFS, path)
+			switch {
+			case err == nil && fi.IsDir():
+				return fs.WalkDir(snapFS, path, walkFn)
+			case err != nil && filepath.Ext(path) == "":
+				walkErr(path, err)
 			}
 			return nil
-		},
-	)
+		}
+		// Don't need relative file path here because we did it with os.DirFS.
+		name, ok := strings.CutSuffix(path, ".torrent")
+		if !ok {
+			return nil
+		}
+		t, complete, new, err := d.addTorrentIfComplete(name)
+		if err != nil {
+			if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
+				refused = append(refused, err)
+			}
+			d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
+			return nil
+		}
+		if !complete {
+			d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
+				"name", name)
+			incompleteTorrents++
+		}
+		if new {
+			newTorrents = append(newTorrents, t)
+		}
+		return nil
+	}
+	err = fs.WalkDir(snapFS, ".", walkFn)
+	if len(refused) > 0 {
+		err = errors.Join(append(refused, err)...)
+	}
 	return
 }
 
-// I haven't removed logSeeding yet because I think Alex will want it back at some point.
-func (d *Downloader) InitBackgroundLogger(logSeeding bool) {
+func (d *Downloader) InitBackgroundLogger() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.initedBackgroundLogger {
@@ -455,7 +494,7 @@ func (d *Downloader) SetENRUpdater(fn func(enr.ChainToml)) {
 // PublishLocalChainToml generates chain.toml from local torrents + preverified registry,
 // builds its .torrent, and advertises the info-hash via ENR with AuthoritativeBlocks/KnownBlocks
 // derived from the preverified registry's ExpectBlocks.
-// It also adds the chain.toml torrent to the client for seeding so other nodes can download it.
+// It also schedules seeding so other nodes can download the manifest.
 func (d *Downloader) PublishLocalChainToml() error {
 	d.lock.RLock()
 	updater := d.enrUpdater
@@ -465,15 +504,32 @@ func (d *Downloader) PublishLocalChainToml() error {
 		return err
 	}
 
-	// Seed the chain.toml torrent so other nodes can download it by info-hash.
-	if err := d.seedChainTomlTorrent(); err != nil {
-		d.logger.Debug("[chaintoml] could not seed chain.toml torrent", "err", err)
+	if !d.chainTomlSeedPending.CompareAndSwap(false, true) {
+		return nil
+	}
+	if !d.spawn(func() {
+		if err := d.seedChainTomlTorrent(); err != nil {
+			d.logger.Debug("[chaintoml] could not seed chain.toml torrent", "err", err)
+		}
+	}) {
+		d.chainTomlSeedPending.Store(false)
 	}
 	return nil
 }
 
 // seedChainTomlTorrent adds the chain.toml torrent to the client for seeding.
 func (d *Downloader) seedChainTomlTorrent() error {
+	d.chainTomlTorrentLock.Lock()
+	defer d.chainTomlTorrentLock.Unlock()
+	// Clear before loading so later publications can queue another task with updated metadata.
+	d.chainTomlSeedPending.Store(false)
+
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+
 	spec, err := d.torrentFS.LoadByName(ChainTomlFileName)
 	if err != nil {
 		return fmt.Errorf("loading chain.toml torrent: %w", err)
@@ -519,13 +575,14 @@ func (d *Downloader) StartChainTomlDiscovery(ctx context.Context, networkName st
 }
 
 // StartTorrentPeerManager launches the background torrent peer manager that
-// synchronizes torrent peers with the DevP2P peer set.
+// synchronizes torrent peers with the DevP2P peer set. It does not run when the
+// client does not dial peers: its reachability check would dial them anyway.
 func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 	d.lock.RLock()
 	fn := d.nodeSourceFn
 	d.lock.RUnlock()
 
-	if fn == nil {
+	if fn == nil || !d.cfg.ClientConfig.DialForPeerConns {
 		return
 	}
 
@@ -658,7 +715,7 @@ func (d *Downloader) newStats(prevStats AggStats, torrents []snapshot) AggStats 
 	stats.When = time.Now()
 	interval := stats.When.Sub(prevStats.When)
 	calculateRate := func(counter func(*AggStats) uint64, rate func(*AggStats) *uint64) {
-		*rate(&stats) = calculateRate(counter(&stats), counter(&prevStats), *rate(&prevStats), interval)
+		*rate(&stats) = calculateRate(counter(&stats), counter(&prevStats), interval)
 	}
 	calculateRate(func(s *AggStats) uint64 { return s.BytesDownload }, func(s *AggStats) *uint64 { return &s.DownloadRate })
 	calculateRate(func(s *AggStats) uint64 { return s.BytesHashed }, func(s *AggStats) *uint64 { return &s.HashRate })
@@ -674,8 +731,8 @@ func (d *Downloader) newStats(prevStats AggStats, torrents []snapshot) AggStats 
 	return stats
 }
 
-// Calculating rate with decay in order to avoid rate spikes
-func calculateRate(current, previous uint64, prevRate uint64, interval time.Duration) uint64 {
+// calculateRate returns the byte rate between two cumulative counters over interval.
+func calculateRate(current, previous uint64, interval time.Duration) uint64 {
 	if interval == 0 {
 		return math.MaxUint64
 	}
@@ -695,7 +752,6 @@ func (d *Downloader) VerifyData(
 	whiteList []string,
 	failFast bool,
 ) error {
-
 	var totalBytes int64
 	allTorrents := d.torrentClient.Torrents()
 	toVerify := make([]*torrent.Torrent, 0, len(allTorrents))
@@ -704,7 +760,7 @@ func (d *Downloader) VerifyData(
 			return fmt.Errorf("%v: missing torrent info", t.Name())
 		}
 		if len(whiteList) > 0 {
-			name := t.Name()
+			name := snapshotFileName(t.Info())
 			exactOrPartialMatch := slices.ContainsFunc(whiteList, func(s string) bool {
 				return name == s || strings.HasSuffix(name, s) || strings.HasPrefix(name, s)
 			})
@@ -737,7 +793,8 @@ func (d *Downloader) VerifyData(
 					case <-ctx.Done():
 						return
 					case <-logEvery.C:
-						d.log(log.LvlInfo, "Verify",
+						d.log(
+							log.LvlInfo, "Verify",
 							"progress", fmt.Sprintf("%.2f%%", 100*float64(completedBytes.Load())/float64(totalBytes)),
 							"files", fmt.Sprintf("%d/%d", completedFiles.Load(), len(toVerify)),
 							"sz_gib", completedBytes.Load()>>30,
@@ -776,7 +833,8 @@ func (d *Downloader) VerifyData(
 				case <-ctx.Done():
 					return
 				case <-logEvery.C:
-					d.log(log.LvlInfo, "Verify",
+					d.log(
+						log.LvlInfo, "Verify",
 						"progress", fmt.Sprintf("%.2f%%", 100*float64(verifiedBytes.Load())/float64(totalBytes)),
 						"files", fmt.Sprintf("%d/%d", completedFiles.Load(), len(toVerify)),
 						// GB not GiB?
@@ -809,15 +867,9 @@ func (d *Downloader) VerifyData(
 // have .torrent no .seg => get .seg file from .torrent
 // have .seg no .torrent => get .torrent from .seg
 func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error {
-	ff, isStateFile, ok := snaptype.ParseFileName("", name)
-	if ok {
-		// An unregistered caplin table name leaves ff.Type nil but populates
-		// CaplinTypeString; those stay seedable by name.
-		if !isStateFile && ff.Type == nil && ff.CaplinTypeString == "" {
-			return fmt.Errorf("nil ptr after parsing file: %s", name)
-		}
+	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		return err
 	}
-
 	// if we don't have the torrent file we build it if we have the .seg file
 	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
@@ -945,8 +997,8 @@ func (d *Downloader) incDownloadRequests() {
 
 func (d *Downloader) decDownloadRequests() {
 	d.activeDownloadRequestsLock.Lock()
+	defer d.activeDownloadRequestsLock.Unlock()
 	d.activeDownloadRequests--
-	d.activeDownloadRequestsLock.Unlock()
 	if d.activeDownloadRequests == 0 {
 		d.zeroActiveDownloadRequests.Broadcast()
 	}
@@ -997,11 +1049,13 @@ func (d *Downloader) backgroundLogging(ctx context.Context) {
 			return
 		}
 		allActiveSnapshots := d.allActiveSnapshots()
-		stats = d.newStats(stats, allActiveSnapshots)
-		// Flexibility to add seeding and warn on unexpected behaviour in torrent client here. We
-		// should probably change the status message if downloading but nobody is actively waiting
-		// on sync. We can also report seeding if we see upload activity and everything is synced.
-		d.logStatsInner(log.LvlDebug, stats, "Idle", nil, false)
+		if d.logger.Enabled(ctx, log.LvlDebug) {
+			stats = d.newStats(stats, allActiveSnapshots)
+			// Flexibility to add seeding and warn on unexpected behaviour in torrent client here. We
+			// should probably change the status message if downloading but nobody is actively waiting
+			// on sync. We can also report seeding if we see upload activity and everything is synced.
+			d.logStatsInner(log.LvlDebug, stats, "Idle", nil, false)
+		}
 		// There are missing torrent infos but nobody is waiting on a download request to complete.
 		// Let me (anacrolix) know why this should happen.
 		d.logNoMetadata(log.LvlError, allActiveSnapshots)
@@ -1096,6 +1150,9 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// the correct size as being complete.
 	from := d.filePathForName(name)
 	to := d.filePathForName(name + ".part")
+	if err = checkSnapshotFilePath(d.snapDir(), from); err != nil {
+		return
+	}
 	err = os.Rename(from, to)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1143,8 +1200,9 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 				"name", name,
 				"existing_infohash", existingT.InfoHash().HexString(),
 				"preverified_infohash", preverifiedInfoHash.HexString())
-			snapshotTorrent.Set(existingT)
-			err = nil
+			if err = d.checkUnopenedSnapshotPath(existingT, name); err == nil {
+				snapshotTorrent.Set(existingT)
+			}
 			return
 		}
 		return
@@ -1159,11 +1217,20 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 		}
 		panicif.False(isNew)
 		t = addedTorrent.Value
+	} else if err = d.checkUnopenedSnapshotPath(t, name); err != nil {
+		return
 	}
 	g.MakeMapIfNil(&d.downloads)
 	firstDownloader = !g.MapInsert(d.downloads, t, struct{}{}).Ok
 	snapshotTorrent.Set(t)
 	return
+}
+
+func (d *Downloader) checkUnopenedSnapshotPath(t *torrent.Torrent, name string) error {
+	if t.Info() != nil {
+		return nil
+	}
+	return checkSnapshotFilePath(d.snapDir(), d.filePathForName(name))
 }
 
 func (d *Downloader) addTorrentForPreverifiedSnapshot(
@@ -1186,6 +1253,9 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		return
+	}
+	if d.peerManager != nil {
+		d.peerManager.addReachablePeers(t)
 	}
 	addedTorrent.Set(t)
 	return
@@ -1340,7 +1410,6 @@ func (d *Downloader) addedFirstDownloader(
 	} else {
 		return func() { d.afterAddForDownloadHadMetainfo(t) }
 	}
-
 }
 
 func (d *Downloader) addTorrentFromMetainfo(
@@ -1370,9 +1439,10 @@ func (d *Downloader) applyMetainfo(
 	if err != nil {
 		return
 	}
-	// The only field which can be verified, and isn't erigon-wide configuration (for now). If it
-	// errors we also don't currently care, it's BitTorrent v2, and we're not using it.
-	t.AddPieceLayers(mi.PieceLayers)
+	// The only field which can be verified, and isn't erigon-wide configuration (for now).
+	for _, layerErr := range t.AddPieceLayers(mi.PieceLayers) {
+		d.logger.Warn("[Downloader] invalid piece layer in metainfo", "name", t.Name(), "err", layerErr)
+	}
 	return
 }
 
@@ -1481,6 +1551,15 @@ func (d *Downloader) addTorrentIfComplete(
 		err = nil
 		return
 	}
+	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
+		if infoName = path.Clean(infoName); infoName != name {
+			walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
+			named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
+			if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
+				name = infoName
+			}
+		}
+	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)
 	complete = err == nil
 	return
@@ -1521,8 +1600,9 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 
 func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 	mi := t.Metainfo()
+	mi.AnnounceList = Trackers
 	// This checks for existence last I checked, which isn't really what we want.
-	created, err := d.torrentFS.CreateWithMetaInfo(t.Info(), &mi)
+	created, err := d.torrentFS.Create(t.Info().Name, &mi)
 	if err == nil && !created {
 		err = fs.ErrExist
 	}
@@ -1609,16 +1689,85 @@ func openMdbx(
 		GrowthStep(16 * datasize.MB).
 		MapSize(16 * datasize.GB).
 		PageSize(4 * datasize.KB).
-		RoTxsLimiter(semaphore.NewWeighted(9_000)).
+		RoTxsLimiter(concurrent.NewSemaphore(9_000)).
 		Path(dbDir).
 		WriteMap(writeMap)
 	return dbCfg.Open(ctx)
 }
 
+type regularFilesStorage struct {
+	storage.ClientImplCloser
+	dir string
+}
+
+func snapshotFilePath(opts storage.FilePathMakerOpts) string {
+	var parts []string
+	if name := opts.Info.BestName(); name != metainfo.NoName {
+		parts = append(parts, name)
+	}
+	return filepath.Join(append(parts, opts.File.BestPath()...)...)
+}
+
+func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	for f := range info.UpvertedFilesIter() {
+		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
+		if err := checkSnapshotFilePath(s.dir, p); err != nil {
+			return storage.TorrentImpl{}, err
+		}
+	}
+	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
+}
+
+func checkSnapshotFilePath(dir, p string) error {
+	rel, err := filepath.Rel(dir, p)
+	if err != nil {
+		return err
+	}
+	parent := dir
+	for comp := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if exists, err := checkSnapshotDir(parent); err != nil || !exists {
+			return err
+		}
+		parent = filepath.Join(parent, comp)
+	}
+	for _, path := range []string{p, p + ".part"} {
+		fi, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("checking snapshot file %q: %w", path, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("snapshot file %q is not a regular file: symlink its directory instead", path)
+		}
+	}
+	return nil
+}
+
+func checkSnapshotDir(path string) (exists bool, err error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking snapshot dir %q: %w", path, err)
+	}
+	if !fi.IsDir() {
+		fi, err = os.Stat(path)
+		if err != nil {
+			return false, fmt.Errorf("resolving snapshot dir symlink %q: %w", path, err)
+		}
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("snapshot dir %q is not a directory", path)
+	}
+	return true, nil
+}
+
 // This used to return the MDBX database. Instead, that's opened separately now and should be passed
 // in if it's revived.
 func newTorrentClient(
-	ctx context.Context,
 	snapDir string,
 	cfg *torrent.ClientConfig,
 ) (
@@ -1632,11 +1781,16 @@ func newTorrentClient(
 	// We're using part-file-only piece completion. This requires hashing incomplete files at
 	// start-up, but the expectation is that files should not be partial. Also managing separate
 	// piece completion complicates user management of snapshots.
-	m = storage.NewFileOpts(storage.NewFileClientOpts{
-		ClientBaseDir: snapDir,
-		UsePartFiles:  g.Some(true),
-		Logger:        cfg.Slogger.With("names", "storage"),
-	})
+	m = regularFilesStorage{
+		ClientImplCloser: storage.NewFileOpts(storage.NewFileClientOpts{
+			ClientBaseDir:                 snapDir,
+			UsePartFiles:                  g.Some(true),
+			Logger:                        cfg.Slogger.With("names", "storage"),
+			FilePathMaker:                 snapshotFilePath,
+			FollowSymlinksOutOfTorrentDir: true,
+		}),
+		dir: snapDir,
+	}
 	cfg.DefaultStorage = m
 
 	defer func() {
@@ -1661,7 +1815,8 @@ func newTorrentClient(
 // parameters.
 func (d *Downloader) logConfig() {
 	cfg := d.cfg.ClientConfig
-	d.log(log.LvlInfo,
+	d.log(
+		log.LvlInfo,
 		"Torrent config",
 		"ipv6-enabled", !cfg.DisableIPv6,
 		"ipv4-enabled", !cfg.DisableIPv4,
@@ -1759,15 +1914,14 @@ func (d *Downloader) logStatsInner(
 		)
 	}
 
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 
 	addCtx(
 		"peers", stats.PeersUnique,
 		"conns", stats.ConnectionsTotal,
 		"upload", fmt.Sprintf("%s/s", common.ByteCount(stats.UploadRate)),
-		"alloc", common.ByteCount(m.Alloc),
-		"sys", common.ByteCount(m.Sys),
+		"alloc", common.ByteCount(alloc),
+		"sys", common.ByteCount(sys),
 	)
 
 	d.log(level, msg, logCtx...)
@@ -1783,28 +1937,7 @@ func calculateTime(amountLeft, rate uint64) string {
 // Expose torrent client status to HTTP on the public/default serve mux used by GOPPROF=http, and
 // the provided "debug" mux if non-nil. Only do this if you have a single instance of a Downloader.
 func (d *Downloader) HandleTorrentClientStatus(debugMux *http.ServeMux) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// WriteStatus holds the client lock until it finishes. For large torrent counts, the output
-		// can be very large (90 MB).
-		var buf bytes.Buffer
-		gzW := gzip.NewWriter(&buf)
-		d.torrentClient.WriteStatus(gzW)
-		gzW.Close()
-		h := r.Header.Get("Accept-Encoding")
-		d.log(log.LvlDebug, "compressed torrent client status", "size", buf.Len(), "Accept-Encoding", h)
-		if strings.Contains(h, "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			_, _ = w.Write(buf.Bytes())
-		} else {
-			gzR, err := gzip.NewReader(&buf)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			_, _ = io.Copy(w, gzR)
-			gzR.Close()
-		}
-	})
+	h := torrentClientStatusHandler(d.torrentClient.WriteStatus)
 
 	// This is for gopprof.
 	defaultMux := http.DefaultServeMux
@@ -1812,6 +1945,16 @@ func (d *Downloader) HandleTorrentClientStatus(debugMux *http.ServeMux) {
 	if debugMux != nil && debugMux != defaultMux {
 		debugMux.Handle(TorrentClientStatusPath, h)
 	}
+}
+
+func torrentClientStatusHandler(writeStatus func(io.Writer)) http.Handler {
+	return gzhttp.GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// WriteStatus holds the client read lock. Collect the text before compressing or sending it.
+		var status bytes.Buffer
+		writeStatus(&status)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = status.WriteTo(w)
+	}))
 }
 
 func (d *Downloader) spawn(f func()) bool {
@@ -1881,11 +2024,17 @@ func (d *Downloader) getExistingSnapshotTorrent(name string, infoHash metainfo.H
 	return
 }
 
+var errRefusedSnapshotPath = errors.New("refused snapshot path")
+
 // Central function through which all must pass. Does name and infoHash validation (in
 // getExistingSnapshotTorrent).
 func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent.Torrent, new bool, err error) {
 	t, ok, err := d.getExistingSnapshotTorrent(name, infoHash)
 	if err != nil || ok {
+		return
+	}
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		err = fmt.Errorf("%w: %w", errRefusedSnapshotPath, err)
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)

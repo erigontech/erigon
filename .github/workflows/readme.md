@@ -183,7 +183,7 @@ All `qa-*` workflows run on self-hosted runners and upload results to a centrali
 
 **Triggers:** Push to `main`/`release/**`, PRs, manual
 
-**Test suite:** ~800 tests via cached `rpc-tests` binary (v1.121.0); covers `eth_`, `erigon_`, `ots_`, `trace_` APIs
+**Test suite:** ~800 tests via cached `rpc-tests` binary (version in `scripts/rpc_version.env`); covers `eth_`, `erigon_`, `ots_`, `trace_` APIs
 
 **Measures:**
 - Pass/fail count per API namespace
@@ -264,24 +264,25 @@ All `qa-*` workflows run on self-hosted runners and upload results to a centrali
 - Change-point detection (warnings, non-blocking)
 - Binary Vegeta reports saved as artifacts
 
-**Notes:** RPC-tests repo v1.124.0; tests tagged as `erigon` or `geth`.
+**Notes:** RPC-tests repo, version in `scripts/rpc_version.env`; tests tagged as `erigon` or `geth`.
 
 ---
 
 ### 16. RPC Performance Comparison Tests (`qa-rpc-performance-comparison-tests`)
 
-**Goal:** Compare Erigon RPC performance against Geth under identical coordinated load, using variable QPS patterns.
+**Goal:** Compare Erigon RPC performance against Geth, Nethermind and Reth on the latest blocks, under identical coordinated load.
 
 **Database:** Pre-built DB
 
-**Triggers:** Daily 02:00 UTC, manual (with `run_geth` flag)
+**Triggers:** Daily 02:00 UTC with all the clients, manual (Erigon alone, or all the clients with `run_all_clients`; `rpc_test` selects one load pattern)
 
 **Measures:**
-- Latency at loads from 1 to 20,000 QPS
+- Latency at loads up to 30,000 QPS, depending on the test
+- CPU and memory of each client process
 - HDR latency analysis and distributions
-- 5 repetitions per test for statistical stability
+- 3 repetitions per test for statistical stability
 
-**Notes:** Redis-based `coordinated_start.py` synchronises Erigon and Geth startup; Geth comparisons run on Sundays only by default.
+**Notes:** RPC-tests repo, version in `scripts/rpc_version.env`. Redis-based `coordinated_start.py` starts each test at the same time on all the clients. A final job compares the clients in the run summary.
 
 ---
 

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/mdbx-go/mdbx"
@@ -93,9 +94,9 @@ func findDBs(path string, label kv.Label, depth int, found *[]datadirDB) error {
 	return nil
 }
 
-const bloatRatio = 4 // autoCompactDatadir rewrites a db whose free pages exceed its data this many times
+const bloatRatio = 3 // autoCompactDatadir rewrites a db whose free pages exceed its data this many times
 
-var autoCompactMinFree = 10 * datasize.GB // a small db crosses bloatRatio but gives back nothing
+var autoCompactMinFree = 5 * datasize.GB // a small db crosses bloatRatio but gives back nothing
 
 // ApplyMigrations compacts bloated dbs; a datadir locked by another process is skipped.
 func ApplyMigrations(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
@@ -108,6 +109,9 @@ func ApplyMigrations(ctx context.Context, dirs datadir.Dirs, logger log.Logger) 
 	}
 	defer unlock()
 
+	if err := dirs.RenameOldVersions(false); err != nil {
+		return err
+	}
 	return autoCompactDatadir(ctx, dirs, logger)
 }
 
@@ -127,7 +131,7 @@ func autoCompactDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logge
 			continue
 		}
 		logger.Info("[compact] auto-compact", "db", db.path, "data", data.HR(), "free", free.HR())
-		if err := CompactInPlace(ctx, db.path, db.label, logger); err != nil {
+		if err := CompactInPlace(ctx, db.path, db.label, 0, logger); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -164,7 +168,8 @@ func pageUsage(dbDir string) (data, free datasize.ByteSize, err error) {
 
 // CompactDatadir compacts every mdbx db of the datadir in place. It takes the
 // datadir lock, so a running node fails the call instead of losing its db.
-func CompactDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+// A chaindataPageSize other than 0 rewrites chaindata with that page size.
+func CompactDatadir(ctx context.Context, dirs datadir.Dirs, chaindataPageSize datasize.ByteSize, logger log.Logger) error {
 	dirs, l, err := dirs.MustFlock()
 	if err != nil {
 		return err
@@ -182,8 +187,15 @@ func CompactDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) e
 	if len(dbs) == 0 {
 		return fmt.Errorf("no mdbx database found under %s", dirs.DataDir)
 	}
+	if chaindataPageSize != 0 && !slices.ContainsFunc(dbs, func(db datadirDB) bool { return db.path == dirs.Chaindata }) {
+		return fmt.Errorf("no mdbx database found in %s", dirs.Chaindata)
+	}
 	for _, db := range dbs {
-		if err := CompactInPlace(ctx, db.path, db.label, logger); err != nil {
+		var pageSize datasize.ByteSize
+		if db.path == dirs.Chaindata {
+			pageSize = chaindataPageSize
+		}
+		if err := CompactInPlace(ctx, db.path, db.label, pageSize, logger); err != nil {
 			return fmt.Errorf("compacting %s: %w", db.path, err)
 		}
 	}

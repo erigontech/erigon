@@ -23,21 +23,16 @@ import (
 
 // Check if leaf at index verifies against the Merkle root and branch
 func IsValidMerkleBranch(leaf common.Hash, branch []common.Hash, depth uint64, index uint64, root [32]byte) bool {
+	if uint64(len(branch)) < depth {
+		return false
+	}
 	value := leaf
 	for i := range depth {
-		if (index / PowerOf2(i) % 2) == 1 {
+		if (index>>i)&1 == 1 {
 			value = crypto.Sha256(branch[i][:], value[:])
 		} else {
 			value = crypto.Sha256(value[:], branch[i][:])
 		}
 	}
 	return value == root
-}
-
-func PreparateRootsForHashing(roots []common.Hash) [][32]byte {
-	ret := make([][32]byte, len(roots))
-	for i := range roots {
-		copy(ret[i][:], roots[i][:])
-	}
-	return ret
 }

@@ -1,12 +1,12 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
-	"github.com/erigontech/erigon/cmd/txnbench/internal/bench"
-	"github.com/erigontech/erigon/cmd/txnbench/internal/rpcclient"
 	"os"
 	"time"
+
+	"github.com/erigontech/erigon/cmd/txnbench/internal/bench"
+	"github.com/erigontech/erigon/cmd/txnbench/internal/rpcclient"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
@@ -21,11 +21,8 @@ var genCmd = &cobra.Command{
 			rpcURL = defaultRPC
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
 		client := rpcclient.New(rpcURL, 30*time.Second)
-		data, err := bench.GenerateBenchData(ctx, client)
+		data, err := bench.GenerateBenchData(cmd.Context(), client)
 		if err != nil {
 			return err
 		}

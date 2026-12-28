@@ -2,6 +2,7 @@ package merkle_tree
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -23,7 +24,9 @@ type MerkleTree struct {
 	hashBuf [64]byte // buffer to store the input for hash(hash1, hash2)
 	limit   *uint64  // Optional limit for the number of leaves (this will enable limit-oriented hashing)
 
-	dirtyLeaves []atomic.Bool
+	baseLevel int // height of the leaves above the bottom of the full tree
+
+	dirtyLeaves []atomic.Uint64 // one bit per leaf
 	mu          sync.RWMutex
 }
 
@@ -36,16 +39,39 @@ type MerkleTree struct {
 // Initialize initializes the Merkle tree with the given number of leaves and the maximum depth of the tree cache.
 func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf func(idx int, out []byte), limitOptional *uint64) {
 	m.computeLeaf = computeLeaf
-	m.layers = make([][]byte, maxTreeCacheDepth)
 	m.leavesCount = leavesCount
-	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
-	capacity := (firstLayerSize / 2) * 3
-	m.layers[0] = make([]byte, firstLayerSize, capacity)
+	m.baseLevel = 0
+	m.limit = nil
 	if limitOptional != nil {
 		m.limit = new(uint64)
 		*m.limit = *limitOptional
 	}
-	m.dirtyLeaves = make([]atomic.Bool, leavesCount)
+	m.layers = make([][]byte, maxTreeCacheDepth)
+	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
+	m.layers[0] = make([]byte, firstLayerSize, m.layerCapacity(0, firstLayerSize))
+	m.dirtyLeaves = make([]atomic.Uint64, (leavesCount+63)/64)
+}
+
+// layerCapacity returns the capacity for a layer of size bytes: 1.5x for growth, capped at what the layer needs at the limit but never below size.
+func (m *MerkleTree) layerCapacity(layerIdx, size int) int {
+	grown := size / 2 * 3
+	if m.limit == nil {
+		return grown
+	}
+	if nodes := (*m.limit-1)>>(layerIdx+1) + 1; nodes <= uint64(grown/length.Hash) {
+		return max(size, int(nodes)*length.Hash)
+	}
+	return grown
+}
+
+// SetBaseLevel makes the leaves stand for subtrees of height level, so padding
+// uses the zero hash of the matching height. The limit is still counted in leaves.
+// It must be called before the first ComputeRoot; a nonzero level panics without a limit.
+func (m *MerkleTree) SetBaseLevel(level int) {
+	if level != 0 && m.limit == nil {
+		panic("merkle_tree: SetBaseLevel requires a limit")
+	}
+	m.baseLevel = level
 }
 
 func (m *MerkleTree) SetComputeLeafFn(computeLeaf func(idx int, out []byte)) {
@@ -55,7 +81,10 @@ func (m *MerkleTree) SetComputeLeafFn(computeLeaf func(idx int, out []byte)) {
 func (m *MerkleTree) MarkLeafAsDirty(idx int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.dirtyLeaves[idx].Store(true)
+	if idx >= m.leavesCount {
+		panic("merkle_tree: leaf index out of range")
+	}
+	m.dirtyLeaves[idx/64].Or(1 << (idx % 64))
 }
 
 // MarkLeafAsDirty resets the leaf at the given index, so that it will be recomputed on the next call to ComputeRoot.
@@ -67,11 +96,7 @@ func (m *MerkleTree) markLeafAsDirty(idx int) {
 			break
 		}
 		if m.layers[i] == nil {
-			capacity := (layerSize / 2) * 3
-			if capacity == 0 {
-				capacity = 1024
-			}
-			m.layers[i] = make([]byte, layerSize, capacity)
+			continue
 		}
 		copy(m.layers[i][(idx/currDivisor)*length.Hash:], ZeroHashes[0][:])
 		if layerSize == 1 {
@@ -85,16 +110,18 @@ func (m *MerkleTree) AppendLeaf() {
 	defer m.mu.Unlock()
 	/*
 		Step 1: Append a new dirty leaf
-		Step 2: Extend each layer with the new leaf when needed (1.5x extension)
+		Step 2: Extend each layer with the new leaf when needed
 	*/
 	for i := 0; i < len(m.layers); i++ {
 		m.extendLayer(i)
 	}
+	if m.leavesCount%64 == 0 {
+		m.dirtyLeaves = append(m.dirtyLeaves, atomic.Uint64{})
+	}
 	m.leavesCount++
-	m.dirtyLeaves = append(m.dirtyLeaves, atomic.Bool{})
 }
 
-// extendLayer extends the layer with the given index by 1.5x, by marking the new leaf as dirty.
+// extendLayer grows the layer with the given index for the appended leaf and zeroes its last node.
 func (m *MerkleTree) extendLayer(layerIdx int) {
 	var prevLayerNodeCount int
 	if layerIdx == 0 {
@@ -115,13 +142,11 @@ func (m *MerkleTree) extendLayer(layerIdx int) {
 	newLayerSize := newExpectendLayerNodeCount * length.Hash
 
 	if m.layers[layerIdx] == nil {
-		capacity := (newLayerSize / 2) * 3
-		m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+		m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 	} else {
 		if newLayerSize > cap(m.layers[layerIdx]) {
-			capacity := (newLayerSize / 2) * 3
 			tmp := m.layers[layerIdx]
-			m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+			m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 			copy(m.layers[layerIdx], tmp)
 		}
 		m.layers[layerIdx] = m.layers[layerIdx][:newLayerSize]
@@ -137,18 +162,22 @@ func (m *MerkleTree) ComputeRoot() common.Hash {
 	if len(m.layers) == 0 {
 		return ZeroHashes[0]
 	}
-	for idx := range m.dirtyLeaves {
-		if m.dirtyLeaves[idx].Load() {
-			m.markLeafAsDirty(idx)
-			m.dirtyLeaves[idx].Store(false)
+	for i := range m.dirtyLeaves {
+		word := m.dirtyLeaves[i].Load()
+		if word == 0 {
+			continue
 		}
+		for ; word != 0; word &= word - 1 {
+			m.markLeafAsDirty(i*64 + bits.TrailingZeros64(word))
+		}
+		m.dirtyLeaves[i].Store(0)
 	}
 
 	if m.leavesCount == 0 {
 		if m.limit == nil {
 			return ZeroHashes[0]
 		}
-		return ZeroHashes[GetDepth(*m.limit)]
+		return ZeroHashes[int(GetDepth(*m.limit))+m.baseLevel]
 	}
 
 	if m.leavesCount <= 3 {
@@ -158,7 +187,7 @@ func (m *MerkleTree) ComputeRoot() common.Hash {
 			buf = append(buf, m.hashBuf[:length.Hash]...)
 		}
 		if m.limit != nil {
-			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(buf, root[:], int(*m.limit), 0); err != nil {
+			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(buf, root[:], int(*m.limit)<<m.baseLevel, m.baseLevel); err != nil {
 				panic(err)
 			}
 			return root
@@ -173,7 +202,7 @@ func (m *MerkleTree) ComputeRoot() common.Hash {
 		var node common.Hash
 		m.computeLeaf(0, node[:])
 		if m.limit != nil {
-			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(node[:], root[:], int(*m.limit), 0); err != nil {
+			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(node[:], root[:], int(*m.limit)<<m.baseLevel, m.baseLevel); err != nil {
 				panic(err)
 			}
 			return root
@@ -205,6 +234,7 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 	// Copy primitive fields
 	other.computeLeaf = m.computeLeaf
 	other.leavesCount = m.leavesCount
+	other.baseLevel = m.baseLevel
 	if m.limit != nil {
 		other.limit = new(uint64) // Shallow copy
 		*other.limit = *m.limit
@@ -212,36 +242,47 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		other.limit = nil
 	}
 
-	// Ensure `other.layers` has enough capacity (with +50% buffer for future growth)
 	requiredLayersLen := len(m.layers)
 	if cap(other.layers) < requiredLayersLen {
-		other.layers = make([][]byte, requiredLayersLen, requiredLayersLen+(requiredLayersLen/2))
+		other.layers = make([][]byte, requiredLayersLen)
 	} else {
 		other.layers = other.layers[:requiredLayersLen]
 	}
 
-	// Copy layers while reusing memory, and allocate with +50% extra space if needed
-	for i := range m.layers {
-		requiredLayerLen := len(m.layers[i])
-		if cap(other.layers[i]) < requiredLayerLen {
-			other.layers[i] = make([]byte, requiredLayerLen, requiredLayerLen+(requiredLayerLen/2))
-		} else {
-			other.layers[i] = other.layers[i][:requiredLayerLen]
+	// Reuse the layers of other when all of them fit. Otherwise cut all layers from one new
+	// allocation: a kept layer would hold the whole old one in memory. There is no spare
+	// space, because most copies never grow, and AppendLeaf adds its own.
+	total, fits := 0, true
+	for i, layer := range m.layers {
+		total += len(layer)
+		fits = fits && len(layer) <= cap(other.layers[i])
+	}
+	if !fits {
+		clear(other.layers)
+		slab := make([]byte, total)
+		for i, layer := range m.layers {
+			if n := len(layer); n > 0 {
+				other.layers[i], slab = slab[:0:n], slab[n:]
+			}
 		}
-		copy(other.layers[i], m.layers[i])
+	}
+	for i, layer := range m.layers {
+		if layer == nil {
+			other.layers[i] = nil
+			continue
+		}
+		other.layers[i] = append(other.layers[i][:0], layer...)
 	}
 
-	// Ensure `other.dirtyLeaves` has enough capacity (with +50% buffer for future growth)
-	requiredLeavesLen := len(m.dirtyLeaves)
-	if cap(other.dirtyLeaves) < requiredLeavesLen {
-		other.dirtyLeaves = make([]atomic.Bool, requiredLeavesLen, requiredLeavesLen+(requiredLeavesLen/2))
+	if n := len(m.dirtyLeaves); cap(other.dirtyLeaves) < n {
+		other.dirtyLeaves = make([]atomic.Uint64, n)
 	} else {
-		other.dirtyLeaves = other.dirtyLeaves[:requiredLeavesLen]
+		other.dirtyLeaves = other.dirtyLeaves[:n]
 	}
-
-	// Copy atomic dirty leaves state
 	for i := range m.dirtyLeaves {
-		other.dirtyLeaves[i].Store(m.dirtyLeaves[i].Load())
+		if word := m.dirtyLeaves[i].Load(); other.dirtyLeaves[i].Load() != word {
+			other.dirtyLeaves[i].Store(word)
+		}
 	}
 }
 
@@ -253,7 +294,7 @@ func (m *MerkleTree) finishHashing(lastLayerIdx int, root []byte) {
 		return
 	}
 
-	if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(m.layers[lastLayerIdx], root, int(*m.limit), lastLayerIdx+1); err != nil {
+	if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(m.layers[lastLayerIdx], root, int(*m.limit)<<m.baseLevel, lastLayerIdx+1+m.baseLevel); err != nil {
 		panic(err)
 	}
 }
@@ -272,16 +313,14 @@ func (m *MerkleTree) computeLayer(layerIdx int) {
 			newExpectendLayerNodeCount++
 		}
 		newLayerSize := newExpectendLayerNodeCount * length.Hash
-		capacity := (newLayerSize / 2) * 3
-		m.layers[layerIdx] = make([]byte, newLayerSize, capacity)
+		m.layers[layerIdx] = make([]byte, newLayerSize, m.layerCapacity(layerIdx, newLayerSize))
 	}
 	if len(m.layers[layerIdx]) == 0 {
 		return
 	}
 
-	iterations := ceil(m.leavesCount, currentDivisor)
-
-	for i := range iterations {
+	hashBuf := &m.hashBuf
+	for i := range ceil(m.leavesCount, currentDivisor) {
 		fromOffset := i * length.Hash
 		toOffset := (i + 1) * length.Hash
 		if !bytes.Equal(m.layers[layerIdx][fromOffset:toOffset], ZeroHashes[0][:]) {
@@ -290,13 +329,13 @@ func (m *MerkleTree) computeLayer(layerIdx int) {
 		if layerIdx == 0 {
 			// leaf layer is always dirty
 			leafIndexBegin := i * 2
-			m.computeLeaf(leafIndexBegin, m.hashBuf[:length.Hash])
+			m.computeLeaf(leafIndexBegin, hashBuf[:length.Hash])
 			if leafIndexBegin == m.leavesCount-1 {
-				copy(m.hashBuf[length.Hash:], ZeroHashes[0][:])
+				copy(hashBuf[length.Hash:], ZeroHashes[m.baseLevel][:])
 			} else {
-				m.computeLeaf(leafIndexBegin+1, m.hashBuf[length.Hash:])
+				m.computeLeaf(leafIndexBegin+1, hashBuf[length.Hash:])
 			}
-			if err := HashByteSlice(m.layers[layerIdx][fromOffset:toOffset], m.hashBuf[:]); err != nil {
+			if err := HashByteSlice(m.layers[layerIdx][fromOffset:toOffset], hashBuf[:]); err != nil {
 				panic(err)
 			}
 			continue
@@ -304,12 +343,12 @@ func (m *MerkleTree) computeLayer(layerIdx int) {
 		childFromOffset := (i * 2) * length.Hash
 		childToOffset := (i*2 + 2) * length.Hash
 		if childToOffset > len(m.layers[layerIdx-1]) {
-			copy(m.hashBuf[:length.Hash], m.layers[layerIdx-1][childFromOffset:])
-			copy(m.hashBuf[length.Hash:], ZeroHashes[layerIdx][:])
+			copy(hashBuf[:length.Hash], m.layers[layerIdx-1][childFromOffset:])
+			copy(hashBuf[length.Hash:], ZeroHashes[layerIdx+m.baseLevel][:])
 		} else {
-			copy(m.hashBuf[:], m.layers[layerIdx-1][childFromOffset:childToOffset])
+			copy(hashBuf[:], m.layers[layerIdx-1][childFromOffset:childToOffset])
 		}
-		if err := HashByteSlice(m.layers[layerIdx][fromOffset:toOffset], m.hashBuf[:]); err != nil {
+		if err := HashByteSlice(m.layers[layerIdx][fromOffset:toOffset], hashBuf[:]); err != nil {
 			panic(err)
 		}
 	}

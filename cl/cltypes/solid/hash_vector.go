@@ -18,6 +18,7 @@ package solid
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -40,8 +41,8 @@ func NewHashVector(s int) HashVectorSSZ {
 	}
 }
 
-func (arr *hashVector) Bytes() []byte {
-	return arr.u.u[:arr.u.l*length.Hash]
+func (h *hashVector) Bytes() []byte {
+	return h.u.u[:h.u.l*length.Hash]
 }
 
 func (h *hashVector) Append(val common.Hash) {
@@ -49,11 +50,22 @@ func (h *hashVector) Append(val common.Hash) {
 }
 
 func (h hashVector) MarshalJSON() ([]byte, error) {
-	return json.Marshal(h.u)
+	return h.u.MarshalJSON()
 }
 
 func (h *hashVector) UnmarshalJSON(buf []byte) error {
-	return json.Unmarshal(buf, h.u)
+	var hashes []common.Hash
+	if err := json.Unmarshal(buf, &hashes); err != nil {
+		return err
+	}
+	if len(hashes) != h.Length() {
+		return fmt.Errorf("hash vector length mismatch: %d != %d", len(hashes), h.Length())
+	}
+	h.u.Clear()
+	for _, hash := range hashes {
+		h.u.Append(hash)
+	}
+	return nil
 }
 
 func (h *hashVector) Cap() int {

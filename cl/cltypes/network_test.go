@@ -48,14 +48,6 @@ var testStatus = &cltypes.Status{
 	FinalizedRoot:  common.HexToHash("bbba"),
 }
 
-var testHeader = &cltypes.BeaconBlockHeader{
-	Slot:          2,
-	ProposerIndex: 24,
-	ParentRoot:    common.HexToHash("a"),
-	Root:          common.HexToHash("d"),
-	BodyRoot:      common.HexToHash("ad"),
-}
-
 var testBlockRoot = &cltypes.Root{
 	Root: common.HexToHash("a"),
 }
@@ -95,5 +87,19 @@ func TestMarshalNetworkTypes(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, len(marshalledBytes), tc.EncodingSizeSSZ())
 		require.NoError(t, unmarshalDestinations[i].DecodeSSZ(marshalledBytes, int(clparams.CapellaVersion)))
+	}
+}
+
+func TestMetadataDecodeAcceptsOnlyItsVersionSizes(t *testing.T) {
+	for size := range 27 {
+		err := (&cltypes.Metadata{}).DecodeSSZ(make([]byte, size), 0)
+		switch {
+		case size == 16 || size == 17 || size == 25:
+			require.NoError(t, err, "size %d", size)
+		case size > 25:
+			require.ErrorIs(t, err, ssz.ErrTrailingBytes, "size %d", size)
+		default:
+			require.ErrorIs(t, err, ssz.ErrLowBufferSize, "size %d", size)
+		}
 	}
 }

@@ -17,6 +17,8 @@
 package raw
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -25,7 +27,10 @@ import (
 
 func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 	if (b.version < clparams.GloasVersion) != (version < clparams.GloasVersion) {
-		b.validators.SetProgressiveHashing(version >= clparams.GloasVersion)
+		progressive := version >= clparams.GloasVersion
+		b.validators.SetProgressiveHashing(progressive)
+		setUint64ListProgressiveHashing(b.balances, progressive)
+		setUint64ListProgressiveHashing(b.inactivityScores, progressive)
 		b.markLeaf(
 			ValidatorsLeafIndex,
 			BalancesLeafIndex,
@@ -39,6 +44,7 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		)
 	}
 	b.version = version
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetSlot(slot uint64) error {
@@ -88,6 +94,9 @@ func (b *BeaconState) SetStateRootAt(index int, root common.Hash) error {
 }
 
 func (b *BeaconState) SetWithdrawalCredentialForValidatorAtIndex(index int, creds common.Hash) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
 	if b.events.OnNewValidatorWithdrawalCredentials != nil {
 		if err := b.events.OnNewValidatorWithdrawalCredentials(index, creds[:]); err != nil {
 			return err
@@ -99,18 +108,21 @@ func (b *BeaconState) SetWithdrawalCredentialForValidatorAtIndex(index int, cred
 }
 
 func (b *BeaconState) SetExitEpochForValidatorAtIndex(index int, epoch uint64) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
 	if b.events.OnNewValidatorExitEpoch != nil {
 		if err := b.events.OnNewValidatorExitEpoch(index, epoch); err != nil {
 			return err
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetExitEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetExitEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
 func (b *BeaconState) SetWithdrawableEpochForValidatorAtIndex(index int, epoch uint64) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	if b.events.OnNewValidatorWithdrawableEpoch != nil {
@@ -125,28 +137,37 @@ func (b *BeaconState) SetWithdrawableEpochForValidatorAtIndex(index int, epoch u
 }
 
 func (b *BeaconState) SetEffectiveBalanceForValidatorAtIndex(index int, balance uint64) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
 	if b.events.OnNewValidatorEffectiveBalance != nil {
 		if err := b.events.OnNewValidatorEffectiveBalance(index, balance); err != nil {
 			return err
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance)
+	b.updateTargetBalances(index, func() { b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance) })
 	return nil
 }
 
 func (b *BeaconState) SetActivationEpochForValidatorAtIndex(index int, epoch uint64) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
 	if b.events.OnNewValidatorActivationEpoch != nil {
 		if err := b.events.OnNewValidatorActivationEpoch(index, epoch); err != nil {
 			return err
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetActivationEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetActivationEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
 func (b *BeaconState) SetActivationEligibilityEpochForValidatorAtIndex(index int, epoch uint64) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
 	if b.events.OnNewValidatorActivationEligibilityEpoch != nil {
 		if err := b.events.OnNewValidatorActivationEligibilityEpoch(index, epoch); err != nil {
 			return err
@@ -190,7 +211,9 @@ func (b *BeaconState) SetEth1DepositIndex(eth1DepositIndex uint64) {
 
 func (b *BeaconState) SetValidators(validators *solid.ValidatorSet) {
 	b.markLeaf(ValidatorsLeafIndex)
+	validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validators
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetRandaoMixes(mixes solid.HashVectorSSZ) {
@@ -204,7 +227,7 @@ func (b *BeaconState) SetHistoricalRoots(hRoots solid.HashListSSZ) {
 }
 
 func (b *BeaconState) SetValidatorSlashed(index int, slashed bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	if b.events.OnNewValidatorSlashed != nil {
@@ -213,12 +236,12 @@ func (b *BeaconState) SetValidatorSlashed(index int, slashed bool) error {
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetValidatorSlashed(index, slashed)
+	b.updateTargetBalances(index, func() { b.validators.SetValidatorSlashed(index, slashed) })
 	return nil
 }
 
 func (b *BeaconState) SetValidatorMinCurrentInclusionDelayAttestation(index int, value *solid.PendingAttestation) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetMinCurrentInclusionDelayAttestation(index, value)
@@ -226,7 +249,7 @@ func (b *BeaconState) SetValidatorMinCurrentInclusionDelayAttestation(index int,
 }
 
 func (b *BeaconState) SetValidatorIsCurrentMatchingSourceAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetIsCurrentMatchingSourceAttester(index, value)
@@ -234,7 +257,7 @@ func (b *BeaconState) SetValidatorIsCurrentMatchingSourceAttester(index int, val
 }
 
 func (b *BeaconState) SetValidatorIsCurrentMatchingTargetAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetIsCurrentMatchingTargetAttester(index, value)
@@ -242,7 +265,7 @@ func (b *BeaconState) SetValidatorIsCurrentMatchingTargetAttester(index int, val
 }
 
 func (b *BeaconState) SetValidatorIsCurrentMatchingHeadAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetIsCurrentMatchingHeadAttester(index, value)
@@ -250,7 +273,7 @@ func (b *BeaconState) SetValidatorIsCurrentMatchingHeadAttester(index int, value
 }
 
 func (b *BeaconState) SetValidatorMinPreviousInclusionDelayAttestation(index int, value *solid.PendingAttestation) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetMinPreviousInclusionDelayAttestation(index, value)
@@ -258,7 +281,7 @@ func (b *BeaconState) SetValidatorMinPreviousInclusionDelayAttestation(index int
 }
 
 func (b *BeaconState) SetValidatorIsPreviousMatchingSourceAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.validators.SetIsPreviousMatchingSourceAttester(index, value)
@@ -266,7 +289,7 @@ func (b *BeaconState) SetValidatorIsPreviousMatchingSourceAttester(index int, va
 }
 
 func (b *BeaconState) SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.markLeaf(ValidatorsLeafIndex)
@@ -275,7 +298,7 @@ func (b *BeaconState) SetValidatorIsPreviousMatchingTargetAttester(index int, va
 }
 
 func (b *BeaconState) SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.markLeaf(ValidatorsLeafIndex)
@@ -285,7 +308,7 @@ func (b *BeaconState) SetValidatorIsPreviousMatchingHeadAttester(index int, valu
 }
 
 func (b *BeaconState) SetValidatorBalance(index int, balance uint64) error {
-	if index >= b.balances.Length() {
+	if index < 0 || index >= b.balances.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	if b.events.OnNewValidatorBalance != nil {
@@ -298,9 +321,40 @@ func (b *BeaconState) SetValidatorBalance(index int, balance uint64) error {
 	return nil
 }
 
+var errBalancesLengthMismatch = errors.New("indices and balances differ in length")
+
+// SetValidatorBalances sets the balances at strictly ascending validator indices.
+func (b *BeaconState) SetValidatorBalances(indices, balances []uint64) error {
+	if len(indices) != len(balances) {
+		return errBalancesLengthMismatch
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	for k := 1; k < len(indices); k++ {
+		if indices[k] <= indices[k-1] {
+			return ErrInvalidValidatorIndex
+		}
+	}
+	if indices[len(indices)-1] >= uint64(b.balances.Length()) {
+		return ErrInvalidValidatorIndex
+	}
+	if b.events.OnNewValidatorBalance != nil {
+		for k, index := range indices {
+			if err := b.SetValidatorBalance(int(index), balances[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	b.markLeaf(BalancesLeafIndex)
+	b.balances.SetAscending(indices, balances)
+	return nil
+}
+
 func (b *BeaconState) AddValidator(validator solid.Validator, balance uint64) error {
 	if b.events.OnNewValidator != nil {
-		if err := b.events.OnNewValidator(b.validators.Length(), validator, balance); err != nil {
+		if err := b.events.OnNewValidator(b.validators.Length(), validator.View(), balance); err != nil {
 			return err
 		}
 	}
@@ -335,17 +389,23 @@ func (b *BeaconState) SetSlashingSegmentAt(index int, segment uint64) error {
 }
 
 func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
+	list, leaf := b.previousEpochParticipation, PreviousEpochParticipationLeafIndex
 	if isCurrentEpoch {
-		b.markLeaf(CurrentEpochParticipationLeafIndex)
-		b.currentEpochParticipation.Set(index, byte(flags))
-		return
+		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
 	}
-	b.markLeaf(PreviousEpochParticipationLeafIndex)
-	b.previousEpochParticipation.Set(index, byte(flags))
+	b.markLeaf(leaf)
+	if b.targetBalances.valid {
+		flag := int(b.beaconConfig.TimelyTargetFlagIndex)
+		hasTarget := flags.HasFlag(flag)
+		if cltypes.ParticipationFlags(list.Get(index)).HasFlag(flag) != hasTarget && b.targetCacheLive() {
+			b.adjustTargetBalancesForParticipation(isCurrentEpoch, index, hasTarget)
+		}
+	}
+	list.Set(index, byte(flags))
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {
-	b.validators.Set(index, validator)
+	b.updateTargetBalances(index, func() { b.validators.Set(index, validator) })
 	b.markLeaf(ValidatorsLeafIndex)
 }
 
@@ -355,6 +415,7 @@ func (b *BeaconState) ResetEpochParticipation() error {
 			return err
 		}
 	}
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = b.currentEpochParticipation
 	b.currentEpochParticipation = solid.NewParticipationBitList(b.validators.Length(), int(b.beaconConfig.ValidatorRegistryLimit))
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
@@ -456,6 +517,7 @@ func (b *BeaconState) SetInactivityScores(scores []uint64) {
 }
 
 func (b *BeaconState) SetInactivityScoresRaw(scores solid.Uint64VectorSSZ) {
+	setUint64ListProgressiveHashing(scores, b.version >= clparams.GloasVersion)
 	b.inactivityScores = scores
 	b.markLeaf(InactivityScoresLeafIndex)
 }
@@ -468,7 +530,7 @@ func (b *BeaconState) AddInactivityScore(score uint64) {
 func (b *BeaconState) SetValidatorInactivityScore(index int, score uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if index >= b.inactivityScores.Length() {
+	if index < 0 || index >= b.inactivityScores.Length() {
 		return ErrInvalidValidatorIndex
 	}
 	b.markLeaf(InactivityScoresLeafIndex)
@@ -477,6 +539,7 @@ func (b *BeaconState) SetValidatorInactivityScore(index int, score uint64) error
 }
 
 func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Clear()
 	for _, v := range flags {
@@ -485,6 +548,7 @@ func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.Particip
 }
 
 func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Clear()
 	for _, v := range flags {
@@ -493,16 +557,23 @@ func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.Partici
 }
 
 func (b *BeaconState) AddCurrentEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationAt(index int, delta byte) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	tmp := cltypes.ParticipationFlags(b.previousEpochParticipation.Get(index)).Add(int(delta))
 	b.previousEpochParticipation.Set(index, byte(tmp))
@@ -536,11 +607,13 @@ func (b *BeaconState) SetPreviousEpochAttestations(attestations *solid.ListSSZ[*
 
 func (b *BeaconState) SetCurrentEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.currentEpochParticipation = participation
 }
 
 func (b *BeaconState) SetPreviousEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = participation
 }
 
@@ -576,6 +649,7 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 // SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
+	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
 	b.balances = balances
 }
 
@@ -680,6 +754,16 @@ func (b *BeaconState) SetLatestBlockHash(hash common.Hash) {
 func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*cltypes.Withdrawal]) {
 	b.payloadExpectedWithdrawals = withdrawals
 	b.markLeaf(PayloadExpectedWithdrawalsLeafIndex)
+}
+
+func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	b.validatorPQRegistrations = registrations
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+}
+
+func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	b.builderPQRegistrations = registrations
+	b.markLeaf(BuilderPQRegistrationsLeafIndex)
 }
 
 func (b *BeaconState) SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) {

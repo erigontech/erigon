@@ -53,6 +53,14 @@ func (b *gapBackend) HeaderByNumber(_ context.Context, number rpc.BlockNumber) (
 	}, nil
 }
 
+func (b *gapBackend) LatestHead(ctx context.Context) (uint64, common.Hash, error) {
+	h, err := b.HeaderByNumber(ctx, rpc.BlockNumber(b.head))
+	if err != nil || h == nil {
+		return 0, common.Hash{}, err
+	}
+	return b.head, h.Hash(), nil
+}
+
 func (b *gapBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*types.Block, error) {
 	return nil, nil
 }
@@ -103,11 +111,12 @@ func TestFeeHistoryTruncatesBlobArrays(t *testing.T) {
 	oracle := gasprice.NewOracle(backend, gaspricecfg.Config{}, nil, gasprice.NewFeeHistoryCache(), log.New())
 
 	oldest, _, baseFee, gasUsedRatio, blobBaseFee, blobGasUsedRatio, err := oracle.FeeHistory(
-		context.Background(), 5, rpc.BlockNumber(10), nil)
+		context.Background(), 5, rpc.BlockNumber(10), nil,
+	)
 	require.NoError(t, err)
 
 	// Range is 6..10 with block 8 missing, so blocks 6 and 7 are returned.
-	require.Equal(t, uint64(6), oldest.Uint64())
+	require.Equal(t, uint64(6), oldest)
 	require.Len(t, gasUsedRatio, 2)
 	require.Len(t, baseFee, len(gasUsedRatio)+1)
 	require.Len(t, blobGasUsedRatio, len(gasUsedRatio))

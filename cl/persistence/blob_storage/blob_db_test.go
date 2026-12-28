@@ -18,6 +18,7 @@ package blob_storage
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -148,6 +149,20 @@ func setupTestDB(t *testing.T) kv.RwDB {
 	return db
 }
 
+func TestKeepHistoryRejectsAStoredEndOfTheWrongLength(t *testing.T) {
+	for _, length := range []int{1, 7, 9} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, make([]byte, length))
+			}))
+
+			_, err := NewBlobStore(db, afero.NewMemMapFs()).KeepHistory(t.Context(), 100_000, 20_000)
+			require.ErrorContains(t, err, fmt.Sprintf("incorrect length of caplin blobs history end: %d", length))
+		})
+	}
+}
+
 func TestBlobDB(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -207,6 +222,30 @@ func TestBlobStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T) {
 	_, found, err = bs.ReadBlobSidecars(t.Context(), 500, boundaryRoot)
 	require.NoError(t, err)
 	require.True(t, found, "the floor itself remains writable")
+}
+
+func TestBlobStorePruneDropsTheCountRowsOfPrunedBuckets(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := NewBlobStore(db, afero.NewMemMapFs())
+	pruned, prunedToo, kept := common.Hash{1}, common.Hash{3}, common.Hash{2}
+	require.NoError(t, bs.WriteBlobSidecars(t.Context(), pruned, []*cltypes.BlobSidecar{testSidecar(100, 0, 1), testSidecar(100, 1, 1)}))
+	require.NoError(t, bs.WriteBlobSidecars(t.Context(), prunedToo, []*cltypes.BlobSidecar{testSidecar(200, 0, 3)}))
+	require.NoError(t, bs.WriteBlobSidecars(t.Context(), kept, []*cltypes.BlobSidecar{testSidecar(subdivisionSlot, 0, 2)}))
+
+	require.NoError(t, bs.PruneBelow(subdivisionSlot))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for _, root := range []common.Hash{pruned, prunedToo} {
+			row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+			require.NoError(t, err)
+			require.Nil(t, row, "a pruned block must not keep its count row")
+		}
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, kept[:])
+		require.NoError(t, err)
+		require.NotNil(t, row, "a block above the floor keeps its row")
+		return nil
+	}))
 }
 
 type blockingBlobRemoveFs struct {

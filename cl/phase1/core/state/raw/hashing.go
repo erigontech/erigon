@@ -18,13 +18,33 @@ package raw
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/ssz"
 )
+
+type progressiveUint64List interface {
+	HashSSZProgressive() ([32]byte, error)
+	SetProgressiveHashing(bool)
+}
+
+func hashUint64ListProgressive(list solid.Uint64ListSSZ) ([32]byte, error) {
+	if list, ok := list.(progressiveUint64List); ok {
+		return list.HashSSZProgressive()
+	}
+	return merkle_tree.ProgressiveBasicListRoot(list.Bytes(), uint64(list.Length()))
+}
+
+func setUint64ListProgressiveHashing(list solid.Uint64ListSSZ, enabled bool) {
+	if list, ok := list.(progressiveUint64List); ok {
+		list.SetProgressiveHashing(enabled)
+	}
+}
 
 func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 	b.mu.Lock()
@@ -44,14 +64,42 @@ func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 		endIndex = StateLeafSizeFulu * 32
 	}
 	if b.Version() >= clparams.GloasVersion {
-		schema := make([]any, StateLeafSizeGloas)
-		for i := range schema {
-			schema[i] = b.leaves[i*32 : (i+1)*32]
-		}
-		return merkle_tree.ProgressiveContainerRootAll(schema...)
+		activeFields, schema := b.progressiveSchema()
+		return merkle_tree.ProgressiveContainerRoot(activeFields, schema...)
 	}
 	err = merkle_tree.MerkleRootFromFlatLeaves(b.leaves[:endIndex], out[:])
 	return
+}
+
+var gloasStateActiveFields = slices.Repeat([]bool{true}, StateLeafSizeGloas)
+
+// hezeStateActiveFields marks the leaves removed in Heze as gaps.
+var hezeStateActiveFields = func() []bool {
+	active := slices.Repeat([]bool{true}, StateLeafSizeHeze)
+	for _, gap := range []StateLeafIndex{Eth1DataLeafIndex, Eth1DataVotesLeafIndex, Eth1DepositIndexLeafIndex, DepositRequestsStartIndexLeafIndex} {
+		active[gap] = false
+	}
+	return active
+}()
+
+// progressiveSchema returns the active-fields mask and the leaves of the active fields.
+func (b *BeaconState) progressiveSchema() ([]bool, []any) {
+	activeFields := gloasStateActiveFields
+	if b.version.IsHezeLineage() {
+		activeFields = hezeStateActiveFields
+	}
+	if !b.version.HasSyncCommittee() {
+		activeFields = slices.Clone(activeFields)
+		activeFields[CurrentSyncCommitteeLeafIndex] = false
+		activeFields[NextSyncCommitteeLeafIndex] = false
+	}
+	schema := make([]any, 0, len(activeFields))
+	for i, active := range activeFields {
+		if active {
+			schema = append(schema, b.leaves[i*32:(i+1)*32])
+		}
+	}
+	return activeFields, schema
 }
 
 func (b *BeaconState) PrintLeaves() {
@@ -62,6 +110,8 @@ func (b *BeaconState) PrintLeaves() {
 }
 
 func (b *BeaconState) CurrentSyncCommitteeBranch() ([][32]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.computeDirtyLeaves(); err != nil {
 		return nil, err
 	}
@@ -76,22 +126,21 @@ func (b *BeaconState) CurrentSyncCommitteeBranch() ([][32]byte, error) {
 		leafSize = StateLeafSizeFulu
 	}
 	if b.Version() >= clparams.GloasVersion {
-		schema := make([]any, StateLeafSizeGloas)
-		for i := range schema {
-			schema[i] = b.leaves[i*32 : (i+1)*32]
-		}
-		return merkle_tree.ProgressiveContainerProofAll(22, schema...)
+		activeFields, schema := b.progressiveSchema()
+		return merkle_tree.ProgressiveContainerProof(activeFields, 22, schema...)
 	}
 
-	schema := []any{}
-	for i := 0; i < leafSize*32; i += 32 {
-		schema = append(schema, b.leaves[i:i+32])
+	schema := make([]any, leafSize)
+	for i := range schema {
+		schema[i] = b.leaves[i*32 : (i+1)*32]
 	}
 
 	return merkle_tree.MerkleProof(depth, 22, schema...)
 }
 
 func (b *BeaconState) NextSyncCommitteeBranch() ([][32]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.computeDirtyLeaves(); err != nil {
 		return nil, err
 	}
@@ -106,21 +155,20 @@ func (b *BeaconState) NextSyncCommitteeBranch() ([][32]byte, error) {
 		leafSize = StateLeafSizeFulu
 	}
 	if b.Version() >= clparams.GloasVersion {
-		schema := make([]any, StateLeafSizeGloas)
-		for i := range schema {
-			schema[i] = b.leaves[i*32 : (i+1)*32]
-		}
-		return merkle_tree.ProgressiveContainerProofAll(23, schema...)
+		activeFields, schema := b.progressiveSchema()
+		return merkle_tree.ProgressiveContainerProof(activeFields, 23, schema...)
 	}
 
-	schema := []any{}
-	for i := 0; i < leafSize*32; i += 32 {
-		schema = append(schema, b.leaves[i:i+32])
+	schema := make([]any, leafSize)
+	for i := range schema {
+		schema[i] = b.leaves[i*32 : (i+1)*32]
 	}
 	return merkle_tree.MerkleProof(depth, 23, schema...)
 }
 
 func (b *BeaconState) FinalityRootBranch() ([][32]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.computeDirtyLeaves(); err != nil {
 		return nil, err
 	}
@@ -135,20 +183,17 @@ func (b *BeaconState) FinalityRootBranch() ([][32]byte, error) {
 		leafSize = StateLeafSizeFulu
 	}
 	if b.Version() >= clparams.GloasVersion {
-		schema := make([]any, StateLeafSizeGloas)
-		for i := range schema {
-			schema[i] = b.leaves[i*32 : (i+1)*32]
-		}
-		proof, err := merkle_tree.ProgressiveContainerProofAll(20, schema...)
+		activeFields, schema := b.progressiveSchema()
+		proof, err := merkle_tree.ProgressiveContainerProof(activeFields, 20, schema...)
 		if err != nil {
 			return nil, err
 		}
 		return append([][32]byte{merkle_tree.Uint64Root(b.finalizedCheckpoint.Epoch)}, proof...), nil
 	}
 
-	schema := []any{}
-	for i := 0; i < leafSize*32; i += 32 {
-		schema = append(schema, b.leaves[i:i+32])
+	schema := make([]any, leafSize)
+	for i := range schema {
+		schema[i] = b.leaves[i*32 : (i+1)*32]
 	}
 	proof, err := merkle_tree.MerkleProof(depth, 20, schema...)
 	if err != nil {
@@ -237,7 +282,7 @@ func (b *BeaconState) computeDirtyLeaves() error {
 	if b.version >= clparams.GloasVersion {
 		beaconStateHasher.addHash(ValidatorsLeafIndex, b.validators.HashSSZProgressive)
 		beaconStateHasher.addHash(BalancesLeafIndex, func() ([32]byte, error) {
-			return merkle_tree.ProgressiveBasicListRoot(b.balances.Bytes(), uint64(b.balances.Length()))
+			return hashUint64ListProgressive(b.balances)
 		})
 	} else {
 		beaconStateHasher.add(ValidatorsLeafIndex, b.validators)
@@ -271,13 +316,15 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		// Altair fields
 		if b.version >= clparams.GloasVersion {
 			beaconStateHasher.addHash(InactivityScoresLeafIndex, func() ([32]byte, error) {
-				return merkle_tree.ProgressiveBasicListRoot(b.inactivityScores.Bytes(), uint64(b.inactivityScores.Length()))
+				return hashUint64ListProgressive(b.inactivityScores)
 			})
 		} else {
 			beaconStateHasher.add(InactivityScoresLeafIndex, b.inactivityScores)
 		}
-		beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
-		beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		if b.version.HasSyncCommittee() {
+			beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
+			beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -328,6 +375,11 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(LatestExecutionPayloadBidLeafIndex, b.latestExecutionPayloadBid)
 		beaconStateHasher.addHash(PayloadExpectedWithdrawalsLeafIndex, func() ([32]byte, error) { return b.payloadExpectedWithdrawals.HashSSZProgressive(nil) })
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
+	}
+
+	if b.version.IsHezeLineage() {
+		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
+		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}
 
 	return beaconStateHasher.run()

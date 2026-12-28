@@ -59,6 +59,7 @@ func FileMask(from, to uint64, fileType string) string {
 func SegmentFileName(version Version, from, to uint64, t Enum) string {
 	return FileName(version, from, to, t.String()) + ".seg"
 }
+
 func IdxFileName(version Version, from, to uint64, fType string) string {
 	return FileName(version, from, to, fType) + ".idx"
 }
@@ -66,6 +67,7 @@ func IdxFileName(version Version, from, to uint64, fType string) string {
 func SegmentFileMask(from, to uint64, t Enum) string {
 	return FileMask(from, to, t.String()) + ".seg"
 }
+
 func IdxFileMask(from, to uint64, fType string) string {
 	return FileMask(from, to, fType) + ".idx"
 }
@@ -107,6 +109,7 @@ func FilterExt(in []FileInfo, expectExt string) (out []FileInfo) {
 	})
 	return out
 }
+
 func FilesWithExt(dir string, expectExt string) ([]FileInfo, error) {
 	files, err := ParseDir(dir)
 	if err != nil {
@@ -127,18 +130,10 @@ func IsStateFileV2(name string) bool {
 	return StateFileRegex.MatchString(name)
 }
 
-func IsCaplin(dir string, fileName string) bool {
-	if strings.Contains(fileName, "caplin") || strings.Contains(dir, "caplin") {
-		return true
-	}
-	return false
-}
-
 func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bool) {
 	res.Path = filepath.Join(dir, fileName)
 	res.Ext = filepath.Ext(fileName)
 	res.name = fileName
-	caplin := IsCaplin(dir, fileName)
 
 	fileName = filepath.Base(fileName)
 
@@ -221,16 +216,12 @@ func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bo
 		default: // smallest number in file name is > 1_000, so we represent it as /1000
 			multiplier = 1_000
 		}
-		res.From, res.To, res.TypeString, res.CaplinTypeString = uint64(from)*multiplier, uint64(to)*multiplier, typeString, typeString
+		res.From, res.To, res.TypeString = uint64(from)*multiplier, uint64(to)*multiplier, typeString
 		res.Type, ok = ParseFileType(typeString)
-		if ok {
-			res.CaplinTypeString = res.Type.Name()
-		} else if !caplin {
-			return res, isStateFile, false
+		if !ok {
+			return res, false, false
 		}
-	}
-	if caplin {
-		return res, isStateFile, true
+		res.CaplinTypeString = res.Type.Name()
 	}
 	return res, isStateFile, true
 }
@@ -307,12 +298,25 @@ func IsSeedableExtension(name string) bool {
 //   - avoiding having too much files:
 //     more files(shards) - means "more metadata", "more lookups for non-indexed queries", "more dictionaries", "more bittorrent connections", ...
 //     less files - means small files will be removed after merge (no peers for this files).
-const Erigon2OldMergeLimit = 500_000
-const Erigon2MergeLimit = 100_000
-const CaplinMergeLimit = 10_000
-const Erigon2MinSegmentSize = 1_000
+const (
+	Erigon2OldMergeLimit  = 500_000
+	Erigon2MergeLimit     = 100_000
+	CaplinMergeLimit      = 10_000
+	Erigon2MinSegmentSize = 1_000
+)
 
 var MergeSteps = []uint64{100_000, 10_000}
+
+func RoundUpToCaplinMergeLimit(slot uint64) uint64 {
+	return (slot + CaplinMergeLimit - 1) / CaplinMergeLimit * CaplinMergeLimit
+}
+
+func FirstBlobSegmentStart(denebSlot, archiveFromSlot uint64) uint64 {
+	if archiveFromSlot > denebSlot {
+		return RoundUpToCaplinMergeLimit(archiveFromSlot)
+	}
+	return denebSlot / CaplinMergeLimit * CaplinMergeLimit
+}
 
 // FileInfo - parsed file metadata
 type FileInfo struct {
@@ -321,7 +325,7 @@ type FileInfo struct {
 	name, Path, Ext string
 	Type            Type
 
-	CaplinTypeString string // part of file-name - without version, range, ext
+	CaplinTypeString string // canonical parsed type name, or "salt" for salt files
 	TypeString       string
 }
 

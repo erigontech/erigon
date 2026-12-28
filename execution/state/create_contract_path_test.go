@@ -19,7 +19,9 @@ package state
 import (
 	"testing"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,21 +36,48 @@ func TestCreateContractPath_ContractOnlySignal(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
-	ibs.SetTxContext(0, 1)
+	ts := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
+	ts.WithTxContext(0, 1)
 
 	contract := getAddress(1)
-	require.NoError(t, ibs.CreateAccount(contract, true))
-	if _, ok := ibs.versionedWrites.GetCreateContract(contract); !ok {
+	require.NoError(t, ts.CreateAccount(contract, true))
+	if _, ok := ts.writes.GetCreateContract(contract); !ok {
 		t.Fatal("contract creation must record CreateContractPath (drives apply-side storage clear)")
 	}
-	if _, ok := ibs.versionedWrites.GetIncarnation(contract); !ok {
+	if _, ok := ts.writes.GetIncarnation(contract); !ok {
 		t.Fatal("contract creation also bumps IncarnationPath — the two are co-emitted, distinct signals")
 	}
 
 	plain := getAddress(2)
-	require.NoError(t, ibs.CreateAccount(plain, false))
-	if _, ok := ibs.versionedWrites.GetCreateContract(plain); ok {
+	require.NoError(t, ts.CreateAccount(plain, false))
+	if _, ok := ts.writes.GetCreateContract(plain); ok {
 		t.Fatal("non-contract account creation must not set CreateContractPath")
 	}
+}
+
+// CreateAccount records its balance and incarnation reads only for conflict
+// detection; Reset turns detection back on.
+func TestNoConflictDetectionCreateAccountRecordsNoConflictReads(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	defer ts.Close()
+	conflictReads := func() (balance, incarnation bool) {
+		reads := ts.Reads()
+		_, balance = reads.GetBalance(addr)
+		_, incarnation = reads.GetIncarnation(addr)
+		return balance, incarnation
+	}
+
+	startNoMaterializeTx(ts, vm, 0)
+	ts.SetNoConflictDetection()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	balance, incarnation := conflictReads()
+	require.False(t, balance, "no conflict detection records no balance read")
+	require.False(t, incarnation, "no conflict detection records no incarnation read")
+
+	startNoMaterializeTx(ts, vm, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	balance, incarnation = conflictReads()
+	require.True(t, balance, "after Reset the balance read is recorded again")
+	require.True(t, incarnation, "after Reset the incarnation read is recorded again")
 }

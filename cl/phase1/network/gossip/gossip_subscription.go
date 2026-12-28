@@ -23,18 +23,16 @@ type TopicSubscription struct {
 }
 
 type TopicSubscriptions struct {
-	p2p          p2p.P2PManager
-	subs         map[string]*TopicSubscription
-	mutex        sync.RWMutex
-	toSubscribes map[string]time.Time // this indicates the topics that probably need to be subscribed later
+	p2p   p2p.P2PManager
+	subs  map[string]*TopicSubscription
+	mutex sync.RWMutex
 }
 
 func NewTopicSubscriptions(ctx context.Context, p2p p2p.P2PManager) *TopicSubscriptions {
 	s := &TopicSubscriptions{
-		p2p:          p2p,
-		subs:         make(map[string]*TopicSubscription),
-		mutex:        sync.RWMutex{},
-		toSubscribes: make(map[string]time.Time),
+		p2p:   p2p,
+		subs:  make(map[string]*TopicSubscription),
+		mutex: sync.RWMutex{},
 	}
 	go s.expireCheck(ctx)
 	return s
@@ -50,29 +48,54 @@ func (t *TopicSubscriptions) AllTopics() []string {
 	return topics
 }
 
+func (t *TopicSubscriptions) subscribedAttestationSubnetCount() uint64 {
+	t.mutex.RLock()
+	defer t.mutex.RUnlock()
+
+	subnets := make(map[int]struct{})
+	for topic, subscription := range t.subs {
+		if subscription.sub == nil {
+			continue
+		}
+		name := gossip.ExtractTopicName(topic)
+		if !gossip.IsTopicBeaconAttestation(name) {
+			continue
+		}
+		subnet := extractSubnetIndexByGossipTopic(name)
+		if subnet >= 0 {
+			subnets[subnet] = struct{}{}
+		}
+	}
+	return uint64(len(subnets))
+}
+
 func (t *TopicSubscriptions) Get(topic string) *TopicSubscription {
 	t.mutex.RLock()
 	defer t.mutex.RUnlock()
-	return t.subs[topic]
+	sub := t.subs[topic]
+	if sub == nil {
+		return nil
+	}
+	result := *sub
+	return &result
+}
+
+func (t *TopicSubscriptions) GetTopic(topic string) *pubsub.Topic {
+	t.mutex.RLock()
+	defer t.mutex.RUnlock()
+	sub := t.subs[topic]
+	if sub == nil {
+		return nil
+	}
+	return sub.topic
 }
 
 func (t *TopicSubscriptions) Add(topic string, topicHandle *pubsub.Topic, validator pubsub.ValidatorEx) error {
-	deferredExpiry, ok, err := t.addInternal(topic, topicHandle, validator)
-	if err != nil {
-		return err
-	}
-	if ok {
-		return t.SubscribeWithExpiry(topic, deferredExpiry)
-	}
-	return nil
-}
-
-func (t *TopicSubscriptions) addInternal(topic string, topicHandle *pubsub.Topic, validator pubsub.ValidatorEx) (deferredExpiry time.Time, hasDeferredExpiry bool, err error) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 
 	if _, ok := t.subs[topic]; ok {
-		return time.Time{}, false, errors.New("topic already exists")
+		return errors.New("topic already exists")
 	}
 	t.subs[topic] = &TopicSubscription{
 		topic:     topicHandle,
@@ -80,11 +103,7 @@ func (t *TopicSubscriptions) addInternal(topic string, topicHandle *pubsub.Topic
 		validator: validator,
 		expiry:    time.Unix(0, 0),
 	}
-	if expiry, ok := t.toSubscribes[topic]; ok {
-		delete(t.toSubscribes, topic)
-		return expiry, true, nil
-	}
-	return time.Time{}, false, nil
+	return nil
 }
 
 func (t *TopicSubscriptions) Remove(topic string) error {
@@ -97,15 +116,11 @@ func (t *TopicSubscriptions) Remove(topic string) error {
 	if sub.sub != nil {
 		sub.sub.Cancel()
 		sub.sub = nil
-		name := extractTopicName(topic)
-		if gossip.IsTopicBeaconAttestation(name) {
-			t.p2p.UpdateENRAttSubnets(extractSubnetIndexByGossipTopic(name), false)
-		} else if gossip.IsTopicSyncCommittee(name) {
-			t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), false)
-		}
+		t.clearENRSyncNetsIfUnused(topic)
 	}
 	sub.topic.Close()
 	sub.topic = nil
+	_ = t.p2p.Pubsub().UnregisterTopicValidator(topic)
 	delete(t.subs, topic)
 	return nil
 }
@@ -120,12 +135,7 @@ func (t *TopicSubscriptions) Unsubscribe(topic string) error {
 	if sub.sub != nil {
 		sub.sub.Cancel()
 		sub.sub = nil
-		name := extractTopicName(topic)
-		if gossip.IsTopicBeaconAttestation(name) {
-			t.p2p.UpdateENRAttSubnets(extractSubnetIndexByGossipTopic(name), false)
-		} else if gossip.IsTopicSyncCommittee(name) {
-			t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), false)
-		}
+		t.clearENRSyncNetsIfUnused(topic)
 	}
 	sub.expiry = time.Unix(0, 0) // reset
 	return nil
@@ -136,9 +146,6 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 	defer t.mutex.Unlock()
 	sub, ok := t.subs[topic]
 	if !ok {
-		if currentExpiry, exists := t.toSubscribes[topic]; !exists || expiry.After(currentExpiry) {
-			t.toSubscribes[topic] = expiry
-		}
 		return errors.New("topic not found")
 	}
 
@@ -155,11 +162,8 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 		log.Debug("[GossipManager] Subscribed to topic", "topic", topic, "expiration", expiry)
 		sub.sub = s
 
-		// update ENR only on first subscription, not on expiry renewal
-		name := extractTopicName(topic)
-		if gossip.IsTopicBeaconAttestation(name) {
-			t.p2p.UpdateENRAttSubnets(extractSubnetIndexByGossipTopic(name), true)
-		} else if gossip.IsTopicSyncCommittee(name) {
+		name := gossip.ExtractTopicName(topic)
+		if gossip.IsTopicSyncCommittee(name) {
 			t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), true)
 		}
 	}
@@ -193,12 +197,20 @@ func (t *TopicSubscriptions) checkExpiredSubscriptions() {
 			sub.sub.Cancel()
 			sub.sub = nil
 			topic := sub.topic.String()
-			name := extractTopicName(topic)
-			if gossip.IsTopicBeaconAttestation(name) {
-				t.p2p.UpdateENRAttSubnets(extractSubnetIndexByGossipTopic(name), false)
-			} else if gossip.IsTopicSyncCommittee(name) {
-				t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), false)
-			}
+			t.clearENRSyncNetsIfUnused(topic)
 		}
 	}
+}
+
+func (t *TopicSubscriptions) clearENRSyncNetsIfUnused(topic string) {
+	name := gossip.ExtractTopicName(topic)
+	if !gossip.IsTopicSyncCommittee(name) {
+		return
+	}
+	for registeredTopic, subscription := range t.subs {
+		if subscription.sub != nil && gossip.ExtractTopicName(registeredTopic) == name {
+			return
+		}
+	}
+	t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), false)
 }

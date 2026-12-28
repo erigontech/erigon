@@ -34,11 +34,13 @@ func NewRecentReceipts(limit uint64) *RecentReceipts {
 	return notifications.NewRecentReceipts(limit)
 }
 
-type NewSnapshotSubscription func() error
-type HeaderSubscription func(headerRLP []byte) error
-type PendingLogsSubscription func(types.Logs) error
-type PendingBlockSubscription func(*types.Block) error
-type PendingTxsSubscription func([]types.Transaction) error
+type (
+	NewSnapshotSubscription  func() error
+	HeaderSubscription       func(headerRLP []byte) error
+	PendingLogsSubscription  func(types.Logs) error
+	PendingBlockSubscription func(*types.Block) error
+	PendingTxsSubscription   func([]types.Transaction) error
+)
 
 // Events manages event subscriptions and dissemination. Thread-safe.
 type Events struct {
@@ -129,6 +131,11 @@ func (e *Events) EmptyReceiptSubscription(empty bool) {
 	e.lock.Lock()
 	defer e.lock.Unlock()
 	e.hasReceiptSubscriptions = !empty
+}
+
+// HasReceiptOrLogSubscribers reports whether anyone reads RecentReceipts.
+func (e *Events) HasReceiptOrLogSubscribers() bool {
+	return e.HasLogSubscriptions() || e.HasReceiptSubscriptions()
 }
 
 func (e *Events) HasReceiptSubscriptions() bool {
@@ -413,6 +420,11 @@ type Notifications struct {
 
 	syncStateLock sync.Mutex
 	lastSyncState *remoteproto.SyncingReply
+
+	// Pinned by the first publish. Nil until then: the RPC path serves replies
+	// before the stage loop starts a session, and a zero pin would report
+	// progress from genesis.
+	startingBlock atomic.Pointer[uint64]
 }
 
 func (n *Notifications) NewLastBlockSeen(blockNum uint64) {
@@ -468,11 +480,21 @@ func (n *Notifications) ClearSnapshotDownloadPin() bool {
 	return n.snapDownload.CompareAndSwap(s, nil)
 }
 
+// A subscriber that joins later starts from an incomplete batch, so execution
+// may skip recording state changes while nobody subscribes.
+func (n *Notifications) HasStateChangeSubscribers() bool {
+	return n != nil && n.StateChangesConsumer != nil && n.StateChangesConsumer.HasStateChangeSubscribers()
+}
+
+func (n *Notifications) ForForkValidation() *Notifications {
+	return NewNotifications(n.StateChangesConsumer)
+}
+
 func NewNotifications(stateChangesConsumer StateChangeConsumer) *Notifications {
 	return &Notifications{
 		Events:               NewEvents(),
 		Accumulator:          NewAccumulator(),
-		RecentReceipts:       NewRecentReceipts(512),
+		RecentReceipts:       NewRecentReceipts(notifications.MaxNotifiedBlocks),
 		StateChangesConsumer: stateChangesConsumer,
 	}
 }

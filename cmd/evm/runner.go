@@ -38,7 +38,6 @@ import (
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/flags"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -55,7 +54,6 @@ import (
 	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/execution/vm/runtime"
 )
 
@@ -71,7 +69,7 @@ var runCommand = cli.Command{
 // the initialized Genesis structure
 func readGenesis(genesisPath string) *types.Genesis {
 	// Make sure we have a valid genesis JSON
-	//genesisPath := ctx.Args().First()
+	// genesisPath := ctx.Args().First()
 	if len(genesisPath) == 0 {
 		utils.Fatalf("Must supply path to genesis JSON file")
 	}
@@ -132,12 +130,13 @@ func timedExec(bench bool, execFunc func() ([]byte, uint64, error)) (output []by
 		stats.BytesAllocated = result.AllocedBytesPerOp()
 		stats.GasUsed = gasUsed
 	} else {
+		// runtime/metrics does not flush the per-P allocation caches, so it undercounts short runs.
 		var memStatsBefore, memStatsAfter goruntime.MemStats
-		dbg.ReadMemStats(&memStatsBefore)
+		goruntime.ReadMemStats(&memStatsBefore) //nolint:forbidigo
 		startTime := time.Now()
 		output, stats.GasUsed, err = execFunc()
 		stats.Time = time.Since(startTime)
-		dbg.ReadMemStats(&memStatsAfter)
+		goruntime.ReadMemStats(&memStatsAfter) //nolint:forbidigo
 		stats.Allocs = int64(memStatsAfter.Mallocs - memStatsBefore.Mallocs)
 		stats.BytesAllocated = int64(memStatsAfter.TotalAlloc - memStatsBefore.TotalAlloc)
 	}
@@ -163,7 +162,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	var (
 		tracer        *tracers.Tracer
 		debugLogger   *logger.StructLogger
-		statedb       *state.IntraBlockState
+		statedb       *state.TransactionState
 		chainConfig   *chain.Config
 		sender        = accounts.InternAddress(common.BytesToAddress([]byte("sender")))
 		receiver      = accounts.InternAddress(common.BytesToAddress([]byte("receiver")))
@@ -191,7 +190,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	defer db.Close()
 	if ctx.String(GenesisFlag.Name) != "" {
 		gen := readGenesis(ctx.String(GenesisFlag.Name))
-		genesiswrite.MustCommitGenesis(gen, db, datadir.New(tmpDir), log.Root())
+		genesiswrite.MustCommitGenesis(gen, db)
 		genesisConfig = gen
 		chainConfig = gen.Config
 	} else {
@@ -211,6 +210,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	defer sd.Close()
 	stateReader := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	statedb = state.New(stateReader)
+	statedb.SetNoConflictDetection()
 	if ctx.String(SenderFlag.Name) != "" {
 		sender = accounts.InternAddress(common.HexToAddress(ctx.String(SenderFlag.Name)))
 	}
@@ -233,7 +233,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 			var err error
 			// If - is specified, it means that code comes from stdin
 			if codeFileFlag == "-" {
-				//Try reading from stdin
+				// Try reading from stdin
 				if hexcode, err = io.ReadAll(os.Stdin); err != nil {
 					return fmt.Errorf("could not load code from stdin: %w", err)
 				}
@@ -318,7 +318,7 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	if ctx.Bool(CreateFlag.Name) {
 		input = append(code, input...)
 		execFunc = func() ([]byte, uint64, error) {
-			output, _, gasLeft, err := runtime.Create(input, &runtimeConfig, 0)
+			output, _, gasLeft, err := runtime.Create(input, &runtimeConfig)
 			return output, initialGas - gasLeft.Total(), err
 		}
 	} else {
@@ -337,17 +337,6 @@ func runCmd(_ context.Context, ctx *cli.Command) error {
 	output, stats, err := timedExec(bench, execFunc)
 
 	if ctx.Bool(DumpFlag.Name) {
-		rules := &chain.Rules{}
-		if chainConfig != nil {
-			blockContext := evmtypes.BlockContext{
-				BlockNumber: runtimeConfig.BlockNumber,
-				Time:        runtimeConfig.Time,
-			}
-			rules = blockContext.Rules(chainConfig)
-		}
-		if err = statedb.CommitBlock(rules, state.NewNoopWriter()); err != nil {
-			return fmt.Errorf("could not commit state: %w", err)
-		}
 		fmt.Println(string(state.NewDumper(tx, rawdbv3.TxNums, 0).DefaultDump()))
 	}
 

@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -115,8 +115,8 @@ type BlockRetire struct {
 }
 
 type blockRetireRequest struct {
-	minBlockNum uint64
-	finalityCtx kv.FinalityContext
+	minBlockNum   uint64
+	retireToBlock uint64
 }
 
 func NewBlockRetire(
@@ -158,18 +158,6 @@ func NewBlockRetire(
 func (br *BlockRetire) SetWorkers(workers int) { br.workers.Store(int32(workers)) }
 func (br *BlockRetire) GetWorkers() int        { return int(br.workers.Load()) }
 
-// SetCommitGate wraps the retirement's chain DB reads with the given gate so
-// each db.View acquires RLock, serializing against a writer (Aggregator
-// commit+prune path) that briefly holds Lock during MDBX commit. Prevents a
-// retirement RO tx from pinning the freelist and blocking page reclamation.
-// Safe to call with nil — no-op. Must be called before retirement starts.
-func (br *BlockRetire) SetCommitGate(gate *sync.RWMutex) {
-	if gate == nil {
-		return
-	}
-	br.db = kv.NewGatedRoDB(br.db, gate)
-}
-
 func (br *BlockRetire) IO() (dbservices.FullBlockReader, *blockio.BlockWriter) {
 	return br.blockReader, br.blockWriter
 }
@@ -178,8 +166,9 @@ func (br *BlockRetire) snapshots() *blocksnapshots.RoSnapshots {
 	return br.blockReader.Snapshots().(*blocksnapshots.RoSnapshots)
 }
 
-func (br *BlockRetire) canRetire(blocksInSnapshots uint64, finalityCtx kv.FinalityContext, snapType snaptype.Enum) (blockFrom, blockTo uint64, can bool) {
-	blockTo = finalityCtx.RetireToBlockNum()
+// canRetire computes the block range to retire, up to and including retireToBlock.
+func (br *BlockRetire) canRetire(blocksInSnapshots, retireToBlock uint64, snapType snaptype.Enum) (blockFrom, blockTo uint64, can bool) {
+	blockTo = retireToBlock + 1
 	blockFrom = blocksInSnapshots + 1
 	blockFrom, blockTo, can = snapshotsync.CanRetire(blockFrom, blockTo, snapType, br.snCfg, br.config.Snapshot.E2RetireStep)
 	return blockFrom, blockTo, can
@@ -235,7 +224,7 @@ func (br *BlockRetire) dbHasEnoughDataForBlocksRetire(ctx context.Context) (bool
 func (br *BlockRetire) buildFiles(
 	ctx context.Context,
 	minBlockNum uint64,
-	finalityCtx kv.FinalityContext,
+	retireToBlock uint64,
 	lvl log.Lvl,
 	seeder dbservices.SeederClient,
 ) (bool, error) {
@@ -248,7 +237,7 @@ func (br *BlockRetire) buildFiles(
 	notifier, logger, blockReader, tmpDir, db, workers := br.notifier, br.logger, br.blockReader, br.tmpDir, br.db, br.workers.Load()
 	snapshots := br.snapshots()
 
-	blockFrom, blockTo, ok := br.canRetire(minBlockNum, finalityCtx, snaptype.Unknown)
+	blockFrom, blockTo, ok := br.canRetire(minBlockNum, retireToBlock, snaptype.Unknown)
 	if ok {
 		if has, err := br.dbHasEnoughDataForBlocksRetire(ctx); err != nil {
 			return false, err
@@ -284,7 +273,7 @@ func (br *BlockRetire) MergeBlocks(
 	snapshots := br.snapshots()
 
 	merger := snapshotsync.NewMerger(tmpDir, int(workers), lvl, db, br.chainConfig, logger)
-	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snapshots.BlocksAvailable())
+	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snaptype.Unknown)
 	if len(rangesToMerge) == 0 {
 		//TODO: enable, but optimize to reduce chain-tip impact
 		//if err := snapshots.RemoveOverlaps(); err != nil {
@@ -292,8 +281,8 @@ func (br *BlockRetire) MergeBlocks(
 		//}
 		return false, nil
 	}
-	merged = true
 	onMerge := func(mergedFileNames []string) error {
+		merged = true
 		if notifier != nil && !reflect.ValueOf(notifier).IsNil() { // notify about new snapshots of any size
 			notifier.OnNewSnapshot()
 		}
@@ -302,6 +291,9 @@ func (br *BlockRetire) MergeBlocks(
 	}
 	if err := merger.Merge(ctx, &snapshots.BaseRoSnapshots, snapshots.Types(), rangesToMerge, snapshots.Dir(), true /* doIndex */, onMerge, seeder.Delete); err != nil {
 		return false, err
+	}
+	if !merged {
+		return false, nil
 	}
 
 	// remove old garbage files
@@ -327,7 +319,7 @@ func (br *BlockRetire) PruneAncientBlocks(tx kv.RwTx, limit int, timeout time.Du
 	// PruneBlocks deletes the whole [from, to) range capped at limit in a
 	// single cursor pass; the sync loop re-enters each cycle, so no inner loop is needed.
 	if canDeleteTo := CanDeleteTo(currentProgress, br.blockReader.FrozenBlocks()); canDeleteTo > 0 {
-		if deleted, err = br.blockWriter.PruneBlocks(context.Background(), tx, canDeleteTo, limit); err != nil {
+		if deleted, err = br.blockWriter.PruneBlocks(tx, canDeleteTo, limit); err != nil {
 			return deleted, err
 		}
 	}
@@ -341,14 +333,13 @@ func (br *BlockRetire) PruneAncientBlocks(tx kv.RwTx, limit int, timeout time.Du
 
 func (br *BlockRetire) BuildFilesInBackground(
 	ctx context.Context,
-	minBlockNum uint64,
-	finalityCtx kv.FinalityContext,
+	retireToBlock uint64,
 	lvl log.Lvl,
 	seeder dbservices.SeederClient,
 	onFinishRetire func() error,
 	onDone func(),
 ) bool {
-	br.scheduleRetire(&blockRetireRequest{minBlockNum: minBlockNum, finalityCtx: finalityCtx})
+	br.scheduleRetire(&blockRetireRequest{retireToBlock: retireToBlock})
 
 	if !br.working.CompareAndSwap(false, true) {
 		return false
@@ -365,7 +356,7 @@ func (br *BlockRetire) BuildFilesInBackground(
 		defer stopOnClose()
 
 		if br.snBuildAllowed != nil {
-			//we are inside own goroutine - it's fine to block here
+			// we are inside own goroutine - it's fine to block here
 			if err := br.snBuildAllowed.Acquire(ctx, 1); err != nil {
 				if !errors.Is(err, context.Canceled) && !errors.Is(err, common.ErrStopped) {
 					br.logger.Warn("[snapshots] retire blocks", "err", err)
@@ -375,7 +366,7 @@ func (br *BlockRetire) BuildFilesInBackground(
 			defer br.snBuildAllowed.Release(1)
 		}
 
-		err := br.BuildFiles(ctx, minBlockNum, finalityCtx, lvl, seeder, onFinishRetire)
+		err := br.BuildFiles(ctx, 0, retireToBlock, lvl, seeder, onFinishRetire)
 		if errors.Is(err, snapshotsync.ErrRangeBuildInProgress) {
 			br.logger.Debug("[snapshots] retire blocks: deferred to in-flight build", "err", err)
 			return
@@ -400,7 +391,7 @@ func (br *BlockRetire) BuildFilesInBackground(
 func (br *BlockRetire) scheduleRetire(request *blockRetireRequest) {
 	for {
 		current := br.retireRequest.Load()
-		if current != nil && current.finalityCtx.RetireToBlockNum() >= request.finalityCtx.RetireToBlockNum() {
+		if current != nil && current.retireToBlock >= request.retireToBlock {
 			return
 		}
 		if br.retireRequest.CompareAndSwap(current, request) {
@@ -422,12 +413,12 @@ func (br *BlockRetire) Close() {
 func (br *BlockRetire) BuildFiles(
 	ctx context.Context,
 	requestedMinBlockNum uint64,
-	finalityCtx kv.FinalityContext,
+	retireToBlock uint64,
 	lvl log.Lvl,
 	seeder dbservices.SeederClient,
 	onFinish func() error,
 ) error {
-	br.scheduleRetire(&blockRetireRequest{minBlockNum: requestedMinBlockNum, finalityCtx: finalityCtx})
+	br.scheduleRetire(&blockRetireRequest{minBlockNum: requestedMinBlockNum, retireToBlock: retireToBlock})
 	if err := br.BuildMissedIndicesIfNeed(ctx, "BuildFiles", br.notifier); err != nil {
 		return err
 	}
@@ -437,7 +428,7 @@ func (br *BlockRetire) BuildFiles(
 		var ok bool
 		current := br.retireRequest.Load()
 		minBlockNum := max(br.blockReader.FrozenBlocks(), current.minBlockNum)
-		ok, err = br.buildFiles(ctx, minBlockNum, current.finalityCtx, lvl, seeder)
+		ok, err = br.buildFiles(ctx, minBlockNum, current.retireToBlock, lvl, seeder)
 		if err != nil {
 			return err
 		}
@@ -531,8 +522,10 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	return lastTxNum, nil
 }
 
-type firstKeyGetter func(ctx context.Context) uint64
-type dumpFunc func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error)
+type (
+	firstKeyGetter func(ctx context.Context) uint64
+	dumpFunc       func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error)
+)
 
 var BlockCompressCfg = seg.Cfg{
 	MinPatternScore: 1_000,
@@ -576,7 +569,6 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 		}
 		return sn.AddWord(v)
 	}, workers, lvl, logger)
-
 	if err != nil {
 		return lastKeyValue, fmt.Errorf("dump %s: %w", f.Name(), err)
 	}
@@ -604,8 +596,8 @@ var bufPool = sync.Pool{
 	},
 }
 
-// DumpTxs - [from, to)
-// Format: hash[0]_1byte + sender_address_2bytes + txnRlp
+// DumpTxs writes [from, to) as hash[0] + sender_address_20bytes + txnRlp.
+// A system transaction without an EthTx row produces an empty record.
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
@@ -679,12 +671,15 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		if dataRLP == nil {
 			return false, fmt.Errorf("body not found: %d, %x", blockNum, h)
 		}
-		var body types.BodyForStorage
-		if e := rlp.DecodeBytes(dataRLP, &body); e != nil {
+		var body types.BodyOnlyTxn
+		if e := body.DecodeRLPBytes(dataRLP); e != nil {
 			return false, e
 		}
 		if body.TxCount == 0 {
 			return true, nil
+		}
+		if body.TxCount < 2 {
+			return false, fmt.Errorf("block %d: invalid transaction count %d", blockNum, body.TxCount)
 		}
 
 		if doWarmup && !warmupSenders.Load() && blockNum%1_000 == 0 {
@@ -734,44 +729,46 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		collected := -1
 		collectorLock := sync.Mutex{}
 		collections := sync.NewCond(&collectorLock)
+		failed := false
 		var j int
 
-		if err := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
 			tx := j
 			j++
 
 			parsers.Go(func() error {
 				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx)
-				if err != nil {
-					collectorLock.Lock()
-					defer collectorLock.Unlock()
-					collected = tx
-					collections.Broadcast() // to fail fast on it.
-					return fmt.Errorf("%w, block: %d", err, blockNum)
-				}
 				collectorLock.Lock()
 				defer collectorLock.Unlock()
 				for collected < tx-1 {
 					collections.Wait()
 				}
+				collected = tx
+				defer collections.Broadcast()
+				if failed {
+					return nil
+				}
+				if err != nil {
+					failed = true
+					return fmt.Errorf("%w, block: %d", err, blockNum)
+				}
 
 				// first tx byte => sender address => tx rlp
 				if err := collect(valueBuf); err != nil {
-					return err
+					failed = true
+					return fmt.Errorf("%w, block: %d", err, blockNum)
 				}
-				collected = tx
-				collections.Broadcast()
-
 				return nil
 			})
 
 			return nil
-		}); err != nil {
-			return false, fmt.Errorf("ForAmount: %w", err)
-		}
+		})
 
 		if err := parsers.Wait(); err != nil {
 			return false, fmt.Errorf("ForAmount parser: %w", err)
+		}
+		if cursorErr != nil {
+			return false, fmt.Errorf("ForAmount: %w, block: %d", cursorErr, blockNum)
 		}
 
 		if err := addSystemTx(tx, types.BaseTxnID(body.BaseTxnID.LastSystemTx(body.TxCount))); err != nil {
@@ -783,9 +780,8 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, ctx.Err()
 		case <-logEvery.C:
 			if lvl >= log.LvlInfo {
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
-				logger.Log(lvl, "[snapshots] Dumping txs", "blockNum", blockNum, "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+				alloc, sys := dbg.MemUsage()
+				logger.Log(lvl, "[snapshots] Dumping txs", "blockNum", blockNum, "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			} else {
 				logger.Log(lvl, "[snapshots] Dumping txs", "blockNum", blockNum)
 			}
@@ -799,11 +795,11 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 }
 
 func DumpHeaders(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error) {
-	return DumpHeadersRaw(ctx, db, nil, blockFrom, blockTo, nil, collect, workers, lvl, logger, false)
+	return DumpHeadersRaw(ctx, db, blockFrom, blockTo, collect, lvl, logger, false)
 }
 
 // DumpHeadersRaw - [from, to)
-func DumpHeadersRaw(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger, test bool) (uint64, error) {
+func DumpHeadersRaw(ctx context.Context, db kv.RoDB, blockFrom, blockTo uint64, collect func([]byte) error, lvl log.Lvl, logger log.Logger, test bool) (uint64, error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 
@@ -868,12 +864,10 @@ func DumpHeadersRaw(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom,
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-logEvery.C:
-			var m runtime.MemStats
-			if lvl >= log.LvlInfo {
-				dbg.ReadMemStats(&m)
-			}
-			logger.Log(lvl, "[snapshots] Dumping headers", "blockNum", blockNum,
-				"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys),
+			alloc, sys := dbg.MemUsage()
+			logger.Log(
+				lvl, "[snapshots] Dumping headers", "blockNum", blockNum,
+				"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys),
 			)
 		default:
 		}
@@ -950,12 +944,10 @@ func DumpBodies(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blo
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-logEvery.C:
-			var m runtime.MemStats
-			if lvl >= log.LvlInfo {
-				dbg.ReadMemStats(&m)
-			}
-			logger.Log(lvl, "[snapshots] Wrote into file", "blockNum", blockNum,
-				"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys),
+			alloc, sys := dbg.MemUsage()
+			logger.Log(
+				lvl, "[snapshots] Wrote into file", "blockNum", blockNum,
+				"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys),
 			)
 		default:
 		}
@@ -967,7 +959,7 @@ func DumpBodies(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blo
 	return lastTxNum, nil
 }
 
-func ForEachHeader(ctx context.Context, s *blocksnapshots.RoSnapshots, walker func(header *types.Header) error) error {
+func ForEachHeader(s *blocksnapshots.RoSnapshots, walker func(header *types.Header) error) error {
 	word := make([]byte, 0, 2*4096)
 
 	view := s.View()
@@ -1009,12 +1001,18 @@ func RemoveIncompatibleIndices(dirs datadir.Dirs) error {
 	if err != nil {
 		return err
 	}
-	l = append(append(l, l1...), l2...)
+	l = append(l, l1...)
+	for _, fPath := range l2 {
+		if v, err := version.ParseVersion(filepath.Base(fPath)); err == nil && v.GreaterOrEqual(version.V2_0) {
+			continue // positional accessor, not recsplit
+		}
+		l = append(l, fPath)
+	}
 
 	for _, fPath := range l {
 		index, err := recsplit.OpenIndex(fPath)
 		if err != nil {
-			if errors.Is(err, recsplit.IncompatibleErr) {
+			if errors.Is(err, recsplit.ErrIncompatible) {
 				_, fName := filepath.Split(fPath)
 				if err = dir2.RemoveFile(fPath); err != nil {
 					log.Warn("Removing incompatible index", "file", fName, "err", err)

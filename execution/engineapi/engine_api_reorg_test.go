@@ -19,7 +19,6 @@ package engineapi_test
 import (
 	"context"
 	"math/big"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -70,8 +69,8 @@ func TestEngineApiInvalidPayloadThenValidCanonicalFcuWithPayloadShouldSucceed(t 
 		status, err := eat.MockCl.InsertNewPayload(ctx, b3Faulty)
 		require.NoError(t, err)
 		require.Equal(t, enginetypes.InvalidStatus, status.Status)
-		t.Log(status.ValidationError.Error().Error())
-		require.True(t, strings.Contains(status.ValidationError.Error().Error(), "invalid block hash"))
+		require.NotNil(t, status.ValidationError)
+		require.Equal(t, &b2Canon.ExecutionPayload.BlockHash, status.LatestValidHash, "the payload must reach execution validation")
 		// build b4 on the canonical chain
 		txn, err = changer.Change(transactOpts)
 		require.NoError(t, err)
@@ -389,6 +388,7 @@ func TestFcuReturnsReorgTooDeepCode38006(t *testing.T) {
 		CoinbaseKey: coinbaseKey,
 		EthConfigTweaker: func(config *ethconfig.Config) {
 			config.MaxReorgDepth = 2
+			config.AlwaysGenerateChangesets = false
 		},
 	})
 	require.NoError(t, err)
@@ -478,5 +478,29 @@ func TestEngineApiForkchoiceToGenesisRewindsHead(t *testing.T) {
 		headAfter, err := eat.RpcApiClient.BlockNumber()
 		require.NoError(t, err)
 		require.Equal(t, uint64(0), headAfter, "head should have rewound to genesis")
+	})
+}
+
+func TestNewPayloadResentHeadKeepsExecutedState(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LvlDebug)
+	eat, err := engineapitester.DefaultEngineApiTester(ctx, logger, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := eat.Close()
+		require.NoError(t, err)
+	})
+	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+		forkValidator := eat.ExecutionModule.ForkValidator()
+		payload, err := eat.MockCl.BuildNewPayload(ctx)
+		require.NoError(t, err)
+		hash := payload.ExecutionPayload.BlockHash
+		for range 2 {
+			status, err := eat.MockCl.InsertNewPayload(ctx, payload)
+			require.NoError(t, err)
+			require.Equal(t, enginetypes.ValidStatus, status.Status)
+			require.Equal(t, hash, forkValidator.ExtendingForkHeadHash())
+		}
+		require.NoError(t, eat.MockCl.UpdateForkChoice(ctx, payload))
 	})
 }

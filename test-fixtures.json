@@ -5,26 +5,31 @@
     "size": 1025048557
   },
   "eest_devnet": {
-    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-glamsterdam-devnet%40v8.1.4/fixtures_glamsterdam-devnet.tar.gz",
-    "sha256": "aed315489163dc67c4e5607d7bbb8902e8329afe939be58193b125f2e81a85d4",
-    "size": 946283655,
-    "ref": "tests-glamsterdam-devnet@v8.1.4"
+    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-hegota-devnet%40v1.0.0/fixtures_hegota-devnet.tar.gz",
+    "sha256": "f463fc01d9b76d38de35dab0b23e88bbe6d153947b07b301d1d036c98207aadf",
+    "size": 1961853445,
+    "ref": "tests-hegota-devnet@v1.0.0"
   },
   "eest_stable": {
-    "url": "https://github.com/ethereum/execution-specs/releases/download/tests%40v20.0.2/fixtures.tar.gz",
-    "sha256": "1280540950a4c3470a421416b6f35458a9b635827265c29e5aef1ae839ae1788",
-    "size": 540487005,
-    "ref": "tests@v20.0.2"
+    "url": "https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.3/fixtures.tar.gz",
+    "sha256": "46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24",
+    "size": 944748649,
+    "ref": "tests@v21.0.3"
   },
   "eest_zkevm": {
-    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-zkevm%40v0.8.4/fixtures_zkevm.tar.gz",
-    "sha256": "7a8c3537e85c8947354f6ffdebb0cab8dfb98b6b3031348808f85fb1fff58da3",
-    "size": 551429689
+    "url": "https://github.com/ethereum/execution-specs/releases/download/tests-zkevm%40v21.0.7/fixtures_zkevm.tar.gz",
+    "sha256": "240685d8c50a0b8efbe9f911cd78c34552101124d99fb7add475deb6397a0e56",
+    "size": 595550902
   },
   "cl_mainnet": {
-    "url": "https://github.com/ethereum/consensus-specs/releases/download/v1.7.0-alpha.14/mainnet.tar.gz",
-    "sha256": "f98bd32f4d68867691b910ba1c62e3d55dd4e8b6a57a785b3dfd9297bf9800f7",
-    "size": 898796310
+    "url": "https://github.com/ethereum/consensus-specs/releases/download/v1.7.3/mainnet.tar.gz",
+    "sha256": "b9e54e55b136396bdc756a0f032384a362378903ad970b15cc89893fc2bd4b54",
+    "size": 1170318396
+  },
+  "ssz_specs": {
+    "url": "https://github.com/ethereum/ssz-specs/releases/download/v0.2.0/ssz-test-vectors-v0.2.0.tar.gz",
+    "sha256": "a4431f19f99b6f153517cc53c96a0aba6e0713255e7283f795452b13ca91a776",
+    "size": 208950
   },
   "legacy_cancun": {
     "url": "https://github.com/ethereum/legacytests/archive/1f581b8ccdc4c63acf5f2c5c1b155c690c32a8eb.tar.gz",

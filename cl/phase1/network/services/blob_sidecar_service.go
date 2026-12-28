@@ -35,8 +35,8 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto/kzg"
@@ -48,6 +48,8 @@ type blobSidecarService struct {
 	syncedDataManager *synced_data.SyncedDataManager
 	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
+	seenSidecar       *lru.Cache[seenSidecarKey, struct{}]
+	expectedProposer  func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error)
 
 	test bool
 }
@@ -62,6 +64,10 @@ func NewBlobSidecarService(
 	emitters *beaconevents.EventEmitter,
 	test bool,
 ) BlobSidecarsService {
+	seenSidecar, err := lru.New[seenSidecarKey, struct{}]("seenBlobSidecar", int(beaconCfg.MaxBlobsPerBlockElectra*beaconCfg.SlotsPerEpoch*4))
+	if err != nil {
+		panic(err)
+	}
 	b := &blobSidecarService{
 		beaconCfg:         beaconCfg,
 		forkchoiceStore:   forkchoiceStore,
@@ -69,6 +75,8 @@ func NewBlobSidecarService(
 		test:              test,
 		ethClock:          ethClock,
 		emitters:          emitters,
+		seenSidecar:       seenSidecar,
+		expectedProposer:  newExpectedProposers(ctx, beaconCfg, forkchoiceStore, syncedDataManager).get,
 	}
 	return b
 }
@@ -87,7 +95,7 @@ func (b *blobSidecarService) IsMyGossipMessage(name string) bool {
 
 func (b *blobSidecarService) DecodeGossipMessage(_ peer.ID, data []byte, version clparams.StateVersion) (*cltypes.BlobSidecar, error) {
 	obj := &cltypes.BlobSidecar{}
-	if err := obj.DecodeSSZ(data, int(version)); err != nil {
+	if err := decodeGossipSSZ(obj, data, version); err != nil {
 		return nil, err
 	}
 	return obj, nil
@@ -96,10 +104,20 @@ func (b *blobSidecarService) DecodeGossipMessage(_ peer.ID, data []byte, version
 // ProcessMessage processes a blob sidecar message
 func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint64, msg *cltypes.BlobSidecar) error {
 	if b.test {
-		return b.verifyAndStoreBlobSidecar(msg)
+		if err := b.verifyBlobSidecar(ctx, msg, 0); err != nil {
+			return err
+		}
+		return b.forkchoiceStore.AddPreverifiedBlobSidecar(msg)
 	}
 
-	sidecarVersion := b.beaconCfg.GetCurrentStateVersion(msg.SignedBlockHeader.Header.Slot / b.beaconCfg.SlotsPerEpoch)
+	header := msg.SignedBlockHeader.Header
+	seenKey := seenSidecarKey{slot: header.Slot, proposerIndex: header.ProposerIndex, index: msg.Index}
+	// [IGNORE] The sidecar is the first sidecar for the tuple (block_header.slot, block_header.proposer_index, blob_sidecar.index)
+	if b.seenSidecar.Contains(seenKey) {
+		return ErrIgnore
+	}
+
+	sidecarVersion := b.beaconCfg.GetCurrentStateVersion(header.Slot / b.beaconCfg.SlotsPerEpoch)
 	// [REJECT] The sidecar's index is consistent with MAX_BLOBS_PER_BLOCK -- i.e. blob_sidecar.index < MAX_BLOBS_PER_BLOCK.
 	maxBlobsPerBlock := b.beaconCfg.MaxBlobsPerBlockByVersion(sidecarVersion)
 	if msg.Index >= maxBlobsPerBlock {
@@ -111,19 +129,24 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return ErrBlobIndexOutOfRange
 	}
 	currentSlot := b.ethClock.GetCurrentSlot()
-	sidecarSlot := msg.SignedBlockHeader.Header.Slot
 	// [IGNORE] The block is not from a future slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance) -- i.e. validate that
 	// signed_beacon_block.message.slot <= current_slot (a client MAY queue future blocks for processing at the appropriate slot).
-	if currentSlot < sidecarSlot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(sidecarSlot) {
+	if currentSlot < header.Slot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(header.Slot) {
 		return ErrIgnore
 	}
 
 	// [IGNORE] The sidecar is from a slot greater than the latest finalized slot -- i.e. validate that block_header.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
-	if b.forkchoiceStore.FinalizedSlot() >= sidecarSlot {
+	// Both finality checks use one checkpoint, as for data column sidecars.
+	finalizedCheckpoint := b.forkchoiceStore.FinalizedCheckpoint()
+	finalizedStartSlot, ok := safeMultiplyUint64(finalizedCheckpoint.Epoch, b.beaconCfg.SlotsPerEpoch)
+	if !ok {
+		return errors.New("finalized checkpoint slot is not representable")
+	}
+	if header.Slot <= finalizedStartSlot {
 		return ErrIgnore
 	}
 
-	blockRoot, err := msg.SignedBlockHeader.Header.HashSSZ()
+	blockRoot, err := header.HashSSZ()
 	if err != nil {
 		return err
 	}
@@ -132,26 +155,42 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return ErrIgnore
 	}
 
-	parentHeader, has := b.forkchoiceStore.GetHeader(msg.SignedBlockHeader.Header.ParentRoot)
+	parentHeader, has := b.forkchoiceStore.GetHeader(header.ParentRoot)
 	if !has {
+		// [REJECT] The sidecar's block's parent passes validation.
+		if b.forkchoiceStore.FailedStateTransition(header.ParentRoot) {
+			return fmt.Errorf("parent block %v failed validation", header.ParentRoot)
+		}
 		return ErrIgnore
 	}
-	if msg.SignedBlockHeader.Header.Slot <= parentHeader.Slot {
+	if header.Slot <= parentHeader.Slot {
 		return ErrInvalidSidecarSlot
 	}
+	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
+	if b.forkchoiceStore.Ancestor(header.ParentRoot, max(finalizedStartSlot, b.forkchoiceStore.AnchorSlot())).Root != finalizedCheckpoint.Root {
+		return errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
+	}
 
-	if err := b.verifyAndStoreBlobSidecar(msg); err != nil {
+	if err := b.verifyBlobSidecar(ctx, msg, parentHeader.Slot); err != nil {
+		return err
+	}
+	// A concurrent sidecar may have been accepted during validation.
+	if seen, _ := b.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
+		return ErrIgnore
+	}
+	if err := b.forkchoiceStore.AddPreverifiedBlobSidecar(msg); err != nil {
+		b.seenSidecar.Remove(seenKey)
 		return err
 	}
 	b.emitters.Operation().SendBlobSidecar(msg)
 	return nil
 }
 
-func (b *blobSidecarService) verifyAndStoreBlobSidecar(msg *cltypes.BlobSidecar) error {
+func (b *blobSidecarService) verifyBlobSidecar(ctx context.Context, msg *cltypes.BlobSidecar, parentSlot uint64) error {
 	kzgCtx := kzg.Ctx()
 
 	if !b.test && !cltypes.VerifyCommitmentInclusionProof(msg.KzgCommitment, msg.CommitmentInclusionProof, msg.Index,
-		clparams.DenebVersion, msg.SignedBlockHeader.Header.BodyRoot) {
+		msg.SignedBlockHeader.Header.BodyRoot) {
 		return ErrCommitmentsInclusionProofFailed
 	}
 
@@ -164,19 +203,25 @@ func (b *blobSidecarService) verifyAndStoreBlobSidecar(msg *cltypes.BlobSidecar)
 		if err := b.verifySidecarsSignature(msg.SignedBlockHeader); err != nil {
 			return err
 		}
+		// Verify proofs and the signature first so unavailable proposer state
+		// cannot turn an invalid sidecar into IGNORE.
+		header := msg.SignedBlockHeader.Header
+		expectedProposer, err := b.expectedProposer(ctx, header.ParentRoot, parentSlot, header.Slot)
+		if err != nil {
+			return err
+		}
+		if header.ProposerIndex != expectedProposer {
+			return fmt.Errorf("blob sidecar proposer index %d does not match expected proposer %d", header.ProposerIndex, expectedProposer)
+		}
 	}
 	monitor.ObserveBlobVerificationTime(start)
-	// operation is not thread safe from here.
-	return b.forkchoiceStore.AddPreverifiedBlobSidecar(msg)
+	return nil
 }
 
 func (b *blobSidecarService) verifySidecarsSignature(header *cltypes.SignedBeaconBlockHeader) error {
-	parentHeader, ok := b.forkchoiceStore.GetHeader(header.Header.ParentRoot)
-	if !ok {
+	if _, ok := b.forkchoiceStore.GetHeader(header.Header.ParentRoot); !ok {
 		return errors.New("parent header not found")
 	}
-	currentVersion := b.beaconCfg.GetCurrentStateVersion(parentHeader.Slot / b.beaconCfg.SlotsPerEpoch)
-	forkVersion := b.beaconCfg.GetForkVersionByVersion(currentVersion)
 
 	var (
 		domain []byte
@@ -185,15 +230,16 @@ func (b *blobSidecarService) verifySidecarsSignature(header *cltypes.SignedBeaco
 	)
 	// Load head state
 	if err := b.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		domain, err = fork.ComputeDomain(b.beaconCfg.DomainBeaconProposer[:], utils.Uint32ToBytes4(forkVersion), headState.GenesisValidatorsRoot())
+		domain, err = fork.ComputeDomainAtEpoch(b.beaconCfg, b.beaconCfg.DomainBeaconProposer, header.Header.Slot/b.beaconCfg.SlotsPerEpoch, headState.GenesisValidatorsRoot())
 		if err != nil {
 			return err
 		}
 
-		pk, err = headState.ValidatorPublicKey(int(header.Header.ProposerIndex))
+		pkBytes, err := headState.ValidatorPublicKey(int(header.Header.ProposerIndex))
 		if err != nil {
 			return err
 		}
+		pk = common.Bytes48(pkBytes)
 		return nil
 	}); err != nil {
 		return err
@@ -204,7 +250,8 @@ func (b *blobSidecarService) verifySidecarsSignature(header *cltypes.SignedBeaco
 		return err
 	}
 
-	if ok, err = bls.Verify(header.Signature[:], sigRoot[:], pk[:]); err != nil {
+	ok, err := bls.Verify(header.Signature[:], sigRoot[:], pk[:])
+	if err != nil {
 		return err
 	}
 	if !ok {

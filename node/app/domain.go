@@ -34,8 +34,10 @@ import (
 	"github.com/erigontech/erigon/common/ntoh"
 )
 
-var resolvedDomains = map[DomainId]Domain{}
-var resolvedDomainsLock = sync.RWMutex{}
+var (
+	resolvedDomains     = map[DomainId]Domain{}
+	resolvedDomainsLock = sync.RWMutex{}
+)
 
 // an ident is an immutable string of bytes
 type ident string
@@ -50,7 +52,6 @@ func asIdent(bytes []byte) ident {
 
 type Domain interface {
 	encoding.TextMarshaler
-	encoding.TextUnmarshaler
 
 	Id() DomainId
 	RootId() DomainId
@@ -140,6 +141,9 @@ func (id DomainId) Get(context context.Context) (Domain, error) {
 func (id DomainId) String() string {
 	v := unique.Handle[ident](id).Value()
 
+	if v[0] == 0 {
+		return string(v[1:])
+	}
 	if v[0] < 9 {
 		return strconv.Itoa(int(ntoh.UInt([]byte(v), 1, int(v[0]))))
 	}
@@ -187,7 +191,6 @@ func NewDomain[T comparable](features ...domainFeature) (Domain, error) {
 	n := max(1, (bits.Len64(nextDomainId)+7)/8)
 	idbuf := append([]byte{byte(n)}, be[8-n:]...)
 	d, err := newDomain[T](asIdent(idbuf), nil, features...)
-
 	if err != nil {
 		return nil, err
 	}
@@ -197,16 +200,20 @@ func NewDomain[T comparable](features ...domainFeature) (Domain, error) {
 	return d, nil
 }
 
-var nextDomainId uint64 = 0
-var nextDomainLock = sync.Mutex{}
+var (
+	nextDomainId   uint64 = 0
+	nextDomainLock        = sync.Mutex{}
+)
 
 func NewNamedDomain[T comparable](name string, features ...domainFeature) (Domain, error) {
+	if len(name) == 0 || name[0] < 9 {
+		name = "\x00" + name
+	}
 	return newDomain[T](ident(strings.ToLower(name)), nil, features...)
 }
 
 func newDomain[T comparable](rootId ident, incarnation Incarnation, features ...domainFeature) (Domain, error) {
 	id, err := toId(unique.Make(rootId), incarnation, features...)
-
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +227,8 @@ func newDomain[T comparable](rootId ident, incarnation Incarnation, features ...
 	d := &domain[T]{
 		id:          id,
 		incarnation: incarnation,
-		info:        info}
+		info:        info,
+	}
 
 	for _, feature := range features {
 		feature.apply(d)
@@ -228,7 +236,10 @@ func newDomain[T comparable](rootId ident, incarnation Incarnation, features ...
 
 	resolvedDomainsLock.Lock()
 	defer resolvedDomainsLock.Unlock()
-	resolvedDomains[d.Id()] = d
+	if existing := resolvedDomains[id]; existing != nil {
+		return existing, nil
+	}
+	resolvedDomains[id] = d
 
 	return d, nil
 }
@@ -256,10 +267,6 @@ func (d *domain[T]) String() string {
 
 func (d *domain[T]) MarshalText() ([]byte, error) {
 	return []byte(d.String()), nil
-}
-
-func (d *domain[T]) UnmarshalText(text []byte) error {
-	return errors.New("TODO")
 }
 
 func (d *domain[T]) Matches(other Domain) bool {
@@ -372,13 +379,11 @@ func (d *domain[T]) NewId(generationContext context.Context, entity ...any) (Id,
 		}
 
 		idval, err := d.idGenerator.GenerateId(generationContext, e)
-
 		if err != nil {
 			return nil, err
 		}
 
 		id, err := d.ToId(idval)
-
 		if err != nil {
 			return nil, err
 		}
@@ -394,7 +399,6 @@ func NewTypedDomain[I comparable, T any](features ...domainFeature) (TypedDomain
 }
 
 func newTypedDomain[I comparable, T any](_ ...domainFeature) (TypedDomain, error) {
-
 	localDomain, _ := NewDomain[I]()
 
 	var t T

@@ -54,23 +54,39 @@ func main() {
 }
 
 func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
+	devnet, err := clparams.ReadDevnetConfig(cliCtx.String(caplinflags.CustomConfig.Name), cliCtx.String(caplinflags.CustomGenesisState.Name))
+	if err != nil {
+		return err
+	}
+
 	cfg, err := caplincli.SetupCaplinCli(cliCtx)
 	if err != nil {
 		log.Error("[Phase1] Could not initialize caplin", "err", err)
 		return err
 	}
+	var executionEngine execution_client.ExecutionEngine
+	if cfg.RunEngineAPI {
+		cc, err := execution_client.NewExecutionClientEngineRPC(cfg.JwtSecret, cfg.EngineAPIAddr, cfg.EngineAPIPort, nil)
+		if err != nil {
+			return fmt.Errorf("could not start Engine API client: %w", err)
+		}
+		defer cc.Close()
+		executionEngine = cc
+	}
 	if _, err := debug.SetupSimple(ctx, cliCtx, true /* root logger */); err != nil {
 		return err
 	}
 	rcfg := beacon_router_configuration.RouterConfiguration{
-		Protocol:         cfg.BeaconProtocol,
-		Address:          cfg.BeaconAddr,
-		ReadTimeTimeout:  cfg.BeaconApiReadTimeout,
-		WriteTimeout:     cfg.BeaconApiWriteTimeout,
-		IdleTimeout:      cfg.BeaconApiWriteTimeout,
-		AllowedOrigins:   cfg.AllowedOrigins,
-		AllowedMethods:   cfg.AllowedMethods,
-		AllowCredentials: cfg.AllowCredentials,
+		Protocol:                  cfg.BeaconProtocol,
+		Address:                   cfg.BeaconAddr,
+		ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
+		WriteTimeout:              cfg.BeaconApiWriteTimeout,
+		IdleTimeout:               cfg.BeaconApiWriteTimeout,
+		AllowedOrigins:            cfg.AllowedOrigins,
+		AllowedMethods:            cfg.AllowedMethods,
+		AllowCredentials:          cfg.AllowCredentials,
+		PreserveGraffiti:          cfg.PreserveGraffiti,
+		DisablePayloadPreparation: cfg.DisablePayloadPreparation,
 	}
 	if err := rcfg.UnwrapEndpointsList(cfg.AllowedEndpoints); err != nil {
 		return err
@@ -78,6 +94,9 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cfg.LogLvl), log.StderrHandler))
 	log.Info("[Phase1]", "chain", cliCtx.String(utils.ChainFlag.Name))
 	log.Info("[Phase1] Running Caplin")
+	if executionEngine != nil {
+		log.Info("Started Engine API RPC Client", "addr", cfg.EngineAPIAddr)
+	}
 
 	// setup periodic logging and prometheus updates
 	go mem.LogMemStats(ctx, log.Root())
@@ -87,17 +106,6 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	ctx, cn := context.WithCancel(ctx)
 	defer cn()
 
-	var executionEngine execution_client.ExecutionEngine
-	if cfg.RunEngineAPI {
-		cc, err := execution_client.NewExecutionClientEngineRPC(cfg.JwtSecret, cfg.EngineAPIAddr, cfg.EngineAPIPort, nil)
-		if err != nil {
-			log.Error("could not start engine api", "err", err)
-		} else {
-			log.Info("Started Engine API RPC Client", "addr", cfg.EngineAPIAddr)
-			defer cc.Close()
-			executionEngine = cc
-		}
-	}
 	chainName := cliCtx.String(utils.ChainFlag.Name)
 	_, _, networkId, err := clparams.GetConfigsByNetworkName(chainName)
 	if err != nil {
@@ -107,22 +115,36 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	return caplin1.RunCaplinService(ctx, executionEngine, clparams.CaplinConfig{
+	config := newCaplinConfig(cliCtx, cfg)
+	config.Devnet = devnet
+	config.BeaconAPIRouter = rcfg
+	config.NetworkId = networkId
+	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
+}
+
+func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
+	return clparams.CaplinConfig{
+		EnableFastConfirmation:    cfg.EnableFastConfirmation,
+		AcceptAttesterSlashings:   cfg.AcceptAttesterSlashings,
+		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),
+		SentinelPort:              uint64(cliCtx.Int(sentinelflags.SentinelServerPort.Name)),
 		CaplinDiscoveryAddr:       cfg.Addr,
 		CaplinDiscoveryPort:       uint64(cfg.Port),
 		CaplinDiscoveryTCPPort:    uint64(cfg.ServerTcpPort),
-		BeaconAPIRouter:           rcfg,
-		NetworkId:                 networkId,
+		CaplinDiscoveryQUICPort:   uint64(cfg.ServerQUICPort),
+		CaplinDisableQUIC:         cfg.ServerQUICDisable,
 		LocalDiscovery:            cfg.LocalDiscovery,
 		MevRelayUrl:               cfg.MevRelayUrl,
 		AllowPrivateBuilderURLs:   cfg.AllowPrivateBuilderURLs,
 		CustomConfigPath:          cfg.CustomConfig,
 		CustomGenesisStatePath:    cfg.CustomGenesisState,
 		MaxPeerCount:              cfg.MaxPeerCount,
+		DisableIPBlockLimits:      cfg.DisableIPBlockLimits,
+		TrustedCIDRs:              cfg.TrustedCIDRs,
 		SubscribeAllTopics:        cfg.SubscribeAllTopics,
 		MaxInboundTrafficPerPeer:  datasize.MB,
 		MaxOutboundTrafficPerPeer: datasize.MB,
 		BootstrapNodes:            cfg.Bootnodes,
 		StaticPeers:               cfg.StaticPeers,
-	}, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
+	}
 }

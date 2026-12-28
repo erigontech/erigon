@@ -22,17 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
-
-func TestGossipMessageTimeOverflow(t *testing.T) {
-	_, ok := gossipMessageTime(^uint64(0), 1)
-	require.False(t, ok)
-
-	messageTime, ok := gossipMessageTime(12_000, 500)
-	require.True(t, ok)
-	require.Equal(t, uint64(12_500), messageTime)
-}
 
 func TestGossipCurrentSlotRejectsInvalidTimeConfig(t *testing.T) {
 	config := clparams.MainnetBeaconConfig
@@ -47,14 +40,28 @@ func TestGossipCurrentSlotRejectsInvalidTimeConfig(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestAttesterSlashingDisabledWithClockDisparity(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	config.AttesterSlashingsDisabledEpoch = 1
+	beaconState := state.New(&config)
+	require.NoError(t, beaconState.SetSlot(31))
+	// Both attestations have the same data, so a slashing that passes the epoch guard is rejected.
+	slashing := cltypes.NewAttesterSlashing(clparams.FuluVersion)
+	slashing.Attestation_1.Data = &solid.AttestationData{}
+	slashing.Attestation_2.Data = &solid.AttestationData{}
+
+	require.Equal(t, "reject", validateAttesterSlashing(beaconState, slashing, 383_499, nil))
+	require.Equal(t, "ignore", validateAttesterSlashing(beaconState, slashing, 383_500, nil))
+}
+
 func TestGossipSyncSubcommitteePublicKeysRejectsInvalidBounds(t *testing.T) {
 	config := clparams.MainnetBeaconConfig
 	config.SyncCommitteeSubnetCount = 0
-	_, ok := gossipSyncSubcommitteePublicKeys(state.New(&config), 0)
+	_, ok := gossipSyncSubcommitteePublicKeys(&config, state.New(&config).CurrentSyncCommittee(), 0)
 	require.False(t, ok)
 
 	config = clparams.MainnetBeaconConfig
-	_, ok = gossipSyncSubcommitteePublicKeys(state.New(&config), config.SyncCommitteeSubnetCount)
+	_, ok = gossipSyncSubcommitteePublicKeys(&config, state.New(&config).CurrentSyncCommittee(), config.SyncCommitteeSubnetCount)
 	require.False(t, ok)
 }
 

@@ -17,6 +17,7 @@
 package commitment
 
 import (
+	"slices"
 	"sync"
 )
 
@@ -26,8 +27,10 @@ type plainKeyArena struct {
 
 // Grows geometrically for the same reason the prefix arena does: a fresh buffer is
 // built per block, so a block touching two keys must not pay the full chunk.
-const plainKeyArenaChunkMin = 1024
-const plainKeyArenaChunkMax = 64 * 1024
+const (
+	plainKeyArenaChunkMin = 1024
+	plainKeyArenaChunkMax = 64 * 1024
+)
 
 func (a *plainKeyArena) intern(b []byte) []byte {
 	if len(b) > plainKeyArenaChunkMax {
@@ -44,58 +47,138 @@ func (a *plainKeyArena) intern(b []byte) []byte {
 
 func (a *plainKeyArena) reset() { a.buf = a.buf[:0] }
 
-type parallelUpdate struct {
-	trie *prefixTrie
+const touchChunkKeys = 16384
 
-	deferredMu       sync.Mutex
-	deferredCombined []*DeferredBranchUpdate
+type touchEntry struct {
+	hashedKey []byte
+	plainKey  []byte
+	update    *Update
+}
+
+type ParallelUpdate struct {
+	Trie *prefixTrie
+
+	pending  []touchEntry
+	spare    []touchEntry
+	inflight sync.WaitGroup
+
+	DeferredMu       sync.Mutex
+	DeferredCombined []*DeferredBranchUpdate
 
 	keyArena plainKeyArena
 }
 
-func newParallelUpdate() *parallelUpdate {
-	return &parallelUpdate{
-		trie: newPrefixTrie(),
+func newParallelUpdate() *ParallelUpdate {
+	return &ParallelUpdate{Trie: newPrefixTrie()}
+}
+
+// Collect is not safe for concurrent calls; the caller must serialize them.
+func (pu *ParallelUpdate) Collect(hashedKey, plainKey []byte, update *Update) {
+	pu.pending = append(pu.pending, touchEntry{hashedKey: hashedKey, plainKey: plainKey, update: update})
+	if len(pu.pending) >= touchChunkKeys {
+		pu.handOff()
 	}
 }
 
-// Insert is not safe for concurrent calls; the caller must serialize them.
-func (pu *parallelUpdate) Insert(hashedKey, plainKey []byte, update *Update) {
-	pu.trie.Insert(hashedKey, plainKey, update)
+func resetEntries(c []touchEntry) []touchEntry {
+	clear(c)
+	return c[:0]
 }
 
-func (pu *parallelUpdate) internKey(plainKey []byte) []byte {
+func (pu *ParallelUpdate) handOff() {
+	pu.inflight.Wait()
+	c := pu.pending
+	pu.pending, pu.spare = slices.Grow(pu.spare[:0], touchChunkKeys), c
+	pu.inflight.Go(func() {
+		pu.insertChunk(c)
+		clear(c)
+	})
+}
+
+func (pu *ParallelUpdate) insertChunk(c []touchEntry) {
+	for i := range c {
+		pu.Trie.Insert(c[i].hashedKey, c[i].plainKey, c[i].update)
+	}
+}
+
+func (pu *ParallelUpdate) Build() {
+	pu.inflight.Wait()
+	pu.insertChunk(pu.pending)
+	pu.pending = resetEntries(pu.pending)
+}
+
+func (pu *ParallelUpdate) internKey(plainKey []byte) []byte {
 	return pu.keyArena.intern(plainKey)
 }
 
-func (pu *parallelUpdate) drainDeferred() {
-	pu.deferredMu.Lock()
-	for _, upd := range pu.deferredCombined {
-		putDeferredUpdate(upd)
+func (pu *ParallelUpdate) DrainDeferred() {
+	pu.DeferredMu.Lock()
+	for _, upd := range pu.DeferredCombined {
+		PutDeferredUpdate(upd)
 	}
-	pu.deferredCombined = nil
-	pu.deferredMu.Unlock()
+	pu.DeferredCombined = nil
+	pu.DeferredMu.Unlock()
 }
 
-func (pu *parallelUpdate) Reset() {
-	if pu.trie != nil {
-		pu.trie.Reset()
+func (pu *ParallelUpdate) Reset() {
+	pu.inflight.Wait()
+	pu.pending = resetEntries(pu.pending)
+	if pu.Trie != nil {
+		pu.Trie.Reset()
 	}
-	pu.drainDeferred()
+	pu.DrainDeferred()
 	pu.keyArena.reset()
 }
 
-func (pu *parallelUpdate) Close() {
-	pu.trie = nil
-	pu.drainDeferred()
+func (pu *ParallelUpdate) Close() {
+	pu.inflight.Wait()
+	pu.pending, pu.spare = nil, nil
+	pu.Trie = nil
+	pu.DrainDeferred()
 	pu.keyArena.reset()
 }
 
-func (pu *parallelUpdate) appendDeferred(updates []*DeferredBranchUpdate) {
+// FoldTombstones keeps, for a prefix a self-destruct tombstoned and the same Process
+// rebuilt, only the rebuilt branch: a forked child checks it in before the parent's
+// tombstone, and merged it onto the old stored branch. Written raw, it carries the
+// tombstone's prev, so the domain diff still restores the old branch on unwind.
+func (pu *ParallelUpdate) FoldTombstones() {
+	pu.DeferredMu.Lock()
+	defer pu.DeferredMu.Unlock()
+	var tombs map[string]*DeferredBranchUpdate
+	for _, u := range pu.DeferredCombined {
+		if u.RawWrite {
+			if tombs == nil {
+				tombs = map[string]*DeferredBranchUpdate{}
+			}
+			tombs[string(u.Prefix)] = u
+		}
+	}
+	if tombs == nil {
+		return
+	}
+	folded := map[*DeferredBranchUpdate]bool{}
+	for _, u := range pu.DeferredCombined {
+		if t, ok := tombs[string(u.Prefix)]; ok && !u.RawWrite {
+			u.RawWrite = true
+			u.Prev = reuseBytes(u.Prev, t.Prev)
+			folded[t] = true
+		}
+	}
+	pu.DeferredCombined = slices.DeleteFunc(pu.DeferredCombined, func(u *DeferredBranchUpdate) bool {
+		if folded[u] {
+			PutDeferredUpdate(u)
+			return true
+		}
+		return false
+	})
+}
+
+func (pu *ParallelUpdate) AppendDeferred(updates []*DeferredBranchUpdate) {
 	if len(updates) == 0 {
 		return
 	}
-	pu.deferredMu.Lock()
-	pu.deferredCombined = append(pu.deferredCombined, updates...)
-	pu.deferredMu.Unlock()
+	pu.DeferredMu.Lock()
+	pu.DeferredCombined = append(pu.DeferredCombined, updates...)
+	pu.DeferredMu.Unlock()
 }

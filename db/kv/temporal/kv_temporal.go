@@ -40,7 +40,7 @@ var ( // Compile time interface checks
 	_ kv.TemporalDebugTx = (*Tx)(nil)
 )
 
-//Variables Naming:
+// Variables Naming:
 //  tx - Database Transaction
 //  txn - Ethereum Transaction (and TxNum - is also number of Ethereum Transaction)
 //  RoTx - Read-Only Database Transaction. RwTx - read-write
@@ -49,12 +49,12 @@ var ( // Compile time interface checks
 //  Cursor - low-level mdbx-tide api to navigate over Table
 //  Iter - high-level iterator-like api over Table/InvertedIndex/History/Domain. Server-side-streaming friendly - less methods than Cursor, but constructor is powerful as `SELECT key, value FROM table WHERE key BETWEEN x1 AND x2 ORDER DESC LIMIT n`.
 
-//Methods Naming:
+// Methods Naming:
 //  Get: exact match of criteria
 //  Range: [from, to). from=nil means StartOfTable, to=nil means EndOfTable, rangeLimit=-1 means Unlimited
 //  Prefix: `Range(Table, prefix, kv.NextSubtree(prefix))`
 
-//Abstraction Layers:
+// Abstraction Layers:
 // LowLevel:
 //      1. DB/Tx - low-level key-value database
 //      2. Snapshots/Freeze - immutable files with historical data. May be downloaded at first App
@@ -79,6 +79,7 @@ type DB struct {
 	// blockFiles: block snapshots, the peer of stateFiles. Nil for state-only
 	// tools; a tx from such a DB pins no view and panics on any block read.
 	blockFiles *blocksnapshots.RoSnapshots
+	closeOnce  sync.Once // a concurrent second Close must wait for the first: MDBX Close returns at once for it
 }
 
 // New wires the temporal DB over a raw kv.RwDB, its state aggregator, and the
@@ -265,10 +266,15 @@ func (db *DB) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) error 
 }
 
 func (db *DB) Close() {
-	if db.stateFiles != nil {
-		db.stateFiles.Close()
-	}
-	db.RwDB.Close()
+	db.closeOnce.Do(func() {
+		if db.stateFiles != nil {
+			db.stateFiles.StopMaintenance()
+		}
+		db.RwDB.Close() // refuses new txs and waits for open ones, which may read state files
+		if db.stateFiles != nil {
+			db.stateFiles.Close()
+		}
+	})
 }
 
 func (db *DB) OnFilesChange(onChange, onDel kv.OnFilesChange) {
@@ -391,7 +397,7 @@ func (tx *tx) StepsInFiles(entitySet ...kv.Domain) kv.Step {
 }
 
 func (tx *tx) Retire(ctx context.Context, cutoffs kv.RetireCutoffs) (int, error) {
-	return tx.aggtx.Retire(ctx, cutoffs)
+	return tx.aggtx.Retire(cutoffs)
 }
 
 func (tx *tx) Rollback() {
@@ -427,8 +433,8 @@ func (tx *Tx) LockDBInRam() error {
 	return nil
 }
 
-// DistributeCursors forwards to the underlying mdbx engine. Like DeleteRange, it
-// fails loud on a non-mdbx inner rather than silently degrading (none exists today).
+// DistributeCursors forwards to the underlying mdbx engine.
+// It fails loud on a non-mdbx inner rather than silently degrading (none exists today).
 func (tx *Tx) DistributeCursors(table string, from []byte, n int) ([][]byte, error) {
 	if s, ok := tx.Tx.(kv.DBWithDistributionSupport); ok {
 		return s.DistributeCursors(table, from, n)
@@ -460,15 +466,6 @@ func (tx *RwTx) WarmupDB(force bool) error {
 	return nil
 }
 
-func (tx *RwTx) DeleteRange(table string, from, to []byte) (uint64, error) {
-	if dr, ok := tx.RwTx.(kv.HasDeleteRange); ok {
-		return dr.DeleteRange(table, from, to)
-	}
-	// No non-mdbx temporal backend exists (mdbx's native range-delete is used
-	// above); fail loud rather than carry an unexercised, DupSort-unsafe emulation.
-	return 0, fmt.Errorf("DeleteRange not supported by %T", tx.RwTx)
-}
-
 func (tx *RwTx) LockDBInRam() error {
 	if mdbxTx, ok := tx.RwTx.(*mdbx.MdbxTx); ok {
 		return mdbxTx.LockDBInRam()
@@ -485,11 +482,11 @@ func (tx *Tx) Debug() kv.TemporalDebugTx {
 }
 
 func (tx *RwTx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
-	return state.NewTemporalMemBatch(tx, ioMetrics)
+	return state.NewTemporalMemBatch(tx, tx.db.RwDB, ioMetrics)
 }
 
 func (tx *Tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
-	return state.NewTemporalMemBatch(tx, ioMetrics)
+	return state.NewTemporalMemBatch(tx, tx.db.RwDB, ioMetrics)
 }
 
 func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error {
@@ -500,16 +497,6 @@ func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error {
 		return errors.New("can't apply: transaction closed")
 	}
 	return applyTx.Apply(ctx, f)
-}
-
-func (tx *RwTx) ApplyRW(ctx context.Context, f func(tx kv.RwTx) error) error {
-	tx.tx.mu.RLock()
-	applyTx := tx.RwTx
-	tx.tx.mu.RUnlock()
-	if applyTx == nil {
-		return errors.New("can't apply: transaction closed")
-	}
-	return applyTx.ApplyRw(ctx, f)
 }
 
 func (tx *RwTx) Rollback() {
@@ -523,36 +510,6 @@ func (tx *RwTx) Rollback() {
 	rb := tx.RwTx
 	tx.RwTx = nil
 	rb.Rollback()
-}
-
-type asyncClone struct {
-	RwTx
-}
-
-// this is needed to create a clone that can be passed
-// to external go rooutines - they are intended as slaves
-// so should never commit or rollback the master transaction
-func (rwtx *RwTx) AsyncClone(asyncTx kv.RwTx) *asyncClone {
-	return &asyncClone{
-		RwTx{
-			RwTx: asyncTx,
-			tx: tx{
-				db:      rwtx.db,
-				aggtx:   rwtx.aggtx,
-				blocktx: rwtx.blocktx,
-				ctx:     rwtx.ctx,
-			}}}
-}
-
-func (tx *asyncClone) ApplyChan() mdbx.TxApplyChan {
-	return tx.RwTx.RwTx.(mdbx.TxApplySource).ApplyChan()
-}
-
-func (tx *asyncClone) Commit() error {
-	return errors.New("can't commit cloned tx")
-}
-
-func (tx *asyncClone) Rollback() {
 }
 
 func (tx *tx) closeFilesView() {
@@ -662,6 +619,14 @@ func (tx *RwTx) IndexRange(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc 
 	return tx.indexRange(name, tx.RwTx, k, fromTs, toTs, asc, limit)
 }
 
+func (tx *Tx) IndexJoin(q kv.IndexQuery) (stream.U64, error) {
+	return kv.JoinIndexRanges(q, tx.IndexRange)
+}
+
+func (tx *RwTx) IndexJoin(q kv.IndexQuery) (stream.U64, error) {
+	return kv.JoinIndexRanges(q, tx.IndexRange)
+}
+
 func (tx *tx) historyRange(name kv.Domain, dbTx kv.Tx, fromTs, toTs int, asc order.By, limit int) (stream.KV, error) {
 	it, err := tx.aggtx.HistoryRange(name, fromTs, toTs, asc, limit, dbTx)
 	if err != nil {
@@ -766,20 +731,20 @@ func (db *DB) MaxPrunableStepsBacklog() uint64 {
 	return db.stateFiles.MaxPrunableStepsBacklog()
 }
 
-func (db *DB) BuildFiles(toTxNum uint64, finalityCtx kv.FinalityContext) error {
-	return db.stateFiles.BuildFiles(db, toTxNum, finalityCtx)
+func (db *DB) BuildFiles(toTxNum, collateToTxNum uint64) error {
+	return db.stateFiles.BuildFiles(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, finalityCtx kv.FinalityContext, doMerge bool) error {
-	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, finalityCtx, doMerge)
+func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
+	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, collateToTxNum, doMerge)
 }
 
-func (db *DB) BuildFilesInBackground(finalityCtx kv.FinalityContext) chan struct{} {
+func (db *DB) BuildFilesInBackground(collateToTxNum uint64) chan struct{} {
 	toTxNum := db.stateFiles.EndTxNumMinimax() + db.stateFiles.StepSize()
-	return db.stateFiles.BuildFilesInBackground(db, toTxNum, finalityCtx)
+	return db.stateFiles.BuildFilesInBackground(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (kv.FinalityContext, error)) (bool, <-chan struct{}, error) {
+func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (uint64, error)) (bool, <-chan struct{}, error) {
 	return db.stateFiles.CollateAndPrune(ctx, db, pruneFn)
 }
 
@@ -832,16 +797,36 @@ func (tx *RwTx) Unwind(ctx context.Context, txNumUnwindTo uint64, changeset *[kv
 	return tx.aggtx.Unwind(ctx, tx.RwTx, txNumUnwindTo, changeset)
 }
 
-func (tx *tx) historyStartFrom(name kv.Domain, roTx kv.Tx) uint64 {
+func (tx *tx) historyStartFrom(name kv.Domain, roTx kv.Tx) (uint64, error) {
 	return tx.aggtx.HistoryStartFrom(name, roTx)
 }
 
-func (tx *Tx) HistoryStartFrom(name kv.Domain) uint64 {
+func (tx *Tx) HistoryStartFrom(name kv.Domain) (uint64, error) {
 	return tx.historyStartFrom(name, tx.Tx)
 }
 
-func (tx *RwTx) HistoryStartFrom(name kv.Domain) uint64 {
+// HistoryFilesGeneration identifies pinned files, not the live aggregator view.
+// Combine it with ViewID when caching values that can also come from MDBX.
+func (tx *Tx) HistoryFilesGeneration() uint64 { return tx.aggtx.Generation() }
+
+func (tx *RwTx) HistoryStartFrom(name kv.Domain) (uint64, error) {
 	return tx.historyStartFrom(name, tx.RwTx)
+}
+
+func (tx *tx) HistoryCoverageStart(name kv.Domain) uint64 {
+	return tx.aggtx.HistoryCoverageStart(name)
+}
+
+func (tx *tx) historyRecordedInDB(name kv.Domain, roTx kv.Tx, fromTxNum, toTxNum uint64) (bool, error) {
+	return tx.aggtx.HistoryRecordedInDB(name, fromTxNum, toTxNum, roTx)
+}
+
+func (tx *Tx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64) (bool, error) {
+	return tx.historyRecordedInDB(name, tx.Tx, fromTxNum, toTxNum)
+}
+
+func (tx *RwTx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64) (bool, error) {
+	return tx.historyRecordedInDB(name, tx.RwTx, fromTxNum, toTxNum)
 }
 
 func (tx *Tx) DomainProgress(domain kv.Domain) uint64 {

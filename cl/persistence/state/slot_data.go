@@ -87,7 +87,7 @@ func SlotDataFromBeaconState(s *state.CachingBeaconState) *SlotData {
 }
 
 // Serialize serializes the state into a byte slice with zstd compression.
-func (m *SlotData) WriteTo(w io.Writer) error {
+func (m *SlotData) Serialize(w io.Writer) error {
 	buf, err := ssz2.MarshalSSZ(nil, m.getSchema()...)
 	if err != nil {
 		return err
@@ -108,34 +108,41 @@ func (m *SlotData) WriteTo(w io.Writer) error {
 }
 
 // Deserialize deserializes the state from a byte slice with zstd compression.
-func (m *SlotData) ReadFrom(r io.Reader, cfg *clparams.BeaconChainConfig) error {
-	m.Eth1Data = &cltypes.Eth1Data{}
-	m.Fork = &cltypes.Fork{}
-	var err error
-
-	versionByte := make([]byte, 1)
-	if _, err = r.Read(versionByte); err != nil {
+func (m *SlotData) Deserialize(r io.Reader) error {
+	var header [9]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	m.Version = clparams.StateVersion(versionByte[0])
-
-	lenB := make([]byte, 8)
-	if _, err = r.Read(lenB); err != nil {
+	version := clparams.StateVersion(header[0])
+	length := binary.BigEndian.Uint64(header[1:])
+	prefix, err := slotDataPrefixSize(version, length)
+	if err != nil {
 		return err
 	}
-
-	buf := make([]byte, binary.BigEndian.Uint64(lenB))
-	var n int
-
-	n, err = r.Read(buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	buf := make([]byte, prefix)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
-	if n != len(buf) {
-		return io.ErrUnexpectedEOF
+	if err := validateSlotDataQueues(buf, slotDataPayloadSizes[version], length); err != nil {
+		return err
 	}
+	if length > prefix {
+		if _, err := io.CopyN(io.Discard, r, int64(length-prefix)); err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return m.decode(version, buf)
+}
 
-	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
+func (m *SlotData) decode(version clparams.StateVersion, payload []byte) error {
+	*m = SlotData{Version: version, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}
+	return ssz2.UnmarshalSSZ(payload[:slotDataPayloadSizes[version]], int(version), m.getSchema()...)
 }
 
 func (m *SlotData) getSchema() []any {

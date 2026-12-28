@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -207,7 +208,23 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 		return nil, err
 	}
 	defer tx.Rollback()
-	root, statusCode, err := a.blockRootFromStateId(r.Context(), tx, stateID)
+	if empty, err := emptySlotFromStateId(tx, stateID); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.GloasVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a gloas state"))
+		}
+		st, err := a.emptySlotState(r.Context(), tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		data, err := stateBuildersResponse(st, indices, pubkeys, statuses)
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(data, empty), nil
+	}
+	root, statusCode, err := a.blockRootFromStateId(tx, stateID)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
@@ -218,7 +235,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 	if slot == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("state not found"))
 	}
-	requestedState, err := a.forkchoiceStore.GetStateAtBlockRoot(root, true)
+	requestedState, err := a.forkchoiceStateAtBlockSlot(stateID, root, *slot)
 	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
 		return nil, err
 	}
@@ -230,7 +247,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 		if canonicalRoot != root {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("state not found"))
 		}
-		requestedState, err = a.stateReader.ReadHistoricalState(r.Context(), tx, *slot)
+		requestedState, err = a.readHistoricalState(r.Context(), tx, *slot)
 		if err != nil {
 			return nil, err
 		}
@@ -271,7 +288,33 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 		}
 		return response, nil
 	}
-	root, httpStatus, err := a.blockRootFromStateId(ctx, tx, blockId)
+	if empty, err := emptySlotFromStateId(tx, blockId); err != nil {
+		return nil, err
+	} else if empty != nil {
+		if a.ethClock.StateVersionByEpoch(empty.slot/a.beaconChainCfg.SlotsPerEpoch) < clparams.CapellaVersion {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the specified state is not a capella state"))
+		}
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		// A block built on the state is in the next slot. On the way there only
+		// an epoch transition changes what the withdrawals are computed from.
+		if next := empty.slot + 1; next%a.beaconChainCfg.SlotsPerEpoch == 0 {
+			if st, err = st.Copy(); err != nil {
+				return nil, err
+			}
+			if err := transition.DefaultMachine.ProcessSlots(st, next); err != nil {
+				return nil, err
+			}
+		}
+		expectedWithdrawals, err := state.GetExpectedWithdrawals(st, state.Epoch(st))
+		if err != nil {
+			return nil, err
+		}
+		return a.emptySlotResponse(expectedWithdrawals.Withdrawals, empty), nil
+	}
+	root, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
 	}
@@ -303,9 +346,12 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 		if blockRoot == (common.Hash{}) {
 			continue
 		}
-		blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, blockRoot)
+		blk, _, err := a.readBlockByRoot(ctx, tx, blockRoot)
 		if err != nil {
 			return nil, err
+		}
+		if blk == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("next block body not found"))
 		}
 		// [Modified in Gloas:EIP7732] GLOAS blocks have no ExecutionPayload; withdrawals are in the envelope
 		if blk.Version() >= clparams.GloasVersion {
@@ -341,8 +387,8 @@ func (a *ApiHandler) memoizedExpectedWithdrawals(requestedRoot *common.Hash) (*b
 }
 
 func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	registerReq := []*cltypes.ValidatorRegistration{}
-	if err := json.NewDecoder(r.Body).Decode(&registerReq); err != nil {
+	registerReq, err := decodeValidatorObjectList[cltypes.ValidatorRegistration](w, r, maxValidatorRegistrationRequestSize)
+	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if len(registerReq) == 0 {
@@ -355,5 +401,19 @@ func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r 
 		a.logger.Debug("[Caplin] Registered new validator", "fee_recipient", v.Message.FeeRecipient)
 	}
 	log.Info("Registered new validator", "count", len(registerReq))
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
+}
+
+// forkchoiceStateAtBlockSlot returns the fork choice state of blockRoot. For a
+// slot or state-root stateID it returns nil if that state was advanced past the
+// block's slot, as an anchor state can be; named ids get the state as it is.
+func (a *ApiHandler) forkchoiceStateAtBlockSlot(stateID *beaconhttp.SegmentID, blockRoot common.Hash, blockSlot uint64) (*state.CachingBeaconState, error) {
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(blockRoot)
+	if err != nil || st == nil {
+		return nil, err
+	}
+	if (stateID.GetSlot() != nil || stateID.GetRoot() != nil) && st.Slot() != blockSlot {
+		return nil, nil
+	}
+	return st, nil
 }

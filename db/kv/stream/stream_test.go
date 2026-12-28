@@ -53,7 +53,6 @@ func TestUnion(t *testing.T) {
 		res, err = stream.ToArray[uint64](s3)
 		require.NoError(t, err)
 		require.Equal(t, []uint64{8, 7}, res)
-
 	})
 	t.Run("empty left", func(t *testing.T) {
 		s1 := stream.EmptyU64
@@ -80,6 +79,7 @@ func TestUnion(t *testing.T) {
 		require.Nil(t, res)
 	})
 }
+
 func TestUnionPairs(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	ctx := t.Context()
@@ -91,10 +91,10 @@ func TestUnionPairs(t *testing.T) {
 		_ = tx.Put(kv.HeaderNumber, []byte{1}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{3}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{4}, []byte{1})
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{3}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{3}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, values, err := stream.ToArrayKV(stream.UnionKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{1}, {2}, {3}, {4}}, keys)
@@ -105,10 +105,10 @@ func TestUnionPairs(t *testing.T) {
 		tx, err := db.BeginRw(ctx)
 		require.NoError(err)
 		t.Cleanup(tx.Rollback)
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{3}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{3}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.UnionKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{2}, {3}}, keys)
@@ -122,7 +122,7 @@ func TestUnionPairs(t *testing.T) {
 		_ = tx.Put(kv.HeaderNumber, []byte{3}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{4}, []byte{1})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.UnionKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{1}, {3}, {4}}, keys)
@@ -133,7 +133,7 @@ func TestUnionPairs(t *testing.T) {
 		require.NoError(err)
 		defer tx.Rollback()
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		m := stream.UnionKV(it, it2, -1)
 		require.False(m.HasNext())
 	})
@@ -160,10 +160,10 @@ func TestMultisetKV(t *testing.T) {
 		defer tx.Rollback()
 		_ = tx.Put(kv.HeaderNumber, []byte{1}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{3}, []byte{1})
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{3}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{3}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, values, err := stream.ToArrayKV(stream.MultisetKV(it, it2, -1))
 		require.NoError(err)
 		// Key {3} appears twice (from both streams), unlike UnionKV which deduplicates
@@ -177,10 +177,10 @@ func TestMultisetKV(t *testing.T) {
 		defer tx.Rollback()
 		_ = tx.Put(kv.HeaderNumber, []byte{1}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{4}, []byte{1})
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{5}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{5}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.MultisetKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{1}, {2}, {4}, {5}}, keys)
@@ -190,10 +190,10 @@ func TestMultisetKV(t *testing.T) {
 		tx, err := db.BeginRw(ctx)
 		require.NoError(err)
 		defer tx.Rollback()
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{3}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{3}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.MultisetKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{2}, {3}}, keys)
@@ -206,7 +206,7 @@ func TestMultisetKV(t *testing.T) {
 		_ = tx.Put(kv.HeaderNumber, []byte{1}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{3}, []byte{1})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.MultisetKV(it, it2, -1))
 		require.NoError(err)
 		require.Equal([][]byte{{1}, {3}}, keys)
@@ -217,7 +217,7 @@ func TestMultisetKV(t *testing.T) {
 		require.NoError(err)
 		defer tx.Rollback()
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		m := stream.MultisetKV(it, it2, -1)
 		require.False(m.HasNext())
 	})
@@ -228,10 +228,10 @@ func TestMultisetKV(t *testing.T) {
 		defer tx.Rollback()
 		_ = tx.Put(kv.HeaderNumber, []byte{1}, []byte{1})
 		_ = tx.Put(kv.HeaderNumber, []byte{3}, []byte{1})
-		_ = tx.Put(kv.TblAccountVals, []byte{2}, []byte{9})
-		_ = tx.Put(kv.TblAccountVals, []byte{3}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{2}, []byte{9})
+		_ = tx.Put(kv.TblAccountHistoryVals, []byte{3}, []byte{9})
 		it, _ := tx.Range(kv.HeaderNumber, nil, nil, order.Asc, kv.Unlim)
-		it2, _ := tx.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+		it2, _ := tx.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 		keys, _, err := stream.ToArrayKV(stream.MultisetKV(it, it2, 2))
 		require.NoError(err)
 		require.Equal([][]byte{{1}, {2}}, keys)
@@ -343,7 +343,7 @@ func TestPaginated(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7}, res)
 
-		//idempotency
+		// idempotency
 		require.False(t, s1.HasNext())
 		require.False(t, s1.HasNext())
 	})
@@ -366,7 +366,7 @@ func TestPaginated(t *testing.T) {
 		require.ErrorIs(t, err, testErr)
 		require.Equal(t, []uint64{1, 2, 3}, res)
 
-		//idempotency
+		// idempotency
 		require.True(t, s1.HasNext())
 		require.True(t, s1.HasNext())
 		_, err = s1.Next()
@@ -380,7 +380,7 @@ func TestPaginated(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, res)
 
-		//idempotency
+		// idempotency
 		require.False(t, s1.HasNext())
 		require.False(t, s1.HasNext())
 	})
@@ -409,7 +409,7 @@ func TestPaginatedDual(t *testing.T) {
 		require.Equal(t, [][]byte{{1}, {2}, {3}, {4}, {5}, {6}, {7}}, keys)
 		require.Equal(t, [][]byte{{1}, {2}, {3}, {4}, {5}, {6}, {7}}, values)
 
-		//idempotency
+		// idempotency
 		require.False(t, s1.HasNext())
 		require.False(t, s1.HasNext())
 	})
@@ -433,7 +433,7 @@ func TestPaginatedDual(t *testing.T) {
 		require.Equal(t, [][]byte{{1}, {2}, {3}}, keys)
 		require.Equal(t, [][]byte{{1}, {2}, {3}}, values)
 
-		//idempotency
+		// idempotency
 		require.True(t, s1.HasNext())
 		require.True(t, s1.HasNext())
 		_, _, err = s1.Next()
@@ -448,7 +448,7 @@ func TestPaginatedDual(t *testing.T) {
 		require.Nil(t, keys)
 		require.Nil(t, values)
 
-		//idempotency
+		// idempotency
 		require.False(t, s1.HasNext())
 		require.False(t, s1.HasNext())
 	})
@@ -467,7 +467,6 @@ func TestFiler(t *testing.T) {
 			}
 			return
 		})
-
 	}
 	t.Run("dual", func(t *testing.T) {
 		s2 := stream.FilterKV(createKVIter(), func(k, v []byte) bool { return bytes.Equal(k, []byte{1}) })

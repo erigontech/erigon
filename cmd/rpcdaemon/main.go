@@ -30,16 +30,18 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 
-	_ "github.com/erigontech/erigon/db/snaptype2" //hack
+	_ "github.com/erigontech/erigon/db/snaptype2" // hack
 )
+
+var errStopped = errors.New("rpcdaemon stopped after a failed check; the error log has the reason")
 
 func main() {
 	cmd, cfg := cli.RootCommand()
-	rootCtx, rootCancel := common.RootContext()
+	rootCtx, _ := common.RootContext()
+	ctx, cancel := context.WithCancelCause(rootCtx)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		ctx := cmd.Context()
 		logger := debug.SetupCobra(cmd, "rpcdaemon")
-		db, backend, txPool, mining, stateCache, blockReader, engine, ff, err := cli.RemoteServices(ctx, cfg, logger, rootCancel)
+		db, backend, txPool, mining, stateCache, blockReader, engine, ff, err := cli.RemoteServices(ctx, cfg, logger, func() { cancel(errStopped) })
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				logger.Error("Could not connect to DB", "err", err)
@@ -55,12 +57,15 @@ func main() {
 			logger.Error(err.Error())
 			return nil
 		}
-
 		return nil
 	}
 
 	if err := cmd.ExecuteContext(rootCtx); err != nil {
 		fmt.Printf("ExecuteContext: %v\n", err)
+		os.Exit(1)
+	}
+	if cause := context.Cause(ctx); errors.Is(cause, errStopped) {
+		fmt.Println(cause)
 		os.Exit(1)
 	}
 }

@@ -67,14 +67,13 @@ func (s *SyncCommittee) Bytes() []byte {
 }
 
 func (s *SyncCommittee) CommitteeSize() int {
-	if s.committeeSize == 0 && len(s.data) > 0 {
-		// Backwards compat: infer from data length
-		s.committeeSize = len(s.data)/48 - 1
+	if s.committeeSize != 0 {
+		return s.committeeSize
 	}
-	if s.committeeSize == 0 {
-		return defaultSyncCommitteeSize
+	if len(s.data) > 0 {
+		return len(s.data)/48 - 1
 	}
-	return s.committeeSize
+	return defaultSyncCommitteeSize
 }
 
 func (s *SyncCommittee) ensureData() {
@@ -91,6 +90,16 @@ func (s *SyncCommittee) GetCommittee() []common.Bytes48 {
 		copy(committee[i][:], s.data[i*48:])
 	}
 	return committee
+}
+
+// PublicKeyAt returns the committee public key at position i without copying the committee.
+// Like indexing GetCommittee(), it panics if i is out of range.
+func (s *SyncCommittee) PublicKeyAt(i int) common.Bytes48 {
+	s.ensureData()
+	if i < 0 || i >= s.CommitteeSize() {
+		panic("solid: sync committee index out of range")
+	}
+	return common.Bytes48(s.data[i*48:])
 }
 
 func (s *SyncCommittee) AggregatePublicKey() (out common.Bytes48) {

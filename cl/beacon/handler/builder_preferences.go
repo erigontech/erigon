@@ -17,18 +17,19 @@
 package handler
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
@@ -40,9 +41,9 @@ const (
 )
 
 func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter, r *http.Request) {
-	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
-	if err != nil || version != clparams.GloasVersion {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	version, err := gloasOrLaterVersionHeader(r)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	if a.builderClient == nil {
@@ -61,9 +62,10 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return
 	}
+	reader := limitedRequestBody(w, r, maxBuilderPreferencesRequestSize)
 	switch contentType {
 	case "application/json":
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		decoder := json.NewDecoder(reader)
 		token, err := decoder.Token()
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -89,6 +91,10 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return
 			}
+			if bytes.Equal(bytes.TrimSpace(rawEntry), []byte("null")) {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, nullElementError(i)).WriteTo(w)
+				return
+			}
 			entry := new(cltypes.BuilderPreferencesEntry)
 			if err := json.Unmarshal(rawEntry, entry); err != nil {
 				failures = append(failures, poolingFailure{Index: i, Message: builderFailureMessage(err)})
@@ -105,12 +111,12 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			return
 		}
 	case "application/octet-stream":
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		body, err := io.ReadAll(reader)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if err := entries.DecodeSSZStrictStructural(body, int(clparams.GloasVersion)); err != nil {
+		if err := entries.DecodeSSZStrictStructural(body, int(version)); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -158,7 +164,7 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 	for failure := range results {
 		failures = append(failures, failure)
 	}
-	sort.Slice(failures, func(i, j int) bool { return failures[i].Index < failures[j].Index })
+	slices.SortFunc(failures, func(a, b poolingFailure) int { return cmp.Compare(a.Index, b.Index) })
 	if len(failures) != 0 {
 		a.writePoolingFailures(w, failures)
 		return

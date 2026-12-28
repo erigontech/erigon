@@ -28,15 +28,14 @@ import (
 	"runtime"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/mdbx-go/mdbx"
 	stack2 "github.com/go-stack/stack"
-	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -50,6 +49,14 @@ import (
 )
 
 var dbRoTxOverloaded = metrics.GetOrCreateCounter(`db_rotx_overloaded_total`)
+
+// A deferred sync that keeps failing means no new steady commit-point, so a crash rolls back
+// further than the deadline promises - worth alerting on, not just logging.
+var dbDeferredSyncFailed = metrics.GetOrCreateCounter(`db_deferred_flush_failed_total`)
+
+// mdbxBusy is MDBX_BUSY: another thread holds the write lock. mdbx does not map it onto
+// syscall.EBUSY, so errors.Is against the syscall never matches.
+const mdbxBusy = mdbx.Errno(-30778)
 
 func init() {
 	mdbx.MapFullErrorMessage += " You can try remove the database files (e.g., by running rm -rf /path/to/db)"
@@ -66,33 +73,51 @@ func WithChaindataTables(defaultBuckets kv.TableCfg) kv.TableCfg {
 type MdbxOpts struct {
 	// must be in the range from 12.5% (almost empty) to 50% (half empty)
 	// which corresponds to the range from 8192 and to 32768 in units respectively
-	log             log.Logger
-	bucketsCfg      TableCfgFunc
-	path            string
-	syncPeriod      time.Duration      // to be used only in combination with SafeNoSync flag. The dirty data will automatically be flushed to disk periodically in the background.
-	syncBytes       *datasize.ByteSize // to be used only in combination with SafeNoSync flag. The dirty data will be flushed to disk when this threshold is reached.
-	mapSize         datasize.ByteSize
-	growthStep      datasize.ByteSize
-	shrinkThreshold int
-	flags           uint
-	pageSize        datasize.ByteSize
-	dirtySpace      uint64 // if exceed this space, modified pages will `spill` to disk
-	mergeThreshold  uint64
-	verbosity       kv.DBVerbosityLvl
-	label           kv.Label // marker to distinct db instances - one process may open many databases. for example to collect metrics of only 1 database
+	log                       log.Logger
+	bucketsCfg                TableCfgFunc
+	path                      string
+	pollerSyncPeriod          time.Duration      // to be used only in combination with SafeNoSync flag. The dirty data will automatically be synced to disk periodically in the background.
+	syncInCommitIfUnsyncedFor time.Duration      // SafeNoSync only
+	syncBytes                 *datasize.ByteSize // to be used only in combination with SafeNoSync flag. The dirty data will be synced to disk when this threshold is reached.
+	mapSize                   datasize.ByteSize
+	growthStep                datasize.ByteSize
+	shrinkThreshold           int
+	flags                     uint
+	pageSize                  datasize.ByteSize
+	dirtySpace                uint64 // if exceed this space, modified pages will `spill` to disk
+	mergeThreshold            uint64
+	verbosity                 kv.DBVerbosityLvl
+	label                     kv.Label // marker to distinct db instances - one process may open many databases. for example to collect metrics of only 1 database
 
 	inMem, autoRemove bool
 
 	// roTxsLimiter - without this limiter - it's possible to reach 10K threads (if 10K rotx will wait for IO) - and golang will crush https://groups.google.com/g/golang-dev/c/igMoDruWNwo
 	// most of db must set explicit `roTxsLimiter <= 9K`.
 	// There is way to increase the 10,000 thread limit: https://golang.org/pkg/runtime/debug/#SetMaxThreads
-	roTxsLimiter *semaphore.Weighted
+	roTxsLimiter *concurrent.Semaphore
 
 	metrics bool
 }
 
-const DefaultMapSize = 2 * datasize.TB
-const DefaultGrowthStep = 1 * datasize.GB
+const (
+	DefaultMapSize    = 2 * datasize.TB
+	DefaultGrowthStep = 1 * datasize.GB
+
+	DefaultSyncInCommitIfUnsyncedFor = 30 * time.Second
+	maxSyncInCommitIfUnsyncedFor     = 18 * time.Hour // mdbx keeps the period in 16 bits of seconds: 65535 s, above that it wraps
+)
+
+// SafeNoSync. Poller: calls env.Sync every PollerSyncPeriod.
+// Commit: syncs inside itself, like Durable, only if unsynced data is above SyncInCommitIfAboveUnsyncedBytes
+// or the last sync is older than SyncInCommitIfUnsyncedFor.
+var (
+	SyncInCommitIfAboveUnsyncedBytes = dbg.EnvDataSize("MDBX_SYNC_BYTES", 1*datasize.GB)
+	DefaultPollerSyncPeriod          = dbg.EnvDuration("MDBX_SYNC_PERIOD", time.Second)
+
+	// DefaultSafeNoSync gives every database the deferred sync. Set it before any database
+	// opens - the erigon binary does so from --db.safe.nosync.
+	DefaultSafeNoSync = !dbg.EnvBool("MDBX_DURABLE", false)
+)
 
 func New(label kv.Label, log log.Logger) MdbxOpts {
 	opts := MdbxOpts{
@@ -108,13 +133,16 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 		label:           label,
 		metrics:         label == dbcfg.ChainDB,
 	}
+	if DefaultSafeNoSync {
+		opts = opts.SafeNoSync()
+	}
 	if label == dbcfg.ChainDB {
 		if dbg.EnvBool("CHAINDATA_READAHEAD", true) {
 			// enable readahead for chaindata by default. Erigon3 require fast updates and prune. Also it's chaindata is small (dosen GB)
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
 		}
 		if dbg.MdbxNoSync {
-			opts = opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.SafeNoSync })
+			opts = opts.SafeNoSync()
 		}
 		if dbg.MdbxNoSyncUnsafe {
 			opts = opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.UtterlyNoSync | mdbx.NoMetaSync })
@@ -128,12 +156,65 @@ func (opts MdbxOpts) GetLabel() kv.Label             { return opts.label }
 func (opts MdbxOpts) GetPageSize() datasize.ByteSize { return opts.pageSize }
 
 // Setters
-func (opts MdbxOpts) DirtySpace(s uint64) MdbxOpts                { opts.dirtySpace = s; return opts }
-func (opts MdbxOpts) RoTxsLimiter(l *semaphore.Weighted) MdbxOpts { opts.roTxsLimiter = l; return opts }
-func (opts MdbxOpts) PageSize(v datasize.ByteSize) MdbxOpts       { opts.pageSize = v; return opts }
-func (opts MdbxOpts) GrowthStep(v datasize.ByteSize) MdbxOpts     { opts.growthStep = v; return opts }
-func (opts MdbxOpts) Path(path string) MdbxOpts                   { opts.path = path; return opts }
-func (opts MdbxOpts) SyncPeriod(period time.Duration) MdbxOpts    { opts.syncPeriod = period; return opts }
+func (opts MdbxOpts) DirtySpace(s uint64) MdbxOpts { opts.dirtySpace = s; return opts }
+
+func (opts MdbxOpts) RoTxsLimiter(l *concurrent.Semaphore) MdbxOpts {
+	opts.roTxsLimiter = l
+	return opts
+}
+func (opts MdbxOpts) PageSize(v datasize.ByteSize) MdbxOpts   { opts.pageSize = v; return opts }
+func (opts MdbxOpts) GrowthStep(v datasize.ByteSize) MdbxOpts { opts.growthStep = v; return opts }
+func (opts MdbxOpts) Path(path string) MdbxOpts               { opts.path = path; return opts }
+func (opts MdbxOpts) PollerSyncPeriod(period time.Duration) MdbxOpts {
+	opts.pollerSyncPeriod = period
+	return opts
+}
+
+func (opts MdbxOpts) SyncInCommitIfUnsyncedFor(d time.Duration) MdbxOpts {
+	opts.syncInCommitIfUnsyncedFor = d
+	return opts
+}
+
+// SafeNoSync defers the sync to the poller. Mdbx keeps the last synced commit-point, so a crash
+// rolls back to it and never corrupts the file. It is the default; Durable opts out.
+func (opts MdbxOpts) SafeNoSync() MdbxOpts {
+	return opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.SafeNoSync })
+}
+
+// Durable syncs on every commit, undoing SafeNoSync.
+func (opts MdbxOpts) Durable() MdbxOpts {
+	return opts.Flags(func(f uint) uint {
+		return f&^(mdbx.UtterlyNoSync|mdbx.SafeNoSync|mdbx.NoMetaSync) | mdbx.Durable
+	})
+}
+
+// resolveSync settles the sync mode once every option is in, so no setter order can leave a
+// database asking mdbx for something it rejects: read-only refuses the thresholds outright,
+// accede must not take the write lock at open, and utterly-nosync wants no sync at all.
+func (opts MdbxOpts) resolveSync() MdbxOpts {
+	if opts.utterlyNoSync() { // asked for no sync at all, and the bit set includes SafeNoSync
+		opts.syncBytes, opts.pollerSyncPeriod = nil, 0
+		return opts
+	}
+	if opts.HasFlag(mdbx.Readonly) || opts.HasFlag(mdbx.Accede) {
+		opts.syncBytes, opts.pollerSyncPeriod = nil, 0
+		return opts.Flags(func(f uint) uint { return f &^ mdbx.SafeNoSync })
+	}
+	if !opts.HasFlag(mdbx.SafeNoSync) {
+		return opts
+	}
+	if opts.syncBytes == nil {
+		opts = opts.SyncBytes(SyncInCommitIfAboveUnsyncedBytes)
+	}
+	if opts.pollerSyncPeriod == 0 {
+		opts = opts.PollerSyncPeriod(DefaultPollerSyncPeriod)
+	}
+	if opts.syncInCommitIfUnsyncedFor == 0 {
+		opts = opts.SyncInCommitIfUnsyncedFor(DefaultSyncInCommitIfUnsyncedFor)
+	}
+	return opts
+}
+
 func (opts MdbxOpts) SyncBytes(threshold datasize.ByteSize) MdbxOpts {
 	opts.syncBytes = &threshold
 	return opts
@@ -145,7 +226,13 @@ func (opts MdbxOpts) WithTableCfg(f TableCfgFunc) MdbxOpts     { opts.bucketsCfg
 func (opts MdbxOpts) WithMetrics() MdbxOpts                    { opts.metrics = true; return opts }
 
 // Flags
-func (opts MdbxOpts) HasFlag(flag uint) bool           { return opts.flags&flag != 0 }
+func (opts MdbxOpts) HasFlag(flag uint) bool { return opts.flags&flag != 0 }
+
+// utterlyNoSync reports the mode that wipes previous steady commits. HasFlag cannot answer it:
+// MDBX_UTTERLY_NOSYNC contains MDBX_SAFE_NOSYNC, so only the extra bit tells them apart.
+func (opts MdbxOpts) utterlyNoSync() bool {
+	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
+}
 func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts { opts.flags = f(opts.flags); return opts }
 func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts     { opts.flags |= flags; return opts }
 func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts  { opts.flags &^= flags; return opts }
@@ -163,7 +250,7 @@ func (opts MdbxOpts) AutoRemove(v bool) MdbxOpts { opts.autoRemove = v; return o
 
 func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	if tmpDir != "" {
-		if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 			panic(err)
 		}
 	}
@@ -186,6 +273,7 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 var ErrDBDoesNotExists = errors.New("can't create database - because opening in `Accede` mode. probably another (main) process can create it")
 
 func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
+	opts = opts.resolveSync()
 	if dbg.DirtySpace() > 0 {
 		opts = opts.DirtySpace(dbg.DirtySpace()) //nolint
 	}
@@ -214,7 +302,6 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 				return nil, ctx.Err()
 			}
 		}
-
 	}
 
 	env, err := mdbx.NewEnv(mdbx.Default)
@@ -238,7 +325,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 	if err := env.SetOption(mdbx.OptMaxReaders, kv.ReadersLimit); err != nil {
 		return nil, err
 	}
-	if err := env.SetOption(mdbx.OptRpAugmentLimit, 1_000_000_000); err != nil { //default: 262144
+	if err := env.SetOption(mdbx.OptRpAugmentLimit, 1_000_000_000); err != nil { // default: 262144
 		return nil, err
 	}
 
@@ -251,10 +338,10 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, int(opts.pageSize)); err != nil {
 			return nil, err
 		}
-		if err = os.MkdirAll(opts.path, 0744); err != nil {
+		if err = os.MkdirAll(opts.path, 0o744); err != nil {
 			return nil, fmt.Errorf("could not create dir: %s, %w", opts.path, err)
 		}
-	} else if exists {
+	} else if exists && !opts.HasFlag(mdbx.Accede) {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, -1); err != nil {
 			return nil, err
 		}
@@ -310,7 +397,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 				dirtySpace = dirtySpaceMaxDefault
 			}
 		}
-		//can't use real pagesize here - it will be known only after env.Open()
+		// can't use real pagesize here - it will be known only after env.Open()
 		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/requestedPageSize.Bytes()); err != nil {
 			return nil, err
 		}
@@ -322,7 +409,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		}
 	}
 
-	err = env.Open(opts.path, opts.flags, 0664)
+	err = env.Open(opts.path, opts.flags, 0o664)
 	if err != nil {
 		return nil, fmt.Errorf("%w, label: %s, trace: %s", err, opts.label, stack2.Trace().String())
 	}
@@ -355,8 +442,8 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		return nil, err
 	}
 
-	if opts.HasFlag(mdbx.SafeNoSync) && opts.syncPeriod != 0 {
-		if err := env.SetSyncPeriod(opts.syncPeriod); err != nil {
+	if opts.HasFlag(mdbx.SafeNoSync) && opts.pollerSyncPeriod != 0 {
+		if err := env.SetSyncPeriod(min(opts.syncInCommitIfUnsyncedFor, maxSyncInCommitIfUnsyncedFor)); err != nil {
 			return nil, err
 		}
 	}
@@ -372,10 +459,8 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		// RoTx doesn't create thread, but if user's goroutine facing PageFault in RoTx - such goroutine gets out of CPU-bounded-threads-pool (to unlimited-IO-bounded-threads-pool).
 		// So, 9K goroutines can produce 0 new threads (if no PageFaults) - or 9K io-threads (if read only cold data).
 		targetSemCount := int64(9_000)
-		opts.roTxsLimiter = semaphore.NewWeighted(targetSemCount) // 1 less than max to allow unlocking to happen
+		opts.roTxsLimiter = concurrent.NewSemaphore(targetSemCount)
 	}
-
-	txsCountMutex := &sync.Mutex{}
 
 	db := &MdbxKV{
 		opts:         opts,
@@ -384,17 +469,30 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		buckets:      kv.TableCfg{},
 		txSize:       dirtyPagesLimit * opts.pageSize.Bytes(),
 		roTxsLimiter: opts.roTxsLimiter,
-
-		txsCountMutex:         txsCountMutex,
-		txsAllDoneOnCloseCond: sync.NewCond(txsCountMutex),
+		roTxPool:     concurrent.NewNonDroppingPool[*mdbx.Txn](roTxPoolSize),
 
 		liveTxs: make(map[*MdbxTx]liveTxInfo),
+
+		syncerStop: make(chan struct{}),
 
 		leakDetector: dbg.NewLeakDetector("db."+string(opts.label), dbg.SlowTx()),
 
 		MaxBatchSize:  DefaultMaxBatchSize,
 		MaxBatchDelay: DefaultMaxBatchDelay,
 	}
+
+	if opts.pollerSyncPeriod > 0 && opts.HasFlag(mdbx.SafeNoSync) && !opts.utterlyNoSync() {
+		db.syncerDone = make(chan struct{})
+		go db.syncPoller(opts.pollerSyncPeriod)
+	}
+
+	// Open can fail after a read txn has been pooled; Close aborts those. The outer env.Close
+	// defer then no-ops, because mdbx Env.Close is idempotent.
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
 
 	customBuckets := opts.bucketsCfg(kv.TablesCfgByLabel(opts.label))
 	// copy map to avoid changing global variable
@@ -437,7 +535,6 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		} else if staleReaders > 0 {
 			db.log.Info("cleared reader slots from dead processes", "amount", staleReaders)
 		}
-
 	}
 	db.path = opts.path
 	if dbg.MdbxLockInRam && opts.label == dbcfg.ChainDB {
@@ -457,24 +554,32 @@ func (opts MdbxOpts) MustOpen() kv.RwDB {
 	return db
 }
 
+// roTxPoolSize bounds the pooled read txns; ERIGON_MDBX_RO_TX_POOL=0 disables pooling.
+// Growing it is not free: a pooled txn holds its reader slot, and libmdbx never shrinks
+// the reader-table length, so every later slot scan and oldest-reader walk stays longer.
+var roTxPoolSize = max(0, dbg.EnvInt("MDBX_RO_TX_POOL", 256))
+
 type MdbxKV struct {
 	log          log.Logger
 	env          *mdbx.Env
 	buckets      kv.TableCfg
-	roTxsLimiter *semaphore.Weighted // does limit amount of concurrent Ro transactions - in most casess runtime.NumCPU() is good value for this channel capacity - this channel can be shared with other components (like Decompressor)
-	opts         MdbxOpts
-	txSize       uint64
-	closed       atomic.Bool
-	path         string
+	roTxsLimiter *concurrent.Semaphore // limits concurrent read txns
+	// roTxPool holds reset read txns: Renew reuses their bound reader slot, BeginTxn locks the reader table to bind one.
+	roTxPool *concurrent.NonDroppingPool[*mdbx.Txn]
+	opts     MdbxOpts
+	txSize   uint64
+	path     string
 
-	txsCount              uint
-	txsCountMutex         *sync.Mutex
-	txsAllDoneOnCloseCond *sync.Cond
+	syncerStop chan struct{}
+	syncerDone chan struct{} // nil when no background sync runs; closed when it has returned
+
+	txs concurrent.ClosingWaitGroup // every open tx; Close waits for them before closing the env
 
 	// liveTxs tracks all currently-open chaindata txs so we can dump the
 	// stacks of concurrent txs when a commit observes openTxs > 1 — answering
 	// "who held a tx alive while I was committing?" for diagnostic purposes.
-	// Keyed by the *MdbxTx pointer. Protected by txsCountMutex.
+	// Keyed by the *MdbxTx pointer. Protected by liveTxsMu.
+	liveTxsMu     sync.Mutex
 	liveTxs       map[*MdbxTx]liveTxInfo
 	liveTxCounter uint64
 
@@ -554,17 +659,6 @@ type liveTxInfo struct {
 	stack    string
 }
 
-func (db *MdbxKV) trackTxBegin() bool {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	isOpen := !db.closed.Load()
-	if isOpen {
-		db.txsCount++
-	}
-	return isOpen
-}
-
 // registerLiveTx records an open chaindata tx with its stack so concurrent-tx
 // dumps at commit time can identify it. No-op unless MDBX_TRACE_TX=true and
 // the DB is ChainDB (avoids per-alloc overhead on every ancillary DB tx).
@@ -579,7 +673,7 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 	stack := dbg.Stack()
 	openedAt := time.Now()
 
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	db.liveTxCounter++
 	id := db.liveTxCounter
 	db.liveTxs[tx] = liveTxInfo{
@@ -588,8 +682,8 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 		openedAt: openedAt,
 		stack:    stack,
 	}
-	count := db.txsCount
-	db.txsCountMutex.Unlock()
+	count := len(db.liveTxs)
+	db.liveTxsMu.Unlock()
 
 	db.log.Trace("MDBX_TX_OPEN", "id", id, "kind", kind, "count", count, "stack", stack)
 }
@@ -600,13 +694,13 @@ func (db *MdbxKV) unregisterLiveTx(tx *MdbxTx, event string) {
 	if !mdbxTraceTx || db.opts.label != dbcfg.ChainDB {
 		return
 	}
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	info, ok := db.liveTxs[tx]
 	if ok {
 		delete(db.liveTxs, tx)
 	}
-	count := db.txsCount
-	db.txsCountMutex.Unlock()
+	count := len(db.liveTxs)
+	db.liveTxsMu.Unlock()
 
 	if !ok {
 		return
@@ -621,7 +715,7 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 	if !mdbxTraceTx || db.opts.label != dbcfg.ChainDB {
 		return
 	}
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	snapshot := make([]liveTxInfo, 0, len(db.liveTxs))
 	committerID := uint64(0)
 	if info, ok := db.liveTxs[committer]; ok {
@@ -633,7 +727,7 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 		}
 		snapshot = append(snapshot, info)
 	}
-	db.txsCountMutex.Unlock()
+	db.liveTxsMu.Unlock()
 
 	now := time.Now()
 	for _, info := range snapshot {
@@ -641,44 +735,45 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 	}
 }
 
-func (db *MdbxKV) hasTxsAllDoneAndClosed() bool {
-	return (db.txsCount == 0) && db.closed.Load()
-}
-
-func (db *MdbxKV) trackTxEnd() {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	if db.txsCount > 0 {
-		db.txsCount--
-	} else {
-		panic("MdbxKV: unmatched trackTxEnd")
-	}
-
-	if db.hasTxsAllDoneAndClosed() {
-		db.txsAllDoneOnCloseCond.Signal()
-	}
-}
-
-func (db *MdbxKV) waitTxsAllDoneOnClose() {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	for !db.hasTxsAllDoneAndClosed() {
-		db.txsAllDoneOnCloseCond.Wait()
+func (db *MdbxKV) syncPoller(interval time.Duration) {
+	defer close(db.syncerDone)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-db.syncerStop:
+			return
+		case <-t.C:
+			if err := db.env.Sync(true, true); err != nil && !mdbx.IsErrno(err, mdbxBusy) {
+				dbDeferredSyncFailed.Inc()
+				db.log.Error("[db] deferred sync failed, unsynced data is growing", "label", db.opts.label, "err", err)
+			}
+		}
 	}
 }
 
 // Close closes db
 // All transactions must be closed before closing the database.
 func (db *MdbxKV) Close() {
-	if ok := db.closed.CompareAndSwap(false, true); !ok {
+	if !db.txs.BeginClose() {
 		return
 	}
-	db.waitTxsAllDoneOnClose()
+	db.txs.Wait()
+	// Only now is there nothing left to sync: stop the background sync, then take the one
+	// it may have skipped while a writer held the lock.
+	if db.syncerDone != nil {
+		close(db.syncerStop)
+		<-db.syncerDone
+		if err := db.env.Sync(true, false); err != nil {
+			db.log.Warn("[db] final sync", "label", db.opts.label, "err", err)
+		}
+	}
+	db.drainRoTxPool()
 
-	db.env.Close()
-	db.env = nil
+	if db.env != nil {
+		db.env.Close()
+		db.env = nil
+	}
 
 	if db.opts.autoRemove {
 		if err := dir.RemoveAll(db.opts.path); err != nil {
@@ -696,18 +791,18 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		// otherwise carry on
 	}
 
-	if !db.trackTxBegin() {
+	if !db.txs.TryAdd() {
 		return nil, errors.New("db closed")
 	}
 
-	if kv.IsNonBlockingAcquire(ctx) {
-		if !db.roTxsLimiter.TryAcquire(1) {
-			db.trackTxEnd()
+	if kv.IsNonBlockingAcquire(ctx) || kv.IsRequestAcquire(ctx) {
+		if !db.roTxsLimiter.TryAcquire() {
+			db.txs.Done()
 			dbRoTxOverloaded.Inc()
 			return nil, kv.ErrReadTxLimitExceeded
 		}
-	} else if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
-		db.trackTxEnd()
+	} else if semErr := db.roTxsLimiter.Acquire(ctx); semErr != nil {
+		db.txs.Done()
 		return nil, fmt.Errorf("mdbx.MdbxKV.BeginRo: roTxsLimiter error %w", semErr)
 	}
 
@@ -715,12 +810,12 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		if txn == nil {
 			// on error, or if there is whatever reason that we don't return a tx,
 			// we need to free up the limiter slot, otherwise it could lead to deadlocks
-			db.roTxsLimiter.Release(1)
-			db.trackTxEnd()
+			db.roTxsLimiter.Release()
+			db.txs.Done()
 		}
 	}()
 
-	tx, err := db.env.BeginTxn(nil, mdbx.Readonly)
+	tx, err := db.beginRoTxn()
 	if err != nil {
 		return nil, fmt.Errorf("%w, label: %s, trace: %s", err, db.opts.label, stack2.Trace().String())
 	}
@@ -736,9 +831,33 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 	return mt, nil
 }
 
+func (db *MdbxKV) beginRoTxn() (*mdbx.Txn, error) {
+	if tx, ok := db.roTxPool.Get(); ok {
+		if err := tx.Renew(); err == nil {
+			return tx, nil
+		}
+		tx.Abort()
+	}
+	return db.env.BeginTxn(nil, mdbx.Readonly)
+}
+
+func (db *MdbxKV) drainRoTxPool() {
+	for tx, ok := db.roTxPool.Get(); ok; tx, ok = db.roTxPool.Get() {
+		tx.Abort()
+	}
+}
+
+func (db *MdbxKV) releaseRoTxn(tx *mdbx.Txn) {
+	if roTxPoolSize > 0 && tx.Reset() == nil && db.roTxPool.Put(tx) {
+		return
+	}
+	tx.Abort()
+}
+
 func (db *MdbxKV) BeginRw(ctx context.Context) (kv.RwTx, error) {
 	return db.beginRw(ctx, 0)
 }
+
 func (db *MdbxKV) BeginRwNosync(ctx context.Context) (kv.RwTx, error) {
 	return db.beginRw(ctx, mdbx.TxNoSync)
 }
@@ -756,7 +875,7 @@ func (db *MdbxKV) beginRw(ctx context.Context, flags uint) (txn kv.RwTx, err err
 	default:
 	}
 
-	if !db.trackTxBegin() {
+	if !db.txs.TryAdd() {
 		return nil, errors.New("db closed")
 	}
 
@@ -764,7 +883,7 @@ func (db *MdbxKV) beginRw(ctx context.Context, flags uint) (txn kv.RwTx, err err
 	tx, err := db.env.BeginTxn(nil, flags)
 	if err != nil {
 		runtime.UnlockOSThread() // unlock only in case of error. normal flow is "defer .Rollback()"
-		db.trackTxEnd()
+		db.txs.Done()
 		return nil, fmt.Errorf("%w, lable: %s, trace: %s", err, db.opts.label, stack2.Trace().String())
 	}
 
@@ -823,24 +942,20 @@ func (tx *MdbxTx) Count(bucket string) (uint64, error) {
 	return st.Entries, nil
 }
 
-func (tx *MdbxTx) CollectMetrics() {
-	if !tx.db.opts.metrics {
-		return
-	}
-
-	info, err := tx.db.env.Info(tx.tx)
+func (db *MdbxKV) collectEnvMetrics() {
+	info, err := db.env.Info(nil)
 	if err != nil {
 		return
 	}
 	if info.SinceReaderCheck.Hours() > 1 {
-		if staleReaders, err := tx.db.env.ReaderCheck(); err != nil {
-			tx.db.log.Error("failed ReaderCheck", "err", err)
+		if staleReaders, err := db.env.ReaderCheck(); err != nil {
+			db.log.Error("failed ReaderCheck", "err", err)
 		} else if staleReaders > 0 {
-			tx.db.log.Info("cleared reader slots from dead processes", "amount", staleReaders)
+			db.log.Info("cleared reader slots from dead processes", "amount", staleReaders)
 		}
 	}
 
-	var dbLabel = string(tx.db.opts.label)
+	dbLabel := string(db.opts.label)
 	kv.MDBXGauges.DbSize.WithLabelValues(dbLabel).SetUint64(info.Geo.Current)
 	kv.MDBXGauges.DbPgopsNewly.WithLabelValues(dbLabel).SetUint64(info.PageOps.Newly)
 	kv.MDBXGauges.DbPgopsCow.WithLabelValues(dbLabel).SetUint64(info.PageOps.Cow)
@@ -851,8 +966,15 @@ func (tx *MdbxTx) CollectMetrics() {
 	kv.MDBXGauges.DbPgopsUnspill.WithLabelValues(dbLabel).SetUint64(info.PageOps.Unspill)
 	kv.MDBXGauges.DbPgopsWops.WithLabelValues(dbLabel).SetUint64(info.PageOps.Wops)
 	kv.MDBXGauges.UnsyncedBytes.WithLabelValues(dbLabel).SetUint64(uint64(info.UnsyncedBytes))
+}
 
-	txInfo, err := tx.tx.Info(true)
+func (tx *MdbxTx) CollectMetrics() {
+	if !tx.db.opts.metrics || tx.readOnly {
+		return
+	}
+
+	dbLabel := string(tx.db.opts.label)
+	txInfo, err := tx.tx.Info(false)
 	if err != nil {
 		return
 	}
@@ -989,111 +1111,6 @@ func (tx *MdbxTx) Apply(_ context.Context, f func(tx kv.Tx) error) (err error) {
 	return f(tx)
 }
 
-func (tx *MdbxTx) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) (err error) {
-	return f(tx)
-}
-
-type TxApplySource interface {
-	ApplyChan() TxApplyChan
-}
-
-type TxApplyChan chan apply
-
-type apply interface {
-	Apply()
-}
-
-type applyTx struct {
-	err chan error
-	tx  kv.Tx
-	f   func(kv.Tx) error
-}
-
-func (a *applyTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type applyRwTx struct {
-	err chan error
-	tx  kv.RwTx
-	f   func(kv.RwTx) error
-}
-
-func (a *applyRwTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type asyncTx struct {
-	kv.Tx
-	requests chan apply
-}
-
-func NewAsyncTx(tx kv.Tx, queueSize int) *asyncTx {
-	return &asyncTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.Tx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncTx) ApplyChan() TxApplyChan {
-	return a.requests
-}
-
-type asyncRwTx struct {
-	kv.RwTx
-	requests chan apply
-}
-
-func NewAsyncRwTx(tx kv.RwTx, queueSize int) *asyncRwTx {
-	return &asyncRwTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncRwTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyRw(ctx context.Context, f func(kv.RwTx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyRwTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyChan() TxApplyChan {
-	return a.requests
-}
-
 func (db *MdbxKV) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) (err error) {
 	tx, err := db.BeginRwNosync(ctx)
 	if err != nil {
@@ -1149,7 +1166,7 @@ func (tx *MdbxTx) CreateTable(name string) error {
 
 	// if bucket doesn't exists - create it
 
-	var flags = tx.db.buckets[name].Flags
+	flags := tx.db.buckets[name].Flags
 	var nativeFlags uint
 	if !(tx.db.ReadOnly() || tx.db.Accede()) {
 		nativeFlags |= mdbx.Create
@@ -1164,7 +1181,6 @@ func (tx *MdbxTx) CreateTable(name string) error {
 	}
 
 	dbi, err = tx.tx.OpenDBISimple(name, nativeFlags)
-
 	if err != nil {
 		return fmt.Errorf("db-table doesn't exists: %s, label: %s, %w. Tip: try run `integration run_migrations` to create non-existing tables", name, tx.db.opts.label, err)
 	}
@@ -1199,17 +1215,37 @@ func (tx *MdbxTx) dropEvenIfBucketIsNotDeprecated(name string) error {
 }
 
 func (tx *MdbxTx) ClearTable(bucket string) error {
-	dbi := tx.db.buckets[bucket].DBI
+	cfg, ok := tx.db.buckets[bucket]
+	if !ok {
+		return fmt.Errorf("table %s not found", bucket)
+	}
+	dbi := cfg.DBI
 	if dbi == NonExistingDBI {
 		return nil
 	}
 	return tx.tx.Drop(mdbx.DBI(dbi), false)
 }
 
+// RecreateTable removes all rows and flags of the table. After a rollback the DB must be re-opened.
+func (tx *MdbxTx) RecreateTable(name string) error {
+	if err := tx.ClearTable(name); err != nil {
+		return err
+	}
+	dbi, err := tx.tx.OpenDBISimple(name, mdbx.Create) // mdbx changes the flags of an empty table
+	if err != nil {
+		return fmt.Errorf("recreate table: %s, %w", name, err)
+	}
+	cfg := tx.db.buckets[name]
+	cfg.DBI, cfg.Flags = kv.DBI(dbi), 0
+	tx.db.buckets[name] = cfg
+	return nil
+}
+
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
-// through the last key. Returns the number of keys removed.
-func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
+// through the last key. A non-zero limit deletes at most that many keys, the first
+// ones of the range, with all their values. Returns the number of key-value pairs removed.
+func (tx *MdbxTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	beginC, err := tx.RwCursor(table)
 	if err != nil {
 		return 0, err
@@ -1221,6 +1257,16 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 	}
 	if bk == nil {
 		return 0, nil
+	}
+
+	if limit > 0 {
+		k, err := tx.keyAfter(table, bk, limit)
+		if err != nil {
+			return 0, err
+		}
+		if k != nil && (to == nil || bytes.Compare(k, to) < 0) {
+			to = k
+		}
 	}
 
 	begin := rawCursor(beginC)
@@ -1246,6 +1292,30 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 	return begin.DeleteRange(end, endIncluding)
 }
 
+// keyAfter returns the key n keys after k, nil if the table ends before it.
+func (tx *MdbxTx) keyAfter(table string, k []byte, n int) ([]byte, error) {
+	st, err := tx.BucketStat(table)
+	if err != nil {
+		return nil, err
+	}
+	c, err := tx.Cursor(table)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if _, _, err := c.Seek(k); err != nil {
+		return nil, err
+	}
+	if err := rawCursor(c).Scroll(n, st.Depth-1); err != nil {
+		if mdbx.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	k, _, err = c.Current()
+	return k, err
+}
+
 func (tx *MdbxTx) DropTable(bucket string) error {
 	if cfg, ok := tx.db.buckets[bucket]; !(ok && cfg.IsDeprecated) {
 		return fmt.Errorf("%w, bucket: %s", kv.ErrAttemptToDeleteNonDeprecatedBucket, bucket)
@@ -1268,9 +1338,9 @@ func (tx *MdbxTx) Commit() error {
 	defer func() {
 		tx.db.unregisterLiveTx(tx, "COMMIT")
 		tx.tx = nil
-		tx.db.trackTxEnd()
+		tx.db.txs.Done()
 		if tx.readOnly {
-			tx.db.roTxsLimiter.Release(1)
+			tx.db.roTxsLimiter.Release()
 		} else {
 			runtime.UnlockOSThread()
 		}
@@ -1291,14 +1361,21 @@ func (tx *MdbxTx) Commit() error {
 		if err != nil {
 			tx.db.opts.log.Error("failed to record mdbx summaries", "err", err)
 		}
+		if !tx.readOnly {
+			// mdbx_env_info always scans the reader table, so it runs after the write lock is released.
+			tx.db.collectEnvMetrics()
+		}
 	}
 	// Per-commit diagnostic log. Pairs with the MDBX_TX_OPEN/COMMIT/ROLLBACK
 	// tracer and the CONCURRENT_TX dumper — only useful when actively
 	// investigating GC / openTxs behavior. Gated behind the same env var so
 	// production runs don't get a log line per chaindata commit.
 	if mdbxTraceTx && tx.db.opts.label == dbcfg.ChainDB {
-		openTxs := tx.db.txsCount
-		tx.db.opts.log.Info("[mdbx] commit",
+		tx.db.liveTxsMu.Lock()
+		openTxs := len(tx.db.liveTxs)
+		tx.db.liveTxsMu.Unlock()
+		tx.db.opts.log.Info(
+			"[mdbx] commit",
 			"whole", latency.Whole,
 			"gc", latency.GCWallClock,
 			"write", latency.Write,
@@ -1332,12 +1409,19 @@ func (tx *MdbxTx) Rollback() {
 		return
 	}
 	tx.closeCursors()
-	tx.tx.Abort()
-	tx.db.unregisterLiveTx(tx, "ROLLBACK")
+	t := tx.tx
 	tx.tx = nil
-	tx.db.trackTxEnd()
+	// The pool send stays ahead of txs.Done: Close waits on that count before closing
+	// the env, and mdbx Reset has no close guard of its own.
 	if tx.readOnly {
-		tx.db.roTxsLimiter.Release(1)
+		tx.db.releaseRoTxn(t)
+	} else {
+		t.Abort()
+	}
+	tx.db.unregisterLiveTx(tx, "ROLLBACK")
+	tx.db.txs.Done()
+	if tx.readOnly {
+		tx.db.roTxsLimiter.Release()
 	} else {
 		runtime.UnlockOSThread()
 	}
@@ -1345,7 +1429,7 @@ func (tx *MdbxTx) Rollback() {
 }
 
 func (tx *MdbxTx) SpaceDirty() (uint64, uint64, error) {
-	txInfo, err := tx.tx.Info(true)
+	txInfo, err := tx.tx.Info(tx.readOnly)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1421,6 +1505,7 @@ func (tx *MdbxTx) Append(bucket string, k, v []byte) error {
 	}
 	return c.Append(k, v)
 }
+
 func (tx *MdbxTx) AppendDup(bucket string, k, v []byte) error {
 	c, err := tx.statelessCursor(bucket)
 	if err != nil {
@@ -1465,11 +1550,7 @@ func (tx *MdbxTx) ResetSequence(bucket string, newValue uint64) error {
 }
 
 func (tx *MdbxTx) ReadSequence(bucket string) (uint64, error) {
-	c, err := tx.statelessCursor(kv.Sequence)
-	if err != nil {
-		return 0, err
-	}
-	_, v, err := c.SeekExact([]byte(bucket))
+	v, err := tx.GetOne(kv.Sequence, []byte(bucket))
 	if err != nil {
 		return 0, err
 	}
@@ -1533,13 +1614,17 @@ func (tx *MdbxTx) Cursor(bucket string) (kv.Cursor, error) {
 }
 
 func (tx *MdbxTx) stdCursor(bucket string) (kv.RwCursor, error) {
-	c := &MdbxCursor{bucketName: bucket, toCloseMap: tx.toCloseMap, label: tx.db.opts.label, isDupSort: tx.db.buckets[bucket].Flags&mdbx.DupSort != 0, id: tx.cursorID}
+	cfg, ok := tx.db.buckets[bucket]
+	if !ok {
+		return nil, fmt.Errorf("table %s not found", bucket)
+	}
+	c := &MdbxCursor{bucketName: bucket, toCloseMap: tx.toCloseMap, label: tx.db.opts.label, isDupSort: cfg.Flags&mdbx.DupSort != 0, id: tx.cursorID}
 	tx.cursorID++
 
 	if tx.tx == nil {
 		panic("assert: tx.tx nil. seems this `tx` was Rollback'ed")
 	}
-	if err := c.c.Open(tx.tx, mdbx.DBI(tx.db.buckets[c.bucketName].DBI)); err != nil {
+	if err := c.c.Open(tx.tx, mdbx.DBI(cfg.DBI)); err != nil {
 		return nil, fmt.Errorf("table: %s, %w, stack: %s", c.bucketName, err, dbg.Stack())
 	}
 
@@ -1965,7 +2050,7 @@ func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By,
 	}
 	tx.toCloseMap[s.id] = s
 	if err := s.init(table, tx); err != nil {
-		s.Close() //it's responsibility of constructor (our) to close resource on error
+		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
 	}
 	return s, nil
@@ -2105,8 +2190,8 @@ func (s *cursor2iter) HasNext() bool {
 		return true
 	}
 
-	//Asc:  [from, to) AND from < to
-	//Desc: [from, to) AND from > to
+	// Asc:  [from, to) AND from < to
+	// Desc: [from, to) AND from > to
 	k, _, err := s.c.Current()
 	if err != nil || k == nil {
 		return false
@@ -2140,8 +2225,16 @@ func (tx *MdbxTx) RangeDupSort(table string, key []byte, fromPrefix, toPrefix []
 	}
 	tx.toCloseMap[s.id] = s
 	if err := s.init(table, tx); err != nil {
-		s.Close() //it's responsibility of constructor (our) to close resource on error
+		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
+	}
+	if !s.done {
+		var err error
+		if _, s.v, err = s.c.Current(); err != nil {
+			s.Close()
+			return nil, err
+		}
+		s.done = s.v == nil
 	}
 	return s, nil
 }
@@ -2157,6 +2250,7 @@ type cursorDup2iter struct {
 	limit                int64
 	ctx                  context.Context
 	done                 bool
+	v                    []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
 }
 
 func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
@@ -2206,7 +2300,7 @@ func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
 	// to find LAST dup with given prefix (descending):
 	nextSubtree, ok := kv.NextSubtree(s.fromPrefix)
 	if !ok {
-		_, firstV, err = s.c.PrevDup()
+		firstV, err = s.c.LastDup()
 		if err != nil {
 			return err
 		}
@@ -2246,15 +2340,51 @@ func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
 func (s *cursorDup2iter) advance() (err error) {
 	var k []byte
 	if s.orderAscend {
-		k, _, err = s.c.NextDup()
+		k, s.v, err = s.c.NextDup()
 	} else {
-		k, _, err = s.c.PrevDup()
+		k, s.v, err = s.c.PrevDup()
 	}
 	if err != nil {
 		return err
 	}
 	s.done = k == nil
 	return nil
+}
+
+func (s *cursorDup2iter) CanSeekValue() bool { return s.limit < 0 }
+
+// SeekValue moves to the first value >= v (asc) or <= v (desc) with a B-tree search; it never moves backwards.
+func (s *cursorDup2iter) SeekValue(v []byte) (err error) {
+	if s.done {
+		return nil
+	}
+	if err := s.refresh(); err != nil {
+		return err
+	}
+	if c := bytes.Compare(s.v, v); (s.orderAscend && c >= 0) || (!s.orderAscend && c <= 0) {
+		return nil
+	}
+	nv, err := s.c.SeekBothRange(s.key, v)
+	if err != nil {
+		return err
+	}
+	// desc: the last value <= v is before the first value >= v, which exists because s.v > v
+	if !s.orderAscend && nv != nil && !bytes.Equal(nv, v) {
+		if _, nv, err = s.c.PrevDup(); err != nil {
+			return err
+		}
+	}
+	s.v, s.done = nv, nv == nil
+	return nil
+}
+
+// refresh re-reads the cached value on a RwTx: a write can move the page it points into.
+func (s *cursorDup2iter) refresh() (err error) {
+	if s.tx.readOnly {
+		return nil
+	}
+	_, s.v, err = s.c.Current()
+	return err
 }
 
 func (s *cursorDup2iter) Close() {
@@ -2267,6 +2397,7 @@ func (s *cursorDup2iter) Close() {
 		s.c = nil
 	}
 }
+
 func (s *cursorDup2iter) HasNext() bool {
 	if s.limit == 0 { // limit reached
 		return false
@@ -2278,15 +2409,15 @@ func (s *cursorDup2iter) HasNext() bool {
 		return true
 	}
 
-	//Asc:  [from, to) AND from < to
-	//Desc: [from, to) AND from > to
-	_, v, err := s.c.Current()
-	if err != nil || v == nil {
+	// Asc:  [from, to) AND from < to
+	// Desc: [from, to) AND from > to
+	if s.refresh() != nil || s.v == nil {
 		return false
 	}
-	cmp := bytes.Compare(v, s.toPrefix)
+	cmp := bytes.Compare(s.v, s.toPrefix)
 	return (s.orderAscend && cmp < 0) || (!s.orderAscend && cmp > 0)
 }
+
 func (s *cursorDup2iter) Next() (k, v []byte, err error) {
 	select {
 	case <-s.ctx.Done():
@@ -2294,10 +2425,10 @@ func (s *cursorDup2iter) Next() (k, v []byte, err error) {
 	default:
 	}
 	s.limit--
-	_, v, err = s.c.Current()
-	if err != nil {
+	if err := s.refresh(); err != nil {
 		return nil, nil, err
 	}
+	v = s.v
 	if err := s.advance(); err != nil {
 		return nil, nil, err
 	}

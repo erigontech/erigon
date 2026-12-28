@@ -36,9 +36,15 @@ import (
 
 // ProcessBlock processes a block with the block processor
 func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.GenericBeaconBlock) error {
+	return ProcessBlockWithSignatureValidation(impl, s, block, true)
+}
+
+func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconState, block cltypes.GenericBeaconBlock, validateSignatures bool) error {
 	var (
-		version = s.Version()
-		body    = block.GetBody()
+		version                                = s.Version()
+		body                                   = block.GetBody()
+		signatures, messages, publicKeys       [][]byte
+		bidSignature, bidMessage, bidPublicKey []byte
 	)
 
 	// Check the state version is correct.
@@ -49,6 +55,7 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	// [New in Gloas:EIP7732] process_parent_execution_payload BEFORE process_block_header
 	var parentSlot uint64
 	if version >= clparams.GloasVersion {
+		parentSlot = s.LatestBlockHeader().Slot
 		if err := impl.ProcessParentExecutionPayload(s, block); err != nil {
 			return fmt.Errorf("processBlock: failed to process parent execution payload: %w", err)
 		}
@@ -69,9 +76,16 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 			return fmt.Errorf("processBlock: failed to process withdrawals: %w", err)
 		}
 		// 3. [New in Gloas:EIP7732] process_execution_payload_bid(state, block)
-		parentSlot, err = impl.ProcessExecutionPayloadBid(s, block)
-		if err != nil {
+		if err := impl.ProcessExecutionPayloadBid(s, block); err != nil {
 			return fmt.Errorf("processBlock: failed to process execution payload bid: %w", err)
+		}
+		signedBid := body.GetSignedExecutionPayloadBid()
+		if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
+			bidSignature, bidMessage, bidPublicKey, err = state.ExecutionPayloadBidSignatureSet(s, signedBid)
+			if err != nil {
+				return fmt.Errorf("processBlock: failed to get execution payload bid signature set: %w", err)
+			}
+			signatures, messages, publicKeys = append(signatures, bidSignature), append(messages, bidMessage), append(publicKeys, bidPublicKey)
 		}
 	} else if version >= clparams.BellatrixVersion {
 		// Pre-Gloas: process execution payload if enabled
@@ -89,6 +103,13 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 				for i := range expect.Withdrawals {
 					expectWithdrawals.Append(expect.Withdrawals[i])
 				}
+				expectedRoot, err := expectWithdrawals.HashSSZ()
+				if err != nil {
+					return fmt.Errorf("processBlock: failed to hash expected withdrawals: %w", err)
+				}
+				if payloadHeader.WithdrawalsRoot != expectedRoot {
+					return fmt.Errorf("processBlock: withdrawals root mismatch: payload %x, expected %x", payloadHeader.WithdrawalsRoot, expectedRoot)
+				}
 				if err := impl.ProcessWithdrawals(s, expectWithdrawals); err != nil {
 					return fmt.Errorf("processBlock: failed to process withdrawals: %w", err)
 				}
@@ -100,7 +121,6 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	}
 
 	// 4. process_randao
-	var signatures, messages, publicKeys [][]byte
 	sigs, msgs, pubKeys, err := processRandao(impl, s, body, block)
 	if err != nil {
 		return err
@@ -108,8 +128,10 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// 5. process_eth1_data
-	if err := impl.ProcessEth1Data(s, body.GetEth1Data()); err != nil {
-		return fmt.Errorf("processBlock: failed to process Eth1 data: %w", err)
+	if !version.IsHezeLineage() {
+		if err := impl.ProcessEth1Data(s, body.GetEth1Data()); err != nil {
+			return fmt.Errorf("processBlock: failed to process Eth1 data: %w", err)
+		}
 	}
 
 	// 6. process_operations
@@ -120,18 +142,27 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// process signature validation
-	if len(signatures) != 0 {
+	if validateSignatures && len(signatures) != 0 {
 		valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
-		if err != nil {
-			return err
-		}
-		if !valid {
+		if err != nil || !valid {
+			if bidSignature != nil {
+				bidValid, bidErr := bls.Verify(bidSignature, bidMessage, bidPublicKey)
+				if bidErr != nil {
+					return fmt.Errorf("processBlock: failed to verify bid signature: %w", bidErr)
+				}
+				if !bidValid {
+					return fmt.Errorf("processBlock: %w: invalid bid signature", ErrInvalidExecutionPayloadBid)
+				}
+			}
+			if err != nil {
+				return err
+			}
 			return errors.New("block signature validation failed")
 		}
 	}
 
 	// 7. process_sync_aggregate
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		if err := impl.ProcessSyncAggregate(s, body.GetSyncAggregate()); err != nil {
 			return fmt.Errorf("processBlock: failed to process sync aggregate: %w", err)
 		}
@@ -159,7 +190,7 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 				return nil, nil, nil, errors.New("no deposits allowed after deposit contract limit")
 			}
 		}
-	case blockBody.GetDeposits().Len() != 0:
+	case !s.Version().IsHezeLineage() && blockBody.GetDeposits().Len() != 0:
 		return nil, nil, nil, errors.New("old-style deposits are not allowed after Fulu")
 	}
 	if s.Version() >= clparams.GloasVersion {
@@ -224,11 +255,34 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 
 	// [New in Gloas:EIP7732] Process payload attestations
 	if s.Version() >= clparams.GloasVersion {
-		if err := forEachProcess(s, blockBody.GetPayloadAttestations(), impl.ProcessPayloadAttestation); err != nil {
-			return nil, nil, nil, fmt.Errorf("ProcessPayloadAttestation: %w", err)
+		sigs, msgs, pubKeys, err = processPayloadAttestations(impl, s, blockBody)
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 	}
 
+	return
+}
+
+func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
+	err = solid.RangeErr[*cltypes.PayloadAttestation](blockBody.GetPayloadAttestations(), func(index int, attestation *cltypes.PayloadAttestation, length int) error {
+		if err := impl.ProcessPayloadAttestation(s, attestation); err != nil {
+			return fmt.Errorf("ProcessPayloadAttestation: %w", err)
+		}
+		indexedAttestation, err := s.GetIndexedPayloadAttestation(attestation)
+		if err != nil {
+			return fmt.Errorf("ProcessPayloadAttestation: failed to get indexed payload attestation: %w", err)
+		}
+		signature, signingRoot, aggregatePublicKey, err := state.IndexedPayloadAttestationSignatureSet(s, indexedAttestation)
+		if err != nil {
+			return fmt.Errorf("ProcessPayloadAttestation: %w", err)
+		}
+		sigs = append(sigs, signature)
+		msgs = append(msgs, signingRoot)
+		pubKeys = append(pubKeys, aggregatePublicKey)
+		return nil
+	})
 	return
 }
 

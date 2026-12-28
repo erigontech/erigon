@@ -128,6 +128,8 @@ func makeWriter(typ reflect.Type, ts rlpstruct.Tags) (writer, error) {
 		return writeU256IntPtr, nil
 	case typ == u256Int:
 		return writeU256IntNoPtr, nil
+	case isNamedU256(typ):
+		return nil, errNamedU256(typ)
 	case kind == reflect.Pointer:
 		return makePtrWriter(typ, ts)
 	case reflect.PointerTo(typ).Implements(encoderInterface):
@@ -418,7 +420,8 @@ func encodePrefixToBuf(size int, to []byte, smallTag, largeTag byte) int {
 // --- Encoding scratch buffer ---
 
 // EncodingBuf is a pooled scratch buffer for hand-written EncodeRLP methods.
-type EncodingBuf [32]byte
+// It fits an encoded log with four topics and one word of data.
+type EncodingBuf [256]byte
 
 var encodingBufPool = sync.Pool{
 	New: func() any { return new(EncodingBuf) },
@@ -598,6 +601,15 @@ func EncodeString(s []byte, w io.Writer, buffer []byte) error {
 		_, err := w.Write(s)
 		return err
 	}
+}
+
+// EncodeStringPrefixToBuf encodes the prefix of s into to and returns the number of bytes written.
+// A single byte below SingleByteThreshold has no prefix, so nothing is written for it.
+func EncodeStringPrefixToBuf(s []byte, to []byte) int {
+	if len(s) == 1 && s[0] < SingleByteThreshold {
+		return 0
+	}
+	return encodePrefixToBuf(len(s), to, EmptyStringCode, LongStringCode)
 }
 
 // EncodeStringPrefix writes a string-type size prefix via w.

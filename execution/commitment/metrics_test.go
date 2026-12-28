@@ -17,46 +17,19 @@
 package commitment
 
 import (
-	"sync"
 	"testing"
-	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
-func TestMetrics_SetCsvMetricsClearsStaleState(t *testing.T) {
-	m := NewMetrics("")
-	m.EnableCsvMetrics("/tmp/erigon-commitment-metrics-test")
-	if !m.writeCommitmentMetrics || !m.Accounts.writeCommitmentMetrics || !m.Branches.writeCommitmentMetrics {
-		t.Fatal("EnableCsvMetrics should turn on write flags")
-	}
+func TestMetricsResetClearsEveryCounter(t *testing.T) {
+	m := &Metrics{}
+	m.folds.Add(6)
+	m.unfolds.Add(7)
 
-	m.SetCsvMetrics("")
+	m.Reset()
 
-	wantEnabled := csvMetricsEnvPrefix() != ""
-	if m.writeCommitmentMetrics != wantEnabled {
-		t.Errorf("after SetCsvMetrics(\"\"): writeCommitmentMetrics=%v, want %v", m.writeCommitmentMetrics, wantEnabled)
-	}
-	if m.Accounts.writeCommitmentMetrics != wantEnabled || m.Branches.writeCommitmentMetrics != wantEnabled {
-		t.Errorf("after SetCsvMetrics(\"\"): account/branch write flags not reset to %v", wantEnabled)
-	}
-	if !wantEnabled && m.metricsFilePrefix != "" {
-		t.Errorf("after SetCsvMetrics(\"\"): prefix should be cleared, got %q", m.metricsFilePrefix)
-	}
-}
-
-func TestMetrics_ConcurrentDurationAccumulation(t *testing.T) {
-	m := NewMetrics("")
-	m.collectCommitmentMetrics = true
-
-	const goroutines, perGoroutine = 8, 2000
-	var wg sync.WaitGroup
-	for range goroutines {
-		wg.Go(func() {
-			for range perGoroutine {
-				m.StartUnfolding(nil)()
-				m.StartFolding(nil)()
-				m.TotalProcessingTimeInc(time.Now())
-			}
-		})
-	}
-	wg.Wait()
+	v := m.AsValues()
+	assert.Zero(t, v.Folds)
+	assert.Zero(t, v.Unfolds)
 }

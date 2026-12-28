@@ -1,6 +1,8 @@
 package das
 
 import (
+	"errors"
+
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -22,10 +24,8 @@ const (
 	KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH = 4
 )
 
-// VerifyDataColumnSidecar verifies if the data column sidecar is valid according to protocol rules.
-// This function is re-entrant and thread-safe.
-// For Fulu: uses KzgCommitments from the sidecar.
-// For GLOAS: use VerifyDataColumnSidecarWithCommitments instead.
+// VerifyDataColumnSidecar checks the sidecar's structure without needing its block.
+// Gloas sidecars also need VerifyDataColumnSidecarWithCommitments once the block is available.
 func VerifyDataColumnSidecar(sidecar *cltypes.DataColumnSidecar) bool {
 	// The sidecar index must be within the valid range
 	if sidecar.Index >= clparams.GetBeaconConfig().NumberOfColumns {
@@ -103,7 +103,7 @@ func VerifyDataColumnSidecarKZGProofs(sidecar *cltypes.DataColumnSidecar) bool {
 		return false
 	}
 
-	return verifyKZGProofsInternal(sidecar, sidecar.KzgCommitments)
+	return verifyKZGProofsBatch([]*cltypes.DataColumnSidecar{sidecar}, sidecar.KzgCommitments)
 }
 
 // VerifyDataColumnSidecarKZGProofsWithCommitments verifies if the KZG proofs in the sidecar are correct.
@@ -113,31 +113,39 @@ func VerifyDataColumnSidecarKZGProofsWithCommitments(sidecar *cltypes.DataColumn
 	if kzgCommitments == nil || kzgCommitments.Len() == 0 {
 		return false
 	}
-	return verifyKZGProofsInternal(sidecar, kzgCommitments)
+	return verifyKZGProofsBatch([]*cltypes.DataColumnSidecar{sidecar}, kzgCommitments)
 }
 
-// verifyKZGProofsInternal is the internal implementation for KZG proof verification.
-func verifyKZGProofsInternal(sidecar *cltypes.DataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
-	// The column index represents the cell index for each proof
-	cellIndices := make([]uint64, sidecar.Column.Len())
-	for i := range cellIndices {
-		cellIndices[i] = sidecar.Index
+// verifyKZGProofsBatch verifies the cells of all sidecars with one batch verification. The sidecars share kzgCommitments.
+func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
+	if len(sidecars) == 0 {
+		return true
 	}
-
-	ckzgCommitments := make([]goethkzg.KZGCommitment, kzgCommitments.Len())
-	for i := range ckzgCommitments {
-		copy(ckzgCommitments[i][:], kzgCommitments.Get(i)[:])
+	totalCells := 0
+	for _, sidecar := range sidecars {
+		totalCells += sidecar.Column.Len()
 	}
-
-	ckzgCells := make([]*goethkzg.Cell, sidecar.Column.Len())
-	for i := range ckzgCells {
-		cell := sidecar.Column.Get(i)
-		ckzgCells[i] = (*goethkzg.Cell)(cell)
-	}
-
-	ckzgProofs := make([]goethkzg.KZGProof, sidecar.KzgProofs.Len())
-	for i := range ckzgProofs {
-		copy(ckzgProofs[i][:], sidecar.KzgProofs.Get(i)[:])
+	var (
+		cellIndices     = make([]uint64, 0, totalCells)
+		ckzgCommitments = make([]goethkzg.KZGCommitment, 0, totalCells)
+		ckzgCells       = make([]*goethkzg.Cell, 0, totalCells)
+		ckzgProofs      = make([]goethkzg.KZGProof, 0, totalCells)
+	)
+	for _, sidecar := range sidecars {
+		if sidecar.Column.Len() != kzgCommitments.Len() || sidecar.KzgProofs.Len() != kzgCommitments.Len() {
+			return false
+		}
+		for i := range kzgCommitments.Len() {
+			ckzgCommitments = append(ckzgCommitments, goethkzg.KZGCommitment(*kzgCommitments.Get(i)))
+		}
+		for i := range sidecar.Column.Len() {
+			// The column index represents the cell index for each proof
+			cellIndices = append(cellIndices, sidecar.Index)
+			ckzgCells = append(ckzgCells, (*goethkzg.Cell)(sidecar.Column.Get(i)))
+		}
+		for i := range sidecar.KzgProofs.Len() {
+			ckzgProofs = append(ckzgProofs, goethkzg.KZGProof(*sidecar.KzgProofs.Get(i)))
+		}
 	}
 
 	err := kzg.Ctx().VerifyCellKZGProofBatch(ckzgCommitments, cellIndices, ckzgCells, ckzgProofs)
@@ -148,16 +156,47 @@ func verifyKZGProofsInternal(sidecar *cltypes.DataColumnSidecar, kzgCommitments 
 	return true
 }
 
-func ComputeCells(blobs *cltypes.Blob) ([]cltypes.Cell, error) {
-	cells, err := kzg.Ctx().ComputeCells((*goethkzg.Blob)(blobs), 0 /* numGoRoutines */)
-	if err != nil {
-		return nil, err
+type PartialCell struct {
+	Column uint64
+	Blob   int
+	Cell   *cltypes.Cell
+	Proof  *cltypes.KZGProof
+}
+
+// VerifyPartialCells checks the KZG proofs of all cells with one batch verification. The cells can belong to different
+// columns of the block with these commitments.
+func VerifyPartialCells(partialCells []PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
+	var (
+		cellIndices = make([]uint64, len(partialCells))
+		commitments = make([]goethkzg.KZGCommitment, len(partialCells))
+		cells       = make([]*goethkzg.Cell, len(partialCells))
+		proofs      = make([]goethkzg.KZGProof, len(partialCells))
+	)
+	for i, c := range partialCells {
+		if c.Blob < 0 || c.Blob >= kzgCommitments.Len() || c.Cell == nil || c.Proof == nil {
+			return errors.New("partial cell without commitment, cell or proof")
+		}
+		cellIndices[i] = c.Column
+		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(c.Blob))
+		cells[i] = (*goethkzg.Cell)(c.Cell)
+		proofs[i] = goethkzg.KZGProof(*c.Proof)
 	}
-	ret := make([]cltypes.Cell, len(cells))
-	for i, cell := range &cells {
-		ret[i] = cltypes.Cell(*cell)
+	return kzg.Ctx().VerifyCellKZGProofBatch(commitments, cellIndices, cells, proofs)
+}
+
+// splitByKZGProofs splits the sidecars by whether their KZG proofs verify. A failed batch is re-checked column by column.
+func splitByKZGProofs(sidecars []*cltypes.DataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) (valid, invalid []*cltypes.DataColumnSidecar) {
+	if verifyKZGProofsBatch(sidecars, kzgCommitments) {
+		return sidecars, nil
 	}
-	return ret, nil
+	for _, sidecar := range sidecars {
+		if VerifyDataColumnSidecarKZGProofsWithCommitments(sidecar, kzgCommitments) {
+			valid = append(valid, sidecar)
+		} else {
+			invalid = append(invalid, sidecar)
+		}
+	}
+	return valid, invalid
 }
 
 // ComputeSubnetForDataColumnSidecar computes the subnet ID for a given data column sidecar index.
@@ -182,13 +221,22 @@ func VerifyDataColumnSidecarInclusionProof(sidecar *cltypes.DataColumnSidecar) b
 		return false
 	}
 
+	return verifyKzgCommitmentsInclusionProof(sidecar.KzgCommitments, sidecar.KzgCommitmentsInclusionProof, sidecar.SignedBlockHeader)
+}
+
+// VerifyPartialDataColumnHeaderInclusionProof verifies that the header's commitments are included in its block.
+func VerifyPartialDataColumnHeaderInclusionProof(header *cltypes.PartialDataColumnHeader) bool {
+	return verifyKzgCommitmentsInclusionProof(header.KzgCommitments, header.KzgCommitmentsInclusionProof, header.SignedBlockHeader)
+}
+
+func verifyKzgCommitmentsInclusionProof(kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment], proof solid.HashVectorSSZ, signedHeader *cltypes.SignedBeaconBlockHeader) bool {
 	// Convert branch to hashes for merkle proof verification
-	branch := make([]common.Hash, sidecar.KzgCommitmentsInclusionProof.Length())
+	branch := make([]common.Hash, proof.Length())
 	for i := range branch {
-		branch[i] = sidecar.KzgCommitmentsInclusionProof.Get(i)
+		branch[i] = proof.Get(i)
 	}
 
-	hashRoot, err := sidecar.KzgCommitments.HashSSZ()
+	hashRoot, err := kzgCommitments.HashSSZ()
 	if err != nil {
 		return false
 	}
@@ -198,6 +246,6 @@ func VerifyDataColumnSidecarInclusionProof(sidecar *cltypes.DataColumnSidecar) b
 		branch,
 		KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH,
 		BlobKzgCommitmentsSubtreeIndex,
-		sidecar.SignedBlockHeader.Header.BodyRoot,
+		signedHeader.Header.BodyRoot,
 	)
 }

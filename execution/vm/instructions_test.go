@@ -25,18 +25,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -55,19 +61,12 @@ type twoOperandParams struct {
 	y string
 }
 
-var commonParams []*twoOperandParams
-var twoOpMethods map[string]executionFunc
-
-type contractRef struct {
-	addr common.Address
-}
-
-func (c contractRef) Address() common.Address {
-	return c.addr
-}
+var (
+	commonParams []*twoOperandParams
+	twoOpMethods map[string]executionFunc
+)
 
 func init() {
-
 	// Params is a list of common edgecases that should be used for some common tests
 	params := []string{
 		"0000000000000000000000000000000000000000000000000000000000000000", // 0
@@ -87,7 +86,8 @@ func init() {
 			commonParams[i*len(params)+j] = &twoOperandParams{x, y}
 		}
 	}
-	twoOpMethods = map[string]executionFunc{"add": opAdd,
+	twoOpMethods = map[string]executionFunc{
+		"add":     opAdd,
 		"sub":     opSub,
 		"mul":     opMul,
 		"div":     opDiv,
@@ -114,7 +114,7 @@ func init() {
 func testTwoOperandOp(t *testing.T, tests []TwoOperandTestcase, opFn executionFunc, name string) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 		pc          = uint64(0)
 	)
 
@@ -217,7 +217,7 @@ func TestAddMod(t *testing.T) {
 	t.Parallel()
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 		pc          = uint64(0)
 	)
 	tests := []struct {
@@ -226,7 +226,8 @@ func TestAddMod(t *testing.T) {
 		z        string
 		expected string
 	}{
-		{"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		{
+			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 			"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
 			"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 			"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
@@ -249,6 +250,37 @@ func TestAddMod(t *testing.T) {
 			t.Errorf("Testcase %d, expected  %x, got %x", i, expected, actual)
 		}
 	}
+}
+
+// MULMOD reuses a modulus's reciprocal across calls, so changing the modulus must not reuse a stale one.
+func TestMulModAcrossModuli(t *testing.T) {
+	t.Parallel()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+	callContext := withTestStack(&CallContext{})
+	hex := func(s string) *big.Int { v, _ := new(big.Int).SetString(s, 16); return v }
+	m1 := hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+	m2 := hex("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47")
+	m3 := hex("ffffffff")
+	x := hex("d4c3b2a1f0e9d8c7b6a5948372615049382716051f2e3d4c5b6a798897a6b5c4")
+	y := hex("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+	for i, m := range []*big.Int{m1, m1, m2, m1, m3, m2} {
+		want := new(big.Int).Mod(new(big.Int).Mul(x, y), m)
+		callContext.Stack.push(*uint256.MustFromBig(m))
+		callContext.Stack.push(*uint256.MustFromBig(y))
+		callContext.Stack.push(*uint256.MustFromBig(x))
+		opMulmod(0, evm, callContext)
+		got := callContext.Stack.popCopy()
+		require.Zero(t, want.Cmp(got.ToBig()), "call %d", i)
+	}
+
+	cached := callContext.mulmodModulus
+	callContext.Stack.push(*uint256.MustFromBig(m1))
+	callContext.Stack.push(*uint256.MustFromBig(y))
+	callContext.Stack.push(uint256.Int{})
+	opMulmod(0, evm, callContext)
+	got := callContext.Stack.popCopy()
+	require.True(t, got.IsZero())
+	require.Equal(t, cached, callContext.mulmodModulus, "a zero product must not replace the cached modulus")
 }
 
 // getResult is a convenience function to generate the expected values
@@ -300,11 +332,35 @@ func TestJsonTestcases(t *testing.T) {
 	}
 }
 
+func innerOutputsShareBuffer(cfg Config) bool {
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, cfg)
+	evm.depth = 2
+	var mem Memory
+	mem.Resize(32)
+	a, b := evm.output(&mem, 0, 32), evm.output(&mem, 0, 32)
+	return unsafe.SliceData(a) == unsafe.SliceData(b)
+}
+
+// Tracers that see outputs (callTracer, opcode tracers) keep them, so those get copies.
+func TestInnerFrameOutputBufferPerTracer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hooks *tracing.Hooks
+		share bool
+	}{
+		"none":   {nil, true},
+		"enter":  {&tracing.Hooks{OnEnterV2: func(int, byte, accounts.Address, accounts.Address, bool, []byte, mdgas.MdGas, uint256.Int, []byte) {}}, true},
+		"exit":   {&tracing.Hooks{OnExit: func(int, []byte, uint64, error, bool) {}}, false},
+		"opcode": {&tracing.Hooks{OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {}}, false},
+	} {
+		require.Equal(t, tc.share, innerOutputsShareBuffer(Config{Tracer: tc.hooks}), name)
+	}
+}
+
 func TestOpMstore(t *testing.T) {
 	t.Parallel()
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 
 	callContext.Memory.Resize(64)
@@ -329,7 +385,7 @@ var retSink []byte
 // The CALL/CREATE trace formatters must read the operands the op is about to
 // pop (top-relative), not fixed slots near the array's capacity.
 func TestStaticCallTraceReadsStackTop(t *testing.T) {
-	callContext := &CallContext{}
+	callContext := withTestStack(&CallContext{})
 	callContext.Memory.Resize(64)
 	callContext.Memory.Set(0, 4, []byte{0xde, 0xad, 0xbe, 0xef})
 	wantAddr := common.HexToAddress("0x1122334455667788990011223344556677889900")
@@ -353,7 +409,7 @@ func TestStaticCallTraceReadsStackTop(t *testing.T) {
 // "CREATE2" and includes the salt operand it reads from the fourth slot.
 func TestCreate2TraceWiring(t *testing.T) {
 	jt := newAmsterdamInstructionSet()
-	callContext := &CallContext{}
+	callContext := withTestStack(&CallContext{})
 	callContext.Memory.Resize(64)
 	callContext.Memory.Set(0, 4, []byte{0xde, 0xad, 0xbe, 0xef})
 
@@ -372,8 +428,43 @@ func TestCreate2TraceWiring(t *testing.T) {
 	}
 }
 
+func TestCreate2InitCodeAllocations(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.depth = int(params.CallCreateDepth) + 1 // exclude child execution from the allocation count.
+	scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 500_000})
+	defer evm.putCallContext(scope)
+	scope.Memory.Resize(64)
+	clear(scope.Memory.Data())
+	allocations := func(memorySize int, initCodeSize uint64) float64 {
+		return testing.AllocsPerRun(100, func() {
+			scope.Memory.store = scope.Memory.store[:memorySize]
+			scope.Memory.lastGasCost = 0
+			scope.Stack.Reset()
+			scope.Stack.push(uint256.Int{})
+			scope.Stack.push(*uint256.NewInt(initCodeSize))
+			scope.Stack.push(uint256.Int{})
+			scope.Stack.push(uint256.Int{})
+			if _, err := gasCreate2Eip3860(evm, scope, scope.Gas(), 64); err != nil {
+				t.Fatal(err)
+			}
+			scope.Memory.Resize(64)
+			if _, _, err := opCreate2(0, evm, scope); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	empty := allocations(64, 0)
+	withoutPadding := allocations(64, 64)
+	withPadding := allocations(32, 64)
+	if withoutPadding > empty || withPadding > empty+1 {
+		t.Fatalf("CREATE2 allocations: empty %g, in memory %g, zero-padded %g", empty, withoutPadding, withPadding)
+	}
+}
+
 func TestStackPopHelpers(t *testing.T) {
-	st := &Stack{}
+	st := &Stack{data: new([stackLimit]uint256.Int)}
 
 	// pop2Uint64 returns the low 64 bits of (top, next) and shrinks by two.
 	st.push(*uint256.NewInt(0xAAAA)) // next
@@ -441,7 +532,7 @@ func TestOpTstore(t *testing.T) {
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, state, chain.AllProtocolChanges, Config{})
 		caller      = accounts.ZeroAddress
 		to          = accounts.InternAddress(common.Address{1})
-		callContext = &CallContext{Contract: *NewContract(caller, caller, to, uint256.Int{})}
+		callContext = withTestStack(&CallContext{Contract: *NewContract(caller, to, uint256.Int{})})
 		value       = common.Hex2Bytes("abcdef00000000000000abba000000000deaf000000c0de00100000000133700")
 	)
 	defer state.Close()
@@ -628,7 +719,7 @@ func TestOpMCopy(t *testing.T) {
 	} {
 		var (
 			evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-			callContext = &CallContext{}
+			callContext = withTestStack(&CallContext{})
 			pc          = uint64(0)
 		)
 		data := common.FromHex(strings.ReplaceAll(tc.pre, " ", ""))
@@ -697,7 +788,7 @@ func TestOpCLZ(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
 				evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-				callContext = &CallContext{}
+				callContext = withTestStack(&CallContext{})
 			)
 
 			pc := uint64(0)
@@ -724,6 +815,65 @@ func TestOpCLZ(t *testing.T) {
 	}
 }
 
+func TestOpDifficulty(t *testing.T) {
+	t.Parallel()
+	randao := common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+	difficulty := uint256.MustFromHex("0x7000000000000007600000000000000650000000000000054000000000000004")
+	tests := []struct {
+		name     string
+		blockCtx evmtypes.BlockContext
+		want     uint256.Int
+	}{
+		{"prevrandao", evmtypes.BlockContext{PrevRanDao: &randao, Difficulty: *difficulty}, *new(uint256.Int).SetBytes(randao[:])},
+		{"zero prevrandao", evmtypes.BlockContext{PrevRanDao: &common.Hash{}, Difficulty: *difficulty}, uint256.Int{}},
+		{"difficulty", evmtypes.BlockContext{Difficulty: *difficulty}, *difficulty},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			evm := NewEVM(tc.blockCtx, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+			callContext := withTestStack(&CallContext{})
+			callContext.Stack.push(*uint256.NewInt(1))
+			callContext.Stack.push(*uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+			callContext.Stack.pop()
+			pc, res, err := opDifficulty(42, evm, callContext)
+			require.NoError(t, err)
+			require.Nil(t, res)
+			require.Equal(t, uint64(42), pc)
+			require.Equal(t, 2, callContext.Stack.len())
+			require.Equal(t, tc.want, *callContext.Stack.peek())
+			require.Equal(t, *uint256.NewInt(1), *callContext.Stack.back(1))
+		})
+	}
+}
+
+func TestPushMatchesSetBytes(t *testing.T) {
+	code := make([]byte, 70)
+	for i := range code {
+		code[i] = 0x5a ^ byte(i*37)
+	}
+	for size := uint64(1); size <= 32; size++ {
+		push := makePush(size, int(size))
+		for pc := range uint64(len(code)) {
+			scope := withTestStack(&CallContext{})
+			scope.Contract.Code = code
+			fillSlotAboveTopWithOnes(&scope.Stack)
+			next, _, err := push(pc, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, pc+size, next)
+			start, end := min(pc+1, uint64(len(code))), min(pc+1+size, uint64(len(code)))
+			want := new(uint256.Int).SetBytes(common.RightPadBytes(code[start:end], int(size)))
+			require.Equal(t, want, scope.Stack.peek(), "PUSH%d at pc %d", size, pc)
+			require.Equal(t, 2, scope.Stack.len())
+		}
+	}
+}
+
+func fillSlotAboveTopWithOnes(st *Stack) {
+	st.pushRef().SetAllOne()
+	st.pushRef().SetAllOne()
+	st.pop()
+}
+
 // TestPush sanity-checks how code with immediates are handled when the code size is
 // smaller than the size of the immediate.
 func TestPush(t *testing.T) {
@@ -731,7 +881,7 @@ func TestPush(t *testing.T) {
 	push32 := makePush(32, 32)
 
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-	callContext := &CallContext{}
+	callContext := withTestStack(&CallContext{})
 	callContext.Contract.Code = code
 
 	for i, want := range []string{
@@ -929,7 +1079,7 @@ func TestEIP8024_Execution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			code := common.FromHex(tc.codeHex)
 			pc := uint64(0)
-			callContext := new(CallContext)
+			callContext := withTestStack(new(CallContext))
 			callContext.Contract.Code = code
 			var err error
 			var errOp OpCode
@@ -1026,4 +1176,409 @@ func TestEIP8024_Execution(t *testing.T) {
 func ptrToByte(v byte) *byte {
 	b := v
 	return &b
+}
+
+func TestLogDataSurvivesMemoryAndArenaReuse(t *testing.T) {
+	t.Parallel()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	scope := withTestStack(&CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})})
+	op := makeLog(3)
+	for i, size := range []int{1024 * 1024, 1024, 32, 0, 1024 * 1024} {
+		ts.WithTxContext(1, 0)
+		scope.Memory.Resize(uint64(size + 6))
+		data := bytes.Repeat([]byte{byte(i + 1)}, size)
+		scope.Memory.Set(6, uint64(size), data)
+		for range 3 {
+			scope.Stack.push(uint256.Int{})
+		}
+		scope.Stack.push(*uint256.NewInt(uint64(size)))
+		scope.Stack.push(*uint256.NewInt(6))
+		_, _, err := op(0, evm, scope)
+		require.NoError(t, err)
+		clear(scope.Memory.Data())
+		logs := ts.GetRawLogs(0)
+		require.Len(t, logs, 1)
+		require.Equal(t, []common.Hash{{}, {}, {}}, logs[0].Topics)
+		require.Len(t, logs[0].Data, size)
+		require.True(t, bytes.Equal(data, logs[0].Data), "log data changed for size %d", size)
+		ts.Reset()
+	}
+}
+
+func TestExpSmallOperandBoundaries(t *testing.T) {
+	t.Parallel()
+	modulus := new(big.Int).Lsh(big.NewInt(1), 256)
+	for _, base := range []uint64{0, 1, 2, 3, 7, 13, 136279841, 1 << 31, 1 << 32, 1 << 63, ^uint64(0)} {
+		for power := range uint64(66) {
+			scope := withTestStack(&CallContext{})
+			scope.Stack.push(*uint256.NewInt(power))
+			scope.Stack.push(*uint256.NewInt(base))
+			_, _, err := opExp(0, nil, scope)
+			require.NoError(t, err)
+			want := new(big.Int).Exp(new(big.Int).SetUint64(base), new(big.Int).SetUint64(power), modulus)
+			got := scope.Stack.popCopy()
+			require.Zero(t, want.Cmp(got.ToBig()), "base=%d exponent=%d", base, power)
+		}
+	}
+}
+
+func TestExpMatchesBigInt(t *testing.T) {
+	t.Parallel()
+	modulus := new(big.Int).Lsh(big.NewInt(1), 256)
+	edges := []uint256.Int{{}, {1}, {2}, {3}, {1<<62 - 1}, {1 << 62}, {1<<62 + 1}, {1 << 63}, {0, 1}, {0, 0, 1}, {0, 0, 0, 1 << 63}, *new(uint256.Int).SetAllOne()}
+	rng := rand.New(rand.NewPCG(1, 2))
+	random := func() uint256.Int {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		return *x.Rsh(&x, uint(rng.IntN(256)))
+	}
+	bases := append([]uint256.Int{
+		{3},
+		{5},
+		{0x081f7721},
+		{1 << 32},
+		{^uint64(0) - 2, ^uint64(0), ^uint64(0), ^uint64(0)},
+		{4},
+		{6},
+		{10},
+		{12},
+		{0x100},
+		{0, 6},
+		{2, 1},
+		{0, 0, 0, 1 << 62},
+	}, edges...)
+	exponents := append([]uint256.Int{{8}, {31}, {64}, {85}, {86}, {127}, {128}, {255}, {256}}, edges...)
+	for range 200 {
+		bases = append(bases, random())
+		exponents = append(exponents, random())
+	}
+	for _, base := range bases {
+		for _, exponent := range exponents {
+			scope := withTestStack(&CallContext{})
+			scope.Stack.push(exponent)
+			scope.Stack.push(base)
+			_, _, err := opExp(0, nil, scope)
+			require.NoError(t, err)
+			want := new(big.Int).Exp(base.ToBig(), exponent.ToBig(), modulus)
+			got := scope.Stack.popCopy()
+			require.Zero(t, want.Cmp(got.ToBig()), "base=%x exponent=%x", &base, &exponent)
+		}
+	}
+}
+
+func TestExpEvenShortcuts(t *testing.T) {
+	for _, tc := range []struct{ base, exponent, want uint256.Int }{
+		{uint256.Int{12}, uint256.Int{128}, uint256.Int{}},
+		{uint256.Int{256}, uint256.Int{31}, uint256.Int{0, 0, 0, 1 << 56}},
+	} {
+		got := tc.exponent
+		require.True(t, expEven(&got, &tc.base, &tc.exponent), "base=%x exponent=%x", &tc.base, &tc.exponent)
+		require.Equal(t, tc.want, got)
+	}
+}
+
+func TestExpNegativeOneParity(t *testing.T) {
+	modulus := new(big.Int).Lsh(big.NewInt(1), 256)
+	base := new(uint256.Int).SetAllOne()
+	for _, exponent := range []uint256.Int{{}, {1}, {2}, {3}, {0, 1}, {1, 1}, {0, 0, 0, 1}, {1, 0, 0, 1}, *new(uint256.Int).SetAllOne()} {
+		scope := withTestStack(&CallContext{})
+		scope.Stack.push(exponent)
+		scope.Stack.push(*base)
+		_, _, err := opExp(0, nil, scope)
+		want := new(big.Int).Exp(base.ToBig(), exponent.ToBig(), modulus)
+		if err != nil || scope.Stack.peek().ToBig().Cmp(want) != 0 {
+			t.Fatalf("exp %x: got %x, %v; want %x", exponent, scope.Stack.peek(), err, want)
+		}
+	}
+}
+
+func TestContextAddressWordsReusedFrame(t *testing.T) {
+	evm := &EVM{}
+	addresses := []accounts.Address{
+		accounts.NilAddress,
+		accounts.ZeroAddress,
+		accounts.InternAddress(common.HexToAddress("0x1234567890abcdef1234567890abcdef12345678")),
+		accounts.InternAddress(common.HexToAddress("0xabcdef0123456789abcdef0123456789abcdef01")),
+	}
+	for frame := range addresses {
+		address := addresses[frame]
+		origin := addresses[(frame+1)%len(addresses)]
+		caller := addresses[(frame+2)%len(addresses)]
+		coinbase := addresses[(frame+3)%len(addresses)]
+		evm.TxContext = evmtypes.TxContext{Origin: origin}
+		evm.Context = evmtypes.BlockContext{Coinbase: coinbase}
+		scope := evm.getCallContext(NewContract(caller, address, uint256.Int{}), nil, mdgas.MdGas{})
+		for _, tc := range []struct {
+			name    string
+			op      executionFunc
+			address accounts.Address
+		}{
+			{"ADDRESS", opAddress, address},
+			{"ORIGIN", opOrigin, origin},
+			{"CALLER", opCaller, caller},
+			{"COINBASE", opCoinbase, coinbase},
+		} {
+			value := tc.address.Value()
+			want := new(uint256.Int).SetBytes(value[:])
+			for range 2 {
+				scope.Stack.push(*uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+				scope.Stack.pop()
+				_, _, err := tc.op(0, evm, scope)
+				if err != nil || *scope.Stack.peek() != *want {
+					t.Fatalf("frame %d %s: got %x, %v; want %x", frame, tc.name, scope.Stack.peek(), err, want)
+				}
+				scope.Stack.Reset()
+			}
+		}
+		evm.putCallContext(scope)
+	}
+}
+
+// A context idle in the pool must not pin interned keys: a handle keeps its canonical
+// map entry alive.
+func TestPutReleasesFrameSlotKeys(t *testing.T) {
+	var evm EVM
+	ctx := evm.getCallContext(&Contract{}, nil, mdgas.MdGas{})
+	ctx.slots.key[0] = accounts.InternKey(common.Hash{1})
+	ctx.slots.key[1] = accounts.InternKey(common.Hash{2})
+	evm.putCallContext(ctx)
+	require.Equal(t, [2]accounts.StorageKey{}, ctx.slots.key)
+}
+
+// A failed header read is the node's failure, not the transaction's. BLOCKHASH records it as a
+// state read error, so the executor does not judge the block by the call it aborted.
+func TestBlockhashRecordsAHeaderReadError(t *testing.T) {
+	t.Parallel()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	readErr := errors.New("header read failed")
+	blockCtx := gasTraceBlockContext()
+	blockCtx.BlockNumber = 10
+	blockCtx.GetHash = func(uint64) (common.Hash, error) { return common.Hash{}, readErr }
+	evm := NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	c.Code = []byte{byte(PUSH1), 9, byte(BLOCKHASH)}
+
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, ts.StateReadError(), readErr)
+}
+
+type segmentCodeReader struct {
+	state.NoopReader
+	addr         accounts.Address
+	code         []byte
+	segmentReads int
+	attempts     int
+	refuse       bool
+}
+
+func (r *segmentCodeReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	if addr != r.addr {
+		return nil, nil
+	}
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	acc.Incarnation = 1
+	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(r.code))
+	return &acc, nil
+}
+
+func (r *segmentCodeReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	if addr != r.addr {
+		return nil, nil
+	}
+	return r.code, nil
+}
+
+func (r *segmentCodeReader) ReadAccountCodeSegmentTo(addr accounts.Address, from uint64, dst []byte) (bool, error) {
+	r.attempts++
+	if r.refuse {
+		return false, nil
+	}
+	r.segmentReads++
+	if addr != r.addr {
+		return false, nil
+	}
+	common.CopySegment(dst, r.code, from)
+	return true, nil
+}
+
+func runExtCodeCopy(t *testing.T, segments bool, memOffset, codeOffset, length uint256.Int, memSize uint64) (mem []byte, attempts, segmentReads int) {
+	t.Helper()
+
+	addrBytes := common.Address{0xC0, 0xDE}
+	addr := accounts.InternAddress(addrBytes)
+	code := make([]byte, 64)
+	for i := range code {
+		code[i] = byte(i + 1)
+	}
+	reader := &segmentCodeReader{addr: addr, code: code, refuse: !segments}
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	ts.WithTxContext(100, 1)
+	ts.SetVersion(0)
+
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	callContext := withTestStack(&CallContext{cacheGen: 1})
+	callContext.Memory.Resize(memSize)
+	callContext.Memory.Set(0, memSize, bytes.Repeat([]byte{0xff}, int(memSize)))
+	callContext.Stack.push(length)
+	callContext.Stack.push(codeOffset)
+	callContext.Stack.push(memOffset)
+	var addrWord uint256.Int
+	addrWord.SetBytes(addrBytes[:])
+	callContext.Stack.push(addrWord)
+
+	_, _, err := opExtCodeCopy(0, evm, callContext)
+	require.NoError(t, err)
+	return bytes.Clone(callContext.Memory.store), reader.attempts, reader.segmentReads
+}
+
+func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		memOffset, codeOffset, length uint256.Int
+		memSize                       uint64
+	}{
+		{name: "range inside code", memOffset: *uint256.NewInt(8), codeOffset: *uint256.NewInt(4), length: *uint256.NewInt(16), memSize: 32},
+		{name: "range past code end", memOffset: *uint256.NewInt(0), codeOffset: *uint256.NewInt(60), length: *uint256.NewInt(16), memSize: 32},
+		{name: "offset overflow", memOffset: *uint256.NewInt(0), codeOffset: *new(uint256.Int).Lsh(uint256.NewInt(1), 70), length: *uint256.NewInt(16), memSize: 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := bytes.Repeat([]byte{0xff}, int(tc.memSize))
+			for i := uint64(0); i < tc.length.Uint64(); i++ {
+				var b byte
+				if src, overflow := new(uint256.Int).AddOverflow(&tc.codeOffset, uint256.NewInt(i)); !overflow && src.IsUint64() && src.Uint64() < 64 {
+					b = byte(src.Uint64() + 1)
+				}
+				want[tc.memOffset.Uint64()+i] = b
+			}
+			off, offAttempts, _ := runExtCodeCopy(t, false, tc.memOffset, tc.codeOffset, tc.length, tc.memSize)
+			on, _, onSegmentReads := runExtCodeCopy(t, true, tc.memOffset, tc.codeOffset, tc.length, tc.memSize)
+			require.Equal(t, want, off, "a declined segment read must take the normal path")
+			require.Equal(t, want, on)
+			require.Equal(t, 1, offAttempts, "the refused run must try the segment read")
+			require.Equal(t, 1, onSegmentReads, "the miss must be read as a segment")
+		})
+	}
+}
+
+func TestMulmodMatchesBig(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(9, 10))
+	allOnes := *new(uint256.Int).SetAllOne()
+	vals := []uint256.Int{{}, {1}, allOnes, {math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64, math.MaxUint64}, {0, 0, 0, 1 << 63}}
+	for range 40 {
+		vals = append(vals, uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	// mulDiv alternates 2^256-1 with its divisor, so the moduli alternate here too.
+	moduli := []uint256.Int{allOnes, {rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64() | 1}, allOnes, {12345}, allOnes}
+	scope := withTestStack(&CallContext{})
+	for _, x := range vals {
+		for _, y := range vals {
+			for _, m := range moduli {
+				want, _ := uint256.FromBig(new(big.Int).Mod(new(big.Int).Mul(x.ToBig(), y.ToBig()), m.ToBig()))
+				cached := scope.mulmodModulus
+				scope.Stack.push(m)
+				scope.Stack.push(y)
+				scope.Stack.push(x)
+				_, _, err := opMulmod(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
+				if m == allOnes {
+					require.Equal(t, cached, scope.mulmodModulus, "2^256-1 replaced the cached modulus")
+				}
+			}
+		}
+	}
+}
+
+// withTestStack gives a frame built outside getCallContext its own operand stack.
+func withTestStack(ctx *CallContext) *CallContext {
+	ctx.Stack.data = new([stackLimit]uint256.Int)
+	return ctx
+}
+
+func TestSignExtendMatchesUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	byteNums := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for b := range uint64(40) {
+		byteNums = append(byteNums, *uint256.NewInt(b))
+	}
+	for range 64 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, b := range byteNums {
+			want := new(uint256.Int).ExtendSign(&x, &b)
+			scope := withTestStack(&CallContext{})
+			scope.Stack.push(x)
+			scope.Stack.push(b)
+			_, _, err := opSignExtend(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x byte %d", &x, &b)
+		}
+	}
+}
+
+func TestShiftsMatchUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(3, 4))
+	shifts := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for n := range uint64(260) {
+		shifts = append(shifts, *uint256.NewInt(n))
+	}
+	for range 16 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, n := range shifts {
+			for _, tc := range []struct {
+				op   executionFunc
+				want func(z, x *uint256.Int, n uint) *uint256.Int
+			}{{opSHL, (*uint256.Int).Lsh}, {opSHR, (*uint256.Int).Rsh}} {
+				want := new(uint256.Int)
+				if n.LtUint64(256) {
+					tc.want(want, &x, uint(n[0]))
+				}
+				scope := withTestStack(&CallContext{})
+				scope.Stack.push(x)
+				scope.Stack.push(n)
+				_, _, err := tc.op(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
+			}
+		}
+	}
+}
+
+func TestSdivMatchesBig(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(5, 6))
+	i64 := func(v int64) uint256.Int {
+		return *new(uint256.Int).ExtendSign(new(uint256.Int).SetUint64(uint64(v)), uint256.NewInt(7))
+	}
+	var vals []uint256.Int
+	for _, v := range []int64{0, 1, -1, 2, -2, 7, -7, math.MaxInt64, math.MinInt64, math.MinInt64 + 1} {
+		vals = append(vals, i64(v))
+	}
+	vals = append(vals, *new(uint256.Int).Lsh(uint256.NewInt(1), 63), *new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne(),
+		*new(uint256.Int).Lsh(uint256.NewInt(1), 255), uint256.Int{0, math.MaxUint64, math.MaxUint64, math.MaxUint64})
+	for range 64 {
+		v := int64(rng.Uint64()) >> rng.IntN(64)
+		vals = append(vals, i64(v), uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	for _, x := range vals {
+		for _, y := range vals {
+			q := new(big.Int)
+			if !y.IsZero() {
+				q.Quo(math.S256(x.ToBig()), math.S256(y.ToBig()))
+			}
+			want := uint256.MustFromBig(math.U256(q))
+			scope := withTestStack(&CallContext{})
+			scope.Stack.push(y)
+			scope.Stack.push(x)
+			_, _, err := opSdiv(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)
+		}
+	}
 }

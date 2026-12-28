@@ -1,6 +1,7 @@
 package btindex
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestInterpEquivBinary(t *testing.T) {
 	indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
 	buildBtreeIndex(t, kvPath, indexPath, compress, 1, log.New(), true)
 
-	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvPath, compress, false)
+	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvPath, compress)
 	require.NoError(t, err)
 	defer bt.Close()
 	defer kv.Close()
@@ -43,7 +44,9 @@ func TestInterpEquivBinary(t *testing.T) {
 	get := func(interp bool, budget uint64, k []byte) ([]byte, bool, uint64) {
 		BtInterp, BtInterpBudget = interp, budget
 		v, ok, off, err := bt.bplus.Get(g, k, nil)
-		require.NoError(t, err)
+		if err != nil {
+			require.NoError(t, err)
+		}
 		return v, ok, off
 	}
 
@@ -51,14 +54,18 @@ func TestInterpEquivBinary(t *testing.T) {
 		for i, k := range keys {
 			wv, wok, woff := get(false, 0, k)
 			gv, gok, goff := get(true, budget, k)
-			require.Equalf(t, wok, gok, "hit key %d budget %d", i, budget)
-			require.Equalf(t, wv, gv, "hit value key %d budget %d", i, budget)
-			require.Equalf(t, woff, goff, "hit offset key %d budget %d", i, budget)
+			if wok != gok || !bytes.Equal(wv, gv) || woff != goff {
+				require.Equalf(t, wok, gok, "hit key %d budget %d", i, budget)
+				require.Equalf(t, wv, gv, "hit value key %d budget %d", i, budget)
+				require.Equalf(t, woff, goff, "hit offset key %d budget %d", i, budget)
+			}
 		}
 		for i, k := range misses {
 			_, wok, _ := get(false, 0, k)
 			_, gok, _ := get(true, budget, k)
-			require.Equalf(t, wok, gok, "miss key %d budget %d", i, budget)
+			if wok != gok {
+				require.Equalf(t, wok, gok, "miss key %d budget %d", i, budget)
+			}
 		}
 	}
 }

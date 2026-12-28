@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/common/background"
@@ -14,10 +13,12 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/mvcc"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -38,15 +39,15 @@ func NewMerger(tmpDir string, compressWorkers int, lvl log.Lvl, chainDB kv.RoDB,
 }
 func (m *Merger) DisableFsync() { m.noFsync = true }
 
-func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toMerge []Range) {
+func (m *Merger) FindMergeRanges(currentRanges []Range, snapType snaptype.Enum) (toMerge []Range) {
 	cfg := m.snCfg
 	for i := len(currentRanges) - 1; i > 0; i-- {
 		r := currentRanges[i]
-		mergeLimit := cfg.MergeLimit(snaptype.Unknown, r.From())
+		mergeLimit := cfg.MergeLimit(snapType, r.From())
 		if r.To()-r.From() >= mergeLimit {
 			continue
 		}
-		for _, span := range snapcfg.MergeStepsFromCfg(cfg, snaptype.Unknown, r.From()) {
+		for _, span := range snapcfg.MergeStepsFromCfg(cfg, snapType, r.From()) {
 			if r.To()%span != 0 {
 				continue
 			}
@@ -54,10 +55,15 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 				break
 			}
 			aggFrom := r.To() - span
-			toMerge = append(toMerge, NewRange(aggFrom, r.To()))
-			for i >= 0 && currentRanges[i].From() > aggFrom {
-				i--
+			j := i
+			for j > 0 && currentRanges[j].From() > aggFrom && currentRanges[j-1].To() == currentRanges[j].From() {
+				j--
 			}
+			if currentRanges[j].From() != aggFrom {
+				continue
+			}
+			toMerge = append(toMerge, NewRange(aggFrom, r.To()))
+			i = j
 			break
 		}
 	}
@@ -65,13 +71,13 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, maxBlockNum uint64) (toM
 	return toMerge
 }
 
-func (m *Merger) filesByRange(v *View, from, to uint64) (map[snaptype.Enum][]*DirtySegment, error) {
+func (m *Merger) filesByRange(v *View, snapTypes []snaptype.Type, from, to uint64) map[snaptype.Enum][]*DirtySegment {
 	toMerge := map[snaptype.Enum][]*DirtySegment{}
-	for _, t := range v.s.types {
+	for _, t := range snapTypes {
 		toMerge[t.Enum()] = m.filesByRangeOfType(v, from, to, t)
 	}
 
-	return toMerge, nil
+	return toMerge
 }
 
 func (m *Merger) filesByRangeOfType(view *View, from, to uint64, snapshotType snaptype.Type) (out []*DirtySegment) {
@@ -88,15 +94,85 @@ func (m *Merger) filesByRangeOfType(view *View, from, to uint64, snapshotType sn
 	return
 }
 
+func tilesRange(files []*DirtySegment, r Range) bool {
+	end := r.From()
+	for _, f := range files {
+		if f.from != end {
+			return false
+		}
+		end = f.to
+	}
+	return end == r.To()
+}
+
+func (v *View) missingBodiesForTxIndex(r Range, files map[snaptype.Enum][]*DirtySegment) bool {
+	txs := files[snaptype2.Enums.Transactions]
+	if len(txs) == 0 || len(files[snaptype2.Enums.Bodies]) != 0 {
+		return false
+	}
+	snapDir := v.s.Dir()
+	path := snaptype2.Transactions.FileInfo(snapDir, r.From(), r.To()).Path
+	if v.s.indexedDirtyFilePaths(snaptype2.Enums.Transactions, path, snapDir) != nil {
+		return false
+	}
+	mask := snaptype.SegmentFileMask(r.From(), r.To(), snaptype2.Enums.Bodies)
+	_, _, found, err := version.FindFilesWithVersionsByPattern(filepath.Join(snapDir, mask))
+	return err == nil && !found
+}
+
+func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range) (out []Range) {
+	i := slices.IndexFunc(snaptype.MergeSteps, func(step uint64) bool { return step < r.To()-r.From() })
+	if i < 0 {
+		return nil
+	}
+	step := snaptype.MergeSteps[i]
+	for from := r.From(); from+step <= r.To(); from += step {
+		sub := NewRange(from, from+step)
+		tiled, unmerged := true, false
+		toMerge := m.filesByRange(v, snapTypes, sub.From(), sub.To())
+		for typ, files := range toMerge {
+			if len(files) == 0 && typ != v.s.baseSegType.Enum() {
+				continue
+			}
+			tiled = tiled && tilesRange(files, sub)
+			unmerged = unmerged || len(files) > 1
+		}
+		switch {
+		case !tiled || unmerged && v.missingBodiesForTxIndex(sub, toMerge):
+			out = append(out, m.smallerRanges(v, snapTypes, sub)...)
+		case unmerged:
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+// removeMergedFiles removes a merge output's files. A same-range input with an older segment version resolves to the
+// output's index names, so its index is kept unless the output's index was built: that replaced the file.
+func removeMergedFiles(sn snaptype.FileInfo, inputs []*DirtySegment, indexBuilt bool) {
+	_ = dir.RemoveFile(sn.Path)
+	_ = dir.RemoveFile(sn.Path + ".torrent")
+	for _, idx := range sn.Type.IdxFileNames(sn.From, sn.To) {
+		idxPath := filepath.Join(filepath.Dir(sn.Path), idx)
+		if !indexBuilt && slices.ContainsFunc(inputs, func(in *DirtySegment) bool {
+			return slices.ContainsFunc(in.indexes, func(x *recsplit.Index) bool { return x != nil && x.FilePath() == idxPath })
+		}) {
+			continue
+		}
+		_ = dir.RemoveFile(idxPath)
+		_ = dir.RemoveFile(idxPath + ".torrent")
+	}
+}
+
 func (m *Merger) mergeSubSegment(
 	ctx context.Context,
-	v *View,
 	sn snaptype.FileInfo,
 	toMerge []*DirtySegment,
 	snapDir string,
 	doIndex bool,
 	indexBuilder snaptype.IndexBuilder,
 ) (newDirtySegment *DirtySegment, err error) {
+	indexBuilt := false
 	defer func() {
 		if err == nil {
 			if rec := recover(); rec != nil {
@@ -104,24 +180,14 @@ func (m *Merger) mergeSubSegment(
 			}
 		}
 		if err != nil {
-			f := sn.Path
-			_ = dir.RemoveFile(f)
-			_ = dir.RemoveFile(f + ".torrent")
-			ext := filepath.Ext(f)
-			withoutExt := f[:len(f)-len(ext)]
-			_ = dir.RemoveFile(withoutExt + ".idx")
-			_ = dir.RemoveFile(withoutExt + ".idx.torrent")
-			isTxnType := strings.HasSuffix(withoutExt, snaptype2.Transactions.Name())
-			if isTxnType {
-				_ = dir.RemoveFile(withoutExt + "-to-block.idx")
-				_ = dir.RemoveFile(withoutExt + "-to-block.idx.torrent")
-			}
+			newDirtySegment.close()
+			removeMergedFiles(sn, toMerge, indexBuilt)
 		}
 	}()
 	if len(toMerge) == 0 {
 		return
 	}
-	if newDirtySegment, err = m.merge(ctx, v, toMerge, sn, snapDir, nil); err != nil {
+	if newDirtySegment, err = m.merge(ctx, toMerge, sn, snapDir); err != nil {
 		err = fmt.Errorf("mergeByAppendSegments: %w", err)
 		return
 	}
@@ -129,6 +195,7 @@ func (m *Merger) mergeSubSegment(
 	// new way to build index
 	if doIndex {
 		p := &background.Progress{}
+		indexBuilt = true // a partial build may already have replaced an index file
 		if err = buildIdx(ctx, sn, indexBuilder, m.chainConfig, m.tmpDir, p, m.lvl, m.logger); err != nil {
 			return
 		}
@@ -150,6 +217,22 @@ func buildIdx(ctx context.Context, sn snaptype.FileInfo, indexBuilder snaptype.I
 	return nil
 }
 
+// fileExist is replaced in tests, because Windows cannot remove a file that is still mapped.
+var fileExist = dir.FileExist
+
+func filesOnDisk(snapDir string, files []string) error {
+	for _, f := range files {
+		exists, err := fileExist(filepath.Join(snapDir, f))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("reused output %s is missing from disk", f)
+		}
+	}
+	return nil
+}
+
 // Merge does merge segments in given ranges
 func (m *Merger) Merge(
 	ctx context.Context,
@@ -163,7 +246,10 @@ func (m *Merger) Merge(
 ) (err error) {
 	v := snapshots.View()
 	defer v.Close()
+	return m.mergeInView(ctx, v, snapTypes, mergeRanges, snapDir, doIndex, onMerge, onDelete)
+}
 
+func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.Type, mergeRanges []Range, snapDir string, doIndex bool, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
 	if len(mergeRanges) == 0 {
 		return nil
 	}
@@ -175,16 +261,16 @@ func (m *Merger) Merge(
 	defer func() {
 		for _, r := range claimed {
 			for _, t := range snapTypes {
-				snapshots.ReleaseRange(t.Enum(), r.From(), r.To())
+				v.s.ReleaseRange(t.Enum(), r.From(), r.To())
 			}
 		}
 	}()
 	for _, r := range mergeRanges {
 		ok := true
 		for i, t := range snapTypes {
-			if !snapshots.TryAcquireRange(t.Enum(), r.From(), r.To()) {
+			if !v.s.TryAcquireRange(t.Enum(), r.From(), r.To()) {
 				for _, t2 := range snapTypes[:i] {
-					snapshots.ReleaseRange(t2.Enum(), r.From(), r.To())
+					v.s.ReleaseRange(t2.Enum(), r.From(), r.To())
 				}
 				ok = false
 				break
@@ -202,15 +288,41 @@ func (m *Merger) Merge(
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 
-	in := make(map[snaptype.Enum][]*DirtySegment)
-	out := make(map[snaptype.Enum][]*DirtySegment)
 	mergedFileNames := make([]string, 0, 16)
+	var in map[snaptype.Enum][]*DirtySegment
+	defer func() { // segments of a range that failed before integration
+		for _, segs := range in {
+			for _, s := range segs {
+				s.close()
+			}
+		}
+	}()
 
+	merged := 0
 	for _, r := range mergeRanges {
 		mergedFileNames = mergedFileNames[:0]
-		toMerge, err := m.filesByRange(v, r.From(), r.To())
-		if err != nil {
-			return err
+		in = make(map[snaptype.Enum][]*DirtySegment)
+		out := make(map[snaptype.Enum][]*DirtySegment)
+		toMerge := m.filesByRange(v, snapTypes, r.From(), r.To())
+		base := v.s.baseSegType
+		hasBase := slices.ContainsFunc(snapTypes, func(t snaptype.Type) bool { return t.Enum() == base.Enum() })
+		if hasBase && len(toMerge[base.Enum()]) == 0 {
+			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())
+		}
+		i := slices.IndexFunc(snapTypes, func(t snaptype.Type) bool {
+			files := toMerge[t.Enum()]
+			return len(files) > 0 && !tilesRange(files, r)
+		})
+		if i >= 0 || doIndex && v.missingBodiesForTxIndex(r, toMerge) {
+			if i >= 0 {
+				m.logger.Log(m.lvl, "[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
+			} else {
+				m.logger.Log(m.lvl, "[snapshots] Merge skipped, transaction index needs bodies", "from", r.From(), "to", r.To())
+			}
+			if err := m.mergeInView(ctx, v, snapTypes, m.smallerRanges(v, snapTypes, r), snapDir, doIndex, onMerge, onDelete); err != nil {
+				return err
+			}
+			continue
 		}
 		for snapType, t := range toMerge {
 			if out[snapType] == nil {
@@ -219,37 +331,100 @@ func (m *Merger) Merge(
 			out[snapType] = append(out[snapType], t...)
 		}
 
+		built := make([]*DirtySegment, 0, len(snapTypes))
+		outputs := make([]snaptype.FileInfo, 0, len(snapTypes))
+		var inputs []*DirtySegment
+		builtFileNames := make([]string, 0, len(snapTypes))
+		samePathTypes := make(map[snaptype.Enum]struct{})
+		abort := func() { // a later OpenFolder must not adopt the outputs of an unfinished range
+			for _, sn := range built {
+				sn.close()
+			}
+			if onDelete != nil {
+				_ = onDelete(ctx, slices.Clone(builtFileNames))
+			}
+			for i := range outputs {
+				removeMergedFiles(outputs[i], inputs, doIndex)
+			}
+		}
+		// A stopped merge already wrote these outputs; writing over the open files would fail on Windows.
+		reused := make(map[snaptype.Enum]struct{})
+		var reusedFiles []string
 		for _, t := range snapTypes {
+			if len(toMerge[t.Enum()]) == 0 { // a skipped type reuses nothing
+				continue
+			}
+			output := t.FileInfo(snapDir, r.From(), r.To())
+			if len(toMerge[t.Enum()]) == 1 && toMerge[t.Enum()][0].FilePath() == output.Path {
+				continue
+			}
+			if files := v.s.indexedDirtyFilePaths(t.Enum(), output.Path, snapDir); files != nil {
+				reused[t.Enum()] = struct{}{}
+				reusedFiles = append(reusedFiles, files...)
+			}
+		}
+		// The inputs are deleted after the builds, so a reused output must be on disk before and after them.
+		if err := filesOnDisk(snapDir, reusedFiles); err != nil {
+			return fmt.Errorf("merger.Merge: %w", err)
+		}
+		for _, t := range snapTypes {
+			output := t.FileInfo(snapDir, r.From(), r.To())
+			if len(toMerge[t.Enum()]) == 1 && toMerge[t.Enum()][0].FilePath() == output.Path {
+				samePathTypes[t.Enum()] = struct{}{}
+				out[t.Enum()] = nil
+				mergedFileNames = append(mergedFileNames, toMerge[t.Enum()][0].FilePath())
+				continue
+			}
+			if _, ok := reused[t.Enum()]; ok {
+				mergedFileNames = append(mergedFileNames, output.Path)
+				continue
+			}
 			newDirtySegment, err := m.mergeSubSegment(
 				ctx,
-				v,
-				t.FileInfo(snapDir, r.From(), r.To()),
+				output,
 				toMerge[t.Enum()],
 				snapDir,
 				doIndex,
-				snapshots.IndexBuilder(t),
+				v.s.IndexBuilder(t),
 			)
 			if err != nil {
+				abort()
 				return err
+			}
+			if newDirtySegment == nil { // the type has no visible file inside the range
+				continue
 			}
 			if in[t.Enum()] == nil {
 				in[t.Enum()] = make([]*DirtySegment, 0, len(toMerge[t.Enum()]))
 			}
 			in[t.Enum()] = append(in[t.Enum()], newDirtySegment)
-			mergedFileNames = append(mergedFileNames, newDirtySegment.FilePath())
+			built = append(built, newDirtySegment)
+			outputs = append(outputs, output)
+			inputs = append(inputs, toMerge[t.Enum()]...)
+			fileName := newDirtySegment.FilePath()
+			mergedFileNames = append(mergedFileNames, fileName)
+			builtFileNames = append(builtFileNames, fileName)
 		}
 
-		snapshots.LogStat("merge")
+		if err := filesOnDisk(snapDir, reusedFiles); err != nil {
+			abort()
+			return fmt.Errorf("merger.Merge: %w", err)
+		}
+
+		v.s.LogStat("merge")
 
 		if onMerge != nil {
-			if err := onMerge(mergedFileNames); err != nil {
+			if err := onMerge(slices.Clone(mergedFileNames)); err != nil {
+				abort()
 				return err
 			}
 		}
 
-		//TODO: or move it inside `integrateMergedDirtyFiles`, or move `integrateMergedDirtyFiles` here. Merge can be long - means call `integrateMergedDirtyFiles` earlier can make sense.
 		toMergeFileNames := make([]string, 0, 16)
-		for _, segments := range toMerge {
+		for enum, segments := range toMerge {
+			if _, ok := samePathTypes[enum]; ok {
+				continue
+			}
 			for _, segment := range segments {
 				toMergeFileNames = append(toMergeFileNames, segment.FilePaths(snapDir)...)
 			}
@@ -259,9 +434,13 @@ func (m *Merger) Merge(
 				return fmt.Errorf("merger.Merge: onDelete: %w", err)
 			}
 		}
+		m.integrateMergedDirtyFiles(v.s, in, out)
+		merged++
+		in = nil
 	}
-	m.integrateMergedDirtyFiles(snapshots, in, out)
-	m.logger.Log(m.lvl, "[snapshots] Merge done", "from", mergeRanges[0].from, "to", mergeRanges[0].to)
+	if merged > 0 {
+		m.logger.Log(m.lvl, "[snapshots] Merge done", "ranges", merged, "from", mergeRanges[0].from, "to", mergeRanges[len(mergeRanges)-1].to)
+	}
 	return nil
 }
 
@@ -285,7 +464,7 @@ func (m *Merger) integrateMergedDirtyFiles(snapshots *BaseRoSnapshots, in, out m
 			if newSeg.frozen {
 				dirtySegments.Walk(func(items []*DirtySegment) bool {
 					for _, item := range items {
-						if item.frozen || item.to > newSeg.to {
+						if item.frozen || item.from < newSeg.from || item.to > newSeg.to {
 							continue
 						}
 						if out[enum] == nil {
@@ -329,8 +508,8 @@ func (m *Merger) integrateMergedDirtyFiles(snapshots *BaseRoSnapshots, in, out m
 	}
 }
 
-func (m *Merger) merge(ctx context.Context, v *View, toMerge []*DirtySegment, targetFile snaptype.FileInfo, snapDir string, logEvery *time.Ticker) (*DirtySegment, error) {
-	var word = make([]byte, 0, 4096)
+func (m *Merger) merge(ctx context.Context, toMerge []*DirtySegment, targetFile snaptype.FileInfo, snapDir string) (*DirtySegment, error) {
+	word := make([]byte, 0, 4096)
 	var expectedTotal int
 	cList := make([]*seg.Decompressor, len(toMerge))
 	defer func() {

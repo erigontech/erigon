@@ -57,16 +57,22 @@ var migrations = map[kv.Label][]Migration{
 		dbSchemaVersion6,
 		dbSchemaVersion7,
 		dropLegacyE2Tables,
+		createPtcWindowEpochTable,
+		createExecutionPayloadEnvelopeSignaturesTable,
+		dropCodeCacheTable,
+		createPQRegistrationsTable,
 	},
 	dbcfg.TxPoolDB: {},
 	dbcfg.SentryDB: {},
 }
 
-type Callback func(tx kv.RwTx, progress []byte, isDone bool) error
-type Migration struct {
-	Name string
-	Up   func(db kv.RwDB, dirs datadir.Dirs, progress []byte, BeforeCommit Callback, logger log.Logger) error
-}
+type (
+	Callback  func(tx kv.RwTx, progress []byte, isDone bool) error
+	Migration struct {
+		Name string
+		Up   func(db kv.RwDB, dirs datadir.Dirs, progress []byte, BeforeCommit Callback, logger log.Logger) error
+	}
+)
 
 var (
 	ErrMigrationNonUniqueName   = errors.New("please provide unique migration name")
@@ -168,6 +174,10 @@ func (m *Migrator) PendingMigrations(tx kv.Tx) ([]Migration, error) {
 }
 
 func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
+	removeTarget := "<chaindata>"
+	if chaindata != "" {
+		removeTarget = dir.ShellQuote(chaindata)
+	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
 		if err != nil {
@@ -175,18 +185,14 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 		}
 		if ok {
 			switch {
-			case major > kv.DBSchemaVersion.Major:
-				return fmt.Errorf("cannot downgrade major DB version from %d to %d", major, kv.DBSchemaVersion.Major)
-			case major == kv.DBSchemaVersion.Major:
-				if minor > kv.DBSchemaVersion.Minor {
-					return fmt.Errorf("cannot downgrade minor DB version from %d.%d to %d.%d", major, minor, kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Major)
-				}
-			default:
-				if kv.DBSchemaVersion.Major != major {
-					return fmt.Errorf(
-						"cannot switch major DB version, db: %d, erigon: %d, try \"rm -rf %s\" if you are sure that you are running right version of erigon on right datadir",
-						major, kv.DBSchemaVersion.Major, chaindata)
-				}
+			case major > kv.DBSchemaVersion.Major || major == kv.DBSchemaVersion.Major && minor > kv.DBSchemaVersion.Minor:
+				return fmt.Errorf("%s was written by a newer Erigon (DB schema %d.%d), this Erigon supports %d.%d: run the newer Erigon, or remove %s to rebuild it from snapshots",
+					chaindata, major, minor, kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor, chaindata)
+			case major < kv.DBSchemaVersion.Major:
+				return fmt.Errorf(
+					"cannot switch major DB version, db: %d, erigon: %d, try `rm -rf %s` if you are sure that you are running right version of erigon on right datadir",
+					major, kv.DBSchemaVersion.Major, removeTarget,
+				)
 			}
 		}
 		return nil
@@ -195,6 +201,41 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	}
 
 	return nil
+}
+
+// NeedsUpgrade reports whether db has an older schema, so Apply must run with exclusive access:
+// an older rpcdaemon that has db open checks the version only at startup.
+func NeedsUpgrade(db kv.RoDB) (bool, error) {
+	if kv.HasLegacyDomainVals(db) {
+		return true, nil
+	}
+	var older bool
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
+		older = ok && (major < kv.DBSchemaVersion.Major || major == kv.DBSchemaVersion.Major && minor < kv.DBSchemaVersion.Minor)
+		return err
+	}); err != nil || older {
+		return older, err
+	}
+	return HasLegacyTxLookup(db)
+}
+
+// StampVersion refuses a DB from a newer schema or one that Apply must convert, then marks it with this binary's schema.
+// It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
+func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
+	if err := m.VerifyVersion(db, chaindata); err != nil {
+		return err
+	}
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has domain values of an older DB schema", chaindata)
+	}
+	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
+}
+
+// ExclusiveOpts are the options to open a DB with before Apply. A write that does not fit on the disk
+// must fail the commit: with a write map or a deferred sync it can get lost after a successful commit.
+func ExclusiveOpts(opts kv2.MdbxOpts) kv2.MdbxOpts {
+	return opts.Exclusive(true).WriteMap(false).Durable()
 }
 
 // Apply runs all pending migrations in order.
@@ -242,6 +283,7 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 
 		callbackCalled := false // commit function must be called if no error, protection against people's mistake
+		var stagesProgress []byte
 
 		logger.Info("Apply migration", "name", v.Name)
 		var progress []byte
@@ -253,9 +295,10 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 
 		// Each migration gets its own sub-directory inside dirs.Migrations for ETL temp files.
-		dirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
-		dir.MustExist(dirs.Tmp)
-		if err := v.Up(db, dirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
+		migrationDirs := dirs
+		migrationDirs.Tmp = filepath.Join(dirs.Migrations, v.Name)
+		dir.MustExist(migrationDirs.Tmp)
+		if err := v.Up(db, migrationDirs, progress, func(tx kv.RwTx, key []byte, isDone bool) error {
 			if !isDone {
 				if key != nil {
 					// Persist resumable progress in the migrations DB.
@@ -269,18 +312,10 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 			}
 			callbackCalled = true
 
-			// Capture the target DB's stage state for bug-report context, then record
-			// the migration as complete in the migrations-tracking DB.
-			stagesProgress, err := json.Marshal(tx)
-			if err != nil {
-				return err
-			}
-			return migrationsDB.Update(context.Background(), func(migTx kv.RwTx) error {
-				if err := migTx.Put(kv.Migrations, []byte(v.Name), stagesProgress); err != nil {
-					return err
-				}
-				return migTx.Delete(kv.Migrations, []byte("_progress_"+v.Name))
-			})
+			// Capture the target DB's stage state for bug-report context.
+			var err error
+			stagesProgress, err = json.Marshal(tx)
+			return err
 		}, logger); err != nil {
 			return fmt.Errorf("migrator.Apply.Up: %s, %w", v.Name, err)
 		}
@@ -288,9 +323,34 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		if !callbackCalled {
 			return fmt.Errorf("%w: %s", ErrMigrationCommitNotCalled, v.Name)
 		}
+		// Recorded only after Up committed: the migrations DB is a separate env.
+		if err := migrationsDB.Update(context.Background(), func(migTx kv.RwTx) error {
+			if err := migTx.Put(kv.Migrations, []byte(v.Name), stagesProgress); err != nil {
+				return err
+			}
+			return migTx.Delete(kv.Migrations, []byte("_progress_"+v.Name))
+		}); err != nil {
+			return fmt.Errorf("migrator.Apply: %s, %w", v.Name, err)
+		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
-	if err := db.Update(context.Background(), rawdb.WriteDBSchemaVersion); err != nil {
+	legacyTxLookup, err := HasLegacyTxLookup(db)
+	if err != nil {
+		return fmt.Errorf("migrator.Apply: %w", err)
+	}
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if kv.HasLegacyDomainVals(db) {
+			if err := upgradeDomainVals(tx, db.AllTables(), dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		if legacyTxLookup {
+			if err := upgradeTxLookup(tx, dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteDBSchemaVersion(tx)
+	}); err != nil {
 		return fmt.Errorf("migrator.Apply: %w", err)
 	}
 	logger.Info(

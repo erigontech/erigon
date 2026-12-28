@@ -48,13 +48,13 @@ Note that we've also specified which RPC namespaces to enable in the above comma
 
 ### Running remotely
 
-To start the daemon remotely - just don't set the `--datadir` flag:
+To start the daemon remotely - just don't set the `--datadir` flag. The private API is unauthenticated by default (see [TLS](#securing-the-communication-between-rpc-daemon-and-erigon-instance-via-tls-and-authentication)) and can rewind the chain, so bind it to a private address that only the daemon's host can reach, never to `0.0.0.0`:
 
 ```[bash]
 make erigon
-./build/bin/erigon --datadir=<your_data_dir> --private.api.addr=0.0.0.0:9090
+./build/bin/erigon --datadir=<your_data_dir> --private.api.addr=<erigon_private_ip>:9090
 make rpcdaemon
-./build/bin/rpcdaemon --private.api.addr=<erigon_ip>:9090 --txpool.api.addr=localhost:9090 --http.api=eth,erigon,web3,net,debug,trace,txpool
+./build/bin/rpcdaemon --private.api.addr=<erigon_private_ip>:9090 --http.api=eth,erigon,web3,net,debug,trace,txpool
 ```
 
 The daemon should respond with something like:
@@ -68,6 +68,11 @@ new block. When state cache is reasonably warm, it allows such remote RPC daemon
 block (i.e. to current state) with comparable performance to a local RPC daemon
 (around 2x slower vs 10x slower without state cache). Since there can be multiple such RPC daemons per one Erigon node,
 it may scale well for some workloads that are heavy on the current state queries.
+
+A remote RPC daemon cannot build the commitment trie, so `eth_getProof`, `eth_getAccount`, `eth_simulateV1`,
+`eth_getWitness`, `eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and the post-state root of
+pre-Byzantium receipts on a node with commitment history return an error asking for `--datadir`. Serve them from the
+embedded RPC or from an RPC daemon with `--datadir` on the Erigon machine.
 
 ### Healthcheck
 
@@ -89,7 +94,13 @@ Configuration of the health check is sent as POST body of the method.
 }
 ```
 
-Not adding a check disables that.
+Not adding a check disables it. For example, `{}` can return HTTP 200 with both checks
+marked `DISABLED`; this only confirms that the handler is reachable. Configure at
+least one check when using the endpoint as a readiness probe.
+
+If any `X-ERIGON-HEALTHCHECK` header is present, the handler uses the header checks
+and ignores the JSON body, regardless of the request method. Choose one input
+format per probe so that a body check is not silently left out.
 
 **`min_peer_count`** -- checks for minimum of healthy node peers. Requires
 `net` namespace to be listed in `http.api`.
@@ -205,9 +216,10 @@ If the `--http.url` flag is set, then `--http.addr` and `--http.port` with both 
 
 note that this is NOT geth-style IPC. for that, read the next section, IPC endpoint(geth-compatible)
 
-### HTTPS, HTTP2, and H2C
+### HTTPS and HTTP2
 
-Erigon supports HTTPS, HTTP2, and H2C out of the box. H2C is served by the default HTTP handler.
+Erigon serves HTTP/1.1 on the plain HTTP port and negotiates HTTP/2 over TLS via ALPN. Cleartext HTTP/2 is not
+served: a client that offers it, such as `curl --http2`, is answered on HTTP/1.1.
 
 To enable the HTTPS+HTTP2 server, add flag `--https.enabled`, along with providing flags `--https.cert="/path/to.cert"`
 and `--https.key=/path/to.key`
@@ -290,6 +302,8 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_getTransactionCount                    | Yes     |                                                       |
 | eth_getStorageAt                           | Yes     |                                                       |
 | eth_getStorageValues                       | Yes     |                                                       |
+| eth_getAccountInfo                         | Yes     |                                                       |
+| eth_exist                                  | Yes     | Erigon only: whether an account exists                |
 | eth_call                                   | Yes     |                                                       |
 | eth_callMany                               | Yes     |                                                       |
 | eth_callBundle                             | Yes     |                                                       |
@@ -306,29 +320,30 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_uninstallFilter                        | Yes     |                                                       |
 | eth_getLogs                                | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_accounts                               | No      | deprecated                                            |
+| eth_accounts                               | Yes     | always empty: Erigon holds no keys                    |
 | eth_sendRawTransaction                     | Yes     | `remote`.                                             |
 | eth_sendRawTransactionSync                 | Yes     | `remote`.                                             |
 | eth_sendTransaction                        | -       | not yet implemented                                   |
 | eth_sign                                   | No      | deprecated                                            |
-| eth_signTransaction                        | -       | not yet implemented                                   |
-| eth_fillTransaction                        | Yes     | Blob sidecar generation (KZG commitments/proofs from raw blobs) not yet supported |
+| eth_signTransaction                        | No      | deprecated                                            |
+| eth_fillTransaction                        | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_getProof                               | Yes     | Limited to last 100000 blocks                         |
+| eth_getProof                               | Yes     | Older blocks need commitment history                  |
+| eth_getAccount                             | Yes     | Same cost and block limits as eth_getProof            |
 |                                            |         |                                                       |
-| eth_mining                                 | Yes     | returns true if --mine flag provided                  |
+| eth_mining                                 | Yes     |                                                       |
 | eth_coinbase                               | Yes     |                                                       |
 | eth_hashrate                               | Yes     |                                                       |
 | eth_submitHashrate                         | Yes     |                                                       |
 | eth_getWork                                | Yes     |                                                       |
 | eth_submitWork                             | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_subscribe                              | Limited | Websock Only - newHeads,                              |
+| eth_subscribe                              | Limited | Websocket or IPC only - newHeads,                     |
 |                                            |         | newPendingTransactionsWithBody,                       |
 |                                            |         | newPendingTransactions,                               |
-|                                            |         | newPendingBlock                                       |
+|                                            |         | transactionReceipts, syncing,                         |
 |                                            |         | logs                                                  |
-| eth_unsubscribe                            | Yes     | Websock Only                                          |
+| eth_unsubscribe                            | Yes     | Websocket or IPC only                                 |
 |                                            |         |                                                       |
 | engine_exchangeCapabilities                | Yes     |                                                       |
 | engine_newPayloadV1                        | Yes     |                                                       |
@@ -354,6 +369,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | engine_getBlobsV1                          | Yes     |                                                       |
 | engine_getBlobsV2                          | Yes     | Added in Fusaka                                       |
 | engine_getBlobsV3                          | Yes     | Added with BPO3                                       |
+| engine_getBlobsV4                          | Yes     | Added in Amsterdam                                   |
 |                                            |         |                                                       |
 | testing_buildBlockV1                       | Yes     | Testing environments only, disabled by default        |
 | testing_commitBlockV1                      | Yes     | Testing environments only, disabled by default        |
@@ -368,13 +384,18 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_getRawHeader                         | Yes     |                                                       |
 | debug_getRawReceipts                       | Yes     |                                                       |
 | debug_getRawTransaction                    | Yes     |                                                       |
+| debug_getRawTransactions                   | Yes     |                                                       |
 | debug_storageRangeAt                       | Yes     | see https://github.com/erigontech/erigon/issues/14186 |
 | debug_setHead                              | Yes     |                                                       |
+| debug_traceBlock                           | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByHash                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByNumber                   | Yes     | Streaming (can handle huge results)                   |
 | debug_traceTransaction                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
+| debug_executionWitness                     | Yes     | Needs commitment history or the witness cache         |
+|                                            |         | (cache only with the RPC inside Erigon)               |
+| debug_intermediateRoots                    | Yes     | Needs `--prune.include-commitment-history`            |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
 | debug_setMemoryLimit                       | Yes     |                                                       |
@@ -387,13 +408,14 @@ The following table shows the current implementation status of Erigon's RPC daem
 | trace_replayBlockTransactions              | Yes     |                                                       |
 | trace_replayTransaction                    | Yes     |                                                       |
 | trace_block                                | Yes     |                                                       |
-| trace_filter                               | Yes     | no pagination, but streaming                          |
+| trace_filter                               | Yes     | Pagination with `after` and `count`, streaming        |
 | trace_get                                  | Yes     |                                                       |
 | trace_transaction                          | Yes     |                                                       |
 |                                            |         |                                                       |
 | txpool_content                             | Yes     | `remote`                                              |
 | txpool_contentFrom                         | Yes     | `remote`                                              |
 | txpool_status                              | Yes     | `remote`                                              |
+| txpool_inspect                             | Yes     | `remote`                                              |
 |                                            |         |                                                       |
 | eth_getCompilers                           | No      | deprecated                                            |
 | eth_compileLLL                             | No      | deprecated                                            |

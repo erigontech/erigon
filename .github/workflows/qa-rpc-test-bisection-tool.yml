@@ -26,6 +26,9 @@ jobs:
       CHAIN: mainnet
 
     steps:
+      - name: Clean workspace
+        run: find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -46,6 +49,9 @@ jobs:
           git -c advice.detachedHead=false clone --depth 1 --branch v1.61.0 https://github.com/erigontech/rpc-tests $GITHUB_WORKSPACE/rpc-tests
           cd $GITHUB_WORKSPACE/rpc-tests
           pip3 install -r requirements.txt
+
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
 
       - name: Create test script
         run: |
