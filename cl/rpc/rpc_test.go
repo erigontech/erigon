@@ -954,7 +954,7 @@ func TestExecutionPayloadEnvelopeRequestsRequireTheForkDigestOfTheSlot(t *testin
 	} {
 		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, test.layout)}
 		envelope.Message.BeaconBlockRoot = common.Hash{1}
-		envelope.Message.Payload.SlotNumber = test.slotEpoch * cfg.SlotsPerEpoch
+		envelope.Message.Payload.SlotNumber = (test.slotEpoch+1)*cfg.SlotsPerEpoch - 1
 		digest, err := clock.ComputeForkDigest(test.digestEpoch)
 		require.NoError(t, err)
 		slotDigest, err := clock.ComputeForkDigest(test.slotEpoch)
@@ -987,6 +987,7 @@ func TestExecutionPayloadEnvelopeRequestsRequireTheForkDigestOfTheSlot(t *testin
 				require.ErrorIs(t, err, ErrInvalidResponse)
 				require.ErrorContains(t, err, "fork digest")
 				require.Empty(t, got)
+				require.Empty(t, sentinel.bannedPeer)
 				require.Empty(t, sentinel.rewardedPeers)
 			})
 		}
