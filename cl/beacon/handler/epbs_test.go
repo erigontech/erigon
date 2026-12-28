@@ -673,9 +673,11 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 		payloadDueBps uint64
 		received      time.Time
 		persisted     bool
+		noBlobData    bool
 		want          bool
 	}{
-		{name: "accepted before data availability", received: slotStart.Add(payloadDue - time.Millisecond), want: true},
+		{name: "accepted before the deadline", received: slotStart.Add(payloadDue - time.Millisecond), want: true},
+		{name: "accepted before data availability", received: slotStart.Add(payloadDue - time.Millisecond), noBlobData: true, want: true},
 		{name: "persisted after deadline", received: slotStart.Add(payloadDue + time.Millisecond), persisted: true},
 		{name: "persisted at deadline", received: slotStart.Add(payloadDue), persisted: true},
 		{name: "uses configured payload due BPS", payloadDueBps: 4000, received: slotStart.Add(5 * time.Second)},
@@ -692,6 +694,7 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			fcu.HeadSlotVal = slot
 			fcu.HeadVal = root
 			fcu.ExecutionPayloadReceivedAt = map[common.Hash]time.Time{root: test.received}
+			fcu.IsBlobDataAvailableFn = func(blockRoot common.Hash) bool { return blockRoot == root && !test.noBlobData }
 			if test.persisted {
 				fcu.Envelopes[root] = &cltypes.SignedExecutionPayloadEnvelope{}
 			}
@@ -711,7 +714,7 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 			require.Equal(t, test.want, response.Data.PayloadPresent)
-			require.True(t, response.Data.BlobDataAvailable, "the blob data flag must not depend on the envelope")
+			require.Equal(t, !test.noBlobData, response.Data.BlobDataAvailable, "the blob data flag must not depend on the envelope")
 		})
 	}
 }
