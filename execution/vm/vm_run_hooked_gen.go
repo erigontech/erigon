@@ -433,9 +433,9 @@ frames:
 						continue run
 					}
 				}
-				if isColdOp[op] {
-					switch op {
-					case SIGNEXTEND:
+				if c := coldCase[op]; c != 0 {
+					switch c {
+					case coldSIGNEXTEND:
 						if sLen >= 2 && gasLeft >= GasFastStep {
 							gasLeft -= GasFastStep
 							back, x := stack.pop1Peek1()
@@ -458,7 +458,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SLT:
+					case coldSLT:
 						if sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x, y := stack.pop1Peek1()
@@ -472,7 +472,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SGT:
+					case coldSGT:
 						if sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x, y := stack.pop1Peek1()
@@ -486,7 +486,7 @@ frames:
 							pc++
 							continue run
 						}
-					case OR:
+					case coldOR:
 						if sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x, y := stack.pop1Peek1()
@@ -494,7 +494,7 @@ frames:
 							pc++
 							continue run
 						}
-					case XOR:
+					case coldXOR:
 						if sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x, y := stack.pop1Peek1()
@@ -502,7 +502,7 @@ frames:
 							pc++
 							continue run
 						}
-					case NOT:
+					case coldNOT:
 						if sLen >= 1 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x := stack.peek()
@@ -510,7 +510,7 @@ frames:
 							pc++
 							continue run
 						}
-					case BYTE:
+					case coldBYTE:
 						if sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							th, val := stack.pop1Peek1()
@@ -520,7 +520,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SHL:
+					case coldSHL:
 						if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							shift, value := stack.pop1Peek1()
@@ -542,7 +542,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SHR:
+					case coldSHR:
 						if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							shift, value := stack.pop1Peek1()
@@ -564,7 +564,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SAR:
+					case coldSAR:
 						if jt[SAR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							shift, value := stack.pop1Peek1()
@@ -585,7 +585,7 @@ frames:
 							pc++
 							continue run
 						}
-					case ADDRESS:
+					case coldADDRESS:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							callContext.gas, callContext.savedPC = gasLeft, pc
@@ -594,7 +594,7 @@ frames:
 							pc++
 							continue run
 						}
-					case ORIGIN:
+					case coldORIGIN:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							callContext.gas, callContext.savedPC = gasLeft, pc
@@ -603,7 +603,7 @@ frames:
 							pc++
 							continue run
 						}
-					case CALLER:
+					case coldCALLER:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							callContext.gas, callContext.savedPC = gasLeft, pc
@@ -612,14 +612,14 @@ frames:
 							pc++
 							continue run
 						}
-					case CALLDATASIZE:
+					case coldCALLDATASIZE:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(uint64(len(callContext.input)))
 							pc++
 							continue run
 						}
-					case CALLDATALOAD:
+					case coldCALLDATALOAD:
 						if sLen >= 1 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							x := stack.peek()
@@ -647,28 +647,28 @@ frames:
 							pc++
 							continue run
 						}
-					case CODESIZE:
+					case coldCODESIZE:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(uint64(len(callContext.Contract.Code)))
 							pc++
 							continue run
 						}
-					case GASPRICE:
+					case coldGASPRICE:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.push(evm.GasPrice)
 							pc++
 							continue run
 						}
-					case RETURNDATASIZE:
+					case coldRETURNDATASIZE:
 						if jt[RETURNDATASIZE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(uint64(len(evm.returnData)))
 							pc++
 							continue run
 						}
-					case COINBASE:
+					case coldCOINBASE:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							callContext.gas, callContext.savedPC = gasLeft, pc
@@ -677,21 +677,21 @@ frames:
 							pc++
 							continue run
 						}
-					case TIMESTAMP:
+					case coldTIMESTAMP:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(evm.Context.Time)
 							pc++
 							continue run
 						}
-					case NUMBER:
+					case coldNUMBER:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(evm.Context.BlockNumber)
 							pc++
 							continue run
 						}
-					case DIFFICULTY:
+					case coldDIFFICULTY:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							if evm.Context.PrevRanDao != nil {
@@ -703,7 +703,7 @@ frames:
 							pc++
 							continue run
 						}
-					case GASLIMIT:
+					case coldGASLIMIT:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							if evm.Context.MaxGasLimit {
@@ -714,7 +714,7 @@ frames:
 							pc++
 							continue run
 						}
-					case CHAINID:
+					case coldCHAINID:
 						if jt[CHAINID].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							chainId := evm.ChainRules().ChainID
@@ -722,7 +722,7 @@ frames:
 							pc++
 							continue run
 						}
-					case BASEFEE:
+					case coldBASEFEE:
 						if jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							baseFee := evm.Context.BaseFee
@@ -730,7 +730,7 @@ frames:
 							pc++
 							continue run
 						}
-					case BLOBBASEFEE:
+					case coldBLOBBASEFEE:
 						if jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							blobBaseFee := evm.Context.BlobBaseFee
@@ -738,28 +738,28 @@ frames:
 							pc++
 							continue run
 						}
-					case SLOTNUM:
+					case coldSLOTNUM:
 						if jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(evm.Context.SlotNumber)
 							pc++
 							continue run
 						}
-					case PC:
+					case coldPC:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(pc)
 							pc++
 							continue run
 						}
-					case MSIZE:
+					case coldMSIZE:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(uint64(callContext.Memory.Len()))
 							pc++
 							continue run
 						}
-					case MSTORE8:
+					case coldMSTORE8:
 						if sLen >= 2 && stack.peek().LtUint64(uint64(len(callContext.Memory.store))) && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							off, val := stack.pop2Uint64()
@@ -767,14 +767,14 @@ frames:
 							pc++
 							continue run
 						}
-					case GAS:
+					case coldGAS:
 						if sLen < stackLimit && gasLeft >= GasQuickStep {
 							gasLeft -= GasQuickStep
 							stack.pushRef().SetUint64(gasLeft)
 							pc++
 							continue run
 						}
-					case CALLDATACOPY:
+					case coldCALLDATACOPY:
 						if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 							gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 							memOffset, dataOffset, length := stack.pop3()
@@ -791,7 +791,7 @@ frames:
 							pc++
 							continue run
 						}
-					case CODECOPY:
+					case coldCODECOPY:
 						if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 							gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 							memOffset, codeOffset, length := stack.pop3()
@@ -805,7 +805,7 @@ frames:
 							pc++
 							continue run
 						}
-					case RETURNDATACOPY:
+					case coldRETURNDATACOPY:
 						if sLen >= 3 && jt[RETURNDATACOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 							gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 							memOffset, dataOffset, length := stack.pop3()
@@ -834,7 +834,7 @@ frames:
 							pc++
 							continue run
 						}
-					case KECCAK256:
+					case coldKECCAK256:
 						if sLen >= 2 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
 							gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
 							offset, size := stack.pop1Peek1()
@@ -842,7 +842,7 @@ frames:
 							pc++
 							continue run
 						}
-					case BLOBHASH:
+					case coldBLOBHASH:
 						if jt[BLOBHASH].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							idx := stack.peek()
@@ -855,7 +855,7 @@ frames:
 							pc++
 							continue run
 						}
-					case CLZ:
+					case coldCLZ:
 						if jt[CLZ].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastStep {
 							gasLeft -= GasFastStep
 							x := stack.peek()
@@ -864,7 +864,7 @@ frames:
 							pc++
 							continue run
 						}
-					case DUPN:
+					case coldDUPN:
 						if jt[DUPN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							code := callContext.Contract.Code
@@ -890,7 +890,7 @@ frames:
 							pc++
 							continue run
 						}
-					case SWAPN:
+					case coldSWAPN:
 						if jt[SWAPN].constantGas != 0 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							code := callContext.Contract.Code
@@ -916,7 +916,7 @@ frames:
 							pc++
 							continue run
 						}
-					case EXCHANGE:
+					case coldEXCHANGE:
 						if jt[EXCHANGE].constantGas != 0 && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							code := callContext.Contract.Code
@@ -943,7 +943,7 @@ frames:
 							pc++
 							continue run
 						}
-					case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+					case coldDUP9:
 						if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 							gasLeft -= GasFastestStep
 							stack.dup(int(op - DUP1))
