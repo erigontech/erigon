@@ -33,6 +33,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -44,6 +45,7 @@ import (
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	blobstoragemock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -715,6 +717,48 @@ func TestDataColumnSidecarsByRangeBeforeFirstStoredColumn(t *testing.T) {
 			require.Equal(t, tc.want, columnReplySlots(t, reply, clparams.FuluVersion))
 		})
 	}
+}
+
+func TestDataColumnSidecarsByRangeWithEmptyStore(t *testing.T) {
+	clock, cfg := columnRangeClock(clparams.FuluVersion)
+	first := clock.GetCurrentSlot() - 6
+	state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
+	ctx, server, client, _, db, store := setupDataColumnSidecarHandlerTestWithClock(t, clock, cfg, state)
+	das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, first+4)
+	require.Equal(t, first+5, state.GetEarliestAvailableSlot())
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for slot := first; slot <= first+5; slot++ {
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion)
+		block.Block.Slot = slot
+		if slot == first+5 {
+			block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{1})
+		}
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+	}
+	require.NoError(t, tx.Commit())
+
+	t.Run("serves blocks without blobs", func(t *testing.T) {
+		require.Empty(t, columnsByRangeReply(t, server, client, cfg, first, 5, []uint64{0}))
+	})
+	t.Run("ignores blobs at the advertised slot", func(t *testing.T) {
+		require.Empty(t, columnsByRangeReply(t, server, client, cfg, first, 7, []uint64{0}))
+	})
+}
+
+func TestDataColumnSidecarsByRangeRefusesStoreReadError(t *testing.T) {
+	f := newColumnHandlerFixture(t, 0, 1)
+	state := peerdasstate.NewPeerDasState(f.handlers.beaconConfig, &clparams.NetworkConfig{})
+	state.SetEarliestAvailableSlot(2)
+	f.handlers.peerdasStateReader = state
+	store := blobstoragemock.NewMockDataColumnStorage(gomock.NewController(t))
+	store.EXPECT().EarliestStoredSlot().Return(uint64(0), false, io.ErrUnexpectedEOF)
+	f.handlers.dataColumnStorage = store
+
+	require.NoError(t, f.serveByRange(t))
+	requireColumnResourceUnavailable(t, f.stream.response.Bytes())
 }
 
 func TestDataColumnSidecarsByRangeBlocksBelowCustodyRaise(t *testing.T) {

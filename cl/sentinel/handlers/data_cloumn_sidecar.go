@@ -99,9 +99,10 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		stored, found, err := c.dataColumnStorage.EarliestStoredSlot()
 		if err != nil {
 			log.Debug("failed to read the earliest stored column slot", "error", err)
-		}
-		if err != nil || !found {
 			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		}
+		if !found {
+			stored = earliest
 		}
 		checkBlobsUntil = min(stored, endSlot)
 		checkCustodyBelow = earliest
