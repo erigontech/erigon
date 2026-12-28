@@ -470,11 +470,12 @@ func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList
 		keys += len(slots)
 		wg.Go(func() { slotErr = prefetchDomain(ctx, db, kv.StorageDomain, slots) })
 	}
+	wg.Wait()
+	// Code is read after the accounts: an op that needs only the account must not wait behind code pages.
 	if cold.code {
 		keys += len(accs)
-		wg.Go(func() { codeErr = prefetchDomain(ctx, db, kv.CodeDomain, accs) })
+		codeErr = prefetchDomain(ctx, db, kv.CodeDomain, accs)
 	}
-	wg.Wait()
 	logBatchPrefetch(ctx, "state", keys, started, firstFailure(accErr, slotErr, codeErr))
 	return cold.storage && slotErr == nil
 }
