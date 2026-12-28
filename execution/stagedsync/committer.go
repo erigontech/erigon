@@ -51,6 +51,7 @@ type pendingBlock struct {
 	// txSeen: the exec loop saves this execution's changeset before the block's
 	// first txResult, replacing one an earlier execution left under the same hash.
 	txSeen bool
+	keys   *balKeys
 }
 
 // Tests use these counters to check which commitment path actually ran.
@@ -585,14 +586,16 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 	if cc.hasSeenBlockResult && req.blockNum <= cc.lastBlockResultSeen {
 		return
 	}
+	var keys *balKeys
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil {
-		cc.prefetchWrites(bal.ToWriteSet(req.bal, math.MaxUint32))
+		keys = hashBALKeys(req.bal)
+		cc.prefetchBAL(req.bal, keys)
 	}
 	mode := calcModeIncremental
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && dbg.BALDrivenCommitment {
 		mode = calcModeBALDriven
 	}
-	cc.pending[req.blockNum] = &pendingBlock{req: req, mode: mode}
+	cc.pending[req.blockNum] = &pendingBlock{req: req, mode: mode, keys: keys}
 	cc.maybeComputeAhead(ctx, req.blockNum)
 }
 
@@ -681,12 +684,12 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	// A block straddling an unfrozen step edge must checkpoint at that edge, else
 	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
 	// compute-ahead do this mid-block.
-	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	after, err := cc.checkpointStepsFromBAL(ctx, req, pb.keys, vm, base)
 	if err != nil {
 		fail(err)
 		return
 	}
-	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, targetOf(br))
+	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, pb.keys, vm, base, after, math.MaxUint32, targetOf(br))
 	if err != nil {
 		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
 		return
@@ -722,7 +725,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 // gives the state as of the edge. The returned root is discarded (no header to
 // verify mid-block). Runs before the block-end compute so that builds on it.
 // checkpointStepsFromBAL returns the tx index of its last checkpoint, -1 when it made none.
-func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req *blockRequest, vm *state.VersionMap, base state.StateReader) (int64, error) {
+func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader) (int64, error) {
 	after := int64(-1)
 	ss := cc.doms.StepSize()
 	if ss == 0 {
@@ -734,7 +737,7 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 		}
 		stepBr := &blockResult{BlockNum: req.blockNum, BlockHash: req.blockHash, lastTxNum: edge}
 		idx := uint32(edge - req.firstTxNum)
-		_, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, idx, targetOf(stepBr))
+		_, flushOwn, err := cc.computeRootFromBAL(ctx, req, keys, vm, base, after, idx, targetOf(stepBr))
 		if err != nil {
 			return after, fmt.Errorf("BAL-driven step-checkpoint at txNum %d: %w", edge, err)
 		}
@@ -754,7 +757,8 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 // checkpoints so the two can't drift. The BAL supplies the touched-key set; every value
 // (and the seeded EIP-161 removal) is read from the version map view over base, the
 // state before the block: the map holds every in-block write, so a later base adds nothing.
-func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) ([]byte, func() error, error) {
+// keys may be nil; the feed path then hashes the BAL keys itself.
+func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) ([]byte, func() error, error) {
 	reader := &asOfStateReader{sd: cc.doms, roTx: cc.roTx, txNum: t.lastTxNum + 1, dr: cc.asOfReader.dr, prefetched: cc.branchPrefetch, cur: vm, curTxNum: t.lastTxNum}
 	if cc.balUpdates == nil {
 		cc.balUpdates = cc.updates.NewEmpty()
@@ -773,8 +777,16 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 		cc.clearFoldedKeys()
 	}
 	cc.balBlock = true
-	cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
-	err := cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
+	var err error
+	if cc.branchPrefetch != nil {
+		if keys == nil {
+			keys = hashBALKeys(req.bal)
+		}
+		err = cc.emitBALFeed(cc.foldView(vm, t.lastTxNum, base), req.bal, keys, afterTxIndex, maxTxIndex)
+	} else {
+		cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
+		err = cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
+	}
 	cc.clearFoldedKeys()
 	if err != nil {
 		return nil, nil, fmt.Errorf("base read: %w", err)

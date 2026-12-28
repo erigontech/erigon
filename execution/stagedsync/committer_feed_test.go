@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
@@ -171,6 +172,67 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+func TestBALFeedMatchesWriteSetFeed(t *testing.T) {
+	addr := func(b byte) common.Address { return common.Address{19: b} }
+	key := func(b byte) accounts.StorageKey { return accounts.InternKey(common.Hash{31: b}) }
+	stor := func(index uint32, v uint64) *types.StorageChange {
+		return &types.StorageChange{Index: index, Value: *uint256.NewInt(v)}
+	}
+	list := types.BlockAccessList{
+		{Address: addr(1), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(5)}}},
+		{Address: addr(2), StorageChanges: []types.SlotChanges{
+			{Slot: key(1), Changes: []*types.StorageChange{stor(1, 7), stor(3, 0)}},
+			{Slot: key(2), Changes: []*types.StorageChange{stor(2, 9)}},
+		}},
+		{Address: addr(3), StorageReads: []common.Hash{{31: 1}}},
+		{
+			Address:        addr(4),
+			NonceChanges:   []*types.NonceChange{{Index: 3, Value: 1}},
+			CodeChanges:    []*types.CodeChange{{Index: 3, Bytecode: []byte{0x60, 0x00}}},
+			StorageChanges: []types.SlotChanges{{Slot: key(3), Changes: []*types.StorageChange{stor(3, 4)}}},
+		},
+		{Address: addr(5), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, StorageChanges: []types.SlotChanges{
+			{Slot: key(4), Changes: []*types.StorageChange{stor(2, 8)}},
+		}},
+		{Address: addr(6), NonceChanges: []*types.NonceChange{{Index: 2, Value: 3}}},
+		{Address: addr(7), CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: []byte{0x00}}}},
+	}
+	type account struct {
+		update commitment.Update
+		slots  map[[32]byte]string
+	}
+	collect := func(f *commitment.Feed) map[[32]byte]account {
+		out := map[[32]byte]account{}
+		for _, a := range f.Accounts {
+			slots := map[[32]byte]string{}
+			for _, s := range a.Slots {
+				slots[s.Hash] = string(s.Value)
+			}
+			out[a.Hash] = account{update: *a.Update, slots: slots}
+		}
+		require.Len(t, out, len(f.Accounts))
+		return out
+	}
+	for _, w := range []struct {
+		after int64
+		max   uint32
+	}{{-1, math.MaxUint32}, {-1, 1}, {1, 2}, {2, math.MaxUint32}, {3, math.MaxUint32}} {
+		vm := state.NewVersionMap(list)
+		vm.SetBaseTxNum(1)
+		view := func() *state.VersionMapView { return vm.View(1+uint64(min(w.max, 4)), nil) }
+
+		old := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+		old.accumulateTouched(bal.ToWriteSetAfter(list, w.after, w.max), nil)
+		require.NoError(t, old.emitTouchedFeed(view()))
+
+		cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+		require.NoError(t, cc.emitBALFeed(view(), list, hashBALKeys(list), w.after, w.max))
+
+		require.Equal(t, old.feed.Keys, cc.feed.Keys, "after %d max %d", w.after, w.max)
+		require.Equal(t, collect(&old.feed.Feed), collect(&cc.feed.Feed), "after %d max %d", w.after, w.max)
+	}
+}
+
 func TestComputeAheadFeedRootMatchesHexPatricia(t *testing.T) {
 	roots := make(map[bool][]byte)
 	for _, v3 := range []bool{false, true} {
@@ -221,7 +283,7 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	req := &blockRequest{blockNum: 2, firstTxNum: 2, lastTxNum: 3, bal: bal}
 	vm := state.NewVersionMap(req.bal)
 	vm.SetBaseTxNum(req.firstTxNum)
-	rh, _, err := cc.computeRootFromBAL(ctx, req, vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, commitTarget{blockNum: req.blockNum, lastTxNum: req.lastTxNum})
+	rh, _, err := cc.computeRootFromBAL(ctx, req, nil, vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, commitTarget{blockNum: req.blockNum, lastTxNum: req.lastTxNum})
 	require.NoError(t, err)
 	require.Equal(t, wantFeed, cc.feed.Keys > 0, "v3 compute-ahead folds through the feed")
 	if wantFeed {
