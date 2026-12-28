@@ -1187,9 +1187,17 @@ func (d *Downloader) PublishLocalChainTomlV2(inv *storagesnapshot.Inventory) err
 	d.takeResidencyCarry(pub)
 	d.startResidencyLoop()
 	d.lock.Lock()
+	changed := hash != d.lastV2InfoHash
 	d.lastV2InfoHash = hash
 	d.lock.Unlock()
-	d.logger.Info("[chaintoml] published v2 manifest", "infoHash", hash.HexString())
+	// Publish runs per slot while the generation changes only when a file
+	// becomes servable, so an Info line per call would read as a stream of
+	// generations that never happened.
+	if changed {
+		d.logger.Info("[chaintoml] published v2 manifest", "infoHash", hash.HexString())
+	} else {
+		d.logger.Debug("[chaintoml] republished v2 manifest unchanged", "infoHash", hash.HexString())
+	}
 
 	// Canary: if the inventory has Local files but the manifest we just
 	// wrote is essentially empty ("version = 2" is 12 bytes), something
