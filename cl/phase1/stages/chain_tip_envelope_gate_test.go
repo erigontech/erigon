@@ -570,7 +570,7 @@ func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
 			require.Equal(t, genesisSlot, anchor.LatestBlockHeader().Slot)
 			require.Equal(t, genesisSlot, anchor.GetLatestExecutionPayloadBid().Slot)
 
-			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
+			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 
 			require.Zero(t, f.sentinel.calls)
 			require.Zero(t, hits.Load())
