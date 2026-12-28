@@ -411,6 +411,8 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
 				return true
 			}
+		} else {
+			envelope, _ = c.forkChoiceReader.GetGossipEnvelope(blockRoot)
 		}
 		if envelope == nil {
 			if c.envelopeRebuilder != nil {
@@ -445,6 +447,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			break
 		}
 		if prepared == nil {
+			log.Debug("[Sentinel] execution payload envelope not served", "blockRoot", candidate.blockRoot, "peer", peerID)
 			continue
 		}
 		if c.responseBudgetSpent(start, count) {
