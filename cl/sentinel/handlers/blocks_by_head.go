@@ -52,6 +52,7 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	}
 	defer tx.Rollback()
 
+	encoder := ssz_snappy.NewEncoder(s)
 	currentRoot := req.BeaconRoot
 	for sent := range limit {
 		if c.responseBudgetSpent(start, sent) {
@@ -72,18 +73,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			break
 		}
 
-		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return err
-		}
-
 		if c.responseBudgetSpent(start, sent) {
 			break
 		}
-		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
-			return err
-		}
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
+		if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
 			return err
 		}
 
