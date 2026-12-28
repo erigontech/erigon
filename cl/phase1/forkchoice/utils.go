@@ -241,6 +241,17 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	// Guard against uint64 underflow during the first 3 epochs after genesis.
 	if newFinalized.Epoch > 3 {
 		slotToPrune := ((newFinalized.Epoch - 3) * f.beaconCfg.SlotsPerEpoch) - 1
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			slotToPrune = min(slotToPrune, header.Slot)
+			if f.forkGraph.HasBeaconStateOnDisk(root) {
+				break
+			}
+			root = header.ParentRoot
+		}
 		f.queuePrune(slotToPrune)
 	}
 }
