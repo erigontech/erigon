@@ -301,7 +301,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 		require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, getTestBlobSidecars(block.SignedBeaconBlockHeader())))
 		ids.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
 	}
-	c := &ConsensusHandlers{beaconConfig: &cfg, blobsStorage: storage, ethClock: getEthClock(t)}
+	c := &ConsensusHandlers{beaconConfig: &cfg, blobsStorage: storage}
 	for _, tc := range []struct {
 		name     string
 		protocol string
@@ -316,6 +316,7 @@ func TestRateLimitedBlobResponseIsCutToTheFirstBlockAfterTheLongestWait(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c.ctx = t.Context()
+				c.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg)
 				c.rateLimiter = newPeerRateLimiter()
 				c.indiciesDB = db
 				full := newHandlerTestStream(t, tc.protocol, tc.request)
