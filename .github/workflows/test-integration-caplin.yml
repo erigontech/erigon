@@ -46,12 +46,8 @@ jobs:
 
       - name: test-integration-caplin
         run: |
-          cd cl/spectest
-          if make tests; then
-            make mainnet 2>&1 | ../../tools/filter-test-output | tee run.log
-          else
-            echo "::warning::consensus spec test setup failed; skipping mainnet tests"
-          fi
+          cd cl/spectest && make tests
+          make mainnet 2>&1 | ../../tools/filter-test-output | tee run.log
 
       - name: Check that mainnet rejects an empty run
         run: make -C cl/spectest check-mainnet-guard

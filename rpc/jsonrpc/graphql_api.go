@@ -18,7 +18,6 @@ package jsonrpc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -31,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
-	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -116,6 +114,7 @@ type GraphQLAPI interface {
 	MaxPriorityFeePerGas(ctx context.Context) (string, error)
 	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
 	GetPendingTransactions(ctx context.Context) ([]types.Transaction, error)
+	GetPoolTransaction(ctx context.Context, hash common.Hash) (txn types.Transaction, ok bool, err error)
 }
 
 type GraphQLAPIImpl struct {
@@ -444,7 +443,7 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber
 		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.returnDataLimit)
 	}
 
-	if errors.Is(result.Err, vm.ErrExecutionReverted) {
+	if result.Failed() {
 		return &GraphQLCallResult{Data: result.Revert(), GasUsed: result.ReceiptGasUsed, Status: 0}, nil
 	}
 
@@ -509,4 +508,17 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		result = append(result, txn)
 	}
 	return result, nil
+}
+
+// GetPoolTransaction returns ok=false when the pool does not hold the transaction or is not available.
+func (api *GraphQLAPIImpl) GetPoolTransaction(ctx context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	raw, err := poolRawTransaction(ctx, api.txPool, hash)
+	if err != nil || raw == nil {
+		return nil, false, err
+	}
+	txn, err := types.DecodeWrappedTransaction(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding pool transaction %x: %w", hash, err)
+	}
+	return txn, true, nil
 }
