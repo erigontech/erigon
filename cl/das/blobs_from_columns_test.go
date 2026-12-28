@@ -2314,3 +2314,32 @@ func TestBlobRecoveryBacksOffWhenAColumnCannotBeOpenedBesideAnUnreadableOne(t *t
 		g.requireAllColumnsStored(t)
 	})
 }
+
+func TestBlobRecoveryKeepsAColumnThatReadOnceWhenTheMetadataArrivesAtTheRetryLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		var g *gossipRecovery
+		fs := &faultyColumnFs{}
+		g = startRecoveryOnFaultyColumns(t, 64, fs)
+		fs.openErr = func(name string) error {
+			if strings.HasSuffix(name, "_0") && attempts.Add(1) == maxUnreadableColumnRetries+1 {
+				return g.d.tryScheduleRecover(recoveryTestSlot, g.root, g.metadata)
+			}
+			return nil
+		}
+		fs.readErr = func(name string) error {
+			if strings.HasSuffix(name, "_5") || (strings.HasSuffix(name, "_3") && attempts.Load() > 1) {
+				return syscall.EIO
+			}
+			return nil
+		}
+
+		g.schedule(t)
+		time.Sleep(40 * blobRecoveryValidationRetryInterval)
+		synctest.Wait()
+
+		require.Greater(t, attempts.Load(), int32(maxUnreadableColumnRetries+1))
+		requireBlobRecoveryReleased(t, g.d, g.root)
+		require.Zero(t, fs.removes.Load(), "removals of a column that was read once")
+	})
+}

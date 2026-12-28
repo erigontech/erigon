@@ -990,6 +990,7 @@ func (d *peerdas) retryUnreadableBlobRecovery(request recoverBlobsRequest, unrea
 	for _, column := range unreadableColumns {
 		failures[column]++
 	}
+	d.unreadableRetries[request.blockRoot] = retries + 1
 	if retries >= maxUnreadableColumnRetries {
 		persistentColumns = unreadableColumns
 		for _, failed := range failures {
@@ -1000,7 +1001,6 @@ func (d *peerdas) retryUnreadableBlobRecovery(request recoverBlobsRequest, unrea
 		d.recoveringMutex.Unlock()
 		return false, persistentColumns
 	}
-	d.unreadableRetries[request.blockRoot] = retries + 1
 	d.recoveringMutex.Unlock()
 	return d.delayBlobRecoveryBy(request, blobRecoveryValidationRetryInterval<<retries), nil
 }
@@ -1544,6 +1544,12 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				acceptedColumns := make([]uint64, 0, len(existingColumns))
 				var unreadableColumns, unremovedColumns []int64
 				var unreadableErr error
+				warnUnreadable := func() {
+					if len(unreadableColumns) > 0 {
+						log.Warn("[blobsRecover] failed to read column sidecars", "slot", slot, "blockRoot", blockRoot,
+							"unreadableColumns", len(unreadableColumns), "err", unreadableErr)
+					}
+				}
 				for _, columnIndex := range existingColumns {
 					if ctx.Err() != nil {
 						return
@@ -1559,6 +1565,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 							if len(unreadableColumns) > 0 {
 								delay = unreadableColumnRetryCap
 							}
+							warnUnreadable()
 							retryScheduled = d.delayBlobRecoveryBy(toRecover, delay)
 							return
 						}
@@ -1596,10 +1603,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 					}
 					acceptedColumns = append(acceptedColumns, columnIndex)
 				}
-				if len(unreadableColumns) > 0 {
-					log.Warn("[blobsRecover] failed to read column sidecars", "slot", slot, "blockRoot", blockRoot,
-						"unreadableColumns", len(unreadableColumns), "err", unreadableErr)
-				}
+				warnUnreadable()
 				if len(acceptedColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 {
 					log.Debug("[blobsRecover] not enough well-formed columns to recover", "slot", slot, "blockRoot", blockRoot, "acceptedColumns", len(acceptedColumns), "existingColumns", len(existingColumns))
 					if len(unreadableColumns) > 0 && ctx.Err() == nil {
