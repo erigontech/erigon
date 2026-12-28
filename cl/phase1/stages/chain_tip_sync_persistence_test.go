@@ -271,6 +271,8 @@ func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.cfg.forkChoice.DumpBeaconStateOnDisk(f.graph.parentState))
 	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+	_, _, err = f.cfg.forkChoice.GetHeadNode()
+	require.NoError(t, err)
 	f.graph.ForkGraph = failingDumpForkGraph{ForkGraph: f.graph.ForkGraph, err: errors.New("unexpected dump")}
 	f.graph.onState = func() { t.Error("unexpected state lookup for an existing dump") }
 
