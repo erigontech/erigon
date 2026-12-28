@@ -854,6 +854,10 @@ func TestSearchTransactionsSkipsCoinbaseWithoutBlockData(t *testing.T) {
 	require.Len(t, page.Receipts, 1)
 	require.True(t, page.FirstPage)
 	require.True(t, page.LastPage)
+
+	before, err := api.SearchTransactionsBefore(ctx, addr, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, page, before)
 }
 
 func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
