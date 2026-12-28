@@ -3307,7 +3307,20 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		return fmt.Errorf("%w: block conflicts with a previously validated proposal", errPublishedBlockValidation)
 	}
 	// Broadcast the block and its blobs
-	if err := a.publishGossip(ctx, gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
+	if a.gossipManager == nil {
+		return errors.New("gossip publisher unavailable")
+	}
+	blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	publish := func(topic string, data []byte) error {
+		if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, data); err != nil {
+			return fmt.Errorf("publish %s: %w", topic, err)
+		}
+		return nil
+	}
+	if err := publish(gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
 		return err
 	}
 	if onBlockPublished != nil {
@@ -3320,7 +3333,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 
 	if blk.Version() < clparams.FuluVersion {
 		for idx, blob := range blobsSidecarsBytes {
-			if err := a.publishGossip(ctx, gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
+			if err := publish(gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
 				return err
 			}
 		}
@@ -3345,7 +3358,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		}
 		for i, column := range columnsSidecars {
 			subnet := das.ComputeSubnetForDataColumnSidecar(column.Index)
-			if err := a.publishGossip(ctx, gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
+			if err := publish(gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
 				return err
 			}
 		}

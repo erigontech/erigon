@@ -145,6 +145,7 @@ func TestPostEthV4ValidatorBlockWithoutPayloadServesEnvelopeAfterPublish(t *test
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
 	clock.EXPECT().GetSlotTime(slot).Return(time.Now()).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(slot/handler.beaconChainCfg.SlotsPerEpoch).Return(common.Bytes4{}, nil).AnyTimes()
 	handler.ethClock = clock
 
 	recorder := httptest.NewRecorder()
@@ -168,7 +169,7 @@ func TestPostEthV4ValidatorBlockWithoutPayloadServesEnvelopeAfterPublish(t *test
 	root := common.Hash(blockRoot)
 
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), common.Bytes4{}, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	handler.gossipManager = gossipManager
 	blockService := network_services_mock.NewMockBlockService(ctrl)
 	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).Return(nil)

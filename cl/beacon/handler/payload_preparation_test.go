@@ -1780,8 +1780,8 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	handler.blobStoage = storage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.DenebVersion)
@@ -1808,7 +1808,7 @@ func TestMissingLegacySelfBuildEnvelopeDoesNotFailBlockPublication(t *testing.T)
 	fcu.OnTickFn = func(uint64) {}
 	handler.indiciesDB = updateFailingDB{RwDB: handler.indiciesDB, err: errors.New("stop after persistence")}
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
