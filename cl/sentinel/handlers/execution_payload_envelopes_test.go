@@ -753,6 +753,19 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMissingCanonicalEnvelope(t *test
 	require.Len(t, rebuilder.called, 1)
 }
 
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+	delete(rebuilder.envelopes, roots[1])
+
+	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
+	require.Empty(t, rebuilder.called)
+
+	fc.IsEnvelopeRejectedFunc = func(root common.Hash) bool { return root == roots[1] }
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
+}
+
 func TestExecutionPayloadEnvelopesByRootDoesNotRebuildRejectedRoot(t *testing.T) {
 	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
 	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
