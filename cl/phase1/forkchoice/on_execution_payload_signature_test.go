@@ -868,6 +868,40 @@ func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
 	}
 }
 
+type secondParkForkGraph struct {
+	*replayingEnvelopeForkGraph
+	parks        int
+	onSecondPark func()
+}
+
+func (g *secondParkForkGraph) IsEnvelopeRejected(root common.Hash) bool {
+	g.parks++
+	if g.parks == 2 {
+		g.onSecondPark()
+	}
+	return g.replayingEnvelopeForkGraph.IsEnvelopeRejected(root)
+}
+
+func TestImportWakesRetryWhenParkedCopyIsGoneAfterUnlock(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	stubBLSVerify(t)
+	store.emitters = beaconevents.NewEventEmitter()
+	root := signed.Message.BeaconBlockRoot
+	store.pendingEnvelopes.Add(root, forged)
+	store.forkGraph = &secondParkForkGraph{
+		replayingEnvelopeForkGraph: store.forkGraph.(*replayingEnvelopeForkGraph),
+		onSecondPark:               func() { store.pendingEnvelopes.Remove(root) },
+	}
+
+	store.mu.Lock()
+	store.queuePendingEnvelopeWhileYieldingForkChoiceLock(signed, queueMissingEnvelope, time.Now())
+	store.mu.Unlock()
+
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, signed, parked)
+	require.Len(t, store.emitters.PendingEnvelopeRetryWake(), 1)
+}
+
 func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) {
 	receivedAt := time.Unix(1_700_000_000, 0)
 	for name, park := range map[string]func(*testing.T, *ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
