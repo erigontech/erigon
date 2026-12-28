@@ -1071,8 +1071,10 @@ type anchorEnvelopeRecoverer func(context.Context) error
 // a bid copied from the last inline payload, which has no envelope.
 func anchorHasNoEnvelope(anchor *state.CachingBeaconState) bool {
 	cfg := anchor.BeaconConfig()
-	blockSlot := anchor.LatestBlockHeader().Slot
-	return blockSlot == cfg.GenesisSlot || state.GetEpochAtSlot(cfg, blockSlot) < cfg.GloasForkEpoch
+	if bid := anchor.GetLatestExecutionPayloadBid(); bid != nil && bid.Slot == cfg.GenesisSlot {
+		return true
+	}
+	return state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
 }
 
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.

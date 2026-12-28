@@ -559,12 +559,16 @@ func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
 			header := f.graph.parentState.LatestBlockHeader()
 			header.Slot = genesisSlot
 			f.graph.parentState.SetLatestBlockHeader(&header)
+			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
+			bid.Slot = genesisSlot
+			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
 			require.NoError(t, f.graph.parentState.SetSlot(genesisSlot+emptySlots))
 			f.graph.current = store.AnchorRoot()
 			anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
 			require.NoError(t, err)
 			require.Equal(t, genesisSlot+emptySlots, anchor.Slot())
 			require.Equal(t, genesisSlot, anchor.LatestBlockHeader().Slot)
+			require.Equal(t, genesisSlot, anchor.GetLatestExecutionPayloadBid().Slot)
 
 			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
