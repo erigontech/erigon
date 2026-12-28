@@ -1103,16 +1103,17 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 	}
 
+	// Convergence re-runs the whole message, so the state is reset per iteration
+	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
+
 	// EIP-2929 also pre-warms the created contract, whose address the EVM derives from the
 	// sender's nonce in the state, not from the request.
 	if args.To == nil {
-		sender, err := reader.ReadAccountData(accounts.InternAddress(*args.From))
+		nonce, err := ts.GetNonce(accounts.InternAddress(*args.From))
 		if err != nil {
 			return nil, err
-		}
-		var nonce uint64
-		if sender != nil {
-			nonce = sender.Nonce
 		}
 		excl[types.CreateAddress(*args.From, nonce)] = struct{}{}
 	}
@@ -1122,11 +1123,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	if args.AccessList != nil {
 		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
-
-	// Convergence re-runs the whole message, so the state is reset per iteration
-	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
-	ts := state.NewPooled(reader)
-	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.

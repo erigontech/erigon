@@ -994,7 +994,7 @@ func TestCreateAccessListGasUsedAtCalldataFloor(t *testing.T) {
 
 // A caller-supplied entry for the recipient keeps only the storage keys the transaction accesses.
 // A plain transfer accesses none, so the entry is dropped and the gas is that of an empty list.
-func TestCreateAccessListDropsUnaccessedRecipientKeys(t *testing.T) {
+func TestCreateAccessListDropsUnusedRecipientKeys(t *testing.T) {
 	pragueOsaka := chain.AllProtocolChanges.Copy()
 	pragueOsaka.AmsterdamTime = nil
 	m, _, bank := fundedBankGenesis(t, pragueOsaka)
