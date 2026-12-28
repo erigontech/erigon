@@ -104,7 +104,7 @@ func fastOps() []fastOp {
 
 // coldOps are cheap constant-gas ops that run inline in a second switch after
 // the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
-// as it was; DUP9-16 share one case, or Go compiles it to a jump table.
+// as it was.
 func coldOps() []fastOp {
 	op := func(name, execute string) fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasQuickStep", push: 1}
@@ -420,8 +420,7 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-// fastCases returns the case labels of ops and the code of each case.
-func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
+func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string, caseOf []int) {
 	for i := range ops {
 		o := &ops[i]
 		var cond []string
@@ -460,19 +459,20 @@ func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 			stackCond = append(stackCond, "gasLeft >= "+gas)
 			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
 		}
-		// Ops with the same code share a case: each case deepens run's compare tree.
+		// Ops with the same code share a case: each case deepens the hot switch's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
 			names[n-1] += ", " + o.name
+			caseOf = append(caseOf, n-1)
 			continue
 		}
+		caseOf = append(caseOf, len(names))
 		names, codes = append(names, o.name), append(codes, code)
 	}
-	return names, codes
+	return names, codes, caseOf
 }
 
-// fastSwitch switches on op over the cases of fastCases.
 func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
-	names, codes := fastCases(srcs, ops)
+	names, codes, _ := fastCases(srcs, ops)
 	var b strings.Builder
 	b.WriteString("switch op {\n")
 	for i := range names {
@@ -485,17 +485,17 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 // coldSwitch switches on the dense case number coldCase gives op, so Go compiles it
 // to a jump table and a generic op needs one lookup and one branch to skip it.
 func coldSwitch(srcs map[string][]byte, ops []fastOp) (switches, table string) {
-	names, codes := fastCases(srcs, ops)
+	names, codes, caseOf := fastCases(srcs, ops)
 	var b, t strings.Builder
-	b.WriteString("if c := coldCase[op]; c != 0 {\nswitch c {\n")
-	t.WriteString("\n// coldCase numbers the cases of run's second fast-path switch from 1; 0 is no case.\nvar coldCase = [256]uint8{\n")
+	b.WriteString("switch coldCase[op] {\n")
 	for i := range names {
 		fmt.Fprintf(&b, "case %d: // %s\n%s", i+1, names[i], codes[i])
-		for name := range strings.SplitSeq(names[i], ", ") {
-			fmt.Fprintf(&t, "%s: %d,\n", name, i+1)
-		}
 	}
-	b.WriteString("}\n}\n")
+	b.WriteString("}\n")
+	t.WriteString("\n// coldCase numbers the cases of run's second fast-path switch from 1; 0 is no case.\nvar coldCase = [256]uint8{\n")
+	for i := range ops {
+		fmt.Fprintf(&t, "%s: %d,\n", ops[i].name, caseOf[i]+1)
+	}
 	t.WriteString("}\n")
 	return b.String(), t.String()
 }
