@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -120,7 +121,7 @@ func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 			c := &ConsensusHandlers{
 				ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
 				beaconDB: tests.NewMockBlockReader(), forkChoiceReader: &mock_services.ForkChoiceStorageMock{
-					Headers: map[common.Hash]*cltypes.BeaconBlockHeader{{}: {Slot: 99}},
+					HeadSlotVal: 99,
 				},
 				rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
@@ -265,13 +266,6 @@ func TestBlocksByRootHandler(t *testing.T) {
 // start_slot <= slot < start_slot+count. Empty slots inside the range are left out, not replaced by
 // blocks after it.
 func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
-	slotRange := func(start, n uint64) []uint64 {
-		slots := make([]uint64, n)
-		for i := range slots {
-			slots[i] = start + uint64(i)
-		}
-		return slots
-	}
 	for _, tc := range []struct {
 		name        string
 		blockSlots  []uint64
@@ -329,6 +323,32 @@ func TestBeaconBlocksByRangeHandlerStaysInRequestedRange(t *testing.T) {
 	}
 }
 
+func TestBeaconBlocksByRangeAnswersServerErrorWithoutAHead(t *testing.T) {
+	_, db := setupStore(t)
+	forkChoice := mock_services.NewForkChoiceStorageMock(t)
+	forkChoice.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
+		return forkchoice.ForkChoiceNode{}, 0, errors.New("no justified state")
+	}
+	cfg := clparams.MainnetBeaconConfig
+	c := &ConsensusHandlers{
+		ctx: t.Context(), beaconDB: tests.NewMockBlockReader(), indiciesDB: db, beaconConfig: &cfg,
+		forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
+	}
+	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
+		&cltypes.BeaconBlocksByRangeRequest{StartSlot: 100, Count: 1, Step: 1})
+	require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+	stream.request = bytes.NewReader(stream.response.Bytes())
+	requireResponseCode(t, stream, ServerErrorPrefix)
+}
+
+func slotRange(start, n uint64) []uint64 {
+	slots := make([]uint64, n)
+	for i := range slots {
+		slots[i] = start + uint64(i)
+	}
+	return slots
+}
+
 func writeLinkedBlocks(t *testing.T, store *tests.MockBlockReader, db kv.RwDB, slots ...uint64) map[uint64]common.Hash {
 	t.Helper()
 	roots := make(map[uint64]common.Hash, len(slots))
@@ -362,8 +382,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		anchorSlot      *uint64
 		frozenFrom      uint64
 		frozenTo        uint64
-		notIndexed      bool
+		indexedFrom     uint64
 		headChainSlots  []uint64
+		headBlockSlots  []uint64
 		missingBodies   []uint64
 		start           uint64
 		count           uint64
@@ -379,6 +400,13 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "after the head", blockSlots: slots, start: 111, count: 10},
 		{name: "empty slot and a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 2, wantUnavailable: true},
 		{name: "head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 112, count: 1, wantUnavailable: true},
+		{name: "held head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, headBlockSlots: []uint64{112}, start: 112, count: 32, want: []uint64{112}},
+		{name: "held blocks after the indexed ones", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115, 117}, headBlockSlots: []uint64{112, 113, 115, 117}, start: 111, count: 5, want: []uint64{112, 113, 115}},
+		{name: "a later block after the indexed ones is not held", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115}, headBlockSlots: []uint64{112, 115}, start: 111, count: 5, want: []uint64{112}},
+		{name: "the first block after the indexed ones is not held", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112, 113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
+		{name: "held blocks with an unknown parent", blockSlots: slots, headChainSlots: []uint64{113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
+		{name: "more held blocks than the response limit", blockSlots: slots, headChainSlots: slotRange(110, 120), headBlockSlots: slotRange(111, 119), start: 111, count: 128, want: slotRange(111, MaxRequestsBlocks)},
+		{name: "indexed block without a body that fork choice holds", blockSlots: slots, headBlockSlots: []uint64{101}, missingBodies: []uint64{101}, start: 101, count: 1, want: []uint64{101}},
 		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
 		{name: "empty slot before a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 112}, start: 111, count: 1},
 		{name: "empty slot older than the fork choice blocks", blockSlots: slots, headChainSlots: []uint64{110, 111}, start: 102, count: 1},
@@ -405,11 +433,16 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "range below an anchor with an unknown parent", anchorSlot: new(uint64(64)), blockSlots: []uint64{66}, start: 10, count: 5, wantUnavailable: true},
 		{name: "empty slot after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
 		{name: "range starts after a block of another chain", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, start: 102, count: 2, wantUnavailable: true},
-		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
-		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
-		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, notIndexed: true, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
+		{name: "empty slot in snapshots that are not indexed", frozenTo: 1000, indexedFrom: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, start: 102, count: 2, want: []uint64{103}},
+		{name: "empty range in snapshots that are not indexed", frozenTo: 1000, indexedFrom: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
+		{name: "range crosses the first snapshot", frozenFrom: 102, frozenTo: 1000, indexedFrom: 1000, blockSlots: []uint64{103}, headChainSlots: []uint64{2000}, start: 101, count: 5, wantUnavailable: true},
 		{name: "empty slots across the last snapshot", frozenTo: 106, blockSlots: slots, start: 104, count: 7, want: []uint64{110}},
-		{name: "range after the last snapshot that is not indexed", frozenTo: 106, notIndexed: true, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6, wantUnavailable: true},
+		{name: "range after the last snapshot that is not indexed", frozenTo: 106, indexedFrom: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6, wantUnavailable: true},
+		{name: "block after a last snapshot that is not indexed", frozenTo: 106, indexedFrom: 106, blockSlots: slots, start: 104, count: 7, want: []uint64{110}},
+		{name: "block in a range that starts after a last snapshot that is not indexed", frozenTo: 106, indexedFrom: 106, blockSlots: slots, start: 108, count: 7, want: []uint64{110}},
+		{name: "empty range after a last snapshot that is not indexed", frozenTo: 106, indexedFrom: 106, blockSlots: slots, headChainSlots: []uint64{2000}, start: 104, count: 6},
+		{name: "last snapshot ends before the parent of the first block", frozenTo: 103, indexedFrom: 106, blockSlots: slots, start: 104, count: 7, wantUnavailable: true},
+		{name: "last snapshot has more empty slots than the search limit", frozenTo: 300, indexedFrom: 300, blockSlots: []uint64{100, 310}, start: 300, count: 20, wantUnavailable: true},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
 		{name: "after a genesis head", headChainSlots: []uint64{0}, start: 1, count: 5},
@@ -419,9 +452,9 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			store := tests.NewMockBlockReader()
 			roots := writeLinkedBlocks(t, store, db, tc.blockSlots...)
 			store.FrozenFrom, store.FrozenTo = tc.frozenFrom, tc.frozenTo
-			if tc.notIndexed {
+			if tc.indexedFrom > 0 {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.TruncateCanonicalChain(tx, 0)
+					return beacon_indicies.DeleteCanonicalRootsBetween(tx, 0, tc.indexedFrom)
 				}))
 			}
 			if tc.anchorSlot != nil {
@@ -439,8 +472,13 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 				if !ok {
 					root = common.Hash{0x98, byte(slot)}
 				}
+				forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: slot, ParentRoot: forkChoice.HeadVal}
+				if slices.Contains(tc.headBlockSlots, slot) {
+					block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+					block.Block.Slot = slot
+					forkChoice.Blocks[root] = block
+				}
 				forkChoice.HeadVal, forkChoice.HeadSlotVal = root, slot
-				forkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: slot}
 			}
 			forkChoice.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 				require.Equal(t, forkChoice.HeadVal, root)

@@ -19,6 +19,8 @@ package handlers
 import (
 	"errors"
 	"math"
+	"slices"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 
@@ -85,7 +87,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			continue
 		}
 		if slot > nextSlot {
-			linked, err := isLastRootBefore(tx, block.Block.ParentRoot, nextSlot)
+			linked, err := c.isLastRootBefore(tx, block.Block.ParentRoot, nextSlot)
 			if err != nil {
 				return err
 			}
@@ -95,20 +97,10 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			}
 		}
 
-		// Read the fork digest
-		forkDigest, err := c.ethClock.ComputeForkDigest(slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return err
-		}
-
 		if c.responseBudgetSpent(start, written) {
 			break
 		}
-		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
-			return err
-		}
-		// obtain block and write
-		if err := encoder.Encode(block); err != nil {
+		if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
 			return err
 		}
 		written++
@@ -118,31 +110,82 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	if written > 0 || req.Count == 0 {
 		return nil
 	}
-	if !blockNotHeld && req.StartSlot > 0 {
-		if empty, err := c.rangeIsEmpty(tx, nextSlot, endSlot); err != nil || empty {
-			return err
+	code := byte(ResourceUnavailablePrefix)
+	if req.StartSlot > 0 {
+		blocks, empty, err := c.readRangeOfHead(tx, nextSlot, endSlot)
+		if err != nil {
+			log.Debug("[Sentinel] beaconBlocksByRange: cannot read the range of the head", "start", nextSlot, "end", endSlot, "err", err)
+			code = ServerErrorPrefix
+		}
+		if empty && !blockNotHeld {
+			return nil
+		}
+		for _, block := range blocks {
+			if written >= limit || c.responseBudgetSpent(start, written) {
+				break
+			}
+			if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
+				return err
+			}
+			written++
+		}
+		if written > 0 {
+			return nil
 		}
 	}
 	if err := c.renewChunkWriteDeadline(s, start); err != nil {
 		return err
 	}
-	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	return ssz_snappy.EncodeAndWrite(s, &emptyString{}, code)
 }
 
-func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (bool, error) {
+func (c *ConsensusHandlers) writeBlockChunk(s network.Stream, start time.Time, encoder *ssz_snappy.Encoder, block *cltypes.SignedBeaconBlock) error {
+	forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+		return err
+	}
+	return encoder.Encode(block)
+}
+
+func (c *ConsensusHandlers) readRangeOfHead(tx kv.Tx, startSlot, endSlot uint64) (blocks []*cltypes.SignedBeaconBlock, empty bool, err error) {
 	if startSlot >= endSlot {
-		return true, nil
+		return nil, true, nil
 	}
 	head, headSlot, err := c.forkChoiceReader.GetHeadNode()
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if headSlot < startSlot {
-		return true, nil
+		return nil, true, nil
 	}
-	if last, ok := c.forkChoiceReader.GetHeader(c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root); ok {
-		return last.Slot < startSlot, nil
+	root := c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root
+	header, ok := c.forkChoiceReader.GetHeader(root)
+	if !ok {
+		empty, err = c.indexedRangeIsEmpty(tx, startSlot, endSlot)
+		return nil, empty, err
 	}
+	if header.Slot < startSlot {
+		return nil, true, nil
+	}
+	for ; ok && header.Slot >= startSlot; header, ok = c.forkChoiceReader.GetHeader(root) {
+		if block, held := c.forkChoiceReader.GetBlock(root); held {
+			blocks = append(blocks, block)
+		} else {
+			blocks = nil
+		}
+		root = header.ParentRoot
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	slices.Reverse(blocks)
+	return blocks, false, nil
+}
+
+func (c *ConsensusHandlers) indexedRangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (bool, error) {
 	var followingSlot uint64
 	var followingRoot common.Hash
 	if err := beacon_indicies.RangeBlockRoots(tx, startSlot, math.MaxUint64, func(slot uint64, root common.Hash) bool {
@@ -155,12 +198,29 @@ func (c *ConsensusHandlers) rangeIsEmpty(tx kv.Tx, startSlot, endSlot uint64) (b
 	if err != nil {
 		return false, err
 	}
-	return isLastRootBefore(tx, parentRoot, startSlot)
+	return c.isLastRootBefore(tx, parentRoot, startSlot)
 }
 
-func isLastRootBefore(tx kv.Tx, blockRoot common.Hash, slot uint64) (bool, error) {
+func (c *ConsensusHandlers) isLastRootBefore(tx kv.Tx, blockRoot common.Hash, slot uint64) (bool, error) {
+	if blockRoot == (common.Hash{}) {
+		return false, nil
+	}
 	lastRoot, err := beacon_indicies.ReadLastCanonicalBlockRootBefore(tx, slot)
-	return lastRoot != (common.Hash{}) && lastRoot == blockRoot, err
+	if err != nil || lastRoot == blockRoot {
+		return err == nil, err
+	}
+	for range min(slot, c.beaconConfig.MaxRequestBlocksDeneb) {
+		slot--
+		header, err := c.beaconDB.ReadFrozenHeaderBySlot(slot)
+		if err != nil {
+			return false, err
+		}
+		if header != nil {
+			root, err := header.Header.HashSSZ()
+			return root == blockRoot, err
+		}
+	}
+	return false, nil
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {

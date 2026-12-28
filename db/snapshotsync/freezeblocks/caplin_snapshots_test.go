@@ -1538,6 +1538,18 @@ func TestReadBlockBySlotWithCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, frozen, "slot %d", slot)
 		require.Equal(t, slot == stored.Block.Slot, block != nil, "slot %d", slot)
+
+		header, err := reader.ReadFrozenHeaderBySlot(slot)
+		require.NoError(t, err)
+		if block == nil {
+			require.Nil(t, header, "slot %d", slot)
+			continue
+		}
+		wantRoot, err := stored.Block.HashSSZ()
+		require.NoError(t, err)
+		root, err := header.Header.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, common.Hash(wantRoot), common.Hash(root))
 	}
 }
 
