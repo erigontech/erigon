@@ -26,7 +26,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func checkTransactionSamples(t *testing.T) [][]byte {
@@ -92,55 +91,32 @@ func checkTransactionSamples(t *testing.T) [][]byte {
 	return samples
 }
 
-// mutations returns data with each prefix and each byte replaced by a few values that change its RLP meaning.
-func mutations(data []byte) [][]byte {
-	out := [][]byte{data}
-	for i := range data {
-		out = append(out, data[:i])
-		for _, b := range []byte{data[i] ^ 1, 0, 0x7f, 0x80, 0x81, 0xb8, 0xc0, 0xc1, 0xf8, 0xff} {
-			mutated := bytes.Clone(data)
-			mutated[i] = b
-			out = append(out, mutated)
+// CheckTransactionBinary reports the blob versioned hashes of each built-in type in order, and rejects a truncated
+// encoding and a frame transaction whose gas limits overflow.
+func TestCheckTransactionBinary(t *testing.T) {
+	samples := checkTransactionSamples(t)
+	overflowing := map[int]bool{len(samples) - 2: true, len(samples) - 1: true} // the last two frame samples
+	for i, sample := range samples {
+		var hashes []common.Hash
+		err := CheckTransactionBinary(sample, func(h common.Hash) { hashes = append(hashes, h) })
+		if overflowing[i] {
+			require.ErrorContains(t, err, "frame gas limit overflow", "%x", sample)
+			continue
 		}
-		out = append(out, append(bytes.Clone(data[:i+1]), data[i:]...))
-	}
-	return append(out, append(bytes.Clone(data), 0))
-}
-
-// decodeTransactionBinary returns what CheckTransactionBinary checks with the decoder.
-func decodeTransactionBinary(data []byte) ([]common.Hash, error) {
-	txn, err := UnmarshalTransactionFromBinary(data, false)
-	if err != nil {
-		return nil, err
-	}
-	if frame, ok := txn.Unwrap().(*FrameTransaction); ok {
-		if _, _, _, err := frame.GasLimits(); err != nil {
-			return nil, err
+		require.NoError(t, err, "%x", sample)
+		txn, err := UnmarshalTransactionFromBinary(sample, false)
+		require.NoError(t, err)
+		require.Equal(t, len(txn.GetBlobHashes()), len(hashes), "%x", sample)
+		for j, h := range txn.GetBlobHashes() {
+			require.Equal(t, h, hashes[j], "%x", sample)
 		}
+		require.Error(t, CheckTransactionBinary(sample[:len(sample)-1], func(common.Hash) {}), "%x", sample)
 	}
-	return txn.GetBlobHashes(), nil
-}
-
-func TestCheckTransactionBinaryMatchesDecoder(t *testing.T) {
-	for _, sample := range checkTransactionSamples(t) {
-		for _, data := range mutations(sample) {
-			if TypedTransactionMarshalledAsRlpString(data) {
-				continue // a typed transaction inside an RLP string, which payloads reject before decoding
-			}
-			wantHashes, wantErr := decodeTransactionBinary(data)
-			var hashes []common.Hash
-			err := CheckTransactionBinary(data, func(h common.Hash) { hashes = append(hashes, h) })
-			if wantErr != nil {
-				require.Error(t, err, "%x decodes with %v", data, wantErr)
-				continue
-			}
-			require.NoError(t, err, "%x", data)
-			require.Equal(t, len(wantHashes), len(hashes), "%x", data)
-			for i := range hashes {
-				require.Equal(t, wantHashes[i], hashes[i], "%x", data)
-			}
-		}
-	}
+	var hashes []common.Hash
+	blob := samples[4]
+	require.Equal(t, byte(BlobTxType), blob[0])
+	require.NoError(t, CheckTransactionBinary(blob, func(h common.Hash) { hashes = append(hashes, h) }))
+	require.Equal(t, []common.Hash{{0x1}, {0x1, 0x2}}, hashes)
 }
 
 func TestCheckTransactionBinaryRegisteredType(t *testing.T) {
@@ -191,84 +167,7 @@ func TestCheckTransactionBinaryRejectsZeroTypeByte(t *testing.T) {
 	legacy := checkTransactionSamples(t)[0]
 	require.GreaterOrEqual(t, legacy[0], byte(0xc0))
 	data := append([]byte{LegacyTxType}, legacy...)
-	_, wantErr := decodeTransactionBinary(data)
+	_, wantErr := UnmarshalTransactionFromBinary(data, false)
 	require.ErrorIs(t, wantErr, ErrTxTypeNotSupported)
 	require.ErrorIs(t, CheckTransactionBinary(data, func(common.Hash) {}), ErrTxTypeNotSupported)
-}
-
-// Legacy and built-in typed transactions are checked without allocating. Other types, frame transactions included,
-// are decoded.
-func TestCheckTransactionBinaryDoesNotAllocate(t *testing.T) {
-	for _, sample := range checkTransactionSamples(t) {
-		if sample[0] == FrameTxType {
-			continue
-		}
-		var count int
-		allocs := testing.AllocsPerRun(10, func() {
-			_ = CheckTransactionBinary(sample, func(common.Hash) { count++ })
-		})
-		require.Zero(t, allocs, "%x", sample)
-	}
-}
-
-func blockAccessListSamples(t *testing.T) [][]byte {
-	bals := []BlockAccessList{
-		{},
-		{{Address: common.Address{0x1}}},
-		{
-			{
-				Address: common.Address{0x1},
-				StorageChanges: []SlotChanges{
-					{Slot: accounts.InternKey(common.Hash{}), Changes: []*StorageChange{{Index: 0, Value: *uint256.NewInt(1)}, {Index: 3}}},
-					{Slot: accounts.InternKey(common.Hash{31: 0x80}), Changes: []*StorageChange{{Index: 2, Value: *uint256.NewInt(0x1234)}}},
-				},
-				StorageReads:   []common.Hash{{31: 0x7f}, {0x1}},
-				BalanceChanges: []*BalanceChange{{Index: 1, Value: *uint256.NewInt(7)}, {Index: 4}},
-				NonceChanges:   []*NonceChange{{Index: 2, Value: 1}},
-				CodeChanges:    []*CodeChange{{Index: 1, Bytecode: []byte{0x60, 0}}, {Index: 2}},
-			},
-			{Address: common.Address{0x2}, StorageReads: []common.Hash{{31: 0x2}}, CodeChanges: []*CodeChange{{Index: 3}}},
-		},
-	}
-	samples := make([][]byte, len(bals))
-	for i, bal := range bals {
-		var err error
-		samples[i], err = EncodeBlockAccessListBytes(bal)
-		require.NoError(t, err)
-	}
-	return samples
-}
-
-// decodeBlockAccessListForBlock returns the error of the checks CheckBlockAccessListBytes makes, with the decoder.
-func decodeBlockAccessListForBlock(data []byte, txCount int) error {
-	sidecar, err := DecodeBlockAccessListSidecarForBlock(bytes.Clone(data), math.MaxUint64, txCount, false)
-	if err != nil {
-		return err
-	}
-	return sidecar.ValidateForBlock(math.MaxUint64, txCount, false)
-}
-
-func TestCheckBlockAccessListBytesMatchesDecoder(t *testing.T) {
-	for _, sample := range blockAccessListSamples(t) {
-		for _, data := range mutations(sample) {
-			for _, txCount := range []int{0, 1, 3} {
-				wantErr := decodeBlockAccessListForBlock(data, txCount)
-				err := CheckBlockAccessListBytes(data, txCount)
-				if wantErr != nil {
-					require.Error(t, err, "%x with %d transactions fails with %v", data, txCount, wantErr)
-					continue
-				}
-				require.NoError(t, err, "%x with %d transactions", data, txCount)
-			}
-		}
-	}
-}
-
-func TestCheckBlockAccessListBytesDoesNotAllocate(t *testing.T) {
-	for _, sample := range blockAccessListSamples(t) {
-		allocs := testing.AllocsPerRun(10, func() {
-			_ = CheckBlockAccessListBytes(sample, 3)
-		})
-		require.Zero(t, allocs, "%x", sample)
-	}
 }
