@@ -509,6 +509,10 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 	if err := a.requireSyncCommittee(*slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
 		return nil, err
 	}
+	next, epochErr := a.nextSyncCommitteeRequested(r, *slot)
+	if errors.Is(epochErr, errSyncCommitteeDisabled) {
+		return nil, epochErr
+	}
 
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
@@ -533,9 +537,8 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 	// Now fetch the data we need
-	next, err := a.nextSyncCommitteeRequested(r, *slot)
-	if err != nil {
-		return nil, err
+	if epochErr != nil {
+		return nil, epochErr
 	}
 	committee := currentSyncCommittee
 	if next {
@@ -585,17 +588,15 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	if err != nil || queryEpoch == nil {
 		return false, err
 	}
+	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
+	queryPeriod := *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
+	if queryPeriod != statePeriod && queryPeriod != statePeriod+1 {
+		return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+	}
 	if err := a.requireSyncCommittee(*queryEpoch); err != nil {
 		return false, err
 	}
-	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
-	switch *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod {
-	case statePeriod:
-		return false, nil
-	case statePeriod + 1:
-		return true, nil
-	}
-	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+	return queryPeriod != statePeriod, nil
 }
 
 func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitteesResponse, error) {
@@ -1006,7 +1007,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		if err != nil {
 			return nil, err
 		}
-		return a.emptySlotResponse(proposerLookaheadIndices(st.GetProposerLookahead()), empty).
+		return a.emptySlotResponse(st.GetProposerLookahead(), empty).
 			WithHeader("Eth-Consensus-Version", version.String()).
 			WithVersion(version), nil
 	}
@@ -1045,7 +1046,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		)
 	}
 
-	proposerLookahead, ok := a.forkchoiceStore.GetProposerLookahead(*slot)
+	proposerLookahead, ok := a.forkchoiceStore.GetProposerLookahead(blockRoot)
 	if !ok {
 		if canonicalRoot != blockRoot {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read proposer lookahead: %x", blockRoot))
@@ -1079,18 +1080,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		}
 	}
 
-	return newBeaconResponse(proposerLookaheadIndices(proposerLookahead)).
+	return newBeaconResponse(proposerLookahead).
 		WithHeader("Eth-Consensus-Version", version.String()).
 		WithVersion(version).
 		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)).
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
-}
-
-func proposerLookaheadIndices(proposerLookahead solid.Uint64VectorSSZ) []string {
-	indices := []string{}
-	proposerLookahead.Range(func(_ int, v uint64, _ int) bool {
-		indices = append(indices, strconv.FormatUint(v, 10))
-		return true
-	})
-	return indices
 }

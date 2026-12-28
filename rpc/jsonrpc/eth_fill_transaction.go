@@ -41,10 +41,13 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 	if args.GasPrice != nil && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil) {
 		return nil, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	}
-	// A set-code transaction has no gasPrice field, so honouring both would mean
+	// Set-code and blob transactions have no gasPrice field, so honouring both would mean
 	// silently reinterpreting gasPrice as maxFeePerGas and maxPriorityFeePerGas.
 	if args.GasPrice != nil && args.AuthorizationList != nil {
 		return nil, errors.New("both gasPrice and authorizationList specified")
+	}
+	if args.GasPrice != nil && (args.BlobVersionedHashes != nil || args.Blobs != nil) {
+		return nil, errors.New("both gasPrice and blobVersionedHashes specified")
 	}
 	if args.MaxFeePerBlobGas != nil && (*uint256.Int)(args.MaxFeePerBlobGas).IsZero() {
 		return nil, errors.New("maxFeePerBlobGas, if specified, must be non-zero")
@@ -277,7 +280,11 @@ func parse48[T ~[types.LEN_48]byte](field string, in []hexutil.Bytes) ([]T, erro
 
 func (api *APIImpl) newGasOracle(dbTx kv.TemporalTx) *gasprice.Oracle {
 	backend := NewGasPriceOracleBackend(api.db, dbTx, api.BaseAPI)
-	return gasprice.NewOracle(backend, ethconfig.Defaults.GPO, api.gasCache, api.feeHistoryCache, api.gasOracleLogger)
+	gpo := ethconfig.Defaults.GPO
+	if api.gasPriceOracle != nil {
+		gpo = *api.gasPriceOracle
+	}
+	return gasprice.NewOracle(backend, gpo, api.gasCache, api.feeHistoryCache, api.gasOracleLogger)
 }
 
 func (api *APIImpl) fillFeeDefaults(ctx context.Context, args *ethapi.CallArgs, head *types.Header, dbTx kv.TemporalTx) error {

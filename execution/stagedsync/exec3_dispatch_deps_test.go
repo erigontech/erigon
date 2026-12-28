@@ -278,7 +278,7 @@ func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 			to.CodeHash = codeHash
 			reader.accounts[recipient] = &to
 			result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-			ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
+			ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader, nil)
 			require.NoError(t, err)
 			if codeHash.IsEmpty() {
 				credit, ok := ws.GetBalance(recipient)
@@ -294,7 +294,7 @@ func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 		to.Balance.SetAllOne()
 		reader.accounts[recipient] = &to
 		result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-		ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
+		ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader, nil)
 		require.NoError(t, err)
 		require.Nil(t, ws, "a credit that wraps the balance skipped the empty-account cleanup of a full run")
 	})

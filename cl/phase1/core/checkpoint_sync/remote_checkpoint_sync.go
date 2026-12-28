@@ -17,7 +17,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -37,13 +39,15 @@ type RemoteCheckpointSync struct {
 	beaconConfig *clparams.BeaconChainConfig
 	net          clparams.NetworkType
 	timeout      time.Duration
+	expectedRoot common.Hash
 }
 
-func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType) CheckpointSyncer {
+func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType, expectedRoot common.Hash) CheckpointSyncer {
 	return &RemoteCheckpointSync{
 		beaconConfig: beaconConfig,
 		net:          net,
 		timeout:      CheckpointHttpTimeout,
+		expectedRoot: expectedRoot,
 	}
 }
 
@@ -87,6 +91,9 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
+		if err := raw.ValidateGenesisValidatorsRootSSZ(r.expectedRoot, marshaled, uri); err != nil {
+			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
+		}
 
 		slot, err := utils.ExtractSlotFromSerializedBeaconState(marshaled)
 		if err != nil {
@@ -99,8 +106,12 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		// Prefer the Eth-Consensus-Version header from the checkpoint server when
 		// available. This is more reliable than deriving the version from the slot
 		// when running against devnets whose custom config may not be fully loaded.
-		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" {
-			if hdrVersion, ok := cycleDetectVersion(hdr); ok && hdrVersion != stateVersion {
+		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" && stateVersion <= clparams.HighestStateVersion {
+			hdrVersion, ok := cycleDetectVersion(hdr)
+			if !ok {
+				return nil, fmt.Errorf("checkpoint sync: unsupported fork version %s", hdr)
+			}
+			if hdrVersion != stateVersion {
 				log.Info("[Checkpoint Sync] Overriding config-derived version with Eth-Consensus-Version header",
 					"configVersion", stateVersion, "headerVersion", hdrVersion)
 				stateVersion = hdrVersion
@@ -120,7 +131,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	}
 
 	// Try all uris until one succeeds
-	var err error
+	var err, mismatch error
 	var beaconState *state.CachingBeaconState
 	for _, uri := range uris {
 		beaconState, err = fetchBeaconState(uri)
@@ -130,7 +141,13 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
+		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+			mismatch = err
+		}
 		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
+	}
+	if mismatch != nil {
+		return nil, mismatch
 	}
 	return nil, err
 }
@@ -215,7 +232,7 @@ func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI
 
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
 func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	uris := clparams.GetAllCheckpointSyncEndpoints(r.net)
+	uris := clparams.GetCustomCheckpointSyncEndpoints()
 	for _, uri := range uris {
 		env, err := r.fetchEnvelope(ctx, uri)
 		if err != nil {

@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -202,19 +203,21 @@ func TestOpenRawDBUpgradesDomainValsWithoutPendingMigrations(t *testing.T) {
 }
 
 func TestOpenRawDBRejectsMissingDatabaseForPendingMigration(t *testing.T) {
-	logger := log.New()
-	dataDir := useTestDatadir(t)
-	missingPath := filepath.Join(dataDir, "missing-chaindata")
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		dataDir := useTestDatadir(t)
+		missingPath := filepath.Join(dataDir, "missing-chaindata")
 
-	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, missingPath), true, logger)
-	if db != nil {
-		t.Cleanup(db.Close)
-	}
-	require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
-	require.Equal(t, 1, strings.Count(err.Error(), missingPath))
-	require.NoDirExists(t, missingPath)
+		db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, missingPath), true, logger)
+		if db != nil {
+			t.Cleanup(db.Close)
+		}
+		require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
+		require.Equal(t, 1, strings.Count(err.Error(), missingPath))
+		require.NoDirExists(t, missingPath)
 
-	requirePendingMigrations(t, dataDir, logger, true)
+		requirePendingMigrations(t, dataDir, logger, true)
+	})
 }
 
 func TestOpenRawDBRejectsEmptyDatabaseForPendingMigration(t *testing.T) {

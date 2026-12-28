@@ -176,6 +176,8 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinMu         sync.Mutex
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -279,6 +281,16 @@ func New(
 	tracer *tracers.Tracer,
 	opts ...NewOption,
 ) (*Ethereum, error) {
+	caplinConfig := config.CaplinConfig
+	var devnetBeacon *clparams.BeaconChainConfig
+	if config.InternalCL && caplinConfig.IsDevnet() {
+		var err error
+		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -329,7 +341,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, config.CaplinConfig.BlobsArchiveFromSlot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
 			return err
 		}
 
@@ -618,7 +630,7 @@ func New(
 		backend.sentryProvider.ExecutionP2PPeerPenalizer,
 		backend.sentryProvider.ExecutionP2PPeerTracker,
 	)
-	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
+	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher, chainConfig), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
 
 	// MultiClient is the late-binding half of the Sentry Provider — it needs
 	// construction above.
@@ -921,7 +933,7 @@ func New(
 			config.Sync,
 			bbd,
 		),
-		config.InternalCL && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
+		config.InternalCL && !caplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
 		config.InternalCL, // Suppress "no CL" warning when any embedded CL is active.
 		config.Builder.EnabledPOS,
 		true, /* consuming */
@@ -932,10 +944,11 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
-		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
-		if config.CaplinConfig.EnableEngineAPI {
+	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		backend.caplinErr = make(chan error, 1)
+		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+		if caplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
 				engineBackendRPC,
 				chainreader.NewChainReaderEth1(chainConfig, backend.execModule, config.FcuTimeout),
@@ -949,32 +962,31 @@ func New(
 		}
 		go func() {
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
-			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
+			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
+					backend.caplinMu.Lock()
 					logger.Error("could not start caplin", "err", err)
+					if ctx.Err() == nil {
+						backend.caplinErr <- err
+					}
+					backend.caplinMu.Unlock()
 				}
 			}
 			ctxCancel()
 		}()
 		// Start embedded dev validator if configured.
-		if config.CaplinConfig.DevValidatorSeed != "" {
+		if caplinConfig.DevValidatorSeed != "" {
 			go func() {
-				beaconAddr := config.CaplinConfig.BeaconAPIRouter.Address
+				beaconAddr := caplinConfig.BeaconAPIRouter.Address
 				if beaconAddr == "" {
 					beaconAddr = "127.0.0.1:5555"
 				}
 				beaconURL := fmt.Sprintf("http://%s", beaconAddr)
-				validatorCount := config.CaplinConfig.DevValidatorCount
+				validatorCount := caplinConfig.DevValidatorCount
 				if validatorCount == 0 {
 					validatorCount = 64
 				}
-				// Load the beacon config from the custom config path.
-				beaconCfg, _, err := clparams.CustomConfig(config.CaplinConfig.CustomConfigPath)
-				if err != nil {
-					logger.Error("[dev-validator] failed to load beacon config", "err", err)
-					return
-				}
-				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, &beaconCfg, logger)
+				svc, err := devvalidator.NewService(beaconURL, caplinConfig.DevValidatorSeed, validatorCount, devnetBeacon, logger)
 				if err != nil {
 					logger.Error("[dev-validator] failed to create service", "err", err)
 					return
@@ -1435,7 +1447,7 @@ func (s *Ethereum) Start() error {
 	hook := stageloop.NewHook(s.sentryCtx, s.notifications, s.stagedSync, s.chainConfig, s.logger, stageLoopDispatcher, s.sentryProvider.Client.SetStatus, s.sentryProvider.StatusDataProvider, s.sentryProvider.ExecutionP2PPublisher, s.blockReader)
 
 	currentTDProvider := func() *uint256.Int {
-		currentTD, err := readCurrentTotalDifficulty(s.sentryCtx, s.chainDB, s.blockReader)
+		currentTD, err := readCurrentTotalDifficulty(context.Background(), s.chainDB, s.blockReader)
 		if err != nil {
 			panic(err)
 		}
@@ -1478,8 +1490,10 @@ func (s *Ethereum) Start() error {
 // Stop implements node.Service, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()
+	s.caplinMu.Unlock()
 	if s.unsubscribeEthstat != nil {
 		s.unsubscribeEthstat()
 	}
@@ -1561,6 +1575,10 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

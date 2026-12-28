@@ -230,10 +230,23 @@ func TestTxPoolContentIncludesBlobTxs(t *testing.T) {
 	require.NotNil(blobTxn)
 	require.Equal(hexutil.Uint64(types.BlobTxType), blobTxn.Type)
 	require.Len(blobTxn.BlobVersionedHashes, 2)
+	require.Equal(sender, blobTxn.From, "the sender comes from the pool, not from the signature")
 
 	contentFrom, err := api.ContentFrom(context.Background(), sender)
 	require.NoError(err)
 	require.Equal(blobTxn, contentFrom["pending"]["7"])
+}
+
+func TestTxPoolContentRejectsMissingSender(t *testing.T) {
+	blobRlp, _ := types.MakeBlobTxnRlp()
+	for _, sender := range []*typesproto.H160{nil, {Lo: 1}} {
+		api := NewTxPoolAPI(nil, &stubPoolContentClient{all: &txpoolproto.AllReply{Txs: []*txpoolproto.AllReply_Tx{{Sender: sender, RlpTx: blobRlp}}}})
+
+		_, err := api.Content(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+		_, err = api.Inspect(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+	}
 }
 
 func TestTxPoolStatusSumsCountsWithoutWrapping(t *testing.T) {
@@ -347,6 +360,15 @@ func TestTxPoolContentFromSkipsOtherSenders(t *testing.T) {
 				tx(txpoolproto.AllReply_QUEUED, s, queued), tx(txpoolproto.AllReply_PENDING, o, broken),
 			},
 			addr: sender, wantPending: []string{"0", "1"}, wantQueued: []string{"5"},
+		},
+		{
+			name: "transaction without a sender is skipped",
+			txs:  []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, nil, otherTx), tx(txpoolproto.AllReply_PENDING, s, legacy)},
+			addr: sender, wantPending: []string{"0"},
+		},
+		{
+			name: "transaction without a sender does not belong to the zero address",
+			txs:  []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, &typesproto.H160{}, otherTx)},
 		},
 		{
 			name: "sender without transactions gets empty maps",

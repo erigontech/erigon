@@ -45,13 +45,11 @@ func testValidatorRegistration() *cltypes.ValidatorRegistration {
 	}
 }
 
-func postRegisterValidator(t *testing.T, handler *ApiHandler, body any) error {
+func registerValidatorRequest(t *testing.T, body any) *http.Request {
 	t.Helper()
 	encoded, err := json.Marshal(body)
 	require.NoError(t, err)
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/register_validator", bytes.NewReader(encoded))
-	_, err = handler.PostEthV1BuilderRegisterValidator(httptest.NewRecorder(), request)
-	return err
+	return httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/register_validator", bytes.NewReader(encoded))
 }
 
 func TestPostBuilderRegisterValidatorForwardsRegistrations(t *testing.T) {
@@ -60,7 +58,7 @@ func TestPostBuilderRegisterValidatorForwardsRegistrations(t *testing.T) {
 	client.EXPECT().RegisterValidator(gomock.Any(), []*cltypes.ValidatorRegistration{registration}).Return(nil)
 	handler := &ApiHandler{builderClient: client, logger: log.Root()}
 
-	require.NoError(t, postRegisterValidator(t, handler, []*cltypes.ValidatorRegistration{registration}))
+	requireEmptyOK(t, handler.PostEthV1BuilderRegisterValidator, registerValidatorRequest(t, []*cltypes.ValidatorRegistration{registration}))
 }
 
 func TestPostBuilderRegisterValidatorRejectsMissingFields(t *testing.T) {
@@ -76,7 +74,7 @@ func TestPostBuilderRegisterValidatorRejectsMissingFields(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := &ApiHandler{builderClient: mock_services.NewMockBuilderClient(gomock.NewController(t)), logger: log.Root()}
 
-			err := postRegisterValidator(t, handler, tc.body)
+			_, err := handler.PostEthV1BuilderRegisterValidator(httptest.NewRecorder(), registerValidatorRequest(t, tc.body))
 
 			var endpointErr *beaconhttp.EndpointError
 			require.ErrorAs(t, err, &endpointErr)

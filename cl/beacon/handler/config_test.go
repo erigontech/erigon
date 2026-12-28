@@ -18,15 +18,23 @@ package handler
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -43,6 +51,8 @@ func specData(t *testing.T, cfg *clparams.BeaconChainConfig, net *clparams.Netwo
 	return spec.Data
 }
 
+const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+
 func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	for _, test := range []struct {
 		name         string
@@ -52,10 +62,10 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 	}{
 		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
-		{name: "custom omitted", customConfig: "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
-		{name: "custom empty value", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
-		{name: "custom null", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
-		{name: "custom empty array", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
+		{name: "custom omitted", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
+		{name: "custom empty value", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
+		{name: "custom null", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: null\n", schedule: `[]`},
+		{name: "custom empty array", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE: []\n", schedule: `[]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var network *clparams.NetworkConfig
@@ -82,6 +92,7 @@ func TestGetSpecHoodiGlamsterdam(t *testing.T) {
 	spec := specData(t, config, network)
 
 	require.JSONEq(t, `"143616"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"148672"`, string(spec["ATTESTER_SLASHINGS_DISABLED_EPOCH"]))
 	require.JSONEq(t, `"0x80000910"`, string(spec["GLOAS_FORK_VERSION"]))
 	require.JSONEq(t, `[{"EPOCH":"143616","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
@@ -91,6 +102,7 @@ func TestGetSpecMainnetGlamsterdam(t *testing.T) {
 	spec := specData(t, config, network)
 
 	require.JSONEq(t, `"505600"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"501248"`, string(spec["ATTESTER_SLASHINGS_DISABLED_EPOCH"]))
 	require.JSONEq(t, `"0x07000000"`, string(spec["GLOAS_FORK_VERSION"]))
 	require.JSONEq(t, `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
@@ -100,6 +112,8 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	spec := specData(t, config, network)
 
 	expected := map[string]string{
+		"PQ_FORK_VERSION":                       `"0xe0000000"`,
+		"PQ_FORK_EPOCH":                         `"18446744073709551615"`,
 		"SLOT_DURATION_MS":                      `"12000"`,
 		"PROPOSER_REORG_CUTOFF_BPS":             `"1667"`,
 		"ATTESTATION_DUE_BPS":                   `"3333"`,
@@ -134,6 +148,8 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"DOMAIN_BUILDER_DEPOSIT":                `"0x0e000000"`,
 		"DOMAIN_PROPOSER_PREFERENCES":           `"0x0d000000"`,
 		"DOMAIN_PTC_ATTESTER":                   `"0x0c000000"`,
+		"JUSTIFICATION_BITS_LENGTH":             `"4"`,
+		"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY":   `"128"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
@@ -144,6 +160,7 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		require.Contains(t, spec, key, key)
 		require.JSONEq(t, expected[key], string(spec[key]), key)
 	}
+	require.NotContains(t, spec, "DOMAIN_BLOB_SIDECAR")
 }
 
 func TestGetSpecUsesSpecConfigKeyNames(t *testing.T) {
@@ -287,4 +304,75 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 	} {
 		require.JSONEq(t, string(mainnetSpec[key]), string(spec[key]), key)
 	}
+}
+
+func TestForkScheduleMatchesSpecWithSharedVersions(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		config string
+		epoch  uint64
+		active clparams.StateVersion
+	}{
+		{"PQ reuses genesis", "PQ_FORK_VERSION: 0x00000000\n", 0, clparams.Phase0Version},
+		{"disabled Heze and PQ", forksThroughFulu + "GLOAS_FORK_EPOCH: 3\nPQ_FORK_VERSION: 0x08000000\n", 3, clparams.GloasVersion},
+		{"simultaneous Gloas and Heze", forksThroughFulu + "GLOAS_FORK_EPOCH: 3\nHEZE_FORK_EPOCH: 3\nHEZE_FORK_VERSION: 0x07000000\n", 3, clparams.HezeVersion},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(test.config), 0o644))
+			cfg, network, err := clparams.CustomConfig(path)
+			require.NoError(t, err)
+			handler := &ApiHandler{beaconChainCfg: &cfg, netConfig: &network, routerCfg: &beacon_router_configuration.RouterConfiguration{Config: true}}
+			get := func(endpoint string, out any) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/config/"+endpoint, http.NoBody))
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), out))
+			}
+			var spec struct {
+				Data map[string]any `json:"data"`
+			}
+			var schedule struct {
+				Data []cltypes.Fork `json:"data"`
+			}
+			get("spec", &spec)
+			get("fork_schedule", &schedule)
+			names := []string{"GENESIS", "ALTAIR", "BELLATRIX", "CAPELLA", "DENEB", "ELECTRA", "FULU", "GLOAS", "HEZE", "PQ"}
+			require.Len(t, schedule.Data, len(names))
+			previous := spec.Data["GENESIS_FORK_VERSION"]
+			for i, fork := range schedule.Data {
+				require.Equal(t, previous, fork.PreviousVersion.Hex(), names[i])
+				require.Equal(t, spec.Data[names[i]+"_FORK_VERSION"], fork.CurrentVersion.Hex(), names[i])
+				if i == 0 {
+					require.Zero(t, fork.Epoch)
+				} else {
+					require.Equal(t, spec.Data[names[i]+"_FORK_EPOCH"], strconv.FormatUint(fork.Epoch, 10), names[i])
+					require.LessOrEqual(t, schedule.Data[i-1].Epoch, fork.Epoch)
+				}
+				previous = fork.CurrentVersion.Hex()
+			}
+			clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+			digest, err := clock.ComputeForkDigest(test.epoch)
+			require.NoError(t, err)
+			active, err := clock.StateVersionByForkDigest(digest)
+			require.NoError(t, err)
+			require.Equal(t, test.active, active)
+		})
+	}
+}
+
+func TestGetForkScheduleListsPQAfterHeze(t *testing.T) {
+	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.PQForkVersion = 0x01000001
+	cfg.InitializeForkSchedule()
+	response, err := (&ApiHandler{beaconChainCfg: cfg}).getForkSchedule(nil, nil)
+	require.NoError(t, err)
+	forks := response.Data.([]cltypes.Fork)
+	require.Len(t, forks, len(cfg.ForkVersionSchedule))
+	require.Equal(t, cltypes.Fork{
+		PreviousVersion: utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion)),
+		CurrentVersion:  utils.Uint32ToBytes4(uint32(cfg.PQForkVersion)),
+		Epoch:           cfg.PQForkEpoch,
+	}, forks[len(forks)-1])
 }

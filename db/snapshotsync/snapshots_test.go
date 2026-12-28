@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -68,7 +69,7 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 		KeyCount:   1,
 		BucketSize: 10,
 		TmpDir:     dir,
-		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, name.String())),
+		IndexFile:  filepath.Join(dir, name.Type().IdxFileName(ver, from, to)),
 		LeafSize:   8,
 	}, logger)
 	require.NoError(t, err)
@@ -2149,6 +2150,50 @@ func TestOpenListOpensOnlyNamedFiles(t *testing.T) {
 	require.Equal(10_000-1, int(s.IndicesMax()))
 }
 
+// Releasing a superseded generation that another reader still pins has nothing to reclaim, so
+// it must not wait for dirtyLock.
+func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	first, second := s.View(), s.View()
+	require.NoError(t, s.OpenFolder()) // supersedes the generation both views pin
+
+	requireCloseSkipsDirtyLock(t, s, first, "the release of a still-pinned superseded generation")
+	second.Close()
+}
+
+// The last release of the current generation has nothing to reclaim yet, so it must not wait for
+// dirtyLock; the publish that supersedes the generation reclaims it.
+func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	requireCloseSkipsDirtyLock(t, s, s.View(), "the last release of the current generation")
+
+	require.NoError(t, s.OpenFolder())
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
+}
+
+func requireCloseSkipsDirtyLock(t *testing.T, s *BaseRoSnapshots, view *View, release string) {
+	t.Helper()
+	s.dirtyLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		view.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error(release + " waited for dirtyLock")
+	}
+	s.dirtyLock.Unlock()
+	<-released
+}
+
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an
 // unpinned G2 has superseded it. Close must hand those segments to the generation chain
 // rather than close them inline, and the last reader to drain must then release the fds —
@@ -2179,7 +2224,7 @@ func TestCloseKeepsSegmentPinnedByOlderGeneration(t *testing.T) {
 	g2 := s.visible.Load()
 	require.NotSame(g1, g2, "OpenFolder must have published a new generation")
 	require.Zero(g2.refcnt.Load(), "G2 must be unpinned")
-	require.Equal(int32(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
+	require.Equal(int64(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
 
 	s.Close()
 
@@ -2730,6 +2775,127 @@ func TestRemoveOverlapsKeepsTheSmallerFilesOfAHiddenMergedFile(t *testing.T) {
 		require.NotContains(t, deleted, idx, "the seeder must not drop an index in use")
 	}
 	require.FileExists(t, filepath.Join(dir, snaptype.SegmentFileName(version.V1_0, 0, 100_000, snaptype2.Bodies.Enum())))
+}
+
+func TestRemoveOverlapsUnlinksOrphanedIdxAfterTheCallback(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	orphan := snaptype.IdxFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers.String())
+	require.NoError(t, dir2.RemoveFile(filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	var deleted []string
+	require.NoError(t, s.RemoveOverlaps(func(l []string) error { deleted = append(deleted, l...); return nil }))
+
+	require.Equal(t, []string{orphan}, deleted)
+	require.NoFileExists(t, filepath.Join(dir, orphan))
+}
+
+func TestRemoveOverlapsKeepsTheIdxOfADownloadingSegment(t *testing.T) {
+	for _, partVer := range []snaptype.Version{version.V1_1, version.V1_0} {
+		t.Run(partVer.String(), func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+			createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+			require.NoError(t, os.Rename(
+				filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers)),
+				filepath.Join(dir, snaptype.SegmentFileName(partVer, 0, 1_000, snaptype2.Enums.Headers)+".part")))
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+
+			require.NoError(t, s.RemoveOverlaps(nil))
+
+			require.FileExists(t, filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers.String())))
+		})
+	}
+}
+
+func TestRemoveOverlapsKeepsAReversedRangeIdx(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	reversed := filepath.Join(dir, "v1.1-000000004-000000002-headers.idx")
+	require.NoError(t, os.WriteFile(reversed, []byte{1}, 0o644))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	require.NotPanics(t, func() { require.NoError(t, s.RemoveOverlaps(nil)) })
+
+	require.FileExists(t, reversed)
+}
+
+func TestRemoveOverlapsRemovesCoveredIdxAfterInterruptedDeletion(t *testing.T) {
+	for _, typ := range []snaptype.Type{snaptype2.Headers, snaptype.BeaconBlocks, snaptype.BlobSidecars, snaptype.BlockRoot} {
+		for unlinked := 0; unlinked <= 4; unlinked++ {
+			t.Run(fmt.Sprintf("%s/%d_unlinked", typ.Name(), unlinked), func(t *testing.T) {
+				logger := log.New()
+				dir := t.TempDir()
+				createTestSegmentFile(t, 0, 2_000, typ.Enum(), dir, version.V1_1, logger)
+				createTestSegmentFile(t, 0, 1_000, typ.Enum(), dir, version.V1_1, logger)
+				segPath := filepath.Join(dir, typ.FileName(version.V1_1, 0, 1_000))
+				idxPath := filepath.Join(dir, typ.IdxFileName(version.V1_1, 0, 1_000))
+				require.NoError(t, os.WriteFile(segPath+".torrent", []byte{1}, 0o644))
+				require.NoError(t, os.WriteFile(idxPath+".torrent", []byte{1}, 0o644))
+				files := []string{segPath, segPath + ".torrent", idxPath, idxPath + ".torrent"}
+				for _, path := range files[:unlinked] {
+					require.NoError(t, dir2.RemoveFile(path))
+				}
+				s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, false, logger)
+				defer s.Close()
+				require.NoError(t, s.OpenFolder())
+
+				for range 3 {
+					require.NoError(t, s.RemoveOverlaps(nil))
+				}
+
+				require.NoFileExists(t, idxPath)
+				require.FileExists(t, filepath.Join(dir, typ.IdxFileName(version.V1_1, 0, 2_000)))
+			})
+		}
+	}
+}
+
+func TestRemoveOverlapsRemovesTmpAndCoveredIdxInOneCall(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))
+	require.NoError(t, os.Rename(segPath, segPath+".tmp"))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	require.NoError(t, s.RemoveOverlaps(nil))
+
+	require.NoFileExists(t, segPath+".tmp")
+	require.NoFileExists(t, filepath.Join(dir, snaptype2.Headers.IdxFileName(version.V1_1, 0, 1_000)))
+}
+
+func TestRemoveOverlapsKeepsTheIdxOfAnUnopenedSegment(t *testing.T) {
+	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		t.Run(typ.Name(), func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			createTestSegmentFile(t, 0, 2_000, typ.Enum(), dir, version.V1_1, logger)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype.CaplinSnapshotTypes, snaptype.BeaconBlocks, false, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			createTestSegmentFile(t, 0, 1_000, typ.Enum(), dir, version.V1_1, logger)
+
+			require.NoError(t, s.RemoveOverlaps(nil))
+
+			require.FileExists(t, filepath.Join(dir, typ.FileName(version.V1_1, 0, 1_000)))
+			require.FileExists(t, filepath.Join(dir, typ.IdxFileNames(0, 1_000)[0]))
+		})
+	}
 }
 
 // Caplin merges beacon blocks alone, so a merged beacon file stays visible and the cleanup removes its inputs.

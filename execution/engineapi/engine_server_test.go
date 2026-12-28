@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"runtime"
 	"slices"
@@ -148,17 +149,11 @@ func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
 	}
 }
 
-func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
-	reads := make([]uint64, 100_000)
-	for i := range reads {
-		reads[i] = uint64(i)
-	}
-	raw, err := rlp.EncodeToBytes([]any{[]any{
-		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
-	}})
-	require.NoError(t, err)
-
+func newBALPayload(t *testing.T, raw []byte) (payload *engine_types.ExecutionPayload, beaconRoot *common.Hash, parent *types.Header) {
+	t.Helper()
+	parent = makeParentHeader(0)
 	header := makeParentHeader(1)
+	header.ParentHash = parent.Hash()
 	header.UncleHash = empty.UncleHash
 	header.TxHash = empty.RootHash
 	header.GasLimit = types.BalItemCost
@@ -177,11 +172,25 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NoError(t, err)
 	balBytes := hexutil.Bytes(raw)
 	payload.BlockAccessList = &balBytes
+	return payload, header.ParentBeaconBlockRoot, parent
+}
+
+func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
+	reads := make([]uint64, 100_000)
+	for i := range reads {
+		reads[i] = uint64(i)
+	}
+	raw, err := rlp.EncodeToBytes([]any{[]any{
+		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
+	}})
+	require.NoError(t, err)
+
+	payload, beaconRoot, _ := newBALPayload(t, raw)
 	srv := NewEngineServer(log.New(), allForksChainConfig(), &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot, []hexutil.Bytes{})
+	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 	require.NotNil(t, status)
@@ -189,6 +198,32 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NotNil(t, status.ValidationError)
 	require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestNewPayloadV5AppliesTheBogotaBALAllowance(t *testing.T) {
+	raw, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}})
+	require.NoError(t, err)
+	payload, beaconRoot, parent := newBALPayload(t, raw)
+
+	for _, bogota := range []bool{false, true} {
+		cfg := allForksChainConfig()
+		if bogota {
+			cfg.BogotaTime = common.NewUint64(0)
+		}
+		srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(payload.ParentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == payload.ParentHash },
+		})
+		status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
+		require.NoError(t, err)
+		if !bogota {
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
+			continue
+		}
+		require.NotNil(t, status.ValidationError)
+		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+	}
 }
 
 func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmodule.ExecutionModule) *EngineServer {
@@ -233,9 +268,13 @@ func TestNewPayloadBoundsSSZBlobHashAllocations(t *testing.T) {
 		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
 		return after.TotalAlloc - before.TotalAlloc
 	}
-	// A pool miss can add allocations to either request. Use the smaller reading for each format.
-	jsonBytes := min(requestBytes(hashes), requestBytes(hashes))
-	sszBytes := min(requestBytes(nil), requestBytes(nil))
+	// A pool miss can add allocations to any request, and the race detector forces random misses.
+	// Use the smallest of several readings for each format.
+	jsonBytes, sszBytes := uint64(math.MaxUint64), uint64(math.MaxUint64)
+	for range 10 {
+		jsonBytes = min(jsonBytes, requestBytes(hashes))
+		sszBytes = min(sszBytes, requestBytes(nil))
+	}
 	const hashListBytes = uint64(hashCount * len(common.Hash{}))
 	require.Less(t, sszBytes, jsonBytes+hashListBytes/2, "SSZ must not copy the hash list")
 }

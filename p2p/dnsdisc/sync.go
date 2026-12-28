@@ -38,7 +38,6 @@ type clientTree struct {
 	loc *linkEntry // link to this tree
 
 	lastRootCheck mclock.AbsTime // last revalidation of root
-	rootTTL       time.Duration  // DNS TTL from the last successful root lookup
 	leafFailCount int
 	rootFailCount int
 
@@ -178,13 +177,12 @@ func (ct *clientTree) updateRoot(ctx context.Context) error {
 	ct.lastRootCheck = ct.c.clock.Now()
 	ctx, cancel := context.WithTimeout(ctx, ct.c.cfg.Timeout)
 	defer cancel()
-	root, ttl, err := ct.c.resolveRoot(ctx, ct.loc)
+	root, err := ct.c.resolveRoot(ctx, ct.loc)
 	if err != nil {
 		ct.rootFailCount++
 		return err
 	}
 	ct.root = &root
-	ct.rootTTL = ttl // honour the DNS TTL for the next scheduled re-check
 	ct.rootFailCount = 0
 	ct.leafFailCount = 0
 
@@ -206,16 +204,8 @@ func (ct *clientTree) rootUpdateDue() bool {
 	return ct.root == nil || tooManyFailures || scheduledCheck
 }
 
-// nextScheduledRootCheck returns the absolute time of the next scheduled root
-// re-check.  The interval is the lesser of cfg.RecheckInterval and the DNS TTL
-// of the last successful root lookup, so that we honour the authoritative
-// caching lifetime.
 func (ct *clientTree) nextScheduledRootCheck() mclock.AbsTime {
-	interval := ct.c.cfg.RecheckInterval
-	if ct.rootTTL > 0 && ct.rootTTL < interval {
-		interval = ct.rootTTL
-	}
-	return ct.lastRootCheck.Add(interval)
+	return ct.lastRootCheck.Add(ct.c.cfg.RecheckInterval)
 }
 
 // slowdownRootUpdate applies a delay (with ±25 % jitter) to root resolution

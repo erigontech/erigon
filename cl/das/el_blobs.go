@@ -20,8 +20,8 @@ import (
 // the blob transaction, and the Fulu p2p spec says to skip verification of blobs
 // retrieved from the local EL. It returns the sidecars to publish: those on the subnets
 // this node subscribes to. A non-nil claim is called before the write with the stored
-// columns that are also in the publication set; the caller publishes them afterwards. With a
-// claim, a failed write still returns the publication set with the error and still tries to schedule recovery.
+// columns that are also in the publication set; the caller publishes them afterwards. A failed
+// write still triggers a recovery check. With a claim, the method also returns the publication set with the write error.
 func (d *peerdas) ImportColumnsFromBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock, blobs [][]byte, cellProofs [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error) {
 	commitments := block.GetBlobKzgCommitments()
 	if commitments == nil {
@@ -115,13 +115,13 @@ func (d *peerdas) storeColumnsFromBlobs(ctx context.Context, slot uint64, blockR
 		}
 	}
 	_, writeErr := d.writeColumnSidecarsBatched(ctx, slot, blockRoot, stored)
-	if writeErr != nil && claim == nil {
-		return nil, writeErr
-	}
 	if err := d.TryScheduleRecover(slot, blockRoot); err != nil {
 		log.Warn("[peerdas] failed to schedule blob recovery after EL import", "slot", slot, "blockRoot", blockRoot, "err", err)
 	}
 	if claim == nil {
+		if writeErr != nil {
+			return nil, writeErr
+		}
 		toPublish = d.columnsToPublish(sidecars, stored)
 	}
 	return toPublish, writeErr

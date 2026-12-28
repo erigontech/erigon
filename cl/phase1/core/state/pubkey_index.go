@@ -17,6 +17,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 
@@ -35,6 +36,13 @@ type pubkeyIndexBase struct {
 const collidedPrefix = math.MaxUint64
 
 func pubkeyPrefix(key *[48]byte) uint64 { return binary.LittleEndian.Uint64(key[:8]) }
+
+// pubkeyMapKey zero-pads a public key of either layout. get compares the whole key with
+// the record, so a padded key never matches a key of another length.
+func pubkeyMapKey(key []byte) (k [48]byte) {
+	copy(k[:], key)
+	return k
+}
 
 func (b *pubkeyIndexBase) addCollided(key [48]byte, index uint64) {
 	if b.collided == nil {
@@ -65,7 +73,7 @@ func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 	length := validators.Length()
 	base := &pubkeyIndexBase{prefixes: make(map[uint64]uint64, length), length: length}
 	for index, validator := range validators.All(0, length) {
-		key := validator.PublicKey()
+		key := pubkeyMapKey(validator.PublicKeyBytes())
 		prefix := pubkeyPrefix(&key)
 		first, seen := base.prefixes[prefix]
 		switch {
@@ -73,7 +81,7 @@ func newPubkeyIndex(validators *solid.ValidatorSet) pubkeyIndex {
 			base.prefixes[prefix] = uint64(index)
 			continue
 		case first != collidedPrefix:
-			base.addCollided(validators.Get(int(first)).PublicKey(), first)
+			base.addCollided(pubkeyMapKey(validators.Get(int(first)).PublicKeyBytes()), first)
 			base.prefixes[prefix] = collidedPrefix
 		}
 		base.addCollided(key, uint64(index))
@@ -92,28 +100,29 @@ func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkey
 		copied.delta = make(map[[48]byte]uint64, deltaLength)
 	}
 	for index, validator := range validators.All(from, validators.Length()) {
-		copied.delta[validator.PublicKey()] = uint64(index)
+		copied.add(validator.PublicKeyBytes(), uint64(index))
 	}
 	return copied
 }
 
-func (p *pubkeyIndex) add(key [48]byte, index uint64) {
+func (p *pubkeyIndex) add(key []byte, index uint64) {
 	if p.delta == nil {
 		p.delta = make(map[[48]byte]uint64)
 	}
-	p.delta[key] = index
+	p.delta[pubkeyMapKey(key)] = index
 	p.syncCommittee = nil
 }
 
-func (p *pubkeyIndex) get(key [48]byte, validators *solid.ValidatorSet) (uint64, bool) {
-	index, ok := p.delta[key]
+func (p *pubkeyIndex) get(key []byte, validators *solid.ValidatorSet) (uint64, bool) {
+	k := pubkeyMapKey(key)
+	index, ok := p.delta[k]
 	if !ok && p.base != nil {
-		index, ok = p.base.prefixes[pubkeyPrefix(&key)]
+		index, ok = p.base.prefixes[pubkeyPrefix(&k)]
 		if index == collidedPrefix {
-			index, ok = p.base.collided[key]
+			index, ok = p.base.collided[k]
 		}
 	}
-	if !ok || index >= uint64(validators.Length()) || validators.Get(int(index)).PublicKey() != key {
+	if !ok || index >= uint64(validators.Length()) || !bytes.Equal(validators.Get(int(index)).PublicKeyBytes(), key) {
 		return 0, false
 	}
 	return index, true

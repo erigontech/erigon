@@ -644,50 +644,52 @@ func TestPreparePayloadLoopWaitsForCurrentSlotHead(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-			config := *handler.beaconChainCfg
-			config.SecondsPerSlot = 12
-			config.IntervalsPerSlot = 3
-			handler.beaconChainCfg = &config
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+				config := *handler.beaconChainCfg
+				config.SecondsPerSlot = 12
+				config.IntervalsPerSlot = 3
+				handler.beaconChainCfg = &config
 
-			currentSlot := postState.Slot() + 1
-			targetSlot := currentSlot + 1
-			if test.producedBlock {
-				completedAt := time.Now()
-				handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
-			}
-			if test.highestSeenCurrent {
-				forkchoiceStore.HighestSeenVal = currentSlot
-			}
-			forkchoiceStore.BlockProcessingVal = test.blockProcessing
-			if test.blockWork {
-				finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
-				defer finishBlockWork()
-			}
-			advancedState, err := postState.Copy()
-			require.NoError(t, err)
-			require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
-			proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
-			require.NoError(t, err)
-			validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
+				currentSlot := postState.Slot() + 1
+				targetSlot := currentSlot + 1
+				if test.producedBlock {
+					completedAt := time.Now()
+					handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
+				}
+				if test.highestSeenCurrent {
+					forkchoiceStore.HighestSeenVal = currentSlot
+				}
+				forkchoiceStore.BlockProcessingVal = test.blockProcessing
+				if test.blockWork {
+					finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
+					defer finishBlockWork()
+				}
+				advancedState, err := postState.Copy()
+				require.NoError(t, err)
+				require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
+				proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
+				require.NoError(t, err)
+				validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
 
-			baseBlockRoot := common.Hash{0x41}
-			selectedSlot := postState.Slot()
-			if test.selectedCurrent {
-				selectedSlot = currentSlot
-			}
-			currentSlotStart := time.Now().Add(-test.elapsed)
-			runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
-				handler:         handler,
-				syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
-				headState:       postState,
-				baseBlockRoot:   baseBlockRoot,
-				selectedSlot:    selectedSlot,
-				currentSlot:     currentSlot,
-				targetSlot:      targetSlot,
-				targetSlotStart: currentSlotStart.Add(12 * time.Second),
-				shouldPrepare:   test.shouldPrepare,
+				baseBlockRoot := common.Hash{0x41}
+				selectedSlot := postState.Slot()
+				if test.selectedCurrent {
+					selectedSlot = currentSlot
+				}
+				currentSlotStart := time.Now().Add(-test.elapsed)
+				runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
+					handler:         handler,
+					syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
+					headState:       postState,
+					baseBlockRoot:   baseBlockRoot,
+					selectedSlot:    selectedSlot,
+					currentSlot:     currentSlot,
+					targetSlot:      targetSlot,
+					targetSlotStart: currentSlotStart.Add(12 * time.Second),
+					shouldPrepare:   test.shouldPrepare,
+				})
 			})
 		})
 	}
@@ -1796,7 +1798,7 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	handler.blobStoage = storage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
 	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
@@ -1824,7 +1826,7 @@ func TestMissingLegacySelfBuildEnvelopeDoesNotFailBlockPublication(t *testing.T)
 	fcu.OnTickFn = func(uint64) {}
 	handler.indiciesDB = updateFailingDB{RwDB: handler.indiciesDB, err: errors.New("stop after persistence")}
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)

@@ -56,6 +56,17 @@ func WithEndVersion(end clparams.StateVersion) ServiceOption {
 	return versionBound{end: end}
 }
 
+type topicFilter func(name string, version clparams.StateVersion) bool
+
+func (f topicFilter) apply(s *GossipService) {
+	s.topicFilter = f
+}
+
+// WithTopicFilter limits which topic names of the service are joined at each fork.
+func WithTopicFilter(filter func(name string, version clparams.StateVersion) bool) ServiceOption {
+	return topicFilter(filter)
+}
+
 type GossipService struct {
 	Service    serviceintf.Service[any]
 	conditions []ConditionFunc
@@ -66,6 +77,12 @@ type GossipService struct {
 	beginVersion clparams.StateVersion
 	// endVersion is zero when the service has no end.
 	endVersion clparams.StateVersion
+	// topicFilter, like beginVersion, only limits which topics are joined.
+	topicFilter topicFilter
+}
+
+func (s *GossipService) hasTopic(name string, version clparams.StateVersion) bool {
+	return s.topicFilter == nil || s.topicFilter(name, version)
 }
 
 func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {

@@ -1330,7 +1330,7 @@ func (a *ApiHandler) produceBlock(
 			if options != nil && options.builderConfig != nil && a.builderClient != nil {
 				proposerPubkey, pubkeyErr := baseState.ValidatorPublicKey(int(proposerIndex))
 				if pubkeyErr == nil {
-					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, proposerPubkey, selfBid, options.builderConfig.Builders)...)
+					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, common.Bytes48(proposerPubkey), selfBid, options.builderConfig.Builders)...)
 				}
 			}
 			selected := selectGloasBid(localExecValue, candidates)
@@ -1806,7 +1806,7 @@ func (a *ApiHandler) getBuilderPayload(
 		return nil, nil, builderLookupError{err}
 	}
 	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
-	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, pubKey)
+	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, common.Bytes48(pubKey))
 	if err != nil {
 		return nil, nil, builderLookupError{err}
 	} else if header == nil {
@@ -2386,8 +2386,13 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	attesterSlashings := solid.NewDynamicListSSZ[*cltypes.AttesterSlashing](int(maxAttesterSlashings))
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
+	var candidates []*cltypes.AttesterSlashing
+	// A Gloas proposer must not include attester slashings, even before ATTESTER_SLASHINGS_DISABLED_EPOCH.
+	if targetVersion.Before(clparams.GloasVersion) && !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
+	}
 AttLoop:
-	for _, slashing := range a.operationsPool.AttesterSlashingsPool.Raw() {
+	for _, slashing := range candidates {
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
@@ -2560,7 +2565,7 @@ func (a *ApiHandler) postBeaconBlocks(r *http.Request, apiVersion int) (*beaconh
 		}
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 // requestBlobBundles returns the blob bundles for every commitment of a published block, so that a
@@ -2826,7 +2831,6 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// todo: broadcast_validation
 
 	signedBlindedBlock := cltypes.NewSignedBlindedBeaconBlock(a.beaconChainCfg, version)
-	signedBlindedBlock.Block.SetVersion(version)
 	limit, err := a.publishedBlockBodyLimit(version, true)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2854,7 +2858,9 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if isJSON {
-		signedBlindedBlock.Block.SetVersion(version)
+		if err := signedBlindedBlock.Block.SetVersion(version); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		}
 	}
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
@@ -2866,7 +2872,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 
 	if signedBlindedBlock.Version().AfterOrEqual(clparams.FuluVersion) {
 		log.Info("Successfully submitted blinded block", "block_num", signedBlindedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
-		return newBeaconResponse(nil), nil
+		return beaconhttp.NewOKResponse(), nil
 	}
 	if err := validateBuilderPayload(blockPayload, executionRequests, version); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2948,7 +2954,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	}
 
 	log.Info("successfully publish blinded block", "block_num", signedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
-	return newBeaconResponse(nil), nil
+	return beaconhttp.NewOKResponse(), nil
 }
 
 func (a *ApiHandler) parseEthConsensusVersion(
@@ -3340,7 +3346,20 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		return fmt.Errorf("%w: block conflicts with a previously validated proposal", errPublishedBlockValidation)
 	}
 	// Broadcast the block and its blobs
-	if err := a.publishGossip(ctx, gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
+	if a.gossipManager == nil {
+		return errors.New("gossip publisher unavailable")
+	}
+	blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	publish := func(topic string, data []byte) error {
+		if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, data); err != nil {
+			return fmt.Errorf("publish %s: %w", topic, err)
+		}
+		return nil
+	}
+	if err := publish(gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
 		return err
 	}
 	if onBlockPublished != nil {
@@ -3351,17 +3370,9 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion && len(blobsSidecarsBytes) > 0 {
-		// Blob topics exist only on pre-Fulu digests, so a late pre-Fulu block's sidecars go to its own digest.
-		blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
-		if err != nil {
+	for idx, blob := range blobsSidecarsBytes {
+		if err := publish(gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
 			return err
-		}
-		for idx, blob := range blobsSidecarsBytes {
-			topic := gossip.TopicNameBlobSidecar(uint64(idx))
-			if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, blob); err != nil {
-				return fmt.Errorf("publish %s: %w", topic, err)
-			}
 		}
 	}
 
@@ -3384,7 +3395,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		}
 		for i, column := range columnsSidecars {
 			subnet := das.ComputeSubnetForDataColumnSidecar(column.Index)
-			if err := a.publishGossip(ctx, gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
+			if err := publish(gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
 				return err
 			}
 		}
@@ -3540,9 +3551,6 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	a.cacheExecutionBody(block.Block.Body.ExecutionPayload)
 
 	if err := a.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := beacon_indicies.WriteHighestFinalized(tx, a.forkchoiceStore.FinalizedSlot()); err != nil {
-			return err
-		}
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 	}); err != nil {
 		if knownBlock {

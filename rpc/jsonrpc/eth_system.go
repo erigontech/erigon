@@ -418,7 +418,7 @@ func (api *APIImpl) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.U256, er
 }
 
 type feeHistoryResult struct {
-	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
+	OldestBlock      hexutil.Uint64   `json:"oldestBlock"`
 	Reward           [][]hexutil.U256 `json:"reward,omitempty"`
 	BaseFee          []hexutil.U256   `json:"baseFeePerGas"`
 	GasUsedRatio     []float64        `json:"gasUsedRatio"`
@@ -437,7 +437,7 @@ func (r *feeHistoryResult) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		return err
 	}
 	s.WriteObjectStart()
-	jsonstream.Text(s, "oldestBlock", r.OldestBlock)
+	jsonstream.Text(s, "oldestBlock", &r.OldestBlock)
 	if len(r.Reward) > 0 {
 		s.Field("reward")
 		jsonstream.ArrayValue(s, r.Reward, writeU256s)
@@ -507,7 +507,7 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
-		OldestBlock:      (*hexutil.Big)(oldest),
+		OldestBlock:      hexutil.Uint64(oldest),
 		Reward:           reward,
 		BaseFee:          baseFee,
 		GasUsedRatio:     gasUsed,
@@ -516,7 +516,7 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	}, nil
 }
 
-// BlobBaseFee returns the base fee for blob gas at the current head.
+// BlobBaseFee returns the blob base fee of the block after the current head.
 func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
@@ -537,7 +537,7 @@ func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
 	if config == nil {
 		return nil, nil
 	}
-	ret256, err := misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
+	ret256, err := misc.NextBlobGasPrice(config, header)
 	if err != nil {
 		return nil, err
 	}

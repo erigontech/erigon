@@ -17,6 +17,7 @@
 package rpchelper
 
 import (
+	"math/big"
 	"regexp"
 	"testing"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
 )
 
@@ -116,6 +118,49 @@ func TestFilters_SingleSubscription_OnlyTopicsSubscribedAreBroadcast(t *testing.
 
 	if len(outChan) != 1 {
 		t.Error("expected a message in the channel for the subscribed topic")
+	}
+}
+
+// A log filter sends only the new logs inside its block range, like geth's filterLogs:
+// a block number bounds the range, a tag such as latest leaves that side open.
+func TestFilters_LogsOutsideTheBlockRangeAreNotSent(t *testing.T) {
+	t.Parallel()
+	blockRange := func(from, to rpc.BlockNumber) filters.FilterCriteria {
+		return filters.FilterCriteria{FromBlock: big.NewInt(from.Int64()), ToBlock: big.NewInt(to.Int64())}
+	}
+	for _, tc := range []struct {
+		name     string
+		criteria filters.FilterCriteria
+		want     []uint64
+	}{
+		{"no range", filters.FilterCriteria{}, []uint64{9, 10, 15, 20, 21}},
+		{"10 to 20", blockRange(10, 20), []uint64{10, 15, 20}},
+		{"10 to latest", blockRange(10, rpc.LatestBlockNumber), []uint64{10, 15, 20, 21}},
+		{"earliest to 15", blockRange(rpc.EarliestBlockNumber, 15), []uint64{9, 10, 15}},
+		{"latest to latest", blockRange(rpc.LatestBlockNumber, rpc.LatestBlockNumber), []uint64{9, 10, 15, 20, 21}},
+		{"only fromBlock", filters.FilterCriteria{FromBlock: big.NewInt(20)}, []uint64{20, 21}},
+		{"only toBlock", filters.FilterCriteria{ToBlock: big.NewInt(10)}, []uint64{9, 10}},
+		{"block hash", filters.FilterCriteria{BlockHash: &common.Hash{1}}, []uint64{9, 10, 15, 20, 21}},
+		{"10 to 20 on one address", filters.FilterCriteria{FromBlock: big.NewInt(10), ToBlock: big.NewInt(20), Addresses: []common.Address{address1}}, []uint64{10, 15, 20}},
+	} {
+		for _, protocol := range []SubProtocol{ProtocolHTTP, ProtocolWS} {
+			t.Run(tc.name+"/"+string(protocol), func(t *testing.T) {
+				f := New(t.Context(), FiltersConfig{}, nil, nil, nil, func() {}, log.New(), nil)
+				logs, _, err := f.SubscribeLogs(10, tc.criteria, protocol)
+				require.NoError(t, err)
+				for _, number := range []uint64{9, 10, 15, 20, 21} {
+					lg := createLog()
+					lg.Address = address1H160
+					lg.BlockNumber = number
+					f.OnNewLogs(lg)
+				}
+				got := []uint64{}
+				for len(logs) > 0 {
+					got = append(got, uint64((<-logs).BlockNumber))
+				}
+				require.Equal(t, tc.want, got)
+			})
+		}
 	}
 }
 
