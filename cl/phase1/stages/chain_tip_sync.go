@@ -9,6 +9,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -79,11 +80,17 @@ func childProposerSignature(beaconCfg *clparams.BeaconChainConfig, s *state.Cach
 	if err != nil {
 		return unknown
 	}
-	pk := proposer.PublicKey()
+	pk, izar := proposer.PublicKey(), s.Version() >= clparams.IzarVersion
 	return func() (bool, error) {
 		signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
 		if err != nil {
 			return false, nil
+		}
+		if izar {
+			if pq.XMSSVerify(state.RequestXMSSPubkey(pk), pq.SigningMessage(signingRoot), child.XMSSSignature) != nil {
+				return true, errUnexpectedProposerSignature
+			}
+			return true, nil
 		}
 		valid, err := bls.Verify(child.Signature[:], signingRoot[:], pk[:])
 		if errors.Is(err, bls.ErrDeserializeSignature) || errors.Is(err, bls.ErrNotGroupSignature) || (err == nil && !valid) {
