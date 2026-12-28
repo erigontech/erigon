@@ -134,18 +134,10 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	isFinalized := endSlot <= a.forkchoiceStore.FinalizedSlot() &&
 		(endSlot <= headSlot || headRoot == a.forkchoiceStore.FinalizedCheckpoint().Root)
-	root, err := a.findEpochRoot(tx, epoch)
+	root, lastSlot, err := a.lastBlockOfEpoch(tx, epoch)
 	if err != nil {
 		return nil, err
 	}
-	lastSlotPtr, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
-	if err != nil {
-		return nil, err
-	}
-	if lastSlotPtr == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no block found for this epoch"))
-	}
-	lastSlot := *lastSlotPtr
 
 	stateProgress, err := state_accessors.GetStateProcessingProgress(tx)
 	if err != nil {
