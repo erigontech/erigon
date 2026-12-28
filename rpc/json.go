@@ -79,6 +79,18 @@ func (msg *jsonrpcMessage) hasValidID() bool {
 	return len(msg.ID) > 0 && msg.ID[0] != '{' && msg.ID[0] != '['
 }
 
+// copiedSize is the size of the fields that are copies and do not point into the message read.
+func (msg *jsonrpcMessage) copiedSize() int {
+	size := len(msg.Version) + len(msg.Method)
+	if msg.Error != nil {
+		size += len(msg.Error.Message)
+		if data, ok := msg.Error.Data.(json.RawMessage); ok {
+			size += len(data)
+		}
+	}
+	return size
+}
+
 func (msg *jsonrpcMessage) isSubscribe() bool {
 	return strings.HasSuffix(msg.Method, subscribeMethodSuffix)
 }
@@ -201,7 +213,30 @@ func (err *jsonError) ErrorCode() int {
 }
 
 func (err *jsonError) ErrorData() any {
-	return err.Data
+	raw, ok := err.Data.(json.RawMessage)
+	if !ok {
+		return err.Data
+	}
+	var data any
+	_ = json.Unmarshal(raw, &data) // checked when the error was decoded
+	return data
+}
+
+// UnmarshalJSON leaves the data encoded, because decoded it can take many times its size.
+func (err *jsonError) UnmarshalJSON(input []byte) error {
+	var decoded struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(input, &decoded); err != nil {
+		return err
+	}
+	*err = jsonError{Code: decoded.Code, Message: decoded.Message}
+	if len(decoded.Data) > 0 && !isJSONNull(decoded.Data) {
+		err.Data = decoded.Data
+	}
+	return nil
 }
 
 func NewJsonError(code int, message string, data any) any {

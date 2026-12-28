@@ -24,7 +24,7 @@ import (
 
 const (
 	// maxCallsInFlight bounds the calls of one connection that run or wait to write their answer.
-	// A batch counts as the calls it can run at once, but its answers wait in memory for the last one.
+	// A batch counts as the calls it runs at once, but its answers wait in memory for the last one.
 	maxCallsInFlight = 1024
 	// maxQueuedBytes bounds the requests of one connection that wait for the calls in flight. It is
 	// the largest buffer that one message can take: the buffer doubles while the message is read.
@@ -48,7 +48,6 @@ type callQueue struct {
 	bytes    int64     // held by the waiting requests
 	waiting  list.List // of *queuedRequest
 	starting bool      // a goroutine is in startReady, which serves the others too
-	closed   bool
 }
 
 // queuedRequest is a message or a batch.
@@ -59,15 +58,32 @@ type queuedRequest struct {
 	release func()            // frees the request, may be nil
 }
 
-// newQueuedRequest wraps the last message read from codec, which holds the given number of calls.
-func newQueuedRequest(codec ServerCodec, calls int, batchConcurrency uint, start func(done func())) *queuedRequest {
+// queuedRequest wraps the last message read from codec, which is refused when tooLarge is set.
+func (h *handler) queuedRequest(codec ServerCodec, msgs []*jsonrpcMessage, batch bool, tooLarge *batchTooLargeError) *queuedRequest {
 	// Refused and empty batches get an answer too, so they count as one call.
-	calls = max(calls, 1)
+	calls := max(len(msgs), 1)
+	atOnce := min(uint(calls), h.maxBatchConcurrency)
+	if batch && hasInOrderCall(msgs) {
+		atOnce = 1
+	}
+	size := codec.messageSize() + calls*queuedCallOverhead
+	for _, msg := range msgs {
+		size += msg.copiedSize()
+	}
 	return &queuedRequest{
-		calls:   int64(min(uint(calls), batchConcurrency)),
-		bytes:   int64(codec.messageSize()) + int64(calls)*queuedCallOverhead,
+		calls:   int64(atOnce),
+		bytes:   int64(size),
 		release: codec.takeRelease(),
-		start:   start,
+		start: func(done func()) {
+			switch {
+			case tooLarge != nil:
+				h.handleBatchTooLarge(tooLarge, done)
+			case batch:
+				h.handleBatch(msgs, done)
+			default:
+				h.handleMsg(msgs[0], nil, done)
+			}
+		},
 	}
 }
 
@@ -76,22 +92,20 @@ func newQueuedRequest(codec ServerCodec, calls int, batchConcurrency uint, start
 func (q *callQueue) add(r *queuedRequest) error {
 	r.calls = min(r.calls, q.maxInFlight)
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.waiting.Len() > 0 && q.bytes+r.bytes > q.maxBytes {
-		q.mu.Unlock()
 		r.free()
 		return errCallQueueFull
 	}
 	q.waiting.PushBack(r)
 	q.bytes += r.bytes
-	q.mu.Unlock()
 	q.startReady()
 	return nil
 }
 
-// startReady starts the requests at the head of the queue that fit in the limit.
+// startReady starts the requests at the head of the queue that fit in the limit. The caller holds
+// the lock, which is released while a request starts.
 func (q *callQueue) startReady() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.starting {
 		return
 	}
@@ -115,8 +129,8 @@ func (q *callQueue) startReady() {
 func (q *callQueue) finish(r *queuedRequest) {
 	r.free()
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.inFlight -= r.calls
-	q.mu.Unlock()
 	q.startReady()
 }
 
@@ -125,7 +139,7 @@ func (q *callQueue) isClosed() bool {
 	case <-q.connClosed:
 		return true
 	default:
-		return q.closed
+		return false
 	}
 }
 
@@ -133,7 +147,6 @@ func (q *callQueue) isClosed() bool {
 func (q *callQueue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.closed = true
 	for e := q.waiting.Front(); e != nil; e = e.Next() {
 		e.Value.(*queuedRequest).free()
 	}

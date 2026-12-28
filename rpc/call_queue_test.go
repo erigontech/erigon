@@ -19,13 +19,13 @@ package rpc
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -35,42 +35,75 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// dialWork serves the work service over a real websocket. The returned socket is the client's.
-func dialWork(t *testing.T, callLimit, queueLimit int64) (*Server, *websocket.Conn, net.Conn) {
+type workClient struct {
+	*websocket.Conn
+	service *workService
+	server  *Server
+	socket  net.Conn      // the client's side of the connection
+	served  chan struct{} // closed once the server has closed the connection
+}
+
+// dialWork serves the work service over a real websocket.
+func dialWork(t *testing.T, callLimit, queueLimit int64) *workClient {
 	t.Helper()
 	logger := log.New()
 	logger.SetHandler(log.DiscardHandler())
 	server := newTestServer(logger)
 	server.callLimit = callLimit
 	server.queueLimit = queueLimit
-	require.NoError(t, server.RegisterName("work", new(workService)))
-	httpServer := httptest.NewServer(server.WebsocketHandler([]string{"*"}, nil, false, logger))
+	client := &workClient{
+		service: &workService{gate: make(chan struct{}), holdEvent: make(chan struct{})},
+		server:  server,
+		served:  make(chan struct{}),
+	}
+	require.NoError(t, server.RegisterName("work", client.service))
+	handler := server.WebsocketHandler([]string{"*"}, nil, false, logger)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(client.served)
+		handler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(httpServer.Close)
 	t.Cleanup(server.Stop)
+	client.dial(t, httpServer)
+	return client
+}
 
-	var socket net.Conn
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (c *workClient) dial(t *testing.T, httpServer *httptest.Server) {
+	t.Helper()
+	httpClient := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		var err error
-		socket, err = new(net.Dialer).DialContext(ctx, network, addr)
-		return socket, err
+		c.socket, err = new(net.Dialer).DialContext(ctx, network, addr)
+		return c.socket, err
 	}}}
-	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(httpServer.URL, "http"), &websocket.DialOptions{HTTPClient: client})
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(httpServer.URL, "http"), &websocket.DialOptions{HTTPClient: httpClient})
 	require.NoError(t, err)
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
+	conn.SetReadLimit(-1)
+	c.Conn = conn
 	t.Cleanup(func() { _ = conn.CloseNow() })
-	return server, conn, socket
+}
+
+func (c *workClient) send(t *testing.T, requests ...string) {
+	t.Helper()
+	for _, request := range requests {
+		require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(request)))
+	}
+}
+
+func (c *workClient) waitClosed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server did not close the connection")
+	}
 }
 
 // paddedCall is a call of about size bytes.
-func paddedCall(id int, method string, size int) []byte {
-	return fmt.Appendf(nil, `{"jsonrpc":"2.0","id":%d,"method":"work_%s","pad":"%s"}`, id, method, strings.Repeat("x", size))
-}
-
-func send(t *testing.T, conn *websocket.Conn, request []byte) {
-	t.Helper()
-	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, request))
+func paddedCall(id int, method string, size int) string {
+	return strings.TrimSuffix(workCall(id, method), "}") + `,"pad":"` + strings.Repeat("x", size) + `"}`
 }
 
 func heapInUse() int64 {
@@ -82,79 +115,91 @@ func heapInUse() int64 {
 }
 
 func TestAnsweredRequestsAreFreed(t *testing.T) {
-	const size = int(1 * datasize.MB)
-	const answered = 8
+	const (
+		size     = 2 * smallBodyLimit
+		answered = 8
+	)
 	for name, first := range map[string][]string{
 		"idle connection": nil,
 		// The long call waits first, so the requests after it queue behind it.
-		"while a long call runs": {"second", "second", "block"},
+		"while a long call runs": {"wait", "wait", "block"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, conn, _ := dialWork(t, 2, maxQueuedBytes)
+			client := dialWork(t, 2, maxQueuedBytes)
 			before := heapInUse()
 			answers := answered
 			for i, method := range first {
-				send(t, conn, []byte(workCall(i, method)))
+				client.send(t, workCall(i, method))
 				if method != "block" {
 					answers++
 				}
 			}
 			for i := range answered {
-				send(t, conn, paddedCall(i, "nap", size))
+				client.send(t, paddedCall(i, "quick", int(size)))
 			}
+			if first != nil {
+				require.Eventually(t, func() bool { return client.server.ingress.used.Load() >= answered*(size-smallBodyLimit) },
+					5*time.Second, time.Millisecond, "the requests do not wait behind the long call")
+			}
+			close(client.service.gate)
 			for range answers {
-				_, _, err := conn.Read(t.Context())
+				_, _, err := client.Read(t.Context())
 				require.NoError(t, err)
 			}
-			require.Eventually(t, func() bool { return heapInUse()-before < int64(size) }, 5*time.Second, 50*time.Millisecond)
+			require.Eventually(t, func() bool { return heapInUse()-before < size }, 5*time.Second, 50*time.Millisecond)
 		})
 	}
 }
 
 // The queue must not hold much more memory than it counts.
 func TestQueuedBytesCoverTheHeap(t *testing.T) {
-	for _, size := range []int{40, 1000, 33_000} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			count := int(8*datasize.MB) / (size + 512)
+	for name, message := range map[string]string{
+		"small call":    paddedCall(1, "quick", 40),
+		"1 KB call":     paddedCall(1, "quick", 1000),
+		"33 KB call":    paddedCall(1, "quick", 33_000),
+		"batch":         workBatch(100, "quick"),
+		"long method":   workCall(1, strings.Repeat("x", 33_000)),
+		"error data":    `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"","data":[` + strings.Repeat("{},", 11_000) + `{}]}}`,
+		"error message": `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"` + strings.Repeat("x", 33_000) + `"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			count := int(8*datasize.MB) / (len(message) + 512)
 			type result struct {
 				counted, heap int64
 				err           error
 			}
 			done := make(chan result, 1)
 			httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := websocket.Accept(w, r, nil)
-				if err != nil {
-					done <- result{err: err}
+				var res result
+				defer func() { done <- res }()
+				var conn *websocket.Conn
+				if conn, res.err = websocket.Accept(w, r, nil); res.err != nil {
 					return
 				}
-				defer func() { _ = conn.CloseNow() }()
 				codec := newWebsocketCodec(conn, nil, &ingressBudget{limit: defaultIngressBudget}, wsMessageSizeLimit, "", nil, "")
-				held := make([]*queuedRequest, 0, count)
+				defer codec.Close()
+				defer func() { _ = conn.CloseNow() }()
+				h := newTestServer(log.New()).newConnHandler(r.Context(), codec)
+				queue := &callQueue{maxInFlight: 1, inFlight: 1, maxBytes: 1 << 40, connClosed: codec.closed()}
 				before := heapInUse()
-				var res result
 				for range count {
-					msgs, _, err := codec.ReadBatch(0)
-					if err != nil {
-						done <- result{err: err}
+					var msgs []*jsonrpcMessage
+					var batch bool
+					if msgs, batch, res.err = codec.ReadBatch(0); res.err != nil {
 						return
 					}
-					request := newQueuedRequest(codec, len(msgs), 1, func(func()) { runtime.KeepAlive(msgs) })
-					res.counted += request.bytes
-					held = append(held, request)
+					if res.err = queue.add(h.queuedRequest(codec, msgs, batch, nil)); res.err != nil {
+						return
+					}
 				}
-				res.heap = heapInUse() - before
-				runtime.KeepAlive(held)
-				done <- res
+				res.counted, res.heap = queue.bytes, heapInUse()-before
+				runtime.KeepAlive(queue)
 			}))
 			defer httpServer.Close()
-			conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil)
-			require.NoError(t, err)
-			if resp != nil && resp.Body != nil {
-				defer resp.Body.Close()
-			}
-			defer func() { _ = conn.CloseNow() }()
-			for i := range count {
-				send(t, conn, paddedCall(i, "quick", size))
+			client := new(workClient)
+			client.dial(t, httpServer)
+			for range count {
+				client.send(t, message)
 			}
 			res := <-done
 			require.NoError(t, res.err)
@@ -165,55 +210,130 @@ func TestQueuedBytesCoverTheHeap(t *testing.T) {
 }
 
 func TestLargeRequestsMayWait(t *testing.T) {
-	server, conn, _ := dialWork(t, 1, maxQueuedBytes)
-	conn.CloseRead(t.Context())
-	send(t, conn, []byte(workCall(0, "block")))
+	client := dialWork(t, 1, maxQueuedBytes)
+	client.CloseRead(t.Context())
+	client.send(t, workCall(0, "block"))
 	for i := range 2 {
-		send(t, conn, paddedCall(i, "block", int(9*datasize.MB)))
+		client.send(t, paddedCall(i, "block", int(9*datasize.MB)))
 	}
-	require.NoError(t, conn.Ping(t.Context())) // answered once the requests are read
-	require.Equal(t, 1, server.codecs.Cardinality())
+	require.NoError(t, client.Ping(t.Context())) // answered once the requests are read
+	require.Equal(t, 1, client.server.codecs.Cardinality())
+}
+
+func requireRefused(t *testing.T, err error) {
+	t.Helper()
+	var closed websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.StatusPolicyViolation, closed.Code)
+	require.Equal(t, errCallQueueFull.Error(), closed.Reason)
 }
 
 func TestFullCallQueueTellsTheReason(t *testing.T) {
 	for name, request := range map[string]string{
 		"calls":   workCall(0, "block"),
 		"batches": workBatch(2, "block"),
+		// Cut short, it would look like a complete answer.
+		"batch with calls left": "[" + strings.Join([]string{workCall(0, "block"), `{"jsonrpc":"2.0","id":1,"method":"eth_getFilterChanges"}`}, ",") + "]",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rejected := callQueueRejected.GetValueUint64()
-			_, conn, _ := dialWork(t, 1, 1)
-			for range 3 {
-				send(t, conn, []byte(request))
-			}
-			_, _, err := conn.Read(t.Context())
-			var closed websocket.CloseError
-			require.ErrorAs(t, err, &closed)
-			require.Equal(t, websocket.StatusPolicyViolation, closed.Code)
-			require.Equal(t, errCallQueueFull.Error(), closed.Reason)
+			client := dialWork(t, 1, 1)
+			client.send(t, request, request, request)
+			_, _, err := client.Read(t.Context())
+			requireRefused(t, err)
 			require.Equal(t, rejected+1, callQueueRejected.GetValueUint64())
 		})
 	}
 }
 
+func TestFullCallQueueTellsTheReasonBehindHeldNotifications(t *testing.T) {
+	client := dialWork(t, 1, 1)
+	client.send(t, `{"jsonrpc":"2.0","id":1,"method":"work_subscribe","params":["events"]}`)
+	_, _, err := client.Read(t.Context())
+	require.NoError(t, err)
+	<-client.service.holdEvent
+	<-client.service.holdEvent
+	defer func() { <-client.service.holdEvent }()
+
+	client.send(t, workCall(1, "block"), workCall(2, "block"), workCall(3, "block"))
+	_, event, err := client.Read(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, string(event), "work_subscription")
+	_, _, err = client.Read(t.Context())
+	requireRefused(t, err)
+}
+
 // The client gets no time to stay connected by not finishing the close handshake.
 func TestFullCallQueueClosesAtOnce(t *testing.T) {
 	t.Parallel()
-	for name, last := range map[string][]byte{
-		"no answer to the close frame": nil,
-		"part of the next frame":       append(binary.BigEndian.AppendUint16([]byte{0x81, 0x80 | 126}, 1000), 1, 2, 3, 4, 'x'),
+	for name, test := range map[string]struct {
+		first string
+		last  []byte // sent after the requests
+	}{
+		"no answer to the close frame": {first: "block"},
+		"part of the next frame":       {first: "block", last: append(binary.BigEndian.AppendUint16([]byte{0x81, 0x80 | 126}, 1000), 1, 2, 3, 4, 'x')},
+		"client does not read":         {first: "large"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			server, conn, socket := dialWork(t, 1, 1)
-			for i := range 2 {
-				send(t, conn, []byte(workCall(i, "block")))
-			}
-			third := []byte(workCall(2, "block"))
+			client := dialWork(t, 1, 1)
+			client.send(t, workCall(0, test.first), workCall(1, "block"))
+			third := workCall(2, "block")
 			frame := append([]byte{0x81, 0x80 | byte(len(third)), 0, 0, 0, 0}, third...) // a zero mask
-			_, err := socket.Write(append(frame, last...))
+			_, err := client.socket.Write(append(frame, test.last...))
 			require.NoError(t, err)
-			require.Eventually(t, func() bool { return server.codecs.Cardinality() == 0 }, 2*time.Second, 10*time.Millisecond)
+			client.waitClosed(t)
 		})
 	}
+}
+
+func TestFullCallQueueReleasesTheIngressBudget(t *testing.T) {
+	t.Parallel()
+	client := dialWork(t, 1, 1)
+	client.send(t, workCall(0, "block"))
+	request := paddedCall(1, "block", int(2*smallBodyLimit))
+	client.send(t, request)
+	require.Eventually(t, func() bool { return client.server.ingress.used.Load() > 0 }, 5*time.Second, time.Millisecond)
+	client.send(t, request)
+	client.waitClosed(t)
+	require.Zero(t, client.server.ingress.used.Load())
+}
+
+func TestFullCallQueueWithoutASocket(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(log.New())
+	server.callLimit, server.queueLimit = 1, 1
+	require.NoError(t, server.RegisterName("work", new(workService)))
+	client := &workClient{served: make(chan struct{})}
+	panicked := make(chan any, 1)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(client.served)
+		defer func() { panicked <- recover() }()
+		if conn, err := websocket.Accept(w, r, nil); err == nil {
+			server.ServeCodec(NewWebsocketCodec(conn, "", nil, ""))
+		}
+	}))
+	defer httpServer.Close()
+	client.dial(t, httpServer)
+	client.send(t, workCall(1, "block"), workCall(2, "block"), workCall(3, "block"))
+	client.waitClosed(t)
+	require.Nil(t, <-panicked)
+}
+
+// An answer that starts while the connection closes sets a deadline of its own.
+func TestEndWritesBoundsLaterDeadlines(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		conn := &heldConn{Conn: server}
+		start := time.Now()
+		conn.endWrites(start.Add(wsRefusalWriteTimeout))
+		for _, deadline := range []time.Time{start.Add(time.Minute), {}} {
+			require.NoError(t, conn.SetWriteDeadline(deadline))
+			_, err := conn.Write([]byte("x"))
+			require.Error(t, err)
+			require.Equal(t, wsRefusalWriteTimeout, time.Since(start))
+		}
+	})
 }

@@ -324,12 +324,39 @@ type heldConn struct {
 	mu      sync.Mutex
 	batches int
 	held    *bytes.Buffer
+	ending  bool // nothing is held back anymore
+
+	deadlineMu   sync.Mutex
+	lastDeadline time.Time // no write deadline goes past it, when set
+}
+
+func (c *heldConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if last := c.lastDeadline; !last.IsZero() && (t.IsZero() || t.After(last)) {
+		t = last
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// endWrites writes out what is held, and lets no write last past the deadline.
+func (c *heldConn) endWrites(deadline time.Time) {
+	c.deadlineMu.Lock()
+	c.lastDeadline = deadline
+	c.deadlineMu.Unlock()
+	_ = c.SetWriteDeadline(deadline) // also ends a blocked write, which holds the lock below
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ending = true
+	if c.held != nil {
+		_ = c.flushLocked()
+	}
 }
 
 func (c *heldConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.batches == 0 {
+	if c.batches == 0 || c.ending {
 		return c.Conn.Write(p)
 	}
 	if len(p) >= heldWriteLimit { // holding it saves no socket write, only copies it
@@ -365,10 +392,10 @@ func (c *heldConn) release(deadline time.Time) error {
 	if c.held == nil {
 		return nil
 	}
-	if err := c.Conn.SetWriteDeadline(deadline); err != nil {
+	if err := c.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	defer c.Conn.SetWriteDeadline(time.Time{}) //nolint:errcheck
+	defer c.SetWriteDeadline(time.Time{}) //nolint:errcheck
 	return c.flushLocked()
 }
 
@@ -392,10 +419,13 @@ func (a *wsConnAdapter) Close() error {
 	refusal := a.refusal
 	a.mu.Unlock()
 	if refusal != "" {
+		if a.netConn == nil {
+			return a.conn.CloseNow()
+		}
 		// Send the reason, but give the client no time: a write blocked on a client that does not
 		// read ends soon, and the wait for the client's close frame ends at once.
 		now := time.Now()
-		_ = a.netConn.SetWriteDeadline(now.Add(wsRefusalWriteTimeout))
+		a.netConn.endWrites(now.Add(wsRefusalWriteTimeout))
 		_ = a.netConn.SetReadDeadline(now)
 		return a.conn.Close(websocket.StatusPolicyViolation, refusal)
 	}

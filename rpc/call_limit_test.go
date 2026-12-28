@@ -35,7 +35,11 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-type workService struct{ started, running atomic.Int64 }
+type workService struct {
+	started, running atomic.Int64
+	gate             chan struct{} // Wait ends when it is closed
+	holdEvent        chan struct{} // Events sends its event after the first value, and lets it go after the second
+}
 
 func (s *workService) begin() func() {
 	s.started.Add(1)
@@ -45,9 +49,25 @@ func (s *workService) begin() func() {
 
 func (s *workService) Quick() { s.begin()() }
 
-func (s *workService) Nap() {
+func (s *workService) Wait() {
 	defer s.begin()()
-	time.Sleep(50 * time.Millisecond)
+	<-s.gate
+}
+
+func (s *workService) Large() string { return strings.Repeat("x", 16<<20) }
+
+func (s *workService) Events(ctx context.Context) (*Subscription, error) {
+	notifier, _ := NotifierFromContext(ctx)
+	sub := notifier.CreateSubscription()
+	go func() {
+		s.holdEvent <- struct{}{}
+		_ = CoalesceNotifications(notifier, func() {
+			_ = notifier.Notify(sub.ID, 1)
+			s.holdEvent <- struct{}{}
+			s.holdEvent <- struct{}{}
+		})
+	}()
+	return sub, nil
 }
 
 func (s *workService) Second() {
@@ -80,7 +100,7 @@ func serveWorkOn(t *testing.T, callLimit, queueLimit int64) (*workService, *Serv
 	server.queueLimit = queueLimit
 	server.batchConcurrency = 3
 	server.SetBatchLimit(testBatchLimit)
-	service := new(workService)
+	service := &workService{}
 	require.NoError(t, server.RegisterName("work", service))
 	clientConn, serverConn := net.Pipe()
 	served := make(chan struct{})
@@ -201,9 +221,21 @@ func TestCallLimitCountsBatchCalls(t *testing.T) {
 	}
 }
 
+func TestCallLimitCountsAnInOrderBatchAsOneCall(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		service, conn := serveWork(t, 2)
+		inOrder := `[{"jsonrpc":"2.0","id":1,"method":"eth_getFilterChanges"},` + workCall(2, "second") + "," + workCall(3, "second") + "]"
+		sendAll(conn, inOrder, workCall(4, "second"))
+		synctest.Wait()
+		require.EqualValues(t, 2, service.running.Load())
+	})
+}
+
 func TestCallLimitKeepsSlowConnection(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
 		_, conn := serveWork(t, 1)
 		sendAll(conn, workCall(1, "minute"), workCall(2, "minute"), workBatch(3, "minute"))
 		in := json.NewDecoder(conn)
@@ -211,10 +243,15 @@ func TestCallLimitKeepsSlowConnection(t *testing.T) {
 			var msg jsonrpcMessage
 			require.NoError(t, in.Decode(&msg))
 			require.Equal(t, strconv.Itoa(id+1), string(msg.ID))
+			require.Nil(t, msg.Error)
+			require.Equal(t, time.Duration(id+1)*time.Minute, time.Since(start))
 		}
 		var answers []jsonrpcMessage
 		require.NoError(t, in.Decode(&answers))
 		require.Len(t, answers, 3)
+		for _, msg := range answers {
+			require.Nil(t, msg.Error)
+		}
 	})
 }
 
@@ -298,6 +335,7 @@ func TestCallLimitAnswersPing(t *testing.T) {
 	defer cancel()
 	require.NoError(t, conn.Ping(ctx))
 	require.Eventually(t, func() bool { return service.running.Load() == 1 }, 10*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return service.started.Load() > 1 }, 100*time.Millisecond, 10*time.Millisecond)
 }
 
 // A finishing call and an arriving one must not both leave the arriving one in the queue.
