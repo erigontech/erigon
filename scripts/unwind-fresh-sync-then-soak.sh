@@ -853,6 +853,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     GAP_COUNT=0
     ORPHAN_COUNT=0
     V4_TRANSIENT_COUNT=0
+    SHORTFALL_COUNT=0
     for DOMAIN in accounts storage code commitment receipt rcache; do
         # Collect (fromStep, toStep, name, isV4) tuples for this
         # domain, sorted by fromStep. For v4.* files, from/to are raw
@@ -871,9 +872,9 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
                     # v4: raw-txnum filename. Convert to step indices.
                     from_step=$(( from / STEP_SIZE ))
                     to_step=$(( (to + STEP_SIZE - 1) / STEP_SIZE ))
-                    echo "$from_step $to_step $name v4"
+                    echo "$from_step $to_step $name v4 $to"
                 else
-                    echo "$from $to $name legacy"
+                    echo "$from $to $name legacy 0"
                 fi
             done | sort -n)
         if [[ -z "$LAYOUT" ]]; then
@@ -891,7 +892,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
         # is a real invariant violation.
         prev_to=""
         prev_kind=""
-        while read -r from to name kind; do
+        while read -r from to name kind _raw_to; do
             [[ "$kind" == "v4" ]] && V4_TRANSIENT_COUNT=$((V4_TRANSIENT_COUNT + 1))
             if [[ -n "$prev_to" && "$prev_to" != "$from" ]]; then
                 if [[ "$prev_to" -gt "$from" ]]; then
@@ -909,6 +910,35 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
             prev_to=$to
             prev_kind=$kind
         done <<< "$LAYOUT"
+
+        # The partition check above converts a v4 endTxN with a ceiling, so a
+        # file stopping short of its step boundary reads as reaching it. The
+        # ceiling is deliberate — it keeps an overlap with a per-step successor
+        # visible — so the shortfall is asked separately instead of trading one
+        # for the other: unless another file covers that step whole, the tail
+        # of it is in no file at all. Only a file that covers whole steps can
+        # answer, which is why another partial v4 does not count, and why the
+        # file itself does not.
+        SHORT=$(awk -v S="$STEP_SIZE" -v dom="$DOMAIN" '
+            { from[NR]=$1; to[NR]=$2; fname[NR]=$3; kind[NR]=$4; raw[NR]=$5; n=NR }
+            END {
+              for (i = 1; i <= n; i++) {
+                if (kind[i] != "v4" || raw[i] % S == 0) continue
+                s = int(raw[i] / S); covered = 0
+                for (j = 1; j <= n; j++) {
+                  if (j == i) continue
+                  if (kind[j] == "v4" && raw[j] % S != 0) continue
+                  if (from[j] <= s && to[j] >= s + 1) { covered = 1; break }
+                }
+                if (!covered)
+                  printf "  SHORTFALL: %s — %s ends at txNum %d, inside step %d; no file covers that step, so [%d, %d) is in nothing\n", \
+                    dom, fname[i], raw[i], s, raw[i], (s + 1) * S
+              }
+            }' <<< "$LAYOUT")
+        if [[ -n "$SHORT" ]]; then
+            echo "$SHORT"
+            SHORTFALL_COUNT=$((SHORTFALL_COUNT + $(grep -c . <<< "$SHORT")))
+        fi
     done
 
     # Orphan-sidecar check: every .torrent, .kvi, .bt, .kvei must map
@@ -971,7 +1001,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
 
     TOTAL=$((OVERLAP_COUNT + GAP_COUNT + ORPHAN_COUNT))
     if [[ $TOTAL -gt 0 && $DISK_CLEAN_TRY -lt $DISK_CLEAN_SETTLE_TRIES ]]; then
-        echo "  disk-clean: overlaps=$OVERLAP_COUNT gaps=$GAP_COUNT orphans=$ORPHAN_COUNT on try $DISK_CLEAN_TRY/$DISK_CLEAN_SETTLE_TRIES — re-measuring in ${DISK_CLEAN_SETTLE_SEC}s in case a merge is mid-publish"
+        echo "  disk-clean: overlaps=$OVERLAP_COUNT gaps=$GAP_COUNT orphans=$ORPHAN_COUNT shortfalls=$SHORTFALL_COUNT on try $DISK_CLEAN_TRY/$DISK_CLEAN_SETTLE_TRIES — re-measuring in ${DISK_CLEAN_SETTLE_SEC}s in case a merge is mid-publish"
         sleep "$DISK_CLEAN_SETTLE_SEC"
         continue
     fi
@@ -1009,7 +1039,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
         # revisit this as a real assertion later.
         echo "  disk-clean: partition+orphan OK, $V4_TRANSIENT_COUNT v4 file(s) still on disk (awaiting merge — informational)"
     else
-        echo "  disk-clean: OK (partitions clean, no orphan sidecars, no v4 residue)"
+        echo "  disk-clean: OK (partitions clean, no orphan sidecars, no v4 residue, shortfalls=$SHORTFALL_COUNT)"
     fi
 fi
 
