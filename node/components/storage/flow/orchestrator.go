@@ -457,7 +457,7 @@ func (o *Orchestrator) recomputeOffered() {
 		}
 		role := fileRole(name)
 		if o.coverageForRoleLocked(entry.Domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
-			o.insideHeldBlockFile(entry) {
+			o.coveredByHeldBlockFile(entry) {
 			continue
 		}
 		o.pending[name] = entry
@@ -1230,7 +1230,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 		// to be asked only once the generation is settled.
 		if !coordinateIsStale(stale, entry.Name) &&
 			(o.coverageForRoleLocked(domain, role).IsComplete(entry.FromStep, entry.ToStep) ||
-				o.insideHeldBlockFile(entry)) {
+				o.coveredByHeldBlockFile(entry)) {
 			// Subsumed by a larger merged sibling already scheduled (or
 			// locally present). Do not gate on this entry — it won't be
 			// fetched and won't be indexed.
@@ -1666,11 +1666,33 @@ func (o *Orchestrator) reconsiderWants() {
 	}
 	offer := offeredFrom(entries)
 
+	// A cut rebuilds the block file straddling its target as a narrower
+	// replacement and releases the wide original. Taking the original back
+	// from a peer overlaps the replacement, and the overlap takes the whole
+	// range out of the visible set. Same rule the peer-offer path applies;
+	// a name held out here stays released, so a later coverage change can
+	// still bring it back.
+	askableBlocks := make(map[string]struct{}, len(o.releasedNames))
+	releasedBlockEntries := make([]*snapshot.FileEntry, 0, len(o.releasedNames))
+	for name := range o.releasedNames {
+		if claim, ok := o.peerFiles[name]; ok && claim != nil && claim.entry != nil && claim.entry.Domain == "" {
+			releasedBlockEntries = append(releasedBlockEntries, claim.entry)
+		}
+	}
+	for _, e := range filterPeerBlockEntriesByLocalCoverage(releasedBlockEntries, inv) {
+		askableBlocks[e.Name] = struct{}{}
+	}
+
 	toRequest := make([]ask, 0, len(o.releasedNames))
 	for name := range o.releasedNames {
 		claim, ok := o.peerFiles[name]
 		if !ok || claim == nil || claim.entry == nil || len(claim.peers) == 0 {
 			continue
+		}
+		if claim.entry.Domain == "" {
+			if _, askable := askableBlocks[claim.entry.Name]; !askable {
+				continue
+			}
 		}
 		if _, inFlight := o.pending[name]; inFlight {
 			continue
@@ -1800,20 +1822,31 @@ func isAlphabetic(s string) bool {
 	return true
 }
 
-// insideHeldBlockFile reports whether a held block file of the same role strictly contains entry. An offered block file carries its block range in FromStep/ToStep and a
-// held one in FromBlock/ToBlock, so coverageForRoleLocked does not see the held ones.
-func (o *Orchestrator) insideHeldBlockFile(entry *snapshot.FileEntry) bool {
+// coveredByHeldBlockFile reports whether a held block file of the same role
+// already covers part of entry's range. Both sides are read on the block axis:
+// an offered entry also carries its range in FromStep/ToStep, and reading that
+// against a held FromBlock compares thousands with blocks, so the gate never
+// fires for an offered file.
+//
+// Overlap, not containment, and any overlap that is not the identical range.
+// A cut rebuilds the file straddling its target as a narrower replacement, and
+// the wide original a peer still lists contains nothing it holds yet overlaps
+// what it does. Taking it back puts two files over one range, which takes the
+// range out of the visible set entirely — the node then reports a head whose
+// block it cannot read. An identical range is a rebuild, not an overlap, so
+// re-fetching a repaired or re-versioned file still works.
+func (o *Orchestrator) coveredByHeldBlockFile(entry *snapshot.FileEntry) bool {
 	if ext := path.Ext(entry.Name); entry.Domain != "" || (ext != ".seg" && ext != ".idx") {
 		return false
 	}
 	role := fileRole(entry.Name)
+	local := make([]*snapshot.FileEntry, 0, 8)
 	for _, f := range o.storage.Inventory().BlockFiles() {
-		contains := f.FromBlock <= entry.FromStep && entry.ToStep <= f.ToBlock && f.ToBlock-f.FromBlock > entry.ToStep-entry.FromStep
-		if f.Local && contains && fileRole(f.Name) == role {
-			return true
+		if f.Local && f.ToBlock > f.FromBlock && fileRole(f.Name) == role {
+			local = append(local, f)
 		}
 	}
-	return false
+	return blockRangeOverlapsAny(entry, local)
 }
 
 // coverageForRoleLocked is the body of coverageForRole. The caller must hold
@@ -2284,8 +2317,15 @@ func filterPeerBlockEntriesByLocalCoverage(peerEntries []*snapshot.FileEntry, in
 	return out
 }
 
+// blockRangeOverlapsAny reports whether e's block range conflicts with one of
+// local. An identical range is not a conflict: that is the same coordinate
+// under another name, version or hash, which replaces rather than overlaps,
+// and healing a corrupt file depends on still being able to ask for it.
 func blockRangeOverlapsAny(e *snapshot.FileEntry, local []*snapshot.FileEntry) bool {
 	for _, f := range local {
+		if f.FromBlock == e.FromBlock && f.ToBlock == e.ToBlock {
+			continue
+		}
 		if e.FromBlock < f.ToBlock && f.FromBlock < e.ToBlock {
 			return true
 		}

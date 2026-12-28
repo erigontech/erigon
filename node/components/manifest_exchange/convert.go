@@ -129,6 +129,12 @@ func v2ToPeerManifest(peerID, generation string, m *downloader.ChainTomlV2) flow
 				out.Domains[domain] = append(out.Domains[domain], entry)
 				continue
 			}
+			// Fill the block axis from the name. The consumer's
+			// local-coverage filter reads a block entry there, and the
+			// range above went into the step fields, which block files
+			// document as "step unknown". Read by the shared parser, which
+			// knows that six digits or fewer spell thousands.
+			snapshot.PopulateFromName(entry)
 			out.Blocks = append(out.Blocks, entry)
 		}
 	}

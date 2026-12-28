@@ -83,19 +83,31 @@ func TestAHeldFileIsHeldUnderEitherSpelling(t *testing.T) {
 		"a rebuilt file is not the one held")
 }
 
-// The manifest converter puts a block file's range in FromStep/ToStep.
+// A block file's range reaches the consumer on the block axis, and the step
+// fields carry it too (manifest_exchange/convert.go). Both are set here: a
+// fixture that sets only the step axis cannot fail the way production does.
 func TestAHeldBlockFileSubsumesTheSmallerOnesInsideIt(t *testing.T) {
 	const wide, raw = "v1.1-004133-004134-headers.seg", "v1.1-4133812-4134000-headers.seg"
-	offerRaw := &snapshot.FileEntry{Name: raw, FromStep: 4133812, ToStep: 4134000, TorrentHash: [20]byte{2}}
+	blockAxis := func(e *snapshot.FileEntry) *snapshot.FileEntry {
+		if !snapshot.PopulateFromName(e) {
+			t.Fatalf("fixture name must parse: %s", e.Name)
+		}
+		return e
+	}
+	offerRaw := blockAxis(&snapshot.FileEntry{Name: raw, FromStep: 4133812, ToStep: 4134000, TorrentHash: [20]byte{2}})
 	offerWide := func(hash byte) *snapshot.FileEntry {
-		return &snapshot.FileEntry{Name: wide, FromStep: 4133000, ToStep: 4134000, TorrentHash: [20]byte{hash}}
+		return blockAxis(&snapshot.FileEntry{Name: wide, FromStep: 4133000, ToStep: 4134000, TorrentHash: [20]byte{hash}})
 	}
 	held := func(name string) []*snapshot.FileEntry {
-		return []*snapshot.FileEntry{{Name: name, TorrentHash: [20]byte{1}}}
+		return []*snapshot.FileEntry{blockAxis(&snapshot.FileEntry{Name: name, TorrentHash: [20]byte{1}})}
 	}
 
 	require.Empty(t, requestedFor(t, held(wide), []*snapshot.FileEntry{offerWide(1), offerRaw}))
-	require.Equal(t, []string{wide}, requestedFor(t, held(raw), []*snapshot.FileEntry{offerWide(9)}), "a held part does not stand for the whole")
+	// Holding a part and taking the whole puts two files over one range, and
+	// the overlap takes the range out of the visible set — the remainder has
+	// to come from a file that does not overlap, or from a local rebuild.
+	require.Empty(t, requestedFor(t, held(raw), []*snapshot.FileEntry{offerWide(9)}),
+		"a whole overlapping a held part is not fetched")
 	require.Contains(t, requestedFor(t, held(wide), []*snapshot.FileEntry{offerWide(9), offerRaw}), wide, "a rebuilt file is fetched again")
 	require.Equal(t, []string{"v1.1-4133812-4134000-bodies.seg"}, requestedFor(t, held(wide), []*snapshot.FileEntry{
 		{Name: "v1.1-4133812-4134000-bodies.seg", FromStep: 4133812, ToStep: 4134000, TorrentHash: [20]byte{3}},

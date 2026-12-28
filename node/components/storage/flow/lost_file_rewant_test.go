@@ -132,3 +132,75 @@ func TestOnlyAReleasedNameIsAskedForAgain(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, 1, n, "a claim nothing released is left to gap-fill")
 }
+
+// A cut rebuilds the block file that straddles its target as a narrower
+// jagged replacement, and releases the wide original it replaced. Asking a
+// peer for that original brings back a file overlapping the replacement, and
+// the overlap takes the whole range out of the visible set: the node then
+// reports a head whose block it cannot read, and the forward sync never
+// restarts because every forkchoice re-clamps from the same origin.
+//
+// The rule is the one the ordinary peer-offer path already applies. A
+// released name is re-asked against the same local coverage.
+func TestAReleasedBlockNameOverlappingLocalCoverageIsNotAskedForAgain(t *testing.T) {
+	bus := newBusForTest()
+	storage := &recordingStorage{inv: snapshot.NewInventory()}
+	o := NewWithStorage(bus, storage, logger())
+	o.postIndexedRecheck = 20 * time.Millisecond
+	o.SetOfferedDebounce(time.Millisecond)
+	require.NoError(t, o.Start(context.Background()))
+	t.Cleanup(func() { _ = o.Close() })
+
+	var (
+		mu        sync.Mutex
+		requested []string
+	)
+	require.NoError(t, bus.Subscribe(func(e DownloadRequested) {
+		mu.Lock()
+		requested = append(requested, e.FileName)
+		mu.Unlock()
+	}))
+	asked := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(requested)
+	}
+
+	wide := peerBlockEntry(t, "v1.1-004100-004200-headers.seg", 4100, 4200)
+	bus.Publish(PeerManifestReceived{PeerID: "peer-1", Blocks: []*snapshot.FileEntry{wide}})
+	waitUntil(t, func() bool { return asked() == 1 }, 2*time.Second,
+		"cold start asks for the range it lacks")
+
+	held := blockEntry(t, wide.Name)
+	held.Local = true
+	require.NoError(t, storage.RecordFile(held))
+	bus.Publish(DownloadComplete{FileName: wide.Name})
+
+	// The cut: the wide original goes, and the rebuild leaves a jagged file
+	// covering everything up to the new head.
+	storage.inv.RemoveFile(wide.Name)
+	jagged := blockEntry(t, "v1.1-4100000-4162648-headers.seg")
+	jagged.Local = true
+	require.NoError(t, storage.RecordFile(jagged))
+
+	require.True(t, storage.inv.AbandonRebuild(wide.Name))
+	o.ReleasedForRefetch(wide.Name)
+
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	got := append([]string(nil), requested...)
+	mu.Unlock()
+	require.Equal(t, 1, len(got),
+		"the released range is already covered locally, so asking a peer re-creates the overlap: %v", got)
+}
+
+// peerBlockEntry builds a block entry the way a peer manifest delivers one:
+// the step fields carry the name's digits (manifest_exchange/convert.go) and
+// the block axis is read off the name by the shared parser.
+func peerBlockEntry(t *testing.T, name string, fromStep, toStep uint64) *snapshot.FileEntry {
+	t.Helper()
+	e := &snapshot.FileEntry{Name: name, FromStep: fromStep, ToStep: toStep}
+	require.True(t, snapshot.PopulateFromName(e), "fixture name must parse: %s", name)
+	require.NotZero(t, e.ToBlock, "a peer block entry carries the block axis")
+	return e
+}

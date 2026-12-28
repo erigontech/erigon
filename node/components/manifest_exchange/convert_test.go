@@ -174,3 +174,39 @@ func TestBlockList_ADomainFileIsRoutedByItsName(t *testing.T) {
 		[]string{"v3.0-logaddrs.330-331.ef", "v1.0-000000-000500-headers.seg"},
 		blockNames, "a standalone index names no domain and stays in the block list")
 }
+
+// The orchestrator's local-coverage filter reads a peer block entry on the
+// block axis, so an entry that arrives without one reads as range 0..0 and
+// overlaps nothing. The filter then drops nothing, and a wide pre-cut file a
+// peer still lists comes back over the narrower replacement a cut just built.
+//
+// The name carries the range under a convention the shared parser already
+// knows: six digits or fewer are thousands, more are literal blocks. Splitting
+// the digits by hand reads 004100 as 4100.
+func TestBlockList_ABlockEntryCarriesItsRangeOnTheBlockAxis(t *testing.T) {
+	inv := snapshot.NewInventory()
+	for _, name := range []string{
+		"v1.1-004100-004200-headers.seg",
+		"v1.1-4100000-4162648-headers.seg",
+	} {
+		require.NoError(t, inv.AddFile(&snapshot.FileEntry{
+			Name: name, TorrentHash: [20]byte{byte(len(name))}, Local: true,
+			Trust: snapshot.TrustVerified,
+		}))
+	}
+
+	data, err := downloader.MarshalV2(downloader.GenerateV2(inv))
+	require.NoError(t, err)
+	parsed, err := downloader.ParseV2(data)
+	require.NoError(t, err)
+	peer := v2ToPeerManifest("peer", "gen-a", parsed)
+
+	got := map[string][2]uint64{}
+	for _, e := range peer.Blocks {
+		got[e.Name] = [2]uint64{e.FromBlock, e.ToBlock}
+	}
+	require.Equal(t, [2]uint64{4_100_000, 4_200_000}, got["v1.1-004100-004200-headers.seg"],
+		"the rounded form spells thousands")
+	require.Equal(t, [2]uint64{4_100_000, 4_162_648}, got["v1.1-4100000-4162648-headers.seg"],
+		"the literal form spells blocks")
+}
