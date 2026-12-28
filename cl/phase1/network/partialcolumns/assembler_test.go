@@ -473,8 +473,9 @@ func TestAssemblerStoresCellsBeforeSearch(t *testing.T) {
 		h.verify = func(cells []das.PartialCell, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
 			if len(cells) == 1 && cells[0].Column == 3 {
 				searched = true
-				column, _ := h.snapshot(testRoot, 2)
-				assert.Zero(t, column.missing, "valid cells do not wait for the search")
+				h.mu.Lock()
+				assert.Contains(t, h.progressed, "2: 1 [good]", "valid cells do not wait for the search")
+				h.mu.Unlock()
 			}
 			return verify(cells, commitments)
 		}
