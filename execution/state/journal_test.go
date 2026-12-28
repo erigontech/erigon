@@ -20,8 +20,8 @@ func TestJournalEntrySize(t *testing.T) {
 	}
 }
 
-// TestJournalGrowsByDoubling pins the growth policy: a TSTORE loop journals one
-// entry per store, and growing by append's ~1.25x would copy the entries many times.
+// TestJournalGrowsByDoubling pins the growth policy: an SSTORE loop over distinct slots
+// journals one entry per slot, and growing by append's ~1.25x would copy the entries many times.
 func TestJournalGrowsByDoubling(t *testing.T) {
 	j := &journal{dirties: make(map[accounts.Address]int)}
 	grows, last := 0, cap(j.entries)
@@ -56,14 +56,17 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			j.selfdestructChange(addr, false, val, false, false, 0, false, false)
 		}},
 		{"balanceChange", kindBalance, func(j *journal) { j.balanceChange(addr, val, false, false) }},
+		{"deferredCredit", kindDeferredCredit, func(j *journal) { j.deferredCredit(addr, val) }},
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
 		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, accounts.Code{}, false) }},
+		{"pendingDelegationChange", kindPendingDelegation, func(j *journal) { j.pendingDelegationChange(addr, accounts.NilAddress) }},
 		{"refundChange", kindRefund, func(j *journal) { j.refundChange(7) }},
 		{"touchAccount", kindTouch, func(j *journal) { j.touchAccount(addr, false, val) }},
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},
 		{"accessListAddSlotChange", kindAccessListAddSlot, func(j *journal) { j.accessListAddSlotChange(addr, key) }},
 		{"transientStorageChange", kindTransientStorage, func(j *journal) { j.transientStorageChange(addr, 0, val) }},
+		{"transientSlotsAdded", kindTransientSlotsAdded, func(j *journal) { j.transientSlotsAdded(addr, 0) }},
 		{"frameApproval", kindFrameApproval, func(j *journal) {
 			ctx := (&TransactionState{journal: j}).NewFrameContext(&types.FrameTransaction{}, uint256.Int{})
 			ctx.SetApproval(true, addr)
@@ -98,6 +101,9 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			// revert decrements exactly once, for exactly the address dirtied()
 			// names, so the constructor must have incremented exactly that.
 			wantAddr, wantDirty := j.entries[0].dirtied()
+			if tc.kind == kindDeferredCredit && wantDirty {
+				t.Fatal("deferred credit must not mark an account dirty")
+			}
 			if !wantDirty {
 				if len(j.dirties) != 0 {
 					t.Errorf("dirtied %d accounts, but dirtied() reports the kind is clean", len(j.dirties))

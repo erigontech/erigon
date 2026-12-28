@@ -69,7 +69,7 @@ var (
 	DownloaderOnlyBlocks = EnvBool("DOWNLOADER_ONLY_BLOCKS", false)
 	// Build hybrid (BitTorrent v1 and v2) snapshot torrents. Erigon releases with
 	// older anacrolix/torrent versions lay a v2 single-file torrent out as a directory.
-	DownloaderHybridTorrents = EnvBool("DOWNLOADER_HYBRID_TORRENTS", false)
+	DownloaderHybridTorrents = EnvBool("DOWNLOADER_HYBRID_TORRENTS", true)
 
 	// allows to collect reading metrics for kv by file level. Read
 	// unsynchronised on every domain read, so it may only be written before any

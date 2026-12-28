@@ -225,12 +225,8 @@ func TestEmptyCodeTrigger_OnAccountLoad(t *testing.T) {
 	})
 }
 
-// TestCollectAccessedState_Legacy7702Designator asserts the legacy code set carries the
-// EIP-7702 delegation designator. For a delegated account the designator is read first
-// (AccessedCode[A]=designator) then overwritten by the resolved target code on the second
-// read (AccessedCode[A]=target, last-write-wins); the designator survives only in
-// PreStateCode. Without it, stateless verification of a block touching the delegated
-// account recomputes the wrong state root.
+// A legacy witness needs the original EIP-7702 delegation indicator to verify
+// the state root, even when AccessedCode holds only the delegate's code.
 func TestCollectAccessedState_Legacy7702Designator(t *testing.T) {
 	eoa := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	target := common.HexToAddress("0x3fc8c2b6e4ea901721aef251c67bc7c2591a1e1f")
@@ -282,7 +278,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ts.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader, false)
 					return err
 				default:
 					_, err := ts.GetCode(reader)
@@ -920,9 +916,96 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	bn := rpc.BlockNumber(1)
-	got, err := api.GetWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.ErrorContains(t, err, "requires commitment history")
+	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+	got, err := api.GetWitness(ctx, at)
+	require.ErrorContains(t, err, "eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
 	require.Nil(t, got)
+
+	got, err = api.GetTxWitness(ctx, at, 0)
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, got)
+
+	witness, err := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, witness)
+
+	missing := rpc.BlockNumberOrHashWithNumber(1_000_000)
+	_, err = api.GetWitness(ctx, missing)
+	require.ErrorContains(t, err, "block not found")
+	_, err = newDebugApiForTest(m).ExecutionWitness(ctx, missing, nil)
+	require.ErrorContains(t, err, "block not found")
+	require.NotErrorIs(t, err, state.ErrPruned)
+}
+
+func TestGetWitnessCommitmentNotAtParentBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testGetWitnessCommitmentNotAtParentBlock)
+}
+
+func testGetWitnessCommitmentNotAtParentBlock(t *testing.T, v3 bool) {
+	m, _ := chainWithoutStoredCommitmentHistory(t, v3)
+	ctx := t.Context()
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	at := rpc.BlockNumberOrHashWithNumber(1)
+
+	_, witnessErr := ethAPI.GetWitness(ctx, at)
+	_, txWitnessErr := ethAPI.GetTxWitness(ctx, at, 0)
+	_, executionWitnessErr := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	for name, err := range map[string]error{
+		"eth_getWitness":         witnessErr,
+		"eth_getTxWitness":       txWitnessErr,
+		"debug_executionWitness": executionWitnessErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, err, "commitment trie for block 1")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
+}
+
+func TestGetWitnessRejectsPrunedCommitmentHistory(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	debugAPI := newDebugApiForTest(m)
+
+	const blockNumber = 3
+	var firstTxNum uint64
+	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		firstTxNum, err = ethAPI._txNumReader.Min(ctx, tx, blockNumber)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(blockNumber)
+	calls := map[string]func() error{
+		"eth_getWitness":         func() error { _, err := ethAPI.GetWitness(ctx, at); return err },
+		"eth_getTxWitness":       func() error { _, err := ethAPI.GetTxWitness(ctx, at, 0); return err },
+		"debug_executionWitness": func() error { _, err := debugAPI.ExecutionWitness(ctx, at, nil); return err },
+	}
+	setCommitmentStart := func(txNum uint64) {
+		db := historyFloorDB{TemporalRoDB: m.DB, starts: map[kv.Domain]uint64{kv.CommitmentDomain: txNum}}
+		ethAPI.db, debugAPI.db = db, db
+	}
+
+	setCommitmentStart(firstTxNum)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setCommitmentStart(firstTxNum + 1)
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorContains(t, err, "commitment history pruned")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 // A witness whose state nodes are wrong is caught only by the stateless replay, so the
@@ -1054,17 +1137,17 @@ func TestWitnessParentForAuRaGasLimit(t *testing.T) {
 	require.Nil(t, reader.GetHeaderByHash(header.Hash()))
 }
 
-func TestExecBlockStatelesslyEIP8253(t *testing.T) {
+func TestExecBlockStatelesslyBalancer(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		parentTime        uint64
-		before, wantNonce uint64
+		name        string
+		parentTime  uint64
+		wantRewrite bool
 	}{
-		{name: "activation", parentTime: 99, wantNonce: 1},
-		{name: "after activation", parentTime: 100, before: 2, wantNonce: 2},
+		{name: "activation", parentTime: 99, wantRewrite: true},
+		{name: "after activation", parentTime: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			witness, block, config := eip8253ReplayWitness(t, tc.parentTime, tc.before, tc.wantNonce)
+			witness, block, config := balancerReplayWitness(t, tc.parentTime, tc.wantRewrite)
 			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()))
 			require.NoError(t, err)
 			require.Equal(t, block.Root(), root)
@@ -1072,8 +1155,8 @@ func TestExecBlockStatelesslyEIP8253(t *testing.T) {
 	}
 }
 
-func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
-	witness, block, config := eip8253ReplayWitness(t, 99, 0, 1)
+func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
+	witness, block, config := balancerReplayWitness(t, 99, true)
 	parentNumber := block.NumberU64() - 1
 	parent := witness.headerByNumber[parentNumber]
 	parentAtWrongHeight := types.CopyHeader(parent)
@@ -1103,49 +1186,47 @@ func TestExecBlockStatelesslyEIP8253RejectsInvalidParent(t *testing.T) {
 	}
 }
 
-func eip8253ReplayWitness(t *testing.T, parentTime, beforeNonce, afterNonce uint64) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
+func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
 	t.Helper()
-	target := common.HexToAddress("0x8253")
+	target := common.HexToAddress("0xc0de")
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
 	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(100)
-	config.ZeroNonceStorageAccounts = []common.Address{target}
+	config.BalancerTime = common.NewUint64(100)
+	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
 
-	storage := trie.NewInMemoryTrie(nil)
-	key := common.Hash{1}
-	storage.Update(crypto.Keccak256(key[:]), []byte{42})
-	account := accounts.NewAccount()
-	account.Balance.SetUint64(100)
-	account.Nonce = beforeNonce
-	account.Root = storage.Hash()
-	prestate := trie.NewInMemoryTrie(nil)
+	rewriteAccount := accounts.NewAccount()
+	rewriteAccount.Balance.SetUint64(100)
+	stateTrie := trie.NewInMemoryTrie(nil)
 	addressHash := crypto.Keccak256(target[:])
-	prestate.UpdateAccount(addressHash, &account)
-	code := []byte{byte(vm.STOP)}
+	stateTrie.UpdateAccount(addressHash, &rewriteAccount)
 	requestContract := accounts.NewAccount()
 	requestContract.Nonce = 1
-	requestContract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	requestContract.CodeHash = code.Hash
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
 	} {
 		value := address.Value()
-		prestate.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
+		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
 	}
-	nodes, err := prestate.RLPEncode()
+	nodes, err := stateTrie.RLPEncode()
 	require.NoError(t, err)
-	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code}}
+	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
 	for _, node := range nodes {
 		witness.State = append(witness.State, node)
 	}
 
-	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: prestate.Hash()}
+	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: stateTrie.Hash()}
 	witness.headerByNumber = map[uint64]*types.Header{1: parent}
 
-	account.Nonce = afterNonce
-	prestate.UpdateAccount(addressHash, &account)
+	if wantRewrite {
+		rewriteAccount.CodeHash = code.Hash
+		stateTrie.UpdateAccount(addressHash, &rewriteAccount)
+	}
 	header := &types.Header{
 		Number: *uint256.NewInt(2), Time: parentTime + 1, ParentHash: parent.Hash(),
-		GasLimit: 30_000_000, Root: prestate.Hash(),
+		GasLimit: 30_000_000, Root: stateTrie.Hash(),
 	}
 	return witness, types.NewBlockWithHeader(header, nil), config
 }

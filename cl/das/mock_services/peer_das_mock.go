@@ -235,6 +235,45 @@ func (c *MockPeerDasImportColumnsFromBlobsCall) DoAndReturn(f func(context.Conte
 	return c
 }
 
+// ImportFuluColumnsFromBlobs mocks base method.
+func (m *MockPeerDas) ImportFuluColumnsFromBlobs(ctx context.Context, column *cltypes.DataColumnSidecar, blobs [][]byte, cellProofs [][][]byte) ([]*cltypes.DataColumnSidecar, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ImportFuluColumnsFromBlobs", ctx, column, blobs, cellProofs)
+	ret0, _ := ret[0].([]*cltypes.DataColumnSidecar)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ImportFuluColumnsFromBlobs indicates an expected call of ImportFuluColumnsFromBlobs.
+func (mr *MockPeerDasMockRecorder) ImportFuluColumnsFromBlobs(ctx, column, blobs, cellProofs any) *MockPeerDasImportFuluColumnsFromBlobsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ImportFuluColumnsFromBlobs", reflect.TypeOf((*MockPeerDas)(nil).ImportFuluColumnsFromBlobs), ctx, column, blobs, cellProofs)
+	return &MockPeerDasImportFuluColumnsFromBlobsCall{Call: call}
+}
+
+// MockPeerDasImportFuluColumnsFromBlobsCall wrap *gomock.Call
+type MockPeerDasImportFuluColumnsFromBlobsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPeerDasImportFuluColumnsFromBlobsCall) Return(arg0 []*cltypes.DataColumnSidecar, arg1 error) *MockPeerDasImportFuluColumnsFromBlobsCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPeerDasImportFuluColumnsFromBlobsCall) Do(f func(context.Context, *cltypes.DataColumnSidecar, [][]byte, [][][]byte) ([]*cltypes.DataColumnSidecar, error)) *MockPeerDasImportFuluColumnsFromBlobsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPeerDasImportFuluColumnsFromBlobsCall) DoAndReturn(f func(context.Context, *cltypes.DataColumnSidecar, [][]byte, [][][]byte) ([]*cltypes.DataColumnSidecar, error)) *MockPeerDasImportFuluColumnsFromBlobsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // IsArchivedMode mocks base method.
 func (m *MockPeerDas) IsArchivedMode() bool {
 	m.ctrl.T.Helper()
@@ -568,6 +607,42 @@ func (c *MockPeerDasStateReaderCall) Do(f func() peerdasstate.PeerDasStateReader
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockPeerDasStateReaderCall) DoAndReturn(f func() peerdasstate.PeerDasStateReader) *MockPeerDasStateReaderCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SyncColumnDataBeforeEnvelope mocks base method.
+func (m *MockPeerDas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SyncColumnDataBeforeEnvelope", block, blockRoot)
+}
+
+// SyncColumnDataBeforeEnvelope indicates an expected call of SyncColumnDataBeforeEnvelope.
+func (mr *MockPeerDasMockRecorder) SyncColumnDataBeforeEnvelope(block, blockRoot any) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncColumnDataBeforeEnvelope", reflect.TypeOf((*MockPeerDas)(nil).SyncColumnDataBeforeEnvelope), block, blockRoot)
+	return &MockPeerDasSyncColumnDataBeforeEnvelopeCall{Call: call}
+}
+
+// MockPeerDasSyncColumnDataBeforeEnvelopeCall wrap *gomock.Call
+type MockPeerDasSyncColumnDataBeforeEnvelopeCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Return() *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Do(f func(*cltypes.SignedBeaconBlock, common.Hash)) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) DoAndReturn(f func(*cltypes.SignedBeaconBlock, common.Hash)) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

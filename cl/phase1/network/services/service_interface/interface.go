@@ -18,7 +18,10 @@ package serviceinterface
 
 import (
 	"context"
+	"errors"
+	"strings"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -42,4 +45,11 @@ func WithGossipPeer(ctx context.Context, pid peer.ID) context.Context {
 func GossipPeer(ctx context.Context) (peer.ID, bool) {
 	pid, _ := ctx.Value(gossipPeerKey{}).(peer.ID)
 	return pid, pid != ""
+}
+
+// IsIgnore reports whether an error from Service.ProcessMessage means IGNORE.
+// Any other non-nil error means REJECT, and the sender gets banned.
+func IsIgnore(err error) bool {
+	// services.ErrIgnore cannot be imported here without an import cycle, so its message is matched.
+	return errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore"))
 }

@@ -87,9 +87,9 @@ func TestRabbitReadMalformed(t *testing.T) {
 			wantErrIs: io.ErrUnexpectedEOF,
 		},
 		{
-			name:    "header length overflows int",
+			name:    "header length over the limit",
 			payload: leScalars(math.MaxUint64),
-			wantErr: "overflows int",
+			wantErr: "exceeds the limit",
 		},
 		{
 			name:    "fewer elements decoded than header declares",

@@ -49,6 +49,7 @@ type stopSignalsKey struct{}
 // parentBlockWaitStopped parentBlockWaitGrace later. Both are nil for a build that runs without one.
 type stopSignals struct {
 	stopped, parentBlockWaitStopped <-chan struct{}
+	stoppedAt                       *time.Time // set before stopped is closed
 }
 
 func stopSignalsOf(ctx context.Context) stopSignals {
@@ -69,6 +70,7 @@ const (
 type BlockBuilder struct {
 	interrupt              atomic.Bool
 	stopped                chan struct{}
+	stoppedAt              time.Time
 	parentBlockWaitStopped chan struct{}
 	stopOnce               sync.Once
 	state                  atomic.Uint32
@@ -94,6 +96,7 @@ func NewBlockBuilder(ctx context.Context, build BlockBuilderFunc, param *Paramet
 	buildCtx = context.WithValue(buildCtx, stopSignalsKey{}, stopSignals{
 		stopped:                builder.stopped,
 		parentBlockWaitStopped: builder.parentBlockWaitStopped,
+		stoppedAt:              &builder.stoppedAt,
 	})
 
 	go func() {
@@ -162,6 +165,7 @@ func NewBlockBuilder(ctx context.Context, build BlockBuilderFunc, param *Paramet
 func (b *BlockBuilder) Stop(ctx context.Context) (*types.BlockWithReceipts, error) {
 	b.interrupt.Store(true)
 	b.stopOnce.Do(func() {
+		b.stoppedAt = time.Now()
 		close(b.stopped)
 		time.AfterFunc(parentBlockWaitGrace, func() { close(b.parentBlockWaitStopped) })
 	})

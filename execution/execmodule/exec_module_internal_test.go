@@ -26,7 +26,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
@@ -131,6 +131,17 @@ func (e *ExecModule) ModuleFree() bool {
 	}
 	e.semaphore.Release(1)
 	return true
+}
+
+func TestInsertBlockChecksRejectionUnderSemaphore(t *testing.T) {
+	module := &ExecModule{semaphore: semaphore.NewWeighted(1)}
+	rejected := errors.New("block rejected")
+	_, err := module.InsertBlockWithCheck(t.Context(), viewedBlock, func() error {
+		require.False(t, module.ModuleFree(), "forkchoice must be excluded until insertion finishes")
+		return rejected
+	})
+	require.ErrorIs(t, err, rejected)
+	require.True(t, module.ModuleFree())
 }
 
 // The payload witness view runs under the engine lock, so a module that stays busy must not make it wait longer than its wait.

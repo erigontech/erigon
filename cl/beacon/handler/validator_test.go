@@ -53,7 +53,7 @@ func (t *validatorTestSuite) SetupTest() {
 		nil,
 		nil,
 		nil,
-		nil,
+		mock_services.NewForkChoiceStorageMock(t.T()),
 		pool.OperationsPool{},
 		nil,
 		nil,
@@ -89,8 +89,8 @@ func (t *validatorTestSuite) SetupTest() {
 		nil,
 		nil,
 		nil,
+		nil,
 	)
-	t.apiHandler.forkchoiceStore = mock_services.NewForkChoiceStorageMock(t.T())
 	t.gomockCtrl = gomockCtrl
 }
 

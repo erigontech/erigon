@@ -73,14 +73,12 @@ These flags are mainly for dev networks, testing, or specialized block-productio
   * Default: `devnet`
 * `--dev-validator-count value`: Number of validators for PoS dev mode (`--chain dev`).
   * Default: `64`
-* `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`.
+* `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). `0` and `1` are raised to `2`. The maximum is `3600`.
   * Default: `6`
 * `--miner.gaslimit value`: Target gas limit for mined blocks.
   * Default: unset — the target falls back to the chain configuration's default block gas limit, or `60000000` where the chain config does not set one. An explicit `0` is ignored rather than applied as a zero limit, so the flag only takes effect when set to a positive value.
 * `--miner.extradata value`: Block extra data set by the miner. Values longer than 32 bytes are silently truncated.
   * Default: the client version string
-* `--experimental.bal`: Generates block access lists.
-  * Default: `false`
 * `--experimental.always-generate-changesets`: Overrides changeset generation logic.
   * Default: `false`, derived as the inverse of the `BATCH_COMMITMENTS` environment variable (itself `true` by default). Running with `BATCH_COMMITMENTS=false` therefore flips this default to `true` unless the flag is passed explicitly.
 * `--chaos.monkey`: Testing-only flag that enables spontaneous network, consensus, and other failures.
@@ -99,7 +97,7 @@ These flags control database performance and memory usage. See [Database](/funda
 * `--db.safe.nosync`: Lets committed writes reach the disk in the background instead of flushing before each commit returns. After a power cut the node resumes from the last flushed point and re-syncs the seconds in between; the database stays intact either way. Set `--db.safe.nosync=false` to flush before every commit returns, at the cost of write speed.
   * Default: `true`
   * When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
-* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon with `--datadir` uses the value as given; without `--datadir` its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   * Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 * `--database.verbosity value`: Enables internal database logs.
   * Default: `2`
@@ -164,7 +162,7 @@ Options for configuring the [transaction pool](/fundamentals/modules/txpool).
   * Default: `10`
 * `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   * Default: `100`
-* `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
+* `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   * Default: `16`
 * `--txpool.blobslots value`: Sets the maximum number of blobs per account.
   * Default: `540`
@@ -175,7 +173,7 @@ Options for configuring the [transaction pool](/fundamentals/modules/txpool).
 * `--txpool.globalbasefeeslots value`: Sets the maximum number of non-executable transactions with insufficient base fees.
   * Default: `30000`
 * `--txpool.globalqueue value`: Sets the maximum number of non-executable transaction slots for all accounts.
-  * Default: `30000`
+  * Default: `10000`
 * `--txpool.trace.senders value`: A comma-separated list of addresses whose transactions will be traced.
 * `--txpool.commit.every value`: Sets how often transactions are committed to storage.
   * Default: `15s`
@@ -184,6 +182,9 @@ Options for configuring the [transaction pool](/fundamentals/modules/txpool).
 * `--txpool.queued.dormancy value`: Evicts queued transactions from senders with no on-chain state changes for at least this duration (e.g. `3h`, `2h30m`).
   * Default: `3h0m0s`
   * Set to `0` to disable dormancy-based eviction.
+* `--txpool.newpeer.announcements value`: Sets the maximum number of transaction hashes announced to a newly connected peer. Pending transactions go first, then base-fee transactions, each in best-first order. Queued transactions are never announced to new peers.
+  * Default: `4096`
+  * Set to `0` to disable the limit.
 
 ### Network and Peers
 
@@ -300,7 +301,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Default: `false`
 * `--rpc.accessList value`: Specifies a granular API allowlist.
 * `--rpc.gascap value`: Sets a cap on gas usage for `eth_call`/`estimateGas`.
-  * Default: `50000000`
+  * Default: `200000000`
 * `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
   * Default: `100`
 * `--rpc.subscription.limit value`: Maximum number of concurrent subscriptions per WebSocket or IPC connection.
@@ -368,7 +369,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Default: `2m0s`
 * `--healthcheck`: Enables gRPC health checks.
   * Default: `false`
-* `--witness.cache.blocks value` *(New in v3.6)*: Number of recent blocks whose legacy `debug_executionWitness` result is eagerly cached in memory, keyed by block hash in a least recently used (LRU) cache. Each witness is held as serialized JSON and served verbatim on a hit, so memory use is roughly this count multiplied by the per-block witness size. Embedded RPC only, and requires `--prune.include-commitment-history` (runtime errors from `debug_executionWitness` and `eth_getWitness` name its `--prune.experimental.include-commitment-history` alias instead). This flag also gates `debug_subscribe("executionWitnesses")`, which pushes each witness over WebSocket as the cache builds it. That stream is best-effort rather than contiguous — catch-up bursts, skipped or failed builds, and slow subscribers all leave gaps — so a client that needs every height re-requests the missing ones with `debug_executionWitness`.
+* `--witness.cache.blocks value` *(New in v3.6)*: Number of recent blocks whose legacy `debug_executionWitness` result is eagerly cached in memory, keyed by block hash in a least recently used (LRU) cache. Each witness is held as serialized JSON and served verbatim on a hit, so memory use is roughly this count multiplied by the per-block witness size. Embedded RPC only, and requires `--prune.include-commitment-history` or `--witness.cache.head-capture`. This flag also gates `debug_subscribe("executionWitnesses")`, which pushes each witness over WebSocket as the cache builds it. That stream is best-effort rather than contiguous — catch-up bursts, skipped or failed builds, and slow subscribers all leave gaps — so a client that needs every height re-requests the missing ones with `debug_executionWitness`.
   * Default: `0` (cache disabled); values above the cap of `96` are clamped
 * `--witness.cache.head-capture`: Serves recent-block `debug_executionWitness` on a minimal node without commitment-history by building each head block from a pinned parent commitment snapshot and the account/storage/code history the node keeps. Cache-only serving: out-of-window requests miss, and no history recompute is attempted. Embedded RPC only.
   * Default: `false`
@@ -583,9 +584,9 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
   * Default: `true`
 * `--caplin.blocks-archive`: Enables backfilling for blocks.
   * Default: `false`
-* `--caplin.blobs-archive`: Enables backfilling for blobs.
+* `--caplin.blobs-archive`: Enables backfilling for blobs. Removing the flag later does not delete old blob history: Caplin keeps it as described for `--caplin.blobs-no-pruning`. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`.
   * Default: `false`
-* `--caplin.blobs-archive-from-slot value`: Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable. Cannot be combined with `--caplin.snapgen`.
+* `--caplin.blobs-archive-from-slot value`: Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint. While the node has no blob snapshot yet, the first one that it builds starts at the first 10,000-slot boundary at or above this slot; the slots from this slot to that boundary stay in the hot store and are served from there. If the node's blob snapshots end before the range it keeps and the blobs after them are gone, it builds no new ones and logs an error that says how to fix it.
   * Default: `0` — keeps all history since Deneb
 * `--caplin.states-archive`: Enables the archival node for historical states.
   * Default: `false`
@@ -594,7 +595,7 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
 * `--caplin.blobs-backfill-endpoint value`: Beacon API endpoint that the blob backfill asks for a block's blobs before peers. Repeat it for fallback endpoints. The blobs are verified against the block before they are stored. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, older slots need an archive-capable endpoint.
 * `--caplin.blobs-backfill-endpoint-workers value`: Number of KZG proofs the blob backfill computes at a time, one CPU each, for blobs from `--caplin.blobs-backfill-endpoint` whose proof the endpoint left out; up to twice as many blocks are fetched at a time, and verifying them, about 2% of the proof cost, is not limited. Set it to the number of CPUs the node can spare: fewer on a validator node, more on a dedicated archive node. The node logs the setting and the CPU core count once at startup.
   * Default: `0` — a quarter of the CPUs the process may use (`GOMAXPROCS`, which follows a container's CPU limit), at least 1
-* `--caplin.blobs-no-pruning`: Disables blob pruning.
+* `--caplin.blobs-no-pruning`: Disables blob pruning. Removing the flag later does not delete old blob history: at the first start without it, Caplin keeps the blob folders that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. Caplin stores where this history ends, and later starts keep the same history. Folders that a stop of more than about one window left behind before that first start are kept too. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or `--caplin.blobs-archive` clears the stored end, except with `--caplin.use-engine-api`, which ignores both flags. An older Erigon version, `capcli blob-archive-store-fill` and `capcli dump-blobs-snapshots-to-store` do not clear it: blob folders that they add above it are deleted when they expire. None of this applies with a non-zero `--caplin.blobs-archive-from-slot`: the node then deletes the blobs that are older than both that slot and the retention window.
   * Default: `false`
 * `--caplin.columns-keep-slots value`: Number of slots to retain PeerDAS data column sidecars. Increase for data availability (DA) oracle or rollup nodes that need longer column history.
   * Default: `0` — uses the chain's spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`
@@ -611,7 +612,9 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
   * Default: `false`
 * `--caplin.payload-preparation.disable`: Disables speculative payload preparation.
   * Default: `false`
-* `--caplin.custom-config value`: Sets a custom config for Caplin.
+* `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
+  * Default: `false`
+* `--caplin.custom-config value`: Sets a custom config for Caplin. It has no default bootnodes: set them with `--sentinel.bootnodes`. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a multiple of `1000` from `1000` to `3600000`, and it must agree with `SECONDS_PER_SLOT` if both are set. `SLOTS_PER_HISTORICAL_ROOT` must be 2 or more whole epochs.
 * `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 * `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   * Default: `false`
@@ -746,6 +749,10 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 * `DOWNLOADER_HTTP_READ_BUFFER_SIZE` - Read buffer for webseed HTTP responses, in bytes (default: `2097152`, i.e. 2 MiB)
 * `DOWNLOADER_TCP_READ_BUFFER_SIZE` - TCP read buffer size, in bytes (default: `0`, leaving the OS default in place)
 * `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
+
+`DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
+
+`DOWNLOADER_HYBRID_TORRENTS` makes those `.torrent` files hybrid, BitTorrent v1 and v2 (default: `true`). Set it to `false` to build v1-only torrents. Hybrid and v1-only torrents of the same file have different infohashes.
 
 ### Memory and Debugging Variables
 

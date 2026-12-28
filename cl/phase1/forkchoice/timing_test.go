@@ -418,12 +418,12 @@ func TestSlotStartWorkWaitsForTheLockWithoutTheTicker(t *testing.T) {
 		f.OnTick(slotStartTimeMs(f, slot) + 2)
 	}()
 	awaitSignal(t, tickDone, "the tick to return while f.mu is held")
-	require.Less(t, f.proposerBoostResetSlot, slot)
+	require.Less(t, f.slotStartsRunThrough, slot)
 	f.mu.Unlock()
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == slot && f.ProposerBoostRoot() == (common.Hash{})
+		return f.slotStartsRunThrough == slot && f.ProposerBoostRoot() == (common.Hash{})
 	}, lockScopeTimeout, time.Millisecond)
 }
 
@@ -442,7 +442,7 @@ func TestTickAcrossManySlotsWhileTheLockIsHeldStartsOneWorker(t *testing.T) {
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
+		return f.slotStartsRunThrough == last && f.checkpointPromotionEpoch == f.computeEpochAtSlot(last)
 	}, lockScopeTimeout, time.Millisecond)
 	require.Eventually(t, func() bool { return !f.deferredSlotStarts.active() }, lockScopeTimeout, time.Millisecond)
 }
@@ -718,7 +718,7 @@ func TestDeferredSlotStartsRunNoSlotAfterTheSpecTestTimeMovedBack(t *testing.T) 
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Equal(t, slot, f.proposerBoostResetSlot)
+	require.Equal(t, slot, f.slotStartsRunThrough)
 	require.Equal(t, f.computeEpochAtSlot(slot), f.checkpointPromotionEpoch)
 }
 
@@ -791,7 +791,7 @@ func TestStalledEventSubscriberDoesNotStopLaterSlotStarts(t *testing.T) {
 	resetSlot := func() uint64 {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.proposerBoostResetSlot
+		return f.slotStartsRunThrough
 	}
 	awaitSignal(t, sending, "the worker to send the stuck event")
 
@@ -1168,17 +1168,24 @@ func TestIsHeadWeakUsesConfiguredThreshold(t *testing.T) {
 
 func TestIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T) {
 	t.Run("decision slot filled", func(t *testing.T) {
-		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1)
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 1)
 	})
 	t.Run("decision slot empty", func(t *testing.T) {
-		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 2)
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 2, 1)
+	})
+	t.Run("MinSeedLookahead 0", func(t *testing.T) {
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 0)
+	})
+	t.Run("MinSeedLookahead 2", func(t *testing.T) {
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 2)
 	})
 }
 
-func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundary uint64) {
+func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundary, minSeedLookahead uint64) {
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	graph := f.forkGraph.(*headSnapshotForkGraph)
 	cfg := f.beaconCfg
+	cfg.MinSeedLookahead = minSeedLookahead
 
 	decisionRoot := common.Hash{0xdd, 0x01}
 	decisionBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -1187,16 +1194,20 @@ func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundar
 	graph.headers[decisionRoot] = decisionBlock.SignedBeaconBlockHeader().Header
 	graph.blocks[decisionRoot] = decisionBlock
 
+	headParent := decisionRoot
 	laterRoot := common.Hash{0xdd, 0x02}
-	laterBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	laterBlock.Block.Slot = cfg.SlotsPerEpoch
-	laterBlock.Block.ParentRoot = decisionRoot
-	graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
-	graph.blocks[laterRoot] = laterBlock
+	if minSeedLookahead != 0 {
+		laterBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		laterBlock.Block.Slot = cfg.SlotsPerEpoch
+		laterBlock.Block.ParentRoot = decisionRoot
+		graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
+		graph.blocks[laterRoot] = laterBlock
+		headParent = laterRoot
+	}
 
 	headBlock := graph.blocks[headRoot]
 	headBlock.Block.Slot = 2*cfg.SlotsPerEpoch + 8
-	headBlock.Block.ParentRoot = laterRoot
+	headBlock.Block.ParentRoot = headParent
 	graph.headers[headRoot] = headBlock.SignedBeaconBlockHeader().Header
 
 	previous := caches.ShuffledIndiciesCacheGlobal
@@ -1207,6 +1218,13 @@ func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundar
 		headEpochSet[i] = uint32(len(headEpochSet) - 1 - i)
 	}
 	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, headEpochSet)
+
+	got := f.headEpochCommitteeState(headRoot, headBlock.Block.Slot, justifiedState)
+	if minSeedLookahead == 0 {
+		require.Same(t, justifiedState, got)
+		return
+	}
+	require.Equal(t, headEpochSet, got.shuffledSet)
 
 	f.setUnequivocating(47)
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
@@ -1229,4 +1247,59 @@ func TestIsHeadWeakFallsBackToJustifiedShuffling(t *testing.T) {
 func (f *ForkChoiceStore) runSlotStart(currentSlot uint64) {
 	f.mu.Lock()
 	f.runSlotStartsLocked(currentSlot)
+}
+
+// on_tick runs before on_block, but a tick stores the time before it runs or hands over its slot start. A block
+// admitted in between must come after that slot start, so the votes it releases count in the head before the block.
+func TestBlockAdmittedBeforeTheDeferredSlotStartRunsItFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	checkVote := queueVoteForSlotStart(t, f, block.Block.Slot-1)
+	d := startSlotBeforeItsWork(t, f, block.Block.Slot, true)
+
+	require.NoError(t, f.OnBlock(t.Context(), block, false, true, false))
+
+	require.False(t, slotStartsDeferred(d))
+	checkVote(block.Block.Slot)
+}
+
+// A tick can move the time into the next slot of the same epoch during the admission checks. The checks then run
+// again after that slot start.
+func TestSlotTickDuringAdmissionRunsThatSlotStartFirst(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot
+	require.Equal(t, f.computeEpochAtSlot(slot), f.computeEpochAtSlot(slot+1))
+	f.OnTick(slotStartTimeMs(f, slot) + 100)
+	checkVote := queueVoteForSlotStart(t, f, slot)
+	f.forkGraph = &equivocationCheckHookForkGraph{
+		productionTestForkGraph: f.forkGraph.(productionTestForkGraph),
+		hook:                    func() { f.timeMs.Store(slotStartTimeMs(f, slot+1) + 2) }, // the tick's slot start waits for f.mu
+	}
+
+	require.NoError(t, f.OnBlockWithEquivocationCheck(t.Context(), block, false, true, false))
+
+	checkVote(slot + 1)
+}
+
+// queueVoteForSlotStart queues a vote of voteSlot, which only the next slot start applies. The returned check requires
+// the slot starts to have run through slot and the vote to be applied.
+func queueVoteForSlotStart(t *testing.T, f *ForkChoiceStore, voteSlot uint64) func(slot uint64) {
+	t.Helper()
+	vote := LatestMessage{Epoch: f.computeEpochAtSlot(voteSlot), Slot: voteSlot, Root: f.HighestSeenRoot()}
+	const voter = 3
+	f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+		Slot: voteSlot, BeaconBlockRoot: vote.Root, Target: solid.Checkpoint{Epoch: vote.Epoch},
+	}}, []uint64{voter})
+	f.mu.Lock()
+	pending, _ := f.getLatestMessage(voter)
+	f.mu.Unlock()
+	require.NotEqual(t, vote, pending)
+	return func(slot uint64) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		require.Equal(t, slot, f.slotStartsRunThrough)
+		got, ok := f.getLatestMessage(voter)
+		require.True(t, ok)
+		require.Equal(t, vote, got)
+	}
 }

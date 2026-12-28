@@ -58,7 +58,7 @@ func Test_CheckPtcWindowEpochBeforeUnscheduledFork(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
 		ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
 		touchFiles(t, dirs, ranges)
-		removePtcWindowEpochFiles(t, dirs, ranges)
+		removeCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, ranges)
 		for _, r := range keepPtcRanges {
 			touchCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, r)
 		}
@@ -74,7 +74,7 @@ func Test_CheckPtcWindowEpochBeforeFutureFork(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
 	touchFiles(t, dirs, ranges)
-	removePtcWindowEpochFiles(t, dirs, ranges)
+	removeCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, ranges)
 
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SlotsPerEpoch = 32
@@ -98,7 +98,7 @@ func Test_CheckPtcWindowEpochRequiredAfterFork(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
 			touchFiles(t, dirs, ranges)
-			removePtcWindowEpochFiles(t, dirs, ranges)
+			removeCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, ranges)
 			for _, r := range test.keepRanges {
 				touchCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, r)
 			}
@@ -129,7 +129,7 @@ func Test_CheckPtcWindowEpochForkBoundary(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
 			touchFiles(t, dirs, ranges)
-			removePtcWindowEpochFiles(t, dirs, ranges)
+			removeCaplinStateFiles(t, dirs, kv.PtcWindowEpochTable, ranges)
 
 			cfg := clparams.MainnetBeaconConfig
 			cfg.SlotsPerEpoch = 1000
@@ -437,11 +437,57 @@ func touchCaplinStateFiles(t *testing.T, dirs datadir.Dirs, table string, r snap
 	touchFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.idx", r.fromStep, r.toStep, table))
 }
 
-func removePtcWindowEpochFiles(t *testing.T, dirs datadir.Dirs, ranges []snapRange) {
+func removeCaplinStateFiles(t *testing.T, dirs datadir.Dirs, table string, ranges []snapRange) {
 	t.Helper()
 	for _, r := range ranges {
-		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.seg", r.fromStep, r.toStep, kv.PtcWindowEpochTable))
-		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.idx", r.fromStep, r.toStep, kv.PtcWindowEpochTable))
+		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.seg", r.fromStep, r.toStep, table))
+		delFile(t, dirs.SnapCaplin, fmt.Sprintf("v1.0-%06d-%06d-%s.idx", r.fromStep, r.toStep, table))
+	}
+}
+
+func Test_CheckPQRegistrationsRequiredWithoutConfig(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	ranges := []snapRange{{0, 10}, {10, 20}}
+	touchFiles(t, dirs, ranges)
+	removeCaplinStateFiles(t, dirs, kv.PQRegistrations, ranges)
+	err := checkIfCaplinSnapshotsPublishable(dirs, true, nil)
+	require.ErrorContains(t, err, kv.PQRegistrations)
+}
+
+func Test_CheckPQRegistrationsFork(t *testing.T) {
+	tests := []struct {
+		name       string
+		hezeEpoch  uint64
+		keepRanges []snapRange
+		wantError  string
+	}{
+		{name: "unscheduled", hezeEpoch: math.MaxUint64},
+		{name: "unscheduled with partial files", hezeEpoch: math.MaxUint64, keepRanges: []snapRange{{0, 10}, {10, 20}}},
+		{name: "fork at common end", hezeEpoch: 30},
+		{name: "absent after fork", hezeEpoch: 29, wantError: kv.PQRegistrations},
+		{name: "short after fork", hezeEpoch: 29, keepRanges: []snapRange{{0, 10}, {10, 20}}, wantError: "must end at"},
+		{name: "complete after fork", hezeEpoch: 29, keepRanges: []snapRange{{0, 10}, {10, 20}, {20, 30}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			ranges := []snapRange{{0, 10}, {10, 20}, {20, 30}}
+			touchFiles(t, dirs, ranges)
+			removeCaplinStateFiles(t, dirs, kv.PQRegistrations, ranges)
+			for _, r := range test.keepRanges {
+				touchCaplinStateFiles(t, dirs, kv.PQRegistrations, r)
+			}
+
+			cfg := clparams.MainnetBeaconConfig
+			cfg.SlotsPerEpoch = 1000
+			cfg.HezeForkEpoch = test.hezeEpoch
+			err := checkIfCaplinSnapshotsPublishable(dirs, true, &cfg)
+			if test.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantError)
+			}
+		})
 	}
 }
 

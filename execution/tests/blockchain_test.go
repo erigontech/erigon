@@ -2524,7 +2524,7 @@ func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
 			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-				execmoduletester.WithExperimentalBAL(), execmoduletester.WithStepSize(8))
+				execmoduletester.WithStepSize(8))
 			signer := types.LatestSignerForChainID(config.ChainID)
 			nonces := make([]uint64, len(keys))
 			var deployed []common.Address
@@ -2594,7 +2594,7 @@ func TestParallelStepEdgeKeepsRevivedStorage(t *testing.T) {
 	ethconfig.Defaults.Sync.ExecWorkerCount = 4
 	m := execmoduletester.New(t, execmoduletester.WithKey(key),
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-		execmoduletester.WithExperimentalBAL(), execmoduletester.WithStepSize(8))
+		execmoduletester.WithStepSize(8))
 	signer := types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(10_000_000_000)
 	chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
@@ -2647,7 +2647,7 @@ func TestParallelSameBlockDeployCallFuzz(t *testing.T) {
 				alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 			}
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
-			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc}), execmoduletester.WithExperimentalBAL())
+			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc}))
 			signer := types.LatestSignerForChainID(config.ChainID)
 			nonces := make([]uint64, len(keys))
 			var deployed []common.Address

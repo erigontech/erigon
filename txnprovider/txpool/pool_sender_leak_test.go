@@ -97,7 +97,7 @@ func TestAddLocalTxnsDoesNotLeakSenderIDsForRejectedTxns(t *testing.T) {
 }
 
 func TestAddLocalTxnsReleasesPrecheckedSenderOnCancellation(t *testing.T) {
-	ctx, pool, frameSender := keyedFramePoolEnv(t)
+	ctx, pool, frameSender := framePoolEnv(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Cancel between the SetCode precheck and the final admission pass. Any

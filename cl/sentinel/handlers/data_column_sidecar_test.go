@@ -362,7 +362,7 @@ func serveRequestedColumns(t *testing.T, ctx context.Context, limit, slots uint6
 		req.Columns.Append(column)
 	}
 
-	return store, c.writeColumnsByRange(ctx, discardStream{}, tx, req, c.now(), 0, slots, slots)
+	return store, c.writeColumnsByRange(ctx, discardStream{}, tx, req, c.now(), 0, slots, slots, limit)
 }
 
 func TestDataColumnSidecarsByRangeServesAfterBloblessBlocks(t *testing.T) {
@@ -641,7 +641,7 @@ func setupDataColumnSidecarHandlerTestWithStore(t *testing.T, fuluForkEpoch uint
 		nil,
 		&beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, columnStorage, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, columnStorage, nil, true, nil,
 	)
 	c.Start()
 

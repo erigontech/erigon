@@ -33,6 +33,7 @@ func TestSyncCommitteeForMessageSlot(t *testing.T) {
 	p := 10 * period // first slot of a period
 
 	s := state.New(cfg)
+	s.SetVersion(clparams.AltairVersion)
 	current := solid.NewSyncCommitteeFromParameters(make([]common.Bytes48, cfg.SyncCommitteeSize), common.Bytes48{1})
 	next := solid.NewSyncCommitteeFromParameters(make([]common.Bytes48, cfg.SyncCommitteeSize), common.Bytes48{2})
 	require.NoError(t, s.SetCurrentSyncCommittee(current))
@@ -63,4 +64,10 @@ func TestSyncCommitteeForMessageSlot(t *testing.T) {
 			require.Equal(t, tt.want.AggregatePublicKey(), committee.AggregatePublicKey())
 		})
 	}
+}
+
+func TestPhase0SyncCommitteeForMessageSlot(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	_, err := state.SyncCommitteeForMessageSlot(s, 0)
+	require.ErrorIs(t, err, state.ErrSyncCommitteeNotInState)
 }

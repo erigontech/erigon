@@ -46,19 +46,26 @@ func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
 	return crypto.Keccak256Hash(rawRlpData)
 }
 
-// TransactionHashFromEncoding returns the hash of a transaction in any encoding DecodeTransaction accepts.
+// TransactionHashFromEncoding returns the ID of a binary or RLP-wrapped transaction.
+// [FrameTransaction.Hash] needs the claim headers and witnesses separately.
 func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	binary, err := BinaryFromStoredTxn(enc)
 	if err != nil {
 		return common.Hash{}, err
 	}
+	if binary[0] == FrameTxType {
+		txn, err := DecodeTransaction(binary)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		return txn.Hash(), nil
+	}
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
-// the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
-// the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
-// without one, SumMany256 is a Sum256 loop, so each encoding is hashed when it is added, uncopied.
+// TxnEncodings collects the IDs of a block's transactions. For ordinary transactions,
+// it hashes the stored binary encodings in batches when a four-lane Keccak kernel is available.
+// With a single lane it hashes each encoding as it is added, without copying it.
 type TxnEncodings struct {
 	batch  bool
 	buf    []byte
@@ -66,9 +73,9 @@ type TxnEncodings struct {
 	hashes [][32]byte // one per added encoding; a new slice per block, its txns keep pointers into it
 }
 
-// txnEncodingsBatch is how many bytes of encodings are hashed in one SumMany256 call: above
-// the txns of almost every mainnet block (p99 366 KiB, 6 of the last 10,000 blocks above 512 KiB),
-// so a block is hashed in one call, and small enough to stay in L2. buf grows to at most this plus one txn.
+// txnEncodingsBatch is the target size for one SumMany256 call. Most mainnet blocks
+// of ordinary transactions fit in one batch (p99 366 KiB, 6 of 10,000 above 512 KiB).
+// The target fits in L2 cache. The buffer can exceed it by up to one transaction.
 const txnEncodingsBatch = 512 << 10
 
 // maxPooledTxnEncodings bounds the buffer a TxnEncodings keeps for reuse, so one huge
@@ -109,15 +116,30 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// only its RLP string wrapper, if any, is removed, its fields are not checked again.
-func (e *TxnEncodings) Add(stored []byte) error {
+// Add takes the stored bytes and the transaction decoded from them. Callers
+// that only need IDs can pass the result of BinaryFromStoredTxn and a nil txn.
+func (e *TxnEncodings) Add(stored []byte, txn Transaction) error {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
 		var err error
 		if binary, _, err = rlp.SplitString(stored); err != nil {
 			return err
 		}
+	}
+	if len(binary) > 0 && binary[0] == FrameTxType {
+		if txn == nil {
+			var err error
+			txn, err = DecodeTransaction(binary)
+			if err != nil {
+				return err
+			}
+		}
+		// Keep IDs in block order even when earlier transactions are still queued.
+		if len(e.msgs) > 0 {
+			e.hashBatch()
+		}
+		e.hashes = append(e.hashes, txn.Hash())
+		return nil
 	}
 	if !e.batch {
 		e.hashes = append(e.hashes, keccak.Sum256(binary))
@@ -141,7 +163,19 @@ func (e *TxnEncodings) hashBatch() {
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
 }
 
-// CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
+// Hashes returns the transaction IDs in the order they were added.
+func (e *TxnEncodings) Hashes() []common.Hash {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	hashes := make([]common.Hash, len(e.hashes))
+	for i := range e.hashes {
+		hashes[i] = e.hashes[i]
+	}
+	return hashes
+}
+
+// CacheHashes sets the cached hash of txs[i] to the ID of the i-th transaction passed to Add.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
 	if len(e.msgs) > 0 {
 		e.hashBatch()

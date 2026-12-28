@@ -1,12 +1,14 @@
 package registry
 
 import (
+	"fmt"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -52,29 +54,40 @@ func RegisterGossipServices(
 	// register services
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
-	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
+	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
-	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
-	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
+	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
+	// Attester slashings keep a per-peer limiter: the fork-choice store verifies their signatures one slashing at a time.
+	acceptsAttesterSlashings := func(peer.ID, *pubsub.Message, clparams.StateVersion) bool {
+		return !forkChoiceReader.RejectsStandaloneAttesterSlashings()
+	}
+	add(gossip.RegisterGossipService(gm, attesterSlashingService, gossip.ConditionFunc(acceptsAttesterSlashings), waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
-	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady))
+	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
 	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
-	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
+	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withBlobSidecarSubnetsOfFork(beaconCfg), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
 	// fulu
-	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, withBeginVersion(clparams.FuluVersion)))
+	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, gossip.WithBeginVersion(clparams.FuluVersion)))
 	// gloas
-	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(2, 4)))
-	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, withBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
+	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion)))
+	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
 	add(gossip.RegisterGossipService(gm, proposerPreferencesService, waitReady, withProposerPreferencesRateLimiter(beaconCfg)))
 	// Bids keep a per-peer limiter: a local proposer decodes and verifies bids past the forwarding limit.
-	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
+	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
 
 	log.Info("[GossipManager] Registered services", "subscribed", subscribed, "expired", expired)
+}
+
+func withBlobSidecarSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.ServiceOption {
+	return gossip.WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		var subnet uint64
+		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBlobSidecar, &subnet)
+		return err == nil && subnet < beaconCfg.BlobSidecarSubnetCountByVersion(version)
+	})
 }
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {
@@ -88,20 +101,6 @@ func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReade
 		currentSlot := ethClock.GetCurrentSlot()
 		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) ||
 			(forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches())
-	}
-}
-
-// withBeginVersion returns a condition that checks if the current version is greater than or equal to the begin version
-func withBeginVersion(beginVersion clparams.StateVersion) gossip.ConditionFunc {
-	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return curVersion >= beginVersion
-	}
-}
-
-// withEndVersion returns a condition that checks if the current version is less than the end version
-func withEndVersion(endVersion clparams.StateVersion) gossip.ConditionFunc {
-	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return curVersion < endVersion
 	}
 }
 
@@ -163,7 +162,8 @@ func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.Condi
 // validated, so a message ignored here is also dropped when other peers relay it: the burst must cover all
 // honest messages that one peer can relay at once. Messages that the service ignores use tokens too, so a peer
 // can use up any burst and then relay the real message first. Topics registered without a limiter rely on the
-// service's cheap IGNORE checks and the score penalty for a REJECT instead.
+// service's cheap IGNORE checks and the score penalty for a REJECT instead. Execution payload envelopes are
+// limited by the RPC inspector in cl/p2p.
 func withRateLimiterByPeer(ratePerSecond float64, burst int) gossip.ConditionFunc {
 	limiter := newTokenBucketRateLimiter(ratePerSecond, burst)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {

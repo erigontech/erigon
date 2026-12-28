@@ -17,9 +17,12 @@
 package jsonrpc
 
 import (
+	"context"
 	"math/big"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
@@ -32,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 // TestGetLogsSingleBlockRepeatedQueryReusesResult pins that a repeated query on the head block is
@@ -248,4 +252,56 @@ func requireEncodesAsLogs(t *testing.T, res LogsResult) {
 	std, err := res.MarshalJSON()
 	require.NoError(t, err)
 	require.JSONEq(t, string(want), string(std))
+}
+
+func TestGetLogsHeadBlockWaiterLeavesOnCancel(t *testing.T) {
+	t.Parallel()
+	m := newLatestLogsTestChain(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	hash := chainBlock(t, m, 1).Hash()
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(1)}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		go func() {
+			_, _, _ = api.headLogsFill.Do(hash.String(), func() (any, error) {
+				<-release
+				return (*headBlockLogs)(nil), nil
+			})
+		}()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(m.Ctx)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := api.GetLogs(ctx, crit)
+			errc <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-errc:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Error("a query waiting for the shared fill did not leave on cancellation")
+		}
+		close(release)
+	})
+}
+
+func TestGetLogsHeadFillOutlivesCancelledRemoteCaller(t *testing.T) {
+	t.Parallel()
+	m := newLatestLogsTestChain(t)
+	hash := chainBlock(t, m, 1).Hash()
+	db, _ := remoteHistoryDB(t, m.DB)
+	api := newEthApiForTest(NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs}), db, nil, nil)
+
+	ctx, cancel := context.WithCancel(m.Ctx)
+	cancel()
+	_, _ = api.loadHeadLogs(ctx, 1, hash)
+
+	require.Eventually(t, func() bool {
+		head := api.headLogs.Load()
+		return head != nil && head.hash == hash
+	}, 10*time.Second, 10*time.Millisecond)
 }

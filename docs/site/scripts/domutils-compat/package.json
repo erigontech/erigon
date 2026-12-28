@@ -1,0 +1,11 @@
+{
+  "name": "erigon-docs-domutils-compat",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "./index.js",
+  "dependencies": {
+    "domutils-patched": "npm:domutils@4.1.2",
+    "domhandler": "6.0.1"
+  }
+}

@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -82,9 +83,11 @@ type Server struct {
 
 	// Hooks for testing. These are useful because we can inhibit
 	// the whole protocol stack.
-	newTransport func(net.Conn, *ecdsa.PublicKey) transport
-	newPeerHook  func(*Peer)
-	listenFunc   func(network, addr string) (net.Listener, error)
+	newTransport     func(net.Conn, *ecdsa.PublicKey) transport
+	newPeerHook      func(*Peer)
+	listenFunc       func(network, addr string) (net.Listener, error)
+	statsLogInterval time.Duration
+	natRefresh       time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -114,6 +117,7 @@ type Server struct {
 	delpeer                 chan peerDrop
 	checkpointPostHandshake chan *conn
 	checkpointAddPeer       chan *conn
+	replacementReady        chan *conn
 
 	// State of run loop and listenLoop.
 	inboundHistory expHeap
@@ -254,7 +258,8 @@ func (srv *Server) PeerCount() int {
 
 // AddPeer adds the given node to the static node set. When there is room in the peer set,
 // the server will connect to the node. If the connection fails for any reason, the server
-// will attempt to reconnect the peer.
+// will attempt to reconnect the peer. Adding a node again with a new endpoint makes later
+// dials use that endpoint.
 func (srv *Server) AddPeer(node *enode.Node) {
 	srv.dialsched.addStatic(node)
 }
@@ -413,11 +418,18 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
 	}
+	if srv.natRefresh == 0 {
+		srv.natRefresh = externalIPRefreshInterval
+	}
+	if srv.statsLogInterval == 0 {
+		srv.statsLogInterval = serverStatsLogInterval
+	}
 	srv.quitCtx, srv.quitFunc = context.WithCancel(ctx)
 	srv.quit = srv.quitCtx.Done()
 	srv.delpeer = make(chan peerDrop)
 	srv.checkpointPostHandshake = make(chan *conn)
 	srv.checkpointAddPeer = make(chan *conn)
+	srv.replacementReady = make(chan *conn)
 	srv.addtrusted = make(chan *enode.Node)
 	srv.removetrusted = make(chan *enode.Node)
 	srv.peerOp = make(chan peerOpFunc)
@@ -447,6 +459,17 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 func (srv *Server) updateLocalNodeStaticAddrCache() {
 	localNodeAddr := srv.localnode.Node().URLv4()
 	srv.localnodeAddrCache.Store(&localNodeAddr)
+}
+
+func (srv *Server) updateLocalNode(update func()) bool {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+	if srv.quitCtx.Err() != nil {
+		return false
+	}
+	update()
+	srv.updateLocalNodeStaticAddrCache()
+	return true
 }
 
 func (srv *Server) setupLocalNode() error {
@@ -484,32 +507,17 @@ func (srv *Server) setupLocalNode() error {
 		ip, _ := srv.NAT.ExternalIP()
 		srv.localnode.SetStaticIP(ip)
 		srv.updateLocalNodeStaticAddrCache()
-	case nat.STUN:
-		// STUN-discovered IPs can change while running, so keep re-resolving.
+	default:
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
-			set: func(ip net.IP) {
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
+			set: func(ip net.IP) bool {
+				return srv.updateLocalNode(func() { srv.localnode.SetStaticIP(ip) })
 			},
 			logger: srv.logger,
 		}
 		srv.loopWG.Go(func() {
 			defer dbg.LogPanic()
-			tracker.run(srv.quit, externalIPRefreshInterval)
-		})
-	default:
-		// Ask the router about the IP. This takes a while and blocks startup,
-		// do it in the background.
-		srv.loopWG.Go(func() {
-			defer dbg.LogPanic()
-			if ip, err := srv.NAT.ExternalIP(); err == nil {
-				srv.logger.Info("NAT ExternalIP resolved", "ip", ip)
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
-			} else {
-				srv.logger.Warn("NAT ExternalIP resolution has failed, try to pass a different --nat option", "err", err)
-			}
+			tracker.run(srv.quit, srv.natRefresh)
 		})
 	}
 	return nil
@@ -520,6 +528,11 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 
 	// Don't listen on UDP endpoint if DHT is disabled.
 	if srv.NoDiscovery {
+		return nil
+	}
+	// DNS-only discovery has no DHT service to own a UDP socket.
+	if !srv.DiscoveryV4 && !srv.DiscoveryV5 {
+		srv.addProtocolDialCandidates()
 		return nil
 	}
 
@@ -554,7 +567,9 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		if !realaddr.IP.IsLoopback() && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() { srv.localnode.SetFallbackUDP(int(port)) })
+				})
 			})
 		}
 	}
@@ -599,7 +614,22 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Add protocol-specific discovery sources.
+	srv.addProtocolDialCandidates()
+
+	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
+	// discv4 records carry no protocol entries, so those nodes stay unfiltered.
+	if srv.discv4 != nil {
+		srv.discmix.AddSource(srv.discv4.RandomNodes())
+	}
+	// The discv5 DHT is shared with consensus clients and other networks.
+	if srv.discv5 != nil {
+		srv.discmix.AddSource(enode.Filter(srv.discv5.RandomNodes(), srv.hasProtocolEntry))
+	}
+	return nil
+}
+
+// addProtocolDialCandidates adds protocol-specific discovery sources, once per protocol name.
+func (srv *Server) addProtocolDialCandidates() {
 	added := make(map[string]bool)
 	for _, proto := range srv.Protocols {
 		if proto.DialCandidates != nil && !added[proto.Name] {
@@ -607,20 +637,16 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 			added[proto.Name] = true
 		}
 	}
+}
 
-	// Set up default non-protocol-specific discovery feeds if no protocol
-	// has configured discovery.
-	if len(added) == 0 {
-		if srv.discv4 != nil {
-			it := srv.discv4.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
-		if srv.discv5 != nil {
-			it := srv.discv5.RandomNodes()
-			srv.discmix.AddSource(it)
+// hasProtocolEntry reports whether the node record advertises one of the server's protocols.
+func (srv *Server) hasProtocolEntry(n *enode.Node) bool {
+	for _, p := range srv.Protocols {
+		if n.Load(enr.WithEntry(p.Name, new(rlp.RawValue))) == nil {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 func (srv *Server) setupDialScheduler() {
@@ -649,7 +675,10 @@ func (srv *Server) setupDialScheduler() {
 	}
 	srv.dialsched = newDialScheduler(config, srv.discmix, srv.SetupConn, subProtocolVersion)
 	for _, n := range srv.StaticNodes {
-		srv.dialsched.addStatic(n)
+		// The first entry for a node wins.
+		if srv.dialsched.lookupStatic(n.ID()) == nil {
+			srv.dialsched.addStatic(n)
+		}
 	}
 }
 
@@ -689,7 +718,12 @@ func (srv *Server) setupListening() error {
 		if !tcp.IP.IsLoopback() && (srv.NAT != nil) && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() {
+						srv.localnode.Set(enr.TCP(port))
+						srv.localnode.Set(enr.TCP6(tcp.Port))
+					})
+				})
 			})
 		}
 	}
@@ -718,8 +752,10 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 // run is the main loop of the server.
 func (srv *Server) run() {
 	defer dbg.LogPanic()
+	var protocolVersion uint
 	if len(srv.Config.Protocols) > 0 {
-		srv.logger.Info("Started P2P networking", "version", srv.Config.Protocols[0].Version, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
+		protocolVersion = srv.Config.Protocols[0].Version
+		srv.logger.Info("Started P2P networking", "version", protocolVersion, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
 	}
 	defer srv.nodedb.Close()
 	defer srv.discmix.Close()
@@ -729,14 +765,31 @@ func (srv *Server) run() {
 		peers        = make(map[enode.ID]*Peer)
 		inboundCount = 0
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		// Connections waiting for the peer they supersede to be removed.
+		superseding = make(map[enode.ID]*conn)
+		// Replacements whose old peer has left peers; each keeps a MaxPeers slot.
+		waiting = 0
 	)
+	addPeer := func(c *conn) error {
+		if err := srv.postHandshakeChecks(peers, inboundCount, waiting, c); err != nil {
+			return err
+		}
+		p := srv.launchPeer(c, c.pubkey)
+		peers[c.node.ID()] = p
+		srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
+		srv.dialsched.peerAdded(c)
+		if p.Inbound() {
+			inboundCount++
+		}
+		return nil
+	}
 	// Put trusted nodes into a map to speed up checks.
 	// Trusted peers are loaded on startup or added via AddTrustedPeer RPC.
 	for _, n := range srv.TrustedNodes {
 		trusted[n.ID()] = true
 	}
 
-	logTimer := time.NewTicker(serverStatsLogInterval)
+	logTimer := time.NewTicker(srv.statsLogInterval)
 	defer logTimer.Stop()
 
 running:
@@ -785,18 +838,31 @@ running:
 		case c := <-srv.checkpointAddPeer:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
-			err := srv.postHandshakeChecks(peers, inboundCount, c)
-			if err == nil {
-				// The handshakes are done and it passed all checks.
-				p := srv.launchPeer(c, c.pubkey)
-				peers[c.node.ID()] = p
-				srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
-				srv.dialsched.peerAdded(c)
-				if p.Inbound() {
-					inboundCount++
-				}
+			id := c.node.ID()
+			c.set(trustedConn, trusted[id])
+			if superseding[id] != nil {
+				c.cont <- DiscAlreadyConnected
+				continue
 			}
-			c.cont <- err
+			if old := peers[id]; old != nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) && srv.canReplace(peers, inboundCount, waiting, old, c) {
+				superseding[id] = c
+				if c.is(inboundConn) {
+					inboundCount++ // reserve the slot until the old peer is removed
+				}
+				// The old peer reads the request only once its Add event is published.
+				go old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
+				continue
+			}
+			c.cont <- addPeer(c)
+
+		case c := <-srv.replacementReady:
+			delete(superseding, c.node.ID())
+			waiting--
+			if c.is(inboundConn) {
+				inboundCount--
+			}
+			c.set(trustedConn, trusted[c.node.ID()])
+			c.cont <- addPeer(c)
 
 		case pd := <-srv.delpeer:
 			// A peer disconnected.
@@ -807,8 +873,24 @@ running:
 			if pd.Inbound() {
 				inboundCount--
 			}
+			if c, ok := superseding[pd.ID()]; ok {
+				waiting++
+				// Subscribers track peers by node ID, so the replacement waits
+				// until the Drop event of the peer it replaces is published.
+				go func() {
+					select {
+					case <-pd.dropped:
+					case <-srv.quit:
+						return
+					}
+					select {
+					case srv.replacementReady <- c:
+					case <-srv.quit:
+					}
+				}()
+			}
 		case <-logTimer.C:
-			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
+			vals := []any{"protocol", protocolVersion, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
 			vals = append(vals, srv.listAndResetErrors()...)
 			srv.logger.Debug("[p2p] Server", vals...)
 		}
@@ -822,6 +904,9 @@ running:
 	}
 	if srv.discv5 != nil {
 		srv.discv5.Close()
+	}
+	for _, c := range superseding {
+		c.cont <- errServerStopped
 	}
 	// Disconnect all peers.
 	for _, p := range peers {
@@ -837,9 +922,31 @@ running:
 	}
 }
 
-func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+// dialledByLowerID reports whether c was dialled by whichever of the two nodes
+// has the lower ID. Both ends of a pair decide alike, so when they dial each
+// other at once they keep the same connection.
+func (srv *Server) dialledByLowerID(c *conn) bool {
+	local, remote := srv.localnode.ID(), c.node.ID()
+	if c.is(inboundConn) {
+		return bytes.Compare(remote[:], local[:]) < 0
+	}
+	return bytes.Compare(local[:], remote[:]) < 0
+}
+
+// canReplace reports whether c passes the admission checks once old is removed.
+func (srv *Server) canReplace(peers map[enode.ID]*Peer, inboundCount, waiting int, old *Peer, c *conn) bool {
+	id := c.node.ID()
+	delete(peers, id)
+	defer func() { peers[id] = old }()
+	if old.Inbound() {
+		inboundCount--
+	}
+	return srv.postHandshakeChecks(peers, inboundCount, waiting, c) == nil
+}
+
+func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount, waiting int, c *conn) error {
 	switch {
-	case !c.is(trustedConn) && len(peers) >= srv.MaxPeers:
+	case !c.is(trustedConn) && len(peers)+waiting >= srv.MaxPeers:
 		return DiscTooManyPeers
 	case !c.is(trustedConn) && c.is(inboundConn) && inboundCount >= srv.maxInboundConns():
 		return DiscTooManyPeers
@@ -1104,6 +1211,7 @@ func (srv *Server) runPeer(p *Peer) {
 		RemoteAddress: p.RemoteAddr().String(),
 		LocalAddress:  p.LocalAddr().String(),
 	})
+	close(p.dropped)
 }
 
 // NodeInfo represents a short summary of the information known about the host.
@@ -1114,8 +1222,8 @@ type NodeInfo struct {
 	ENR   string `json:"enr"`   // Ethereum Node Record
 	IP    string `json:"ip"`    // IP address of the node
 	Ports struct {
-		Discovery int `json:"discovery"` // UDP listening port for discovery protocol
-		Listener  int `json:"listener"`  // TCP listening port for RLPx
+		Discovery int `json:"discovery"`
+		Listener  int `json:"listener"`
 	} `json:"ports"`
 	ListenAddr string         `json:"listenAddr"`
 	Protocols  map[string]any `json:"protocols"`

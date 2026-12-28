@@ -1120,6 +1120,11 @@ func TestReadReceiptsCacheV2DerivesTxHashes(t *testing.T) {
 		require.Equal(t, txns[i].Hash(), r.TxHash)
 		require.Len(t, r.Logs, 1)
 		require.Equal(t, txns[i].Hash(), r.Logs[0].TxHash)
+
+		require.True(t, r.Bloom.IsEmpty())
+		r.Logs[0].Address = common.Address{0xff} // a bloom derived at read time would miss this address
+		want := types.CreateBloom(types.Receipts{{Logs: types.Logs{{Address: common.Address{0xff}}}}})
+		require.Equal(t, want, *r.LogsBloom())
 	}
 }
 

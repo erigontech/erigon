@@ -23,6 +23,12 @@ func setHybridTorrents(t *testing.T, on bool) {
 	t.Cleanup(func() { dbg.DownloaderHybridTorrents = prev })
 }
 
+func setPieceSize(t *testing.T, size int64) {
+	prev := downloadercfg.PieceSize
+	downloadercfg.PieceSize = size
+	t.Cleanup(func() { downloadercfg.PieceSize = prev })
+}
+
 func writeSnapshot(t *testing.T, root, name string, size int) []byte {
 	data := make([]byte, size)
 	_, _ = rand.NewChaCha8([32]byte{byte(size)}).Read(data)
@@ -45,7 +51,8 @@ func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, m
 
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 	setHybridTorrents(t, true)
-	const pieceLength = downloadercfg.DefaultPieceSize
+	setPieceSize(t, 32<<10)
+	pieceLength := int(downloadercfg.PieceSize)
 	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
 		require := require.New(t)
 		root := t.TempDir()
@@ -58,7 +65,8 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 		require.False(info.IsDir())
 		require.Equal(name, info.Name)
 		require.EqualValues(size, info.Length)
-		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), pieceLength, nil)
+		require.EqualValues(pieceLength, info.PieceLength)
+		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), downloadercfg.PieceSize, nil)
 		require.NoError(err)
 		require.Equal(v1Pieces, info.Pieces)
 
@@ -79,10 +87,15 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 
 func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
 	setHybridTorrents(t, false)
+	setPieceSize(t, 32<<10)
 	root := t.TempDir()
-	writeSnapshot(t, root, "v1.0-000000-000500-headers.seg", 3)
-	_, info := buildAndLoadTorrent(t, root, "v1.0-000000-000500-headers.seg")
+	const name = "v1.0-000000-000500-headers.seg"
+	writeSnapshot(t, root, name, 3)
+	mi, info := buildAndLoadTorrent(t, root, name)
 	require.False(t, info.HasV2())
+	require.EqualValues(t, 32<<10, info.PieceLength)
+	require.Equal(t, name, info.Name)
+	require.Equal(t, metainfo.AnnounceList(Trackers), mi.AnnounceList)
 }
 
 // A nested name is a nested v2 file tree, laid out at the same path as the v1 name.
@@ -116,11 +129,12 @@ func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 
 func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 	setHybridTorrents(t, true)
+	setPieceSize(t, 32<<10)
 	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 			test := newDownloaderTest(t)
-			writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			writeSnapshot(t, test.dirs.Snap, name, 2*int(downloadercfg.PieceSize)+123)
 			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
 			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, true))
@@ -134,14 +148,15 @@ func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 
 func TestHybridSnapshotVerifyFindsCorruption(t *testing.T) {
 	setHybridTorrents(t, true)
+	setPieceSize(t, 32<<10)
 	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 			test := newDownloaderTest(t)
-			data := writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			data := writeSnapshot(t, test.dirs.Snap, name, 2*int(downloadercfg.PieceSize)+123)
 			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 
-			data[downloadercfg.DefaultPieceSize] ^= 1
+			data[downloadercfg.PieceSize] ^= 1
 			require.NoError(os.WriteFile(filepath.Join(test.dirs.Snap, filepath.FromSlash(name)), data, 0o644))
 			err := test.downloader.VerifyData(test.downloader.ctx, []string{name}, true)
 			require.ErrorContains(err, "hash mismatch at piece 1, file: "+name)

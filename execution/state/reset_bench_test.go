@@ -47,7 +47,7 @@ func BenchmarkTransactionStateReset(b *testing.B) {
 			for b.Loop() {
 				for _, a := range addrs {
 					_ = ts.AddBalance(a, one, tracing.BalanceChangeUnspecified)
-					ts.transientStorage.Set(ts.journal, a, &TransientKey{}, &one)
+					ts.transientStorage.Set(ts.journal, 0, a, &TransientKey{}, &one)
 				}
 				ts.Reset()
 			}

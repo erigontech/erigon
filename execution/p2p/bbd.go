@@ -17,6 +17,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
@@ -46,6 +48,7 @@ type BackwardBlockDownloader struct {
 	logger        log.Logger
 	fetcher       Fetcher
 	balFetcher    BALFetcher
+	chainConfig   *chain.Config
 	peerTracker   *PeerTracker
 	tmpDir        string
 	blockDownload p2pcfg.BlockDownload
@@ -53,10 +56,16 @@ type BackwardBlockDownloader struct {
 
 type BackwardBlockDownloaderOption func(*BackwardBlockDownloader)
 
-func WithBALFetcher(balFetcher BALFetcher) BackwardBlockDownloaderOption {
+// WithBALFetcher takes the chain config because the BAL item limit depends on the fork.
+func WithBALFetcher(balFetcher BALFetcher, chainConfig *chain.Config) BackwardBlockDownloaderOption {
 	return func(bbd *BackwardBlockDownloader) {
 		bbd.balFetcher = balFetcher
+		bbd.chainConfig = chainConfig
 	}
+}
+
+func (bbd *BackwardBlockDownloader) isBogota(time uint64) bool {
+	return bbd.chainConfig != nil && bbd.chainConfig.IsBogota(time)
 }
 
 func WithBlockDownloadConfig(blockDownload p2pcfg.BlockDownload) BackwardBlockDownloaderOption {
@@ -586,7 +595,8 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 			peerIndex++
 		}
 		eg := errgroup.Group{}
-		for _, assignment := range batchAssignments {
+		badBALPeers := make([][]PeerId, len(batchAssignments))
+		for i, assignment := range batchAssignments {
 			peerId := assignment.peerId
 			batchIndex := assignment.batchIndex
 			headerBatch := headerBatches[batchIndex]
@@ -614,7 +624,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 					return err
 				})
 				if bbd.balFetcher != nil {
-					balReqs = balRequestsForHeaders(headerBatch)
+					balReqs = balRequestsForHeaders(headerBatch, bbd.isBogota)
 					// Bodies stream from peerId concurrently; lead the BAL fetch
 					// with a different peer so the two do not serialize on one link.
 					balPeers := peers.peersExcept(peerId)
@@ -625,7 +635,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 						balPeers = append(balPeers, peerId)
 					}
 					batchEg.Go(func() error {
-						balsResponse = bbd.balFetcher.Fetch(batchCtx, balReqs, &balPrimary, balPeers, config.BALsBatchFetchTimeout, config.BALsRequestTimeout)
+						balsResponse, badBALPeers[i] = bbd.balFetcher.Fetch(batchCtx, balReqs, &balPrimary, balPeers, config.BALsBatchFetchTimeout, config.BALsRequestTimeout)
 						return nil
 					})
 				}
@@ -675,6 +685,13 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 		if err != nil {
 			panic(err) // workers do not return errs
 		}
+		if bbd.balFetcher != nil {
+			bad := slices.Concat(badBALPeers...)
+			slices.SortFunc(bad, func(a, b PeerId) int { return bytes.Compare(a[:], b[:]) })
+			penaltyCtx, cancel := context.WithTimeout(ctx, config.BALsRequestTimeout)
+			bbd.balFetcher.Penalize(penaltyCtx, slices.Compact(bad))
+			cancel()
+		}
 		// mark peers as exhausted for those that had unsuccessful fetches
 		for _, assignment := range batchAssignments {
 			if bodyBatches[assignment.batchIndex] == nil {
@@ -716,7 +733,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 		for i, body := range bodyBatch {
 			header := headerBatches[batchIndex][i]
 			bal := balMap[header.Hash()]
-			if bal != nil && bal.ValidateForBlock(header.GasLimit, len(body.Transactions)) != nil {
+			if bal != nil && bal.ValidateForBlock(header.GasLimit, len(body.Transactions), bbd.isBogota(header.Time)) != nil {
 				bal = nil
 			}
 			if bal == nil && header.HasBAL() && !header.HasNonEmptyBAL() {
@@ -734,7 +751,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 	return nil
 }
 
-func balRequestsForHeaders(headers []*types.Header) []BALRequest {
+func balRequestsForHeaders(headers []*types.Header, isBogota func(time uint64) bool) []BALRequest {
 	reqs := make([]BALRequest, 0, len(headers))
 	for _, header := range headers {
 		if !header.HasNonEmptyBAL() {
@@ -744,6 +761,7 @@ func balRequestsForHeaders(headers []*types.Header) []BALRequest {
 			Hash:         header.Hash(),
 			Number:       header.Number.Uint64(),
 			GasLimit:     header.GasLimit,
+			Bogota:       isBogota(header.Time),
 			ExpectedHash: *header.BlockAccessListHash,
 		})
 	}

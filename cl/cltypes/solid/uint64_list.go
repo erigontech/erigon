@@ -33,7 +33,7 @@ func NewUint64ListSSZ(limit int) Uint64ListSSZ {
 }
 
 func (arr uint64ListSSZ) MarshalJSON() ([]byte, error) {
-	return json.Marshal(arr.u)
+	return arr.u.MarshalJSON()
 }
 
 func (arr uint64ListSSZ) UnmarshalJSON(buf []byte) error {
@@ -82,6 +82,10 @@ func (arr *uint64ListSSZ) Get(index int) uint64 {
 
 func (arr *uint64ListSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
+}
+
+func (arr *uint64ListSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
 }
 
 func (arr *uint64ListSSZ) Length() int {

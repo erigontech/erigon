@@ -23,19 +23,14 @@ import (
 )
 
 const (
-	DepositRequestType           byte = 0x00
-	WithdrawalRequestType        byte = 0x01
-	ConsolidationRequestType     byte = 0x02
-	BuilderDepositRequestType    byte = 0x03
-	BuilderExitRequestType       byte = 0x04
-	DepositRequestDataLen             = 192 // BLSPubKeyLen + WithdrawalCredentialsLen + 8 + BLSSigLen + 8
-	WithdrawalRequestDataLen          = 76  // addr + pubkey + amt
-	ConsolidationRequestDataLen       = 116 // addr + sourcePubkey + targetPubkey
-	BuilderDepositRequestDataLen      = 184
-	BuilderExitRequestDataLen         = 68
+	DepositRequestType                 byte = 0x00
+	WithdrawalRequestType              byte = 0x01
+	ConsolidationRequestType           byte = 0x02
+	BuilderDepositRequestType          byte = 0x03
+	BuilderExitRequestType             byte = 0x04
+	ValidatorPQRegistrationRequestType byte = 0x05
+	BuilderPQRegistrationRequestType   byte = 0x06
 )
-
-var KnownRequestTypes = []byte{DepositRequestType, WithdrawalRequestType, ConsolidationRequestType, BuilderDepositRequestType, BuilderExitRequestType}
 
 // FlatRequest carries serialized (flat) request data from any known Request type
 // The RequestData slice can contain collated data for more than one request of the same type
@@ -61,19 +56,19 @@ func (r FlatRequests) Hash() *common.Hash {
 	if r == nil {
 		return nil
 	}
-	sha := sha256.New()
-	for i, t := range r {
-		if len(t.RequestData) == 0 {
+	outer := sha256.New()
+	var digest common.Hash
+	for _, req := range r {
+		if len(req.RequestData) == 0 {
 			continue
 		}
-		buf := make([]byte, 1+len(r[i].RequestData))
-		buf[0] = t.Type
-		copy(buf[1:], r[i].RequestData)
-		hi := sha256.Sum256(buf)
-		sha.Write(hi[:])
+		inner := sha256.New()
+		inner.Write([]byte{req.Type})
+		inner.Write(req.RequestData)
+		outer.Write(inner.Sum(digest[:0]))
 	}
-	h := common.BytesToHash(sha.Sum(nil))
-	return &h
+	outer.Sum(digest[:0])
+	return &digest
 }
 
 func (r FlatRequests) Len() int { return len(r) }

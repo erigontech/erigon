@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"bytes"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -32,7 +34,7 @@ type preparedAttestingIndices struct {
 }
 
 type preparedPostState struct {
-	randaoMixes         solid.HashVectorSSZ
+	randaoMixes         []byte
 	randaoDelta         randaoDelta
 	participationEpoch  uint64
 	participation       *solid.ParticipationBitList
@@ -69,8 +71,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 	}
 	postState.ProposerLookahead().CopyTo(prepared.proposerLookahead)
 	if postState.Slot()%cfg.SlotsPerEpoch == 0 {
-		prepared.randaoMixes = solid.NewHashVector(int(cfg.EpochsPerHistoricalVector))
-		postState.RandaoMixes().CopyTo(prepared.randaoMixes)
+		prepared.randaoMixes = bytes.Clone(postState.RandaoMixes().Bytes())
 	} else {
 		prepared.randaoDelta = randaoDelta{
 			epoch: state.Epoch(postState),
@@ -150,7 +151,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	delete(f.headSet, block.ParentRoot)
 	f.headSet[blockRoot] = struct{}{}
 	// update_proposer_boost_root: only a timely block gets the boost, and a timely block's call time is in its
-	// slot. While the store time is still in that slot, onBlock has already run the boost reset of the slot.
+	// slot. While the store time is still in that slot, admission has already run the slot start.
 	f.updateProposerBoostRoot(headBeforeBlock, blockRoot, block.Slot)
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
@@ -186,9 +187,11 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
 		return false, err
 	}
-	if _, ok := f.proposerLookahead.Get(blockEpoch); !ok {
-		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
+	proposerLookahead := prepared.proposerLookahead
+	if parentLookahead, ok := f.proposerLookahead.Peek(block.ParentRoot); ok && bytes.Equal(parentLookahead.Bytes(), proposerLookahead.Bytes()) {
+		proposerLookahead = parentLookahead
 	}
+	f.proposerLookahead.Add(blockRoot, proposerLookahead)
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)

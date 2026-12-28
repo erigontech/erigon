@@ -21,6 +21,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -272,6 +273,7 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	be.committedFrontier.Store(-1)
 	be.poolTasks = make([]*poolTask, tasks)
 	be.runInc = make([]atomic.Int64, tasks)
+	be.noDeferredCredits = make([]atomic.Bool, tasks)
 	for i := range tasks {
 		be.tasks = append(be.tasks, &exec.TxTask{BlockContext: &exec.BlockContext{}, TxIndex: i, Index: i})
 	}
@@ -420,10 +422,10 @@ func TestPoolRoTxOpenFailureIsOperational(t *testing.T) {
 func TestPoolStepPanicIsOperational(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
-	pt.next = psRecheck
+	pt.next = psRun
 
-	pt.step(pe.pool, nil)
-	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1)")
+	pt.step(pe.pool, &poolWorker{tx: &accountReadsTx{}})
+	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1): self-loop: tx 1 run at incarnation 0 <= last-run 0")
 }
 
 func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
@@ -435,9 +437,10 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 	t.Setenv("EPHEMERAL_WORKERS", "4")
 	r, closeFn := setupEphemeralReplay(t, fx)
 	t.Cleanup(closeFn)
-	r.cfg.experimentalBAL = true
 	var captured types.BlockAccessList
-	r.cfg.SetBALSink(func(_ uint64, bal types.BlockAccessList) { captured = bal })
+	r.cfg.vmConfig.Tracer = &tracing.Hooks{
+		OnBlockAccessList: func(_ uint64, bal types.BlockAccessList) { captured = bal },
+	}
 
 	derive := func(seed types.BlockAccessList) types.BlockAccessList {
 		captured = nil
@@ -461,7 +464,7 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
-		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
+		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, -1))
 
 		if hasBAL {
 			require.Len(t, pe.results, 1, "a BAL block must send the validated result at once, without a second validation")
@@ -471,6 +474,34 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 			require.Equal(t, psRecheck, pt.next)
 			require.Empty(t, pe.results)
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
+		}
+	}
+}
+
+func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
+	for _, frontier := range []int64{0, -1} {
+		pe, be := newPoolUnit(t, 3)
+		be.committedFrontier.Store(frontier)
+		addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+		key := accounts.InternKey(common.HexToHash("0x01"))
+		writer := state.Version{TxIndex: 0}
+		writes := newWS().stor(addr, key, writer, *uint256.NewInt(7)).build()
+		be.blockState.FlushWrites(writes, false)
+		be.blockState.MarkWritesValidated(writes, nil)
+		pt := newPoolUnitTask(be, 2)
+		pt.tv.Incarnation = 1
+		res := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+		res.TxIn.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: writer})
+
+		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
+
+		if frontier == 0 {
+			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Empty(t, be.wakeAt)
+		} else {
+			require.Empty(t, pe.results)
+			require.Equal(t, psRecheck, pt.next)
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "an uncommitted read target must be rechecked after its commit")
 		}
 	}
 }
@@ -536,4 +567,40 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "a latched re-run waits for the highest named writer")
 		}
 	}
+}
+
+func TestPoolSenderTouchRetriesBeforePredecessorCommit(t *testing.T) {
+	a := accounts.InternAddress(common.HexToAddress("0xa1"))
+	b := accounts.InternAddress(common.HexToAddress("0xb1"))
+	d := newDepsTest(t, valueTransfers([]accounts.Address{a, b}, []accounts.Address{b, a}))
+	pt := d.be.poolTasks[d.tx(1)]
+	require.NotNil(t, pt)
+	require.True(t, pt.tv.ChargesSenderAtValidation(0))
+	require.Less(t, d.be.frontier(), d.tx(0))
+	result := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+	result.TxIn.SetNonce(b, state.VersionedRead[uint64]{})
+
+	require.True(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, psReexec, pt.next)
+	require.Equal(t, 1, pt.reruns)
+	require.Empty(t, d.be.wakeAt)
+	require.True(t, pt.bumpInc(d.pe.pool))
+	require.False(t, pt.tv.ChargesSenderAtValidation(int(pt.tv.Incarnation)))
+
+	result.Err = errors.New("nonce too high")
+	require.False(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, []*poolTask{pt}, d.be.wakeAt[d.tx(0)])
+}
+
+func TestPoolSenderErrorWaitsForPredecessorCommit(t *testing.T) {
+	a := accounts.InternAddress(common.HexToAddress("0xa1"))
+	b := accounts.InternAddress(common.HexToAddress("0xb1"))
+	d := newDepsTest(t, valueTransfers([]accounts.Address{a, a}, []accounts.Address{b, b}))
+	pt := d.be.poolTasks[d.tx(1)]
+	require.NotNil(t, pt)
+	require.True(t, pt.tv.ChargesSenderAtValidation(0))
+	result := &exec.TxResult{Dep: -1, Err: errors.New("nonce too high")}
+
+	require.False(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, []*poolTask{pt}, d.be.wakeAt[d.tx(0)])
 }

@@ -34,7 +34,7 @@ func TestPeerDasSubscribesOnlyAfterStart(t *testing.T) {
 	gossipManager := gossipmock.NewMockGossip(ctrl)
 	beaconConfig := clparams.MainnetBeaconConfig
 	beaconConfig.DataColumnSidecarSubnetCount = 2
-	caplinConfig := clparams.CaplinConfig{ArchiveBlobs: true}
+	caplinConfig := clparams.CaplinConfig{Retention: archiveBlobsRetention}
 	peerDasState := peerdasstate.NewPeerDasState(&beaconConfig, &clparams.NetworkConfig{})
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 

@@ -18,6 +18,7 @@ package types
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -83,9 +84,11 @@ func (r *ReceiptForStorage) decodeFrameStorage(s *rlp.Stream) error {
 type FrameReceipts []FrameReceipt
 
 type frameReceiptJSON struct {
-	Status  hexutil.Uint64    `json:"status"`
-	GasUsed [2]hexutil.Uint64 `json:"gasUsed"`
-	Logs    Logs              `json:"logs"`
+	Status           *hexutil.Uint64 `json:"status"`
+	GasUsed          *hexutil.Uint64 `json:"gasUsed"`
+	ExecutionGasUsed *hexutil.Uint64 `json:"executionGasUsed"`
+	StateGasUsed     *hexutil.Uint64 `json:"stateGasUsed"`
+	Logs             *Logs           `json:"logs"`
 }
 
 func (r FrameReceipt) MarshalJSON() ([]byte, error) {
@@ -93,7 +96,14 @@ func (r FrameReceipt) MarshalJSON() ([]byte, error) {
 	if logs == nil {
 		logs = Logs{}
 	}
-	return json.Marshal(frameReceiptJSON{hexutil.Uint64(r.Status), [2]hexutil.Uint64{hexutil.Uint64(r.GasUsed.Execution), hexutil.Uint64(r.GasUsed.State)}, logs})
+	total := r.GasUsed.Total()
+	return json.Marshal(frameReceiptJSON{
+		Status:           (*hexutil.Uint64)(&r.Status),
+		GasUsed:          (*hexutil.Uint64)(&total),
+		ExecutionGasUsed: (*hexutil.Uint64)(&r.GasUsed.Execution),
+		StateGasUsed:     (*hexutil.Uint64)(&r.GasUsed.State),
+		Logs:             &logs,
+	})
 }
 
 func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
@@ -101,7 +111,14 @@ func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	*r = FrameReceipt{uint64(dec.Status), mdgas.MdGas{Execution: uint64(dec.GasUsed[0]), State: uint64(dec.GasUsed[1])}, dec.Logs}
+	if dec.Status == nil || dec.GasUsed == nil || dec.ExecutionGasUsed == nil || dec.StateGasUsed == nil || dec.Logs == nil {
+		return errors.New("missing required frame receipt field")
+	}
+	gasUsed := mdgas.MdGas{Execution: uint64(*dec.ExecutionGasUsed), State: uint64(*dec.StateGasUsed)}
+	if total := gasUsed.Total(); total < gasUsed.Execution || uint64(*dec.GasUsed) != total {
+		return errors.New("frame receipt gasUsed is not executionGasUsed + stateGasUsed")
+	}
+	*r = FrameReceipt{uint64(*dec.Status), gasUsed, *dec.Logs}
 	return nil
 }
 
@@ -113,10 +130,9 @@ func (receipts FrameReceipts) MarshalFastJSONTo(s *jsonstream.Stream) error {
 func writeFrameReceiptElem(s *jsonstream.Stream, receipt *FrameReceipt) {
 	s.WriteObjectStart()
 	ethjson.Quantity(s, "status", receipt.Status)
-	s.Field("gasUsed").WriteArrayStart()
-	s.WriteQuotedText(hexutil.Uint64(receipt.GasUsed.Execution))
-	s.WriteQuotedText(hexutil.Uint64(receipt.GasUsed.State))
-	s.WriteArrayEnd()
+	ethjson.Quantity(s, "gasUsed", receipt.GasUsed.Total())
+	ethjson.Quantity(s, "executionGasUsed", receipt.GasUsed.Execution)
+	ethjson.Quantity(s, "stateGasUsed", receipt.GasUsed.State)
 	s.Field("logs")
 	logs := receipt.Logs
 	if logs == nil {

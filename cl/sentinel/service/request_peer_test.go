@@ -100,6 +100,7 @@ type peerRequestBackendStub struct {
 	handler       http.Handler
 	useful        *[]peer.ID
 	banned        *[]peer.ID
+	dropped       *[]peer.ID
 	active        int
 	lostDuplicate *atomic.Bool
 }
@@ -107,6 +108,12 @@ type peerRequestBackendStub struct {
 func (p peerRequestBackendStub) BanPeer(pid peer.ID) {
 	if p.banned != nil {
 		*p.banned = append(*p.banned, pid)
+	}
+}
+
+func (p peerRequestBackendStub) DropPeer(pid peer.ID) {
+	if p.dropped != nil {
+		*p.dropped = append(*p.dropped, pid)
 	}
 }
 
@@ -179,41 +186,43 @@ func TestOverCapResponseIsNotExcusedByADuplicateLoss(t *testing.T) {
 }
 
 // A cut stream cannot send an error code, so a peer-sent error code drops the peer at the limit
-// without using up a duplicate loss. The server has no sentinel, so the drop panics.
+// without using up a duplicate loss.
 func TestPeerErrorCodeIsNotExcusedByADuplicateLoss(t *testing.T) {
 	lost := &atomic.Bool{}
 	lost.Store(true)
+	var dropped []peer.ID
 	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{
 		active:        1,
 		lostDuplicate: lost,
+		dropped:       &dropped,
 		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("REQRESP-RESPONSE-CODE", strconv.Itoa(int(httpreqresp.ResponseCodeServerError)))
 			_, _ = w.Write([]byte{0})
 		}),
 	}}
-	require.Panics(t, func() {
-		_, _ = server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
-	})
+	_, _ = server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
+	require.Equal(t, []peer.ID{"peer"}, dropped)
 	require.True(t, lost.Load(), "the loss stays for a failure it can excuse")
 }
 
 // The duplicate can close while the request runs, so the drop decision is taken when the request
-// fails. The server has no sentinel, so a drop would panic.
+// fails.
 func TestRequestCutByADuplicateCloseKeepsThePeer(t *testing.T) {
 	lost := &atomic.Bool{}
+	var dropped []peer.ID
 	server := &SentinelServer{peerRequestBackend: peerRequestBackendStub{
 		active:        1,
 		lostDuplicate: lost,
+		dropped:       &dropped,
 		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			lost.Store(true)
 			w.WriteHeader(http.StatusBadRequest)
 		}),
 	}}
-	require.NotPanics(t, func() {
-		_, err := server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
-		var httpErr *HTTPError
-		require.ErrorAs(t, err, &httpErr)
-	})
+	_, err := server.requestPeer(t.Context(), peer.ID("peer"), &sentinelproto.RequestData{Data: []byte("request")})
+	var httpErr *HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Empty(t, dropped)
 }
 
 func receivePeerRequestTestValue[T any](t *testing.T, values <-chan T) T {

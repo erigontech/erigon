@@ -115,18 +115,6 @@ func TestSendTxnPropagate(t *testing.T) {
 			}).
 			Times(times)
 
-		sentryServer.EXPECT().PeerById(gomock.Any(), gomock.Any()).
-			DoAndReturn(
-				func(_ context.Context, r *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
-					return &sentryproto.PeerByIdReply{
-						Peer: &typesproto.PeerInfo{
-							Id:   r.PeerId.String(),
-							Caps: []string{"eth/68"},
-						},
-					}, nil
-				},
-			).AnyTimes()
-
 		m := NewMockSentry(ctx, sentryServer)
 		sentryClient, err := direct.NewSentryClientDirect(direct.ETH68, m)
 		require.NoError(t, err)
@@ -231,18 +219,6 @@ func TestSendTxnPropagate(t *testing.T) {
 			}).
 			Times(times)
 
-		sentryServer.EXPECT().PeerById(gomock.Any(), gomock.Any()).
-			DoAndReturn(
-				func(_ context.Context, r *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
-					return &sentryproto.PeerByIdReply{
-						Peer: &typesproto.PeerInfo{
-							Id:   r.PeerId.String(),
-							Caps: []string{"eth/68"},
-						},
-					}, nil
-				},
-			).AnyTimes()
-
 		m := NewMockSentry(ctx, sentryServer)
 		sentryClient, err := direct.NewSentryClientDirect(direct.ETH68, m)
 		require.NoError(t, err)
@@ -304,7 +280,7 @@ func TestOnNewBlock(t *testing.T) {
 		EXPECT().
 		StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *remoteproto.StateChangeRequest, _ ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error) {
-			assert.True(t, request.WithStorage, "frame nonce revalidation needs changed storage slots")
+			assert.True(t, request.WithStorage, "frame validation may read the sender's storage")
 			return stream, nil
 		})
 
@@ -419,8 +395,62 @@ func TestFetchUnwindMissRecoversSender(t *testing.T) {
 	require.Equal(t, sender, restoredSender)
 }
 
+func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	signer := *types.LatestSignerForChainID(uint256.NewInt(1))
+	invalidSlot := func() *TxnSlot {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		txn := types.MustSignNewTx(key, signer, types.NewTransaction(1, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil)).(*types.LegacyTx)
+		txn.R.Clear()
+		return encodeRemoteTxn(t, &TxnSlot{Txn: txn})
+	}
+	bad1, bad2 := invalidSlot(), invalidSlot()
+	fixtures := TxnParseMainnetTests[:3]
+	caller := common.Address{0xca}
+
+	var hashes Hashes
+	for _, h := range [][]byte{
+		decodeHex(fixtures[0].IdHashStr), decodeHex(fixtures[1].IdHashStr), bad1.IDHash[:], bad2.IDHash[:], decodeHex(fixtures[2].IdHashStr),
+	} {
+		hashes = append(hashes, h...)
+	}
+	senders := make([]accounts.Address, 5)
+	senders[0] = accounts.InternAddress(caller)
+	pool := NewMockPool(ctrl)
+	pool.EXPECT().PooledSenders(hashes).Return(senders)
+
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, u256.N1, log.New())
+	batch := newBlockChangeForAccounts(common.Hash{2}, 0)
+	batch.ChangeBatch[0].Txs = [][]byte{
+		decodeHex(fixtures[0].PayloadStr), decodeHex(fixtures[1].PayloadStr), bad1.Rlp, bad2.Rlp, decodeHex(fixtures[2].PayloadStr),
+	}
+	fetch.collectStateChangeTxns(batch)
+
+	expected := []struct {
+		hash   string
+		sender common.Address
+	}{
+		{fixtures[0].IdHashStr, caller},
+		{fixtures[1].IdHashStr, common.HexToAddress(fixtures[1].SenderStr)},
+		{fixtures[2].IdHashStr, common.HexToAddress(fixtures[2].SenderStr)},
+	}
+	require.Len(t, fetch.pendingTxnChanges, len(expected))
+	for i, want := range expected {
+		change := fetch.pendingTxnChanges[i]
+		require.Equal(t, decodeHex(want.hash), change.txn.IDHash[:])
+		require.Equal(t, want.sender, common.Address(change.sender))
+		gotSender, ok := change.txn.Txn.GetSender()
+		require.True(t, ok)
+		require.Equal(t, want.sender, gotSender.Value())
+	}
+	for _, dropped := range fetch.pendingTxnChanges[len(expected):cap(fetch.pendingTxnChanges)] {
+		require.Nil(t, dropped.txn)
+	}
+}
+
 func TestFetchDisconnectParksFrames(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	frame := framePoolSlot(t, sender, 1, 1)
@@ -432,7 +462,7 @@ func TestFetchDisconnectParksFrames(t *testing.T) {
 	mt := pool.byHash[string(frame.IDHash[:])]
 	require.Equal(t, PendingSubPool, mt.currentSubPool)
 	generation := pool.stateGeneration
-	reservation := pool.frameReservations[sender]
+	reservation := frameReservations(pool)[sender]
 
 	ctrl := gomock.NewController(t)
 	stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
@@ -445,7 +475,7 @@ func TestFetchDisconnectParksFrames(t *testing.T) {
 	require.True(t, pool.stateViewStale, "a disconnected stream cannot establish that the pool state is current")
 	require.Greater(t, pool.stateGeneration, generation)
 	require.Zero(t, mt.currentSubPool)
-	require.Equal(t, reservation, pool.frameReservations[sender])
+	require.Equal(t, reservation, frameReservations(pool)[sender])
 }
 
 func TestFetchConnectCoreStartsStale(t *testing.T) {
@@ -581,46 +611,48 @@ func TestFetchRefreshesSupersededSnapshot(t *testing.T) {
 }
 
 func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-	initial.ChangeBatch[0].BlockHeight = 12
-	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := framePoolSlot(t, sender, 1, 1)
-	var txns TxnSlots
-	txns.Append(frame, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.valid, backend.calls = false, nil
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := framePoolEnv(t)
+		initial := newBlockChangeForAccounts(common.Hash{1}, 0)
+		initial.ChangeBatch[0].BlockHeight = 12
+		require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+		frame := framePoolSlot(t, sender, 1, 1)
+		var txns TxnSlots
+		txns.Append(frame, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+		backend := pool.ethBackend.(*frameValidationBackend)
+		backend.valid, backend.calls = false, nil
 
-	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
-	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
-	unwind.ChangeBatch[0].BlockHeight = 11
-	reads := 0
-	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
-		reads++
-		if reads == 1 {
-			return errors.New("state read failed")
-		}
-		return nil
-	}}
+		unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
+		unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+		unwind.ChangeBatch[0].BlockHeight = 11
+		reads := 0
+		pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
+			reads++
+			if reads == 1 {
+				return errors.New("state read failed")
+			}
+			return nil
+		}}
 
-	ctrl := gomock.NewController(t)
-	stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
-	gomock.InOrder(
-		stream.EXPECT().Recv().Return(unwind, nil),
-		stream.EXPECT().Recv().Return(nil, io.EOF),
-	)
-	client := remoteproto.NewMockKVClient(ctrl)
-	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
-	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
-	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
-	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
-	require.Empty(t, pool.frameReservations)
-	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
+		ctrl := gomock.NewController(t)
+		stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
+		gomock.InOrder(
+			stream.EXPECT().Recv().Return(unwind, nil),
+			stream.EXPECT().Recv().Return(nil, io.EOF),
+		)
+		client := remoteproto.NewMockKVClient(ctrl)
+		client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
+		fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
+		require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
+		require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
+		require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+		require.Empty(t, frameReservations(pool))
+		require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
+	})
 }
 
 func TestFetchStateChangeRecoveryUntilSuccess(t *testing.T) {
@@ -632,48 +664,50 @@ func TestFetchStateChangeRecoveryUntilSuccess(t *testing.T) {
 		{"cancelled application", context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
-			batches := make([]*remoteproto.StateChangeBatch, 2)
-			for i := range batches {
-				batches[i] = newBlockChangeForAccounts(common.Hash{byte(i + 1)}, 0)
-				batches[i].ChangeBatch[0].BlockHeight = uint64(i + 1)
-				batches[i].ChangeBatch[0].Txs = [][]byte{decodeHex(TxnParseMainnetTests[i+1].PayloadStr)}
-				stream.EXPECT().Recv().Return(batches[i], nil)
-			}
-			stream.EXPECT().Recv().Return(nil, io.EOF)
-			client := remoteproto.NewMockKVClient(ctrl)
-			client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
-			pool := NewMockPool(ctrl)
-			pool.EXPECT().MarkStateStale()
-			expectPooledSenderMisses(pool)
-			var heights []uint64
-			pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, batch *remoteproto.StateChangeBatch, _, _ TxnSlots, mined TxnSlots) error {
-					heights = append(heights, batch.ChangeBatch[0].BlockHeight)
-					require.Len(t, mined.Txns, 1)
-					require.Equal(t, batch.ChangeBatch[0].Txs[0], mined.Txns[0].Rlp, "pool mutations must not affect a retry")
-					require.Zero(t, mined.Txns[0].SenderID)
-					mined.Txns[0].Rlp = nil
-					mined.Txns[0].SenderID = 42
-					if len(heights) <= 2 {
-						return tc.err
-					}
-					return nil
-				}).Times(4)
-			fetch := NewFetch(t.Context(), nil, pool, client, nil, u256.N1, log.New())
-			parseCalls := 0
-			fetch.stateChangesParseCtx.ValidateRLP(func(rlp []byte) error {
-				parseCalls++
-				return ValidateSerializedTxn(rlp)
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
+				batches := make([]*remoteproto.StateChangeBatch, 2)
+				for i := range batches {
+					batches[i] = newBlockChangeForAccounts(common.Hash{byte(i + 1)}, 0)
+					batches[i].ChangeBatch[0].BlockHeight = uint64(i + 1)
+					batches[i].ChangeBatch[0].Txs = [][]byte{decodeHex(TxnParseMainnetTests[i+1].PayloadStr)}
+					stream.EXPECT().Recv().Return(batches[i], nil)
+				}
+				stream.EXPECT().Recv().Return(nil, io.EOF)
+				client := remoteproto.NewMockKVClient(ctrl)
+				client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
+				pool := NewMockPool(ctrl)
+				pool.EXPECT().MarkStateStale()
+				expectPooledSenderMisses(pool)
+				var heights []uint64
+				pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, batch *remoteproto.StateChangeBatch, _, _ TxnSlots, mined TxnSlots) error {
+						heights = append(heights, batch.ChangeBatch[0].BlockHeight)
+						require.Len(t, mined.Txns, 1)
+						require.Equal(t, batch.ChangeBatch[0].Txs[0], mined.Txns[0].Rlp, "pool mutations must not affect a retry")
+						require.Zero(t, mined.Txns[0].SenderID)
+						mined.Txns[0].Rlp = nil
+						mined.Txns[0].SenderID = 42
+						if len(heights) <= 2 {
+							return tc.err
+						}
+						return nil
+					}).Times(4)
+				fetch := NewFetch(t.Context(), nil, pool, client, nil, u256.N1, log.New())
+				parseCalls := 0
+				fetch.stateChangesParseCtx.ValidateRLP(func(rlp []byte) error {
+					parseCalls++
+					return ValidateSerializedTxn(rlp)
+				})
+				require.ErrorIs(t, fetch.handleStateChanges(t.Context(), client), io.EOF)
+				require.Equal(t, len(batches), parseCalls, "retries must reuse parsed transactions")
+				require.Equal(t, []uint64{1, 1, 1, 2}, heights, "retry the failed update before reading another batch")
+				require.Equal(t, uint64(2), fetch.newBlocks.Load(), "only successful updates advance the gossip epoch")
+				for _, batch := range batches {
+					require.False(t, batch.StateChangesIncomplete, "a shared batch must not be modified")
+				}
 			})
-			require.ErrorIs(t, fetch.handleStateChanges(t.Context(), client), io.EOF)
-			require.Equal(t, len(batches), parseCalls, "retries must reuse parsed transactions")
-			require.Equal(t, []uint64{1, 1, 1, 2}, heights, "retry the failed update before reading another batch")
-			require.Equal(t, uint64(2), fetch.newBlocks.Load(), "only successful updates advance the gossip epoch")
-			for _, batch := range batches {
-				require.False(t, batch.StateChangesIncomplete, "a shared batch must not be modified")
-			}
 		})
 	}
 }
@@ -943,7 +977,7 @@ func TestFetchStateChangesUseLastTransactionDirection(t *testing.T) {
 			rlps := [][]byte{decodeHex(TxnParseMainnetTests[1].PayloadStr), decodeHex(TxnParseMainnetTests[2].PayloadStr)}
 			if kind != "ordinary" {
 				for i := range rlps {
-					frame := framePoolSlotWithNonce(t, common.Address{1}, uint64(i), 1, 2).Txn.(*types.FrameTransaction)
+					frame := framePoolTransaction(common.Address{1}, uint64(i), 1, 2)
 					if kind == "blob frame" {
 						frame.BlobVersionedHashes = []common.Hash{{1}}
 					}
@@ -1061,13 +1095,9 @@ func (ms *MockSentry) PeerEvents(_ *sentryproto.PeerEventsRequest, stream sentry
 }
 
 func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	require.NoError(t, frame.Validate())
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
+	frame := framePoolSlotOverValidationLimit(t, common.Address{1})
 	ordinary := tpEncodeTests[1].txns
-	txns := [][]byte{ordinary[0], encoded.Bytes(), ordinary[1]}
+	txns := [][]byte{ordinary[0], frame.Rlp, ordinary[1]}
 
 	for _, id := range []sentryproto.MessageId{sentryproto.MessageId_TRANSACTIONS_66, sentryproto.MessageId_POOLED_TRANSACTIONS_66} {
 		t.Run(id.String(), func(t *testing.T) {
@@ -1078,7 +1108,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().Started().Return(true)
 			pool.EXPECT().IdHashKnown(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-			pool.EXPECT().RejectFramePrefix(crypto.Keccak256Hash(encoded.Bytes()))
+			pool.EXPECT().RejectFramePrefix(common.Hash(frame.IDHash))
 			pool.EXPECT().AddRemoteTxns(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, slots TxnSlots, _ PeerID, _ sentryproto.SentryClient) {
 					require.Len(t, slots.Txns, len(ordinary))
@@ -1106,12 +1136,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	ctx, pool, poolDB, _ := newTestPool(t)
 	pool.started.Store(true)
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	require.NoError(t, frame.Validate())
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	frame := framePoolSlotOverValidationLimit(t, common.Address{1})
 	ctrl := gomock.NewController(t)
 	sentry := sentryproto.NewMockSentryServer(ctrl)
 	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
@@ -1131,17 +1156,17 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	announce := func() {
 		t.Helper()
 		require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
-			Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(hash[:], nil), PeerId: peerID,
+			Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(frame.IDHash[:], nil), PeerId: peerID,
 		}, client))
 	}
 	announce()
 	require.Equal(t, 1, requests)
 	require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
-		Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{encoded.Bytes()}, 1, nil), PeerId: peerID,
+		Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{frame.Rlp}, 1, nil), PeerId: peerID,
 	}, client))
 	announce()
 	buf := make([]byte, 128)
-	n := encodeAnnouncements([]byte{FrameTxnType}, []uint32{uint32(encoded.Len())}, hash[:], buf)
+	n := encodeAnnouncements([]byte{FrameTxnType}, []uint32{frame.Size}, frame.IDHash[:], buf)
 	require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
 		Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, Data: buf[:n], PeerId: peerID,
 	}, client))
@@ -1150,7 +1175,7 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 }
 
 func TestFrameSignerLimitRejectionCache(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = 100_000_000
@@ -1259,10 +1284,7 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 	for i := range oversizedTxns {
 		oversizedTxns[i] = txn
 	}
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
-	var invalidFrame bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&invalidFrame))
+	invalidFrame := framePoolSlotWithInvalidProof(t, common.Address{1})
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	emptyBlobHashes, err := types.SignTx(&types.BlobTx{
@@ -1290,14 +1312,14 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 			data: []byte{0xff, 0xfe},
 		},
 		{
-			name: "invalid frame signature Transactions66",
+			name: "invalid frame proof Transactions66",
 			id:   sentryproto.MessageId_TRANSACTIONS_66,
-			data: EncodeTransactions([][]byte{invalidFrame.Bytes()}, nil),
+			data: EncodeTransactions([][]byte{invalidFrame.Rlp}, nil),
 		},
 		{
-			name: "invalid frame signature PooledTransactions66",
+			name: "invalid frame proof PooledTransactions66",
 			id:   sentryproto.MessageId_POOLED_TRANSACTIONS_66,
-			data: EncodePooledTransactions66([][]byte{invalidFrame.Bytes()}, 1, nil),
+			data: EncodePooledTransactions66([][]byte{invalidFrame.Rlp}, 1, nil),
 		},
 		{
 			name: "empty blob hashes PooledTransactions66",
@@ -1762,7 +1784,8 @@ func newAnnounceFetchTest(t *testing.T) *announceFetchTest {
 			}
 			return unknown, a.filterErr
 		}).AnyTimes()
-	pool.EXPECT().AddNewGoodPeer(gomock.Any()).AnyTimes()
+	pool.EXPECT().AddNewGoodPeer(gomock.Any(), gomock.Any()).AnyTimes()
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).AnyTimes()
 	pool.EXPECT().HeldOrQueuedIdHashes(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ kv.Tx, hashes Hashes) (Hashes, Hashes, error) {
 			if a.onFilter != nil {
@@ -1974,7 +1997,7 @@ func TestFetchBoundsQueuedBatch(t *testing.T) {
 					}
 					received++
 					wg.Add(1)
-					return &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: make([]byte, tc.bytes)}, nil
+					return &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: make([]byte, tc.bytes), PeerId: peerID}, nil
 				}}
 				client.EXPECT().Messages(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 				require.NoError(t, fetch.receiveMessage(t.Context(), client))
@@ -2099,7 +2122,7 @@ func TestFetchSerializesBatchFlushes(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- fetch.receiveMessage(t.Context(), client) }()
 
-		message := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66}
+		message := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, PeerId: peerID}
 		messages <- message
 		<-started
 		for range 257 {
@@ -2151,7 +2174,7 @@ func TestFetchSerializesBatchFlushes(t *testing.T) {
 }
 
 func makeWrappedFrameBlobTxnRlp(t *testing.T) []byte {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 	frame.BlobVersionedHashes = []common.Hash{{1}}
 	wrapped := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
 	var encoded bytes.Buffer
@@ -2160,7 +2183,7 @@ func makeWrappedFrameBlobTxnRlp(t *testing.T) []byte {
 }
 
 func makeBareFrameBlobTxnRlp(t *testing.T) []byte {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 	frame.BlobVersionedHashes = []common.Hash{{1}}
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
@@ -2168,23 +2191,20 @@ func makeBareFrameBlobTxnRlp(t *testing.T) []byte {
 }
 
 func TestHasBlobTxnBareFrame(t *testing.T) {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.BlobVersionedHashes = nil
-	var plain bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&plain))
-	require.False(t, hasBlobTxn(EncodeTransactions([][]byte{plain.Bytes()}, nil)))
+	plain := framePoolSlot(t, common.Address{1}, 1, 2)
+	require.False(t, hasBlobTxn(EncodeTransactions([][]byte{plain.Rlp}, nil)))
 	require.True(t, hasBlobTxn(EncodeTransactions([][]byte{makeBareFrameBlobTxnRlp(t)}, nil)))
 }
 
 func TestHasBlobTxnBareFrameFieldLimit(t *testing.T) {
 	// A type-6 body of many empty strings followed by a nonempty list is not a
 	// valid frame body; the scan must give up instead of walking every field.
-	body := bytes.Repeat([]byte{0x80}, frameTxnBodyFields)
+	body := bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields)
 	body = append(body, 0xc1, 0x01)
 	rlpList := func(b []byte) []byte { return append([]byte{0xc0 + byte(len(b))}, b...) }
 	require.False(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
-	// Exactly frameTxnBodyFields fields with a nonempty last list is a blob frame.
-	body = append(bytes.Repeat([]byte{0x80}, frameTxnBodyFields-1), 0xc1, 0x01)
+	// A full frame body with a nonempty final list carries blobs.
+	body = append(bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields-1), 0xc1, 0x01)
 	require.True(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
 }
 
@@ -3097,6 +3117,18 @@ func TestDisconnectedPeerLeavesTheAlternates(t *testing.T) {
 	require.Equal(t, [][64]byte{peerA, peerC}, a.requestedFrom, "the disconnected peer is not asked")
 }
 
+func TestDisconnectedPeerLeavesThePool(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	pool := NewMockPool(ctrl)
+	gone := [64]byte{0xb}
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).Do(func(_ sentryproto.SentryClient, peerID PeerID) {
+		require.Equal(t, gone, gointerfaces.ConvertH512ToHash(peerID))
+	}).Times(1)
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, *uint256.NewInt(1), log.New())
+	require.NoError(t, fetch.handleNewPeer(nil, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
+}
+
 func TestDisconnectedPeerIsNotKeptByALateAnnouncementOrFailedSend(t *testing.T) {
 	t.Parallel()
 	a := newAnnounceFetchTest(t)
@@ -3127,4 +3159,99 @@ func TestAnnouncerOfAQueuedBodyIsKeptAsAlternate(t *testing.T) {
 	a.queued = nil // A's sidecar failed validation
 	a.timeoutSweep()
 	require.Equal(t, [][64]byte{peerA, peerB}, a.requestedFrom, "the peer that announced while the body was queued is asked")
+}
+
+type pooledReplyRecorder struct {
+	sentryproto.UnimplementedSentryServer
+	reply *sentryproto.OutboundMessageData
+}
+
+func (r *pooledReplyRecorder) SendMessageById(_ context.Context, req *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
+	r.reply = req.Data
+	return &sentryproto.SentPeers{}, nil
+}
+
+func newPooledReplyRequest(t testing.TB, pool *TxPool, hashes []byte) (*pooledReplyRecorder, func(kv.Tx) error) {
+	t.Helper()
+	ctx := t.Context()
+	recorder := &pooledReplyRecorder{}
+	client, err := direct.NewSentryClientDirect(direct.ETH68, recorder)
+	require.NoError(t, err)
+	data, err := EncodeGetPooledTransactions66(hashes, 127, nil)
+	require.NoError(t, err)
+	req := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: data, PeerId: peerID}
+	return recorder, func(tx kv.Tx) error {
+		return pool.p2pFetcher.handleInboundMessageWithTx(ctx, tx, req, client)
+	}
+}
+
+func TestGetPooledTransactionsReply(t *testing.T) {
+	ctx, pool, db, _ := newTestPool(t)
+	mem := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 1, 2, 21000))
+	flushed := encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, 2, 21000))
+	disk := newTestTxnSlot(3, 0, 1, 2, 21000)
+	disk.Txn.(*types.DynamicFeeTransaction).Data = make([]byte, p2pTxPacketLimit)
+	encodeRemoteTxn(t, disk)
+	pool.byHash[string(mem.IDHash[:])] = &metaTxn{TxnSlot: mem}
+	pool.byHash[string(flushed.IDHash[:])] = &metaTxn{TxnSlot: flushed}
+	flushedBytes := flushed.Rlp
+	flushed.Rlp = nil
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, disk.IDHash[:], append(make([]byte, len(common.Address{})), disk.Rlp...))
+	}))
+
+	var missing common.Hash
+	hashes := bytes.Repeat(missing[:], 59)
+	for _, slot := range []*TxnSlot{mem, flushed, mem, disk, mem} {
+		hashes = append(hashes, slot.IDHash[:]...)
+	}
+	want := EncodePooledTransactions66([][]byte{mem.Rlp, flushedBytes, mem.Rlp, disk.Rlp}, 127, nil)
+	for _, source := range []string{"disk", "memory"} {
+		t.Run(source, func(t *testing.T) {
+			if source == "memory" {
+				pool.byHash[string(disk.IDHash[:])] = &metaTxn{TxnSlot: disk}
+			}
+			recorder, request := newPooledReplyRequest(t, pool, hashes)
+			require.NoError(t, db.View(ctx, request))
+			require.NotNil(t, recorder.reply)
+			require.Equal(t, sentryproto.MessageId_POOLED_TRANSACTIONS_66, recorder.reply.Id)
+			require.Equal(t, want, recorder.reply.Data)
+		})
+	}
+}
+
+type pooledReplyReadTx struct {
+	kv.Tx
+	onRead func([]byte)
+}
+
+func (tx pooledReplyReadTx) GetOne(table string, key []byte) ([]byte, error) {
+	tx.onRead(key)
+	return tx.Tx.GetOne(table, key)
+}
+
+func TestGetPooledTransactionsReplyAcrossFlush(t *testing.T) {
+	ctx, pool, db, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	slot := newTestSenderTxnSlot(t, sender, 0)
+	var slots TxnSlots
+	slots.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, slots)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	var missing common.Hash
+	hashes := slices.Concat(missing[:], bytes.Repeat(slot.IDHash[:], 256))
+	want := EncodePooledTransactions66(slices.Repeat([][]byte{slot.Rlp}, 255), 127, nil)
+	recorder, request := newPooledReplyRequest(t, pool, hashes)
+	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		return request(pooledReplyReadTx{Tx: tx, onRead: func(key []byte) {
+			require.Equal(t, missing[:], key)
+			require.True(t, pool.lock.TryLock())
+			pool.lock.Unlock()
+			_, err := pool.flushNoFsync(ctx)
+			require.NoError(t, err)
+		}})
+	}))
+	require.Nil(t, slot.Rlp)
+	require.Equal(t, want, recorder.reply.Data)
 }

@@ -44,8 +44,6 @@ const minedBlockBenchmarkTxnCount = 300
 func BenchmarkMinedBlockSenders(b *testing.B) {
 	for _, pooledPercent := range []int{0, 50, 100} {
 		b.Run(fmt.Sprintf("pooled=%d", pooledPercent), func(b *testing.B) {
-			b.ReportAllocs()
-			b.StopTimer()
 			pool, fetch, batch, txns, senders := newMinedBlockBenchmark(b)
 			pooledCount := minedBlockBenchmarkTxnCount * pooledPercent / 100
 			var pooled TxnSlots
@@ -53,7 +51,9 @@ func BenchmarkMinedBlockSenders(b *testing.B) {
 				pooled.Append(txn, senders[i][:], false)
 			}
 
-			for i := 0; i < b.N; i++ {
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
 				if pooledCount != 0 {
 					reasons, err := pool.AddLocalTxns(b.Context(), pooled)
 					require.NoError(b, err)
@@ -69,6 +69,7 @@ func BenchmarkMinedBlockSenders(b *testing.B) {
 				require.NoError(b, err)
 				require.Empty(b, pool.byHash)
 				require.Empty(b, fetch.pendingTxnChanges)
+				b.StartTimer()
 			}
 		})
 	}
@@ -114,4 +115,28 @@ func newMinedBlockBenchmark(b *testing.B) (*TxPool, *Fetch, *remoteproto.StateCh
 	require.NoError(b, pool.OnNewBlock(ctx, batch, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
 	return pool, pool.p2pFetcher, batch, txns, senders
+}
+
+func BenchmarkGetPooledTransactions(b *testing.B) {
+	for _, n := range []int{1, 64, 256} {
+		b.Run(fmt.Sprintf("hashes=%d", n), func(b *testing.B) {
+			_, pool, _, _ := newTestPool(b)
+			var hashes []byte
+			var want [][]byte
+			for i := range n {
+				slot := encodeRemoteTxn(b, newTestTxnSlot(uint64(i), 0, 1, 2, 21000))
+				pool.byHash[string(slot.IDHash[:])] = &metaTxn{TxnSlot: slot}
+				hashes = append(hashes, slot.IDHash[:]...)
+				want = append(want, slot.Rlp)
+			}
+			recorder, request := newPooledReplyRequest(b, pool, hashes)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := request(nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			require.Equal(b, EncodePooledTransactions66(want, 127, nil), recorder.reply.Data)
+		})
+	}
 }

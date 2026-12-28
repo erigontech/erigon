@@ -18,6 +18,7 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -75,4 +76,30 @@ func TestFilesPin_PinsSourceGeneration(t *testing.T) {
 	require.Equal(t, before+1, genV1.refcnt.Load(), "pin.BeginFilesRo increments the source generation refcnt")
 	w2.Close()
 	require.Equal(t, before, genV1.refcnt.Load(), "Close releases the pin")
+}
+
+// The last release of the current generation has nothing to reclaim yet, so it must not wait for
+// dirtyFilesLock; the publish that supersedes the generation reclaims it.
+func TestLastReleaseOfCurrentGenerationSkipsDirtyFilesLock(t *testing.T) {
+	db, agg := testDbAndAggregatorv3(t, 10)
+	tx := agg.BeginFilesRo()
+
+	agg.dirtyFilesLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		tx.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error("the last release of the current generation waited for dirtyFilesLock")
+	}
+	agg.dirtyFilesLock.Unlock()
+	<-released
+
+	require.NoError(t, agg.OpenFolder(db))
+	agg.dirtyFilesLock.Lock()
+	defer agg.dirtyFilesLock.Unlock()
+	require.Same(t, agg.visible.Load(), agg.oldestVisible, "the publish reclaims the unpinned generation")
 }

@@ -76,7 +76,6 @@ type configSnapshot struct {
 	ExecWorkerCount int    `json:"exec_worker_count"`
 
 	// Feature flags
-	ExperimentalBAL     bool `json:"experimental_bal"`
 	KeepExecutionProofs bool `json:"keep_execution_proofs"`
 	PersistReceipts     bool `json:"persist_receipts"`
 
@@ -100,7 +99,6 @@ func snapshotConfig(cfg *ethconfig.Config) configSnapshot {
 		BreakAfterStage:     cfg.Sync.BreakAfterStage,
 		LoopBlockLimit:      cfg.Sync.LoopBlockLimit,
 		ExecWorkerCount:     cfg.Sync.ExecWorkerCount,
-		ExperimentalBAL:     cfg.ExperimentalBAL,
 		KeepExecutionProofs: cfg.Sync.KeepExecutionProofs,
 		PersistReceipts:     cfg.Sync.PersistReceiptsCacheV2,
 		SnapKeepBlocks:      cfg.Snapshot.KeepBlocks,
@@ -120,7 +118,6 @@ func TestConfigDefaults(t *testing.T) {
 	require.Equal(t, uint64(1), snap.NetworkID, "default network should be mainnet")
 	require.True(t, snap.StateStream, "state stream should be enabled by default")
 	require.True(t, snap.InternalCL, "internal CL (Caplin) is on by default")
-	require.False(t, snap.ExperimentalBAL, "experimental BAL should be off by default")
 	require.False(t, snap.KeepExecutionProofs, "keep execution proofs should be off by default")
 	require.True(t, snap.PersistReceipts, "persist receipts is on by default")
 
@@ -151,13 +148,6 @@ func TestConfigWithFlags(t *testing.T) {
 			args: []string{"--state.stream.disable"},
 			check: func(t *testing.T, snap configSnapshot) {
 				require.False(t, snap.StateStream)
-			},
-		},
-		{
-			name: "experimental BAL",
-			args: []string{"--experimental.bal"},
-			check: func(t *testing.T, snap configSnapshot) {
-				require.True(t, snap.ExperimentalBAL)
 			},
 		},
 		{
@@ -281,7 +271,6 @@ func TestConfigSnapshotStability(t *testing.T) {
 	require.True(t, snap.StateStream)
 	require.True(t, snap.SnapProduceE2)
 	require.True(t, snap.SnapProduceE3)
-	require.False(t, snap.ExperimentalBAL)
 	require.False(t, snap.NoDownloader)
 }
 

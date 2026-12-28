@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -501,7 +502,7 @@ func mockExpectPenalizePeer(t *testing.T, sentryClient *direct.MockSentryClient,
 	sentryClient.EXPECT().
 		PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-			require.Equal(t, peerId, PeerIdFromH512(req.PeerId))
+			assert.Equal(t, peerId, PeerIdFromH512(req.PeerId))
 			return &emptypb.Empty{}, nil
 		}).
 		Times(1)

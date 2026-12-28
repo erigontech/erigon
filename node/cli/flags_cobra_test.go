@@ -34,25 +34,21 @@ func TestApplyFlagsForEthConfigCobra_Defaults(t *testing.T) {
 
 	require.Equal(t, prune.FullMode, cfg.Prune)
 	require.True(t, cfg.StateStream)
-	require.False(t, cfg.ExperimentalBAL)
 }
 
 func TestApplyFlagsForEthConfigCobra_UsesProvidedFlags(t *testing.T) {
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags.String(PruneModeFlag.Name, PruneModeFlag.Value, PruneModeFlag.Usage)
 	flags.Bool(StateStreamDisableFlag.Name, StateStreamDisableFlag.Value, StateStreamDisableFlag.Usage)
-	flags.Bool(ExperimentalBALFlag.Name, ExperimentalBALFlag.Value, ExperimentalBALFlag.Usage)
 
 	require.NoError(t, flags.Set(PruneModeFlag.Name, prune.ArchiveMode.String()))
 	require.NoError(t, flags.Set(StateStreamDisableFlag.Name, "true"))
-	require.NoError(t, flags.Set(ExperimentalBALFlag.Name, "true"))
 
 	cfg := &ethconfig.Config{}
 	ApplyFlagsForEthConfigCobra(flags, cfg)
 
 	require.Equal(t, prune.ArchiveMode, cfg.Prune)
 	require.False(t, cfg.StateStream)
-	require.True(t, cfg.ExperimentalBAL)
 }
 
 func TestApplyFlagsForEthConfigCobra_BlocksDistanceValues(t *testing.T) {

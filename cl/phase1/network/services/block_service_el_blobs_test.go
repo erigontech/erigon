@@ -67,6 +67,9 @@ func (r *recordingColumnsPublisher) PublishColumns(ctx context.Context, sidecars
 	r.contextErr = append(r.contextErr, ctx.Err())
 }
 
+func (*recordingColumnsPublisher) SetELColumnsImport(func(context.Context, *cltypes.DataColumnSidecar)) {
+}
+
 // ClaimColumns claims every sidecar it is given.
 func (r *recordingColumnsPublisher) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) func(context.Context) {
 	r.order = append(r.order, "claim")
@@ -542,7 +545,7 @@ func TestQueuedUnknownParentGloasBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Empty(t, *starts)
 
 	processing.err = nil
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.NoError(t, job.lastAttempt.err)
 	require.Equal(t, []elImportStart{{root: root, admitted: true}}, *starts)
 }
@@ -630,7 +633,7 @@ func TestQueuedUnknownParentFuluBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Equal(t, []elImportStart{{root: root}}, *starts)
 
 	processing.err = forkchoice.ErrEIP7594ColumnDataNotAvailable
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.ErrorIs(t, job.lastAttempt.err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
 	require.Len(t, *starts, 1)
 }
@@ -948,6 +951,7 @@ func TestProcessMessageStartsFuluELColumnsImportBeforeAdmission(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	waitForGossipImports(t, service)
 
 	require.Equal(t, []elImportStart{{root: root, admitted: false}}, *starts)
 	require.Equal(t, int32(1), processing.calls.Load())

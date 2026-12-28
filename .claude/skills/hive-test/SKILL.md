@@ -79,8 +79,7 @@ entry) for engine + rpc-compat suites, `.github/workflows/test-hive-eest.yml`
 Note: Failure counts are version-dependent and may change with newer fixtures.
 The CI devnet rows split every EngineX fork exactly once and run only with parallel
 execution on GitHub-hosted runners at simulator parallelism 4. Read the current
-filters and client flags from `.github/workflows/test-hive-eest.yml`; the Amsterdam
-row enables `--experimental.bal`.
+filters and client flags from `.github/workflows/test-hive-eest.yml`.
 
 ## Procedure
 
@@ -162,9 +161,7 @@ Only replace these values when the user explicitly requests another release.
 6b. **EngineX client configuration:**
    Mirror the selected row from `.github/workflows/test-hive-eest.yml`. For every
    stable or devnet EngineX run, patch `clients/erigon/erigon.sh` with
-   `--fcu.background.prune=false --fcu.timeout=0`. Add `--experimental.bal`
-   only for the Amsterdam family; use a separate client image when running it
-   alongside other EngineX families.
+   `--fcu.background.prune=false --fcu.timeout=0`.
 
 7. **Create client config file:**
    ```bash

@@ -45,15 +45,16 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 	if len(q.Clauses) == 0 {
 		return nil, ErrEmptyIndexQuery
 	}
+	keys := 0
 	for _, clause := range q.Clauses {
+		keys += len(clause)
 		if len(clause) == 0 {
 			return nil, ErrEmptyIndexQuery
 		}
 	}
-	var opened []stream.U64
-	var res stream.U64
-	for _, clause := range q.Clauses {
-		var union stream.U64
+	opened := make([]stream.U64, 0, keys)
+	unions := make([]stream.U64, len(q.Clauses))
+	for i, clause := range q.Clauses {
 		for _, k := range clause {
 			it, err := indexRange(k.Idx, k.Key, q.FromTs, q.ToTs, q.Asc, Unlim)
 			if err != nil {
@@ -63,15 +64,38 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 				return nil, err
 			}
 			opened = append(opened, it)
-			union = stream.Union[uint64](union, it, q.Asc, Unlim)
+			unions[i] = stream.Union[uint64](unions[i], it, q.Asc, Unlim)
 		}
-		if res == nil {
-			res = union
-			continue
-		}
-		res = stream.Intersect[uint64](res, union, q.Asc, Unlim)
 	}
-	return &joinedIndexRanges{U64: res, opened: opened}, nil
+	joined := &joinedIndexRanges{U64: stream.EmptyU64, opened: opened}
+	var first uint64
+	var found bool
+	for i := 2; i < len(unions); i++ {
+		it := unions[i]
+		if _, paginated := it.(*stream.Paginated[uint64]); !paginated && !it.HasNext() {
+			return joined, nil
+		}
+		if p, ok := it.(interface{ PeekTxNum() (uint64, bool) }); ok {
+			n, ok := p.PeekTxNum()
+			if ok && (!found || (bool(q.Asc) && n > first) || (!bool(q.Asc) && n < first)) {
+				first, found = n, true
+			}
+		}
+	}
+	if found {
+		if seek, ok := unions[0].(stream.Seeker[uint64]); ok && seek.CanSeek() {
+			if err := seek.Seek(first); err != nil {
+				joined.Close()
+				return nil, err
+			}
+		}
+	}
+	res := unions[0]
+	for _, it := range unions[1:] {
+		res = stream.Intersect[uint64](res, it, q.Asc, Unlim)
+	}
+	joined.U64 = res
+	return joined, nil
 }
 
 // joinedIndexRanges closes every opened stream: Union and Intersect drop empty inputs without closing them.

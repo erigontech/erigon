@@ -18,8 +18,12 @@ package snapshot_format_test
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"strconv"
 	"testing"
 	"testing/iotest"
 
@@ -29,8 +33,14 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/stretchr/testify/require"
 )
@@ -82,6 +92,7 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		blk2, err := snapshot_format.ReadBlockFromSnapshot(&b, &br, &clparams.MainnetBeaconConfig)
 		require.NoError(t, err)
 
+		require.Equal(t, blk.Version().HasSyncCommittee(), blk2.Block.Body.SyncAggregate != nil)
 		hash1, err := blk.HashSSZ()
 		require.NoError(t, err)
 		hash2, err := blk2.HashSSZ()
@@ -122,6 +133,161 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 	}
 }
 
+func TestReadBlockFromSnapshotFetchesBodyOnce(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
+	frame := writeBlockFrame(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	body := payload.Body()
+	require.NotEmpty(t, body.Transactions)
+	require.NotEmpty(t, body.Withdrawals)
+	engine := &countingBodyFetcher{hash: payload.BlockHash, body: body}
+	reader := getters.NewExecutionEngineReader(t.Context(), engine)
+	reader.SetBeaconChainConfig(cfg)
+
+	for i := 1; i <= 2; i++ {
+		got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+		require.NoError(t, err)
+		require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+		require.Equal(t, i, engine.calls)
+	}
+
+	engine.body = nil
+	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
+	require.Equal(t, 3, engine.calls)
+
+	reader.CacheBody(payload.BlockNumber, payload.BlockHash, body.Transactions, body.Withdrawals)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.NoError(t, err)
+	require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, 3, engine.calls)
+}
+
+type countingBodyDB struct {
+	kv.RoDB
+	dbservices.FullBlockReader
+	opens int
+	reads int
+}
+
+func (r *countingBodyDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	r.opens++
+	return r.RoDB.BeginRo(ctx)
+}
+
+func (r *countingBodyDB) BodyWithTransactions(_ context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Body, error) {
+	r.reads++
+	return rawdb.ReadBodyWithTransactions(tx, hash, number)
+}
+
+func localSnapshot(t testing.TB, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, *getters.ExecutionSnapshotReader, *countingBodyDB) {
+	t.Helper()
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
+	payload := block.Block.Body.ExecutionPayload
+	txs, err := types.MarshalTransactionsBinary(types.Transactions{types.NewTransaction(1, common.Address{1}, nil, 21000, nil, nil)})
+	require.NoError(t, err)
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(txs)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		_, err := rawdb.WriteRawBody(tx, payload.BlockHash, payload.BlockNumber, payload.Body())
+		return err
+	}))
+	counts := &countingBodyDB{RoDB: db}
+	reader := getters.NewExecutionSnapshotReader(t.Context(), counts, counts)
+	reader.SetBeaconChainConfig(cfg)
+	return block, reader, counts
+}
+
+func TestReadBlockFromSnapshotReadsLocalBodyOnce(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxWithdrawalsPerPayload = 32
+	block, reader, counts := localSnapshot(t, &cfg)
+	frame := writeBlockFrame(t, block)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &cfg)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Body.ExecutionPayload.Body(), got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, int(cfg.MaxWithdrawalsPerPayload), got.Block.Body.ExecutionPayload.Withdrawals.Cap())
+	require.Equal(t, 1, counts.opens)
+	require.Equal(t, 1, counts.reads)
+}
+
+func TestSnapshotBlockJSONForkFields(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			check := func(value any, blinded bool) {
+				t.Helper()
+				data, err := json.Marshal(value)
+				require.NoError(t, err)
+				var body map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &body))
+				checkField := func(fields map[string]json.RawMessage, name string, want bool) {
+					t.Helper()
+					_, ok := fields[name]
+					if ok != want {
+						t.Errorf("%T: %s present = %t", value, name, ok)
+					}
+				}
+				gloas := version >= clparams.GloasVersion
+				payload := version >= clparams.BellatrixVersion && !gloas
+				checkField(body, "eth1_data", version < clparams.HezeVersion)
+				checkField(body, "deposits", version < clparams.HezeVersion)
+				checkField(body, "sync_aggregate", version >= clparams.AltairVersion)
+				checkField(body, "execution_payload", payload && !blinded)
+				checkField(body, "execution_payload_header", payload && blinded)
+				checkField(body, "bls_to_execution_changes", version >= clparams.CapellaVersion)
+				checkField(body, "blob_kzg_commitments", version >= clparams.DenebVersion && !gloas)
+				checkField(body, "execution_requests", version >= clparams.ElectraVersion && !gloas)
+				checkField(body, "signed_execution_payload_bid", gloas)
+				checkField(body, "payload_attestations", gloas)
+				checkField(body, "parent_execution_requests", gloas)
+				if payload {
+					key, withdrawals := "execution_payload", "withdrawals"
+					if blinded {
+						key, withdrawals = "execution_payload_header", "withdrawals_root"
+					}
+					var execution map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(body[key], &execution))
+					checkField(execution, withdrawals, version >= clparams.CapellaVersion)
+					checkField(execution, "blob_gas_used", version >= clparams.DenebVersion)
+					checkField(execution, "excess_blob_gas", version >= clparams.DenebVersion)
+					if version == clparams.DenebVersion {
+						require.Equal(t, `"0"`, string(execution["blob_gas_used"]))
+						require.Equal(t, `"42"`, string(execution["excess_blob_gas"]))
+					}
+				}
+			}
+			source := cltypes.NewSignedBeaconBlock(cfg, version)
+			reader := snapshot_format.MockBlockReader{Block: source.Block.Body.ExecutionPayload}
+			if version == clparams.DenebVersion {
+				reader.Block.ExcessBlobGas = 42
+			}
+			if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
+				reader.Block.BlockHash[0] = 1
+			}
+			frame := writeBlockFrame(t, source)
+			check(source.Block.Body, false)
+			block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), &reader, cfg)
+			require.NoError(t, err)
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			check(block.Block.Body, false)
+			if version < clparams.GloasVersion {
+				blinded, err := block.Blinded()
+				require.NoError(t, err)
+				check(blinded.Block.Body, true)
+				stored, err := snapshot_format.ReadBlindedBlockFromSnapshot(bytes.NewReader(frame), cfg)
+				require.NoError(t, err)
+				check(stored.Block.Body, true)
+			}
+		})
+	}
+}
+
 func TestReadBlockHeaderForIntegrityWithShortReads(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
@@ -137,46 +303,22 @@ func TestReadBlockHeaderForIntegrityWithShortReads(t *testing.T) {
 	require.Equal(t, header.Header.BodyRoot, bodyRoot)
 }
 
-// TestPreMergeBellatrixBlockSkipsExecutionLookup is a regression test for the
-// Caplin archive infinite retry loop at the Bellatrix transition.
-//
-// Pre-Merge Bellatrix blocks carry a default (all-zero) execution payload
-// header, including BlockNumber=0 and BlockHash=0x0000...0000. Before the fix,
-// ReadBlockFromSnapshot unconditionally tried to fetch EL transactions for any
-// post-Altair block, causing "transactions not found for block 0" errors that
-// looped forever during historical state reconstruction.
-//
-// The fix checks for a zero BlockHash (matching the consensus spec's
-// is_execution_enabled semantics) and skips the EL lookup entirely.
-func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
-	// Create a Bellatrix block with a default (all-zero) execution payload.
-	// This represents a pre-Merge Bellatrix block where execution is not yet enabled.
-	preMergeBlock := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
-	preMergeBlock.Block.Slot = 4636672 // First Bellatrix slot on mainnet
-	// ExecutionPayload fields are already zero-valued (BlockNumber=0, BlockHash=0x0)
+func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	for _, version := range []clparams.StateVersion{clparams.PQVersion, clparams.PQVersion + 1} {
+		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
+			frame := writeBlockFrame(t, block)
+			frame[0] = byte(version)
 
-	// Write the block to snapshot format
-	var b bytes.Buffer
-	_, err := snapshot_format.WriteBlockForSnapshot(&b, preMergeBlock, nil)
-	require.NoError(t, err)
-
-	// Use a mock execution reader that panics if called.
-	// If the fix is correct, ReadBlockFromSnapshot should detect the zero BlockHash
-	// and skip the execution lookup entirely.
-	panicReader := &panicOnCallBlockReader{}
-
-	// Read it back — this must NOT attempt to fetch EL transactions
-	readBack, err := snapshot_format.ReadBlockFromSnapshot(&b, panicReader, &clparams.MainnetBeaconConfig)
-	require.NoError(t, err)
-	require.NotNil(t, readBack)
-
-	// The block should have the correct version and slot
-	require.Equal(t, clparams.BellatrixVersion, readBack.Version())
-	require.Equal(t, uint64(4636672), readBack.Block.Slot)
-
-	// Execution payload should preserve zero values
-	require.Equal(t, uint64(0), readBack.Block.Body.ExecutionPayload.BlockNumber)
-	require.Equal(t, common.Hash{}, readBack.Block.Body.ExecutionPayload.BlockHash)
+			_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+		})
+	}
 }
 
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
@@ -234,7 +376,7 @@ func TestOrdinaryBlockReadersAcceptNonCanonicalSSZ(t *testing.T) {
 	}
 }
 
-func writeBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+func writeBlockFrame(t testing.TB, block *cltypes.SignedBeaconBlock) []byte {
 	t.Helper()
 	var raw bytes.Buffer
 	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
@@ -263,17 +405,10 @@ func writeNonCanonicalBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock)
 	return append(out, inflated...)
 }
 
-// panicOnCallBlockReader is a mock ExecutionBlockReaderByNumber that panics
-// if Transactions or Withdrawals is called. Used to verify that the code
-// correctly skips EL lookups for pre-Merge blocks.
 type panicOnCallBlockReader struct{}
 
-func (p *panicOnCallBlockReader) Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error) {
-	panic("Transactions should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
-}
-
-func (p *panicOnCallBlockReader) Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
-	panic("Withdrawals should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
+func (p *panicOnCallBlockReader) TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	panic("TransactionsAndWithdrawals should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
 }
 
 func (p *panicOnCallBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {}
@@ -322,7 +457,7 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 		{name: "last block without checksum", frame: lastBlockWithoutChecksum, wantErr: "zstd frame"},
 		{name: "block truncated", frame: truncatedBlock, wantErr: "zstd frame"},
 		{name: "payload truncated", frame: flushed(raw.Bytes()[:len(raw.Bytes())-1]), wantErr: "unexpected EOF"},
-		{name: "checksum mismatch", frame: checksumMismatch, wantErr: "zstd frame"},
+		{name: "checksum mismatch", frame: checksumMismatch, wantErr: zstd.ErrCRCMismatch.Error()},
 		{name: "extra decoded bytes", frame: flushed(append(raw.Bytes(), 0)), wantErr: "zstd frame has trailing data"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -337,5 +472,84 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+}
+
+type failingBodyReader struct{ panicOnCallBlockReader }
+
+var errBodyUnavailable = errors.New("execution body unavailable")
+
+func (*failingBodyReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, errBodyUnavailable
+}
+
+func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for version := clparams.BellatrixVersion; version < clparams.GloasVersion; version++ {
+		for _, tc := range []struct {
+			name      string
+			blockHash common.Hash
+			reader    snapshot_format.ExecutionBlockReaderByNumber
+			wantJSON  string
+			wantErr   error
+		}{
+			{name: "zero hash", reader: &panicOnCallBlockReader{}, wantJSON: "[]"},
+			{name: "zero hash, no reader", wantJSON: "[]"},
+			{name: "unknown body, no reader", blockHash: common.Hash{1}, wantJSON: "null"},
+			{name: "unknown body, failing reader", blockHash: common.Hash{1}, reader: &failingBodyReader{}, wantErr: errBodyUnavailable},
+		} {
+			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
+				source := cltypes.NewSignedBeaconBlock(cfg, version)
+				source.Block.Body.ExecutionPayload.BlockHash = tc.blockHash
+				frame := writeBlockFrame(t, source)
+
+				block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), tc.reader, cfg)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				payload := block.Block.Body.ExecutionPayload
+
+				data, err := json.Marshal(payload)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &fields))
+				require.JSONEq(t, tc.wantJSON, string(fields["transactions"]))
+				if tc.blockHash != (common.Hash{}) {
+					require.Nil(t, payload.Transactions)
+					require.Nil(t, payload.Withdrawals)
+					return
+				}
+				require.NotNil(t, payload.Transactions)
+
+				if version >= clparams.CapellaVersion {
+					require.NotNil(t, payload.Withdrawals)
+					require.Zero(t, payload.Withdrawals.Len())
+				} else {
+					require.Nil(t, payload.Withdrawals)
+				}
+				wantBlinded, err := source.Blinded()
+				require.NoError(t, err)
+				gotBlinded, err := block.Blinded()
+				require.NoError(t, err)
+				wantBlindedSSZ, err := wantBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotBlindedSSZ, err := gotBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantBlindedSSZ, gotBlindedSSZ)
+
+				wantSSZ, err := source.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotSSZ, err := block.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantSSZ, gotSSZ)
+				wantRoot, err := source.HashSSZ()
+				require.NoError(t, err)
+				gotRoot, err := block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, wantRoot, gotRoot)
+			})
+		}
 	}
 }

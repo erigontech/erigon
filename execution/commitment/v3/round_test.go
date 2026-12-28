@@ -519,7 +519,7 @@ func TestScheduling(t *testing.T) {
 				calls.Add(1)
 				return newMockContext(), nil
 			}
-			require.NoError(t, runStoragePhase(context.Background(), newMockContext(), factory, tasks, make([][32]byte, len(tasks)), make([]deltaParts, len(tasks)), workers, fanOutMin, func(int) {}))
+			require.NoError(t, runStoragePhase(context.Background(), newMockContext(), factory, tasks, make([][32]byte, len(tasks)), make([]deltaParts, len(tasks)), workers, fanOutMin, func(int) {})())
 			return calls.Load()
 		}
 		wipes := make([]storageTask, 64)
@@ -558,7 +558,7 @@ func TestScheduling(t *testing.T) {
 		want, _, err := runStorageTaskWithPlan(t.Context(), serial, task, foldPlan{})
 		require.NoError(t, err)
 		roots, parts := make([][32]byte, 1), make([]deltaParts, 1)
-		require.NoError(t, runStoragePhase(context.Background(), parallel, parallel.factory, []storageTask{task}, roots, parts, 2, defaultStorageFanOutMin, func(int) {}))
+		require.NoError(t, runStoragePhase(context.Background(), parallel, parallel.factory, []storageTask{task}, roots, parts, 2, defaultStorageFanOutMin, func(int) {})())
 		require.Equal(t, want, roots[0])
 	})
 
@@ -633,7 +633,7 @@ func TestScheduling(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(35))
-	diverging := craftKey(rng, 20, []byte{0, (commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1] + 1) % 16}, accountNibbles)
+	diverging := craftKey(rng, 20, []byte{0, (commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1] + 1) % 16})
 	groupNext = append(groupNext, parityAccount(diverging, 1701))
 
 	for i := range 1200 {
@@ -641,11 +641,11 @@ func TestScheduling(t *testing.T) {
 		if prefix[0] == 0 {
 			prefix[1] = commitment.KeyToHexNibbleHash(incrAddress(sparse[0]))[1]
 		}
-		key := craftKey(rng, 20, prefix, accountNibbles)
+		key := craftKey(rng, 20, prefix)
 		groupSeed = append(groupSeed, parityAccount(key, i+2000))
 		groupNext = append(groupNext, parityAccount(key, i+4000))
 	}
-	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}, accountNibbles), 6000))
+	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}), 6000))
 
 	for _, tc := range []struct {
 		name   string
@@ -995,7 +995,7 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 	tasks := []storageTask{storageTaskFor([32]byte{1}, storageOps(paths)), storageTaskFor([32]byte{2}, storageOps(paths))}
 	wantRoots, wantParts := make([][32]byte, len(tasks)), make([]deltaParts, len(tasks))
 	unbounded := newShardedContext()
-	require.NoError(t, runStoragePhase(context.Background(), unbounded, unbounded.factory, tasks, wantRoots, wantParts, 2, 16, func(int) {}))
+	require.NoError(t, runStoragePhase(context.Background(), unbounded, unbounded.factory, tasks, wantRoots, wantParts, 2, 16, func(int) {})())
 	flatten := func(parts deltaParts) map[string]recordDelta {
 		out := make(map[string]recordDelta)
 		for _, part := range parts {
@@ -1010,13 +1010,149 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 		f := &slotFactory{ctx: c, slots: make(chan struct{}, 2)}
 		roots, parts := make([][32]byte, len(tasks)), make([]deltaParts, len(tasks))
 		requireFinishes(t, fmt.Sprintf("storage phase run %d", i), func() error {
-			return runStoragePhase(context.Background(), c, f.factory, tasks, roots, parts, 2, 16, func(int) {})
+			return runStoragePhase(context.Background(), c, f.factory, tasks, roots, parts, 2, 16, func(int) {})()
 		})
 		require.Equal(t, wantRoots, roots)
 		for j := range parts {
 			require.Equal(t, flatten(wantParts[j]), flatten(parts[j]))
 		}
 	}
+}
+
+type failingSplitContext struct {
+	commitment.PatriciaContext
+	storageErr error
+}
+
+func (c failingSplitContext) Branch(key []byte) ([]byte, kv.Step, error) {
+	if bytes.Equal(key, AccountNodeKey([]byte{2, 1}, nil)) {
+		return nil, 0, errors.New("split read failed")
+	}
+	if key[0] == tagStorageNode {
+		return nil, 0, c.storageErr
+	}
+	return c.PatriciaContext.Branch(key)
+}
+
+func requireFoldHoldingSlot(t *testing.T, tr *Trie, f *slotFactory, feed *commitment.Feed, want []byte, deltas []commitment.BranchDelta) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, err := tr.ProcessFeed(ctx, feed, nil)
+	require.NoError(t, ctx.Err(), "fold waited for the caller's read slot")
+	require.NoError(t, err)
+	require.Equal(t, want, root)
+	require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+	require.Len(t, f.slots, 1)
+}
+
+func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
+	caller := newMockContext()
+	tr := newFactoryTrie(1, caller, nil)
+	defer tr.Release()
+	nonce := &commitment.Update{Flags: commitment.NonceUpdate, Nonce: 1}
+	seed := commitment.Feed{Keys: 6, Accounts: []commitment.FeedAccount{
+		{Hash: [32]byte{0x10}, Update: nonce},
+		{Hash: [32]byte{0x10, 0x10}, Update: nonce, Slots: []commitment.FeedSlot{{Value: []byte{1}}}},
+		{Hash: [32]byte{0x11}, Update: nonce},
+		{Hash: [32]byte{0x20}, Update: nonce},
+		{Hash: [32]byte{0x21}, Update: nonce},
+	}}
+	_, err := tr.ProcessFeed(t.Context(), &seed, nil)
+	require.NoError(t, err)
+
+	feed := commitment.Feed{Keys: 4, Accounts: []commitment.FeedAccount{
+		{Hash: [32]byte{0x10, 0x10}, Update: &commitment.Update{Flags: commitment.DeleteUpdate}},
+		{Hash: [32]byte{0x11, 0x10}, Update: nonce, Slots: []commitment.FeedSlot{{Value: []byte{2}}}},
+		{Hash: [32]byte{0x21, 0x10}, Update: nonce},
+	}}
+	tr.SetDeferCommitmentUpdates(true)
+	want, err := tr.ProcessFeed(t.Context(), &feed, nil)
+	require.NoError(t, err)
+	deltas := slices.Concat(tr.TakeDeferredDeltas()...)
+	require.NotEmpty(t, deltas)
+	require.NotEmpty(t, deltas[0].Prev)
+	require.Empty(t, deltas[0].Data)
+
+	tr.scheduleWorkers = 2
+	for _, free := range []int{0, 1} {
+		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
+			f := &slotFactory{ctx: &mockContext{branches: caller.branches}, slots: make(chan struct{}, free+1)}
+			f.slots <- struct{}{}
+			tr.SetTrieContextFactory(f.factory)
+			requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
+		})
+	}
+	f := &slotFactory{ctx: caller, slots: make(chan struct{}, 1)}
+	f.slots <- struct{}{}
+	tr.SetTrieContextFactory(f.factory)
+	t.Run("resume_after_stored_child", func(t *testing.T) {
+		feed := commitment.Feed{Keys: 3, Accounts: []commitment.FeedAccount{
+			{Hash: [32]byte{0x10, 0x20}, Update: nonce},
+			{Hash: [32]byte{0x11, 0x10}, Update: nonce},
+			{Hash: [32]byte{0x22}, Update: nonce},
+		}}
+		serial := newFactoryTrie(1, caller, nil)
+		defer serial.Release()
+		serial.SetDeferCommitmentUpdates(true)
+		want, err := serial.ProcessFeed(t.Context(), &feed, nil)
+		require.NoError(t, err)
+		deltas := slices.Concat(serial.TakeDeferredDeltas()...)
+		require.Len(t, deltas, 5)
+		require.Equal(t, AccountNodeKey([]byte{1, 0}, nil), deltas[0].Key)
+		require.NotEmpty(t, deltas[0].Prev)
+		require.Equal(t, AccountNodeKey([]byte{1, 1}, nil), deltas[1].Key)
+		require.Empty(t, deltas[1].Prev)
+
+		requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
+	})
+	t.Run("zero_slots_match_serial_error", func(t *testing.T) {
+		failing := failingSplitContext{PatriciaContext: caller, storageErr: errors.New("storage read failed")}
+		serial := newFactoryTrie(1, failing, nil)
+		defer serial.Release()
+		serial.SetDeferCommitmentUpdates(true)
+		_, serialErr := serial.ProcessFeed(t.Context(), &feed, nil)
+		require.ErrorIs(t, serialErr, failing.storageErr)
+		require.Empty(t, serial.TakeDeferredDeltas())
+
+		tr.ResetContext(failing)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := tr.ProcessFeed(ctx, &feed, nil)
+		require.NoError(t, ctx.Err())
+		require.ErrorIs(t, err, serialErr)
+		require.Empty(t, tr.TakeDeferredDeltas())
+	})
+}
+
+func TestStorageFallbackDeltaOrder(t *testing.T) {
+	mem := runner.NewMemory(runner.ContextSpec{Borrowed: true, CheckPrevious: true})
+	tr := newFactoryTrie(2, mem, mem.Open)
+	defer tr.Release()
+	tr.SetStorageFanOutMin(1)
+	addr := [32]byte{0x10}
+	prefixes := []byte{0x10, 0x11, 0x20, 0x21, 0x30, 0x31}
+	slots := make([]commitment.FeedSlot, len(prefixes))
+	for i, first := range prefixes {
+		slots[i] = commitment.FeedSlot{Hash: [32]byte{first}, Value: []byte{1}}
+	}
+	seed := commitment.Feed{Keys: len(slots), Accounts: []commitment.FeedAccount{{Hash: addr, Slots: slots}}}
+	_, err := tr.ProcessFeed(t.Context(), &seed, nil)
+	require.NoError(t, err)
+
+	feed := commitment.Feed{Keys: 3, Accounts: []commitment.FeedAccount{{Hash: addr, Slots: []commitment.FeedSlot{
+		{Hash: [32]byte{0x10}},
+		{Hash: [32]byte{0x20}, Value: []byte{2}},
+		{Hash: [32]byte{0x30}, Value: []byte{3}},
+	}}}}
+	tr.SetDeferCommitmentUpdates(true)
+	want, err := tr.ProcessFeed(t.Context(), &feed, nil)
+	require.NoError(t, err)
+	deltas := slices.Concat(tr.TakeDeferredDeltas()...)
+	f := &slotFactory{ctx: mem, slots: make(chan struct{}, 1)}
+	f.slots <- struct{}{}
+	tr.SetTrieContextFactory(f.factory)
+	requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
 }
 
 func TestWipeRebuildKeepsRecordsEqualToTheWipedOnes(t *testing.T) {
@@ -1079,7 +1215,7 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 			ctx.branchCalls = nil
 			runCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			err := runStoragePhase(runCtx, cancelAfterReads{ctx, cancel, 32}, nil, []storageTask{tc.task()}, make([][32]byte, 1), make([]deltaParts, 1), 1, 0, func(int) {})
+			err := runStoragePhase(runCtx, cancelAfterReads{ctx, cancel, 32}, nil, []storageTask{tc.task()}, make([][32]byte, 1), make([]deltaParts, 1), 1, 0, func(int) {})()
 			require.ErrorIs(t, err, context.Canceled)
 			require.Less(t, len(ctx.branchCalls), records/4, "reads after cancellation")
 		})
@@ -1105,7 +1241,7 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 				c, cleanup := mem.Open(ctx)
 				return counted(c), cleanup
 			}
-			err := runStoragePhase(runCtx, counted(mem), factory, []storageTask{tc.task}, make([][32]byte, 1), make([]deltaParts, 1), 2, 1, func(int) {})
+			err := runStoragePhase(runCtx, counted(mem), factory, []storageTask{tc.task}, make([][32]byte, 1), make([]deltaParts, 1), 2, 1, func(int) {})()
 			require.ErrorIs(t, err, context.Canceled)
 			require.Less(t, reads.Load(), records/4, "reads after cancellation")
 		})
@@ -1138,4 +1274,18 @@ func (c failAfterReads) Branch(key []byte) ([]byte, kv.Step, error) {
 		return nil, 0, c.err
 	}
 	return c.PatriciaContext.Branch(key)
+}
+
+func TestBatchPathNodeKeysSkipsSharedPrefixes(t *testing.T) {
+	slot := make([]byte, 128)
+	other := slices.Clone(slot)
+	other[63] = 1
+	for _, depth := range []int{0, 8, 64} {
+		single := PathNodeKeys(nil, slot, depth)
+		require.Equal(t, single, BatchPathNodeKeys([][]byte{slot, slot}, depth))
+		next := PathNodeKeys(nil, other, depth)
+		shared := min(depth+1, 64)
+		want := slices.Concat(single, next[shared:])
+		require.Equal(t, want, BatchPathNodeKeys([][]byte{slot, other}, depth))
+	}
 }

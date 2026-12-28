@@ -442,6 +442,10 @@ func (back *RemoteBackend) BlockWithSenders(ctx context.Context, tx kv.Getter, h
 	return back.blockReader.BlockWithSenders(ctx, tx, hash, blockNum)
 }
 
+func (back *RemoteBackend) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.Block, []common.Hash, uint64, error) {
+	return back.blockReader.BlockTxnHashes(ctx, tx, hash, blockNum)
+}
+
 func (back *RemoteBackend) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error) {
 	return back.blockReader.BlockWithSendersAndTxnHashes(ctx, tx, hash, blockNum)
 }

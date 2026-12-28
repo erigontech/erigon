@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strconv"
 
@@ -53,12 +54,55 @@ func (arr *byteBasedUint64Slice) CopyTo(target *byteBasedUint64Slice) {
 	target.l, target.c = arr.l, arr.c
 }
 
-func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
-	list := make([]string, arr.l)
-	for i := 0; i < arr.l; i++ {
-		list[i] = strconv.FormatUint(arr.Get(i), 10)
+var uint64Pow10 = [20]uint64{
+	0,
+	1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+}
+
+func decimalLen(v uint64) int {
+	t := (bits.Len64(v) * 1233) >> 12
+	if v >= uint64Pow10[t] {
+		return t + 1
 	}
-	return json.Marshal(list)
+	return t
+}
+
+func (arr *byteBasedUint64Slice) chunkData(i int) ([]byte, int) {
+	ci, off := arr.list.locate(i >> 2)
+	n := min((arr.list.layout.chunkLeaves()-off)*4, arr.l-i)
+	return arr.list.chunks[ci].Load().data[off*32 : off*32+n*8], n
+}
+
+func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
+	if arr == nil {
+		return []byte("null"), nil
+	}
+	if arr.l == 0 {
+		return []byte("[]"), nil
+	}
+	size := arr.l*3 + 1
+	for i := 0; i < arr.l; {
+		data, n := arr.chunkData(i)
+		for j := 0; j < len(data); j += 8 {
+			size += decimalLen(binary.LittleEndian.Uint64(data[j:]))
+		}
+		i += n
+	}
+	buf := make([]byte, 0, size)
+	buf = append(buf, '[', '"')
+	for i := 0; i < arr.l; {
+		data, n := arr.chunkData(i)
+		for j := 0; j < len(data); j += 8 {
+			if i > 0 || j > 0 {
+				buf = append(buf, '"', ',', '"')
+			}
+			buf = strconv.AppendUint(buf, binary.LittleEndian.Uint64(data[j:]), 10)
+		}
+		i += n
+	}
+	buf = append(buf, '"', ']')
+	return buf, nil
 }
 
 func (arr *byteBasedUint64Slice) UnmarshalJSON(buf []byte) error {
@@ -135,6 +179,36 @@ func (arr *byteBasedUint64Slice) Set(index int, v uint64) {
 		return
 	}
 	binary.LittleEndian.PutUint64(arr.list.write(index >> 2)[index&3*8:], v)
+}
+
+// SetAscending writes values[k] at indices[k] for strictly ascending indices.
+// Each touched chunk is copied at most once, and only if one of its values changes.
+func (arr *byteBasedUint64Slice) SetAscending(indices, values []uint64) {
+	ci, leaf := -1, -1
+	var ch *cowChunk
+	var private bool
+	for k, idx := range indices {
+		i := int(idx)
+		if uint(i) >= uint(arr.l) {
+			panic("index out of range")
+		}
+		c, off := arr.list.locate(i >> 2)
+		if c != ci {
+			ci, leaf, ch, private = c, -1, arr.list.chunks[c].Load(), false
+		}
+		pos := off*32 + i&3*8
+		if binary.LittleEndian.Uint64(ch.data[pos:]) == values[k] {
+			continue
+		}
+		if !private {
+			ch, private = arr.list.privateChunk(c), true
+		}
+		binary.LittleEndian.PutUint64(ch.data[pos:], values[k])
+		if off != leaf {
+			arr.list.markDirty(ch, off)
+			leaf = off
+		}
+	}
 }
 
 func (arr *byteBasedUint64Slice) Length() int {

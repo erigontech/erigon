@@ -17,12 +17,13 @@
 package pool
 
 import (
+	"golang.org/x/crypto/blake2b"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto/blake2b"
 )
 
 // Pool capacities are gossip retention windows bounded by finalized-state pruning and eviction.

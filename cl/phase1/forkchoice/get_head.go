@@ -57,9 +57,7 @@ func (f *ForkChoiceStore) lockStoreForHead(try bool) (uint64, bool) {
 			f.mu.Unlock()
 			return 0, false
 		}
-		// The slot is read after the drop, so it covers every dropped slot start.
-		f.deferredSlotStarts.drop()
-		f.runSlotStartsThroughLocked(f.Slot())
+		f.runSlotStartsToStoreSlotLocked()
 	}
 	return f.slotStartsRunThrough, true
 }
@@ -106,12 +104,12 @@ func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, jus
 		}
 		startIdx, step := voteSampleBounds(count, f.probabilisticHeadGetter, gen)
 		for validatorIndex := startIdx; validatorIndex < count; validatorIndex += step {
-			message, _ := f.latestMessages.get(validatorIndex)
+			message, hasLatestMessage := f.latestMessages.get(validatorIndex)
 			v := auxilliaryState.ValidatorSet().Get(validatorIndex)
 			if !v.Active(justifiedCheckpoint.Epoch) || v.Slashed() {
 				continue
 			}
-			if _, hasLatestMessage := f.getLatestMessage(uint64(validatorIndex)); !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
+			if !hasLatestMessage || f.isUnequivocating(uint64(validatorIndex)) {
 				continue
 			}
 			votes[message.Root] += v.EffectiveBalance()

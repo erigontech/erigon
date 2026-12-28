@@ -97,7 +97,7 @@ func (d *peerdas) initBlobBuilds() {
 }
 
 func (d *peerdas) BlobsFromColumns(ctx context.Context, slot uint64, blockRoot common.Hash, indices []uint64, withSidecars bool) ([]*cltypes.Blob, []*cltypes.BlobSidecar, error) {
-	if !d.keepsAllColumns(slot) || slot < d.state.GetEarliestAvailableSlot() {
+	if !d.keepsAllColumns(slot) || slot < d.state.GetLocalReadFloor() {
 		return nil, nil, ErrColumnsNotKept
 	}
 	isGloas := d.beaconConfig.GetCurrentStateVersion(slot/d.beaconConfig.SlotsPerEpoch) >= clparams.GloasVersion

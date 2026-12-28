@@ -121,78 +121,46 @@ func (s *Antiquary) readHistoricalProcessingProgress(ctx context.Context) (progr
 	return
 }
 
-func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
-	if stateSn == nil || validatorsTable.Slot() != 0 {
-		return false, nil
+const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
+
+// seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
+// unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
+// fork slot: the row at the missed fork slot was written from this same state. The slot of the last row at or before
+// the scanned slot, in the table or the snapshots, becomes the previous-row slot of the first new row.
+func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollector) error {
+	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
+	if !s.currentState.Version().IsHezeLineage() && scanned/s.cfg.SlotsPerEpoch < s.cfg.HezeForkEpoch {
+		return nil
 	}
-	if err := stateSn.OpenFolder(); err != nil {
-		return false, err
+	view := s.stateSn.View()
+	defer view.Close()
+	lastRowSlot, err := lastPQRegistrationsRowSlot(state_accessors.GetValFnTxAndSnapshot(tx, view), scanned)
+	if err != nil {
+		return err
 	}
-	throughSlot := stateSn.BlocksAvailable()
-	if throughSlot == 0 {
-		return false, nil
-	}
-	stateSnRoTx := stateSn.View()
-	defer stateSnRoTx.Close()
-	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", throughSlot)
-	logTicker := time.NewTicker(10 * time.Second)
-	defer logTicker.Stop()
-	start := time.Now()
-	for slot := uint64(0); slot <= throughSlot; slot++ {
-		select {
-		case <-logTicker.C:
-			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, throughSlot))
-		default:
-		}
-		seg, ok := stateSnRoTx.VisibleSegment(slot, kv.StateEvents)
-		if !ok {
-			return false, fmt.Errorf("segment not found for slot %d", slot)
-		}
-		buf, err := seg.Get(slot)
-		if err != nil {
-			return false, err
-		}
-		if len(buf) == 0 {
-			continue
-		}
-		event := state_accessors.NewStateEventsFromBytes(buf)
-		if err := state_accessors.ReplayEvents(
-			func(validatorIndex uint64, validator solid.ValidatorView) error {
-				return validatorsTable.AddValidator(validator, validatorIndex, slot)
-			},
-			func(validatorIndex uint64, exitEpoch uint64) error {
-				return validatorsTable.AddExitEpoch(validatorIndex, slot, exitEpoch)
-			},
-			func(validatorIndex uint64, withdrawableEpoch uint64) error {
-				return validatorsTable.AddWithdrawableEpoch(validatorIndex, slot, withdrawableEpoch)
-			},
-			func(validatorIndex uint64, withdrawalCredentials common.Hash) error {
-				return validatorsTable.AddWithdrawalCredentials(validatorIndex, slot, withdrawalCredentials)
-			},
-			func(validatorIndex uint64, activationEpoch uint64) error {
-				return validatorsTable.AddActivationEpoch(validatorIndex, slot, activationEpoch)
-			},
-			func(validatorIndex uint64, activationEligibilityEpoch uint64) error {
-				return validatorsTable.AddActivationEligibility(validatorIndex, slot, activationEligibilityEpoch)
-			},
-			func(validatorIndex uint64, slashed bool) error {
-				return validatorsTable.AddSlashed(validatorIndex, slot, slashed)
-			},
-			event,
-		); err != nil {
-			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
-		}
-	}
-	validatorsTable.SetSlot(throughSlot)
-	logger.Info("[Antiquary] Filled static validators table", "slots", throughSlot, "elapsed", time.Since(start))
-	return true, nil
+	return collector.seedPQRegistrationsFromState(s.currentState, lastRowSlot)
 }
 
-const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
+// lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
+// slot has a row, so the search stops at the dump slot.
+func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
+	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
+		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
+		if err != nil {
+			return 0, err
+		}
+		if len(row) != 0 {
+			return slot, nil
+		}
+		if slot == dumpSlot {
+			return base_encoding.PQRegistrationsNoPreviousRow, nil
+		}
+	}
+}
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
-	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
+	refilledStaticValidators, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, s.logger, s.stateSn, s.validatorsTable)
 	if err != nil {
 		return err
 	}
@@ -220,6 +188,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
 		return err
 	}
+	if err := s.seedPQRegistrations(tx, stateAntiquaryCollector); err != nil {
+		return err
+	}
 	if freshState {
 		// A reconstruction resumed with backoff can re-flush rows the prune
 		// marker already passed; floor the markers so those rows stay prunable.
@@ -229,8 +200,13 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 	if s.currentState.Slot() == s.genesisState.Slot() {
 		// Collect genesis state if we are at genesis
+		seededRowSlot := stateAntiquaryCollector.lastPQRowSlot
+		stateAntiquaryCollector.lastPQRowSlot = base_encoding.PQRegistrationsNoPreviousRow
 		if err := stateAntiquaryCollector.addGenesisState(s.currentState); err != nil {
 			return err
+		}
+		if seededRowSlot != base_encoding.PQRegistrationsNoPreviousRow {
+			stateAntiquaryCollector.lastPQRowSlot = seededRowSlot
 		}
 		// Mark all validators as touched because we just initizialized the whole state.
 		var addErr error
@@ -410,8 +386,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
+			last, lastRoots, lastRowSlot := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot = last, lastRoots, lastRowSlot
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())
@@ -456,6 +434,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 					if err := stateAntiquaryCollector.collectPayloadExpectedWithdrawalsDump(slot, s.currentState.GetPayloadExpectedWithdrawals()); err != nil {
 						return err
 					}
+				}
+			}
+			if snapshotsync.PQRegistrationsRowRequired(s.cfg, slot) {
+				if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, true); err != nil {
+					return err
 				}
 			}
 			if slot%s.cfg.SlotsPerEpoch == 0 {
@@ -576,6 +559,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 			if err := stateAntiquaryCollector.collectLatestExecutionPayloadBid(slot, s.currentState.GetLatestExecutionPayloadBid()); err != nil {
+				return err
+			}
+		}
+		if s.currentState.Version().IsHezeLineage() {
+			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
 				return err
 			}
 		}
@@ -863,6 +851,7 @@ func shouldBackoffHistoricalStateRead(err error) bool {
 	return errors.Is(err, state_accessors.ErrValidatorTableTruncated) ||
 		errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
+		errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
 }

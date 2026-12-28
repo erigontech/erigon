@@ -2872,15 +2872,6 @@ func (hph *HexPatriciaHashed) HasPendingDeferredUpdates() bool {
 	return len(hph.branchEncoder.deferred) > 0
 }
 
-// ApplyAndClearInlineDeferredUpdates applies deferred updates inline via ctx.PutBranch and clears them.
-func (hph *HexPatriciaHashed) ApplyAndClearInlineDeferredUpdates() error {
-	if err := hph.branchEncoder.ApplyDeferredUpdates(runtime.NumCPU(), hph.ctx.PutBranch); err != nil {
-		return fmt.Errorf("apply deferred updates: %w", err)
-	}
-	hph.branchEncoder.ClearDeferred()
-	return nil
-}
-
 // SetLeaveDeferredForCaller controls whether Process() leaves deferred updates on the
 // branchEncoder for the caller to handle (true) or applies them inline (false, default).
 func (hph *HexPatriciaHashed) SetLeaveDeferredForCaller(leave bool) {

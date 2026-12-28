@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	state_mock "github.com/erigontech/erigon/cl/abstract/mock_services"
@@ -29,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 )
 
 const packingCommitteeSize = 8
@@ -43,17 +45,29 @@ type packingFixture struct {
 	msg     []byte
 	handler *ApiHandler
 	state   *state_mock.MockBeaconState
+	version clparams.StateVersion
 	// The state is in epoch 1; votes of each target epoch need the matching justified checkpoint.
 	currentJustified, previousJustified solid.Checkpoint
 }
 
 func newPackingFixture(t *testing.T) *packingFixture {
+	return newPackingFixtureAt(t, clparams.ElectraVersion)
+}
+
+func newDenebPackingFixture(t *testing.T) *packingFixture {
+	return newPackingFixtureAt(t, clparams.DenebVersion)
+}
+
+func newPackingFixtureAt(t *testing.T, version clparams.StateVersion) *packingFixture {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	if version < clparams.ElectraVersion {
+		cfg.ElectraForkEpoch = 100
+	}
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / cfg.SlotsPerEpoch }).AnyTimes()
-	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(version).AnyTimes()
 
 	currentJustified := solid.Checkpoint{Epoch: 0, Root: [32]byte{1}}
 	previousJustified := solid.Checkpoint{Epoch: 0, Root: [32]byte{8}}
@@ -70,6 +84,7 @@ func newPackingFixture(t *testing.T) *packingFixture {
 		data:              data,
 		msg:               []byte("attestation data signing root"),
 		state:             state_mock.NewMockBeaconState(ctrl),
+		version:           version,
 		currentJustified:  currentJustified,
 		previousJustified: previousJustified,
 	}
@@ -82,7 +97,7 @@ func newPackingFixture(t *testing.T) *packingFixture {
 	}
 	f.state.EXPECT().Slot().Return(data.Slot + 1).AnyTimes()
 	f.state.EXPECT().BeaconConfig().Return(&cfg).AnyTimes()
-	f.state.EXPECT().Version().Return(clparams.ElectraVersion).AnyTimes()
+	f.state.EXPECT().Version().Return(version).AnyTimes()
 	f.state.EXPECT().CommitteeCount(gomock.Any()).Return(uint64(2)).AnyTimes()
 	f.state.EXPECT().CurrentJustifiedCheckpoint().Return(currentJustified).AnyTimes()
 	f.state.EXPECT().PreviousJustifiedCheckpoint().Return(previousJustified).AnyTimes()
@@ -105,6 +120,15 @@ func (f *packingFixture) attestation(data *solid.AttestationData, committee int,
 	raw[packingCommitteeSize/8] |= 1 << (packingCommitteeSize % 8)
 	sig, err := bls.AggregateSignatures(sigs)
 	require.NoError(f.t, err)
+	if f.version < clparams.ElectraVersion {
+		att := &solid.Attestation{
+			AggregationBits: solid.BitlistFromBytes(raw, int(f.cfg.MaxValidatorsPerCommittee)),
+			Data:            data,
+			Signature:       [96]byte(sig),
+		}
+		att.SetVersion(f.version)
+		return att
+	}
 	committeeBits := solid.NewBitVector(int(f.cfg.MaxCommitteesPerSlot))
 	require.NoError(f.t, committeeBits.SetBitAt(committee, true))
 	att := &solid.Attestation{
@@ -222,8 +246,7 @@ func TestPackingUsesJustifiedCheckpointOfTargetEpoch(t *testing.T) {
 }
 
 func TestDenebPackingDropsCandidatesWithForeignSource(t *testing.T) {
-	f := newPackingFixture(t)
-	f.cfg.ElectraForkEpoch = 100
+	f := newDenebPackingFixture(t)
 	foreign := *f.data
 	foreign.Source = solid.Checkpoint{Epoch: 0, Root: [32]byte{9}}
 	f.gossipData(&foreign, 0, 4)
@@ -249,4 +272,97 @@ func TestPackedGossipSupersetCoversLocalAggregate(t *testing.T) {
 	f.gossip(0, 1, 2, 3)
 	f.singles(0, 1, 2)
 	require.Equal(t, []map[int][]int{{0: {1, 2, 3}}}, f.packed())
+}
+
+// forged covers the members of committee but carries the negation of the signature of cancelled,
+// so the two aggregate to the point at infinity.
+func (f *packingFixture) forged(cancelled *solid.Attestation, committee int, members ...int) *solid.Attestation {
+	att := f.attestation(f.data, committee, members...)
+	affine := new(blst.P2Affine).Uncompress(cancelled.Signature[:])
+	require.NotNil(f.t, affine)
+	att.Signature = [96]byte(new(blst.P2).Sub(affine).ToAffine().Compress())
+	return att
+}
+
+func (f *packingFixture) gossipAttestation(att *solid.Attestation) {
+	f.handler.operationsPool.AttestationsPool.Insert(att.Signature, att)
+}
+
+func TestPackingSkipsCancellingCommitteesAndKeepsOtherAttestations(t *testing.T) {
+	f := newPackingFixture(t)
+	honest := f.attestation(f.data, 0, 0, 1, 2)
+	f.gossipAttestation(honest)
+	f.gossip(0, 2, 3)
+	f.gossipAttestation(f.forged(honest, 1, 0, 1, 2))
+	f.gossip(1, 2, 3)
+
+	require.Equal(t, []map[int][]int{{0: {2, 3}, 1: {2, 3}}}, f.packed())
+}
+
+func TestElectraPackingDoesNotMergeCancellingAttestationsWithinCommittee(t *testing.T) {
+	f := newPackingFixture(t)
+	honest := f.attestation(f.data, 0, 0)
+	f.gossipAttestation(honest)
+	f.gossipAttestation(f.forged(honest, 0, 1))
+
+	merged, err := f.handler.electraMergedAttestationCandidates(f.state)
+	require.NoError(t, err)
+	dataRoot, err := f.data.HashSSZ()
+	require.NoError(t, err)
+	require.Len(t, merged[dataRoot], 2)
+	for _, att := range merged[dataRoot] {
+		require.NotEqual(t, common.Bytes96(bls.InfiniteSignature), att.Signature)
+	}
+}
+
+func TestDenebPackingDoesNotMergeCancellingAttestations(t *testing.T) {
+	f := newDenebPackingFixture(t)
+	honest := f.attestation(f.data, 0, 0)
+	f.gossipAttestation(honest)
+	f.gossipAttestation(f.forged(honest, 0, 1))
+
+	merged, err := f.handler.denebMergedAttestationCandidates(f.state)
+	require.NoError(t, err)
+	dataRoot, err := f.data.HashSSZ()
+	require.NoError(t, err)
+	require.Len(t, merged[dataRoot], 2)
+	for _, att := range merged[dataRoot] {
+		require.NotEqual(t, common.Bytes96(bls.InfiniteSignature), att.Signature)
+	}
+}
+
+func TestDenebPackingDoesNotMutatePoolEntries(t *testing.T) {
+	f := newDenebPackingFixture(t)
+	honest := f.attestation(f.data, 0, 0)
+	cancelling := f.forged(honest, 0, 1)
+	f.gossipAttestation(honest)
+	f.gossipAttestation(cancelling)
+	f.gossip(0, 2)
+	original := map[*solid.Attestation]*solid.Attestation{}
+	for _, att := range f.handler.operationsPool.AttestationsPool.Raw() {
+		original[att] = att.Copy()
+	}
+	require.Len(t, original, 3)
+
+	merged, err := f.handler.denebMergedAttestationCandidates(f.state)
+	require.NoError(t, err)
+
+	dataRoot, err := f.data.HashSSZ()
+	require.NoError(t, err)
+	var covered [][]int
+	for _, att := range merged[dataRoot] {
+		var members []int
+		for m := range packingCommitteeSize {
+			if att.AggregationBits.GetBitAt(m) {
+				members = append(members, m)
+			}
+		}
+		covered = append(covered, members)
+		require.NotEqual(t, common.Bytes96(bls.InfiniteSignature), att.Signature)
+	}
+	require.ElementsMatch(t, [][]int{{0, 2}, {1, 2}}, covered)
+	for att, want := range original {
+		require.Equal(t, want.Signature, att.Signature)
+		require.Equal(t, want.AggregationBits.Bytes(), att.AggregationBits.Bytes())
+	}
 }

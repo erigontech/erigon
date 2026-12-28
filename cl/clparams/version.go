@@ -30,7 +30,14 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
+	PQVersion        StateVersion = 9
+
+	HighestStateVersion = HezeVersion
 )
+
+func (v StateVersion) IsHezeLineage() bool {
+	return v == HezeVersion || v == PQVersion
+}
 
 func (v StateVersion) String() string {
 	switch v {
@@ -52,6 +59,8 @@ func (v StateVersion) String() string {
 		return "gloas"
 	case HezeVersion:
 		return "heze"
+	case PQVersion:
+		return "pq"
 	default:
 		panic("unsupported fork version")
 	}

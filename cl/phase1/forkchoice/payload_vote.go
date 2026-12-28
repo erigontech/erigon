@@ -473,6 +473,11 @@ func (f *ForkChoiceStore) isPayloadLocallyAvailable(root common.Hash) bool {
 	return f.HasEnvelope(root) && !f.forkGraph.IsBlockInvalid(root) && !f.forkGraph.IsPayloadUnavailable(root)
 }
 
+var (
+	ErrParentPayloadInvalid   = errors.New("parent execution payload is invalid")
+	ErrParentEnvelopeRejected = errors.New("parent execution payload envelope is rejected")
+)
+
 func (f *ForkChoiceStore) validateParentPayloadPath(block *cltypes.BeaconBlock, requireEngineAcceptance bool) error {
 	currentBid := block.Body.GetSignedExecutionPayloadBid()
 	if currentBid == nil || currentBid.Message == nil {
@@ -481,16 +486,16 @@ func (f *ForkChoiceStore) validateParentPayloadPath(block *cltypes.BeaconBlock, 
 
 	parentBlockHash := currentBid.Message.ParentBlockHash
 	if f.executionHashMarkedInvalid(parentBlockHash) {
-		return errors.New("parent execution payload is invalid")
+		return ErrParentPayloadInvalid
 	}
 
 	parentBid := f.executionPayloadBid(block.ParentRoot)
 	if parentPayloadStatusFromBid(parentBid, block) == cltypes.PayloadStatusFull {
 		if f.IsBlockInvalid(block.ParentRoot) {
-			return errors.New("parent execution payload is invalid")
+			return ErrParentPayloadInvalid
 		}
 		if f.IsEnvelopeRejected(block.ParentRoot) {
-			return errors.New("parent execution payload envelope is rejected")
+			return ErrParentEnvelopeRejected
 		}
 		// Missing local data is retryable because sync may persist the envelope later.
 		if !f.isPayloadLocallyAvailable(block.ParentRoot) || requireEngineAcceptance && !f.isPayloadAvailable(block.ParentRoot) {
