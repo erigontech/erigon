@@ -124,9 +124,6 @@ func readCaplinRetention(tx kv.Tx, key []byte) (*clparams.CaplinRetention, error
 	if err != nil || value == nil {
 		return nil, err
 	}
-	if bytes.Equal(key, caplinRetentionPendingKey) && bytes.Equal(value, []byte{1}) {
-		return &clparams.CaplinRetention{}, nil
-	}
 	var retention *clparams.CaplinRetention
 	if err := json.Unmarshal(value, &retention, json.RejectUnknownMembers(true)); err != nil {
 		return nil, err

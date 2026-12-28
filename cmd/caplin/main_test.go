@@ -44,8 +44,7 @@ import (
 func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 	dirs := datadir.Open(t.TempDir())
 	cfg := clparams.CaplinConfig{
-		RetentionSet: true,
-		Retention:    clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}},
+		Retention: clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}},
 	}
 	require.NoError(t, caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, nil, log.New()))
 	require.True(t, cfg.RetentionStored)

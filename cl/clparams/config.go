@@ -49,7 +49,6 @@ type CaplinConfig struct {
 	AcceptAttesterSlashings bool
 	// Archive related config
 	Retention                 CaplinRetention
-	RetentionSet              bool            `json:"-" toml:"-" yaml:"-"`
 	PruneFlagsSet             bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionPending          bool            `json:"-" toml:"-" yaml:"-"`

@@ -148,6 +148,11 @@ func TestCaplinRetention(t *testing.T) {
 		_, err := ReadCaplinRetention(tx)
 		require.Error(t, err, invalid)
 	}
+
+	require.NoError(t, tx.Put(kv.DatabaseInfo, caplinRetentionPendingKey, []byte{1}))
+	got, err = ReadCaplinRetentionPending(tx)
+	require.Error(t, err, "pending retention: %+v", got)
+	require.Nil(t, got)
 }
 
 func TestCustodyRaiseSlotNeverDecreases(t *testing.T) {

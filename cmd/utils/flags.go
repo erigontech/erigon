@@ -1963,7 +1963,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		} else {
 			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
-		cfg.CaplinConfig.RetentionSet = pruneSet || cfg.CaplinConfig.Retention != (clparams.CaplinRetention{})
 		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
 		if cfg.CaplinConfig.Retention.Sidecars.Slot > maxStart {
 			option := CaplinArchiveBlobsFromSlotFlag.Name
