@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -796,27 +797,29 @@ func TestDynamicBuilderDialAllFailAndCancellation(t *testing.T) {
 }
 
 func TestDynamicBuilderDialBlackholeDoesNotConsumeFallbackDeadline(t *testing.T) {
-	addresses := []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("93.184.216.35")}}
-	client := NewDynamicBuilderClient(mockBeaconConfig, BuilderTargetPolicy{})
-	client.lookupIP = func(context.Context, string) ([]net.IPAddr, error) { return addresses, nil }
-	client.transport = newPinnedBuilderTransport(func(ctx context.Context, _, address string) (net.Conn, error) {
-		if address == "93.184.216.34:18550" {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		clientConn, serverConn := net.Pipe()
-		go func() {
-			defer serverConn.Close()
-			request, err := http.ReadRequest(bufio.NewReader(serverConn))
-			if err == nil {
-				request.Body.Close()
-				_, _ = serverConn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	synctest.Test(t, func(t *testing.T) {
+		addresses := []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("93.184.216.35")}}
+		client := NewDynamicBuilderClient(mockBeaconConfig, BuilderTargetPolicy{})
+		client.lookupIP = func(context.Context, string) ([]net.IPAddr, error) { return addresses, nil }
+		client.transport = newPinnedBuilderTransport(func(ctx context.Context, _, address string) (net.Conn, error) {
+			if address == "93.184.216.34:18550" {
+				<-ctx.Done()
+				return nil, ctx.Err()
 			}
-		}()
-		return clientConn, nil
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				request, err := http.ReadRequest(bufio.NewReader(serverConn))
+				if err == nil {
+					request.Body.Close()
+					_, _ = serverConn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+				}
+			}()
+			return clientConn, nil
+		})
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+		require.NoError(t, client.SubmitSignedBeaconBlock(t.Context(), "http://builder.example:18550", block))
 	})
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-	require.NoError(t, client.SubmitSignedBeaconBlock(t.Context(), "http://builder.example:18550", block))
 }
 
 func TestPrivateBuilderTargetsRequireExplicitPolicy(t *testing.T) {

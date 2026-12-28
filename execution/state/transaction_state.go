@@ -83,6 +83,14 @@ func (r *revisions) returnSnapshot(id int) {
 	}
 }
 
+// openJournalIndex is the journal index of the newest open snapshot, 0 for none.
+func (r *revisions) openJournalIndex() int {
+	if n := len(r.valid); n > 0 {
+		return r.valid[n-1].journalIndex
+	}
+	return 0
+}
+
 func (r *revisions) reset() {
 	if cap(r.valid) > maxRetainedRevisionsCap {
 		r.valid = r.buf[:0]
@@ -2006,7 +2014,7 @@ func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 // adds the change to the journal so that it can be rolled back
 // to its previous value if there is a revert.
 func (ts *TransactionState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
-	ts.transientStorage.Set(ts.journal, addr, key, value)
+	ts.transientStorage.Set(ts.journal, ts.revisions.openJournalIndex(), addr, key, value)
 }
 
 // HasTransientSlots reports whether addr has any allocated transient slots.
@@ -2177,6 +2185,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		b, _, err := ts.getBalance(addr)
 		if err != nil {
 			return err
+		}
+		// Carry a credit above a pinned wipe without replacing the read that must invalidate.
+		if b.IsZero() && !preTxBalance.IsZero() && !ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+			if prior, ok := ts.reads.GetBalance(addr); ok && prior.wiped && balVersion.TxIndex > prior.Version.TxIndex {
+				b = preTxBalance
+			}
 		}
 		if carryBalanceValid || !b.IsZero() {
 			carryBalance = b

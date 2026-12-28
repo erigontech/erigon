@@ -269,20 +269,22 @@ func testColumnRepairModes(t *testing.T, repair func(*testing.T, func(*recoveryR
 	t.Helper()
 	for _, mode := range []string{"lazy", "eager"} {
 		t.Run(mode, func(t *testing.T) {
-			g := repair(t, func(r *recoveryRun) {
-				if mode == "eager" {
-					r.d.caplinConfig.ColumnKeepSlots = 1
+			synctest.Test(t, func(t *testing.T) {
+				g := repair(t, func(r *recoveryRun) {
+					if mode == "eager" {
+						r.d.caplinConfig.ColumnKeepSlots = 1
+					}
+				})
+				require.Equal(t, mode == "lazy", g.d.lazyBlobSidecars(recoveryTestSlot))
+				requireBlobRecoveryReleased(t, g.d, g.root)
+				g.requireAllColumnsStored(t)
+				g.requireBlobsRebuilt(t)
+				if mode == "lazy" {
+					g.requireNoBlobSidecars(t)
+				} else {
+					g.requireStoredBlobs(t)
 				}
 			})
-			require.Equal(t, mode == "lazy", g.d.lazyBlobSidecars(recoveryTestSlot))
-			requireBlobRecoveryReleased(t, g.d, g.root)
-			g.requireAllColumnsStored(t)
-			g.requireBlobsRebuilt(t)
-			if mode == "lazy" {
-				g.requireNoBlobSidecars(t)
-			} else {
-				g.requireStoredBlobs(t)
-			}
 		})
 	}
 }

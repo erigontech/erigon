@@ -555,6 +555,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
 			f.optimisticStore.ValidateChain(blockRoot)
+			f.validateAncestorsLocked(blockRoot)
 		case execution_client.PayloadStatusNone:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
 		}
@@ -617,6 +618,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	f.mu.Unlock()
 	if updateValidatorsCustody {
 		f.peerDas.UpdateValidatorsCustody(custodyRequirement)
+	}
+	if isGloas && f.peerDas != nil && !f.syncedDataManager.Syncing() {
+		f.peerDas.SyncColumnDataBeforeEnvelope(block, blockRoot)
 	}
 
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope

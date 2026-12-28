@@ -19,12 +19,16 @@ package txpool
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -40,29 +44,63 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
-// framePoolVariant returns one transaction with a proof for a contract
-// verifier. Variants differ only in the proof bytes, so they share the
-// transaction hash and the simulation decides which of them are valid.
+// framePoolVariant returns one transaction with a proof for the secp256k1
+// protocol verifier. Variants differ only in the proof bytes, so they share the
+// transaction hash: both proofs are valid signatures of one message.
 func framePoolVariant(t *testing.T, sender common.Address, proof byte) *TxnSlot {
 	t.Helper()
 	tx := framePoolTransaction(sender, 0, 1, 2)
-	key, msg := common.Hash{1}, common.Hash{}
-	claim := types.NewFrameClaim(common.Address{19: 0x99}, key[:], msg[:])
-	tx.Frames = append([]types.Frame{claim.ProofFrame(bytes.Repeat([]byte{proof}, 64), 50_000)}, tx.Frames...)
+	signer := crypto.PubkeyToAddress(frameVariantKey.PublicKey)
+	key, msg := common.BytesToHash(signer[:]), common.Hash{1}
+	sig, err := crypto.Sign(msg[:], frameVariantKey)
+	require.NoError(t, err)
+	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
+	if proof == otherValidFrameProof {
+		witness = otherFrameVariantWitness(t, msg, witness)
+	}
+	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, key[:], msg[:])
+	tx.Frames = append([]types.Frame{claim.ProofFrame(witness, 7000)}, tx.Frames...)
 	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 	require.NoError(t, tx.Validate())
 
 	var encoded bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&encoded))
 	slot := &TxnSlot{}
-	_, err := NewTxnParseContext(tx.ChainID).ParseTransaction(encoded.Bytes(), 0, slot, make([]byte, 20), false, true, nil)
+	_, err = NewTxnParseContext(tx.ChainID).ParseTransaction(encoded.Bytes(), 0, slot, make([]byte, 20), false, true, nil)
 	require.NoError(t, err)
 	return slot
 }
 
-const validFrameProof, otherValidFrameProof, garbageFrameProof = 0xaa, 0xab, 0xff
+// otherFrameVariantWitness signs msg with a random nonce, so the result is a
+// second valid low-s signature of the same message.
+func otherFrameVariantWitness(t *testing.T, msg common.Hash, first []byte) []byte {
+	t.Helper()
+	order := uint256.MustFromBig(frameVariantKey.Params().N)
+	halfOrder := new(uint256.Int).Rsh(order, 1)
+	for {
+		bigR, bigS, err := ecdsa.Sign(rand.Reader, frameVariantKey, msg[:])
+		require.NoError(t, err)
+		r, s := uint256.MustFromBig(bigR), uint256.MustFromBig(bigS)
+		if s.Gt(halfOrder) {
+			s.Sub(order, s)
+		}
+		witness := make([]byte, 65)
+		r.WriteToSlice(witness[1:33])
+		s.WriteToSlice(witness[33:])
+		for witness[0] = 0; witness[0] < 2; witness[0]++ {
+			pub, err := crypto.Ecrecover(msg[:], append(slices.Clone(witness[1:]), witness[0]))
+			if err == nil && bytes.Equal(pub, crypto.MarshalPubkeyStd(&frameVariantKey.PublicKey)) && !bytes.Equal(witness, first) {
+				return witness
+			}
+		}
+	}
+}
 
-// The backend accepts every variant except the one with garbageFrameProof.
+var frameVariantKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+
+const validFrameProof, otherValidFrameProof = 0xaa, 0xab
+
+// The backend accepts every variant.
 func framePoolVariantEnv(t *testing.T) (context.Context, *TxPool, common.Address, *int) {
 	t.Helper()
 	ctx, pool, sender := framePoolEnv(t)
@@ -70,13 +108,8 @@ func framePoolVariantEnv(t *testing.T) (context.Context, *TxPool, common.Address
 	simulations := new(int)
 	pool.ethBackend = &frameValidationFuncBackend{validate: func(_ context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
 		*simulations++
-		tx, err := types.DecodeTransaction(req.Transaction)
-		if err != nil {
-			return nil, err
-		}
-		proofFrame := tx.(*types.FrameTransaction).Frames[0]
 		return &remoteproto.FrameValidationReply{
-			Valid:        proofFrame.Data[len(proofFrame.Data)-1] != garbageFrameProof,
+			Valid:        true,
 			Payer:        gointerfaces.ConvertAddressToH160(sender),
 			PayerBalance: gointerfaces.ConvertUint256IntToH256(frameMaxFee(framePoolVariant(t, sender, validFrameProof))),
 		}, nil
@@ -115,21 +148,29 @@ func idHashKnown(t *testing.T, ctx context.Context, pool *TxPool, slot *TxnSlot)
 
 func TestFramePoolIDIsThePayloadHash(t *testing.T) {
 	sender := common.Address{1}
-	valid, garbage := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, garbageFrameProof)
-	require.Equal(t, valid.Txn.Hash(), garbage.Txn.Hash(), "variants share the transaction hash")
-	for _, slot := range []*TxnSlot{valid, garbage} {
+	valid, other := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, otherValidFrameProof)
+	require.Equal(t, valid.Txn.Hash(), other.Txn.Hash(), "variants share the transaction hash")
+	for _, slot := range []*TxnSlot{valid, other} {
 		require.Equal(t, crypto.Keccak256Hash(slot.Rlp), common.Hash(slot.IDHash))
 	}
-	require.NotEqual(t, valid.IDHash, garbage.IDHash)
+	require.NotEqual(t, valid.IDHash, other.IDHash)
 }
 
 func TestFramePoolRejectedVariantDoesNotBlockAValidOne(t *testing.T) {
 	ctx, pool, sender, _ := framePoolVariantEnv(t)
-	valid, garbage := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, garbageFrameProof)
+	valid, rejected := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, otherValidFrameProof)
+	simulate := pool.ethBackend.(*frameValidationFuncBackend).validate
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		reply, err := simulate(ctx, req)
+		if err == nil && crypto.Keccak256Hash(req.Transaction) == common.Hash(rejected.IDHash) {
+			reply.Valid = false
+		}
+		return reply, err
+	}}
 
-	addRemoteFrame(t, ctx, pool, sender, garbage)
+	addRemoteFrame(t, ctx, pool, sender, rejected)
 	require.Empty(t, pool.byHash)
-	require.True(t, idHashKnown(t, ctx, pool, garbage), "the rejected payload is not fetched again")
+	require.True(t, idHashKnown(t, ctx, pool, rejected), "the rejected payload is not fetched again")
 	require.False(t, idHashKnown(t, ctx, pool, valid), "a peer's announcement of the valid payload is still fetched")
 
 	addRemoteFrame(t, ctx, pool, sender, valid)

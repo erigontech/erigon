@@ -44,6 +44,13 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+// IsPurePrecompile reports whether addr is an active precompile that reads no state.
+func (evm *EVM) IsPurePrecompile(addr accounts.Address) bool {
+	p, active := evm.precompile(addr)
+	_, stateful := p.(StatefulPrecompiledContract)
+	return active && !stateful
+}
+
 // IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
 func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
@@ -193,6 +200,9 @@ type EVM struct {
 
 	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
 	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
+	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
+	// the same code skips the shared cache. At most maxJumpDests entries, emptied when the block changes.
+	jumpDests map[accounts.CodeHash]bitvec
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
@@ -292,6 +302,9 @@ func (evm *EVM) ResetBetweenBlocks(blockCtx evmtypes.BlockContext, txCtx evmtype
 // ResetForSystemCall prepares the EVM for another system call while preserving
 // cancellation. System calls within a task share that task's cancellation state.
 func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
+	if blockCtx.BlockNumber != evm.Context.BlockNumber {
+		clear(evm.jumpDests)
+	}
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
@@ -715,8 +728,18 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// the touch never reaches state-clearing — diverging from
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
-	if err := evm.intraBlockState.TouchAccount(addr); err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	// The touch of an absent account that EIP-161 would remove again is a no-op,
+	// and an account with code is never empty.
+	touch := isPrecompile || code.Len() == 0
+	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
+		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
+	}
+	if touch {
+		if err := evm.intraBlockState.TouchAccount(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
 	}
 
 	switch {

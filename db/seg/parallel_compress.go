@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"slices"
 	"strconv"
@@ -982,6 +983,40 @@ func copyN(r io.Reader, w io.Writer, uncoveredCount int, buf []byte) error {
 
 var saisBufPool = sync.Pool{New: func() any { return new([]int32) }}
 
+func countRepeats(positions, scratch []int32, length int) int {
+	if len(positions) < (len(scratch)+31)/32 {
+		sorted := scratch[:len(positions)]
+		copy(sorted, positions)
+		slices.Sort(sorted)
+		repeats := 1
+		lastK := 0
+		for k := 1; k < len(sorted); k++ {
+			if sorted[k] >= sorted[lastK]+int32(length) {
+				repeats++
+				lastK = k
+			}
+		}
+		return repeats
+	}
+
+	words := scratch[:(len(scratch)+31)/32]
+	clear(words)
+	for _, p := range positions {
+		words[p>>5] |= 1 << (p & 31)
+	}
+	repeats, next := 0, 0
+	for i, w := range words {
+		for mask := uint32(w); mask != 0; mask &= mask - 1 {
+			pos := i*32 + bits.TrailingZeros32(mask)
+			if pos >= next {
+				repeats++
+				next = pos + length
+			}
+		}
+	}
+	return repeats
+}
+
 // extractPatternsInSuperstrings is the worker that processes one superstring and puts results
 // into the collector, using lock to mutual exclusion. At the end (when the input channel is closed),
 // it notifies the waitgroup before exiting, so that the caller known when all work is done
@@ -1118,17 +1153,7 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 					break
 				}
 
-				window := i - j + 2
-				copy(b, filtered[j:i+2])
-				slices.Sort(b[:window])
-				repeats := 1
-				lastK := 0
-				for k := 1; k < window; k++ {
-					if b[k] >= b[lastK]+int32(l) {
-						repeats++
-						lastK = k
-					}
-				}
+				repeats := countRepeats(filtered[j:i+2], b, l)
 
 				if (l < 8 || l > 64) && repeats < int(minPatternScore) {
 					prevSkipped = true

@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
@@ -45,7 +46,7 @@ import (
 type ForkChoiceStorageMock struct {
 	HeadLate                              bool
 	PreparationImports                    forkchoice.PayloadPreparationImports
-	ProposerLookaheadVal                  solid.Uint64VectorSSZ
+	ProposerLookaheadVal                  map[common.Hash]solid.Uint64VectorSSZ
 	AttestationDataFn                     func(common.Hash, uint64) (solid.AttestationData, bool)
 	Ancestors                             map[uint64]forkchoice.ForkChoiceNode
 	AncestorFn                            func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode
@@ -66,6 +67,7 @@ type ForkChoiceStorageMock struct {
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
+	IsBlobDataAvailableFn                 func(common.Hash) bool
 	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
@@ -92,6 +94,7 @@ type ForkChoiceStorageMock struct {
 	IsRootOptimisticVal bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
+	BlockRewardsVal                                    map[common.Hash]*eth2.BlockRewardsCollector
 	StateAtSlotVal                                     map[uint64]*state.CachingBeaconState
 	GetSyncCommitteesVal                               map[uint64][2]*solid.SyncCommittee
 	GetFinalityCheckpointsVal                          map[common.Hash][3]solid.Checkpoint
@@ -747,7 +750,8 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 }
 
 func (f *ForkChoiceStorageMock) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {
-	panic("implement me")
+	rewards, ok := f.BlockRewardsVal[root]
+	return rewards, ok
 }
 
 func (f *ForkChoiceStorageMock) TotalActiveBalance(root common.Hash) (uint64, bool) {
@@ -931,7 +935,10 @@ func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cl
 	return f.Envelopes[blockRoot], nil
 }
 
-func (f *ForkChoiceStorageMock) IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool {
+func (f *ForkChoiceStorageMock) IsBlobDataAvailable(blockRoot common.Hash) bool {
+	if f.IsBlobDataAvailableFn != nil {
+		return f.IsBlobDataAvailableFn(blockRoot)
+	}
 	return true
 }
 
@@ -985,7 +992,11 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 }
 
 func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.Balances(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
@@ -997,7 +1008,11 @@ func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
 func (f *ForkChoiceStorageMock) GetValidatorSet(
 	blockRoot common.Hash,
 ) (*solid.ValidatorSet, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.ValidatorSet(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(
@@ -1063,8 +1078,9 @@ func (f *ForkChoiceStorageMock) GetPendingPartialWithdrawals(blockRoot common.Ha
 	return v, ok
 }
 
-func (f *ForkChoiceStorageMock) GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool) {
-	return f.ProposerLookaheadVal, f.ProposerLookaheadVal != nil
+func (f *ForkChoiceStorageMock) GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool) {
+	v, ok := f.ProposerLookaheadVal[blockRoot]
+	return v, ok
 }
 
 // GetRecentExecutionPayloadStatus returns the validation status of a recently validated execution payload.

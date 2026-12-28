@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -70,15 +69,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
+	req, err := readOptionalValidatorIDs(w, r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
-	req := []string{}
-	if len(jsonBytes) > 0 {
-		if err := json.Unmarshal(jsonBytes, &req); err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
 	}
 
 	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)

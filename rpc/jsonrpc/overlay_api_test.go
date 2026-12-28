@@ -600,9 +600,10 @@ func TestCallConstructorReturnsOverlayError(t *testing.T) {
 		{name: "unlimited", gasCap: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: tc.gasCap}, NewOtterscanAPI(base, m.DB, 25))
+			db := &oneReadTxDB{TemporalRoDB: m.DB} // the request never waits for a read tx while it holds another
+			api := NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: tc.gasCap}, NewOtterscanAPI(base, db, 25))
 			code := hexutil.Bytes{byte(vm.INVALID)}
-			result, err := api.CallConstructor(m.Ctx, contractAddress, code)
+			result, err := api.CallConstructor(readTxLimitCtx(t, m.Ctx), contractAddress, code)
 			require.Nil(t, result)
 			var invalidOpcode *vm.ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalidOpcode)
