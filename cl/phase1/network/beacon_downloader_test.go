@@ -744,6 +744,7 @@ func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvances(t *testing.T)
 				downloader.onRequestComplete = func(response *peerAndBlocks, _ bool) {
 					if response != nil && response.fromHTTP {
 						accepted = true
+						downloader.httpPreferred.Store(true)
 						downloader.SetHighestProcessedSlot(20)
 					}
 				}
