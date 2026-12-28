@@ -897,6 +897,10 @@ func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallCo
 func (evm *EVM) endRoot(ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
 	f := evm.callStack.frames[len(evm.callStack.frames)-1]
 	ret, gasRemaining, gasUsed, err := evm.endFrame(&f, ctx, ret, err)
+	if len(evm.callStack.frames) == 1 {
+		// ret may live in txOutput, which a call from the exit trace must not reuse.
+		evm.txOutput = nil
+	}
 	evm.popFrame(ctx)
 	evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
 	return ret, gasRemaining, gasUsed, err

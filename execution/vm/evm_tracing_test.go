@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"math/big"
 	"slices"
 	"strconv"
@@ -1018,6 +1019,26 @@ func TestPanickingExitHookReportsExitsOfOpenCalls(t *testing.T) {
 	require.PanicsWithValue(t, 0, func() { _ = callHookTestEVM(evm) })
 	require.Equal(t, []int{1, 0}, exits)
 	require.Zero(t, evm.depth)
+}
+
+func TestRunFromRootGasHookKeepsTheRootResult(t *testing.T) {
+	to := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returnOnes := Contract{Code: []byte{byte(PUSH0), byte(NOT), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}
+	var evm *EVM
+	var inner []byte
+	hooks := &tracing.Hooks{OnGasChange: func(_, _ uint64, reason tracing.GasChangeReason) {
+		if reason == tracing.GasChangeCallLeftOverReturned && inner == nil {
+			var err error
+			inner, _, _, err = evm.Run(returnOnes, mdgas.MdGas{Execution: 10_000}, nil, false)
+			require.NoError(t, err)
+		}
+	}}
+	evm, ts := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: {byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}})
+	prepareTx(evm, ts, to)
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, to, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0xff}, 32), inner)
+	require.Equal(t, make([]byte, 32), ret)
 }
 
 func TestExitHookRunsAtTheCallerDepth(t *testing.T) {
