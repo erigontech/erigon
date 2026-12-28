@@ -224,7 +224,7 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 	if err != nil {
 		return err
 	}
-	if firstKey == nil || base_encoding.Decode64FromBytes4(firstKey) >= toSlot {
+	if base_encoding.Decode64FromBytes4(firstKey) >= toSlot {
 		return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, fromSlot+1000)
 	}
 	firstSlot := base_encoding.Decode64FromBytes4(firstKey)
