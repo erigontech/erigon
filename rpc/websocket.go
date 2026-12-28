@@ -86,12 +86,12 @@ func (s *Server) WebsocketHandler(allowedOrigins []string, jwtSecret []byte, com
 			return
 		}
 		codec := newWebsocketCodec(conn, hw.conn, &s.ingress, s.bodyLimit, r.Host, r.Header, r.RemoteAddr)
-		// Tag the connection context so BeginRo fails fast (ErrReadTxLimitExceeded)
-		// instead of blocking indefinitely when the DB semaphore is full.
+		// Tag the connection context so BeginRo of a local database fails fast
+		// (ErrReadTxLimitExceeded) instead of blocking indefinitely when the DB semaphore is full.
 		// r.Context() remains valid for the lifetime of the WebSocket session because
 		// the HTTP handler goroutine blocks inside ServeCodecWithContext until the
 		// connection closes.
-		ctx := kv.WithNonBlockingAcquire(r.Context())
+		ctx := kv.WithRequestAcquire(r.Context())
 		s.ServeCodecWithContext(ctx, codec)
 	})
 }

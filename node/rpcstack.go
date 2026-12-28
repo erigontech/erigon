@@ -118,7 +118,7 @@ func (h *rpcAdmissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx := r.Context()
 	if h.limit > 0 {
-		ctx = kv.WithNonBlockingAcquire(ctx)
+		ctx = kv.WithRequestAcquire(ctx)
 	}
 	h.next.ServeHTTP(w, r.WithContext(ctx))
 }
