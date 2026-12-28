@@ -543,18 +543,16 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 		if cold.any() {
 			var stripped bool
 			storageRead := prefetchBALState(ctx, db, bal, cold)
-			// The code batch starts after the account batch, so an op that needs only the account does not wait behind code pages.
-			if cold.code {
-				group.Go(func() error {
-					prefetchBALCode(ctx, db, bal)
-					return nil
-				})
-			}
 			if warm, stripped = perKeyWarmupBAL(bal, cold, storageRead); stripped {
 				warmTasks, warmWorkers = makeBALWarmupPlan(warm, workers)
 			}
 		}
-		return bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
+		err := bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
+		// The code batch starts after the per-key warmup, so an op that needs only the account or a slot does not wait behind code pages.
+		if err == nil && cold.code {
+			prefetchBALCode(ctx, db, bal)
+		}
+		return err
 	})
 	return group.Wait()
 }
