@@ -392,6 +392,8 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "held blocks with an unknown parent", blockSlots: slots, headChainSlots: []uint64{113, 115}, headBlockSlots: []uint64{113, 115}, start: 111, count: 5, wantUnavailable: true},
 		{name: "held blocks with an indexed parent that fork choice does not hold", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 110, start: 111, count: 5, want: []uint64{112, 113}},
 		{name: "held blocks with a parent below the last indexed block", blockSlots: slots, headChainSlots: []uint64{112, 113}, headBlockSlots: []uint64{112, 113}, headParentSlot: 103, start: 111, count: 5, wantUnavailable: true},
+		{name: "held blocks after genesis that are not indexed", headChainSlots: []uint64{0, 1, 2}, headBlockSlots: []uint64{1, 2}, start: 0, count: 3, want: []uint64{1, 2}},
+		{name: "empty slots after genesis that are not indexed", headChainSlots: []uint64{0, 5}, headBlockSlots: []uint64{5}, start: 0, count: 3, wantUnavailable: true},
 		{name: "more held blocks than the response limit", blockSlots: slots, headChainSlots: slotRange(110, 120), headBlockSlots: slotRange(111, 119), start: 111, count: 128, want: slotRange(111, MaxRequestsBlocks)},
 		{name: "indexed block without a body that fork choice holds", blockSlots: slots, headBlockSlots: []uint64{101}, missingBodies: []uint64{101}, start: 101, count: 1, want: []uint64{101}},
 		{name: "empty slot below a head that is not indexed yet", blockSlots: slots, headChainSlots: []uint64{100, 101, 103, 110, 111}, start: 102, count: 1},
