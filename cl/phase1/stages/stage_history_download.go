@@ -58,7 +58,7 @@ type StageHistoryReconstructionCfg struct {
 	blockReader              freezeblocks.BeaconSnapshotReader
 	blobStorage              blob_storage.BlobStorage
 	forkchoiceStore          forkchoice.ForkChoiceStorage
-	blobDownloader           *network.BlobHistoryDownloader
+	blobDownloader           blobHistoryDownloader
 }
 
 type historyDownloader interface {
@@ -73,6 +73,7 @@ type historyDownloader interface {
 	SetOnNewBlock(network.OnNewBlock)
 	SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error)
 	SetSlotToDownload(uint64)
+	SetStoredBlockFloor(uint64)
 	SetThrottle(time.Duration)
 	GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool
 }
@@ -195,6 +196,15 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	logger.Info("Starting downloading History", "from", currentSlot)
 	// Setup slot and block root
 	cfg.downloader.SetSlotToDownload(currentSlot)
+	sidecarFloor := currentSlot
+	if cfg.caplinConfig.Retention.Sidecars.Distance > 0 {
+		if currentSlot/cfg.beaconCfg.SlotsPerEpoch >= cfg.beaconCfg.DenebForkEpoch {
+			sidecarFloor = cfg.beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
+		}
+		if !cfg.caplinConfig.Retention.Blocks {
+			cfg.downloader.SetStoredBlockFloor(sidecarFloor)
+		}
+	}
 	cfg.downloader.SetExpectedRoot(blockRoot)
 	cfg.downloader.SetBlockChecker(cfg.executionBlocksCollector)
 	cfg.downloader.SetBlockReader(cfg.blockReader)
@@ -268,9 +278,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		// we need to backfill an equivalent number of blobs to the blocks
 		hasDownloadEnoughForImmediateBlobsBackfilling := true
 		if cfg.caplinConfig.Retention.Sidecars.Distance > 0 {
-			if cfg.startingSlot/cfg.beaconCfg.SlotsPerEpoch >= cfg.beaconCfg.DenebForkEpoch {
-				hasDownloadEnoughForImmediateBlobsBackfilling = slot <= cfg.beaconCfg.BlobSidecarServeRangeStartSlot(cfg.startingSlot)
-			}
+			hasDownloadEnoughForImmediateBlobsBackfilling = slot <= sidecarFloor
 		} else if cfg.caplinConfig.ImmediateBlobsBackfilling {
 			// download twice the number of blocks needed for good measure
 			blocksToDownload := cfg.beaconCfg.MinSlotsForBlobsSidecarsRequest() * 2
@@ -474,11 +482,15 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		if cfg.forkchoiceStore != nil {
 			currentHeadSlot = cfg.forkchoiceStore.HighestSeen()
 		}
+		notify := cfg.antiquary.NotifyBlobBackfilled
+		if cfg.caplinConfig.Retention.Sidecars.Distance > 0 {
+			notify = nil
+		}
 		startBlobHistoryDownload(
 			cfg.downloader.Finished(),
 			cfg.blobDownloader,
 			blobBackfillStartSlot(cfg.startingSlot, currentHeadSlot),
-			cfg.antiquary.NotifyBlobBackfilled,
+			notify,
 		)
 	}()
 	if err := waitForHistoryDownload(ctx, cfg, destinationSlotForEL, historyDone); err != nil {
