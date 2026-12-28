@@ -1163,7 +1163,9 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			optimizeWarmAddrAndAdjustGas(result, *args.To)
 		}
 		if optimizeGas != nil && *optimizeGas {
-			optimizeWarmAddrInAccessList(result, header.Coinbase)
+			if rules.IsShanghai { // EIP-3651: warm coinbase
+				optimizeWarmAddrInAccessList(result, header.Coinbase)
+			}
 			for addr := range tracer.CreatedContracts() {
 				if !tracer.UsedBeforeCreation(addr) {
 					optimizeWarmAddrInAccessList(result, addr)

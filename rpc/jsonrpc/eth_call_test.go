@@ -3037,6 +3037,40 @@ func TestCreateAccessListPreBerlin(t *testing.T) {
 	})
 }
 
+func TestCreateAccessListOptimizeGasKeepsColdFeeRecipient(t *testing.T) {
+	t.Parallel()
+	feeRecipient := common.HexToAddress("0xfee1")
+	reader := common.HexToAddress("0xc0de")
+	for _, tc := range []struct {
+		name   string
+		config *chain.Config
+		want   types.AccessList
+	}{
+		{"cold before Shanghai", chain.TestChainBerlinConfig, types.AccessList{{Address: feeRecipient, StorageKeys: []common.Hash{}}}},
+		{"warm since Shanghai", chain.TestChainOsakaConfig, types.AccessList{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
+				Config: tc.config.Copy(),
+				Alloc: types.GenesisAlloc{
+					reader:   {Balance: big.NewInt(0), Code: []byte{byte(vm.COINBASE), byte(vm.BALANCE), byte(vm.POP), byte(vm.STOP)}, Nonce: 1},
+					testAddr: {Balance: big.NewInt(common.Ether)},
+				},
+			}))
+			ch, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.SetCoinbase(feeRecipient) })
+			require.NoError(t, err)
+			require.NoError(t, m.InsertChain(ch))
+
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			optimizeGas := true
+			res, err := api.CreateAccessList(m.Ctx, ethapi.CallArgs{From: &testAddr, To: &reader}, nil, nil, &optimizeGas)
+			require.NoError(t, err)
+			require.Empty(t, res.Error)
+			require.Equal(t, tc.want, *res.Accesslist)
+		})
+	}
+}
+
 func TestGetProofSystemContractSlotMatchesProof(t *testing.T) {
 	runCommitmentV3Tests(t, testGetProofSystemContractSlotMatchesProof)
 }
