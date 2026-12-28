@@ -11,12 +11,15 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -24,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
@@ -211,6 +215,48 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
+}
+
+func TestChildProposerSignatureOfIzarBlock(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
+	cfg.InitializeForkSchedule()
+
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
+	require.NoError(t, err)
+	t.Cleanup(key.Close)
+	xmssPubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[8:], xmssPubkey[:])
+	proposer := solid.NewValidatorPQ()
+	proposer.SetPublicKey(pubkey)
+
+	s := state.New(&cfg)
+	s.SetVersion(clparams.IzarVersion)
+	s.SetFork(&cltypes.Fork{CurrentVersion: utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))})
+	require.NoError(t, s.AddValidator(proposer, cfg.MaxEffectiveBalance))
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion)
+	block.Block.Slot = 1
+	setProposerLookahead(s, block.Block.Slot, block.Block.ProposerIndex)
+	domain, err := s.GetDomain(cfg.DomainBeaconProposer, 0)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
+	require.NoError(t, err)
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
+	require.NoError(t, err)
+
+	block.XMSSSignature = sig[:]
+	ok, err := childProposerSignature(&cfg, s, block)()
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	block.XMSSSignature = bytes.Clone(sig[:])
+	block.XMSSSignature[100] ^= 1
+	ok, err = childProposerSignature(&cfg, s, block)()
+	require.ErrorIs(t, err, errUnexpectedProposerSignature)
+	require.True(t, ok)
 }
 
 func TestChainTipBatchRejectsUnsignedFullChildBeforeFetchingParentEnvelope(t *testing.T) {
