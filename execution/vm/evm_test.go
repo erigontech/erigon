@@ -1031,3 +1031,32 @@ func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
 }
+
+func TestZeroValueCallToAbsentAccountDoesNotCreateIt(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xabcdef"))
+	gas := mdgas.MdGas{Execution: 100_000}
+	for _, call := range []struct {
+		name string
+		run  func(*EVM) error
+	}{
+		{"CALL", func(evm *EVM) error {
+			_, _, _, err := evm.Call(accounts.ZeroAddress, addr, nil, gas, uint256.Int{}, false)
+			return err
+		}},
+		{"STATICCALL", func(evm *EVM) error {
+			_, _, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, gas)
+			return err
+		}},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			prepareTx(evm, ts, addr)
+			require.NoError(t, call.run(evm))
+			exist, err := ts.Exist(addr)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
+}
