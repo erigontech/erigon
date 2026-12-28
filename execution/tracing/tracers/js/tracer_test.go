@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -874,4 +875,24 @@ func TestTxStartErrorFailsTheResult(t *testing.T) {
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, common.Address{}, nil, 100_000, nil, nil), accounts.ZeroAddress)
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, "boom")
+}
+
+func TestStopEndsSignerRecovery(t *testing.T) {
+	tracer, err := newJsTracer("{txStart: function() {}, fault: function() {}, result: function() { return null; }}", nil, nil)
+	require.NoError(t, err)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	auth, err := types.SignAuthorization(key, *uint256.NewInt(1), common.HexToAddress("0x3000"), 0)
+	require.NoError(t, err)
+	to := common.HexToAddress("0x2000")
+	tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}}, Authorizations: slices.Repeat([]types.Authorization{auth}, 100_000)}
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	timeout := errors.New("stahp")
+	defer time.AfterFunc(10*time.Millisecond, func() { tracer.Stop(timeout) }).Stop()
+
+	start := time.Now()
+	tracer.OnTxStart(env.GetVMContext(), tx, accounts.ZeroAddress)
+	require.Less(t, time.Since(start), time.Second, "recovering every signer takes seconds")
+	_, err = tracer.GetResult()
+	require.ErrorContains(t, err, timeout.Error())
 }

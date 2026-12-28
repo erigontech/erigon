@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/dlclark/regexp2/v2"
@@ -132,6 +133,7 @@ type jsTracer struct {
 	traceFrame        bool                  // True if tracer object exposes the `enter()` and `exit()` methods
 	err               error                 // Any error that should stop tracing
 	obj               *goja.Object          // Trace object
+	stopped           atomic.Bool
 
 	// Methods exposed by tracer
 	result        goja.Callable
@@ -329,7 +331,7 @@ func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from 
 		named = append(named, *to)
 	}
 	auths := tx.GetAuthorizations()
-	for i := range auths {
+	for i := 0; i < len(auths) && !t.stopped.Load(); i++ {
 		if signer, err := auths[i].RecoverSigner(); err == nil {
 			named = append(named, signer)
 		}
@@ -602,6 +604,7 @@ func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error)
 
 // Stop terminates execution of the tracer at the first opportune moment.
 func (t *jsTracer) Stop(err error) {
+	t.stopped.Store(true)
 	t.vm.Interrupt(err)
 }
 
