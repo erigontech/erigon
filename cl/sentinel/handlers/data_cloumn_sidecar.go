@@ -75,9 +75,13 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
+	if startSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
 	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
 	cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars)
-	limit, waited, err := c.consumeRateLimit(s, cost)
+	limit, waited, err := c.startDBRequest(s, cost)
 	if err != nil {
 		return err
 	}
@@ -160,10 +164,8 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 				}
 				gapEnd++
 			}
-			if nextSlot < gapEnd {
-				if skipped, err := c.rangeIsEmpty(tx, nextSlot, gapEnd, false); err != nil || !skipped {
-					return refuse()
-				}
+			if nextSlot < gapEnd && !c.columnRangeSkipped(tx, nextSlot, gapEnd) {
+				return refuse()
 			}
 			nextSlot = slot + 1
 		}
@@ -230,6 +232,19 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 	return nil
 }
 
+func (c *ConsensusHandlers) columnRangeSkipped(tx kv.Tx, startSlot, endSlot uint64) bool {
+	head, headSlot, err := c.forkChoiceReader.GetHeadNode()
+	if err != nil || headSlot < startSlot {
+		return false
+	}
+	root := c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root
+	if header, ok := c.forkChoiceReader.GetHeader(root); ok {
+		return header.Slot < startSlot
+	}
+	empty, err := c.indexedRangeIsEmpty(tx, startSlot, endSlot)
+	return err == nil && empty
+}
+
 func (c *ConsensusHandlers) blockHasNoBlobs(ctx context.Context, tx kv.Tx, slot uint64, blockRoot common.Hash) bool {
 	saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
 	if err != nil || len(saved) > 0 {
@@ -280,7 +295,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	if totalColumns == 0 {
 		return nil
 	}
-	limit, waited, err := c.consumeRateLimit(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
+	limit, waited, err := c.startDBRequest(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
 	if err != nil {
 		return err
 	}

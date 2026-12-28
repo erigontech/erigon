@@ -29,10 +29,12 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // maxGetStorageSlots caps the total number of storage slots allowed across
@@ -102,18 +104,19 @@ func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, bloc
 func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (_ *hexutil.Uint64, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	if blockNrOrHash.IsPending() {
+	if blockNrOrHash.IsPending() && api.txPool != nil {
 		reply, err := api.txPool.Nonce(ctx, &txpoolproto.NonceRequest{
 			Address: gointerfaces.ConvertAddressToH160(address),
 		}, &grpc.EmptyCallOption{})
-		if err != nil {
+		// An unreachable pool stays an error: it can hold transactions that raise the nonce.
+		if err != nil && !grpcutil.ErrIs(err, txpool.ErrPoolDisabled) {
 			return nil, err
 		}
-		if reply.Found {
+		if err == nil && reply.Found {
 			reply.Nonce++
 			return (*hexutil.Uint64)(&reply.Nonce), nil
 		}
-		// txpool doesn't know about this address yet: fall through to DB lookup
+		// txpool is disabled or doesn't know about this address yet: fall through to DB lookup
 	}
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {

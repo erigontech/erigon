@@ -823,7 +823,7 @@ func TestDataColumnSidecarsByRangeCanceledDuringSkipProof(t *testing.T) {
 		return forkchoice.ForkChoiceNode{}, 0, ctx.Err()
 	}
 
-	err := f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
+	err := runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler)
 	require.ErrorIs(t, err, context.Canceled, "reply %x", f.stream.response.Bytes())
 	require.Empty(t, f.stream.response.Bytes())
 }
@@ -836,7 +836,7 @@ func TestDataColumnSidecarsByRangeProvesSkippedSlotsOnce(t *testing.T) {
 		return beacon_indicies.WriteParentBlockRoot(tx, common.Hash{2}, common.Hash{1})
 	}))
 
-	require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+	require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler))
 	require.Equal(t, 1, f.store.writes)
 	require.Equal(t, int64(1), fc.AncestorCalls.Load())
 }
@@ -846,7 +846,7 @@ func TestDataColumnSidecarsByRangeSkipsUnindexedGenesis(t *testing.T) {
 	require.NoError(t, f.db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.MarkRootCanonical(tx, 1, common.Hash{1})
 	}))
-	require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+	require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler))
 	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes())
 	require.Equal(t, []uint64{0}, columns)
 }
@@ -864,7 +864,7 @@ func TestDataColumnSidecarsByRangeForkChoice(t *testing.T) {
 			root := common.Hash{1}
 			fc.Ancestors = map[uint64]forkchoice.ForkChoiceNode{2: {Root: root}}
 			fc.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: tc.slot}}
-			require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+			require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler))
 			require.Equal(t, int64(1), fc.AncestorCalls.Load())
 			if tc.slot == 2 {
 				requireColumnResourceUnavailable(t, f.stream.response.Bytes())
@@ -912,7 +912,7 @@ func TestDataColumnSidecarsByRangeRefusesMissingHistoryAfterHead(t *testing.T) {
 	storeColumnSidecar(t, f.handlers.dataColumnStorage, block, 0)
 
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: 1, Count: 1, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
-	require.NoError(t, f.handlers.dataColumnSidecarsByRangeHandler(f.stream))
+	require.NoError(t, runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler))
 	requireColumnResourceUnavailable(t, f.stream.response.Bytes())
 }
 

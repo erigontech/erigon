@@ -256,7 +256,7 @@ func (f *columnHandlerFixture) prepareByRoots(t *testing.T, roots ...common.Hash
 func (f *columnHandlerFixture) serveByRoot(t *testing.T) error {
 	t.Helper()
 	f.prepareByRoot(t)
-	return f.handlers.dataColumnSidecarsByRootHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRootHandler)
 }
 
 // serveByRange requests the fixture's columns of two stored blocks through the ByRange handler.
@@ -271,7 +271,7 @@ func (f *columnHandlerFixture) serveByRange(t *testing.T) error {
 	require.NoError(t, tx.Commit())
 
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{Count: 2, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
-	return f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler)
 }
 
 func (f *columnHandlerFixture) queueRequest(t *testing.T, request ssz.EncodableSSZ, proto string) {
@@ -447,7 +447,7 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	slotKey := peerProtocolKey{peerID: f.stream.conn.RemotePeer().String(), protocol: communication.DataColumnSidecarsByRootProtocolV1}
 	f.store.onWrite = func(write int) {
 		if write == 2 {
-			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")
+			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey].count, "the peer's slot is held while the handler runs")
 			f.clock.advance(chunkWriteDeadline)
 		}
 	}
