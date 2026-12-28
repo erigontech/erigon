@@ -17,11 +17,19 @@
 package services
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -60,4 +68,112 @@ func TestExecutionPayloadServiceBusyAdmissionFloodDoesNotFillPendingQueue(t *tes
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, unknownRoot, 2)), ErrIgnore)
 		require.Equal(t, int32(1), impl.pending.count.Load())
 	})
+}
+
+func TestExecutionPayloadServiceImportsSignedEnvelopeAfterForgedCopiesHoldAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		blockRoot := common.Hash{1}
+		fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, 1)
+		signed := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1)
+		release := make(chan struct{})
+		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			if envelope.Signature == signed.Signature {
+				return nil
+			}
+			<-release
+			return errors.New("invalid signature")
+		}
+		verdicts := make(chan error, 2)
+		for i := range 2 {
+			forged := signEnvelope(newTestSignedEnvelope(testEnvelopeSlot, blockRoot, 1), testEnvelopeKey("builder", i+2))
+			go func() { verdicts <- service.ProcessMessage(t.Context(), nil, forged) }()
+		}
+		synctest.Wait()
+
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, signed), ErrIgnore)
+		close(release)
+		for range 2 {
+			require.ErrorIs(t, <-verdicts, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		}
+		impl.pending.processPending(t.Context())
+		synctest.Wait()
+
+		require.True(t, fcu.HasEnvelope(blockRoot), "the signed envelope is lost")
+		require.Zero(t, impl.pending.count.Load())
+	})
+}
+
+func newBusyAdmissionService(t *testing.T, head *state.CachingBeaconState) (*executionPayloadService, *mock_services.ForkChoiceStorageMock) {
+	t.Helper()
+	fcu := mock_services.NewForkChoiceStorageMock(t)
+	service := NewExecutionPayloadService(t.Context(), newSyncedDataWithHead(t, head), fcu, newTestEnvelopeClock(testEnvelopeSlot), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil).(*executionPayloadService)
+	service.pending.stopAndWait()
+	fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+		return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+	}
+	return service, fcu
+}
+
+func TestExecutionPayloadServiceQueuesBusySelfBuildEnvelopeOfPreviousEpoch(t *testing.T) {
+	const proposer = 3
+	service, fcu := newBusyAdmissionService(t, newTestEnvelopeHeadState())
+	blockRoot := common.Hash{1}
+	slot := testEnvelopeSlot - clparams.MainnetBeaconConfig.SlotsPerEpoch
+	block := newTestGloasBlock(slot, clparams.BuilderIndexSelfBuild)
+	block.Block.ProposerIndex = proposer
+	fcu.Blocks[blockRoot] = block
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer+1)), ErrIgnore)
+	require.Zero(t, service.pending.count.Load())
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newSignedSelfBuildEnvelope(t, slot, blockRoot, proposer)), ErrIgnore)
+	require.Equal(t, int32(1), service.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceQueuesBusyEnvelopeOfExitedBuilder(t *testing.T) {
+	const builder = 1
+	head := newTestEnvelopeHeadState()
+	head.GetBuilders().Get(builder).WithdrawableEpoch = 1
+	service, fcu := newBusyAdmissionService(t, head)
+	knownRoot, unknownRoot := common.Hash{1}, common.Hash{2}
+	fcu.Blocks[knownRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, unknownRoot, builder)), ErrIgnore)
+	require.Zero(t, service.pending.count.Load())
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, knownRoot, builder)), ErrIgnore)
+	require.Equal(t, int32(1), service.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceIgnoresBusyEnvelopeWhenHeadMapsBuilderIndexToAnotherKey(t *testing.T) {
+	const builder = 1
+	head := newTestEnvelopeHeadState()
+	head.GetBuilders().Get(builder).Pubkey = testEnvelopePubkey(testEnvelopeKey("builder", builder+1))
+	service, fcu := newBusyAdmissionService(t, head)
+	blockRoot := common.Hash{1}
+	fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(testEnvelopeSlot, blockRoot, builder)), ErrIgnore)
+	require.Zero(t, service.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceRejectsBusyEnvelopeThatDoesNotMatchItsBlock(t *testing.T) {
+	const builder = 1
+	for name, change := range map[string]func(*cltypes.ExecutionPayloadEnvelope){
+		"slot":        func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.SlotNumber-- },
+		"block hash":  func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.Payload.BlockHash = common.Hash{9} },
+		"parent root": func(envelope *cltypes.ExecutionPayloadEnvelope) { envelope.ParentBeaconBlockRoot = common.Hash{9} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, fcu := newBusyAdmissionService(t, newTestEnvelopeHeadState())
+			blockRoot := common.Hash{1}
+			fcu.Blocks[blockRoot] = newTestGloasBlock(testEnvelopeSlot, builder)
+			envelope := newTestSignedEnvelope(testEnvelopeSlot, blockRoot, builder)
+			change(envelope.Message)
+			signEnvelope(envelope, testEnvelopeKey("builder", builder))
+
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.Zero(t, service.pending.count.Load())
+		})
+	}
 }

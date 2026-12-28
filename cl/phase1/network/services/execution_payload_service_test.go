@@ -750,7 +750,7 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 	}
 }
 
-func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *testing.T) {
+func TestExecutionPayloadServiceQueuesSignedEnvelopeWhileAdmissionIsBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		service, fcu := setupExecutionPayloadService(t)
 		tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
@@ -765,7 +765,7 @@ func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *test
 		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 		impl := service.(*executionPayloadService)
-		require.Zero(t, impl.pending.count.Load())
+		require.Equal(t, int32(1), impl.pending.count.Load())
 		require.False(t, fcu.OnExecutionPayloadCalled)
 
 		for _, token := range tokens {
@@ -773,8 +773,9 @@ func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *test
 		}
 		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
-		require.Zero(t, impl.pending.count.Load())
 		synctest.Wait()
+		impl.pending.processPending(t.Context())
+		require.Zero(t, impl.pending.count.Load())
 		require.True(t, fcu.HasEnvelope(blockRoot))
 		require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 7}))
 	})
