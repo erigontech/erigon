@@ -1144,7 +1144,6 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			}
 			justifiedCheckpoint, finalizedCheckpoint = f.JustifiedCheckpoint(), f.FinalizedCheckpoint()
 		}
-		blockHash := f.finalizedExecutionHashLocked(blockRoot)
 
 		forkNodes = append(forkNodes, ForkNode{
 			Weight:         weight,
@@ -1153,8 +1152,8 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			JustifiedEpoch: justifiedCheckpoint.Epoch,
 			FinalizedEpoch: finalizedCheckpoint.Epoch,
 			Slot:           header.Slot,
-			Validity:       f.nodeValidity(blockRoot, blockHash),
-			ExecutionBlock: blockHash,
+			Validity:       f.nodeValidity(blockRoot),
+			ExecutionBlock: f.finalizedExecutionHashLocked(blockRoot),
 		})
 	}
 	slices.SortFunc(forkNodes, func(a, b ForkNode) int {
@@ -1169,7 +1168,9 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 		if !has {
 			break
 		}
-		invalid[justifiedRoot] = f.nodeValidity(root, f.finalizedExecutionHashLocked(root)) == "invalid"
+		if f.nodeInvalid(root) {
+			invalid[root], invalid[justifiedRoot] = true, true
+		}
 		root = header.ParentRoot
 	}
 	for i := range forkNodes {
@@ -1184,15 +1185,26 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 
 // nodeValidity returns the validity of a PENDING node as the Beacon API names it. In Gloas that is the
 // validity of the parent payload: a block whose own payload is rejected still has its EMPTY variant.
-func (f *ForkChoiceStore) nodeValidity(root, executionHash common.Hash) string {
+func (f *ForkChoiceStore) nodeValidity(root common.Hash) string {
 	switch {
-	case f.cutOffByInvalidation(root), f.executionHashMarkedInvalid(executionHash):
+	case f.nodeInvalid(root):
 		return "invalid"
 	case f.IsRootOptimistic(root):
 		return "optimistic"
 	default:
 		return "valid"
 	}
+}
+
+// nodeInvalid reports whether a PENDING node is invalid itself. It does not look at the ancestors.
+func (f *ForkChoiceStore) nodeInvalid(root common.Hash) bool {
+	if f.cutOffByInvalidation(root) {
+		return true
+	}
+	if bid := f.executionPayloadBid(root); bid != nil {
+		return f.executionHashMarkedInvalid(bid.ParentBlockHash)
+	}
+	return f.payloadExecutionHashInvalidated(root)
 }
 
 func (f *ForkChoiceStore) Synced() bool {

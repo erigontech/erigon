@@ -156,11 +156,27 @@ func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		invalidHash common.Hash
+		setup       func(f *ForkChoiceStore, graph *forkNodesTestGraph)
 		want        map[common.Hash]string
 	}{
 		{name: "valid", want: map[common.Hash]string{ancestorRoot: "valid", childRoot: "valid", siblingRoot: "valid"}},
 		{name: "justified block", invalidHash: common.Hash{0xe2}, want: map[common.Hash]string{ancestorRoot: "valid", childRoot: "invalid", siblingRoot: "valid"}},
 		{name: "ancestor of the justified block", invalidHash: common.Hash{0xe1}, want: map[common.Hash]string{ancestorRoot: "invalid", childRoot: "invalid", siblingRoot: "invalid"}},
+		{
+			name: "justified block with an evicted hash", invalidHash: common.Hash{0xe2},
+			setup: func(f *ForkChoiceStore, _ *forkNodesTestGraph) { f.eth2Roots.Remove(justifiedRoot) },
+			want:  map[common.Hash]string{ancestorRoot: "valid", childRoot: "invalid", siblingRoot: "valid"},
+		},
+		{
+			name: "anchor that is not exported", invalidHash: common.Hash{0xe1},
+			setup: func(_ *ForkChoiceStore, graph *forkNodesTestGraph) {
+				graph.anchorRoot = ancestorRoot
+				delete(graph.blocks, ancestorRoot)
+				graph.missingJustified = map[common.Hash]bool{ancestorRoot: true}
+				graph.missingFinalized = map[common.Hash]bool{ancestorRoot: true}
+			},
+			want: map[common.Hash]string{childRoot: "invalid", siblingRoot: "invalid"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, graph := newPreGloasForkNodesTestStore(t)
@@ -171,6 +187,9 @@ func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
 			f.justifiedCheckpoint.Store(solid.Checkpoint{Root: justifiedRoot})
 			for _, leaf := range []common.Hash{childRoot, siblingRoot} {
 				f.accountWeights(map[common.Hash]uint64{leaf: 32}, f.weights, justifiedRoot, leaf)
+			}
+			if test.setup != nil {
+				test.setup(f, graph)
 			}
 			if test.invalidHash != (common.Hash{}) {
 				f.invalidatedExecutionPayloads.Store(test.invalidHash, &optimisticPayload{})
@@ -478,7 +497,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	graph.onGetBlock = func() { blockReads++ }
 
 	require.Equal(t, withoutBoost, f.ForkNodes())
-	require.LessOrEqual(t, blockReads, 12)
+	require.LessOrEqual(t, blockReads, 11)
 }
 
 func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {
