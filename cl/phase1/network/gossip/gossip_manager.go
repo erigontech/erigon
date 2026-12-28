@@ -155,6 +155,7 @@ type GossipManager struct {
 	stats              *gossipMessageStats
 	p2p                p2p.P2PManager
 	peerBanner         PeerBanner
+	partialColumns     PartialColumns // nil if the node does not use partial messages
 
 	activeIndicies uint64
 	subscriptions  *TopicSubscriptions
@@ -271,13 +272,11 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		if name == "" {
 			return pubsub.ValidationReject
 		}
-		digestBytes, err := hex.DecodeString(strings.Split(topic, "/")[2])
-		if err != nil || len(digestBytes) != len(common.Bytes4{}) {
+		forkDigest, err := forkDigestOfTopic(topic)
+		if err != nil {
 			g.stats.addIgnore(name)
 			return pubsub.ValidationIgnore
 		}
-		var forkDigest common.Bytes4
-		copy(forkDigest[:], digestBytes)
 		version, err := g.ethClock.StateVersionByForkDigest(forkDigest)
 		if err != nil {
 			g.stats.addIgnore(name)
@@ -343,6 +342,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 		monitor.ObserveGossipTopicSeen(name, len(msgData))
 		g.stats.addAccept(name)
 		g.p2p.MarkPeerUseful(pid)
+		g.offerPartialColumn(topic, forkDigest, msgData)
 		return pubsub.ValidationAccept
 	}
 }
@@ -573,7 +573,9 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 	}
 	// Note: before publishing the message to the network, Publish() internally runs the validator function.
 	// Removed MinTopicSize(1) - don't fail if no peers on subnet, message will propagate when peers join
-	return topicHandle.Publish(ctx, compressedData)
+	err := g.subscriptions.publish(ctx, topicHandle, compressedData)
+	g.offerPartialColumn(topic, forkDigest, data)
+	return err
 }
 
 // PublishBackground queues data for asynchronous publish to the given
@@ -913,4 +915,13 @@ func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficP
 
 func composeTopic(forkDigest common.Bytes4, name string) string {
 	return fmt.Sprintf("/eth2/%x/%s/%s", forkDigest, name, gossip.SSZSnappyCodec)
+}
+
+func forkDigestOfTopic(topic string) (digest common.Bytes4, err error) {
+	parts := strings.Split(topic, "/")
+	if len(parts) != 5 || len(parts[2]) != hex.EncodedLen(len(digest)) {
+		return digest, fmt.Errorf("topic without a fork digest: %s", topic)
+	}
+	_, err = hex.Decode(digest[:], []byte(parts[2]))
+	return digest, err
 }

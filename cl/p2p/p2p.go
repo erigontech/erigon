@@ -64,6 +64,8 @@ type P2PConfig struct {
 	SubscribeAllTopics   bool // When true, advertise all active attnets/syncnets in ENR
 
 	DataDir string // persistent storage dir; used to save the node key so ENR is stable across restarts
+
+	PubsubOptions []pubsub.Option // added to the default ones
 }
 
 type p2pManager struct {

@@ -20,12 +20,15 @@ type TopicSubscription struct {
 	sub       *pubsub.Subscription
 	expiry    time.Time
 	validator pubsub.ValidatorEx
+	partial   bool // the topic handle requests partial messages
 }
 
 type TopicSubscriptions struct {
 	p2p   p2p.P2PManager
 	subs  map[string]*TopicSubscription
 	mutex sync.RWMutex
+	// wantsPartial, when set, reports whether a topic that is about to be subscribed should request partial messages.
+	wantsPartial func(topic string) bool
 }
 
 func NewTopicSubscriptions(ctx context.Context, p2p p2p.P2PManager) *TopicSubscriptions {
@@ -154,6 +157,11 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 	}
 
 	if sub.sub == nil {
+		if !sub.partial && t.wantsPartial != nil && t.wantsPartial(topic) {
+			if err := t.rejoinPartial(topic, sub); err != nil {
+				return err
+			}
+		}
 		// subscribe the topic
 		s, err := sub.topic.Subscribe()
 		if err != nil {
@@ -171,6 +179,43 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 		sub.expiry = expiry
 	}
 	return nil
+}
+
+// rejoinPartial replaces the handle of a topic without a subscription. Pubsub takes the option only when it joins a topic.
+func (t *TopicSubscriptions) rejoinPartial(topic string, sub *TopicSubscription) error {
+	if err := sub.topic.Close(); err != nil {
+		return err
+	}
+	handle, err := t.p2p.Pubsub().Join(topic, pubsub.RequestPartialMessages())
+	if err != nil {
+		return err // the next subscription tries again
+	}
+	sub.topic, sub.partial = handle, true
+	return nil
+}
+
+// publish takes a handle from GetTopic. If rejoinPartial replaced the handle meanwhile, it uses the new one.
+func (t *TopicSubscriptions) publish(ctx context.Context, handle *pubsub.Topic, data []byte) error {
+	err := handle.Publish(ctx, data)
+	if errors.Is(err, pubsub.ErrTopicClosed) {
+		if replaced := t.GetTopic(handle.String()); replaced != nil {
+			return replaced.Publish(ctx, data)
+		}
+	}
+	return err
+}
+
+func (t *TopicSubscriptions) setWantsPartial(wantsPartial func(topic string) bool) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.wantsPartial = wantsPartial
+}
+
+func (t *TopicSubscriptions) isPartial(topic string) bool {
+	t.mutex.RLock()
+	defer t.mutex.RUnlock()
+	sub := t.subs[topic]
+	return sub != nil && sub.partial
 }
 
 func (t *TopicSubscriptions) expireCheck(ctx context.Context) {
