@@ -882,11 +882,12 @@ func callerOf(callee byte) []byte {
 	return []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, callee, byte(GAS), byte(CALL)}
 }
 
-func TestCallHooksInstalledMidCallGetNoUnmatchedExit(t *testing.T) {
+func TestCallHooksInstalledMidCallTraceOnlyLaterCalls(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ts.SetCode(caller, append(callerOf(0x01), byte(POP)), tracing.CodeChangeUnspecified))
+	callTwice := slices.Concat(callerOf(0x01), []byte{byte(POP)}, callerOf(0x01), []byte{byte(POP)})
+	require.NoError(t, ts.SetCode(caller, callTwice, tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(common.HexToAddress("0x1001")), []byte{byte(PUSH0), byte(POP)}, tracing.CodeChangeUnspecified))
 	var enters, exits int
 	hooks := &tracing.Hooks{}
@@ -901,7 +902,8 @@ func TestCallHooksInstalledMidCallGetNoUnmatchedExit(t *testing.T) {
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
 	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Equal(t, enters, exits)
+	require.Equal(t, 1, enters, "the second call")
+	require.Equal(t, 1, exits, "the second call")
 }
 
 func TestRunFromRefundHookKeepsCallResult(t *testing.T) {
@@ -1097,4 +1099,48 @@ func TestPanicPickingTheLoopLeavesNoFrame(t *testing.T) {
 	require.Panics(t, func() { _, _, _, _ = evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, true) })
 	require.Zero(t, evm.depth)
 	require.False(t, evm.readOnly)
+}
+
+func TestPanickingFailureGasHookReportsTheFailedCall(t *testing.T) {
+	type exit struct {
+		gasUsed  uint64
+		err      error
+		reverted bool
+	}
+	exits := map[int]exit{}
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallFailedExecution {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, gasUsed uint64, err error, reverted bool) {
+			exits[d] = exit{gasUsed, err, reverted}
+		},
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{
+		0x1000: append(callerOf(0x01), byte(POP)),
+		0x1001: {byte(PUSH0), byte(PUSH0), byte(INVALID)},
+	})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.Contains(t, exits, 1)
+	require.Error(t, exits[1].err)
+	require.True(t, exits[1].reverted)
+	require.Equal(t, uint64(2*GasQuickStep), exits[1].gasUsed, "two PUSH0")
+}
+
+func TestFailureGasHookRunsInTheCallerContext(t *testing.T) {
+	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP)}
+	var evm *EVM
+	var depths []int
+	var readOnly []bool
+	hooks := &tracing.Hooks{OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+		if reason == tracing.GasChangeCallFailedExecution {
+			depths, readOnly = append(depths, evm.depth), append(readOnly, evm.readOnly)
+		}
+	}}
+	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: staticCall, 0x1001: {byte(INVALID)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, []int{1}, depths)
+	require.Equal(t, []bool{false}, readOnly)
 }

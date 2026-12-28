@@ -877,14 +877,9 @@ func (evm *EVM) topContext() *CallContext {
 }
 
 func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallContext, uint64) {
-	frames := evm.callStack.frames
-	f := frames[len(frames)-1]
-	ret, gasRemaining, gasUsed, err := evm.endFrame(&f, ctx, ret, err)
-	// The callee's operand stack is released before the caller takes the result, so hooks that run
-	// code meanwhile build on the caller's stack.
-	evm.popFrame(ctx)
+	f, ret, gasRemaining, gasUsed, err := evm.endFrame(ctx, ret, err)
 	evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
-	parent := frames[len(frames)-2].child
+	parent := evm.topContext()
 	if f.typ == CREATE || f.typ == CREATE2 {
 		parent.createReturned(evm, ret, f.addr, gasRemaining, gasUsed, err, true, f.chargeNewAccount)
 	} else {
@@ -895,13 +890,12 @@ func (evm *EVM) returnToCaller(ctx *CallContext, ret []byte, err error) (*CallCo
 
 // endRoot ends the frame runFrames started, after its code stopped with ret and err.
 func (evm *EVM) endRoot(ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	f := evm.callStack.frames[len(evm.callStack.frames)-1]
-	ret, gasRemaining, gasUsed, err := evm.endFrame(&f, ctx, ret, err)
-	if len(evm.callStack.frames) == 1 {
+	root := len(evm.callStack.frames) == 1
+	f, ret, gasRemaining, gasUsed, err := evm.endFrame(ctx, ret, err)
+	if root {
 		// ret may live in txOutput, which a call from the exit trace must not reuse.
 		evm.txOutput = nil
 	}
-	evm.popFrame(ctx)
 	evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
 	return ret, gasRemaining, gasUsed, err
 }
@@ -914,25 +908,37 @@ func (evm *EVM) traceFrameExit(f *callFrame, gasRemaining mdgas.MdGas, gasUsed m
 	}
 }
 
-// endFrame ends the call or create of frame f, whose code in ctx stopped with ret and err: the code
-// deposit, the revert and the exit trace.
-func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+// endFrame pops the top frame, whose code in ctx stopped with ret and err, and ends its call or
+// create: the code deposit and the revert. These run after the pop, so their hooks see the
+// caller's depth and read-only flag.
+func (evm *EVM) endFrame(ctx *CallContext, ret []byte, err error) (callFrame, []byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
 	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil
 	}
 	if err != nil && evm.config.OnInitCodeOverrideError != nil {
 		evm.reportCreateError(ctx, err)
 	}
+	f := evm.callStack.frames[len(evm.callStack.frames)-1]
 	gasRemaining := ctx.Gas()
 	gasUsed := mdgas.MdGasUsage{StateSpill: ctx.stateGasSpill, State: int64(f.gas.State) - int64(gasRemaining.State) + int64(ctx.stateGasSpill)}
+	evm.popFrame(ctx)
 	if f.typ == STOP {
-		return ret, gasRemaining, gasUsed, err
+		return f, ret, gasRemaining, gasUsed, err
 	}
-	depth := evm.depth - 1
+	ended := false
+	defer func() {
+		// A hook panicked: the frame is off the stack, so report its exit here, as the deferred end
+		// of a recursive call does.
+		if !ended {
+			evm.intraBlockState.PopSnapshot(f.snapshot)
+			gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
+			evm.traceFrameExit(&f, gasRemaining, gasUsed, ret, err)
+		}
+	}()
 	if f.typ == CREATE || f.typ == CREATE2 {
-		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
+		ret, gasRemaining, gasUsed, err = evm.depositCode(f.addr, evm.depth, f.snapshot, f.gas.State, ret, gasRemaining, gasUsed, err)
 	} else {
-		if err == nil && depth == 0 && f.typ == CALL {
+		if err == nil && evm.depth == 0 && f.typ == CALL {
 			err = evm.commitPendingDelegations()
 		}
 		if err != nil || evm.config.RestoreState {
@@ -941,7 +947,8 @@ func (evm *EVM) endFrame(f *callFrame, ctx *CallContext, ret []byte, err error) 
 	}
 	evm.intraBlockState.PopSnapshot(f.snapshot)
 	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
-	return ret, gasRemaining, gasUsed, err
+	ended = true
+	return f, ret, gasRemaining, gasUsed, err
 }
 
 // popFrame removes the top frame and releases ctx, its code's context.
@@ -958,8 +965,8 @@ func (evm *EVM) popFrame(ctx *CallContext) {
 }
 
 // unwindCallFrames releases the frames a loop left open when it panicked, pops their snapshots and
-// reports their exits, as the deferred end of a recursive call does. A frame pops its snapshot only
-// as the last step before it leaves the stack, so each snapshot here is still open.
+// reports their exits, as the deferred end of a recursive call does. A frame leaves the stack before
+// its revert and its snapshot pop, so each snapshot here is still open.
 func (evm *EVM) unwindCallFrames(base int) {
 	// A panicking exit hook replaces the panic, as a panicking deferred call does, and the
 	// remaining frames are still released.
@@ -984,8 +991,8 @@ func (evm *EVM) unwindCallFrames(base int) {
 	}
 }
 
-// traceFailedOp reports the op that ended a frame with err: to the opcode hook if it did not log the
-// op yet, else to the fault hook.
+// traceFailedOp reports the op that ended a frame with err: to the opcode hook if it wants the op and
+// did not log it yet, else to the fault hook.
 func (evm *EVM) traceFailedOp(tracer *tracing.Hooks, logged bool, pc uint64, op OpCode, oldGas mdgas.MdGas, cost mdgas.MdGasCost, ctx *CallContext, err error) {
 	switch {
 	case !logged && tracer.HasOpcodeHook() && tracer.WantsOpcode(byte(op)):

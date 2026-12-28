@@ -121,9 +121,12 @@ func TestRestoreStateRevertsCalleeWrites(t *testing.T) {
 	defer ts.Close()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	writer := accounts.InternAddress(common.HexToAddress("0x1001"))
-	call := []byte{byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(CALL), byte(POP)}
-	// calls the writer twice and returns what the second call returned
-	code := slices.Concat(call, call, []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)})
+	call := []byte{byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(PUSH3), 0x01, 0x00, 0x00, byte(CALL)}
+	// calls the writer twice and returns what the second call returned, then the results of both calls
+	code := slices.Concat(call, call, []byte{
+		byte(PUSH1), 32, byte(MSTORE), byte(PUSH1), 64, byte(MSTORE),
+		byte(PUSH1), 96, byte(PUSH0), byte(RETURN),
+	})
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 	// returns slot 0 and increments it
 	require.NoError(t, ts.SetCode(writer, []byte{
@@ -133,5 +136,5 @@ func TestRestoreStateRevertsCalleeWrites(t *testing.T) {
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{RestoreState: true})
 	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Equal(t, make([]byte, 32), ret)
+	require.Equal(t, slices.Concat(make([]byte, 32), common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{1}, 32)), ret)
 }

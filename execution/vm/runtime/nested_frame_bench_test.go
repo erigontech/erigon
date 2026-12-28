@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	goruntime "runtime"
@@ -46,7 +47,7 @@ func BenchmarkNestedFrameFreshGoroutine(b *testing.B) {
 			e.cfg.GasLimit = uint64(200_000 * math.Pow(64.0/63.0, float64(depth)))
 			e.requireDepth(b, depth)
 			var err error
-			stack := stackAfter(func() { err = e.call() })
+			stack := stackAfter(func() { err = errors.Join(err, e.call()) })
 			if err != nil {
 				b.Fatal(err)
 			}
