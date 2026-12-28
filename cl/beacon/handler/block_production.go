@@ -51,7 +51,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/monitor"
@@ -2428,7 +2427,6 @@ AttLoop:
 		int(a.beaconChainCfg.MaxProposerSlashings),
 		416,
 	)
-PropLoop:
 	for _, slashing := range a.operationsPool.ProposerSlashingsPool.Raw() {
 		proposerIndex := slashing.Header1.Header.ProposerIndex
 		if slices.Contains(slashedIndicies, proposerIndex) {
@@ -2438,19 +2436,12 @@ PropLoop:
 		if !v.IsSlashable(targetSlot / a.beaconChainCfg.SlotsPerEpoch) {
 			continue
 		}
-		pk := v.PublicKey()
-		for _, header := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
-			domain, err := s.GetDomain(a.beaconChainCfg.DomainBeaconProposer, state.GetEpochAtSlot(a.beaconChainCfg, header.Header.Slot))
-			if err != nil {
-				continue PropLoop
-			}
-			signingRoot, err := fork.ComputeSigningRoot(header.Header, domain)
-			if err != nil {
-				continue PropLoop
-			}
-			if valid, err := bls.Verify(header.Signature[:], signingRoot[:], pk[:]); err != nil || !valid {
-				continue PropLoop
-			}
+		sigs, msgs, pubKeys, err := machine.ProposerSlashingSignatures(s, slashing)
+		if err != nil {
+			continue
+		}
+		if valid, err := bls.VerifyMultipleSignatures(sigs, msgs, pubKeys); err != nil || !valid {
+			continue
 		}
 		proposerSlashings.Append(slashing)
 		slashedIndicies = append(slashedIndicies, proposerIndex)
