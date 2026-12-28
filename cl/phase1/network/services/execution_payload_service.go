@@ -335,6 +335,10 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+				bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
+				if envelope.Payload.SlotNumber != block.Block.Slot || envelope.Payload.BlockHash != bid.BlockHash || envelope.ParentBeaconBlockRoot != block.Block.ParentRoot {
+					return fmt.Errorf("%w: slot, block hash or parent root differs from the beacon block", forkchoice.ErrInvalidExecutionPayloadEnvelope)
+				}
 				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
 					return fmt.Errorf("%w: %w", err, queueErr)
 				}
