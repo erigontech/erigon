@@ -155,7 +155,13 @@ func NewCompressor(ctx context.Context, logPrefix, outputFile, tmpDir string, cf
 	_, fileName := filepath.Split(outputFile)
 
 	uncompressedPath := filepath.Join(tmpDir, fileName) + ".idt"
-	uncompressedFile, err := NewRawWordsFile(uncompressedPath)
+	f, err := os.OpenFile(uncompressedPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		if info, statErr := os.Lstat(uncompressedPath); statErr == nil && !info.Mode().IsRegular() {
+			return nil, err
+		}
+		f, err = os.CreateTemp(tmpDir, "*.idt")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +183,7 @@ func NewCompressor(ctx context.Context, logPrefix, outputFile, tmpDir string, cf
 	_, outputFileName := filepath.Split(outputFile)
 	cc := &Compressor{
 		Cfg:              cfg,
-		uncompressedFile: uncompressedFile,
+		uncompressedFile: rawWordsFile(f),
 		outputFile:       outputFile,
 		outputFileName:   outputFileName,
 		tmpDir:           tmpDir,
@@ -904,7 +910,11 @@ func NewRawWordsFile(filePath string) (*RawWordsFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RawWordsFile{filePath: filePath, f: f, w: bufiopool.Writer(f), buf: make([]byte, 128)}, nil
+	return rawWordsFile(f), nil
+}
+
+func rawWordsFile(f *os.File) *RawWordsFile {
+	return &RawWordsFile{filePath: f.Name(), f: f, w: bufiopool.Writer(f), buf: make([]byte, 128)}
 }
 
 func (f *RawWordsFile) Flush() error {
