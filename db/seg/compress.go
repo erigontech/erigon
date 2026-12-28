@@ -110,6 +110,7 @@ type Compressor struct {
 	stopWorkersOnce  sync.Once
 	superstrings     chan []uint16
 	uncompressedFile *RawWordsFile
+	rawLengths       map[uint64]uint64
 	tmpDir           string // temporary directory to use for ETL when building dictionary
 	logPrefix        string
 
@@ -305,9 +306,19 @@ func (c *Compressor) AddUncompressedWord(word []byte) error {
 		default:
 		}
 	}
+	if c.noWordPatterns() {
+		if c.rawLengths == nil {
+			c.rawLengths = make(map[uint64]uint64)
+		}
+		c.rawLengths[uint64(len(word))+1]++
+	}
 
 	c.uncompressedBytes += len(word)
 	return c.uncompressedFile.AppendUncompressed(word)
+}
+
+func (c *Compressor) noWordPatterns() bool {
+	return c.superstringCount == 0 && len(c.superstring) == 0
 }
 
 func (c *Compressor) Compress() error {
@@ -325,7 +336,7 @@ func (c *Compressor) Compress() error {
 	// Detect the fast path before sending the last superstring: if no superstrings were
 	// ever produced (neither overflow nor the current partial one), then no words were
 	// submitted for word-level compression, so the pattern dictionary will always be empty.
-	noWordPatterns := c.superstringCount == 0 && len(c.superstring) == 0
+	noWordPatterns := c.noWordPatterns()
 	if len(c.superstring) > 0 {
 		if err := c.sendSuperstring(); err != nil {
 			return err
@@ -373,7 +384,7 @@ func (c *Compressor) Compress() error {
 			coll.Close()
 		}
 		c.suffixCollectors = nil
-		if err := compressNoWordPatterns(c.logPrefix, cf, c.uncompressedFile, c.lvl, c.logger); err != nil {
+		if err := compressNoWordPatterns(c.logPrefix, cf, c.uncompressedFile, c.rawLengths, c.lvl, c.logger); err != nil {
 			return err
 		}
 	} else {
