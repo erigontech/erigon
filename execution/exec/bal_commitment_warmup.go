@@ -446,7 +446,7 @@ func logSampleFailure(domain kv.Domain, err error) {
 	}
 }
 
-// prefetchBALState reads into the page cache, in io_uring batches, the file pages of the BAL's accounts, storage and code
+// prefetchBALState reads into the page cache, in io_uring batches, the file pages of the BAL's accounts and storage
 // in the domains that cold marks, and reports whether the storage batch read without error.
 func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList, cold coldState) (storageRead bool) {
 	started := time.Now()
@@ -460,7 +460,7 @@ func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList
 		}
 	}
 	var wg sync.WaitGroup
-	var accErr, slotErr, codeErr error
+	var accErr, slotErr error
 	keys := 0
 	if cold.accounts {
 		keys += len(accs)
@@ -471,13 +471,19 @@ func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList
 		wg.Go(func() { slotErr = prefetchDomain(ctx, db, kv.StorageDomain, slots) })
 	}
 	wg.Wait()
-	// Code is read after the accounts: an op that needs only the account must not wait behind code pages.
-	if cold.code {
-		keys += len(accs)
-		codeErr = prefetchDomain(ctx, db, kv.CodeDomain, accs)
-	}
-	logBatchPrefetch(ctx, "state", keys, started, firstFailure(accErr, slotErr, codeErr))
+	logBatchPrefetch(ctx, "state", keys, started, firstFailure(accErr, slotErr))
 	return cold.storage && slotErr == nil
+}
+
+// prefetchBALCode reads into the page cache, in an io_uring batch, the code file pages of the BAL's accounts.
+func prefetchBALCode(ctx context.Context, db kv.RoDB, bal types.BlockAccessList) {
+	started := time.Now()
+	accs := make([][]byte, len(bal))
+	for i := range bal {
+		accs[i] = bal[i].Address[:]
+	}
+	err := prefetchDomain(ctx, db, kv.CodeDomain, accs)
+	logBatchPrefetch(ctx, "code", len(accs), started, err)
 }
 
 // prefetchBALCommitment reads into the page cache, in io_uring batches, the file pages of the BAL's commitment trie,
