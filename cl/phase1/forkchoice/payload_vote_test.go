@@ -1283,6 +1283,8 @@ func (g optimisticTestGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHe
 	return headerOfBlock(g.blocks, root)
 }
 
+func (g optimisticTestGraph) AnchorRoot() common.Hash { return common.Hash{0xaa} }
+
 func (g optimisticTestGraph) IsBlockRetained(root common.Hash) bool {
 	return g.blocks[root] != nil
 }
