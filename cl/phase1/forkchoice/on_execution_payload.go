@@ -879,6 +879,11 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		_, retained := f.forkGraph.GetHeader(root)
+		return !retained
+	})
+
 	linksToPrune := make(map[common.Hash]*optimisticPayload)
 	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
 	collect := func(key, entry any) bool {
