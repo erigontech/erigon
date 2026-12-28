@@ -223,7 +223,7 @@ func TestBlobsByIdentifiersRejectsOversizedPrefix(t *testing.T) {
 			clock.EXPECT().GetCurrentEpoch().Return(tc.epoch)
 			c := &ConsensusHandlers{beaconConfig: &cfg, ethClock: clock}
 			stream := &envelopeHandlerStream{request: bytes.NewReader(binary.AppendUvarint(nil, tc.size))}
-			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
+			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
 			code, err := stream.response.ReadByte()
 			require.NoError(t, err)
 			require.Equal(t, byte(InvalidRequestPrefix), code)
