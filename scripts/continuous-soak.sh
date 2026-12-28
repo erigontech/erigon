@@ -25,6 +25,8 @@
 #   ITER                 sub-iters per cycle (forwarded to unwind-fresh-sync-then-soak; default: 5)
 #   RANDOMIZE_DEPTHS     forwarded to unwind-fresh-sync-then-soak (default: true)
 #   RESULTS_DIR          per-cycle result dirs live here (default: /erigon/tmp/continuous-soak-results)
+#   RUN_ID               names this campaign's evidence dir (default: UTC timestamp)
+#   EXTERNAL_RETRY_LIMIT retries for a leg an upstream outage ended (default: 2)
 
 set -eu
 
@@ -35,9 +37,17 @@ PUB_HTTP_PORT="${PUB_HTTP_PORT:-19845}"
 ITER="${ITER:-5}"
 RANDOMIZE_DEPTHS="${RANDOMIZE_DEPTHS:-true}"
 RESULTS_DIR="${RESULTS_DIR:-/erigon/tmp/continuous-soak-results}"
+# Cycle dirs used to be keyed on number and leg alone, so the next campaign
+# overwrote the evidence of the one that failed. A campaign that cannot say
+# why it stopped cannot be fixed: three of the thirteen runs in the week to
+# 2026-12-28 lost their cause that way, including the longest.
+EXTERNAL_RETRY_LIMIT="${EXTERNAL_RETRY_LIMIT:-2}"
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_DIR="$RESULTS_DIR/run-$RUN_ID"
 MASTER_PUBLISHER_DATADIR="${MASTER_PUBLISHER_DATADIR:-/erigon/tmp/erigon-hoodi-master-publisher}"
 
-mkdir -p "$RESULTS_DIR"
+mkdir -p "$RUN_DIR"
+echo "[continuous-soak] evidence for this run → $RUN_DIR"
 
 next_leg() {
   # $1 = current leg letter
@@ -223,6 +233,21 @@ consumer_log_cat() {
   return 0
 }
 
+# The leg records every iteration in a CSV and its own poll log, both under
+# /tmp with no tie to the cycle that produced them. They are the only record of
+# what each sub-run did, so they belong in the cycle dir with everything else.
+# The leg names both on its last line.
+preserve_leg_artifacts() {
+  local out="$1" line csv drv
+  line=$(grep -m1 -oE '^soak rc=[0-9]+ csv=\S+ driver=\S+' "$out/soak.log" 2>/dev/null || true)
+  [[ -n "$line" ]] || return 0
+  csv=${line#*csv=}; csv=${csv%% driver=*}
+  drv=${line##*driver=}
+  [[ -f "$csv" ]] && cp -a "$csv" "$out/iterations.csv"
+  [[ -f "$drv" ]] && gzip -c "$drv" >"$out/leg-poll.log.gz"
+  return 0
+}
+
 preserve_consumer_logs() {
   local out="$1" f
   while read -r f; do
@@ -332,16 +357,47 @@ unseeded_publisher_files() {
 fresh_cycle_dir() {
   local dir="$1"
   case "$dir" in
-    "$RESULTS_DIR"/cycle-*) ;;
+    "$RUN_DIR"/cycle-*) ;;
     *) echo "[continuous-soak] refusing to clear $dir — not a cycle dir" >&2; exit 1 ;;
   esac
   rm -rf "$dir"
   mkdir -p "$dir"
 }
 
+# What ended a leg decides whether the campaign has learned anything. A node
+# defect is the verdict; a third party answering 500 is not. At the ~180 legs a
+# two-week run needs, an outage upstream will end the campaign on its own
+# unless it is named and retried.
+#
+# Deliberately narrow: only the remote checkpoint-sync dependency qualifies.
+# A publisher that dies on its own salt or halts its initial sync is this
+# code's defect and must stay the verdict.
+leg_failure_is_external() {
+  local out="$1"
+  if grep -qE "checkpoint sync failed, bad status code 5[0-9][0-9]" "$out/soak.log" 2>/dev/null; then
+    return 0
+  fi
+  local f
+  for f in "$out"/consumer-*.log.gz; do
+    [[ -e "$f" ]] || continue
+    if gzip -cd "$f" 2>/dev/null \
+         | grep -qE "checkpoint sync failed, bad status code 5[0-9][0-9]"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Every cycle dir says what class its outcome was, so a later reader does not
+# have to re-derive it from the logs.
+record_leg_class() {
+  local out="$1" rc="$2" class="$3"
+  echo "[continuous-soak] class=$class rc=$rc" | tee -a "$out/verdict.txt"
+}
+
 run_leg_p() {
   local cycle="$1"
-  local out="$RESULTS_DIR/cycle-$(printf '%03d' "$cycle")-legP"
+  local out="$RUN_DIR/cycle-$(printf '%03d' "$cycle")-legP"
   fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg P → $out"
   local rc=0
@@ -353,12 +409,13 @@ run_leg_p() {
     >"$out/soak.log" 2>&1 || rc=$?
   echo "$rc" >"$out/exit-code"
   preserve_consumer_logs "$out"
+  preserve_leg_artifacts "$out"
   return "$rc"
 }
 
 run_leg_m() {
   local cycle="$1"
-  local out="$RESULTS_DIR/cycle-$(printf '%03d' "$cycle")-legM"
+  local out="$RUN_DIR/cycle-$(printf '%03d' "$cycle")-legM"
   fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg M → $out"
 
@@ -416,6 +473,7 @@ run_leg_m() {
     >"$out/soak.log" 2>&1 || rc=$?
   echo "$rc" >"$out/exit-code"
   preserve_consumer_logs "$out"
+  preserve_leg_artifacts "$out"
 
   if [[ "$rc" == "0" ]]; then
     assert_publisher_route_used "$out" || return 2
@@ -439,6 +497,7 @@ run_leg_m() {
 
 leg="$START_LEG"
 cycle=1
+external_retries=0
 while [[ "$CYCLES" == "0" || "$cycle" -le "$CYCLES" ]]; do
   rc=0
   case "$leg" in
@@ -446,10 +505,27 @@ while [[ "$CYCLES" == "0" || "$cycle" -le "$CYCLES" ]]; do
     M) run_leg_m "$cycle" || rc=$? ;;
     *) echo "unknown leg $leg" >&2; exit 1 ;;
   esac
+  out="$RUN_DIR/cycle-$(printf '%03d' "$cycle")-leg$leg"
+  if [[ "$rc" != "0" ]] && leg_failure_is_external "$out"; then
+    record_leg_class "$out" "$rc" external
+    if [[ "$external_retries" -lt "$EXTERNAL_RETRY_LIMIT" ]]; then
+      external_retries=$((external_retries + 1))
+      # The retry re-enters fresh_cycle_dir, which empties the dir, so the
+      # attempt that failed has to be moved aside to survive its own retry.
+      mv "$out" "$out.external-attempt-$external_retries"
+      echo "[continuous-soak] cycle $cycle leg $leg failed on an external dependency — retrying ($external_retries/$EXTERNAL_RETRY_LIMIT), attempt kept at $out.external-attempt-$external_retries" >&2
+      continue
+    fi
+    echo "[continuous-soak] cycle $cycle leg $leg failed on an external dependency $external_retries time(s) — stopping" >&2
+    exit "$rc"
+  fi
   if [[ "$rc" != "0" ]]; then
+    record_leg_class "$out" "$rc" node
     echo "[continuous-soak] cycle $cycle leg $leg FAILED with rc=$rc — stopping" >&2
     exit "$rc"
   fi
+  record_leg_class "$out" 0 ok
+  external_retries=0
   echo "[continuous-soak] cycle $cycle leg $leg OK"
   leg=$(next_leg "$leg")
   cycle=$((cycle + 1))
