@@ -588,9 +588,10 @@ func TestExchangeResendsLostColumnsTogether(t *testing.T) {
 		for column := range uint64(3) {
 			a.offer(testColumn(column + 1))
 		}
-		require.Len(t, n.sentCells(), 3)
+		sent := []string{"a>b 1:[0 1 2]", "a>b 2:[0 1 2]", "a>b 3:[0 1 2]"}
+		require.ElementsMatch(t, sent, n.sentCells())
 		wait(repeatInterval + refreshInterval)
-		require.Len(t, n.sentCells(), 6, "a resend does not delay the ones of other columns")
+		require.ElementsMatch(t, slices.Concat(sent, sent), n.sentCells(), "a resend does not delay the ones of other columns")
 	})
 }
 
@@ -967,7 +968,9 @@ func TestInspectRPCCutsLongGroupID(t *testing.T) {
 		rpc := &pubsub.RPC{RPC: pb.RPC{Partial: &pb.PartialMessagesExtension{GroupID: id}}}
 		require.NoError(t, inspectRPC("a", rpc))
 		require.Equal(t, id[:min(length, groupIDLength+1)], rpc.Partial.GroupID)
-		require.LessOrEqual(t, cap(rpc.Partial.GroupID), 2*groupIDLength, "the long array can be freed")
+		if length > groupIDLength {
+			require.NotSame(t, &id[0], &rpc.Partial.GroupID[0], "the long array can be freed")
+		}
 	}
 	_, err := decodeGroupID(append(slices.Clone(testGroupID), 0))
 	require.Error(t, err)
