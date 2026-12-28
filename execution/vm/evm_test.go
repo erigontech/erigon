@@ -1079,12 +1079,14 @@ func TestStaticCallTouch(t *testing.T) {
 		return ts, writes
 	}
 
-	t.Run("absent account is not created", func(t *testing.T) {
-		ts, _ := run(t, absent, false)
-		exist, err := ts.Exist(absent)
-		require.NoError(t, err)
-		require.False(t, exist)
-	})
+	for _, aura := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent account is not created, aura=%t", aura), func(t *testing.T) {
+			ts, _ := run(t, absent, aura)
+			exist, err := ts.Exist(absent)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
 	t.Run("existing empty account is removed", func(t *testing.T) {
 		_, writes := run(t, empty, false)
 		bal, ok := writes.GetBalance(empty)
