@@ -2086,7 +2086,7 @@ const (
 )
 
 func wipedByDestruct(path AccountPath) bool {
-	return path == AddressPath || path == BalancePath || path == NoncePath || path == CodeSizePath || path == StoragePath
+	return path == AddressPath || path == BalancePath || path == StoragePath
 }
 
 // liveStorageValue is the validator's storage reader. Storage is the one path that needs a
@@ -2147,16 +2147,6 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		// stays valid while that destruct holds and no later write revives the field.
 		if destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex); ok && sdRR.resolved() && destructed &&
 			version.TxIndex == sdRR.DepIdx() && version.Incarnation == sdRR.Incarnation() {
-			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
-				return VersionInvalid
-			}
-			return VersionValid
-		}
-	}
-	if !recursive && source == MapRead && (path == CodePath || path == CodeSizePath) {
-		// A wiped code read is recorded at an in-block destruct, which a later revival
-		// may hide from the latest SelfDestruct cell; only a code write above it ends it.
-		if sdVer, ok := vm.selfDestructInRange(addr, version.TxIndex, version.TxIndex+1, true); ok && sdVer == version {
 			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
 				return VersionInvalid
 			}
@@ -2404,8 +2394,11 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
 		if hdr.wiped {
 			state, _, at, inc := vm.AccountLifecycleAt(addr, txIdx)
-			if state == LifecycleLive || at != hdr.Version.TxIndex || inc != hdr.Version.Incarnation {
+			if state == LifecycleLive {
 				return VersionInvalid
+			}
+			if v := checkVersion(hdr.Version, Version{TxIndex: at, Incarnation: inc}); v != VersionValid {
+				return v
 			}
 			// A balance-only revival changes the hash from nil to empty without a hash write.
 			if path == CodeHashPath && (state == LifecycleRevived) != (rs.codeHash[addr].Val == accounts.EmptyCodeHash) {

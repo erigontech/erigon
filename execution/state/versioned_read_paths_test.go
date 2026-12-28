@@ -1456,7 +1456,11 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			bal, err := ts.GetBalance(addr)
 			require.NoError(t, err)
 			require.Equal(t, want, bal.Uint64())
-			if firstRead == "balance" {
+			if firstRead == "balance" || firstRead == "balance with own write" {
+				reads := ts.Reads()
+				prior, ok := reads.GetBalance(addr)
+				require.True(t, ok && prior.wiped)
+				require.Equal(t, Version{TxIndex: 0}, prior.Version)
 				require.Equal(t, VersionInvalid, validateReads(vm, ts, 2))
 			}
 		})

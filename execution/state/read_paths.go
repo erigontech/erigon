@@ -405,9 +405,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		// Track the current marker and the original wipe separately.
 		if r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt {
 			r.outcome = outcomeReturnZero
-			if path == CodePath || path == CodeSizePath {
-				r.outcome = outcomeReturnDefault
-			}
 			if !commited {
 				recordWipedRead(s, addr, path, key, r.life)
 			}
@@ -1070,7 +1067,7 @@ func readClearedByCreate(s *TransactionState, hdr ReadHeader, r *readPathResult)
 
 // A later write can change a wiped field without updating the self-destruct marker.
 func recordWipedFieldRead(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, wipe Version, outcome readPathOutcome) {
-	hdr := ReadHeader{Source: MapRead, Version: wipe, wiped: true}
+	hdr := ReadHeader{Source: MapRead, Version: wipe, wiped: path != StoragePath}
 	switch path {
 	case CodeHashPath:
 		hash := accounts.NilCodeHash

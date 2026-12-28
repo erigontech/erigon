@@ -575,6 +575,34 @@ func TestEstimateReexecWaitsForWriterCommit(t *testing.T) {
 	require.Same(t, pt, pe.pool.pop())
 }
 
+func TestWipedReadTracksRepublishedWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 0}
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	reader := state.NewWithVersionMap(state.NewNoopReader(), be.blockState.VersionMap)
+	defer reader.Close()
+	reader.WithTxContext(1, 3)
+	balance, err := reader.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reader.Reads())
+	require.True(t, be.validateNow(3))
+
+	writer.Incarnation++
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	require.False(t, be.validateNow(3))
+	stale, blocker, scanned := be.staleReadSet(3, be.blockIO.ReadSet(3))
+	require.True(t, stale)
+	require.True(t, scanned)
+	require.Equal(t, -1, blocker, "same writer already republished")
+
+	be.blockState.WriteSelfDestruct(addr, state.Version{TxIndex: 1}, true, true)
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 1, blocker, "wait for the new writer, not the unrelated predecessor")
+}
+
 func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
 	_, be := newPoolUnit(t, 4)
 	be.blockIO = &state.VersionedIO{}
