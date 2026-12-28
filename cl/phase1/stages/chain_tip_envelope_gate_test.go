@@ -561,7 +561,11 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f, store, _ := newAnchorGateFixture(t)
 			hits := countCheckpointRequests(t, f.cfg)
-			f.cfg.beaconCfg.GloasForkEpoch = test.forkEpoch
+			anchorCfg := *f.cfg.beaconCfg
+			anchorCfg.GloasForkEpoch = test.forkEpoch
+			anchorState := state.New(&anchorCfg)
+			require.NoError(t, f.graph.parentState.CopyInto(anchorState))
+			f.graph.parentState = anchorState
 			header := f.graph.parentState.LatestBlockHeader()
 			header.Slot = test.blockSlot
 			f.graph.parentState.SetLatestBlockHeader(&header)
