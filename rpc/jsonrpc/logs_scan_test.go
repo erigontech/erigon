@@ -18,7 +18,9 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -28,6 +30,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -40,8 +44,7 @@ const (
 	manyLogsTxsPerBlock = 40
 )
 
-// newManyLogsChain has one log per tx, enough of them for a parallel scan. The last block has none,
-// so a query up to the block before it does not use the logs cached for the head.
+// newManyLogsChain has one log per tx, enough of them for a parallel scan.
 func newManyLogsChain(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModuleTester, filters.FilterCriteria) {
 	t.Helper()
 	require.Greater(t, manyLogsBlocks*txsPerBlock, logScanMinParallel)
@@ -57,10 +60,7 @@ func newManyLogsChain(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModu
 	}))
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	nonce := uint64(0)
-	pack, err := m.GenerateChain(manyLogsBlocks+1, func(i int, b *blockgen.BlockGen) {
-		if i == manyLogsBlocks {
-			return
-		}
+	pack, err := m.GenerateChain(manyLogsBlocks, func(_ int, b *blockgen.BlockGen) {
 		for range txsPerBlock {
 			txn, err := types.SignTx(types.NewTransaction(nonce, emitter, new(uint256.Int), 50_000, uint256.NewInt(100*common.GWei), nil), *signer, key)
 			require.NoError(t, err)
@@ -73,14 +73,51 @@ func newManyLogsChain(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModu
 	return m, filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(manyLogsBlocks), Addresses: []common.Address{emitter}}
 }
 
-type beginCountDB struct {
+// helperReadDB makes the request wait at its first receipt until a helper has read one, or failed to.
+type helperReadDB struct {
 	kv.TemporalRoDB
-	begins atomic.Int32
+	helperErr  error // returned by the receipt reads of the helpers
+	begins     atomic.Int32
+	helperRead chan struct{}
+	once       sync.Once
 }
 
-func (db *beginCountDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
-	db.begins.Add(1)
-	return db.TemporalRoDB.BeginTemporalRo(ctx)
+func (db *helperReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic
+	if err != nil {
+		return nil, err
+	}
+	return &helperReadTx{TemporalTx: tx, db: db, ctx: ctx, helper: db.begins.Add(1) > 1}, nil
+}
+
+type helperReadTx struct {
+	kv.TemporalTx
+	db     *helperReadDB
+	ctx    context.Context
+	helper bool
+}
+
+func (tx *helperReadTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(membatchwithdb.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *helperReadTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if name != kv.RCacheDomain {
+		return tx.TemporalTx.HistorySeek(name, k, ts)
+	}
+	if !tx.helper {
+		select {
+		case <-tx.db.helperRead:
+		case <-tx.ctx.Done():
+			return nil, false, tx.ctx.Err()
+		}
+		return tx.TemporalTx.HistorySeek(name, k, ts)
+	}
+	defer tx.db.once.Do(func() { close(tx.db.helperRead) })
+	if tx.db.helperErr != nil {
+		return nil, false, tx.db.helperErr
+	}
+	return tx.TemporalTx.HistorySeek(name, k, ts)
 }
 
 func requireManyLogs(t *testing.T, logs types.Logs, txsPerBlock int) {
@@ -93,28 +130,34 @@ func requireManyLogs(t *testing.T, logs types.Logs, txsPerBlock int) {
 	}
 }
 
-// TestGetLogsParallelScanKeepsOrder pins that a large result is read with a helper and is in chain order.
-// It does not run in parallel: the other tests could hold every helper slot.
+// Not parallel: the other tests could hold every helper slot.
 func TestGetLogsParallelScanKeepsOrder(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
-	db := &beginCountDB{TemporalRoDB: m.DB}
-	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(m.Ctx, crit))
-	require.NoError(t, err)
-	requireManyLogs(t, logs, manyLogsTxsPerBlock)
-	require.Greater(t, db.begins.Load(), int32(1), "no helper opened a read tx")
+	for name, helperErr := range map[string]error{
+		"helper reads": nil,
+		"helper fails": errors.New("helper read failed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &helperReadDB{TemporalRoDB: m.DB, helperErr: helperErr, helperRead: make(chan struct{})}
+			api := newEthApiForTest(newBaseApiForTest(m), db, nil, nil)
+			logs, err := logsOf(api.GetLogs(readTxLimitCtx(t, m.Ctx), crit))
+			require.NoError(t, err)
+			requireManyLogs(t, logs, manyLogsTxsPerBlock)
+		})
+	}
 }
 
-// TestGetLogsParallelScanUnderReadTxLimit pins that a large result needs no read tx but the request's.
+// Not parallel: the other tests could hold every helper slot.
 func TestGetLogsParallelScanUnderReadTxLimit(t *testing.T) {
-	t.Parallel()
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
-	api := newEthApiForTest(newBaseApiForTest(m), newReadTxLimitDB(m.DB, 1), nil, nil)
-	logs, err := logsOf(api.GetLogs(readTxLimitCtx(t, m.Ctx), crit))
+	var begins atomic.Int64
+	db := &countTemporalBeginsDB{TemporalRoDB: newReadTxLimitDB(m.DB, 1), begins: &begins}
+	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(readTxLimitCtx(t, m.Ctx), crit))
 	require.NoError(t, err)
 	requireManyLogs(t, logs, manyLogsTxsPerBlock)
+	require.Greater(t, begins.Load(), int64(1), "no helper asked for a read tx")
 }
 
-// TestGetLogsParallelScanMaxResults pins that the result cap counts the logs of all the readers.
 func TestGetLogsParallelScanMaxResults(t *testing.T) {
 	t.Parallel()
 	for name, txsPerBlock := range map[string]int{
@@ -139,7 +182,6 @@ func TestGetLogsParallelScanMaxResults(t *testing.T) {
 	}
 }
 
-// TestLogChunkQueueStopsOverMaxResults pins that no chunk is read once the result is over the cap.
 func TestLogChunkQueueStopsOverMaxResults(t *testing.T) {
 	t.Parallel()
 	m, _ := newManyLogsChain(t, manyLogsTxsPerBlock)
@@ -160,20 +202,20 @@ func TestLogChunkQueueStopsOverMaxResults(t *testing.T) {
 	const alreadyFound = 100
 	q := newLogChunkQueue(matches, alreadyFound, alreadyFound+logScanChunk)
 	require.Greater(t, len(q.chunks), 1)
-	reads := 0
-	for c := q.claim(); c != nil; c = q.claim() {
-		require.NoError(t, q.read(m.Ctx, s, c))
-		reads++
-	}
-	require.Equal(t, 1, reads)
+	require.NoError(t, q.drain(m.Ctx, s))
+	require.EqualValues(t, 1, q.next.Load())
+
+	s.maxResults = 1
+	q = newLogChunkQueue(matches, 0, s.maxResults)
+	require.ErrorContains(t, q.drain(m.Ctx, s), errExceedLogResults)
+	require.Nil(t, q.claim(), "a chunk over the cap by itself does not stop the other readers")
 }
 
-// TestLogScanHelperRejectsAnotherChain pins that a helper whose tx sees another chain reads nothing.
 func TestLogScanHelperRejectsAnotherChain(t *testing.T) {
 	t.Parallel()
-	m, _ := newManyLogsChain(t, manyLogsTxsPerBlock)
+	m := newLatestLogsTestChain(t)
 	s := &logScanner{api: newBaseApiForTest(m)}
-	q := newLogChunkQueue([]logMatch{{blockNum: manyLogsBlocks}}, 0, 0)
-	s.help(m.Ctx, m.DB, manyLogsBlocks, common.Hash{0xff}, q)
+	q := newLogChunkQueue([]logMatch{{blockNum: 1}}, 0, 0)
+	s.help(m.Ctx, m.DB, 1, common.Hash{0xff}, q)
 	require.Zero(t, q.next.Load(), "the helper claimed a chunk")
 }

@@ -441,15 +441,19 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, db kv.TemporalRoDB, tx kv.Tem
 	defer it.Close()
 
 	scanner := &logScanner{api: api, tx: tx, chainConfig: chainConfig, filter: filter, maxResults: maxResults}
+	batch := logScanBatch
+	if api.remoteBlocks {
+		batch = 1 // a remote tx can move to a newer view, so a match is read right after the index returns it
+	}
 	var matches []logMatch
 	for {
-		if matches, err = nextLogMatches(ctx, it, matches); err != nil {
+		if matches, err = nextLogMatches(ctx, it, matches, batch); err != nil {
 			return nil, err
 		}
 		if len(matches) == 0 {
 			return logs, nil
 		}
-		if db != nil && !api.remoteBlocks && len(matches) >= logScanMinParallel {
+		if db != nil && len(matches) >= logScanMinParallel {
 			logs, err = scanner.scanParallel(ctx, db, logs, matches)
 		} else {
 			logs, err = scanner.scan(ctx, logs, matches)

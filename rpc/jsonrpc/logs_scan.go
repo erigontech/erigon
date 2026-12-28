@@ -18,6 +18,7 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -38,13 +39,13 @@ import (
 
 const (
 	logScanBatch       = 4096 // matches read from the index before their receipts
-	logScanChunk       = 128  // least matches a reader claims at a time
+	logScanChunk       = 128  // matches a reader claims at a time, before the cut at a block boundary
 	logScanMinParallel = 512  // fewer matches are read by the request's goroutine alone
 	logScanHelpers     = 3    // most helpers of one request
 )
 
-// logScanSlots bounds the helpers of all requests: they are taken without waiting, so a busy node
-// scans every request on its own goroutine.
+// logScanSlots bounds the helpers of all requests. They are taken without waiting, so a request that
+// finds none free reads on its own goroutine alone.
 var logScanSlots = semaphore.NewWeighted(int64(max(1, runtime.GOMAXPROCS(0)/4)))
 
 // logMatch is one transaction the log index returned.
@@ -67,9 +68,9 @@ type logScanner struct {
 	cacheable bool
 }
 
-func nextLogMatches(ctx context.Context, it *rawdbv3.MapTxNum2BlockNumIter, matches []logMatch) ([]logMatch, error) {
+func nextLogMatches(ctx context.Context, it *rawdbv3.MapTxNum2BlockNumIter, matches []logMatch, limit int) ([]logMatch, error) {
 	matches = matches[:0]
-	for len(matches) < logScanBatch && it.HasNext() {
+	for len(matches) < limit && it.HasNext() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -147,7 +148,7 @@ type logChunk struct {
 	done    bool
 }
 
-// logChunks cuts matches at block boundaries, so no block is loaded by two readers.
+// logChunks cuts matches at block boundaries, so two readers of a batch never load the same block.
 func logChunks(matches []logMatch) []logChunk {
 	chunks := make([]logChunk, 0, len(matches)/logScanChunk+1)
 	for len(matches) > 0 {
@@ -193,10 +194,23 @@ func (q *logChunkQueue) claim() *logChunk {
 func (q *logChunkQueue) read(ctx context.Context, s *logScanner, c *logChunk) error {
 	logs, err := s.scan(ctx, nil, c.matches)
 	if err != nil {
+		if _, over := errors.AsType[*rpc.InvalidParamsError](err); over {
+			q.found.Add(int64(q.maxResults) + 1)
+		}
 		return err
 	}
 	c.logs, c.done = logs, true
 	q.found.Add(int64(len(logs)))
+	return nil
+}
+
+// drain reads chunks until none is left or the result is over maxResults.
+func (q *logChunkQueue) drain(ctx context.Context, s *logScanner) error {
+	for c := q.claim(); c != nil; c = q.claim() {
+		if err := q.read(ctx, s, c); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -227,10 +241,8 @@ func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs 
 		})
 	}
 
-	for c := q.claim(); c != nil; c = q.claim() {
-		if err := q.read(ctx, s, c); err != nil {
-			return nil, err
-		}
+	if err := q.drain(ctx, s); err != nil {
+		return nil, err
 	}
 	wg.Wait()
 
@@ -269,11 +281,7 @@ func (s *logScanner) help(ctx context.Context, db kv.TemporalRoDB, last uint64, 
 		return
 	}
 	h := &logScanner{api: s.api, tx: tx, chainConfig: s.chainConfig, filter: s.filter, maxResults: s.maxResults}
-	for c := q.claim(); c != nil; c = q.claim() {
-		if err := q.read(ctx, h, c); err != nil {
-			return
-		}
-	}
+	_ = q.drain(ctx, h) // the caller reads a failed chunk again and gets its error
 }
 
 func errTooManyLogs(maxResults int) error {
