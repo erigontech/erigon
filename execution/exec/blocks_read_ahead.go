@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -36,6 +37,7 @@ type BlockReadAheader struct {
 	bals    *lru.Cache[common.Hash, *types.BlockAccessListSidecar]
 
 	recoveries *lru.Cache[common.Hash, *SendersRecovery]
+	senders    *types.SenderCache
 
 	// The single permit belongs either to one warmup or to the code suspending
 	// warmup across an unwind. Warmups never wait for it: read-ahead is
@@ -73,6 +75,7 @@ func NewBlockReadAheader() *BlockReadAheader {
 	}
 	return &BlockReadAheader{
 		recoveries: recoveries,
+		senders:    types.NodeSenderCache(),
 		headers:    headers,
 		bodies:     bodies,
 		bals:       bals,
@@ -101,9 +104,12 @@ type cachePopulatingGetter struct {
 	view     cache.ReadView
 	snapshot cache.Frontier
 	stepSize uint64 // for the read txNum upper bound (last txNum of the read's step)
+	// Without a code phase the warmup does not write the addr→codeHash seed: exec reads it first but falls back to the
+	// cached account record.
+	skipCodeHashSeed bool
 }
 
-func readAheadGetter(ttx kv.TemporalTx, sc *cache.StateCache) execctxapi.StateGetter {
+func readAheadGetter(ttx kv.TemporalTx, sc *cache.StateCache, readsCode bool) execctxapi.StateGetter {
 	if sc == nil {
 		return execctx.NewTemporalTxStateGetter(ttx)
 	}
@@ -113,7 +119,7 @@ func readAheadGetter(ttx kv.TemporalTx, sc *cache.StateCache) execctxapi.StateGe
 		return execctx.NewTemporalTxStateGetter(ttx)
 	}
 	frontier := cache.FrontierWithStateVersion(debug, stateVersion)
-	getter := &cachePopulatingGetter{TemporalGetter: ttx, view: sc.View(frontier), stepSize: debug.StepSize()}
+	getter := &cachePopulatingGetter{TemporalGetter: ttx, view: sc.View(frontier), stepSize: debug.StepSize(), skipCodeHashSeed: !readsCode}
 	if !kv.UnderlyingTxIsWritable(ttx) {
 		getter.snapshot = frontier
 	}
@@ -121,17 +127,32 @@ func readAheadGetter(ttx kv.TemporalTx, sc *cache.StateCache) execctxapi.StateGe
 }
 
 func (cpg *cachePopulatingGetter) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if opts.MaxStep() == kv.NoStepBound {
+		if v, txNum, ok := cpg.view.GetVisible(name, k); ok {
+			if name == kv.AccountsDomain {
+				cpg.seedCodeHash(k, v, txNum)
+			}
+			return v, kv.Step(txNum / cpg.stepSize), nil
+		}
+	}
 	v, step, err := cpg.TemporalGetter.GetLatest(name, k, opts)
 	if err == nil && opts.MaxStep() == kv.NoStepBound {
 		readTxNum := cache.ClampFillTxNum(cpg.snapshot, name, step.LastTxNum(cpg.stepSize))
 		cpg.view.Fill(name, k, v, readTxNum)
 		if name == kv.AccountsDomain {
-			var codeHash common.Hash
-			copy(codeHash[:], accounts.DeserialiseV3CodeHash(v))
-			cpg.view.SeedAddrCodeHash(k, codeHash, readTxNum)
+			cpg.seedCodeHash(k, v, readTxNum)
 		}
 	}
 	return v, step, err
+}
+
+func (cpg *cachePopulatingGetter) seedCodeHash(addr, account []byte, txNum uint64) {
+	if cpg.skipCodeHashSeed {
+		return
+	}
+	if h := accounts.DeserialiseV3CodeHash(account); h != nil {
+		cpg.view.SeedAddrCodeHash(addr, common.Hash(h), txNum)
+	}
 }
 
 func (cpg *cachePopulatingGetter) GetCode(addr []byte, _ uint64) ([]byte, bool, error) {
@@ -253,7 +274,7 @@ func (bra *BlockReadAheader) markWarmupRunning() chan struct{} {
 
 // WaitForWarmup waits until neither a warmup nor a suspension owns the permit,
 // or until the context is cancelled. Call it before closing the database to
-// avoid waitTxsAllDoneOnClose hangs.
+// keep the database Close from waiting on the warmup's open txs.
 func (bra *BlockReadAheader) WaitForWarmup(ctx context.Context) {
 	if err := bra.warmupGate.Acquire(ctx, 1); err == nil {
 		bra.warmupGate.Release(1)
@@ -275,15 +296,15 @@ type senderError struct {
 func (e *senderError) Error() string { return e.err.Error() }
 func (e *senderError) Unwrap() error { return e.err }
 
-func StartSendersRecovery(ctx context.Context, signer *types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, func(int) *types.Signer { return signer }, txns)
+func StartSendersRecovery(ctx context.Context, senders *types.SenderCache, signer *types.Signer, txns types.Transactions) *SendersRecovery {
+	return startSendersRecovery(ctx, senders, func(int) *types.Signer { return signer }, txns)
 }
 
-func StartBatchSendersRecovery(ctx context.Context, signers []*types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, func(i int) *types.Signer { return signers[i] }, txns)
+func StartBatchSendersRecovery(ctx context.Context, senders *types.SenderCache, signers []*types.Signer, txns types.Transactions) *SendersRecovery {
+	return startSendersRecovery(ctx, senders, func(i int) *types.Signer { return signers[i] }, txns)
 }
 
-func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer, txns types.Transactions) *SendersRecovery {
+func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signerOf func(int) *types.Signer, txns types.Transactions) *SendersRecovery {
 	r := &SendersRecovery{done: make(chan struct{}), senders: make([]accounts.Address, len(txns)), failedTx: -1}
 	go func() {
 		defer close(r.done)
@@ -296,7 +317,7 @@ func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer,
 					if err := groupCtx.Err(); err != nil {
 						return err
 					}
-					from, err := signerOf(i).SenderWithContext(cryptoContext, txns[i])
+					from, err := senders.Sender(cryptoContext, signerOf(i), txns[i])
 					if err != nil {
 						return &senderError{txIndex: i, err: fmt.Errorf("%w: error recovering sender for tx=%x, %w", rules.ErrInvalidBlock, txns[i].Hash(), err)}
 					}
@@ -325,6 +346,8 @@ func (r *SendersRecovery) Wait(ctx context.Context) ([]accounts.Address, error) 
 func (r *SendersRecovery) FailedTx() int {
 	return r.failedTx
 }
+
+func (bra *BlockReadAheader) SenderCache() *types.SenderCache { return bra.senders }
 
 func (bra *BlockReadAheader) AddSendersRecovery(blockHash common.Hash, r *SendersRecovery) {
 	bra.recoveries.Add(blockHash, r)
@@ -470,6 +493,20 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 	}
 }
 
+var hexWarmupsOffLog sync.Once
+
+// balHexTrieWarmups reports whether the BAL trie warmup and the commitment branch batch prefetch run for variant:
+// both read hex-patricia branch keys, so commitment v3 runs neither.
+func balHexTrieWarmups(variant commitment.TrieVariant) bool {
+	if variant != commitment.VariantCommitmentV3 {
+		return true
+	}
+	hexWarmupsOffLog.Do(func() {
+		log.Info("[warmBAL] commitment v3: the BAL trie warmup and the commitment branch batch prefetch read hex-patricia keys, both off")
+	})
+	return false
+}
+
 func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.BlockAccessList, txns types.Transactions, codeMode balCodeWarmupMode, workers int) error {
 	var txCodeDestinations map[accounts.Address]struct{}
 	if codeMode == balCodeWarmupTxnDestinations {
@@ -483,15 +520,20 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 		return balCommitmentWarmupKeys(bal)
 	})
 	var group errgroup.Group
-	if dbg.TrieBALWarmupers > 0 {
+	hexWarmups := balHexTrieWarmups(execctx.PickTrieVariant())
+	if dbg.TrieBALWarmupers > 0 && hexWarmups {
 		group.Go(func() error {
 			return warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
 		})
 	}
 	var cold coldState
 	if mmap.NewProbe() != nil {
+		prefetchTrie := prefetchBALCommitment
+		if !hexWarmups {
+			prefetchTrie = prefetchBALCommitmentV3
+		}
 		group.Go(func() error {
-			prefetchBALCommitment(ctx, db, trieKeys())
+			prefetchTrie(ctx, db, trieKeys())
 			return nil
 		})
 		cold = stateKeysCold(ctx, db, bal)
@@ -544,7 +586,7 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 			if !ok {
 				return errors.New("BAL warmup requires a temporal read transaction")
 			}
-			stateReader := state.NewReaderV3(readAheadGetter(ttx, bra.stateCache))
+			stateReader := state.NewReaderV3(readAheadGetter(ttx, bra.stateCache, codeMode != balCodeWarmupNone))
 			tasksProcessed := 0
 			for {
 				select {
@@ -601,7 +643,7 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 			if !ok {
 				return errors.New("transaction warmup requires a temporal read transaction")
 			}
-			stateReader := state.NewReaderV3(readAheadGetter(ttx, bra.stateCache))
+			stateReader := state.NewReaderV3(readAheadGetter(ttx, bra.stateCache, true))
 			for txIdx := start; txIdx < end; txIdx++ {
 				select {
 				case <-workerCtx.Done():

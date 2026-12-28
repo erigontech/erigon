@@ -16,6 +16,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
@@ -59,6 +61,40 @@ func TestStepRebaseKeepBlocksResetsExecStateAndKeepsChaindata(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), rebased.StepSize)
 	require.Equal(t, uint64(8), rebased.StepsInFrozenFile)
+}
+
+func TestStepRebaseKeepBlocksClearsChaindataOfTheOtherTrie(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+	writeTestErigonDBSettings(t, dirs, 16, 4)
+	_, err := state.GetStateIndicesSalt(dirs, true, logger)
+	require.NoError(t, err)
+	writeTestChaindata(t, dirs)
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	legacyStateKey := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, legacyStateKey, []byte("legacy-state"))
+	}))
+	db.Close()
+
+	require.NoError(t, withStepRebaseAgg(t.Context(), dirs, true, logger, func(*state.Aggregator) error { return nil }))
+	settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
+	require.NoError(t, err)
+	plan, err := buildStepRebasePlan(dirs, settings, 8, true, 0, logger)
+	require.NoError(t, err)
+	require.NoError(t, applyStepRebasePlan(t.Context(), dirs, plan, logger))
+
+	tx, err := openTestChaindata(t, dirs).BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	legacyState, err := tx.Has(kv.TblCommitmentVals, legacyStateKey)
+	require.NoError(t, err)
+	require.False(t, legacyState)
 }
 
 func TestStepRebaseDeletesChaindataByDefault(t *testing.T) {

@@ -76,7 +76,9 @@ func TestByteBasedUint64Slice(t *testing.T) {
 	newUint64Slice := NewUint64Slice(sliceSize)
 	err = newUint64Slice.DecodeSSZ(buf, 0)
 	require.NoError(t, err)
-	assert.Equal(t, uint64Slice, newUint64Slice)
+	decoded, err := newUint64Slice.EncodeSSZ(nil)
+	require.NoError(t, err)
+	assert.Equal(t, buf, decoded)
 
 	// Test HashSSZ
 	hash, err := uint64Slice.HashVectorSSZ()

@@ -18,8 +18,11 @@ package vm
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 )
@@ -102,6 +105,22 @@ func TestMemoryResizeZeroesReusedBuffer(t *testing.T) {
 	}
 }
 
+// TestMemoryGrowsWordByWordOverLentBuffer pins the zeroes of a lent buffer, which comes dirty and with no bytes
+// known to be zero, grown one word at a time, as a contract writing past its memory end grows it.
+func TestMemoryGrowsWordByWordOverLentBuffer(t *testing.T) {
+	t.Parallel()
+	m := Memory{store: bytes.Repeat([]byte{0xFF}, memoryPageSize)[:0]}
+
+	word := make([]byte, 32)
+	for size := uint64(32); size <= memoryPageSize; size += 32 {
+		m.Resize(size)
+		if got := m.store[size-32:]; !bytes.Equal(got, word) {
+			t.Fatalf("grow to %d: new word %#x", size, got)
+		}
+		m.store[size-1] = 0xEE
+	}
+}
+
 func TestMemoryResizeCapacity(t *testing.T) {
 	t.Parallel()
 	var m Memory
@@ -119,5 +138,80 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	m.Resize(2*memoryPageSize + 32)
 	if got := cap(m.store); got != 4*memoryPageSize {
 		t.Fatalf("grow past two pages: cap %d, want %d", got, 4*memoryPageSize)
+	}
+}
+
+// TestAllocatedWriteZeroLength pins that writing zero bytes needs no memory at
+// any offset, as calcMemSize64 has it, while a non-empty write must fit.
+func TestAllocatedWriteZeroLength(t *testing.T) {
+	t.Parallel()
+	var m Memory
+	huge := new(uint256.Int).Lsh(uint256.NewInt(1), 200)
+	zero, one, seven := uint256.NewInt(0), uint256.NewInt(1), uint256.NewInt(7)
+	if !m.allocatedWrite(seven, zero) || !m.allocatedWrite(huge, zero) {
+		t.Fatal("zero bytes at any offset need no memory")
+	}
+	if m.allocatedWrite(zero, one) || m.allocatedWrite(zero, huge) {
+		t.Fatal("a byte does not fit in empty memory")
+	}
+	m.Resize(32)
+	if !m.allocatedWrite(uint256.NewInt(31), one) || m.allocatedWrite(uint256.NewInt(32), one) || m.allocatedWrite(huge, one) {
+		t.Fatal("one byte fits only inside the 32 allocated bytes")
+	}
+	if !m.allocatedWrite(zero, uint256.NewInt(32)) || m.allocatedWrite(one, uint256.NewInt(32)) {
+		t.Fatal("32 bytes fit only at offset 0")
+	}
+}
+
+func memoryCopyTestData(n int) []byte {
+	data := make([]byte, n)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
+	return data
+}
+
+// TestMemoryLargeCopies pins Set and Copy against plain copy for
+// lengths around memmoveChunk, including Copy overlaps in both directions.
+func TestMemoryLargeCopies(t *testing.T) {
+	t.Parallel()
+	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, memmoveThreshold - 1, memmoveThreshold, memmoveThreshold + 3, 3 * memmoveChunk} {
+		size := length + 2*memmoveChunk + 16
+		src := memoryCopyTestData(length)
+
+		var m Memory
+		m.Resize(uint64(size))
+		m.Set(3, uint64(length), src)
+		want := make([]byte, size)
+		copy(want[3:], src)
+		if !bytes.Equal(m.store, want) {
+			t.Fatalf("Set %d bytes", length)
+		}
+
+		initial := memoryCopyTestData(size)
+		for _, shift := range []int{1, memmoveChunk + 5, -1, -(memmoveChunk + 5)} {
+			dst, from := memmoveChunk+8, memmoveChunk+8+shift
+			copy(m.store, initial)
+			want = bytes.Clone(initial)
+			copy(want[dst:dst+length], want[from:from+length])
+			m.Copy(uint64(dst), uint64(from), uint64(length))
+			if !bytes.Equal(m.store, want) {
+				t.Fatalf("Copy %d bytes, src-dst %d", length, shift)
+			}
+		}
+	}
+}
+
+func TestMemorySetAliasedValue(t *testing.T) {
+	t.Parallel()
+	length := 2*memmoveChunk + 3
+	for _, valueSize := range []int{32, length - 1, length, length + 1} {
+		for _, shift := range []int{1, memmoveChunk + 1} {
+			m := Memory{store: memoryCopyTestData(length + shift)}
+			want := bytes.Clone(m.store)
+			copy(want[shift:shift+length], want[:valueSize])
+			m.Set(uint64(shift), uint64(length), m.store[:valueSize])
+			if !bytes.Equal(m.store, want) {
+				t.Fatalf("Set %d bytes from %d bytes lower into a %d-byte window", valueSize, shift, length)
+			}
+		}
 	}
 }

@@ -17,14 +17,19 @@
 package snapshotsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader/downloadergrpc"
 	"github.com/erigontech/erigon/db/kv"
@@ -33,20 +38,11 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
-)
-
-type CaplinMode int
-
-const (
-
-	// CaplinModeNone - no caplin mode
-	NoCaplin   CaplinMode = 1
-	OnlyCaplin CaplinMode = 2
-	AlsoCaplin CaplinMode = 3
 )
 
 func BuildDownloadRequest(
@@ -94,24 +90,21 @@ func adjustBlockPrune(blocks, minBlocksToDownload uint64) uint64 {
 // isBlobSidecarFile matches blob sidecar segments and their index, which is named after
 // the index (blocksidecars), not the segment type.
 func isBlobSidecarFile(name string) bool {
-	return strings.Contains(name, snaptype.BlobSidecars.Name()) || strings.Contains(name, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+	info, _, ok := snaptype.ParseFileName("", name)
+	return ok && info.Type != nil && info.Type.Enum() == snaptype.BlobSidecars.Enum()
 }
 
 // BlobRetention bounds the blob sidecar snapshots a bounded blob archive downloads.
 type BlobRetention struct {
-	SnapshotDir string
-	// FromSlot is the first slot the archive keeps; zero keeps every segment.
-	FromSlot uint64
-	// ServeWindowSlots is the spec blob-serving window plus one epoch of rounding slack. It is
-	// kept whatever FromSlot says, because the backfill never fills below the frozen blob tip.
+	SnapshotDir      string
 	ServeWindowSlots uint64
 }
 
 // downloadFloor returns the slot below which blob segments are skipped. The wall clock is not
 // known here, but it is at or past the newest preverified blob segment, so measuring the serving
 // window back from that segment's end never skips a slot the node still has to serve.
-func (r BlobRetention) downloadFloor(items snapcfg.PreverifiedItems) (uint64, error) {
-	if r.FromSlot == 0 {
+func (r BlobRetention) downloadFloor(fromSlot uint64, items snapcfg.PreverifiedItems) (uint64, error) {
+	if fromSlot == 0 {
 		return 0, nil
 	}
 	var tip uint64
@@ -126,7 +119,7 @@ func (r BlobRetention) downloadFloor(items snapcfg.PreverifiedItems) (uint64, er
 	if tip <= r.ServeWindowSlots {
 		return 0, nil
 	}
-	floor := min(r.FromSlot, tip-r.ServeWindowSlots)
+	floor := min(fromSlot, tip-r.ServeWindowSlots)
 	segments, err := snaptype.Segments(r.SnapshotDir)
 	if err != nil {
 		return 0, err
@@ -161,6 +154,126 @@ func isStateSnapshot(name string) bool {
 
 func isStateHistory(name string) bool {
 	return strings.HasPrefix(name, "idx") || strings.HasPrefix(name, "history") || strings.HasPrefix(name, "accessor")
+}
+
+func localV3CommitmentTip(dirs datadir.Dirs) (tip uint64, found bool, err error) {
+	entries, err := os.ReadDir(dirs.SnapDomain)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	var files []snaptype.FileInfo
+	for _, entry := range entries {
+		info, _, ok := snaptype.ParseFileName("", entry.Name())
+		if ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" && info.Version.Major >= 3 {
+			files = append(files, info)
+		}
+	}
+	slices.SortFunc(files, func(a, b snaptype.FileInfo) int { return cmp.Compare(a.From, b.From) })
+	for i := range files {
+		if files[i].From > tip {
+			break
+		}
+		tip = max(tip, files[i].To)
+	}
+	return tip, len(files) > 0, nil
+}
+
+// incompatibleCommitmentFiles returns the files to skip. True marks a file that cannot be
+// skipped: a domain file without compatible commitment, or a file of a commitment history
+// range that has both v2 and v3 files.
+func incompatibleCommitmentFiles(items snapcfg.PreverifiedItems, localV3Tip uint64) map[string]bool {
+	type stepRange struct {
+		history  bool
+		from, to uint64
+	}
+	type rangedFile struct {
+		stepRange
+		required bool
+	}
+	v3 := statecfg.ExperimentalCommitmentV3
+	dependents := make(map[string]bool)
+	for _, pair := range statecfg.DomainDependencies() {
+		dependents[pair[0].String()] = true
+	}
+	ranges := make(map[string]rangedFile)
+	compatible := make(map[stepRange]bool)
+	incompatible := make(map[stepRange]bool)
+	skipped := make(map[string]bool)
+	type historyFiles struct {
+		v2, v3 bool
+		names  []string
+	}
+	historyRanges := make(map[stepRange]*historyFiles)
+	for _, p := range items {
+		info, _, ok := snaptype.ParseFileName("", p.Name)
+		if !ok {
+			continue
+		}
+		r := stepRange{history: isStateHistory(p.Name), from: info.From, to: info.To}
+		if info.TypeString != kv.CommitmentDomain.String() {
+			if !r.history && dependents[info.TypeString] {
+				ranges[p.Name] = rangedFile{stepRange: r, required: true}
+			}
+			continue
+		}
+		if info.Ext == ".kv" || info.Ext == ".v" {
+			if r.history {
+				h := historyRanges[r]
+				if h == nil {
+					h = &historyFiles{}
+					historyRanges[r] = h
+				}
+				h.v2, h.v3 = h.v2 || info.Version.Major < 3, h.v3 || info.Version.Major >= 3
+				h.names = append(h.names, p.Name)
+			}
+			if (info.Version.Major >= 3) == v3 {
+				compatible[r] = true
+			} else {
+				incompatible[r] = true
+				skipped[p.Name] = false
+				if v3 && !r.history {
+					ranges[p.Name] = rangedFile{stepRange: r, required: true}
+				}
+			}
+		} else {
+			ranges[p.Name] = rangedFile{stepRange: r}
+		}
+	}
+	hasIncompatible := func(f rangedFile) bool {
+		if !f.required {
+			return incompatible[f.stepRange]
+		}
+		for r := range incompatible {
+			if !r.history && r.from < f.to && f.from < r.to {
+				return true
+			}
+		}
+		return false
+	}
+	mixed := make(map[stepRange]bool)
+	for r, h := range historyRanges {
+		if !h.v2 || !h.v3 {
+			continue
+		}
+		mixed[r] = true
+		for _, name := range h.names {
+			skipped[name] = true
+		}
+	}
+	for name, f := range ranges {
+		if mixed[f.stepRange] {
+			skipped[name] = true
+			continue
+		}
+		if compatible[f.stepRange] || f.required && f.to <= localV3Tip || !v3 && !hasIncompatible(f) {
+			continue
+		}
+		skipped[name] = f.required
+	}
+	return skipped
 }
 
 func canSnapshotBePruned(name string) bool {
@@ -468,10 +581,10 @@ func unblackListFilesBySubstring(blackList map[string]struct{}, strs ...string) 
 func SnapshotsToDownload(
 	ctx context.Context,
 	logPrefix string,
-	headerchain, blobs, caplinState bool,
+	headerchain bool,
+	caplinRetention clparams.CaplinRetention,
 	blobRetention BlobRetention,
 	prune prune.Mode,
-	caplin CaplinMode,
 	tx kv.Tx,
 	blockReader BlockReader,
 	cc *chain.Config,
@@ -537,33 +650,30 @@ func SnapshotsToDownload(
 	}
 
 	blobFloor := uint64(0)
-	if !headerchain && blobs && caplin != NoCaplin {
+	if !headerchain && caplinRetention.Blocks && caplinRetention.Sidecars.Archive {
 		var err error
-		blobFloor, err = blobRetention.downloadFloor(preverifiedBlockSnapshots.Items)
+		blobFloor, err = blobRetention.downloadFloor(caplinRetention.Sidecars.Slot, preverifiedBlockSnapshots.Items)
 		if err != nil {
 			return nil, err
 		}
 		if blobFloor > 0 {
-			log.Info(fmt.Sprintf("[%s] Filtering old blob sidecar segments", logPrefix), "fromSlot", blobRetention.FromSlot, "floor", blobFloor)
+			log.Info(fmt.Sprintf("[%s] Filtering old blob sidecar segments", logPrefix), "fromSlot", caplinRetention.Sidecars.Slot, "floor", blobFloor)
 		}
 	}
 
 	for _, p := range preverifiedBlockSnapshots.Items {
-		isCaplinFile := strings.Contains(p.Name, "beaconblocks") || isBlobSidecarFile(p.Name) || strings.Contains(p.Name, "caplin")
-		if caplin == NoCaplin && isCaplinFile {
-			continue
-		}
-		if caplin == OnlyCaplin && !isCaplinFile {
+		caplinFile := strings.HasPrefix(p.Name, datadir.SnapCaplinDir+"/") || snaptype.IsCaplinBlockOrBlobFile(p.Name)
+		if caplinFile && !caplinRetention.Blocks {
 			continue
 		}
 
 		if isStateSnapshot(p.Name) && blockReader.FreezingCfg().DisableDownloadE3 {
 			continue
 		}
-		if skipBlobDownload(p.Name, blobs, blobFloor) {
+		if skipBlobDownload(p.Name, caplinRetention.Sidecars.Archive, blobFloor) {
 			continue
 		}
-		if !caplinState && strings.Contains(p.Name, "caplin/") {
+		if !caplinRetention.States && strings.HasPrefix(p.Name, datadir.SnapCaplinDir+"/") {
 			continue
 		}
 		if headerchain &&
@@ -610,16 +720,17 @@ func SnapshotsToDownload(
 func SyncSnapshots(
 	ctx context.Context,
 	logPrefix, task string,
-	headerchain, blobs, caplinState bool,
+	headerchain bool,
+	caplinRetention clparams.CaplinRetention,
 	blobRetention BlobRetention,
 	prune prune.Mode,
-	caplin CaplinMode,
 	tx kv.RwTx,
 	blockReader BlockReader,
 	cc *chain.Config,
 	snapshotDownloader dbservices.DownloaderClient,
 	syncCfg ethconfig.Sync,
 	stepSize uint64,
+	dirs datadir.Dirs,
 ) error {
 	if blockReader.FreezingCfg().NoDownloader || snapshotDownloader == nil {
 		return nil
@@ -660,16 +771,69 @@ func SyncSnapshots(
 		}
 
 		log.Info(fmt.Sprintf("[%s] Preparing snapshots request for %s", logPrefix, task))
-		items, err := SnapshotsToDownload(ctx, logPrefix, headerchain, blobs, caplinState, blobRetention, prune, caplin, tx, blockReader, cc, syncCfg, stepSize, snapCfg.Preverified, toBlock, toStep)
+		var localV3Tip uint64
+		var localV3 bool
+		if statecfg.ExperimentalCommitmentV3 {
+			var err error
+			if localV3Tip, localV3, err = localV3CommitmentTip(dirs); err != nil {
+				return err
+			}
+		}
+		incompatibleCommitment := incompatibleCommitmentFiles(snapCfg.Preverified.Items, localV3Tip)
+		v3Remedy := "sync with `--experimental.commitment-v3` off, then convert it with `integration commitment convert --v3` before enabling it"
+		if localV3 {
+			v3Remedy = "run with `--snap.skip-state-snapshot-download`, or restore with `integration commitment convert --restore`, sync with `--experimental.commitment-v3` off and convert again"
+		}
+		legacyRemedy := "run with `--experimental.commitment-v3` or `--snap.skip-state-snapshot-download`"
+		items, err := SnapshotsToDownload(ctx, logPrefix, headerchain, caplinRetention, blobRetention, prune, tx, blockReader, cc, syncCfg, stepSize, snapCfg.Preverified, toBlock, toStep)
 		if err != nil {
 			return err
 		}
 		downloadRequest := make([]dbservices.DownloadRequest, 0, len(items))
+		var skippedTip uint64
 		for _, p := range items {
+			if missing, ok := incompatibleCommitment[p.Name]; ok {
+				if missing && isStateHistory(p.Name) {
+					return fmt.Errorf("the snapshot manifest has both v2 and v3 commitment history for the step range of %s: "+
+						"delete the chaindata folder and restart without `--prune.include-commitment-history` or with `--snap.skip-state-snapshot-download`", p.Name)
+				}
+				if missing && !statecfg.ExperimentalCommitmentV3 {
+					return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for %s: %s", p.Name, legacyRemedy)
+				}
+				if missing {
+					return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", p.Name, v3Remedy)
+				}
+				if info, _, ok := snaptype.ParseFileName("", p.Name); ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
+					skippedTip = max(skippedTip, info.To)
+				}
+				continue
+			}
 			downloadRequest = append(downloadRequest, dbservices.DownloadRequest{
 				Path:        p.Name,
 				TorrentHash: p.Hash,
 			})
+		}
+
+		var stateTip uint64
+		commitmentTip := localV3Tip
+		for _, request := range downloadRequest {
+			if !strings.HasPrefix(request.Path, "domain/") {
+				continue
+			}
+			info, _, ok := snaptype.ParseFileName("", request.Path)
+			if !ok {
+				continue
+			}
+			stateTip = max(stateTip, info.To)
+			if info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
+				commitmentTip = max(commitmentTip, info.To)
+			}
+		}
+		if stateTip > commitmentTip && statecfg.ExperimentalCommitmentV3 {
+			return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for steps %d-%d of its state: %s", commitmentTip, stateTip, v3Remedy)
+		}
+		if stateTip > commitmentTip && skippedTip > commitmentTip {
+			return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for steps %d-%d of its state: %s", commitmentTip, min(stateTip, skippedTip), legacyRemedy)
 		}
 
 		// Only add the preverified hashes until the initial sync completed for the first time.
@@ -708,18 +872,18 @@ func BlockFileRetainedUnderCap(to, toBlock uint64) bool {
 }
 
 func filterToBlock(name string, toBlock uint64, toStep kv.Step, headerchain bool) bool {
-	if toBlock == 0 {
-		return false // toBlock filtering is not enabled
+	if toBlock == 0 || name == "erigondb.toml" {
+		return false
 	}
 	fileInfo, stateFile, ok := snaptype.ParseFileName("", name)
-	if !ok {
-		return true
-	}
-	if strings.HasPrefix(name, "salt") {
+	if ok && strings.HasPrefix(name, "salt") {
 		return false // not applicable
 	}
-	if strings.HasPrefix(name, "caplin/") {
+	if strings.HasPrefix(name, datadir.SnapCaplinDir+"/") && (ok || fileInfo.TypeString != "") {
 		return false // not applicable, caplin files are slot-based
+	}
+	if !ok {
+		return true
 	}
 	if stateFile {
 		return kv.Step(fileInfo.To) > toStep

@@ -42,8 +42,10 @@ import (
 const (
 	subdivisionSlot = 10_000
 	listBatch       = 64
-	rwLocksCount    = 64
-	tmpSuffix       = ".tmp"
+	// earliestRescanCalls is how many EarliestStoredSlot calls share one scan that could not read every entry.
+	earliestRescanCalls = 32
+	rwLocksCount        = 64
+	tmpSuffix           = ".tmp"
 	// maxParallelSyncs bounds the temp files of one batch that encode and fsync at once.
 	maxParallelSyncs = 16
 )
@@ -52,7 +54,8 @@ const (
 // store still holds everything the caller was about to stop advertising.
 var ErrPruneNotStarted = errors.New("prune did not start")
 
-// bucketStore holds sidecars under <slot/subdivisionSlot>/<blockRoot>_<index>.
+// bucketStore holds sidecars under <slot/subdivisionSlot>/<blockRoot>_<index>, and columns also under
+// <slot/subdivisionSlot>/packs/<blockRoot>.pack.
 //
 // The caller picks the slot granularity. Reads need none: a write lands by rename, so a
 // reader sees the old file or the new one and never a partial. Writes do — see writeAdmitted.
@@ -61,9 +64,7 @@ type bucketStore struct {
 	pruneMutex sync.RWMutex
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
-	pruneFloor atomic.Uint64
-	// bucketLocks order a write into a bucket against pruneBelow removing that bucket. The
-	// slot stripe locks cannot: one bucket spans subdivisionSlot slots.
+	pruneFloor  atomic.Uint64
 	bucketLocks []sync.RWMutex
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows func(roots []common.Hash) error
@@ -141,63 +142,6 @@ func (b *bucketStore) writeAdmitted(slot uint64, root common.Hash, idx uint64, v
 	return created, nil
 }
 
-type batchEntry struct {
-	idx uint64
-	v   ssz.Marshaler
-}
-
-// writeMissingAdmitted stores the entries whose target is absent, skipping the rest. It
-// encodes and fsyncs all temp files in parallel and renames them only once every one is
-// durable, so a failure before the renames leaves no target of this batch. existing and
-// created hold positions into entries, also when err is set; entries left out of both were
-// not stored. The caller holds startWrite and the stripe lock that serializes writes of
-// these files.
-func (b *bucketStore) writeMissingAdmitted(slot uint64, root common.Hash, entries []batchEntry) (existing, created []int, err error) {
-	l := b.forBucket(slot / subdivisionSlot)
-	l.RLock()
-	defer l.RUnlock()
-	var missing []int
-	for i, e := range entries {
-		_, file := b.path(slot, root, e.idx)
-		if _, err := b.fs.Stat(file); err == nil {
-			existing = append(existing, i)
-		} else if errors.Is(err, os.ErrNotExist) {
-			missing = append(missing, i)
-		} else {
-			return existing, nil, err
-		}
-	}
-	if len(missing) == 0 {
-		return existing, nil, nil
-	}
-	dir, _ := b.path(slot, root, 0)
-	if err := b.fs.MkdirAll(dir, 0o755); err != nil {
-		return existing, nil, err
-	}
-	targets := make([]string, len(missing))
-	temps := make([]string, len(missing))
-	for j, i := range missing {
-		_, targets[j] = b.path(slot, root, entries[i].idx)
-		temps[j] = targets[j] + tmpSuffix
-	}
-	if err := b.encodeAll(temps, entries, missing); err != nil {
-		for _, tmp := range temps {
-			b.removeTemp(tmp)
-		}
-		return existing, nil, err
-	}
-	for j, i := range missing {
-		if err := b.fs.Rename(temps[j], targets[j]); err != nil {
-			for _, tmp := range temps[j:] {
-				b.removeTemp(tmp)
-			}
-			return existing, created, err
-		}
-		created = append(created, i)
-	}
-	return existing, created, nil
-}
-
 // encodeAll encodes entries[positions[j]] onto temps[j].
 func (b *bucketStore) encodeAll(temps []string, entries []batchEntry, positions []int) error {
 	if len(temps) == 1 { // inline, so a panic reaches the caller's recover and its deferred unlocks
@@ -266,11 +210,18 @@ func (b *bucketStore) exists(slot uint64, root common.Hash, idx uint64) (bool, e
 }
 
 func (b *bucketStore) remove(slot uint64, root common.Hash, idx uint64) error {
+	_, err := b.removeFile(slot, root, idx)
+	return err
+}
+
+// removeFile reports whether it deleted the file; a file that is already gone is not an error.
+func (b *bucketStore) removeFile(slot uint64, root common.Hash, idx uint64) (bool, error) {
 	_, file := b.path(slot, root, idx)
-	if err := b.fs.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	err := b.fs.Remove(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return nil
+	return err == nil, err
 }
 
 func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uint64) error {
@@ -284,15 +235,37 @@ func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uin
 	return err
 }
 
-// EarliestStoredSlot returns where the lowest bucket holding a sidecar starts, which can be
-// below the first sidecar actually stored in it, or 0 when nothing is stored. A bucket that
+// earliestStoredSlot returns the slot that lowest reports for the lowest bucket where it finds a stored
+// sidecar; found is false when nothing is stored. A bucket that
 // cannot be read is skipped, since its sidecars cannot be served either, but when no readable
 // bucket holds a sidecar the first read error is returned, so an unreadable store is not
 // mistaken for an empty one.
-func (b *bucketStore) EarliestStoredSlot() (uint64, error) {
+func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
+	buckets, err := b.buckets()
+	if err != nil {
+		return 0, false, err
+	}
+	var firstErr error
+	for _, bucket := range buckets {
+		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
+		if err != nil {
+			log.Warn("[blob_storage] skipping unreadable column bucket", "bucket", bucket, "err", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("column bucket %d: %w", bucket, err)
+			}
+			continue
+		}
+		if stored {
+			return slot, true, nil
+		}
+	}
+	return 0, false, firstErr
+}
+
+func (b *bucketStore) buckets() ([]uint64, error) {
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	buckets := make([]uint64, 0, len(entries))
 	for _, entry := range entries {
@@ -307,58 +280,19 @@ func (b *bucketStore) EarliestStoredSlot() (uint64, error) {
 		buckets = append(buckets, bucket)
 	}
 	slices.Sort(buckets)
-	var firstErr error
-	for _, bucket := range buckets {
-		stored, err := b.holdsSidecar(strconv.FormatUint(bucket, 10))
-		if err != nil {
-			log.Warn("[blob_storage] skipping unreadable column bucket", "bucket", bucket, "err", err)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("column bucket %d: %w", bucket, err)
-			}
-			continue
-		}
-		if stored {
-			return bucket * subdivisionSlot, nil
-		}
-	}
-	return 0, firstErr
-}
-
-// holdsSidecar reads the bucket in small batches and stops at the first entry that is a
-// stored sidecar, since a bucket holds one file per root and column.
-func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
-	f, err := b.fs.Open(dir)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	for {
-		files, err := f.Readdir(listBatch)
-		if slices.ContainsFunc(files, isStoredSidecar) {
-			return true, nil
-		}
-		if errors.Is(err, io.EOF) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-	}
+	return buckets, nil
 }
 
 func isStoredSidecar(f os.FileInfo) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
 
-// pruneBelow removes every bucket that ends before slot. It attempts all of them and
-// returns the first failure, so one bucket that cannot be removed — an open file blocks
-// its directory on Windows — does not stop the rest.
-func (b *bucketStore) pruneBelow(slot uint64) error {
+func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	if slot == 0 {
 		return nil
 	}
 	b.pruneMutex.Lock()
-	entries, err := afero.ReadDir(b.fs, ".")
+	buckets, err := b.buckets()
 	if err != nil {
 		b.pruneMutex.Unlock()
 		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
@@ -374,21 +308,11 @@ func (b *bucketStore) pruneBelow(slot uint64) error {
 		return nil
 	}
 	var firstErr error
-	for _, entry := range entries {
-		if !entry.IsDir() {
+	for _, bucket := range buckets {
+		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
-		name := entry.Name()
-		bucket, err := strconv.ParseUint(name, 10, 64)
-		// The blob index database is a sibling of the buckets in this directory, so only
-		// a name this store could itself have produced may be removed.
-		if err != nil || strconv.FormatUint(bucket, 10) != name {
-			continue
-		}
-		if bucket >= cutoff {
-			continue
-		}
-		if err := b.removeBucket(bucket, name); err != nil && firstErr == nil {
+		if err := b.removeBucket(bucket, strconv.FormatUint(bucket, 10)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -399,7 +323,6 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 	if b.dropRows != nil {
 		roots, err := b.bucketRoots(name)
 		if errors.Is(err, os.ErrNotExist) {
-			// An overlapping pruneBelow removed it first.
 			return nil
 		}
 		if err != nil {

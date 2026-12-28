@@ -91,7 +91,7 @@ func TestBurntContractFeeRecipients(t *testing.T) {
 			credit(callee, 2_000)
 			credit(tc.burnt, (used0+used1)*baseFee)
 
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				for _, addr := range watched {
 					bal, err := st.GetBalance(accounts.InternAddress(addr))
 					require.NoError(t, err)

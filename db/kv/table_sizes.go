@@ -74,6 +74,22 @@ func CollectTableSizes(ctx context.Context, db RoDB) ([]TableSize, error) {
 	return tableSizes, nil
 }
 
+func reportTableSizes(label Label, tableSizes []TableSize, debugLogging bool) string {
+	var sb strings.Builder
+	for _, t := range tableSizes {
+		dbTableSizeBytes.WithLabelValues(string(label), t.Name).Set(float64(t.Size))
+		if t.Size < (1*datasize.MB).Bytes() || !debugLogging {
+			continue
+		}
+
+		sb.WriteString(t.Name)
+		sb.WriteRune(':')
+		sb.WriteString(common.ByteCount(t.Size))
+		sb.WriteRune(',')
+	}
+	return sb.String()
+}
+
 func CollectTableSizesPeriodically(ctx context.Context, db TemporalRoDB, label Label, logger log.Logger) {
 	if !collectTableSizesPeriodically {
 		return
@@ -97,23 +113,7 @@ func CollectTableSizesPeriodically(ctx context.Context, db TemporalRoDB, label L
 				continue
 			}
 
-			var sb strings.Builder
-			for _, t := range tableSizes {
-				if t.Size < (1 * datasize.MB).Bytes() {
-					continue
-				}
-				dbTableSizeBytes.WithLabelValues(string(label), t.Name).Set(float64(t.Size))
-				if t.Size == 0 || !debugLogging {
-					continue
-				}
-
-				sb.WriteString(t.Name)
-				sb.WriteRune(':')
-				sb.WriteString(common.ByteCount(t.Size))
-				sb.WriteRune(',')
-			}
-
-			logger.Debug("[kv] table sizes", "all", sb.String())
+			logger.Debug("[kv] table sizes", "all", reportTableSizes(label, tableSizes, debugLogging))
 		}
 	}
 }

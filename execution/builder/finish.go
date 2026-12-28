@@ -72,16 +72,13 @@ func finishBlock(ctx context.Context, tx kv.TemporalTx, cfg BuilderFinishCfg, lo
 	//}
 
 	var blockAccessList types.BlockAccessList
-	// Only embed the BAL hash in the header for Amsterdam+ chains.
-	// For pre-Amsterdam chains with ExperimentalBAL, the BAL is computed
-	// and validated but NOT included in the block header.
 	if current.BlockAccessList != nil && cfg.chainConfig.IsEIPEnabled(7928, current.Header.Time) {
 		blockAccessList = current.BlockAccessList
 	}
 	var blockAccessListSidecar *types.BlockAccessListSidecar
 	if blockAccessList != nil {
 		blockAccessListSidecar = types.NewBlockAccessListSidecar(blockAccessList)
-		if err := blockAccessListSidecar.ValidateForBlock(current.Header.GasLimit, len(current.Txns)); err != nil {
+		if err := blockAccessListSidecar.ValidateForBlock(current.Header.GasLimit, len(current.Txns), cfg.chainConfig.IsBogota(current.Header.Time)); err != nil {
 			return fmt.Errorf("validate block access list: %w", err)
 		}
 		hash, err := blockAccessListSidecar.Hash()

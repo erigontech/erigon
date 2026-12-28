@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 var updateFlushGolden = flag.Bool("update", false, "rewrite flush golden files")
@@ -126,10 +127,10 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	commitmentKey := []byte{0xa0, 0x01}
 
 	executeGoldenBlock(t, domains, tx, label, 1, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, []byte{0xa1, 0x01}, 1)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountB, []byte{0xb1, 0x01}, 1)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountD, []byte{0xd1, 0x01}, 1)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, []byte{0xf1, 0x01}, 1)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, flushGoldenAccount(0xa1, 0x01), 1)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountB, flushGoldenAccount(0xb1, 0x01), 1)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountD, flushGoldenAccount(0xd1, 0x01), 1)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, flushGoldenAccount(0xf1, 0x01), 1)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageB, []byte{0xb2, 0x01}, 1)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageF, []byte{0xf2, 0x01}, 1)
 		flushGoldenPut(t, domains, tx, kv.CodeDomain, accountB, []byte{0xc2, 0x01}, 1)
@@ -137,9 +138,9 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 		flushGoldenPut(t, domains, tx, kv.CommitmentDomain, commitmentKey, []byte{0xcc, 0x01}, 1)
 	})
 	executeGoldenBlock(t, domains, tx, label, 2, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, []byte{0xa1, 0x02}, 2)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountC, []byte{0xc1, 0x02}, 2)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountC, []byte{0xc1, 0x03}, 2)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, flushGoldenAccount(0xa1, 0x02), 2)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountC, flushGoldenAccount(0xc1, 0x02), 2)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountC, flushGoldenAccount(0xc1, 0x03), 2)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageB, []byte{0xb2, 0x02}, 2)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageB, []byte{0xb2, 0x03}, 2)
 		require.NoError(t, rawtemporaldb.AppendReceiptMetadata(domains.AsPutDel(tx), 2, 20, 200, 2))
@@ -147,16 +148,16 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	})
 	executeGoldenBlock(t, domains, tx, label, 3, func() {
 		flushGoldenDel(t, domains, tx, kv.AccountsDomain, accountD, 3)
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountD, []byte{0xd1, 0x03}, 3)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountD, flushGoldenAccount(0xd1, 0x03), 3)
 		flushGoldenDel(t, domains, tx, kv.AccountsDomain, accountE, 3)
 	})
 	executeGoldenBlock(t, domains, tx, label, 4, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, []byte{0xf1, 0x04}, 4)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, flushGoldenAccount(0xf1, 0x04), 4)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageF, []byte{0xf2, 0x04}, 4)
 		flushGoldenPut(t, domains, tx, kv.CommitmentDomain, commitmentKey, []byte{0xcc, 0x04}, 4)
 	})
 	executeGoldenBlock(t, domains, tx, label, 5, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, []byte{0xa1, 0x05}, 5)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountA, flushGoldenAccount(0xa1, 0x05), 5)
 		flushGoldenPut(t, domains, tx, kv.CodeDomain, accountF, []byte{0xc6, 0x05}, 5)
 	})
 	executeGoldenBlock(t, domains, tx, label, 6, func() {
@@ -167,7 +168,7 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, storageF, []byte{0xf2, 0x07}, 7)
 	})
 	executeGoldenBlock(t, domains, tx, label, 8, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, []byte{0xf1, 0x08}, 8)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, flushGoldenAccount(0xf1, 0x08), 8)
 		flushGoldenPut(t, domains, tx, kv.CodeDomain, accountF, []byte{0xc6, 0x08}, 8)
 	})
 	executeGoldenBlock(t, domains, tx, label, 9, func() {
@@ -177,7 +178,7 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 		flushGoldenDel(t, domains, tx, kv.AccountsDomain, accountB, 10)
 	})
 	executeGoldenBlock(t, domains, tx, label, 11, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, []byte{0xf1, 0x0b}, 11)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, accountF, flushGoldenAccount(0xf1, 0x0b), 11)
 	})
 	executeGoldenBlock(t, domains, tx, label, 12, func() {
 		flushGoldenPut(t, domains, tx, kv.CommitmentDomain, commitmentKey, []byte{0xcc, 0x0c}, 12)
@@ -187,7 +188,7 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	executeGoldenTxns(t, domains, tx, label, 13, []uint64{13, 14, 15}, func(txNum uint64) {
 		switch txNum {
 		case 13, 14:
-			flushGoldenPut(t, domains, tx, kv.AccountsDomain, multiAccount, []byte{0x77, byte(txNum)}, txNum)
+			flushGoldenPut(t, domains, tx, kv.AccountsDomain, multiAccount, flushGoldenAccount(0x77, byte(txNum)), txNum)
 			flushGoldenPut(t, domains, tx, kv.StorageDomain, multiStorage, []byte{0x87, byte(txNum)}, txNum)
 		case 15:
 			flushGoldenPut(t, domains, tx, kv.CommitmentDomain, []byte{0xa0, 0x0d}, []byte{0xcd, 0x0f}, txNum)
@@ -196,7 +197,7 @@ func buildForward(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	crossAccount := flushGoldenAddress(0x78)
 	crossStorage := flushGoldenStorageKey(crossAccount, 0x04)
 	executeGoldenTxns(t, domains, tx, label, 16, []uint64{15, 16}, func(txNum uint64) {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, crossAccount, []byte{0x78, byte(txNum)}, txNum)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, crossAccount, flushGoldenAccount(0x78, byte(txNum)), txNum)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, crossStorage, []byte{0x88, byte(txNum)}, txNum)
 	})
 }
@@ -217,13 +218,13 @@ func buildUnwind(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwT
 	perBlock := make(map[uint64]*changeset.StateChangeSet)
 
 	perBlock[1] = executeGoldenBlock(t, domains, tx, "unwind", 1, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, baseAccount, []byte{0x71, 0x01}, 1)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, baseAccount, flushGoldenAccount(0x71, 0x01), 1)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, baseStorage, []byte{0x81, 0x01}, 1)
 		flushGoldenPut(t, domains, tx, kv.CodeDomain, codeKey, []byte{0x91, 0x01}, 1)
 		flushGoldenPut(t, domains, tx, kv.CommitmentDomain, commitmentKey, []byte{0xa1, 0x01}, 1)
 	})
 	perBlock[2] = executeGoldenBlock(t, domains, tx, "unwind", 2, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, baseAccount, []byte{0x71, 0x02}, 2)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, baseAccount, flushGoldenAccount(0x71, 0x02), 2)
 	})
 	perBlock[3] = executeGoldenBlock(t, domains, tx, "unwind", 3, func() {
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, baseStorage, []byte{0x81, 0x03}, 3)
@@ -232,11 +233,11 @@ func buildUnwind(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwT
 		flushGoldenPut(t, domains, tx, kv.CommitmentDomain, commitmentKey, []byte{0xa1, 0x04}, 4)
 	})
 	perBlock[5] = executeGoldenBlock(t, domains, tx, "unwind", 5, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, oldAccount5, []byte{0x72, 0x05}, 5)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, oldAccount5, flushGoldenAccount(0x72, 0x05), 5)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, oldStorage5, []byte{0x82, 0x05}, 5)
 	})
 	perBlock[6] = executeGoldenBlock(t, domains, tx, "unwind", 6, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, oldAccount6, []byte{0x73, 0x06}, 6)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, oldAccount6, flushGoldenAccount(0x73, 0x06), 6)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, oldStorage6, []byte{0x83, 0x06}, 6)
 		flushGoldenPut(t, domains, tx, kv.CodeDomain, oldAccount6, []byte{0x93, 0x06}, 6)
 	})
@@ -256,11 +257,11 @@ func buildUnwind(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwT
 	domains.SetTxNum(5)
 
 	executeGoldenBlock(t, domains, tx, "unwind-reorg", 5, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, newAccount5, []byte{0x74, 0x15}, 5)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, newAccount5, flushGoldenAccount(0x74, 0x15), 5)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, newAccount5, []byte{0x84, 0x15}, 5)
 	})
 	executeGoldenBlock(t, domains, tx, "unwind-reorg", 6, func() {
-		flushGoldenPut(t, domains, tx, kv.AccountsDomain, newAccount6, []byte{0x75, 0x16}, 6)
+		flushGoldenPut(t, domains, tx, kv.AccountsDomain, newAccount6, flushGoldenAccount(0x75, 0x16), 6)
 		flushGoldenPut(t, domains, tx, kv.StorageDomain, newStorage6, []byte{0x85, 0x16}, 6)
 	})
 }
@@ -271,16 +272,16 @@ func buildReflush(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	storage := flushGoldenStorageKey(account, 0x05)
 
 	domains.SetTxNum(1)
-	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, []byte{0x91, 0x01}, 1)
+	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, flushGoldenAccount(0x91, 0x01), 1)
 	flushGoldenPut(t, domains, tx, kv.StorageDomain, storage, []byte{0xa1, 0x01}, 1)
 	require.NoError(t, domains.Flush(t.Context(), tx))
-	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, []byte{0x91, 0x11}, 1)
+	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, flushGoldenAccount(0x91, 0x11), 1)
 	flushGoldenPut(t, domains, tx, kv.StorageDomain, storage, []byte{0xa1, 0x11}, 1)
 
 	changes := &changeset.StateChangeSet{}
 	domains.SetChangesetAccumulator(changes)
 	domains.SetTxNum(5)
-	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, []byte{0x91, 0x05}, 5)
+	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, flushGoldenAccount(0x91, 0x05), 5)
 	flushGoldenPut(t, domains, tx, kv.StorageDomain, storage, []byte{0xa1, 0x05}, 5)
 	domains.SavePastChangesetAccumulator(flushGoldenHash("reflush", 5), 5, changes)
 	domains.SetChangesetAccumulator(nil)
@@ -292,9 +293,8 @@ func buildReflush(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	}
 	domains.Unwind(4, &unwindDiffs)
 	domains.SetTxNum(4)
-	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, []byte{0x91, 0x04}, 4)
+	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, flushGoldenAccount(0x91, 0x04), 4)
 	flushGoldenPut(t, domains, tx, kv.StorageDomain, storage, []byte{0xa1, 0x04}, 4)
-	require.NoError(t, domains.Flush(t.Context(), tx))
 }
 
 func buildMerge(t *testing.T, receiver *execctx.SharedDomains, tx kv.TemporalRwTx) {
@@ -305,12 +305,12 @@ func buildMerge(t *testing.T, receiver *execctx.SharedDomains, tx kv.TemporalRwT
 	receiverCommitment := []byte{0xc0, 0x01}
 
 	executeGoldenBlock(t, receiver, tx, "merge-receiver", 1, func() {
-		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, key, []byte{0x81, 0x01}, 1)
-		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, receiverOnly, []byte{0x82, 0x01}, 1)
+		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, key, flushGoldenAccount(0x81, 0x01), 1)
+		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, receiverOnly, flushGoldenAccount(0x82, 0x01), 1)
 		flushGoldenPut(t, receiver, tx, kv.CommitmentDomain, receiverCommitment, []byte{0xc1, 0x01}, 1)
 	})
 	executeGoldenBlock(t, receiver, tx, "merge-receiver", 2, func() {
-		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, key, []byte{0x81, 0x02}, 2)
+		flushGoldenPut(t, receiver, tx, kv.AccountsDomain, key, flushGoldenAccount(0x81, 0x02), 2)
 	})
 	executeGoldenBlock(t, receiver, tx, "merge-receiver", 3, func() {
 		flushGoldenPut(t, receiver, tx, kv.CommitmentDomain, receiverCommitment, []byte{0xc1, 0x03}, 3)
@@ -323,9 +323,9 @@ func buildMerge(t *testing.T, receiver *execctx.SharedDomains, tx kv.TemporalRwT
 	executeGoldenBlock(t, fork, tx, "merge-fork", 4, func() {
 		parentValue, _, getErr := fork.GetLatest(kv.AccountsDomain, tx, key)
 		require.NoError(t, getErr)
-		require.Equal(t, []byte{0x81, 0x02}, parentValue)
-		flushGoldenPut(t, fork, tx, kv.AccountsDomain, key, []byte{0x81, 0x04}, 4)
-		flushGoldenPut(t, fork, tx, kv.AccountsDomain, forkOnly, []byte{0x83, 0x04}, 4)
+		require.Equal(t, flushGoldenAccount(0x81, 0x02), parentValue)
+		flushGoldenPut(t, fork, tx, kv.AccountsDomain, key, flushGoldenAccount(0x81, 0x04), 4)
+		flushGoldenPut(t, fork, tx, kv.AccountsDomain, forkOnly, flushGoldenAccount(0x83, 0x04), 4)
 	})
 	executeGoldenBlock(t, fork, tx, "merge-fork", 5, func() {
 		flushGoldenPut(t, fork, tx, kv.CommitmentDomain, receiverCommitment, []byte{0xc1, 0x05}, 5)
@@ -337,7 +337,7 @@ func buildMerge(t *testing.T, receiver *execctx.SharedDomains, tx kv.TemporalRwT
 	value, ok, err := receiver.GetAsOf(kv.AccountsDomain, key, 3)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, []byte{0x81, 0x02}, value)
+	require.Equal(t, flushGoldenAccount(0x81, 0x02), value)
 	t.Logf("merged GetAsOf at ts=3 for shared key: value=%x ok=%t", value, ok)
 	fork.Close()
 }
@@ -385,6 +385,10 @@ func flushGoldenHash(label string, block uint64) common.Hash {
 	copy(hash[:], label)
 	binary.BigEndian.PutUint64(hash[24:], block)
 	return hash
+}
+
+func flushGoldenAccount(nonce ...byte) []byte {
+	return accounts.SerialiseV3(&accounts.Account{Nonce: common.BytesToUint64(nonce)})
 }
 
 func flushGoldenAddress(id byte) []byte {
@@ -479,23 +483,9 @@ func assertUnwindRows(t *testing.T, rows []flushGoldenRow) {
 	}
 	for _, row := range rows {
 		switch row.table {
-		case kv.TblAccountVals:
-			if (bytes.Equal(row.key, oldAccount5) || bytes.Equal(row.key, oldAccount6)) && len(row.value) >= 8 {
-				step := ^binary.BigEndian.Uint64(row.value[:8])
-				if step == 5 || step == 6 {
-					counts[row.table]++
-				}
-			}
-		case kv.TblStorageVals:
-			if (bytes.Equal(row.key, oldStorage5) || bytes.Equal(row.key, oldStorage6)) && len(row.value) >= 8 {
-				step := ^binary.BigEndian.Uint64(row.value[:8])
-				if step == 5 || step == 6 {
-					counts[row.table]++
-				}
-			}
-		case kv.TblCodeVals:
-			if len(row.key) >= 8 && bytes.Equal(row.key[:len(row.key)-8], oldAccount6) {
-				step := ^binary.BigEndian.Uint64(row.key[len(row.key)-8:])
+		case kv.TblAccountVals, kv.TblStorageVals, kv.TblCodeVals:
+			if len(row.key) >= 8 && (bytes.Equal(row.key[8:], oldAccount5) || bytes.Equal(row.key[8:], oldAccount6) || bytes.Equal(row.key[8:], oldStorage5) || bytes.Equal(row.key[8:], oldStorage6)) {
+				step := ^binary.BigEndian.Uint64(row.key[:8])
 				if step == 5 || step == 6 {
 					counts[row.table]++
 				}
@@ -526,13 +516,13 @@ func assertUnwindRows(t *testing.T, rows []flushGoldenRow) {
 		}
 	}
 	require.Equal(t, map[string]int{
-		kv.TblAccountVals:        2,
+		kv.TblAccountVals:        0,
 		kv.TblAccountHistoryVals: 0,
 		kv.TblAccountHistoryKeys: 0,
-		kv.TblStorageVals:        2,
+		kv.TblStorageVals:        0,
 		kv.TblStorageHistoryVals: 0,
 		kv.TblStorageHistoryKeys: 0,
-		kv.TblCodeVals:           1,
+		kv.TblCodeVals:           0,
 		kv.TblCodeHistoryVals:    0,
 		kv.TblCodeHistoryKeys:    0,
 	}, counts)

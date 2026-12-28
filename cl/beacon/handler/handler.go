@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -35,8 +36,8 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -212,6 +213,7 @@ type ApiHandler struct {
 
 	blockReader          freezeblocks.BeaconSnapshotReader
 	envelopeRebuilder    envelopeRebuilder
+	peerHeads            *p2p.PeerHeads
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -223,14 +225,12 @@ type ApiHandler struct {
 	sentinel             sentinelproto.SentinelClient
 	blobStoage           blob_storage.BlobStorage
 	columnStorage        blob_storage.DataColumnStorage
-	caplinSnapshots      caplinBlobSnapshotReader
+	caplinSnapshots      freezeblocks.BlobSegmentReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
+	emptySlotStates      *emptySlotStateCache
 
 	peerDas das.PeerDas
 	version string // Node's version
-
-	// pools
-	randaoMixesPool sync.Pool
 
 	// caches
 	lighthouseInclusionCache sync.Map
@@ -248,6 +248,7 @@ type ApiHandler struct {
 	validatorParams *validator_params.ValidatorParams
 	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
 	unregisteredProposers     *lru.Cache[uint64, struct{}]
+	stallProposerDuties       *lru.Cache[stallDutiesKey, []proposerDuties]
 	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
 	engine                    execution_client.ExecutionEngine
 	elClientVersion           atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
@@ -258,8 +259,10 @@ type ApiHandler struct {
 	syncMessagePool           sync_contribution_pool.SyncContributionPool
 	committeeSub              committee_subscription.CommitteeSubscribe
 	attestationProducer       attestation_producer.AttestationDataProducer
-	attestationDataImportWait time.Duration
+	importWait                time.Duration
+	// Each endpoint that waits for an import has its own per-slot budget, so a caller of one does not cut the wait of the other.
 	attestationDataWaitedSlot atomic.Uint64
+	headRootWaitedSlot        atomic.Uint64
 	aggregatePool             aggregation.AggregationPool
 
 	// services
@@ -343,12 +346,17 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
+	peerHeads *p2p.PeerHeads,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
 		panic(err)
 	}
-	var blobSnapshots caplinBlobSnapshotReader
+	stallProposerDuties, err := lru.New[stallDutiesKey, []proposerDuties]("stallProposerDuties", stallProposerDutiesCacheSize)
+	if err != nil {
+		panic(err)
+	}
+	var blobSnapshots freezeblocks.BlobSegmentReader
 	if caplinSnapshots != nil {
 		blobSnapshots = caplinSnapshots
 	}
@@ -376,25 +384,24 @@ func NewApiHandler(
 	builderRoutes := newBuilderRouteStore(builderRouteCapacity, builderRouteTTL, time.Now)
 	parentExecutionRequests := commonlru.NewCache[common.Hash, *cltypes.ExecutionRequests](maxCachedParentExecutionRequests)
 	return &ApiHandler{
-		logger:                logger,
-		validatorParams:       validatorParams,
-		o:                     sync.Once{},
-		netConfig:             netConfig,
-		ethClock:              ethClock,
-		beaconChainCfg:        beaconChainConfig,
-		indiciesDB:            indiciesDB,
-		forkchoiceStore:       forkchoiceStore,
-		operationsPool:        operationsPool,
-		blockReader:           rcsn,
-		envelopeRebuilder:     rebuilder,
-		syncedData:            syncedData,
-		stateReader:           stateReader,
-		caplinStateSnapshots:  caplinStateSnapshots,
-		peerDas:               peerDas,
-		unregisteredProposers: unregisteredProposers,
-		randaoMixesPool: sync.Pool{New: func() any {
-			return solid.NewHashVector(int(beaconChainConfig.EpochsPerHistoricalVector))
-		}},
+		logger:                             logger,
+		validatorParams:                    validatorParams,
+		o:                                  sync.Once{},
+		netConfig:                          netConfig,
+		ethClock:                           ethClock,
+		beaconChainCfg:                     beaconChainConfig,
+		indiciesDB:                         indiciesDB,
+		forkchoiceStore:                    forkchoiceStore,
+		operationsPool:                     operationsPool,
+		blockReader:                        rcsn,
+		envelopeRebuilder:                  rebuilder,
+		peerHeads:                          peerHeads,
+		syncedData:                         syncedData,
+		stateReader:                        stateReader,
+		caplinStateSnapshots:               caplinStateSnapshots,
+		emptySlotStates:                    newEmptySlotStateCache(),
+		peerDas:                            peerDas,
+		unregisteredProposers:              unregisteredProposers,
 		sentinel:                           sentinel,
 		version:                            version,
 		routerCfg:                          routerCfg,
@@ -403,8 +410,9 @@ func NewApiHandler(
 		columnStorage:                      columnStorage,
 		caplinSnapshots:                    blobSnapshots,
 		attestationProducer:                attestationProducer,
-		attestationDataImportWait:          defaultAttestationDataImportWait,
+		importWait:                         defaultImportWait,
 		blobBundles:                        blobBundles,
+		stallProposerDuties:                stallProposerDuties,
 		engine:                             engine,
 		syncMessagePool:                    syncMessagePool,
 		committeeSub:                       committeeSub,
@@ -503,14 +511,41 @@ func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnve
 	a.executionPayloadEnvelopeRetries.Remove(key)
 }
 
-func (a *ApiHandler) Init() {
-	a.o.Do(func() {
-		a.init()
+const defaultRequestBodyLimit = 32 << 20
+
+type defaultLimitedBody struct {
+	io.ReadCloser
+	original io.ReadCloser
+}
+
+func withDefaultBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = defaultLimitedBody{
+				ReadCloser: http.MaxBytesReader(w, r.Body, defaultRequestBodyLimit),
+				original:   r.Body,
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
+}
+
+// bodyForExplicitLimit unwraps only the router's default body reader, preserving any limit set by an outer server.
+// Wrapping r.Body directly keeps the router limit in force even when an endpoint allows a larger body.
+func bodyForExplicitLimit(r *http.Request) io.ReadCloser {
+	if body, ok := r.Body.(defaultLimitedBody); ok {
+		return body.original
+	}
+	return r.Body
+}
+
+func limitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) io.ReadCloser {
+	return http.MaxBytesReader(w, bodyForExplicitLimit(r), limit)
 }
 
 func (a *ApiHandler) init() {
 	r := chi.NewRouter()
+	r.Use(withDefaultBodyLimit)
 	a.mux = r
 
 	r.Get("/", a.GetEthV1NodeHealth)
@@ -542,7 +577,7 @@ func (a *ApiHandler) init() {
 			}
 
 			if a.routerCfg.Debug {
-				r.Get("/debug/fork_choice", a.GetEthV1DebugBeaconForkChoice)
+				r.Get("/debug/fork_choice", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconForkChoice))
 				r.Get("/debug/beacon/data_column_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconDataColumnSidecars))
 			}
 			if a.routerCfg.Config {
@@ -554,7 +589,7 @@ func (a *ApiHandler) init() {
 			}
 			if a.routerCfg.Beacon {
 				r.Route("/beacon", func(r chi.Router) {
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/blinded_blocks", beaconhttp.HandleEndpointFunc(a.PostEthV1BlindedBlocks))
 					}
 					r.Get("/blobs/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobs))
@@ -597,7 +632,7 @@ func (a *ApiHandler) init() {
 						r.Get("/bootstrap/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientBootstrap))
 						r.Get("/optimistic_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientOptimisticUpdate))
 						r.Get("/finality_update", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientFinalityUpdate))
-						r.Get("/updates", a.GetEthV1BeaconLightClientUpdates)
+						r.Get("/updates", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconLightClientUpdates))
 					})
 					r.Get("/blob_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobSidecars))
 					// [New in Gloas:EIP7732]
@@ -622,6 +657,7 @@ func (a *ApiHandler) init() {
 							r.Post("/validator_balances", beaconhttp.HandleEndpointFunc(a.PostEthV1BeaconValidatorsBalances))
 							r.Get("/validators/{validator_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesValidator))
 							r.Get("/validator_identities", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorIdentities))
+							r.Post("/validator_identities", beaconhttp.HandleEndpointFunc(a.PostEthV1ValidatorIdentities))
 							r.Get("/pending_consolidations", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingConsolidations))
 							r.Get("/pending_deposits", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingDeposits))
 							r.Get("/pending_partial_withdrawals", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingPartialWithdrawals))
@@ -659,7 +695,7 @@ func (a *ApiHandler) init() {
 					r.Get("/execution_payload_envelope/{slot}/{builder_index}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelope))
 					r.Get("/execution_payload_envelopes/{slot}/{beacon_block_root}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelopeByBlockRoot))
 					r.Get("/execution_payload_envelopes/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelopeBySlot))
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/register_validator", beaconhttp.HandleEndpointFunc(a.PostEthV1BuilderRegisterValidator))
 					}
 				})
@@ -684,10 +720,10 @@ func (a *ApiHandler) init() {
 					r.Route("/pool", func(r chi.Router) {
 						r.Get("/attestations", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttestations))
 						r.Post("/attestations", a.PostEthV2BeaconPoolAttestations)
-						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconPoolAttesterSlashings)) // reuse
-						r.Post("/attester_slashings", a.PostEthV1BeaconPoolAttesterSlashings)                              // resue
+						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttesterSlashings))
+						r.Post("/attester_slashings", a.PostEthV2BeaconPoolAttesterSlashings)
 					})
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/blinded_blocks", beaconhttp.HandleEndpointFunc(a.PostEthV2BlindedBlocks))
 					}
 				})
@@ -705,7 +741,6 @@ func (a *ApiHandler) init() {
 		})
 		if a.routerCfg.Validator {
 			r.Get("/v3/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
-			r.Get("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
 			r.Post("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.PostEthV4ValidatorBlock))
 		}
 	})
@@ -716,6 +751,10 @@ func (a *ApiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.init()
 	})
 	a.mux.ServeHTTP(w, r)
+}
+
+func (a *ApiHandler) builderRelayEnabled() bool {
+	return a.routerCfg.Builder && a.builderClient != nil && a.builderClient.RelayConfigured()
 }
 
 func (a *ApiHandler) getStateHead() (common.Hash, uint64, int, error) {

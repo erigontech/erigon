@@ -278,3 +278,7 @@ func FsyncDir(path string) error {
 	}
 	return d.Close()
 }
+
+func ShellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}

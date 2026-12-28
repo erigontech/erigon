@@ -126,7 +126,7 @@ func makeBenchBlock() *Block {
 			panic(err)
 		}
 		txs[i] = signedTx
-		receipts[i] = NewReceipt(false, tx.GetGasLimit())
+		receipts[i] = &Receipt{Type: LegacyTxType, CumulativeGasUsed: tx.GetGasLimit(), Status: ReceiptStatusSuccessful}
 	}
 	for i := range uncles {
 		uncles[i] = &Header{
@@ -139,4 +139,13 @@ func makeBenchBlock() *Block {
 		}
 	}
 	return NewBlock(header, txs, uncles, receipts, nil /* withdrawals */, nil)
+}
+
+func BenchmarkBlockSize(b *testing.B) {
+	block := makeBenchBlock()
+	header, txs, uncles := block.HeaderNoCopy(), block.Transactions(), block.Uncles()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = NewBlockFromStorage(block.Hash(), header, txs, uncles, nil, nil).Size()
+	}
 }

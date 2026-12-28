@@ -29,33 +29,15 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
 var (
-	PoolChainConfigKey    = []byte("chain_config")
-	PoolLastSeenBlockKey  = []byte("last_seen_block")
-	PoolPendingBaseFeeKey = []byte("pending_base_fee")
-	PoolPendingBlobFeeKey = []byte("pending_blob_fee")
-	PoolStateVersion      = []byte("state_version")
+	PoolChainConfigKey   = []byte("chain_config")
+	PoolLastSeenBlockKey = []byte("last_seen_block")
+	PoolStateVersion     = []byte("state_version")
 )
-
-func getExecutionProgress(db kv.Getter) (uint64, error) {
-	data, err := db.GetOne(kv.SyncStageProgress, []byte("Execution"))
-	if err != nil {
-		return 0, err
-	}
-
-	if len(data) == 0 {
-		return 0, nil
-	}
-
-	if len(data) < 8 {
-		return 0, fmt.Errorf("value must be at least 8 bytes, got %d", len(data))
-	}
-
-	return binary.BigEndian.Uint64(data[:8]), nil
-}
 
 func LastSeenBlock(tx kv.Getter) (uint64, error) {
 	v, err := tx.GetOne(kv.PoolInfo, PoolLastSeenBlockKey)
@@ -158,30 +140,28 @@ func SaveChainConfigIfNeed(
 	}
 
 	for {
-		if err = coreDB.View(ctx, func(tx kv.Tx) error {
-			cc, err = chain.GetConfig(tx, nil)
+		err = coreDB.View(ctx, func(tx kv.Tx) error {
+			var genesisHash common.Hash
+			genesisHash, err = rawdb.ReadCanonicalHash(tx, 0)
 			if err != nil {
 				return err
 			}
-			var n *uint64
-			n, err = chain.CurrentBlockNumber(tx)
+			cc, err = rawdb.ReadChainConfig(tx, genesisHash)
 			if err != nil {
 				return err
 			}
-			if n != nil {
+			if n := rawdb.ReadCurrentBlockNumber(tx); n != nil {
 				blockNum = *n
 			}
 			return nil
-		}); err != nil {
-			logger.Error("cant read chain config from core db", "err", err)
-			time.Sleep(5 * time.Second)
-			continue
-		} else if cc == nil {
-			logger.Error("cant read chain config from core db")
-			time.Sleep(5 * time.Second)
-			continue
+		})
+		if err == nil && cc != nil {
+			break
 		}
-		break
+		logger.Error("cant read chain config from core db", "err", err)
+		if err := common.Sleep(ctx, 5*time.Second); err != nil {
+			return nil, 0, err
+		}
 	}
 
 	if err := poolDB.Update(ctx, func(tx kv.RwTx) error {

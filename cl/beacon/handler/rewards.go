@@ -21,14 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/utils"
 )
@@ -118,55 +116,48 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	}
 	defer tx.Rollback()
 	// Retrieve all the request data -------------------------------------------
-	req := []string{}
-	// read the entire body
-	jsonBytes, err := io.ReadAll(r.Body)
+	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	// parse json body request
+	req := []string{}
 	if len(jsonBytes) > 0 {
 		if err := json.Unmarshal(jsonBytes, &req); err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 	}
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)
-	if err != nil {
-		return nil, err
+	filterIndicies, filterErr := parseQueryValidatorIndicies(a.syncedData, req)
+	if filterErr != nil && !errors.Is(filterErr, synced_data.ErrNotSynced) {
+		return nil, filterErr
 	}
 
 	blockId, err := beaconhttp.BlockIdFromRequest(r)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(filterErr, err)
 	}
 	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(filterErr, err)
 	}
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	blk, isCanonical, isOptimistic, err := a.readConsensusBlockByRoot(ctx, tx, root)
+	if err == nil && blk == nil {
+		err = beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
+	}
 	if err != nil {
-		return nil, err
-	}
-	if blk == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
+		return nil, cmp.Or(filterErr, err)
 	}
 	slot := blk.Block.Slot
-	version := a.beaconChainCfg.GetCurrentStateVersion(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
-	if version < clparams.AltairVersion {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("sync committee rewards not available before Altair fork"))
+	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, err
+	}
+	if filterErr != nil {
+		return nil, filterErr
 	}
 	// retrieve the state we need -----------------------------------------------
 	// We need:
 	// - sync committee of the block
 	// - total active balance of the block
-	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
-	if err != nil {
-		return nil, err
-	}
-
-	isCanonical := canonicalBlockRoot == root
-
-	isFinalized := blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
+	isFinalized := isCanonical && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
 	var (
 		syncCommittee      *solid.SyncCommittee
 		totalActiveBalance uint64
@@ -219,9 +210,12 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	participantReward := int64(a.syncParticipantReward(totalActiveBalance))
 
 	for committeeIdx, v := range committee {
-		idx, _, err := a.syncedData.ValidatorIndexByPublicKey(v)
+		idx, found, err := a.syncedData.ValidatorIndexByPublicKey(v)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
+		}
+		if !found {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", v))
 		}
 		if len(filterIndiciesSet) > 0 {
 			if _, ok := filterIndiciesSet[idx]; !ok {
@@ -243,7 +237,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	slices.SortFunc(rewards, func(a, b syncCommitteeReward) int {
 		return cmp.Compare(a.ValidatorIndex, b.ValidatorIndex)
 	})
-	return newBeaconResponse(rewards).WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
+	return newBeaconResponse(rewards).WithFinalized(isFinalized).WithOptimistic(isOptimistic), nil
 }
 
 func (a *ApiHandler) syncParticipantReward(activeBalance uint64) uint64 {

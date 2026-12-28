@@ -14,6 +14,37 @@ var (
 	// aggregateAndProofSignatures is the sum of signatures in all the aggregates in the recent slot
 	aggregateAndProofSignatures = metrics.GetOrCreateGauge("aggregate_and_proof_signatures")
 
+	// Create every series at startup so the first selection has a zero baseline.
+	payloadSelections       = metrics.GetOrCreateCounterVec("caplin_block_production_selections_total", []string{"source", "reason"}, "Pre-Gloas execution payload selections by source and reason.")
+	LocalHigherValue        = payloadSelections.WithLabelValues("local", "higher_value")
+	LocalTie                = payloadSelections.WithLabelValues("local", "tie")
+	LocalByBoost            = payloadSelections.WithLabelValues("local", "boost_factor")
+	LocalBuilderDisabled    = payloadSelections.WithLabelValues("local", "builder_disabled")
+	LocalNoBid              = payloadSelections.WithLabelValues("local", "no_bid")
+	LocalBuilderError       = payloadSelections.WithLabelValues("local", "builder_error")
+	LocalInvalidBid         = payloadSelections.WithLabelValues("local", "invalid_bid")
+	BuilderHigherValue      = payloadSelections.WithLabelValues("builder", "higher_value")
+	BuilderByBoost          = payloadSelections.WithLabelValues("builder", "boost_factor")
+	BuilderLocalUnavailable = payloadSelections.WithLabelValues("builder", "local_unavailable")
+
+	blindedSubmissions       = metrics.GetOrCreateCounterVec("caplin_block_production_blinded_submissions_total", []string{"result"}, "Blinded block submissions by builder client call result.")
+	BlindedSubmissionSuccess = blindedSubmissions.WithLabelValues("success")
+	BlindedSubmissionError   = blindedSubmissions.WithLabelValues("error")
+
+	// Head age is relative to the selected beacon slot, including repeated selections.
+	// The execution payload may belong to a different slot from Gloas onwards.
+	ForkChoiceSelectedHeadAge = metrics.NewHistogram("caplin_forkchoice_selected_head_age_seconds", []float64{0.5, 1, 2, 4, 8, 12, 24})
+	forkChoiceBuckets         = []float64{0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 12}
+	ForkChoiceDispatchDelay   = metrics.NewHistogram("caplin_forkchoice_dispatch_delay_seconds", forkChoiceBuckets)
+	ForkChoiceUpdateDuration  = metrics.NewHistogram("caplin_forkchoice_update_duration_seconds", forkChoiceBuckets)
+	forkChoiceUpdates         = metrics.GetOrCreateCounterVec("caplin_forkchoice_updates_total", []string{"result"}, "Head fork choice update calls from the Caplin fork choice stage.")
+	ForkChoiceValid           = forkChoiceUpdates.WithLabelValues("valid")
+	ForkChoiceUnconfirmed     = forkChoiceUpdates.WithLabelValues("unconfirmed")
+	ForkChoiceBusy            = forkChoiceUpdates.WithLabelValues("busy")
+	ForkChoiceTimeout         = forkChoiceUpdates.WithLabelValues("timeout")
+	ForkChoiceSyncing         = forkChoiceUpdates.WithLabelValues("syncing")
+	ForkChoiceError           = forkChoiceUpdates.WithLabelValues("error")
+
 	// Block processing metrics
 	fullBlockProcessingTime        = metrics.GetOrCreateGauge("full_block_processing_time")
 	attestationBlockProcessingTime = metrics.GetOrCreateGauge("attestation_block_processing_time")
@@ -158,9 +189,11 @@ func ObserveBatchVerificationThroughput(d time.Duration, totalSigs int) {
 
 // ObserveGossipTopicSeen increments the gossip topic seen metric
 func ObserveGossipTopicSeen(topic string, l int) {
-	metricI, _ := gossipMetricsMap.LoadOrStore(topic, metrics.GetOrCreateCounter(gossipTopicsMetricCounterPrefix+"_"+topic))
-	metric := metricI.(metrics.Counter)
-	metric.Add(float64(l))
+	metricI, ok := gossipMetricsMap.Load(topic)
+	if !ok {
+		metricI, _ = gossipMetricsMap.LoadOrStore(topic, metrics.GetOrCreateCounter(gossipTopicsMetricCounterPrefix+"_"+topic))
+	}
+	metricI.(metrics.Counter).Add(float64(l))
 }
 
 func ObserveAggregateQuality(participationCount int, totalCount int) {

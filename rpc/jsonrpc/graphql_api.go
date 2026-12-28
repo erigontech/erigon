@@ -18,7 +18,6 @@ package jsonrpc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -31,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
-	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -60,6 +58,9 @@ type GraphQLReceipt struct {
 	MaxPriorityFeePerGas *uint256.Int     `json:"maxPriorityFeePerGas,omitempty"`
 	MaxFeePerBlobGas     *hexutil.U256    `json:"maxFeePerBlobGas,omitempty"`
 	AccessList           types.AccessList `json:"accessList"`
+	V                    *hexutil.U256    `json:"v"`
+	R                    *hexutil.U256    `json:"r"`
+	S                    *hexutil.U256    `json:"s"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -68,13 +69,17 @@ func (r GraphQLReceipt) MarshalFastJSONTo(s *jsonstream.Stream) error {
 }
 
 func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfig *chain.Config, header *types.Header) *GraphQLReceipt {
+	v, r, s := txn.RawSignatureValues()
 	transaction := &GraphQLReceipt{
-		RPCReceipt: ethutils.MarshalReceipt(receipt, txn, chainConfig, header, true, false),
+		RPCReceipt: ethutils.MarshalReceipt(receipt, txn, chainConfig, header, true),
 		Nonce:      txn.GetNonce(),
 		Value:      txn.GetValue(),
 		Data:       txn.GetData(),
 		Gas:        txn.GetGasLimit(),
 		AccessList: txn.GetAccessList(),
+		V:          (*hexutil.U256)(v),
+		R:          (*hexutil.U256)(r),
+		S:          (*hexutil.U256)(s),
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil
@@ -82,14 +87,14 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 	// Exclusion, as in ethapi.NewRPCTransaction: a type registered outside this
 	// package is fee-capped too.
 	if txType := txn.Type(); txType != types.LegacyTxType && txType != types.AccessListTxType {
-		transaction.MaxFeePerGas = txn.GetFeeCap()
 		transaction.MaxPriorityFeePerGas = txn.GetTipCap()
+		if txType != types.FrameTxType {
+			transaction.MaxFeePerGas = txn.GetFeeCap()
+		}
 	}
 	txn = txn.Unwrap()
 	if blobTx, ok := txn.(*types.BlobTx); ok {
 		transaction.MaxFeePerBlobGas = (*hexutil.U256)(new(uint256.Int).Set(&blobTx.MaxFeePerBlobGas))
-	} else if frame, ok := txn.(*types.FrameTransaction); ok {
-		transaction.MaxFeePerBlobGas = (*hexutil.U256)(&frame.Fees.BlobFeeCap)
 	}
 	return transaction
 }
@@ -99,16 +104,17 @@ type GraphQLAPI interface {
 	GetBlockDetailsByHash(ctx context.Context, hash common.Hash, withTxs *bool) (map[string]any, error)
 	GetLatestBlockNumber(ctx context.Context) (uint64, error)
 	GetChainID(ctx context.Context) (*uint256.Int, error)
-	GetAccountInfo(ctx context.Context, address common.Address, blockNumber rpc.BlockNumber) (balance string, nonce uint64, code string, err error)
-	GetAccountStorage(ctx context.Context, address common.Address, slot string, blockNumber rpc.BlockNumber) (string, error)
+	GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (balance string, nonce uint64, code string, err error)
+	GetAccountStorage(ctx context.Context, address common.Address, slot string, blockNrOrHash rpc.BlockNumberOrHash) (string, error)
 	GetBlockNumberForTx(ctx context.Context, hash common.Hash) (blockNum uint64, ok bool, err error)
 	SendRawTransaction(ctx context.Context, data hexutil.Bytes) (common.Hash, error)
-	Call(ctx context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (*GraphQLCallResult, error)
-	EstimateGas(ctx context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (uint64, error)
+	Call(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, args ethapi.CallArgs) (*GraphQLCallResult, error)
+	EstimateGas(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, args ethapi.CallArgs) (uint64, error)
 	GasPrice(ctx context.Context) (string, error)
 	MaxPriorityFeePerGas(ctx context.Context) (string, error)
 	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
 	GetPendingTransactions(ctx context.Context) ([]types.Transaction, error)
+	GetPoolTransaction(ctx context.Context, hash common.Hash) (txn types.Transaction, ok bool, err error)
 }
 
 type GraphQLAPIImpl struct {
@@ -313,31 +319,12 @@ func (api *GraphQLAPIImpl) getBlockWithSenders(ctx context.Context, number rpc.B
 const zeroStorageHash = "0x0000000000000000000000000000000000000000000000000000000000000000"
 
 // GetAccountInfo returns the balance (hex), nonce, and bytecode for an account at the given block.
-func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNumber rpc.BlockNumber) (balance string, nonce uint64, code string, err error) {
-	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (balance string, nonce uint64, code string, err error) {
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return "", 0, "", err
 	}
 	defer tx.Rollback()
-
-	blockNrOrHash := rpc.BlockNumberOrHashWithNumber(blockNumber)
-	blockNum, _, latest, err := rpchelper.GetBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
-	if err != nil {
-		return "", 0, "", err
-	}
-
-	if err := api.checkPruneState(ctx, tx, blockNum); err != nil {
-		return "", 0, "", err
-	}
-
-	if err := rpchelper.CheckBlockExecuted(tx, blockNum); err != nil {
-		return "", 0, "", err
-	}
-
-	reader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, blockNum, latest, -1, api.stateCache, api._txNumReader)
-	if err != nil {
-		return "", 0, "", err
-	}
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
@@ -351,7 +338,11 @@ func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Ad
 	balStr := acc.Balance.Hex()
 	codeStr := "0x"
 	if !acc.IsEmptyCodeHash() {
-		if codeBytes, codeErr := reader.ReadAccountCode(addr); codeErr == nil && codeBytes != nil {
+		codeBytes, err := reader.ReadAccountCode(addr)
+		if err != nil {
+			return "", 0, "", err
+		}
+		if codeBytes != nil {
 			codeStr = hexutil.Encode(codeBytes)
 		}
 	}
@@ -360,7 +351,7 @@ func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Ad
 }
 
 // GetAccountStorage returns the value of the given storage slot for an account at the given block.
-func (api *GraphQLAPIImpl) GetAccountStorage(ctx context.Context, address common.Address, slot string, blockNumber rpc.BlockNumber) (string, error) {
+func (api *GraphQLAPIImpl) GetAccountStorage(ctx context.Context, address common.Address, slot string, blockNrOrHash rpc.BlockNumberOrHash) (string, error) {
 	slotBytes, decErr := hexutil.FromHexWithValidation(slot)
 	if decErr != nil {
 		return zeroStorageHash, &rpc.InvalidParamsError{Message: "unable to decode storage slot: " + hexutil.ErrHexStringInvalid.Error()}
@@ -369,30 +360,11 @@ func (api *GraphQLAPIImpl) GetAccountStorage(ctx context.Context, address common
 		return zeroStorageHash, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
 	}
 
-	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
-		return "", err
+		return zeroStorageHash, err
 	}
 	defer tx.Rollback()
-
-	blockNrOrHash := rpc.BlockNumberOrHashWithNumber(blockNumber)
-	blockNum, _, latest, err := rpchelper.GetBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
-	if err != nil {
-		return zeroStorageHash, err
-	}
-
-	if err := api.checkPruneState(ctx, tx, blockNum); err != nil {
-		return zeroStorageHash, err
-	}
-
-	if err := rpchelper.CheckBlockExecuted(tx, blockNum); err != nil {
-		return zeroStorageHash, err
-	}
-
-	reader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, blockNum, latest, -1, api.stateCache, api._txNumReader)
-	if err != nil {
-		return zeroStorageHash, err
-	}
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
@@ -427,8 +399,7 @@ func (api *GraphQLAPIImpl) SendRawTransaction(ctx context.Context, encodedTx hex
 	return api.eth.SendRawTransaction(ctx, encodedTx)
 }
 
-func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (*GraphQLCallResult, error) {
-	blockNrOrHash := rpc.BlockNumberOrHashWithNumber(blockNumber)
+func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, args ethapi.CallArgs) (*GraphQLCallResult, error) {
 	if err := rejectPendingState(blockNrOrHash); err != nil {
 		return nil, err
 	}
@@ -444,10 +415,6 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber
 		return nil, err
 	}
 
-	if args.Gas == nil || uint64(*args.Gas) == 0 {
-		args.Gas = (*hexutil.Uint64)(&api.gasCap)
-	}
-
 	header, isLatest, err := api.canonicalHeaderByNumberOrHash(ctx, tx, blockNrOrHash)
 	if err != nil {
 		return nil, err
@@ -460,33 +427,29 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNumber rpc.BlockNumber
 		return nil, err
 	}
 
-	if err := rpchelper.CheckBlockExecuted(tx, header.Number.Uint64()); err != nil {
-		return nil, err
-	}
-
 	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
 
-	result, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	if api.returnDataLimit > 0 && len(result.ReturnData) > api.returnDataLimit {
 		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.returnDataLimit)
 	}
 
-	if errors.Is(result.Err, vm.ErrExecutionReverted) {
+	if result.Failed() {
 		return &GraphQLCallResult{Data: result.Revert(), GasUsed: result.ReceiptGasUsed, Status: 0}, nil
 	}
 
 	return &GraphQLCallResult{Data: result.Return(), GasUsed: result.ReceiptGasUsed, Status: 1}, nil
 }
 
-func (api *GraphQLAPIImpl) EstimateGas(ctx context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (uint64, error) {
-	blockNrOrHash := rpc.BlockNumberOrHashWithNumber(blockNumber)
+func (api *GraphQLAPIImpl) EstimateGas(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, args ethapi.CallArgs) (uint64, error) {
 	gas, err := api.eth.EstimateGas(ctx, &args, &blockNrOrHash, nil, nil)
 	if err != nil {
 		return 0, err
@@ -514,7 +477,11 @@ func (api *GraphQLAPIImpl) MaxPriorityFeePerGas(ctx context.Context) (string, er
 }
 
 func (api *GraphQLAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error) {
-	return api.eth.GetLogs(ctx, crit)
+	res, err := api.eth.GetLogs(ctx, crit)
+	if err != nil {
+		return nil, err
+	}
+	return res.Logs, nil
 }
 
 func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.Transaction, error) {
@@ -531,7 +498,25 @@ func (api *GraphQLAPIImpl) GetPendingTransactions(ctx context.Context) ([]types.
 		if decErr != nil {
 			return nil, fmt.Errorf("decoding pending transaction: %w", decErr)
 		}
+		sender, err := poolTxnSender(txInfo.Sender)
+		if err != nil {
+			return nil, fmt.Errorf("pending transaction %x: %w", txn.Hash(), err)
+		}
+		txn.SetSender(accounts.InternAddress(sender))
 		result = append(result, txn)
 	}
 	return result, nil
+}
+
+// GetPoolTransaction returns ok=false when the pool does not hold the transaction or is not available.
+func (api *GraphQLAPIImpl) GetPoolTransaction(ctx context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	raw, err := poolRawTransaction(ctx, api.txPool, hash)
+	if err != nil || raw == nil {
+		return nil, false, err
+	}
+	txn, err := types.DecodeWrappedTransaction(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding pool transaction %x: %w", hash, err)
+	}
+	return txn, true, nil
 }

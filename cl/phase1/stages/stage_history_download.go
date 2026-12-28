@@ -121,12 +121,8 @@ func elBackfillFinished(slot, elBlock, destinationSlot, destinationBlock uint64)
 }
 
 func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, inSnapshots, signatureVerifiable bool) error {
-	if !inSnapshots {
-		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
-			return err
-		}
-	}
-	if block.Version() < clparams.GloasVersion || envelope == nil {
+	withEnvelope := block.Version() >= clparams.GloasVersion && envelope != nil
+	if inSnapshots && !withEnvelope {
 		return nil
 	}
 	blockRoot, err := block.Block.HashSSZ()
@@ -134,14 +130,31 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 		return err
 	}
 	if !inSnapshots {
-		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
+		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
+		if err != nil {
+			return err
+		}
+		if header != nil {
+			block.Signature = header.Signature
+		}
+		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+			return err
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, block.Block.ParentRoot, block.Block.Slot); err != nil {
 			return err
 		}
 	}
-	if !signatureVerifiable {
+	if !withEnvelope {
 		return nil
 	}
-	return beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, block.Block.Slot, common.Hash(blockRoot), envelope.Signature)
+	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
+		return err
+	}
+	writeSignature := beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent
+	if signatureVerifiable {
+		writeSignature = beacon_indicies.WriteExecutionPayloadEnvelopeSignature
+	}
+	return writeSignature(tx, block.Block.Slot, common.Hash(blockRoot), envelope.Signature)
 }
 
 // clampProgress derives (processed, total) for a backwards download, guarding the
@@ -173,7 +186,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	currentSlot := cfg.startingSlot
 
 	if !clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID) {
-		cfg.caplinConfig.ArchiveBlocks = false // disable backfilling if not on a supported network
+		cfg.caplinConfig.Retention.Blocks = false // disable backfilling if not on a supported network
 	}
 
 	var hasFinishedDownloadingElBlocks atomic.Bool
@@ -187,7 +200,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	cfg.downloader.SetBlockReader(cfg.blockReader)
 	cfg.downloader.SetOnInitialGloasBlock(blockRoot, func(block *cltypes.SignedBeaconBlock) error {
 		return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+			return writeDownloadedBlock(tx, block, nil, false, false)
 		})
 	})
 
@@ -243,8 +256,13 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		slot := blk.Block.Slot
-		isInCLSnapshots := cfg.sn.SegmentsMax() > blk.Block.Slot
+		view := cfg.sn.View()
+		_, isInCLSnapshots := view.BeaconBlocksSegment(slot)
+		view.Close()
 		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable); err != nil {
+			return false, err
+		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, slot, cfg.downloader.Progress()+1); err != nil {
 			return false, err
 		}
 		// we need to backfill an equivalent number of blobs to the blocks
@@ -293,7 +311,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 						return false, tx.Commit()
 					}
 				}
-				if hasELBlock && !cfg.caplinConfig.ArchiveBlocks {
+				if hasELBlock && !cfg.caplinConfig.Retention.Blocks {
 					return hasDownloadEnoughForImmediateBlobsBackfilling, tx.Commit()
 				}
 				hasFinishedDownloadingElBlocks.Store(hasELBlock)
@@ -322,11 +340,11 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			}
 		}
 
-		if slot == 0 || (isInCLSnapshots && isInElSnapshots) {
+		if slot == 0 || (cfg.sn.SegmentsMax() > slot && isInElSnapshots) {
 			return true, tx.Commit()
 		}
 		return hasDownloadEnoughForImmediateBlobsBackfilling &&
-				(!cfg.caplinConfig.ArchiveBlocks || slot <= cfg.sn.SegmentsMax()) &&
+				(!cfg.caplinConfig.Retention.Blocks || slot <= cfg.sn.SegmentsMax()) &&
 				(elBackfillFinished(slot, uint64(currEth1Progress.Load()), destinationSlotForEL, destinationBlockForEL) || isInElSnapshots),
 			tx.Commit()
 	})
@@ -378,7 +396,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 					"snapshots", cfg.sn.SegmentsMax(),
 				)
 
-				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.ArchiveBlocks) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
+				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.Retention.Blocks) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
 
 				if cfg.engine != nil && cfg.engine.SupportInsertion() {
 					logArgs = append(logArgs, "frozenBlocks", cfg.engine.FrozenBlocks(ctx))
@@ -444,14 +462,18 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		cfg.antiquary.NotifyBackfilled()
-		if cfg.caplinConfig.ArchiveBlocks {
+		if cfg.caplinConfig.Retention.Blocks {
 			cfg.logger.Info("Full backfilling finished")
 		}
 
+		currentHeadSlot := uint64(0)
+		if cfg.forkchoiceStore != nil {
+			currentHeadSlot = cfg.forkchoiceStore.HighestSeen()
+		}
 		startBlobHistoryDownload(
 			cfg.downloader.Finished(),
 			cfg.blobDownloader,
-			cfg.startingSlot+1,
+			blobBackfillStartSlot(cfg.startingSlot, currentHeadSlot),
 			cfg.antiquary.NotifyBlobBackfilled,
 		)
 	}()
@@ -477,6 +499,10 @@ func startBlobHistoryDownload(blockHistoryFinished bool, downloader blobHistoryD
 	downloader.SetHeadSlot(headSlot)
 	downloader.SetNotifyBlobBackfilled(network.NewBlobBackfilledNotifier(notify))
 	downloader.Start()
+}
+
+func blobBackfillStartSlot(checkpointSlot, currentHeadSlot uint64) uint64 {
+	return max(checkpointSlot, currentHeadSlot) + 1
 }
 
 func waitForHistoryCompletion(ctx context.Context, finishCh <-chan struct{}, waitForAllRoutines bool) error {

@@ -28,14 +28,18 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/maphash"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
@@ -105,6 +109,12 @@ type announceInfo struct {
 	size     uint32
 }
 
+type txnChange struct {
+	txn       *TxnSlot
+	sender    [20]byte
+	direction remoteproto.Direction
+}
+
 // Fetch connects to sentry and implements eth/66 protocol regarding the transaction
 // messages. It tries to "prime" the sentry with StatusData message containing given
 // genesis hash and list of forks, but with zero max block and total difficulty
@@ -114,6 +124,7 @@ type Fetch struct {
 	pool                     Pool            // Transaction pool implementation
 	db                       kv.RwDB
 	stateChangesClient       StateChangesClient
+	pendingTxnChanges        []txnChange     // Owned by ConnectCore; retained across subscriptions until applied
 	wg                       *sync.WaitGroup // used for synchronisation in the tests (nil when not in tests)
 	connectWg                sync.WaitGroup  // tracks goroutines spawned by ConnectCore/ConnectSentries
 	stateChangesParseCtx     *TxnParseContext
@@ -182,9 +193,18 @@ func NewFetch(
 	if pool != nil {
 		f.pooledTxnsParseCtx.RejectPrefix(pool.RejectFramePrefix)
 	}
+	f.pooledTxnsParseCtx.senderCache = options.senderCache
+	f.stateChangesParseCtx.senderCache = options.senderCache
+	f.stateChangesParseCtx.WithSender(false)
 	f.stateChangesParseCtx.ValidateRLP(ValidateSerializedTxn)
 
 	return f
+}
+
+// ConvertH512ToHash dereferences all four parts, which may be absent in a sentry message.
+func isFullPeerID(id *typesproto.H512) bool {
+	hi, lo := id.GetHi(), id.GetLo()
+	return hi.GetHi() != nil && hi.GetLo() != nil && lo.GetHi() != nil && lo.GetLo() != nil
 }
 
 // peerHash maps a peer's H512 id to the 64-bit hash we use as part of the
@@ -722,6 +742,20 @@ func (f *Fetch) checkPooledTxnAnnouncement(pid *typesproto.H512, slot *TxnSlot) 
 	return nil
 }
 
+// requestedBlobTxn reports whether the peer was asked for hash and announced it as a blob txn, whose hash does not cover the sidecar.
+func (f *Fetch) requestedBlobTxn(hash []byte, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) bool {
+	f.requestedLock.Lock()
+	r, ok := f.requested.Get(hash)
+	requested := ok && r.peer == fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(peerID)}
+	f.requestedLock.Unlock()
+	if !requested {
+		return false
+	}
+	k := announceKey(hash, peerHash(peerID))
+	info, ok := f.announcements.Get(k[:])
+	return ok && info.txnType == BlobTxnType
+}
+
 func (f *Fetch) penalizePeer(ctx context.Context, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) {
 	if _, err := sentryClient.PenalizePeer(ctx, &sentryproto.PenalizePeerRequest{PeerId: peerID, Penalty: sentryproto.PenaltyKind_Kick}); err != nil {
 		f.logger.Debug("[txpool] penalize peer failed", "peer", peerID, "err", err)
@@ -781,7 +815,9 @@ func (f *Fetch) ConnectSentries() {
 }
 
 func (f *Fetch) ConnectCore() {
+	f.pool.MarkStateStale()
 	f.connectWg.Go(func() {
+		retryLogs := rate.NewLimiter(rate.Every(time.Minute), 1)
 		for {
 			select {
 			case <-f.ctx.Done():
@@ -789,15 +825,15 @@ func (f *Fetch) ConnectCore() {
 			default:
 			}
 			if err := f.handleStateChanges(f.ctx, f.stateChangesClient); err != nil {
-				if grpcutil.IsRetryLater(err) || grpcutil.IsEndOfStream(err) {
-					select {
-					case <-f.ctx.Done():
-						return
-					case <-time.After(3 * time.Second):
-					}
+				if errors.Is(err, errRefreshStateSnapshot) {
 					continue
 				}
-				f.logger.Warn("[txpool.handleStateChanges]", "err", err)
+				if !grpcutil.IsEndOfStream(err) && (!grpcutil.IsRetryLater(err) || retryLogs.Allow()) {
+					f.logger.Warn("[txpool.handleStateChanges]", "err", err)
+				}
+			}
+			if common.Sleep(f.ctx, 3*time.Second) != nil {
+				return
 			}
 		}
 	})
@@ -956,6 +992,13 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 			return nil
 		}
 
+		if !isFullPeerID(req.PeerId) {
+			if f.wg != nil {
+				f.wg.Done()
+			}
+			continue
+		}
+
 		if req.Id == sentryproto.MessageId_POOLED_TRANSACTIONS_66 {
 			if id, err := pooledTransactions66RequestID(req.Data); err == nil {
 				f.releaseRetry(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}, id)
@@ -971,6 +1014,11 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 				seenNewBlocks = newBlocks
 			}
 			if _, seen := seenLRU.Get(req.Data); seen {
+				// A repeated blob broadcast from another peer is still a protocol violation.
+				if req.Id == sentryproto.MessageId_TRANSACTIONS_66 && hasBlobTxn(req.Data) {
+					f.logger.Debug("[txpool] penalizing peer for broadcast blob tx", "peer", req.PeerId)
+					f.penalizePeer(streamCtx, sentryClient, req.PeerId)
+				}
 				if f.wg != nil {
 					f.wg.Done()
 				}
@@ -990,6 +1038,52 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 		batchBytes += len(req.Data)
 		batchLock.Unlock()
 	}
+}
+
+func (f *Fetch) encodePooledReply(tx kv.Tx, hashes Hashes, requestID uint64) ([]byte, error) {
+	const minBatchHashes = 64
+	// limit to max 256 transactions in a reply
+	const maxReplyTxns = 256
+	hashes = hashes[:min(len(hashes), maxReplyTxns*length.Hash)]
+	n := hashes.Len()
+	var slots []*TxnSlot
+	var raw [][]byte
+	if pool, ok := f.pool.(*TxPool); ok && n >= minBatchHashes {
+		slots = make([]*TxnSlot, n, maxReplyTxns)
+		raw = make([][]byte, n, maxReplyTxns)
+		n = pool.capturePooledReply(hashes, slots, raw)
+	}
+
+	txns := raw[:0]
+	size, i := 0, 0
+	for ; i < n && size < p2pTxPacketLimit; i++ {
+		var data []byte
+		var err error
+		switch {
+		case raw == nil:
+			data, err = f.pool.GetRlp(tx, hashes.At(i))
+		case raw[i] != nil:
+			data = raw[i]
+		default:
+			data, err = readTxnRlp(tx, hashes.At(i), slots[i], nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			txns = append(txns, data)
+			size += len(data)
+		}
+	}
+	processed := i * length.Hash
+	encodedRequest := EncodePooledTransactions66(txns, requestID, nil)
+	if processed < len(hashes) {
+		log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+	}
+	if len(encodedRequest) > p2pTxPacketLimit {
+		log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply exceeds p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+	}
+	return encodedRequest, nil
 }
 
 func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *sentryproto.InboundMessage, sentryClient sentryproto.SentryClient) (err error) {
@@ -1066,9 +1160,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		}
 	case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
 		// TODO: handleInboundMessage is single-threaded - means it can accept as argument couple buffers (or analog of txParseContext). Protobuf encoding will copy data anyway, but DirectClient doesn't
-		var encodedRequest []byte
-		var messageID sentryproto.MessageId
-		messageID = sentryproto.MessageId_POOLED_TRANSACTIONS_66
 		requestID, hashes, _, err := ParseGetPooledTransactions66(req.Data, 0, nil)
 		if err != nil {
 			f.logger.Debug("[txpool] penalizing peer for malformed GetPooledTransactions66", "peer", req.PeerId, "err", err)
@@ -1076,41 +1167,13 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 			return nil
 		}
 
-		// limit to max 256 transactions in a reply
-		const hashSize = 32
-		hashes = hashes[:min(len(hashes), 256*hashSize)]
-
-		var txns [][]byte
-		responseSize := 0
-		processed := len(hashes)
-
-		for i := 0; i < len(hashes); i += hashSize {
-			if responseSize >= p2pTxPacketLimit {
-				processed = i
-				log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
-				break
-			}
-
-			txnHash := hashes[i:min(i+hashSize, len(hashes))]
-			txn, err := f.pool.GetRlp(tx, txnHash)
-			if err != nil {
-				return err
-			}
-			if txn == nil {
-				continue
-			}
-
-			txns = append(txns, txn)
-			responseSize += len(txn)
-		}
-
-		encodedRequest = EncodePooledTransactions66(txns, requestID, nil)
-		if len(encodedRequest) > p2pTxPacketLimit {
-			log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply exceeds p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+		encodedRequest, err := f.encodePooledReply(tx, hashes, requestID)
+		if err != nil {
+			return err
 		}
 
 		if _, err := sentryClient.SendMessageById(f.ctx, &sentryproto.SendMessageByIdRequest{
-			Data:   &sentryproto.OutboundMessageData{Id: messageID, Data: encodedRequest},
+			Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: encodedRequest},
 			PeerId: req.PeerId,
 		}, &grpc.EmptyCallOption{}); err != nil {
 			return err
@@ -1119,6 +1182,11 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		txns := TxnSlots{}
 		switch req.Id {
 		case sentryproto.MessageId_TRANSACTIONS_66:
+			if hasBlobTxn(req.Data) {
+				f.logger.Debug("[txpool] penalizing peer for broadcast blob tx", "peer", req.PeerId)
+				f.penalizePeer(ctx, sentryClient, req.PeerId)
+				return nil
+			}
 			if err := f.threadSafeParsePooledTxn(func(parseContext *TxnParseContext) error {
 				if _, err := ParseTransactions(req.Data, 0, parseContext, &txns, func(hash []byte) error {
 					known, err := f.pool.IdHashKnown(tx, hash)
@@ -1148,7 +1216,7 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 					if err != nil {
 						return fmt.Errorf("%w: %w", errInternalDB, err)
 					}
-					if known {
+					if known && !f.requestedBlobTxn(hash, sentryClient, req.PeerId) {
 						return ErrRejected
 					}
 					return nil
@@ -1169,9 +1237,7 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		}
 		// Post-parse peer-behaviour checks. checkPooledTxnAnnouncement only
 		// applies to the POOLED_TRANSACTIONS_66 (pull) path since TRANSACTIONS_66
-		// has no prior announcement to compare against; checkBlobSidecar applies
-		// to both because a peer can ship a blob-tx wrapper with mismatched
-		// commitments via either message and must be kicked either way.
+		// has no prior announcement to compare against.
 		for i := range txns.Txns {
 			if req.Id == sentryproto.MessageId_POOLED_TRANSACTIONS_66 {
 				if err := f.checkPooledTxnAnnouncement(req.PeerId, txns.Txns[i]); err != nil {
@@ -1195,6 +1261,66 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 	}
 
 	return nil
+}
+
+// hasBlobTxn reports whether a Transactions payload contains a blob transaction
+// or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads
+// over maxTransactionsPerPacket, report false and are left to the regular parser.
+func hasBlobTxn(payload []byte) bool {
+	pos, _, err := rlp.ParseList(payload, 0)
+	if err != nil {
+		return false
+	}
+	for count := 0; pos < len(payload); count++ {
+		if count == maxTransactionsPerPacket {
+			return false
+		}
+		dataPos, dataLen, isList, err := rlp.Prefix(payload, pos)
+		if err != nil {
+			return false
+		}
+		if !isList && dataPos > pos && dataLen > 0 && isBlobEnvelope(payload[dataPos:dataPos+dataLen]) {
+			return true
+		}
+		pos = dataPos + dataLen
+	}
+	return false
+}
+
+// isBlobEnvelope reports whether a typed transaction envelope carries blobs:
+// any type-3 transaction, or a frame transaction that is either wrapped (its
+// first list element is the inner body, as in ParseTransaction's frame wrapper
+// check) or bare with a nonempty BlobVersionedHashes, its last body field.
+func isBlobEnvelope(txBytes []byte) bool {
+	switch txBytes[0] {
+	case BlobTxnType:
+		return true
+	case FrameTxnType:
+		bodyPos, bodyLen, err := rlp.ParseList(txBytes, 1)
+		if err != nil || bodyLen == 0 {
+			return false
+		}
+		if txBytes[bodyPos] >= 0xc0 {
+			return true
+		}
+		var lastLen int
+		var lastIsList bool
+		fields := 0
+		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
+			// Leave oversized lists to the regular parser.
+			if fields == types.FrameTxPayloadFields {
+				return false
+			}
+			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
+			if err != nil {
+				return false
+			}
+			lastLen, lastIsList = dataLen, isList
+			pos = dataPos + dataLen
+		}
+		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
+	}
+	return false
 }
 
 func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
@@ -1240,6 +1366,11 @@ func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
 func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	streamCtx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	defer func() {
+		if f.ctx.Err() == nil { // the stream is opened again
+			f.pool.PeerEventsEnded(sentryClient)
+		}
+	}()
 
 	stream, err := sentryClient.PeerEvents(streamCtx, &sentryproto.PeerEventsRequest{})
 	if err != nil {
@@ -1269,16 +1400,17 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 }
 
 func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentryproto.PeerEvent) error {
-	if req == nil {
+	if !isFullPeerID(req.GetPeerId()) {
 		return nil
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil
@@ -1312,22 +1444,46 @@ func (f *Fetch) dropAlternate(peer fetchPeer) {
 	}
 }
 
+var errRefreshStateSnapshot = errors.New("refresh state snapshot")
+
 func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClient) error {
+	// Any return ends this subscription, including a clean stream end. Keep the pool
+	// stale until a new subscription restores a usable state view.
+	defer f.pool.MarkStateStale()
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := client.StateChanges(streamCtx, &remoteproto.StateChangeRequest{WithStorage: true, WithTransactions: true}, grpc.WaitForReady(true))
 	if err != nil {
 		return err
 	}
-	for req, err := stream.Recv(); ; req, err = stream.Recv() {
+	var refreshTimer *time.Timer
+	for {
+		batch, err := stream.Recv()
+		if refreshTimer != nil {
+			if !refreshTimer.Stop() {
+				// The timer callback may still cancel the stream after Recv returns.
+				// Keep the received batch's mined and unwound transactions until the
+				// pool successfully applies a state update after reconnecting.
+				if batch != nil {
+					f.collectStateChangeTxns(batch)
+				}
+				return errRefreshStateSnapshot
+			}
+			refreshTimer = nil
+		}
 		if err != nil {
 			return err
 		}
-		if req == nil {
+		if batch == nil {
 			return nil
 		}
-		if err := f.handleStateChangesRequest(ctx, req); err != nil {
-			f.logger.Warn("[fetch] onNewBlock", "err", err)
+		if err := f.handleStateChangesRequest(ctx, batch); err != nil {
+			if !errors.Is(err, errStateViewSuperseded) {
+				return err
+			}
+			// A newer commit may have no notification. Drain queued batches, but
+			// reconnect for a fresh snapshot if the stream stays idle.
+			refreshTimer = time.AfterFunc(time.Second, cancel)
 		}
 
 		if f.wg != nil { // to help tests
@@ -1337,52 +1493,109 @@ func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClien
 }
 
 func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.StateChangeBatch) error {
-	var unwindTxns, unwindBlobTxns, minedTxns TxnSlots
+	f.collectStateChangeTxns(req)
+	for {
+		applyErr := f.applyStateChanges(ctx, req)
+		if applyErr == nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if errors.Is(applyErr, errStateViewSuperseded) {
+			return applyErr
+		}
+		if !errors.Is(applyErr, context.Canceled) {
+			f.logger.Warn("[fetch] onNewBlock", "err", applyErr)
+		}
+		// Retry the failed batch: recovery must not depend on another block arriving.
+		if err := common.Sleep(ctx, time.Second); err != nil {
+			return err
+		}
+	}
+}
+
+func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
+	changes := f.pendingTxnChanges
+	start := len(changes)
+	var hashes Hashes
 	for _, change := range req.ChangeBatch {
-		if change.Direction == remoteproto.Direction_FORWARD {
-			for i := range change.Txs {
-				if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-					utx := &TxnSlot{}
-					sender := make([]byte, 20)
-					_, err := parseContext.ParseTransaction(change.Txs[i], 0, utx, sender, false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
-					if err != nil {
-						return err
-					}
-					minedTxns.Append(utx, sender, false)
-					return nil
-				}); err != nil && !errors.Is(err, context.Canceled) {
-					txnType, _ := PeekTransactionType(change.Txs[i])
+		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
+			continue
+		}
+		opts := txnParseOptions{mined: change.Direction == remoteproto.Direction_FORWARD}
+		for i, rlp := range change.Txs {
+			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
+			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
+				_, err := parseContext.parseTransaction(rlp, 0, parsed.txn, nil, opts)
+				return err
+			}); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					txnType, _ := PeekTransactionType(rlp)
 					f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.Direction, "txnType", txnType, "index", i, "err", err)
-					continue // 1 txn handling error must not stop batch processing
 				}
+				continue // 1 txn handling error must not stop batch processing
 			}
-		} else if change.Direction == remoteproto.Direction_UNWIND {
-			for i := range change.Txs {
-				if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-					utx := &TxnSlot{}
-					sender := make([]byte, 20)
-					_, err := parseContext.ParseTransaction(change.Txs[i], 0, utx, sender, false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
-					if err != nil {
-						return err
-					}
-					if utx.Txn.GetBlobGas() != 0 {
-						unwindBlobTxns.Append(utx, sender, false)
-					} else {
-						unwindTxns.Append(utx, sender, false)
-					}
-					return nil
-				}); err != nil && !errors.Is(err, context.Canceled) {
-					txnType, _ := PeekTransactionType(change.Txs[i])
-					f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.Direction, "txnType", txnType, "index", i, "err", err)
-					continue // 1 txn handling error must not stop batch processing
-				}
-			}
+			changes = append(changes, parsed)
+			hashes = append(hashes, parsed.txn.IDHash[:]...)
 		}
 	}
 
-	if err := f.pool.OnNewBlock(ctx, req, unwindTxns, unwindBlobTxns, minedTxns); err != nil && !errors.Is(err, context.Canceled) {
+	if len(changes) > start {
+		kept := changes[:start]
+		for i, addr := range f.pool.PooledSenders(hashes) {
+			change := &changes[start+i]
+			if !addr.IsNil() {
+				change.sender = addr.Value()
+				change.txn.Txn.SetSender(addr)
+			} else if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
+				return parseContext.recoverSender(change.txn.Txn, change.txn.IDHash, change.sender[:])
+			}); err != nil {
+				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
+				continue
+			}
+			kept = append(kept, changes[start+i])
+		}
+		clear(changes[len(kept):])
+		changes = kept
+	}
+
+	// A transaction can be mined and unwound within one batch. Pool membership
+	// follows its last direction, while state deltas must retain their full order.
+	lastChange := make(map[[32]byte]int, len(changes))
+	for i, change := range changes {
+		lastChange[change.txn.IDHash] = i
+	}
+
+	pending := changes[:0]
+	for i, change := range changes {
+		if lastChange[change.txn.IDHash] == i {
+			pending = append(pending, change)
+		}
+	}
+	clear(changes[len(pending):])
+	f.pendingTxnChanges = pending
+}
+
+func (f *Fetch) applyStateChanges(ctx context.Context, req *remoteproto.StateChangeBatch) error {
+	var unwindTxns, unwindBlobTxns, minedTxns TxnSlots
+	for _, change := range f.pendingTxnChanges {
+		// The pool mutates slot metadata, so each attempt needs its own copy.
+		txn := *change.txn
+		switch {
+		case change.direction == remoteproto.Direction_FORWARD:
+			minedTxns.Append(&txn, change.sender[:], false)
+		case change.txn.Txn.GetBlobGas() != 0:
+			unwindBlobTxns.Append(&txn, change.sender[:], false)
+		default:
+			unwindTxns.Append(&txn, change.sender[:], false)
+		}
+	}
+
+	if err := f.pool.OnNewBlock(ctx, req, unwindTxns, unwindBlobTxns, minedTxns); err != nil {
 		return err
 	}
+	f.pendingTxnChanges = nil
 	f.newBlocks.Add(1)
 	return nil
 }

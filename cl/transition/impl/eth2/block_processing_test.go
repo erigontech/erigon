@@ -18,14 +18,18 @@ package eth2_test
 
 import (
 	_ "embed"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -74,4 +78,69 @@ func TestProcessSyncAggregateRejectsUnresolvableDomain(t *testing.T) {
 	require.NoError(t, transition.ValidatingMachine.ProcessSlots(s, block.Block.Slot))
 	s.SetFork(nil)
 	require.ErrorContains(t, transition.ValidatingMachine.ProcessSyncAggregate(s, block.Block.Body.SyncAggregate), "nil fork")
+}
+
+func TestBlockSkipsSyncAggregateBeforeAltair(t *testing.T) {
+	blocks, s, post := tests.GetPhase0Random()
+	for _, block := range blocks {
+		var rewards eth2.BlockRewardsCollector
+		require.NoError(t, transition.TransitionState(s, block, &rewards, true))
+		require.Zero(t, rewards.SyncAggregate)
+	}
+	want, err := post.HashSSZ()
+	require.NoError(t, err)
+	got, err := s.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestProcessAttestationsRequiresAnAttesterPerCommittee(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setLastMember bool
+		wantErr       string
+	}{
+		{"no attester", false, "no attesters in committee"},
+		{"only the last member attests", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			s := state.New(cfg)
+			s.SetVersion(clparams.ElectraVersion)
+			for i := range 64 {
+				var pk [48]byte
+				binary.BigEndian.PutUint64(pk[:], uint64(i))
+				v := solid.NewValidatorFromParameters(pk, common.Hash{}, cfg.MinActivationBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+				require.NoError(t, s.AddValidator(v, cfg.MinActivationBalance))
+				s.AddCurrentEpochParticipationFlags(0)
+				s.AddPreviousEpochParticipationFlags(0)
+			}
+			require.NoError(t, s.SetSlot(1))
+
+			committee, err := s.GetBeaconCommitee(0, 0)
+			require.NoError(t, err)
+			require.Greater(t, len(committee), 1)
+			n := len(committee)
+			bits := make([]byte, n/8+1)
+			bits[n/8] |= 1 << (n % 8)
+			if tc.setLastMember {
+				bits[(n-1)/8] |= 1 << ((n - 1) % 8)
+			}
+			committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+			require.NoError(t, committeeBits.SetBitAt(0, true))
+			attestations := solid.NewDynamicListSSZ[*solid.Attestation](int(cfg.MaxAttestationsElectra))
+			attestations.Append(&solid.Attestation{
+				AggregationBits: solid.BitlistFromBytes(bits, int(cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlot)),
+				CommitteeBits:   committeeBits,
+				Data:            &solid.AttestationData{Source: s.CurrentJustifiedCheckpoint()},
+			})
+
+			err = transition.DefaultMachine.ProcessAttestations(s, attestations, 0)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

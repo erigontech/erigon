@@ -18,6 +18,7 @@ package cltypes
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -61,16 +62,16 @@ type Eth1Block struct {
 	beaconCfg *clparams.BeaconChainConfig
 }
 
-func newExecutionPayloadTransactions(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.TransactionsSSZ {
+func NewExecutionPayloadTransactions(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.TransactionsSSZ {
 	if version >= clparams.GloasVersion {
-		return solid.NewProgressiveTransactionsSSZ()
+		return solid.NewProgressiveTransactionsSSZWithLimit(cfg.MaxTransactionsPerPayload)
 	}
 	return solid.NewTransactionsSSZWithLimits(cfg.MaxTransactionsPerPayload, cfg.MaxBytesPerTransaction)
 }
 
-func newExecutionPayloadWithdrawals(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*Withdrawal] {
+func NewExecutionPayloadWithdrawals(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*Withdrawal] {
 	if version >= clparams.GloasVersion {
-		return solid.NewStaticProgressiveListSSZWithDecodeLimit[*Withdrawal](progressiveRequestDecodeLimit(44), 44)
+		return solid.NewStaticProgressiveListSSZ[*Withdrawal](limitToInt(cfg.MaxWithdrawalsPerPayload), 44)
 	}
 	return solid.NewStaticListSSZ[*Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 }
@@ -261,6 +262,9 @@ func (b *Eth1Block) MarshalJSON() ([]byte, error) {
 }
 
 func (b *Eth1Block) UnmarshalJSON(data []byte) error {
+	if b.beaconCfg == nil {
+		return errors.New("execution payload is not part of this fork")
+	}
 	var aux struct {
 		ParentHash      common.Hash                 `json:"parent_hash"`
 		FeeRecipient    common.Address              `json:"fee_recipient"`
@@ -282,8 +286,8 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 		BlockAccessList *solid.ByteListSSZ          `json:"block_access_list"`
 		SlotNumber      uint64                      `json:"slot_number,string"`
 	}
-	aux.Transactions = newExecutionPayloadTransactions(b.version, b.beaconCfg)
-	aux.Withdrawals = newExecutionPayloadWithdrawals(b.version, b.beaconCfg)
+	aux.Transactions = NewExecutionPayloadTransactions(b.version, b.beaconCfg)
+	aux.Withdrawals = NewExecutionPayloadWithdrawals(b.version, b.beaconCfg)
 	if b.version >= clparams.GloasVersion {
 		aux.BlockAccessList = solid.NewByteListSSZ(b.beaconCfg.MaxBytesPerTransaction)
 	}
@@ -412,11 +416,11 @@ func (b *Eth1Block) EncodingSizeSSZ() (size int) {
 
 // DecodeSSZ decodes the block in SSZ format.
 func (b *Eth1Block) DecodeSSZ(buf []byte, version int) error {
-	return b.decodeSSZ(buf, version, newExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), false)
+	return b.decodeSSZ(buf, version, NewExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), false)
 }
 
 func (b *Eth1Block) DecodeSSZStrict(buf []byte, version int) error {
-	return b.decodeSSZ(buf, version, newExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), true)
+	return b.decodeSSZ(buf, version, NewExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), true)
 }
 
 // DecodeSSZWithTransactionLimits uses the given count and per-transaction byte
@@ -432,7 +436,7 @@ func (b *Eth1Block) DecodeSSZStrictWithTransactionLimits(buf []byte, version int
 func (b *Eth1Block) decodeSSZ(buf []byte, version int, transactions *solid.TransactionsSSZ, strict bool) error {
 	b.Extra = solid.NewExtraData()
 	b.Transactions = transactions
-	b.Withdrawals = newExecutionPayloadWithdrawals(clparams.StateVersion(version), b.beaconCfg)
+	b.Withdrawals = NewExecutionPayloadWithdrawals(clparams.StateVersion(version), b.beaconCfg)
 	b.version = clparams.StateVersion(version)
 	if b.version >= clparams.GloasVersion {
 		b.BlockAccessList = solid.NewByteListSSZ(b.beaconCfg.MaxBytesPerTransaction)
@@ -598,8 +602,9 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 		header.RequestsHash = &executionReqHash
 	}
 
-	// [New in Gloas:EIP7928/EIP7843] Populate block access list hash and slot number.
-	// Matches the engine API pattern in engine_server.go: keccak256(raw RLP bytes).
+	// The Gloas header commits to the slot number and block access list. Without a
+	// sidecar, hash the payload's raw RLP bytes as received. An absent list uses
+	// the hash of the RLP empty list, which differs from hashing zero bytes.
 	if b.version >= clparams.GloasVersion {
 		blockAccessListHash := new(common.Hash)
 		switch {
@@ -609,7 +614,7 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 				return nil, fmt.Errorf("hash block access list: %w", err)
 			}
 			*blockAccessListHash = hash
-		case b.BlockAccessList == nil || b.BlockAccessList.EncodingSizeSSZ() == 0:
+		case b.BlockAccessList == nil:
 			*blockAccessListHash = empty.BlockAccessListHash
 		default:
 			*blockAccessListHash = crypto.Keccak256Hash(b.BlockAccessList.Bytes())
@@ -624,6 +629,11 @@ func (b *Eth1Block) rlpHeader(parentRoot *common.Hash, executionReqHash common.H
 
 func (b *Eth1Block) Version() clparams.StateVersion {
 	return b.version
+}
+
+// SetVersion sets the fork whose SSZ type the block is encoded with.
+func (b *Eth1Block) SetVersion(version clparams.StateVersion) {
+	b.version = version
 }
 
 // Body returns the equivalent raw body (only eth1 body section).

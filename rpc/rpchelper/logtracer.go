@@ -100,6 +100,10 @@ func (t *LogTracer) onEnd(reverted bool) {
 }
 
 func (t *LogTracer) onLog(log *types.Log) {
+	// System calls run without the EVM hooks, so their logs reach the state hook outside any frame.
+	if len(t.logs) == 0 {
+		return
+	}
 	t.captureLog(log.Address, log.Topics, log.Data)
 }
 
@@ -128,7 +132,7 @@ func (t *LogTracer) captureTransfer(from, to accounts.Address, value *uint256.In
 		common.BytesToHash(fromValue[:]),
 		common.BytesToHash(toValue[:]),
 	}
-	valueHash := common.BigToHash(value.ToBig())
+	valueHash := value.Bytes32()
 	t.captureLog(transferAddress, topics, valueHash[:])
 }
 

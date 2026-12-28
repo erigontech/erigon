@@ -36,21 +36,30 @@ type syncContributionKey struct {
 	beaconBlockRoot   common.Hash
 }
 
+// syncContributionAggregate is a contribution built from sync committee messages, with the running aggregate of
+// the signatures behind contribution.Signature.
+type syncContributionAggregate struct {
+	contribution *cltypes.Contribution
+	signatures   bls.SignatureAggregator
+}
+
 type syncContributionPoolImpl struct {
 	// syncContributionPoolForBlocks is a map of sync contributions, indexed by slot, subcommittee index and block root.
-	syncContributionPoolForBlocks     map[syncContributionKey]*cltypes.Contribution // Used for block publishing.
-	syncContributionPoolForAggregates map[syncContributionKey]*cltypes.Contribution // Used for sync committee messages aggregation.
+	syncContributionPoolForBlocks     map[syncContributionKey]*cltypes.Contribution      // Used for block publishing.
+	syncContributionPoolForAggregates map[syncContributionKey]*syncContributionAggregate // Used for sync committee messages aggregation.
 	beaconCfg                         *clparams.BeaconChainConfig
 
 	mu sync.Mutex
 }
+
+var errSyncCommitteeDisabled = errors.New("sync committee is disabled for this slot")
 
 var ErrIsSuperset = errors.New("sync contribution is a superset of existing attestation")
 
 func NewSyncContributionPool(beaconCfg *clparams.BeaconChainConfig) SyncContributionPool {
 	return &syncContributionPoolImpl{
 		syncContributionPoolForBlocks:     make(map[syncContributionKey]*cltypes.Contribution),
-		syncContributionPoolForAggregates: make(map[syncContributionKey]*cltypes.Contribution),
+		syncContributionPoolForAggregates: make(map[syncContributionKey]*syncContributionAggregate),
 		beaconCfg:                         beaconCfg,
 	}
 }
@@ -61,7 +70,14 @@ func (s *syncContributionPoolImpl) syncAggregationBitsSize() int {
 	return int(s.beaconCfg.SyncCommitteeSize) / int(s.beaconCfg.SyncCommitteeSubnetCount) / 8
 }
 
-func (s *syncContributionPoolImpl) AddSyncContribution(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+func (s *syncContributionPoolImpl) hasSyncCommittee(slot uint64) bool {
+	return s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).HasSyncCommittee()
+}
+
+func (s *syncContributionPoolImpl) AddSyncContribution(contribution *cltypes.Contribution) error {
+	if !s.hasSyncCommittee(contribution.Slot) {
+		return errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -83,7 +99,10 @@ func (s *syncContributionPoolImpl) AddSyncContribution(headState *state.CachingB
 	return nil
 }
 
-func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution {
+func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error) {
+	if !s.hasSyncCommittee(slot) {
+		return nil, errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -93,9 +112,9 @@ func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex u
 		beaconBlockRoot:   beaconBlockRoot,
 	}
 
-	contribution, ok := s.syncContributionPoolForAggregates[key] // this should be exposed to the outside world. through Beacon API.
+	aggregate, ok := s.syncContributionPoolForAggregates[key] // this should be exposed to the outside world. through Beacon API.
 	// Return a copies.
-	if !ok {
+	if !ok || aggregate.contribution.Signature == common.Bytes96(bls.InfiniteSignature) {
 		// if we dont have it return an empty contribution (no aggregation bits).
 		return &cltypes.Contribution{
 			Slot:              slot,
@@ -103,9 +122,9 @@ func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex u
 			BeaconBlockRoot:   beaconBlockRoot,
 			AggregationBits:   make([]byte, s.syncAggregationBitsSize()),
 			Signature:         bls.InfiniteSignature,
-		}
+		}, nil
 	}
-	return contribution.Copy()
+	return aggregate.contribution.Copy(), nil
 }
 
 // cleanupOldContributions keeps the contributions from the head's slot to one epoch after it: after
@@ -125,8 +144,11 @@ func (s *syncContributionPoolImpl) cleanupOldContributions(headState *state.Cach
 	}
 }
 
-// AddSyncCommitteeMessage aggregates a sync committee message to a contribution to the pool.
+// AddSyncCommitteeMessage aggregates a pre-verified sync committee message without group-checking its signature again.
 func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.CachingBeaconState, subCommittee uint64, message *cltypes.SyncCommitteeMessage) error {
+	if !s.hasSyncCommittee(message.Slot) {
+		return errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -139,18 +161,17 @@ func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.Cach
 	}
 
 	// We retrieve a base contribution
-	contribution, ok := s.syncContributionPoolForAggregates[key]
+	aggregate, ok := s.syncContributionPoolForAggregates[key]
 	if !ok {
-		contribution = &cltypes.Contribution{
+		aggregate = &syncContributionAggregate{contribution: &cltypes.Contribution{
 			Slot:              message.Slot,
 			SubcommitteeIndex: subCommittee,
 			BeaconBlockRoot:   message.BeaconBlockRoot,
 			AggregationBits:   make([]byte, s.syncAggregationBitsSize()),
-			Signature:         bls.InfiniteSignature,
-		}
+		}}
 	}
 	// We use the a copy of this contribution
-	contribution = contribution.Copy() // make a copy
+	contribution := aggregate.contribution.Copy() // make a copy
 	// First we find the aggregation bits to which this validator needs to be turned on.
 	publicKey, err := headState.ValidatorPublicKey(int(message.ValidatorIndex))
 	if err != nil {
@@ -161,56 +182,42 @@ func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.Cach
 	if err != nil {
 		return err
 	}
-	signatures := [][]byte{}
-	committee := syncCommittee.GetCommittee()
+	positions := 0
 	subCommitteeSize := cfg.SyncCommitteeSize / cfg.SyncCommitteeSubnetCount
 	startSubCommittee := subCommittee * subCommitteeSize
 	for i := startSubCommittee; i < startSubCommittee+subCommitteeSize; i++ {
-		if committee[i] == publicKey { // turn on this bit
+		committeeKey := syncCommittee.PublicKeyAt(int(i))
+		if bytes.Equal(committeeKey[:], publicKey) { // turn on this bit
 			if utils.IsBitOn(contribution.AggregationBits, int(i-startSubCommittee)) {
 				return nil
 			}
 			utils.FlipBitOn(contribution.AggregationBits, int(i-startSubCommittee))
 			// Note: it's possible that one validator appears multiple times in the subcommittee.
-			signatures = append(signatures, bytes.Clone(message.Signature[:]))
+			positions++
 		}
 	}
-	if len(signatures) == 0 {
+	if positions == 0 {
 		log.Warn("Validator not found in sync committee", "validatorIndex", message.ValidatorIndex, "subCommittee", subCommittee, "slot", message.Slot, "beaconBlockRoot", message.BeaconBlockRoot)
 		return errors.New("validator not found in sync committee")
 	}
-	// Compute the aggregated signature.
-	signatures = append(signatures, bytes.Clone(contribution.Signature[:]))
-	aggregatedSignature, err := bls.AggregateSignatures(signatures)
-	if err != nil {
-		return err
+	for range positions {
+		if err := aggregate.signatures.AddValidated(message.Signature[:]); err != nil {
+			return err
+		}
 	}
-	copy(contribution.Signature[:], aggregatedSignature)
-	s.syncContributionPoolForAggregates[key] = contribution
+	contribution.Signature = aggregate.signatures.Compressed()
+	aggregate.contribution = contribution
+	s.syncContributionPoolForAggregates[key] = aggregate
 	s.cleanupOldContributions(headState)
 	return nil
 }
 
 // GetSyncAggregate computes and returns the sync aggregate for the sync messages pointing to a given beacon block root.
-/*
-def process_sync_committee_contributions(block: BeaconBlock,
-	contributions: Set[SyncCommitteeContribution]) -> None:
-	sync_aggregate = SyncAggregate()
-	signatures = []
-	sync_subcommittee_size = SYNC_COMMITTEE_SIZE // SYNC_COMMITTEE_SUBNET_COUNT
-
-	for contribution in contributions:
-		subcommittee_index = contribution.subcommittee_index
-		for index, participated in enumerate(contribution.aggregation_bits):
-			if participated:
-				participant_index = sync_subcommittee_size * subcommittee_index + index
-				sync_aggregate.sync_committee_bits[participant_index] = True
-		signatures.append(contribution.signature)
-
-	sync_aggregate.sync_committee_signature = bls.Aggregate(signatures)
-	block.body.sync_aggregate = sync_aggregate
-*/
+// An empty aggregate is returned when there are no participants or their signatures aggregate to the point at infinity.
 func (s *syncContributionPoolImpl) GetSyncAggregate(slot uint64, beaconBlockRoot common.Hash) (*cltypes.SyncAggregate, error) {
+	if !s.hasSyncCommittee(slot + 1) {
+		return nil, errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// find all contributions for the given beacon block root.
@@ -256,6 +263,9 @@ func (s *syncContributionPoolImpl) GetSyncAggregate(slot uint64, beaconBlockRoot
 	if err != nil {
 		agg := cltypes.NewSyncAggregateWithSize(bitsSize)
 		agg.SyncCommiteeSignature = bls.InfiniteSignature
+		if errors.Is(err, bls.ErrInfiniteAggregate) {
+			return agg, nil
+		}
 		return agg, err
 	}
 	copy(aggregate.SyncCommiteeSignature[:], aggregateSignature)

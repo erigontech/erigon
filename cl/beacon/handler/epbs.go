@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,14 @@ func maxPayloadAttestationMessagesSSZSize(cfg *clparams.BeaconChainConfig) int64
 	return int64(cfg.PtcSize) * int64(msgSize)
 }
 
+func gloasOrLaterVersionHeader(r *http.Request) (clparams.StateVersion, error) {
+	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
+	if err != nil || version < clparams.GloasVersion {
+		return 0, errors.New("an Eth-Consensus-Version header of Gloas or later is required")
+	}
+	return version, nil
+}
+
 func requestContentType(r *http.Request) (string, error) {
 	contentTypeHeader := r.Header.Get("Content-Type")
 	if contentTypeHeader == "" {
@@ -118,18 +127,18 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 
 	// Parse request body for validator indices (string-encoded per Beacon API spec)
 	var idxsStr []string
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEpbsJSONSize)).Decode(&idxsStr); err != nil {
+	if err := readJSONBody(w, r, maxEpbsJSONSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest,
 			fmt.Errorf("invalid request body: %w", err))
 	}
-	validatorIndices := make([]uint64, 0, len(idxsStr))
+	requestedSet := make(map[uint64]struct{})
 	for _, s := range idxsStr {
 		idx, err := strconv.ParseUint(s, 10, 64)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("invalid validator index %q: %w", s, err))
 		}
-		validatorIndices = append(validatorIndices, idx)
+		requestedSet[idx] = struct{}{}
 	}
 
 	var dependentRoot common.Hash
@@ -138,12 +147,6 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		if s.Version() < clparams.GloasVersion {
 			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
 				fmt.Errorf("PTC duties for fork epoch %d are not available until the head reaches the Gloas fork", epoch))
-		}
-
-		// Build a lookup set for requested validators
-		requestedSet := make(map[uint64]struct{}, len(validatorIndices))
-		for _, idx := range validatorIndices {
-			requestedSet[idx] = struct{}{}
 		}
 
 		// Get PTC for each slot in the epoch
@@ -169,14 +172,15 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         common.Bytes48(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})
 			}
 		}
 
-		dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, true)
+		// The fork epoch's PTC is computed at the fork, so it depends on the last pre-fork block.
+		dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, epoch != a.beaconChainCfg.GloasForkEpoch)
 		if dependentRootSlot == headSlot {
 			dependentRoot = headRoot
 			return nil
@@ -191,43 +195,63 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 
 	var (
 		advanced                         *state.CachingBeaconState
+		needAdvance                      bool
 		advancedHeadRoot                 common.Hash
 		advancedHeadSlot, advancedToSlot uint64
 	)
-	if err := a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
-		stateEpoch := state.Epoch(s)
-		clockEpoch := a.ethClock.GetCurrentEpoch()
-		nextEpoch := clockEpoch + 1
-		if epoch < stateEpoch || epoch > nextEpoch {
-			return beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("PTC duties only available for epochs %d to %d, requested %d", stateEpoch, nextEpoch, epoch))
-		}
-		if epoch > stateEpoch+2 {
-			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
-				fmt.Errorf("PTC duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
-		}
-		// upgrade_to_gloas computes the fork epoch's PTC after the last Fulu epoch processing has updated effective
-		// balances, so a pre-Gloas head serves it from a copy advanced into the fork, once the clock is there.
-		advanceIntoFork := s.Version() < clparams.GloasVersion && clockEpoch >= epoch
-		if epoch < stateEpoch+2 && !advanceIntoFork {
-			return fillDuties(s, headRoot, headSlot)
-		}
-		// The epoch transition computes the PTC of the requested epoch. The copy is advanced after the head-state view
-		// is released.
-		var err error
-		advanced, err = a.copyHeadStateForDuties(s)
-		advancedHeadRoot, advancedHeadSlot = headRoot, headSlot
-		advancedToSlot = (stateEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
-		return err
-	}); err != nil {
+	viewHead := func(copyState bool) error {
+		return a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+			stateEpoch := state.Epoch(s)
+			clockEpoch := a.ethClock.GetCurrentEpoch()
+			nextEpoch := clockEpoch + 1
+			if epoch < stateEpoch || epoch > nextEpoch {
+				return beaconhttp.NewEndpointError(http.StatusBadRequest,
+					fmt.Errorf("PTC duties only available for epochs %d to %d, requested %d", stateEpoch, nextEpoch, epoch))
+			}
+			if epoch > stateEpoch+2 {
+				return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
+					fmt.Errorf("PTC duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
+			}
+			// upgrade_to_gloas computes the fork epoch's PTC after the last Fulu epoch processing has updated effective
+			// balances, so a pre-Gloas head serves it from a copy advanced into the fork, once the clock is there.
+			advanceIntoFork := s.Version() < clparams.GloasVersion && clockEpoch >= epoch
+			if epoch < stateEpoch+2 && !advanceIntoFork {
+				return fillDuties(s, headRoot, headSlot)
+			}
+			// The epoch transition computes the PTC of the requested epoch.
+			needAdvance = true
+			advancedHeadRoot, advancedHeadSlot = headRoot, headSlot
+			advancedToSlot = (stateEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
+			if !copyState {
+				return nil
+			}
+			var err error
+			advanced, err = a.copyHeadStateForDuties(s)
+			return err
+		})
+	}
+	if err := viewHead(false); err != nil {
 		return nil, err
 	}
-	if advanced != nil {
-		if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
+	if needAdvance {
+		precomputed, err := a.forkchoiceStore.ViewNextEpochState(advancedHeadRoot, advancedToSlot, func(s *state.CachingBeaconState) error {
+			return fillDuties(s, advancedHeadRoot, advancedHeadSlot)
+		})
+		if err != nil {
 			return nil, err
 		}
-		if err := fillDuties(advanced, advancedHeadRoot, advancedHeadSlot); err != nil {
-			return nil, err
+		if !precomputed {
+			if err := viewHead(true); err != nil {
+				return nil, err
+			}
+			if advanced != nil {
+				if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
+					return nil, err
+				}
+				if err := fillDuties(advanced, advancedHeadRoot, advancedHeadSlot); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
@@ -281,22 +305,19 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 		return beaconhttp.NewNoContentResponse(), nil
 	}
 
-	payloadDueMs := a.beaconChainCfg.SecondsPerSlot * a.beaconChainCfg.PayloadDueBps / (clparams.BpsFactor / 1000)
+	payloadDueMs := a.beaconChainCfg.BpsToMs(a.beaconChainCfg.PayloadDueBps)
 	payloadDeadline := a.ethClock.GetSlotTime(slot).Add(time.Duration(payloadDueMs) * time.Millisecond)
 	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
 
 	// Check blob data availability independently via PeerDAS.
-	// blob_data_available is true when the envelope exists AND either:
-	// (a) the block has no blob commitments (trivially available), or
-	// (b) all local custody columns are present per PeerDAS.
-	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(slot, headRoot)
+	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(headRoot)
 
 	return newBeaconResponse(&cltypes.PayloadAttestationData{
 		BeaconBlockRoot:   headRoot,
 		Slot:              slot,
 		PayloadPresent:    payloadPresent,
 		BlobDataAvailable: blobDataAvailable,
-	}).WithVersion(clparams.GloasVersion), nil
+	}).WithVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch)), nil
 }
 
 // ---- Payload Attestation Pool ----
@@ -310,13 +331,19 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
+	}
+	version := max(clparams.GloasVersion, a.beaconChainCfg.GetCurrentStateVersion(epoch))
+
 	results := solid.NewStaticListSSZ[*cltypes.PayloadAttestation](
 		int(a.beaconChainCfg.MaxPayloadAttestations),
 		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSize),
 	)
 
 	if a.epbsPool == nil {
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
 	var messages []*cltypes.PayloadAttestationMessage
@@ -331,25 +358,25 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		messages = append(messages, msg)
 	}
 	if len(messages) == 0 {
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
 	ptcProvider := payloadAttestationPTCMap{}
-	if err := a.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
+	err = a.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
 		ptcProvider = snapshotPayloadAttestationPTCs(s, messages)
 		return nil
-	}); err != nil {
-		a.logger.Debug("[Beacon REST] failed to aggregate payload attestations", "err", err)
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+	})
+	if err == nil {
+		var aggregated *solid.ListSSZ[*cltypes.PayloadAttestation]
+		if aggregated, err = aggregatePayloadAttestationMessages(a.beaconChainCfg, ptcProvider, messages); err == nil {
+			results = aggregated
+		}
 	}
-	aggregated, err := aggregatePayloadAttestationMessages(a.beaconChainCfg, ptcProvider, messages)
 	if err != nil {
 		a.logger.Debug("[Beacon REST] failed to aggregate payload attestations", "err", err)
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
 	}
-	results = aggregated
 
-	return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(results).WithVersion(version), nil
 }
 
 func snapshotPayloadAttestationPTCs(
@@ -533,8 +560,8 @@ func payloadAttestationPTCPositions(ptc []uint64) map[uint64][]int {
 // Accepts application/json or application/octet-stream (SSZ).
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	if _, err := gloasOrLaterVersionHeader(r); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	var req []*cltypes.PayloadAttestationMessage
@@ -547,7 +574,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 
 	switch contentType {
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
+		octets, err := io.ReadAll(limitedRequestBody(w, r, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
@@ -583,6 +610,10 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
 			return
 		}
+		if err := checkNoNullElements(req); err != nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			return
+		}
 		if uint64(len(req)) > a.beaconChainCfg.PtcSize {
 			beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("payload attestation count %d exceeds %d", len(req), a.beaconChainCfg.PtcSize)).WriteTo(w)
@@ -596,7 +627,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 
 	failures := []poolingFailure{}
 	for i, msg := range req {
-		if msg == nil || msg.Data == nil {
+		if msg.Data == nil {
 			failures = append(failures, poolingFailure{
 				Index:   i,
 				Message: "missing payload attestation message data",
@@ -690,8 +721,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerPreferences(w http.ResponseWrite
 // POST /eth/v1/validator/proposer_preferences
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1ValidatorProposerPreferences(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	if _, err := gloasOrLaterVersionHeader(r); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	reqs, ok := decodeProposerPreferencesRequest(w, r, true)
@@ -718,7 +749,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
 		}
-		if len(octets) == 0 || len(octets)%msgSize != 0 {
+		if len(octets)%msgSize != 0 {
 			beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("SSZ body length %d is not a multiple of SignedProposerPreferences size %d", len(octets), msgSize)).WriteTo(w)
 			return nil, false
@@ -741,13 +772,22 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			return nil, false
 		}
 		var reqs []*cltypes.SignedProposerPreferences
-		if err := json.Unmarshal(body, &reqs); err == nil {
+		err = json.Unmarshal(body, &reqs)
+		if err == nil {
+			if err := checkNoNullElements(reqs); err != nil {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				return nil, false
+			}
 			if len(reqs) > maxProposerPreferencesRequestItems {
 				beaconhttp.NewEndpointError(http.StatusBadRequest,
 					fmt.Errorf("proposer preferences count %d exceeds %d", len(reqs), maxProposerPreferencesRequestItems)).WriteTo(w)
 				return nil, false
 			}
 			return reqs, true
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			return nil, false
 		}
 		if canonical {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("proposer preferences request must be a JSON array")).WriteTo(w)
@@ -774,14 +814,17 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 		return
 	}
 	for _, req := range reqs {
-		if req == nil || req.Message == nil {
+		if req.Message == nil {
 			continue
 		}
 		var pubkey common.Bytes48
 		var genesisValidatorsRoot common.Hash
 		err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			var err error
-			pubkey, err = headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			pubkeyBytes, err := headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			if err == nil {
+				pubkey = common.Bytes48(pubkeyBytes)
+			}
 			genesisValidatorsRoot = headState.GenesisValidatorsRoot()
 			return err
 		})
@@ -798,7 +841,7 @@ func (a *ApiHandler) postProposerPreferences(w http.ResponseWriter, r *http.Requ
 	}
 	failures := make([]poolingFailure, 0)
 	for i, req := range reqs {
-		if req == nil || req.Message == nil {
+		if req.Message == nil {
 			failures = append(failures, poolingFailure{Index: i, Message: "missing message in signed proposer preferences"})
 			continue
 		}
@@ -925,7 +968,7 @@ func (a *ApiHandler) GetEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrite
 	}
 	return newBeaconResponse(envelope).
 		WithVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch)).
-		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)).
+		WithOptimistic(a.forkchoiceStore.IsNodeOptimistic(forkchoice.ForkChoiceNode{Root: blockRoot, PayloadStatus: cltypes.PayloadStatusFull})).
 		WithFinalized(isFinalized), nil
 }
 
@@ -984,7 +1027,7 @@ func (a *ApiHandler) executionPayloadEnvelopeForRoot(ctx context.Context, blockR
 }
 
 // PostEthV1BeaconExecutionPayloadEnvelope publishes a SignedExecutionPayloadEnvelope.
-// POST /eth/v1/beacon/execution_payload_envelope
+// POST /eth/v1/beacon/execution_payload_envelopes
 // Accepts application/json or application/octet-stream (SSZ).
 // The envelope is processed through forkchoice and broadcast on gossip.
 // [New in Gloas:EIP7732]
@@ -1002,13 +1045,21 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return
 	}
+	header := r.Header.Get("Eth-Consensus-Version")
+	if canonical && header == "" {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Eth-Consensus-Version header is required")).WriteTo(w)
+		return
+	}
+	var version clparams.StateVersion
+	if header != "" {
+		if version, err = cltypes.ParseExecutionPayloadEnvelopeVersion(header); err != nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version: %w", err)).WriteTo(w)
+			return
+		}
+	}
 	blobDataIncluded := false
 	validation := BlockPublishingValidationGossip
 	if canonical {
-		if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
-			return
-		}
 		value := r.Header.Get("Eth-Blob-Data-Included")
 		if value == "" {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("Eth-Blob-Data-Included header is required")).WriteTo(w)
@@ -1025,7 +1076,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(w, r, contentType, blobDataIncluded)
+	body, err := io.ReadAll(limitedRequestBody(w, r, maxExecutionPayloadEnvelopeRequestSize))
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
+	if version == 0 {
+		version = a.unversionedEnvelopeVersion(contentType, body)
+	}
+	signedEnvelope, contents, err := a.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobDataIncluded, version)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -1033,6 +1092,17 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 
 	if err := signedEnvelope.ValidateForConfig(a.beaconChainCfg); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
+	if err := signedEnvelope.ValidateForPersistence(a.beaconChainCfg); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
+	gossipMaxSize := gossip.MaxUncompressedSize(gossip.TopicNameExecutionPayload, a.beaconChainCfg, a.netConfig)
+	if size := uint64(signedEnvelope.EncodingSizeSSZ()); size > gossipMaxSize {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf(
+			"execution payload envelope encoding size %d exceeds gossip max %d", size, gossipMaxSize,
+		)).WriteTo(w)
 		return
 	}
 	receivedAt := time.Now()
@@ -1152,6 +1222,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
+	if contents == nil {
+		a.emitters.NotifyEnvelopeArrived(signedEnvelope.Message.BeaconBlockRoot)
+	}
 	if validation == BlockPublishingValidationConsensusAndEquivocation {
 		block, ok := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot)
 		if !ok || block == nil || block.Block == nil {
@@ -1206,15 +1279,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	// The block epoch's digest, not the wall clock's, so that a POST after an epoch boundary still reaches
-	// the block's topics.
-	var forkDigest common.Bytes4
-	if columnWork != nil && (envelopeFirst || a.sentinel != nil) {
-		forkDigest, err = a.ethClock.ComputeForkDigest(columnWork.slot / a.beaconChainCfg.SlotsPerEpoch)
-		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			return
-		}
+	// The envelope slot's digest, not the wall clock's, so that a POST after an epoch boundary still reaches
+	// the topics of its slot.
+	forkDigest, err := a.ethClock.ComputeForkDigest(signedEnvelope.Message.Payload.SlotNumber / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		return
 	}
 	if envelopeFirst {
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
@@ -1225,6 +1295,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
+		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
 		a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
 		if envelopeRoot, err := signedEnvelope.HashSSZ(); err == nil {
 			a.executionPayloadEnvelopeBroadcasts.Add(envelopeRoot, struct{}{})
@@ -1281,8 +1352,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
-		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted):
-			// The envelope passed every consensus check; only the EL verdict is pending.
+		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
+			// A missing EL verdict can also match ErrIgnore. The envelope passed the
+			// requested broadcast checks, and fork choice can retry the import later.
 			integrationPending = true
 		case validation != BlockPublishingValidationGossip && columnWriteFailed && errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			// Consensus validation saw the blob data, so this local write failure remains repairable.
@@ -1297,7 +1369,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		switch {
 		case persistenceErr != nil:
 			gossipValidated = true
-		case errors.Is(err, forkchoice.ErrIgnore):
+		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
 			if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
 				if canonical && !envelopeFirst {
@@ -1316,7 +1388,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				status = http.StatusOK
 			}
 			gossipValidated = true
-		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
+		case integrationPending, errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			a.logger.Debug("[Beacon REST] OnExecutionPayload queued or ignored", "err", err)
 			status = http.StatusAccepted
 			gossipValidated = true
@@ -1364,7 +1436,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			a.emitters.Operation().SendExecutionPayload(&beaconevents.ExecutionPayloadData{
 				Slot: block.Block.Slot, BuilderIndex: signedEnvelope.Message.BuilderIndex,
 				BlockHash: signedEnvelope.Message.Payload.BlockHash, BlockRoot: signedEnvelope.Message.BeaconBlockRoot,
-				ExecutionOptimistic: a.forkchoiceStore.IsRootOptimistic(signedEnvelope.Message.BeaconBlockRoot),
+				ExecutionOptimistic: a.forkchoiceStore.IsNodeOptimistic(forkchoice.ForkChoiceNode{Root: signedEnvelope.Message.BeaconBlockRoot, PayloadStatus: cltypes.PayloadStatusFull}),
 			})
 			a.emitters.Operation().SendExecutionPayloadAvailable(&beaconevents.ExecutionPayloadAvailableData{
 				Slot: block.Block.Slot, BlockRoot: signedEnvelope.Message.BeaconBlockRoot,
@@ -1380,7 +1452,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		// The client may give up while the EL validates; the envelope is still published, within a slot.
 		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
-		err = a.publishGossip(publishCtx, gossip.TopicNameExecutionPayload, encodedSSZ)
+		if a.gossipManager == nil {
+			err = errors.New("gossip publisher unavailable")
+		} else {
+			err = a.gossipManager.PublishToForkDigest(publishCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
+		}
 		cancelPublish()
 		if err != nil {
 			if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
@@ -1391,6 +1467,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
+		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
 	}
 	switch {
 	case contentsIntegrationFailed:
@@ -1448,7 +1525,7 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	if head.PayloadStatus != cltypes.PayloadStatusFull {
 		return
 	}
-	optimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
+	optimistic := a.forkchoiceStore.IsNodeOptimistic(head)
 	var event *beaconevents.HeadV2Data
 	err = a.forkchoiceStore.ViewStateAtBlockRoot(blockRoot, func(headState *state.CachingBeaconState) error {
 		event, err = beaconevents.BuildHeadV2Data(a.beaconChainCfg, headState, headSlot, head.Root, block.Block.StateRoot, "full", optimistic)
@@ -1457,21 +1534,63 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	if err != nil || event == nil {
 		return
 	}
-	a.emitters.WithHeadEventLock(func() {
+	a.emitters.EmitHeadV2IfCurrent(event, func() bool {
 		currentHead, currentSlot, err := a.forkchoiceStore.GetHeadNode()
 		if err != nil || currentHead != head || currentSlot != headSlot ||
-			a.forkchoiceStore.IsRootOptimistic(currentHead.Root) != optimistic {
-			return
+			a.forkchoiceStore.IsNodeOptimistic(currentHead) != optimistic {
+			return false
 		}
-		a.emitters.State().SendHeadV2(event)
+		return true
 	})
 }
 
-func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter, r *http.Request, contentType string, blobDataIncluded bool) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
-	signedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(a.beaconChainCfg)}
+// unversionedEnvelopeVersion returns the fork of the payload slot of an envelope request without an
+// Eth-Consensus-Version header, or of the current slot if the request does not contain it.
+func (a *ApiHandler) unversionedEnvelopeVersion(contentType string, body []byte) clparams.StateVersion {
+	slot, ok := envelopePayloadSlot(contentType, body)
+	if !ok {
+		slot = a.ethClock.GetCurrentSlot()
+	}
+	return max(clparams.GloasVersion, a.beaconChainCfg.GetCurrentStateVersion(slot/a.beaconChainCfg.SlotsPerEpoch))
+}
+
+// envelopePayloadSlot reads message.payload.slot_number of a signed envelope without decoding it,
+// because the decoder needs the fork to be known first.
+func envelopePayloadSlot(contentType string, body []byte) (uint64, bool) {
+	if contentType != "application/octet-stream" {
+		var envelope struct {
+			Message struct {
+				Payload struct {
+					SlotNumber *uint64 `json:"slot_number,string"`
+				} `json:"payload"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(body, &envelope) != nil || envelope.Message.Payload.SlotNumber == nil {
+			return 0, false
+		}
+		return *envelope.Message.Payload.SlotNumber, true
+	}
+	// slot_number is the last fixed field of the Gloas payload, after the block access list offset
+	const slotOffsetInPayload = 532
+	if len(body) < 4 {
+		return 0, false
+	}
+	message := uint64(binary.LittleEndian.Uint32(body))
+	if message+4 > uint64(len(body)) {
+		return 0, false
+	}
+	slotAt := message + uint64(binary.LittleEndian.Uint32(body[message:])) + slotOffsetInPayload
+	if slotAt+8 > uint64(len(body)) {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint64(body[slotAt:]), true
+}
+
+func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(contentType string, body []byte, blobDataIncluded bool, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
+	signedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(a.beaconChainCfg, version)}
 	var contents *cltypes.SignedExecutionPayloadEnvelopeContents
 	if blobDataIncluded {
-		contents = newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, a.ethClock.GetCurrentSlot())
+		contents = newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, a.ethClock.GetCurrentSlot(), version)
 	}
 	switch contentType {
 	case "application/json":
@@ -1479,27 +1598,19 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 		if contents != nil {
 			target = contents
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
-		if err := decoder.Decode(target); err != nil {
+		if err := json.Unmarshal(body, target); err != nil {
 			return nil, nil, err
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			return nil, nil, errors.New("request body contains trailing data")
 		}
 	case "application/octet-stream":
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxExecutionPayloadEnvelopeRequestSize))
-		if err != nil {
-			return nil, nil, err
-		}
 		if contents != nil {
-			if err := contents.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+			if err := contents.DecodeSSZStrict(body, int(version)); err != nil {
 				return nil, nil, err
 			}
-		} else if err := signedEnvelope.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		} else if err := signedEnvelope.DecodeSSZStrict(body, int(version)); err != nil {
 			return nil, nil, err
 		}
 	default:
-		return nil, nil, fmt.Errorf("unsupported content type: %s", r.Header.Get("Content-Type"))
+		return nil, nil, fmt.Errorf("unsupported content type: %s", contentType)
 	}
 	if contents != nil {
 		signedEnvelope = contents.SignedExecutionPayloadEnvelope
@@ -1507,8 +1618,9 @@ func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(w http.ResponseWriter
 	return signedEnvelope, contents, nil
 }
 
-func newSignedExecutionPayloadEnvelopeContentsForDecoding(cfg *clparams.BeaconChainConfig, currentSlot uint64) *cltypes.SignedExecutionPayloadEnvelopeContents {
+func newSignedExecutionPayloadEnvelopeContentsForDecoding(cfg *clparams.BeaconChainConfig, currentSlot uint64, version clparams.StateVersion) *cltypes.SignedExecutionPayloadEnvelopeContents {
 	contents := cltypes.NewSignedExecutionPayloadEnvelopeContents(cfg, currentSlot)
+	contents.SignedExecutionPayloadEnvelope.Message = cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)
 	maxBlobs := int(min(cfg.MaxBlobsPerBlockUpperBound(), uint64(cltypes.MaxBlobsCommittmentsPerBlock)))
 	contents.KZGProofs = solid.NewStaticListSSZ[*cltypes.KZGProof](maxBlobs*int(cfg.NumberOfColumns), cltypes.BYTES_KZG_PROOF)
 	contents.Blobs = solid.NewStaticListSSZ[*cltypes.Blob](maxBlobs, int(cltypes.BYTES_PER_BLOB))
@@ -1535,14 +1647,14 @@ func (a *ApiHandler) pendingLocalExecutionPayloadEnvelopeContents(signedEnvelope
 		signedEnvelope.Message.Payload.BlockHash != bid.Message.BlockHash {
 		return nil, errors.New("signed execution payload envelope does not match the selected local bid")
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, block.Block.Slot, bid.Message, cached); err != nil {
+	if err := validateLocalExecutionPayloadBid(block.Block.Slot, bid.Message, cached); err != nil {
 		return nil, err
 	}
 	bundles := make(map[common.Bytes48]BlobBundle, len(cached.BlobBundles))
 	for _, bundle := range cached.BlobBundles {
 		bundles[bundle.Commitment] = bundle
 	}
-	contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, block.Block.Slot)
+	contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(a.beaconChainCfg, block.Block.Slot, block.Version())
 	contents.SignedExecutionPayloadEnvelope = signedEnvelope
 	commitments := &bid.Message.BlobKzgCommitments
 	for i := 0; i < commitments.Len(); i++ {
@@ -1630,10 +1742,8 @@ func (a *ApiHandler) publishAndStoreExecutionPayloadEnvelopeColumns(storeCtx, pu
 	if len(columns) != 0 && a.columnStorage == nil {
 		return errors.Join(publishErr, fmt.Errorf("%w: data column storage unavailable", errExecutionPayloadEnvelopeIntegration))
 	}
-	for _, column := range columns {
-		if err := a.columnStorage.WriteColumnSidecars(storeCtx, work.blockRoot, int64(column.Index), column); err != nil {
-			return errors.Join(publishErr, fmt.Errorf("%w: %w", errExecutionPayloadEnvelopeIntegration, err))
-		}
+	if err := a.writeColumnSidecarsBatched(storeCtx, work.slot, work.blockRoot, columns); err != nil {
+		return errors.Join(publishErr, fmt.Errorf("%w: %w", errExecutionPayloadEnvelopeIntegration, err))
 	}
 	for _, bundle := range work.bundles {
 		a.blobBundles.Add(bundle.Commitment, bundle)
@@ -1683,9 +1793,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBidLegacy(w http.ResponseWri
 }
 
 func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r *http.Request, canonical bool) {
-	if canonical && r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
-		return
+	header := r.Header.Get("Eth-Consensus-Version")
+	version := clparams.GloasVersion
+	if header != "" || canonical {
+		var err error
+		version, err = gloasOrLaterVersionHeader(r)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			return
+		}
 	}
 	req := new(cltypes.SignedExecutionPayloadBid)
 	contentType, err := requestContentType(r)
@@ -1710,7 +1826,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if err := req.DecodeSSZStrict(octets, int(clparams.GloasVersion)); err != nil {
+		if err := req.DecodeSSZStrict(octets, int(version)); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1721,6 +1837,16 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	}
 	if req.Message == nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("missing message in signed execution payload bid")).WriteTo(w)
+		return
+	}
+	bidEpoch := req.Message.Slot / a.beaconChainCfg.SlotsPerEpoch
+	bidVersion := a.beaconChainCfg.GetCurrentStateVersion(bidEpoch)
+	if bidVersion < clparams.GloasVersion {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("execution payload bids are not available before Gloas")).WriteTo(w)
+		return
+	}
+	if header != "" && version != bidVersion {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("Eth-Consensus-Version %s does not match the fork %s of the bid slot", header, bidVersion)).WriteTo(w)
 		return
 	}
 
@@ -1739,7 +1865,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameExecutionPayloadBid, encodedSSZ); err != nil {
+		forkDigest, err := a.ethClock.ComputeForkDigest(bidEpoch)
+		if err == nil {
+			err = a.gossipManager.PublishToForkDigest(r.Context(), forkDigest, gossip.TopicNameExecutionPayloadBid, encodedSSZ)
+		}
+		if err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish execution payload bid to gossip", "err", err)
 		}
 	}
@@ -1842,6 +1972,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 	ctx := context.WithValue(r.Context(), gloasBlockProductionOptionsKey{}, &gloasBlockProductionOptions{
 		payloadFeeRecipient: &preferences.Message.FeeRecipient,
 		deferPayloadCache:   true,
+		bidRequest:          true,
 	})
 	options := gloasBlockOptionsFromContext(ctx)
 	beaconBody, executionValue, err := a.produceBeaconBody(
@@ -1906,7 +2037,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 	if options.selfBuildPayload == nil {
 		return nil, errors.New("local execution payload is unavailable")
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, slot, bid, options.selfBuildPayload); err != nil {
+	if err := validateLocalExecutionPayloadBid(slot, bid, options.selfBuildPayload); err != nil {
 		return nil, err
 	}
 	storedBid, ok := a.pendingBuilderPayloads.Add(latestSlot, bid, options.selfBuildPayload)
@@ -1914,7 +2045,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound,
 			errors.New("pending execution payload bid capacity is unavailable"))
 	}
-	return newBeaconResponse(storedBid).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(storedBid).WithVersion(baseState.Version()), nil
 }
 
 func executionPayloadValueGwei(value *big.Int) (uint64, error) {
@@ -1928,18 +2059,14 @@ func executionPayloadValueGwei(value *big.Int) (uint64, error) {
 	return gwei.Uint64(), nil
 }
 
-func validateLocalExecutionPayloadBid(cfg *clparams.BeaconChainConfig, slot uint64, bid *cltypes.ExecutionPayloadBid, cached *selfBuildPayload) error {
+func validateLocalExecutionPayloadBid(slot uint64, bid *cltypes.ExecutionPayloadBid, cached *selfBuildPayload) error {
 	if bid == nil || cached == nil || cached.Payload == nil {
 		return errors.New("local execution payload bid is incomplete")
 	}
 	if cached.Payload.SlotNumber != slot || cached.Payload.BlockHash != bid.BlockHash {
 		return errors.New("local execution payload does not match its bid")
 	}
-	executionRequests := cached.ExecutionRequests
-	if executionRequests == nil {
-		executionRequests = cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-	}
-	requestsRoot, err := executionRequests.HashSSZ()
+	requestsRoot, err := cached.ExecutionRequests.HashSSZ()
 	if err != nil {
 		return err
 	}
@@ -2074,7 +2201,7 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadEnvelopeByBlockRoot(w http
 	if !ok || envelope == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("no execution payload envelope found for slot %d and block root %s", slot, root))
 	}
-	return newBeaconResponse(envelope).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(envelope).WithVersion(a.beaconChainCfg.GetCurrentStateVersion(slot / a.beaconChainCfg.SlotsPerEpoch)), nil
 }
 
 func (a *ApiHandler) localExecutionPayloadEnvelope(root common.Hash, block *cltypes.SignedBeaconBlock) (*cltypes.ExecutionPayloadEnvelope, error) {
@@ -2099,16 +2226,12 @@ func (a *ApiHandler) localExecutionPayloadEnvelope(root common.Hash, block *clty
 	if !ok {
 		return nil, nil
 	}
-	if err := validateLocalExecutionPayloadBid(a.beaconChainCfg, block.Block.Slot, bid.Message, cached); err != nil {
+	if err := validateLocalExecutionPayloadBid(block.Block.Slot, bid.Message, cached); err != nil {
 		return nil, err
-	}
-	executionRequests := cached.ExecutionRequests
-	if executionRequests == nil {
-		executionRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
 	}
 	return &cltypes.ExecutionPayloadEnvelope{
 		Payload:               cached.Payload,
-		ExecutionRequests:     executionRequests,
+		ExecutionRequests:     cached.ExecutionRequests,
 		BuilderIndex:          bid.Message.BuilderIndex,
 		BeaconBlockRoot:       root,
 		ParentBeaconBlockRoot: block.Block.ParentRoot,

@@ -1,6 +1,7 @@
 package caches
 
 import (
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/common"
 )
@@ -16,7 +17,7 @@ type shuffledIndiciesCacheKey struct {
 }
 
 type ShuffledIndiciesCache struct {
-	cache *lru.Cache[shuffledIndiciesCacheKey, []uint64]
+	cache *lru.Cache[shuffledIndiciesCacheKey, []uint32]
 }
 
 var (
@@ -25,7 +26,7 @@ var (
 )
 
 func NewShuffledIndiciesCache(name string, size int) *ShuffledIndiciesCache {
-	cache, err := lru.New[shuffledIndiciesCacheKey, []uint64](name, size)
+	cache, err := lru.New[shuffledIndiciesCacheKey, []uint32](name, size)
 	if err != nil {
 		panic(err)
 	}
@@ -34,10 +35,56 @@ func NewShuffledIndiciesCache(name string, size int) *ShuffledIndiciesCache {
 	}
 }
 
-func (c *ShuffledIndiciesCache) Get(epoch uint64, root common.Hash) ([]uint64, bool) {
+func (c *ShuffledIndiciesCache) Get(epoch uint64, root common.Hash) ([]uint32, bool) {
 	return c.cache.Get(shuffledIndiciesCacheKey{epoch: epoch, root: root})
 }
 
-func (c *ShuffledIndiciesCache) Put(epoch uint64, root common.Hash, shuffledSet []uint64) {
+func (c *ShuffledIndiciesCache) Put(epoch uint64, root common.Hash, shuffledSet []uint32) {
 	c.cache.Add(shuffledIndiciesCacheKey{epoch: epoch, root: root}, shuffledSet)
+}
+
+type decisionRootCache interface {
+	Get(epoch uint64, root common.Hash) ([]uint32, bool)
+}
+
+func getByDecisionRoots(
+	cfg *clparams.BeaconChainConfig,
+	epoch uint64,
+	main, lookahead decisionRootCache,
+	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
+	gate, acceptEmpty bool,
+) ([]uint32, common.Hash, bool) {
+	if !gate || epoch < 2 {
+		return nil, common.Hash{}, false
+	}
+	blockRoot, stateRoot, ok := rootsAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
+	if !ok || blockRoot == (common.Hash{}) {
+		return nil, common.Hash{}, false
+	}
+	if cached, hit := main.Get(epoch, blockRoot); hit && (acceptEmpty || len(cached) > 0) {
+		return cached, stateRoot, true
+	}
+	if stateRoot == (common.Hash{}) {
+		return nil, stateRoot, false
+	}
+	if cached, hit := lookahead.Get(epoch, stateRoot); hit && (acceptEmpty || len(cached) > 0) {
+		return cached, stateRoot, true
+	}
+	return nil, stateRoot, false
+}
+
+func GetShuffledIndicies(
+	cfg *clparams.BeaconChainConfig,
+	epoch uint64,
+	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
+) ([]uint32, common.Hash, bool) {
+	return getByDecisionRoots(
+		cfg,
+		epoch,
+		ShuffledIndiciesCacheGlobal,
+		LookaheadShuffledIndiciesCacheGlobal,
+		rootsAtSlot,
+		cfg.MinSeedLookahead != 0 && cfg.MaxSeedLookahead != 0,
+		true,
+	)
 }

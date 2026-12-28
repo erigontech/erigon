@@ -68,6 +68,7 @@ func caplinStateTypeExpectations() []caplinStateTypeExpectation {
 		{snaptype.PtcWindowTable, kv.PtcWindowTable},
 		{snaptype.LatestExecutionPayloadBidTable, kv.LatestExecutionPayloadBidTable},
 		{snaptype.PtcWindowEpoch, kv.PtcWindowEpochTable},
+		{snaptype.PQRegistrations, kv.PQRegistrations},
 	}
 }
 

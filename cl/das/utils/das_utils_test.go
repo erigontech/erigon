@@ -18,6 +18,7 @@ package peerdasutils
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,24 +35,9 @@ import (
 func testMatrix(tb testing.TB, blobCount int) (full [][]cltypes.MatrixEntry, half []cltypes.MatrixEntry) {
 	tb.Helper()
 	for row := range blobCount {
-		var blob goethkzg.Blob
-		for i := range blob {
-			if i%goethkzg.SerializedScalarSize != 0 { // a zero top byte keeps each field element canonical
-				blob[i] = byte(row + i)
-			}
-		}
-		cells, proofs, err := ComputeCellsAndKZGProofs(blob[:])
+		entries, err := testMatrixRow(row)
 		require.NoError(tb, err)
-		entries := make([]cltypes.MatrixEntry, 0, len(cells))
-		for column := range cells {
-			entries = append(entries, cltypes.MatrixEntry{
-				Cell:        cells[column],
-				KzgProof:    proofs[column],
-				ColumnIndex: ColumnIndex(column),
-				RowIndex:    RowIndex(row),
-			})
-		}
-		full = append(full, entries)
+		full = append(full, slices.Clone(entries))
 	}
 	for _, row := range slices.Backward(full) {
 		for column := 0; column < len(row); column += 2 {
@@ -61,6 +47,35 @@ func testMatrix(tb testing.TB, blobCount int) (full [][]cltypes.MatrixEntry, hal
 	return full, half
 }
 
+// testMatrixRows memoizes the matrix rows by row index, because computing cells and proofs is slow under the race detector.
+var testMatrixRows sync.Map
+
+func testMatrixRow(row int) ([]cltypes.MatrixEntry, error) {
+	compute, _ := testMatrixRows.LoadOrStore(row, sync.OnceValues(func() ([]cltypes.MatrixEntry, error) {
+		var blob goethkzg.Blob
+		for i := range blob {
+			if i%goethkzg.SerializedScalarSize != 0 { // a zero top byte keeps each field element canonical
+				blob[i] = byte(row + i)
+			}
+		}
+		cells, proofs, err := ComputeCellsAndKZGProofs(blob[:])
+		if err != nil {
+			return nil, err
+		}
+		entries := make([]cltypes.MatrixEntry, 0, len(cells))
+		for column := range cells {
+			entries = append(entries, cltypes.MatrixEntry{
+				Cell:        cells[column],
+				KzgProof:    proofs[column],
+				ColumnIndex: ColumnIndex(column),
+				RowIndex:    RowIndex(row),
+			})
+		}
+		return entries, nil
+	}))
+	return compute.(func() ([]cltypes.MatrixEntry, error))()
+}
+
 func TestRecoverMatrixRestoresEveryRowInOrder(t *testing.T) {
 	full, half := testMatrix(t, 3)
 
@@ -68,6 +83,63 @@ func TestRecoverMatrixRestoresEveryRowInOrder(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, full, recovered)
+}
+
+// A complete row is ordered by column, not recomputed: the zero proofs survive.
+func TestRecoverMatrixOrdersACompleteRowByColumn(t *testing.T) {
+	want, _ := testMatrix(t, 2)
+	for _, row := range want {
+		for i := range row {
+			row[i].KzgProof = cltypes.KZGProof{}
+		}
+	}
+	given := slices.Concat(want...)
+	slices.Reverse(given)
+
+	recovered, err := RecoverMatrix(given, uint64(len(want)))
+
+	require.NoError(t, err)
+	require.Equal(t, want, recovered)
+}
+
+// Only the row with a missing cell is recovered; the complete rows keep their given proofs.
+func TestRecoverMatrixRecoversOnlyTheRowWithAMissingCell(t *testing.T) {
+	full, _ := testMatrix(t, 3)
+	var given []cltypes.MatrixEntry
+	for _, row := range full {
+		for _, entry := range row {
+			if entry.RowIndex != 1 {
+				entry.KzgProof = cltypes.KZGProof{}
+			}
+			given = append(given, entry)
+		}
+	}
+	given = slices.DeleteFunc(given, func(e cltypes.MatrixEntry) bool { return e.RowIndex == 1 && e.ColumnIndex == 5 })
+
+	recovered, err := RecoverMatrix(given, uint64(len(full)))
+
+	require.NoError(t, err)
+	require.Equal(t, full[1], recovered[1])
+	for _, row := range []int{0, 2} {
+		for _, entry := range recovered[row] {
+			require.Equal(t, cltypes.KZGProof{}, entry.KzgProof, "row %d column %d", row, entry.ColumnIndex)
+		}
+	}
+}
+
+// A row of 128 entries that repeats a column is not complete.
+func TestRecoverMatrixDoesNotTreatARepeatedColumnAsComplete(t *testing.T) {
+	full, _ := testMatrix(t, 2)
+	given := slices.Concat(full...)
+	for i := range given {
+		if given[i].RowIndex == 1 && given[i].ColumnIndex == 6 {
+			given[i].ColumnIndex = 5
+		}
+	}
+
+	_, err := RecoverMatrix(given, uint64(len(full)))
+
+	require.ErrorContains(t, err, "blob 1")
 }
 
 func TestRecoverMatrixReportsTheRowThatCannotBeRecovered(t *testing.T) {

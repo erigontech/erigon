@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -35,6 +35,10 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	}
 	defer db.Close()
 
+	if err := state.CheckChaindataSchema(db); err != nil {
+		return err
+	}
+
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
@@ -42,17 +46,9 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	defer tx.Rollback()
 
 	domainCfg := statecfg.Schema.GetDomainCfg(kv.Domain(domain))
-	var cursor kv.Cursor
-	if domainCfg.LargeValues {
-		cursor, err = tx.Cursor(domainCfg.ValuesTable)
-		if err != nil {
-			return err
-		}
-	} else {
-		cursor, err = tx.CursorDupSort(domainCfg.ValuesTable)
-		if err != nil {
-			return err
-		}
+	cursor, err := tx.Cursor(domainCfg.ValuesTable)
+	if err != nil {
+		return err
 	}
 	defer cursor.Close()
 
@@ -66,29 +62,18 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 		maxValueSize:       0,
 		valueSizeHistogram: make(map[int]uint64),
 	}
-	var step uint64
-	var prevK []byte
 	k, v, err := cursor.First()
 	if err != nil {
 		return err
 	}
 	for k != nil {
 		stats.count++
-		keySize, valSize := len(k), len(v)
+		keySize, valSize := len(k)-8, len(v)
 
-		if domainCfg.LargeValues || !bytes.Equal(prevK, k) {
-			stats.minKeySize = min(stats.minKeySize, keySize)
-			stats.maxKeySize = max(stats.maxKeySize, keySize)
-			stats.totalKeySize += keySize
-
-			if _, ok := stats.keySizeHistogram[keySize]; !ok {
-				stats.keySizeHistogram[keySize] = 0
-			}
-			stats.keySizeHistogram[keySize]++
-
-			prevK = append(prevK[:0], k...)
-			stats.keyCount++
-		}
+		stats.minKeySize = min(stats.minKeySize, keySize)
+		stats.maxKeySize = max(stats.maxKeySize, keySize)
+		stats.totalKeySize += keySize
+		stats.keySizeHistogram[keySize]++
 
 		stats.minValueSize = min(stats.minValueSize, valSize)
 		stats.maxValueSize = max(stats.maxValueSize, valSize)
@@ -99,11 +84,7 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 		}
 		stats.valueSizeHistogram[valSize]++
 
-		if domainCfg.LargeValues {
-			step = ^binary.BigEndian.Uint64(k[len(k)-8:])
-		} else {
-			step = ^binary.BigEndian.Uint64(v[:8])
-		}
+		step := ^binary.BigEndian.Uint64(k)
 		stats.minStep = min(stats.minStep, step)
 		stats.maxStep = max(stats.maxStep, step)
 
@@ -122,9 +103,6 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	}
 
 	fmt.Printf("Domain statistics:\n\n")
-	if domainCfg.LargeValues {
-		fmt.Println("LARGE VALUES")
-	}
 	fmt.Printf("Step range: %d-%d\n", stats.minStep, stats.maxStep)
 	fmt.Printf("Key size range: %d-%d byte(s)\n", stats.minKeySize, stats.maxKeySize)
 	fmt.Printf("Value size range: %d-%d byte(s)\n", stats.minValueSize, stats.maxValueSize)
@@ -133,7 +111,7 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	fmt.Printf("Total value size: %d byte(s)\n\n", stats.totalValueSize)
 
 	fmt.Printf("Key size histogram (bytes: count):\n")
-	printSortedHistogram(stats.keySizeHistogram, stats.keyCount)
+	printSortedHistogram(stats.keySizeHistogram, stats.count)
 	fmt.Printf("\nValue size histogram: (bytes: count)\n")
 	printSortedHistogram(stats.valueSizeHistogram, stats.count)
 
@@ -167,6 +145,5 @@ type DomainStat struct {
 	totalValueSize     int
 	valueSizeHistogram map[int]uint64
 
-	keyCount uint64
-	count    uint64
+	count uint64
 }

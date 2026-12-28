@@ -16,6 +16,10 @@
 
 package vm
 
+import "github.com/erigontech/erigon/execution/tracing"
+
 func MemoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
 	return memoryGasCost(callContext, newMemSize)
 }
+
+func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }

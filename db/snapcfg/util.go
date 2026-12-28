@@ -21,13 +21,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/btree"
@@ -36,7 +39,9 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	ver "github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 )
@@ -46,7 +51,17 @@ type (
 	PreverifiedItem  = preverified.Item
 )
 
-var snapshotGitBranch = dbg.EnvString("SNAPS_GIT_BRANCH", ver.DefaultSnapshotGitBranch)
+var snapshotGitBranchEnv = dbg.EnvString("SNAPS_GIT_BRANCH", "")
+
+func snapshotGitBranch() string {
+	switch {
+	case snapshotGitBranchEnv != "":
+		return snapshotGitBranchEnv
+	case statecfg.ExperimentalCommitmentV3:
+		return ver.CommitmentV3SnapshotGitBranch
+	}
+	return ver.DefaultSnapshotGitBranch
+}
 
 // knownChains is the set of chain names with a preverified-hash source. It is
 // the authoritative answer for KnownCfg's (_, known bool) return. Immutable.
@@ -150,6 +165,38 @@ func (d *typeFilterDrops) unparsableItem(name string) {
 	}
 }
 
+func (d *typeFilterDrops) unregistered(name string, parsed snaptype.FileInfo) bool {
+	if parsed.Type != nil {
+		return false
+	}
+	if parsed.TypeString == "" && registeredTypeToken(name, parsed.Ext) {
+		d.unparsableItem(name)
+	} else {
+		d.unreadable++
+	}
+	return true
+}
+
+func registeredTypeToken(name, ext string) bool {
+	_, afterVersion, _ := strings.Cut(filepath.Base(name), "-")
+	afterVersion = strings.TrimSuffix(afterVersion, ext)
+	if dot := strings.IndexByte(afterVersion, '.'); dot >= 0 {
+		if _, registered := snaptype.ParseEnum(afterVersion[:dot]); registered {
+			return true
+		}
+		if dash := strings.IndexByte(afterVersion, '-'); dash < 0 || dot < dash {
+			return false
+		}
+	}
+	_, afterFrom, _ := strings.Cut(afterVersion, "-")
+	_, typeToken, _ := strings.Cut(afterFrom, "-")
+	for ext := filepath.Ext(typeToken); ext != "" && !strings.Contains(ext, "-"); ext = filepath.Ext(typeToken) {
+		typeToken = strings.TrimSuffix(typeToken, ext)
+	}
+	_, registered := snaptype.ParseEnum(typeToken)
+	return registered
+}
+
 // droppedNames returns the names in all that kept no longer contains, capped at
 // limit, along with the total dropped count.
 func droppedNames(all, kept []PreverifiedItem, limit int) (names []string, dropped int) {
@@ -170,6 +217,42 @@ func droppedNames(all, kept []PreverifiedItem, limit int) (names []string, dropp
 }
 
 func (p Preverified) Typed(types []snaptype.Type) Preverified {
+	versioned, drops := p.typed(types)
+	if drops.unparsable > 0 {
+		log.Root().Warn("Preverified list has entries the type filter could not parse",
+			"count", drops.unparsable, "names", strings.Join(drops.unparsableNames, ","))
+	}
+	if drops.outOfWindow > 0 {
+		log.Root().Info("Preverified list has entries outside the versions this binary supports",
+			"count", drops.outOfWindow)
+	}
+	if len(p.Items) != len(versioned) {
+		names, dropped := droppedNames(p.Items, versioned, maxLoggedDroppedNames)
+		log.Root().Debug("Preverified list reduced after applying type filter",
+			"from", len(p.Items), "to", len(versioned), "dropped", dropped,
+			"unreadable", drops.unreadable, "superseded", drops.superseded,
+			"outOfWindow", drops.outOfWindow, "unparsable", drops.unparsable,
+			"names", strings.Join(names, ","))
+	} else {
+		log.Root().Debug("Preverified list has same len after applying type filter", "len", len(p.Items))
+	}
+	p.Items = versioned
+	return p
+}
+
+func spellsRegisteredName(t snaptype.Type, name string) bool {
+	if name == t.Name() {
+		return true
+	}
+	for _, idx := range t.Indexes() {
+		if name == idx.Name {
+			return true
+		}
+	}
+	return false
+}
+
+func (p Preverified) typed(types []snaptype.Type) ([]PreverifiedItem, typeFilterDrops) {
 	var bestVersions btree.Map[string, PreverifiedItem]
 	var keptVersions btree.Map[string, snaptype.Version]
 	var drops typeFilterDrops
@@ -190,14 +273,13 @@ func (p Preverified) Typed(types []snaptype.Type) Preverified {
 			continue
 		}
 
-		if strings.HasPrefix(p.Name, "caplin") {
-			caplinFile, _, known := snaptype.ParseFileName("caplin", filepath.Base(v+"-"+name))
-			if !known || caplinFile.Type == nil {
-				drops.unreadable++
+		if strings.HasPrefix(p.Name, datadir.SnapCaplinDir+"/") {
+			caplinFile, _, _ := snaptype.ParseFileName(datadir.SnapCaplinDir, filepath.Base(p.Name))
+			if drops.unregistered(p.Name, caplinFile) {
 				continue
 			}
 
-			caplinVersion, err := ver.ParseVersion(strings.TrimPrefix(v, "caplin/"))
+			caplinVersion, err := ver.ParseVersion(strings.TrimPrefix(v, datadir.SnapCaplinDir+"/"))
 			if err != nil {
 				drops.unparsableItem(p.Name)
 				continue
@@ -210,7 +292,7 @@ func (p Preverified) Typed(types []snaptype.Type) Preverified {
 				drops.outOfWindow++
 				continue
 			}
-			if !keepNewest(&bestVersions, &keptVersions, "caplin/"+name, p, caplinVersion) {
+			if !keepNewest(&bestVersions, &keptVersions, datadir.SnapCaplinDir+"/"+name, p, caplinVersion) {
 				drops.superseded++
 			}
 			continue
@@ -238,21 +320,20 @@ func (p Preverified) Typed(types []snaptype.Type) Preverified {
 			drops.unparsableItem(p.Name)
 			continue
 		}
-		if dot < lastSep {
+		parsed, _, _ := snaptype.ParseFileName("", p.Name)
+		if drops.unregistered(p.Name, parsed) {
+			continue
+		}
+		if dot < lastSep || !strings.HasSuffix(p.Name, "-"+parsed.TypeString+parsed.Ext) || !spellsRegisteredName(parsed.Type, parsed.TypeString) {
 			drops.unparsableItem(p.Name)
 			continue
 		}
 
-		//typeName, _ := strings.CutSuffix(parts[2], filepath.Ext(parts[2]))
-		typeName := name[lastSep+1 : dot]
+		typeName := parsed.Type.Name()
 		include := false
 		idxIndex := 0
 		if strings.Contains(name, "transactions-to-block") { // transactions-to-block should just be "transactions" type
 			idxIndex = 1
-			typeName = "transactions"
-		}
-		if strings.Contains(name, "blocksidecars") {
-			typeName = "blobsidecars"
 		}
 
 		for _, typ := range types {
@@ -306,26 +387,7 @@ func (p Preverified) Typed(types []snaptype.Type) Preverified {
 	slices.SortFunc(versioned, func(i, j PreverifiedItem) int {
 		return strings.Compare(i.Name, j.Name)
 	})
-	if drops.unparsable > 0 {
-		log.Root().Warn("Preverified list has entries the type filter could not parse",
-			"count", drops.unparsable, "names", strings.Join(drops.unparsableNames, ","))
-	}
-	if drops.outOfWindow > 0 {
-		log.Root().Info("Preverified list has entries outside the versions this binary supports",
-			"count", drops.outOfWindow)
-	}
-	if len(p.Items) != len(versioned) {
-		names, dropped := droppedNames(p.Items, versioned, maxLoggedDroppedNames)
-		log.Root().Debug("Preverified list reduced after applying type filter",
-			"from", len(p.Items), "to", len(versioned), "dropped", dropped,
-			"unreadable", drops.unreadable, "superseded", drops.superseded,
-			"outOfWindow", drops.outOfWindow, "unparsable", drops.unparsable,
-			"names", strings.Join(names, ","))
-	} else {
-		log.Root().Debug("Preverified list has same len after applying type filter", "len", len(p.Items))
-	}
-	p.Items = versioned
-	return p
+	return versioned, drops
 }
 
 func (p Preverified) MaxBlock(version ver.Version) (uint64, error) {
@@ -466,7 +528,10 @@ func (c Cfg) MergeLimit(t snaptype.Enum, fromBlock uint64) uint64 {
 		if info == nil {
 			continue
 		}
-		if strings.Contains(info.Name(), "caplin") {
+		if strings.HasPrefix(info.Name(), datadir.SnapCaplinDir+"/") {
+			continue
+		}
+		if info.Type == nil {
 			continue
 		}
 
@@ -535,9 +600,8 @@ func KnownCfgOrDevnet(networkName string) *Cfg {
 	return cfg
 }
 
-// EmbeddedWebseeds holds the public HTTP webseed URLs for each chain. Vendored
-// from erigon-snapshot/webseed, which used to ship one one-key TOML file per
-// chain; the only consumers want the URL list, so the TOML wrapper was dropped.
+// EmbeddedWebseeds holds the webseeds of the default snapshot branch. Webseeds falls back to it
+// when the branch the manifest comes from has no usable webseed/<chain>.toml.
 var EmbeddedWebseeds = map[string][]string{
 	networkname.Mainnet:  {"v1:https://erigon36-v1-snapshots-mainnet.erigon.network"},
 	networkname.Sepolia:  {"v1:https://erigon36-v1-snapshots-sepolia.erigon.network"},
@@ -547,27 +611,71 @@ var EmbeddedWebseeds = map[string][]string{
 	networkname.Bloatnet: {"v1:https://erigon36-v1-snapshots-bloatnet.erigon.network"},
 }
 
-// GetEmbeddedWebseeds returns the webseed URLs for a single chain.
-func GetEmbeddedWebseeds(chain string) ([]string, bool) {
-	s, ok := EmbeddedWebseeds[chain]
-	return s, ok
+// Webseeds returns the webseeds of the snapshot branch the manifest comes from.
+func Webseeds(ctx context.Context, chain string) ([]string, bool) {
+	embedded, ok := EmbeddedWebseeds[chain]
+	branch := snapshotGitBranch()
+	if branch == ver.DefaultSnapshotGitBranch { // the embedded list is the default branch's
+		return embedded, ok
+	}
+	ctx, cancel := context.WithTimeout(ctx, webseedsFetchTimeout)
+	defer cancel()
+	b, err := fetchWebseeds(ctx, branch, chain)
+	var named map[string]string
+	if err == nil {
+		err = toml.Unmarshal(b, &named)
+	}
+	if err == nil && len(named) == 0 {
+		err = errors.New("the file lists no webseeds")
+	}
+	if err == nil {
+		err = validWebseeds(named)
+	}
+	if err == nil {
+		return slices.Sorted(maps.Values(named)), true
+	}
+	log.Warn("[snapshots] cannot use the webseed list of the snapshot branch", "branch", branch, "chain", chain, "err", err, "embedded", embedded)
+	return embedded, ok
+}
+
+var fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
+	return fetchSnapshotFile(ctx, WebseedTomlGitHubURL(branch, chain), false)
+}
+
+// webseedsFetchTimeout bounds the fetch: it runs on every startup, even when preverified.toml makes the manifest fetch unnecessary.
+const webseedsFetchTimeout = 10 * time.Second
+
+func validWebseeds(named map[string]string) error {
+	for _, w := range named {
+		s, err := WebseedToUrl(w)
+		if err != nil {
+			return err
+		}
+		if u, err := url.Parse(s); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("webseed %q is not an HTTP(S) URL with a host", w)
+		}
+	}
+	return nil
 }
 
 const RemotePreverifiedEnvKey = "ERIGON_REMOTE_PREVERIFIED"
 
 // FetchChainToml fetches a single chain's TOML file from the snapshot CDN.
 func FetchChainToml(ctx context.Context, source SnapshotSource, branch, chain string) ([]byte, error) {
-	var url string
+	url := ChainTomlGitHubURL(branch, chain)
 	if source == R2 {
 		url = ChainTomlR2URL(branch, chain)
-	} else {
-		url = ChainTomlGitHubURL(branch, chain)
 	}
+	return fetchSnapshotFile(ctx, url, source == R2)
+}
+
+// fetchSnapshotFile GETs url, with the CDN headers when cloudflare is set.
+func fetchSnapshotFile(ctx context.Context, url string, cloudflare bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
-	if source == R2 {
+	if cloudflare {
 		InsertCloudflareHeaders(req)
 	}
 	resp, err := http.DefaultClient.Do(req)
@@ -576,7 +684,7 @@ func FetchChainToml(ctx context.Context, source SnapshotSource, branch, chain st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch snapshot hashes by %q: status code %d %s", url, resp.StatusCode, resp.Status)
+		return nil, fmt.Errorf("failed to fetch %q: status code %d %s", url, resp.StatusCode, resp.Status)
 	}
 	res, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -588,29 +696,9 @@ func FetchChainToml(ctx context.Context, source SnapshotSource, branch, chain st
 	return res, nil
 }
 
-// FetchTomlFromURL fetches a chain.toml file from an arbitrary URL. Plain HTTP
-// GET, no CDN-specific headers. Used by the --snap.chaintoml-url override.
-func FetchTomlFromURL(ctx context.Context, url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch snapshot hashes from overridden URL %q: status code %d %s", url, resp.StatusCode, resp.Status)
-	}
-	res, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if len(res) == 0 {
-		return nil, fmt.Errorf("empty response from overridden URL %s", url)
-	}
-	return res, nil
+// HasPreverifiedOverride reports whether SNAPS_GIT_BRANCH or ERIGON_REMOTE_PREVERIFIED replaces the published snapshot list.
+func HasPreverifiedOverride() bool {
+	return snapshotGitBranchEnv != "" || os.Getenv(RemotePreverifiedEnvKey) != ""
 }
 
 // LoadRemotePreverified fetches and loads snapshot hashes for a single chain.
@@ -635,7 +723,7 @@ func LoadRemotePreverified(ctx context.Context, chainName string, forceChainToml
 	case forceChainTomlURL != "":
 		log.Info("Loading snapshot hashes from forced URL", "chain", chainName, "url", forceChainTomlURL)
 
-		b, err := FetchTomlFromURL(ctx, forceChainTomlURL)
+		b, err := fetchSnapshotFile(ctx, forceChainTomlURL, false)
 		if err != nil {
 			return fmt.Errorf("fetching forced chain.toml URL %q: %w", forceChainTomlURL, err)
 		}
@@ -643,15 +731,16 @@ func LoadRemotePreverified(ctx context.Context, chainName string, forceChainToml
 	default:
 		log.Info("Loading remote snapshot hashes", "chain", chainName)
 
+		branch := snapshotGitBranch()
 		var err error
-		hashes, err = FetchChainToml(ctx, R2, snapshotGitBranch, chainName)
+		hashes, err = FetchChainToml(ctx, R2, branch, chainName)
 		if err == nil {
 			_, err = fromToml(hashes) // a CDN error page can come back with HTTP 200
 		}
 		if err != nil {
 			log.Root().Warn("Failed to load snapshot hashes from R2; falling back to GitHub", "chain", chainName, "err", err)
 
-			hashes, err = FetchChainToml(ctx, Github, snapshotGitBranch, chainName)
+			hashes, err = FetchChainToml(ctx, Github, branch, chainName)
 			if err != nil {
 				return err
 			}

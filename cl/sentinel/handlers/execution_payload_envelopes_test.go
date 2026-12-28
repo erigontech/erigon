@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -44,6 +45,7 @@ type testEnvelopeRebuilder struct {
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	prepared  map[*envelope_history.PreparedRebuild]common.Hash
 	rejected  map[common.Hash]struct{}
+	onPrepare func()
 	onRebuild func()
 	err       error
 	called    []common.Hash
@@ -88,8 +90,11 @@ func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
 	}
 	return s.response.Write(p)
 }
-func (s *envelopeHandlerStream) Conn() network.Conn    { return s.conn }
-func (s *envelopeHandlerStream) Protocol() protocol.ID { return s.protocol }
+func (s *envelopeHandlerStream) Conn() network.Conn               { return s.conn }
+func (s *envelopeHandlerStream) Protocol() protocol.ID            { return s.protocol }
+func (s *envelopeHandlerStream) Stat() network.Stats              { return network.Stats{Opened: time.Now()} }
+func (s *envelopeHandlerStream) SetWriteDeadline(time.Time) error { return nil }
+func (s *envelopeHandlerStream) SetDeadline(time.Time) error      { return nil }
 
 func (r *testEnvelopeRebuilder) Prepare(_ context.Context, _ kv.Tx, _ uint64, blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
 	return r.prepare(blockRoot)
@@ -100,6 +105,9 @@ func (r *testEnvelopeRebuilder) PrepareFromBlocks(_ kv.Tx, _ uint64, blockRoot c
 }
 
 func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_history.PreparedRebuild, error) {
+	if r.onPrepare != nil {
+		r.onPrepare()
+	}
 	if _, rejected := r.rejected[blockRoot]; rejected {
 		return nil, nil
 	}
@@ -111,11 +119,14 @@ func (r *testEnvelopeRebuilder) prepare(blockRoot common.Hash) (*envelope_histor
 	return prepared, nil
 }
 
-func (r *testEnvelopeRebuilder) TryRebuild(_ context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+func (r *testEnvelopeRebuilder) TryRebuild(ctx context.Context, prepared *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	blockRoot := r.prepared[prepared]
 	r.called = append(r.called, blockRoot)
 	if r.onRebuild != nil {
 		r.onRebuild()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return r.envelopes[blockRoot], r.err
 }
@@ -424,8 +435,10 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
+	now := time.Now()
+	c.rateLimiter.now = func() time.Time { return now }
 	c.Start()
 
 	// Encode the request
@@ -458,6 +471,7 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 	if tc.wantResponsePrefix != SuccessfulResponsePrefix {
 		firstByte := make([]byte, 1)
 		_, err = io.ReadFull(stream, firstByte)
@@ -518,14 +532,12 @@ func testExecutionPayloadEnvelopesByRangeHandler(
 	_, err = stream.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF, "stream should be empty after all envelopes")
 	if tc.verifyRateLimit {
-		stream, err = host1.NewStream(ctx, host.ID(), protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1))
-		require.NoError(t, err)
-		_, err = stream.Write(reqBuf.Bytes())
-		require.NoError(t, err)
-		firstByte := make([]byte, 1)
-		_, err = io.ReadFull(stream, firstByte)
-		require.NoError(t, err)
-		require.Equal(t, byte(InvalidRequestPrefix), firstByte[0])
+		value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: host1.ID().String(), protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1})
+		require.True(t, ok)
+		bucket := value.(*tokenBucket)
+		bucket.mu.Lock()
+		defer bucket.mu.Unlock()
+		require.Equal(t, bucket.maxTokens-128, bucket.tokens, "the request must pay for 128 envelopes")
 	}
 }
 
@@ -612,7 +624,7 @@ func TestExecutionPayloadEnvelopesByRootHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -630,6 +642,7 @@ func TestExecutionPayloadEnvelopesByRootHandler(t *testing.T) {
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	// Read response chunks
 	sr := snappypool.Reader(stream)
@@ -731,7 +744,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMissingCanonicalEnvelope(t *test
 	rebuilder := &testEnvelopeRebuilder{envelopes: map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{root: envelope}}
 	fcMock := mock_services.NewForkChoiceStorageMock(t)
 	fcMock.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, rebuilder)
 
 	roots := solid.NewHashList(int(beaconCfg.MaxRequestPayloads))
 	roots.Append(root)
@@ -814,7 +827,7 @@ func TestExecutionPayloadEnvelopesByRootServesStoredEnvelopesBeforeRebuilds(t *t
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.SetEnvelope(roots.Get(1), storedEnvelope)
 	rebuilder := &testEnvelopeRebuilder{err: context.DeadlineExceeded}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := newRootHandlerTestStream(roots, peer.ID("history-peer"))
 	rebuilder.onRebuild = func() { stream.expired = true }
 
@@ -846,7 +859,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildBudgetIsPerPeer(t *testing.T) {
 	storedEnvelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
 	storedEnvelope.Message.BuilderIndex = 99
 	fc.SetEnvelope(roots.Get(0), storedEnvelope)
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	run := func(peerID peer.ID) []uint64 {
 		return readEnvelopeBuilderIndices(t, newRootHandlerTestStream(roots, peerID).run(t, c), cfg)
 	}
@@ -894,7 +907,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildBudgetIgnoresCheapRejections(t *t
 	}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 
 	data := newRootHandlerTestStream(roots, peer.ID("history-peer")).run(t, c)
 	require.Equal(t, []uint64{999}, readEnvelopeBuilderIndices(t, data, cfg))
@@ -923,7 +936,7 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMoreThanThirtyTwoEnvelopes(t *te
 	rebuilder := &testEnvelopeRebuilder{envelopes: envelopes}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	now := time.Now()
 	c.rateLimiter.now = func() time.Time { return now }
 
@@ -963,7 +976,7 @@ func TestExecutionPayloadEnvelopesByRootContinuesAfterRebuildError(t *testing.T)
 			fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 			fc.SetEnvelope(roots.Get(1), storedEnvelope)
 			rebuilder := &testEnvelopeRebuilder{err: test.err}
-			c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+			c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 
 			data := newRootHandlerTestStream(roots, peer.ID("history-peer")).run(t, c)
 			require.Equal(t, []uint64{99}, readEnvelopeBuilderIndices(t, data, cfg))
@@ -992,7 +1005,7 @@ func TestExecutionPayloadEnvelopesByRootSkipsOutsideServeWindow(t *testing.T) {
 	rebuilder := &testEnvelopeRebuilder{envelopes: map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{root: envelope}}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: currentEpoch}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	roots := solid.NewHashList(int(cfg.MaxRequestPayloads))
 	roots.Append(root)
 
@@ -1019,7 +1032,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 	fcMock.HeadSlotVal = startSlot + 2
 	fcMock.LowestAvailableSlotVal = new(uint64)
 	*fcMock.LowestAvailableSlotVal = startSlot + 2
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, rebuilder)
 
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: startSlot, Count: 2}))
@@ -1028,7 +1041,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 		conn:     &remotePeerConn{peerID: peer.ID("history-peer")},
 		protocol: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1),
 	}
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.executionPayloadEnvelopesByRangeHandler))
 	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, stream.response.Bytes(), beaconCfg))
 	require.Len(t, rebuilder.called, 2)
 }
@@ -1318,7 +1331,7 @@ func TestExecutionPayloadEnvelopesByRangeSkipsEmptyHistoricalPayload(t *testing.
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.HeadVal = roots[3]
 	fc.HeadSlotVal = startSlot + 3
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := &rangeHandlerTestStream{
 		envelopeHandlerStream: &envelopeHandlerStream{conn: &remotePeerConn{peerID: peer.ID("history-peer")}, protocol: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1)},
 		startSlot:             startSlot,
@@ -1352,7 +1365,7 @@ func (s *rootHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte {
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, s.roots))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRootHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRootHandler))
 	return s.response.Bytes()
 }
 
@@ -1361,7 +1374,7 @@ func (s *rangeHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte 
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: s.startSlot, Count: s.count}))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRangeHandler))
 	return s.response.Bytes()
 }
 
@@ -1382,7 +1395,7 @@ func newRangeHistoryHandler(t *testing.T, blockCount, requestCount int) (*Consen
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
 	fc.HeadVal = roots[len(roots)-1]
 	fc.HeadSlotVal = startSlot + uint64(len(roots)-1)
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, beaconCfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	stream := &rangeHandlerTestStream{
 		envelopeHandlerStream: &envelopeHandlerStream{
 			conn:     &remotePeerConn{peerID: peer.ID("history-peer")},
@@ -1498,7 +1511,7 @@ func TestExecutionPayloadEnvelopesByRootHandler_PreGloas(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1550,7 +1563,7 @@ func TestExecutionPayloadEnvelopesByRootHandlerRejectsOverLimit(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1566,9 +1579,11 @@ func TestExecutionPayloadEnvelopesByRootHandlerRejectsOverLimit(t *testing.T) {
 
 	_, err = stream.Write(reqBuf.Bytes())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
-	_, err = stream.Read(make([]byte, 1))
-	require.Error(t, err)
+	resp, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, []byte{InvalidRequestPrefix}, resp[:1], "an over-limit request is answered with InvalidRequest")
 }
 
 func TestExecutionPayloadEnvelopesByRangeHandler_PreGloas(t *testing.T) {
@@ -1606,7 +1621,7 @@ func TestExecutionPayloadEnvelopesByRangeHandler_PreGloas(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, fcMock, nil, nil, nil, true, nil,
+		nil, fcMock, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -1669,7 +1684,7 @@ func newRootHistoryHandler(t *testing.T) (*ConsensusHandlers, *clparams.BeaconCh
 	rebuilder := &testEnvelopeRebuilder{envelopes: envelopes}
 	fc := mock_services.NewForkChoiceStorageMock(t)
 	fc.FinalizedCheckpointVal = solid.Checkpoint{Epoch: ethClock.GetCurrentEpoch()}
-	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, true, rebuilder)
+	c := NewConsensusHandlers(ctx, store, indiciesDB, nil, &clparams.NetworkConfig{}, nil, cfg, ethClock, nil, fc, nil, nil, nil, nil, true, rebuilder)
 	return c, cfg, roots, rebuilder
 }
 
@@ -1705,41 +1720,161 @@ func TestExecutionPayloadEnvelopesByRootRetryAfterRebuildLimit(t *testing.T) {
 	})
 }
 
-// testRetryAfterRebuildLimit expects a retry for the envelopes that the
-// rebuild credit cut short to be refused without punishment until the item
-// quota refills, and served after that.
 func testRetryAfterRebuildLimit(t *testing.T, c *ConsensusHandlers, cfg *clparams.BeaconChainConfig, rebuilder *testEnvelopeRebuilder, protocolName string, run func(skip, count int) []byte) {
 	t.Helper()
-	now := time.Now()
-	c.rateLimiter.now = func() time.Time { return now }
-	rebuilder.onRebuild = func() { now = now.Add(250 * time.Millisecond) }
-	key := peerProtocolKey{peerID: peer.ID("history-peer").String(), protocol: protocolName}
-	advance := func(d time.Duration) {
-		now = now.Add(d)
-		bucketI, ok := c.rateLimiter.buckets.Load(key)
-		require.True(t, ok)
-		bucket := bucketI.(*tokenBucket)
-		bucket.mu.Lock()
-		bucket.lastRefill = bucket.lastRefill.Add(-d)
-		bucket.mu.Unlock()
+	currentSlot := c.ethClock.GetCurrentSlot()
+	synctest.Test(t, func(t *testing.T) {
+		c.ctx = t.Context()
+		c.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-currentSlot*cfg.SecondsPerSlot, common.Hash{}, cfg)
+		rebuilder.onRebuild = func() { time.Sleep(250 * time.Millisecond) }
+		request := func(skip, count int) []uint64 {
+			t.Helper()
+			require.Zero(t, c.rateLimiter.consumeTokens(peer.ID("history-peer").String(), protocolName, 1))
+			return readEnvelopeBuilderIndices(t, run(skip, count), cfg)
+		}
+		requestCount := int(cfg.MaxRequestPayloads)
+		require.Zero(t, c.rateLimiter.consumeTokens(peer.ID("history-peer").String(), protocolName, requestCount))
+
+		require.Equal(t, []uint64{0, 1, 2, 3, 4}, request(0, requestCount))
+		require.Equal(t, []uint64{5}, request(5, requestCount-5), "a retry over the rate limit gets one envelope after the longest wait")
+		time.Sleep(3 * time.Second)
+		start := time.Now()
+		require.Equal(t, []uint64{6, 7, 8, 9, 10}, request(6, requestCount-6))
+		require.Greater(t, time.Since(start), 5*250*time.Millisecond, "the retry must wait for the missing tokens")
+	})
+}
+
+type errorReader struct {
+	prefix []byte
+	err    error
+}
+
+func (r *errorReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
 	}
-	request := func(skip, count int) []byte {
-		t.Helper()
-		require.True(t, c.rateLimiter.allowRequest(key.peerID, protocolName, 1))
-		data := run(skip, count)
-		_, punished := c.rateLimiter.punished.Load(key)
-		require.False(t, punished, "retry for the unserved envelopes punished the peer")
-		return data
+	return 0, r.err
+}
+
+func TestExecutionPayloadEnvelopesDecodeErrorsReturnInvalidRequest(t *testing.T) {
+	ctx := t.Context()
+
+	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { host.Close() })
+
+	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { host1.Close() })
+
+	require.NoError(t, host.Connect(ctx, peer.AddrInfo{ID: host1.ID(), Addrs: host1.Addrs()}))
+
+	_, indiciesDB := setupStore(t)
+	store := tests.NewMockBlockReader()
+	ethClock, beaconCfg := getGloasEthClockAndConfig(t)
+	fcMock := mock_services.NewForkChoiceStorageMock(t)
+
+	c := NewConsensusHandlers(
+		ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, nil,
+	)
+	c.Start()
+
+	// Build a valid snappy frame containing malformed SSZ (not 16 bytes for ByRange, not multiple of 32 for ByRoot).
+	var badSSZBuf bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&badSSZBuf, rawSSZ([]byte{1, 2, 3})))
+
+	// Build a valid ByRange payload truncated before the declared snappy payload completes.
+	var validRangeBuf bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&validRangeBuf, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: 1, Count: 1}))
+	truncatedSnappy := validRangeBuf.Bytes()[:len(validRangeBuf.Bytes())-3]
+
+	// Build a payload with an invalid snappy frame header.
+	badSnappy := append(binary.AppendUvarint(nil, 16), 0xde, 0xad, 0xbe, 0xef)
+
+	// Build a payload with trailing garbage after a valid ByRange request.
+	trailingBytes := append(append([]byte{}, validRangeBuf.Bytes()...), 0x00, 0x01)
+
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "early_eof_empty", payload: nil},
+		{name: "early_eof_truncated_varint", payload: []byte{0x80}},
+		{name: "early_eof_truncated_snappy", payload: truncatedSnappy},
+		{name: "bad_snappy_frame", payload: badSnappy},
+		{name: "malformed_ssz", payload: badSSZBuf.Bytes()},
+		{name: "trailing_bytes", payload: trailingBytes},
 	}
 
-	requestCount := int(cfg.MaxRequestPayloads)
-	require.Equal(t, []uint64{0, 1, 2, 3, 4}, readEnvelopeBuilderIndices(t, request(0, requestCount), cfg))
+	protocols := []struct {
+		name  string
+		proto protocol.ID
+	}{
+		{name: "by_range", proto: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1)},
+		{name: "by_root", proto: protocol.ID(communication.ExecutionPayloadEnvelopesByRootProtocolV1)},
+	}
 
-	advance(time.Second)
-	data := request(5, requestCount-5)
-	require.Equal(t, []byte{InvalidRequestPrefix}, data[:1])
-	require.Len(t, rebuilder.called, 5)
+	for _, proto := range protocols {
+		for _, tc := range cases {
+			t.Run(proto.name+"/"+tc.name, func(t *testing.T) {
+				stream, err := host1.NewStream(ctx, host.ID(), proto.proto)
+				require.NoError(t, err)
+				if len(tc.payload) > 0 {
+					_, err = stream.Write(tc.payload)
+					require.NoError(t, err)
+				}
+				require.NoError(t, stream.CloseWrite())
 
-	advance(10 * time.Second)
-	require.Equal(t, []uint64{5, 6, 7, 8, 9}, readEnvelopeBuilderIndices(t, request(5, requestCount-5), cfg))
+				resp, err := io.ReadAll(stream)
+				require.NoError(t, err)
+				require.NotEmpty(t, resp)
+				require.Equal(t, byte(InvalidRequestPrefix), resp[0])
+			})
+		}
+	}
+}
+
+func TestExecutionPayloadEnvelopesTransportAndCancelErrorsNotMappedToInvalidRequest(t *testing.T) {
+	_, indiciesDB := setupStore(t)
+	store := tests.NewMockBlockReader()
+	ethClock, beaconCfg := getGloasEthClockAndConfig(t)
+	fcMock := mock_services.NewForkChoiceStorageMock(t)
+
+	c := NewConsensusHandlers(
+		t.Context(), store, indiciesDB, nil, &clparams.NetworkConfig{}, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, nil, true, nil,
+	)
+
+	transportErr := errors.New("stream reset by transport")
+	errCases := []struct {
+		name   string
+		prefix []byte
+		err    error
+	}{
+		{name: "context_canceled_on_varint", err: context.Canceled},
+		{name: "deadline_exceeded_on_varint", err: os.ErrDeadlineExceeded},
+		{name: "transport_reset_on_varint", err: network.ErrReset},
+		{name: "transport_error_mid_snappy", prefix: binary.AppendUvarint(nil, 16), err: transportErr},
+		{name: "deadline_exceeded_mid_snappy", prefix: binary.AppendUvarint(nil, 16), err: os.ErrDeadlineExceeded},
+	}
+
+	for _, handler := range []struct {
+		name string
+		fn   func(network.Stream) error
+	}{
+		{name: "by_range", fn: c.executionPayloadEnvelopesByRangeHandler},
+		{name: "by_root", fn: c.executionPayloadEnvelopesByRootHandler},
+	} {
+		for _, tc := range errCases {
+			t.Run(handler.name+"/"+tc.name, func(t *testing.T) {
+				stream := &requestStream{r: &errorReader{prefix: tc.prefix, err: tc.err}}
+				err := handler.fn(stream)
+				require.ErrorIs(t, err, tc.err)
+				require.Empty(t, stream.w.Bytes(), "transport/cancellation errors must not write InvalidRequest")
+			})
+		}
+	}
 }

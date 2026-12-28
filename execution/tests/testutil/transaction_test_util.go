@@ -106,7 +106,7 @@ func (tt *TransactionTest) Run(chainID *uint256.Int) error {
 			}
 		}
 
-		if rules.IsLondon {
+		if rules.IsLondon && tx.Type() != types.FrameTxType {
 			// EIP-1559 gas fee cap
 			err = protocol.CheckEip1559TxGasFeeCap(sender, msg.FeeCap(), msg.TipCap(), nil, false /* isFree */)
 			if err != nil {

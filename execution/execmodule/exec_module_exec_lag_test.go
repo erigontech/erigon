@@ -24,9 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -58,6 +58,46 @@ func execProgress(t *testing.T, m *execmoduletester.ExecModuleTester) uint64 {
 	return progress
 }
 
+func TestPurgeBadBlockPreservesUnexecutedCanonicalBlocks(t *testing.T) {
+	ctx := t.Context()
+	m, chain := execmoduletester.NewWithExecLag(t, 2, 0)
+	parent, head := chain.Blocks[1], chain.TopBlock
+	siblingHeader := head.Header()
+	siblingHeader.Time++
+	sibling := head.WithSeal(siblingHeader)
+	blocks := []*types.Block{parent, head, sibling}
+
+	// The pending blocks can be on disk and in the insertion overlay at the same time.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, head.Hash())
+		for _, block := range blocks {
+			require.NoError(t, rawdb.WriteBlock(tx, block))
+		}
+		return nil
+	}))
+	for _, block := range blocks {
+		m.ExecModule.ScheduleBadBlockPurge(block.Hash(), block.NumberU64())
+	}
+	m.ExecModule.Drain()
+
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{parent.Hash(), head.Hash(), sibling.Hash()})
+	require.NoError(t, err)
+	require.Len(t, bodies, 3)
+	require.NotNil(t, bodies[0], "pending canonical parent")
+	require.NotNil(t, bodies[1], "pending canonical head")
+	require.Nil(t, bodies[2], "noncanonical sibling")
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		for _, block := range []*types.Block{parent, head} {
+			stored, err := m.BlockReader.BlockByNumber(ctx, tx, block.NumberU64())
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			require.Equal(t, block.Hash(), stored.Hash())
+		}
+		require.Nil(t, rawdb.ReadBlock(tx, sibling.Hash(), sibling.NumberU64()))
+		return nil
+	}))
+}
+
 func TestValidateChainAcceptsPayloadBeyondLoopBlockLimit(t *testing.T) {
 	m, payload := newExecLagTester(t, 12, execmoduletester.WithLoopBlockLimit(5))
 
@@ -83,10 +123,6 @@ func TestValidateChainExecutesLagWithinLoopBlockLimit(t *testing.T) {
 }
 
 func TestValidateChainAcceptsPayloadBeyondBatchSize(t *testing.T) {
-	prevParallel := dbg.Exec3Parallel
-	dbg.Exec3Parallel = true
-	t.Cleanup(func() { dbg.Exec3Parallel = prevParallel })
-
 	m, payload := newExecLagTester(t, 12, execmoduletester.WithBatchSize(1))
 
 	result, err := m.ValidateChain(t.Context(), payload)

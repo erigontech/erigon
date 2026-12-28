@@ -20,9 +20,6 @@ tests:
        - "actual_code == 200"
        - "expect[0] == actual"
   - name: empty index
-    expect:
-      file: "duties_1"
-      fs: td
     actual:
       handler: i
       path: /eth/v1/validator/duties/attester/{{.Vars.head_epoch}}
@@ -31,8 +28,7 @@ tests:
        data: []
     compare:
       exprs:
-       - "actual_code == 200"
-       - "expect[1] == actual"
+       - "actual_code == 400"
   - name: 400 non antiquated
     actual:
       handler: i

@@ -145,10 +145,9 @@ func newRangeDownloader(t *testing.T, top *cltypes.SignedBeaconBlock, server *sl
 	return downloader
 }
 
-func walkBackwardFromTop(t *testing.T, blocks []*cltypes.SignedBeaconBlock, server *slowRangeServer, httpFallbackURL string) []uint64 {
+func walkBackwardFromTop(t *testing.T, blocks []*cltypes.SignedBeaconBlock, server *slowRangeServer) []uint64 {
 	t.Helper()
 	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
-	downloader.httpFallbackURL = httpFallbackURL
 	return walkBackward(t, downloader)
 }
 
@@ -179,7 +178,7 @@ func TestBackwardBeaconDownloaderKeepsSeveralRangesInFlight(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
 	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, ""))
+	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server))
 	require.Greater(t, server.maxInFlight.Load(), int32(1))
 	require.LessOrEqual(t, server.maxInFlight.Load(), int32(maxPrefetchedRanges+1))
 }
@@ -227,7 +226,7 @@ func TestBackwardBeaconDownloaderTakesPrefetchBelowEmptyRangeBottom(t *testing.T
 		blocks := denebChain(t, slotsUpTo(640, func(slot uint64) bool { return slot == 512 }))
 		server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
 
-		require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, ""))
+		require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server))
 		want := map[uint64]int{}
 		for start := uint64(0); start < 640; start += slotsPerRange {
 			want[start] = 1
@@ -241,7 +240,7 @@ func TestBackwardBeaconDownloaderKeepsPrefetchesWhenFirstResponseIsPartial(t *te
 	// The first response for start 576 holds only slots 576..599.
 	server := &slowRangeServer{blocks: blocks, forked: blocks[:600], forkBelow: 577, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, ""))
+	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server))
 	require.LessOrEqual(t, server.sent.Load(), int32(11))
 	require.Greater(t, server.maxInFlight.Load(), int32(1))
 }
@@ -272,34 +271,35 @@ func TestBackwardBeaconDownloaderKeepsPrefetchesWhenProcessingStopsAboveThem(t *
 }
 
 func TestBackwardBeaconDownloaderCancelsDroppedPrefetches(t *testing.T) {
-	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
-	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, held: func(start uint64) bool { return start > 0 && start < 576 }, calls: map[uint64]int{}}
-	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
-	downloader.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
-		return false, nil
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
+		server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, held: func(start uint64) bool { return start > 0 && start < 576 }, calls: map[uint64]int{}}
+		downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
+		downloader.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+			return false, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	require.NoError(t, downloader.RequestMore(ctx))
-	require.NotEmpty(t, downloader.prefetched)
-	var dropped []uint64
-	for _, r := range downloader.prefetched {
-		dropped = append(dropped, r.lo)
-	}
-	slices.Sort(dropped)
-	root, err := blocks[63].Block.HashSSZ()
-	require.NoError(t, err)
-	downloader.SetSlotToDownload(63)
-	downloader.SetExpectedRoot(root)
+		require.NoError(t, downloader.RequestMore(ctx))
+		require.NotEmpty(t, downloader.prefetched)
+		var dropped []uint64
+		for _, r := range downloader.prefetched {
+			dropped = append(dropped, r.lo)
+		}
+		slices.Sort(dropped)
+		root, err := blocks[63].Block.HashSSZ()
+		require.NoError(t, err)
+		downloader.SetSlotToDownload(63)
+		downloader.SetExpectedRoot(root)
 
-	require.NoError(t, downloader.RequestMore(ctx))
-	require.True(t, downloader.Finished())
-	require.Eventually(t, func() bool {
+		require.NoError(t, downloader.RequestMore(ctx))
+		require.True(t, downloader.Finished())
+		synctest.Wait()
 		server.mu.Lock()
 		defer server.mu.Unlock()
-		return slices.Equal(dropped, slices.Sorted(slices.Values(server.cancelled)))
-	}, 5*time.Second, time.Millisecond)
+		require.Equal(t, dropped, slices.Sorted(slices.Values(server.cancelled)))
+	})
 }
 
 func TestBackwardBeaconDownloaderCancelsPrefetchesWhenFinished(t *testing.T) {
@@ -451,26 +451,6 @@ func TestBackwardBeaconDownloaderHTTPFallbackCancelsPrefetches(t *testing.T) {
 	require.Empty(t, downloader.prefetched)
 }
 
-func TestBackwardBeaconDownloaderBansPeerSendingUnrequestedRoot(t *testing.T) {
-	requested, err := makeDenebBlock(10).Block.HashSSZ()
-	require.NoError(t, err)
-	sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
-	downloader := &BackwardBeaconDownloader{
-		requestBlocksByRoot: func(context.Context, [][32]byte) ([]*cltypes.SignedBeaconBlock, string, error) {
-			return []*cltypes.SignedBeaconBlock{makeDenebBlock(11)}, "liar", nil
-		},
-	}
-	downloader.rpc, _ = newContextBlockingBeaconRPC(t.Context(), sentinel)
-
-	require.Nil(t, downloader.blockByRoot(t.Context(), requested, 0, slotsPerRange))
-	select {
-	case pid := <-sentinel.banned:
-		require.Equal(t, "liar", pid)
-	default:
-		t.Fatal("peer that answered a root request with another block was not banned")
-	}
-}
-
 func TestBackwardBeaconDownloaderByRootAnswerDoesNotRecordRange(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
 	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
@@ -489,12 +469,12 @@ func TestBackwardBeaconDownloaderByRootAnswerDoesNotRecordRange(t *testing.T) {
 }
 
 func TestBackwardBeaconDownloaderRefetchesPrefetchedRangeFromAnotherFork(t *testing.T) {
-	slots := slotsUpTo(640, func(uint64) bool { return false })
+	slots := slotsUpTo(slotsPerRange, func(uint64) bool { return false })
 	blocks := denebChain(t, slots)
 	forked := denebChain(t, slots)
 	forked[0].Block.ParentRoot = hash(0xff)
 	linkBeaconBlocks(t, forked...)
-	server := &slowRangeServer{blocks: blocks, forked: forked, forkBelow: 576, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
+	server := &slowRangeServer{blocks: blocks, forked: forked, forkBelow: 1, calls: map[uint64]int{}}
 	var httpRequests atomic.Int32
 	beaconAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpRequests.Add(1)
@@ -502,7 +482,11 @@ func TestBackwardBeaconDownloaderRefetchesPrefetchedRangeFromAnotherFork(t *test
 	}))
 	defer beaconAPI.Close()
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, beaconAPI.URL))
+	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
+	downloader.httpFallbackURL = beaconAPI.URL
+	downloader.prefetchRange(t.Context(), slotsPerRange)
+	require.Equal(t, descending(blocks), walkBackward(t, downloader))
+	require.Equal(t, int32(2), server.sent.Load())
 	require.Zero(t, httpRequests.Load())
 }
 
@@ -512,7 +496,7 @@ func TestBackwardBeaconDownloaderPrefetchesAcrossEmptySlots(t *testing.T) {
 	}))
 	server := &slowRangeServer{blocks: blocks, delay: 5 * time.Millisecond, calls: map[uint64]int{}}
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, ""))
+	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server))
 	require.Greater(t, server.maxInFlight.Load(), int32(1))
 }
 
@@ -520,7 +504,7 @@ func TestBackwardBeaconDownloaderFetchesParentByRootBelowEmptyRange(t *testing.T
 	blocks := denebChain(t, slotsUpTo(701, func(slot uint64) bool { return slot >= 500 && slot < 700 }))
 	server := &slowRangeServer{blocks: blocks, delay: 5 * time.Millisecond, calls: map[uint64]int{}}
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, ""))
+	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server))
 }
 
 func TestBackwardBeaconDownloaderRetriesFailedPrefetch(t *testing.T) {

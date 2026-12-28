@@ -642,3 +642,13 @@ func TestNamedUint256IsRefused(t *testing.T) {
 	var into hexutil.U256
 	require.ErrorContains(t, DecodeBytes(plain, &into), "would encode its four words as a list")
 }
+
+func TestEncodeStringPrefixToBufMatchesEncodeString(t *testing.T) {
+	for _, s := range [][]byte{nil, {0x00}, {0x7f}, {0x80}, {0xff}, make([]byte, 55), make([]byte, 56), make([]byte, 1024)} {
+		var prefix [9]byte
+		n := EncodeStringPrefixToBuf(s, prefix[:])
+		want := make([]byte, StringLen(s))
+		EncodeStringToBuf(s, want)
+		require.Equal(t, want, append(prefix[:n:n], s...), "len %d", len(s))
+	}
+}

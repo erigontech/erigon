@@ -32,7 +32,7 @@ import (
 )
 
 // The chain sends the base fee to a burnt contract B, and the only tx of the
-// block destroys B. Serial execution credits the base fee to the destroyed B,
+// block destroys B. The base fee is credited to the destroyed B,
 // which is then removed with it, so B is absent after the block.
 func TestBurntContractDestroyedByItsTx(t *testing.T) {
 	selfdestruct := program.New().Selfdestruct(0xdead).Bytes()
@@ -65,7 +65,7 @@ func TestBurntContractDestroyedByItsTx(t *testing.T) {
 			}
 			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, []revivalCall{{to: to}})
 
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				exist, err := st.Exist(accounts.InternAddress(tc.burnt))
 				require.NoError(t, err)
 				require.False(t, exist)

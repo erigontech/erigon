@@ -28,8 +28,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	"github.com/erigontech/erigon/execution/types"
@@ -111,7 +111,7 @@ func (api *OtterscanAPIImpl) GetApiLevel() uint8 {
 // TODO: dedup from eth_txs.go#GetTransactionByHash
 func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx, hash common.Hash) (types.Transaction, *types.Block, common.Hash, uint64, uint64, error) {
 	// https://www.quicknode.com/docs/ethereum/eth_getTransactionByHash
-	blockNum, _, ok, err := api.txnLookup(ctx, tx, hash)
+	blockNum, txNum, ok, err := api.txnLookup(ctx, tx, hash)
 	if err != nil {
 		return nil, nil, common.Hash{}, 0, 0, err
 	}
@@ -132,13 +132,13 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 		return nil, nil, common.Hash{}, 0, 0, fmt.Errorf("block not found: %d", blockNum)
 	}
 	blockHash := block.Hash()
-	var txnIndex uint64
-	var txn types.Transaction
-	for i, transaction := range block.Transactions() {
+	transactions := block.Transactions()
+	if txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum); err == nil && txnIndex < len(transactions) && transactions[txnIndex].Hash() == hash {
+		return transactions[txnIndex], block, blockHash, blockNum, uint64(txnIndex), nil
+	}
+	for i, transaction := range transactions {
 		if transaction.Hash() == hash {
-			txn = transaction
-			txnIndex = uint64(i)
-			break
+			return transaction, block, blockHash, blockNum, uint64(i), nil
 		}
 	}
 
@@ -148,14 +148,11 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 	// 	baseFee = block.BaseFee()
 	// }
 
-	// if no transaction was found then we return nil
-	if txn == nil {
-		return nil, nil, common.Hash{}, 0, 0, nil
-	}
-	return txn, block, blockHash, blockNum, txnIndex, nil
+	return nil, nil, common.Hash{}, 0, 0, nil
 }
 
 func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, hash common.Hash, tracer *tracers.Tracer) (*evmtypes.ExecutionResult, error) {
+	view := currentTxView(tx)
 	txn, block, _, _, txIndex, err := api.getTransactionByHash(ctx, tx, hash)
 	if err != nil {
 		return nil, err
@@ -173,21 +170,24 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
+	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
-	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
-	api.shareCodeByHash(ibs)
+	defer ts.Close()
+	ts.SetNoConflictDetection()
+	api.shareCodeByHash(ts)
 
-	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, int(txIndex))
+	msg, txCtx, err := transactions.ComputeTxContext(ts, rules, signer, block, int(txIndex))
 	if err != nil {
+		return nil, err
+	}
+	if err := api.requireCanonicalInView(ctx, tx, view, block.NumberU64(), block.Hash()); err != nil {
 		return nil, err
 	}
 
 	if tracer != nil {
-		ibs.SetHooks(tracer.Hooks)
+		ts.SetHooks(tracer.Hooks)
 	}
 	var vmConfig vm.Config
 	if tracer == nil {
@@ -195,12 +195,12 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	} else {
 		vmConfig = vm.Config{Tracer: tracer.Hooks}
 	}
-	vmenv := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vmConfig)
+	vmenv := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vmConfig)
 
 	if tracer != nil && tracer.Hooks.OnTxStart != nil {
 		tracer.Hooks.OnTxStart(vmenv.GetVMContext(), txn, msg.From())
 	}
-	result, err := protocol.ApplyMessage(vmenv, msg, new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas()), true, false /* gasBailout */, engine)
+	result, err := transactions.ApplyCallMessage(vmenv, msg, engine)
 	if err != nil {
 		if tracer != nil {
 			tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
@@ -350,22 +350,24 @@ func delegateIssuance(block *types.Block, chainConfig *chain.Config, engine rule
 }
 
 func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts types.Receipts) (uint256.Int, error) {
-	var fee, gasUsed, totalFees uint256.Int
-	isLondon := chainConfig.IsLondon(block.NumberU64())
+	var totalFees, blobBaseFee uint256.Int
 	baseFee := block.BaseFee()
-
+	if !chainConfig.IsLondon(block.NumberU64()) {
+		baseFee = nil
+	}
+	if excess := block.HeaderNoCopy().ExcessBlobGas; excess != nil {
+		var err error
+		blobBaseFee, err = misc.GetBlobGasPrice(chainConfig, *excess, block.Time())
+		if err != nil {
+			return totalFees, err
+		}
+	}
 	for _, receipt := range receipts {
 		txn := block.Transactions()[receipt.TransactionIndex]
-		if !isLondon {
-			fee.Set(txn.GetTipCap())
-		} else {
-			effectiveTip := txn.GetEffectiveGasTip(baseFee)
-			fee.Add(baseFee, &effectiveTip)
+		fee, err := ethutils.GasFeePaid(txn, receipt.GasUsed, baseFee, &blobBaseFee)
+		if err != nil {
+			return totalFees, err
 		}
-
-		gasUsed.SetUint64(receipt.GasUsed)
-		fee.Mul(&fee, &gasUsed)
-
 		totalFees.Add(&totalFees, &fee)
 	}
 
@@ -374,7 +376,7 @@ func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts t
 
 // getBlock resolves and reads on the view tx exposes; the caller selects it
 // once and uses the same one for everything it derives from the block.
-func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx) (*types.Block, error) {
+func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx, txnHashes bool) (*types.Block, error) {
 	if number == rpc.PendingBlockNumber {
 		return api.pendingBlock(), nil
 	}
@@ -389,7 +391,7 @@ func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumbe
 	if err := api.checkBlockReceiptsAvailable(ctx, tx, n); err != nil {
 		return nil, err
 	}
-	return api.blockWithSenders(ctx, tx, hash, n)
+	return api.readBlock(ctx, tx, hash, n, txnHashes)
 }
 
 func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rpc.BlockNumber, pageNumber uint8, pageSize uint8) (map[string]any, error) {
@@ -399,7 +401,7 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 	}
 	defer tx.Rollback()
 
-	b, err := api.getBlock(ctx, number, tx)
+	b, err := api.getBlock(ctx, number, tx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -436,13 +438,17 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 		return nil, fmt.Errorf("receipts count mismatch: got %d, need %d", len(receipts), pageEnd)
 	}
 
+	blobFee, err := api.frameBlobBaseFee(ctx, tx, b.HeaderNoCopy(), b.Transactions()[pageStart:pageEnd]...)
+	if err != nil {
+		return nil, err
+	}
 	blockHash, baseFee := b.Hash(), b.BaseFee()
 	txs := make([]*ethapi.RPCTransaction, 0, pageEnd-pageStart)
 	result := make([]*ethutils.RPCReceipt, 0, pageEnd-pageStart)
 	for _, receipt := range receipts[pageStart:pageEnd] {
 		txn := b.Transactions()[receipt.TransactionIndex]
 
-		rpcTx := ethapi.NewRPCTransaction(txn, blockHash, b.Time(), b.NumberU64(), uint64(receipt.TransactionIndex), baseFee)
+		rpcTx := ethapi.NewRPCTransaction(txn, blockHash, b.Time(), b.NumberU64(), uint64(receipt.TransactionIndex), baseFee, blobFee, receipt.GasUsed)
 		if len(rpcTx.Input) >= 4 {
 			rpcTx.Input = rpcTx.Input[:4]
 		}

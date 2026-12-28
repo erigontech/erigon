@@ -67,7 +67,11 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 	f.addPruneMu.Lock()
 	defer f.addPruneMu.Unlock()
 
-	seg, result, err := f.beginChainSegmentLocked(signedBlock, fullValidation, true)
+	blockRoot, err := signedBlock.Block.HashSSZ()
+	if err != nil {
+		return nil, LogisticError, err
+	}
+	seg, result, err := f.beginChainSegmentLocked(signedBlock, common.Hash(blockRoot), fullValidation, true)
 	if seg == nil {
 		return nil, result, err
 	}
@@ -80,13 +84,13 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 }
 
 // BeginChainSegment starts the import of a block. It returns a segment only with
-// Started; any other result is final, except ReplayRequired, which means the parent
-// state is not the current state and the block needs AddChainSegment. A started
-// segment leaves the fork graph without a current state until it is committed.
-func (f *forkGraphDisk) BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error) {
+// Started; ReplayRequired and PrecomputedEpochStateAvailable require AddChainSegment.
+// Other results are final. A started segment leaves the fork graph without a current
+// state until it is committed.
+func (f *forkGraphDisk) BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error) {
 	f.addPruneMu.Lock()
 	defer f.addPruneMu.Unlock()
-	return f.beginChainSegmentLocked(signedBlock, fullValidation, false)
+	return f.beginChainSegmentLocked(signedBlock, blockRoot, fullValidation, false)
 }
 
 // CommitChainSegment publishes a segment. Called before Transition has returned, it
@@ -97,24 +101,20 @@ func (f *forkGraphDisk) CommitChainSegment(s *ChainSegment) (*state.CachingBeaco
 	return f.commitChainSegmentLocked(s)
 }
 
-func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaconBlock, fullValidation, allowReplay bool) (*ChainSegment, ChainSegmentInsertionResult, error) {
+func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation, allowReplay bool) (*ChainSegment, ChainSegmentInsertionResult, error) {
 	block := signedBlock.Block
-	blockRoot, err := block.HashSSZ()
-	if err != nil {
-		return nil, LogisticError, err
-	}
 
-	if _, ok := f.GetHeader(common.Hash(blockRoot)); ok {
+	if _, ok := f.GetHeader(blockRoot); ok {
 		return nil, PreValidated, nil
 	}
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
-		log.Debug("block below anchor slot", "slot", block.Slot, "hash", common.Hash(blockRoot))
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
+		log.Debug("block below anchor slot", "slot", block.Slot, "hash", blockRoot)
+		f.markBelowAnchor(blockRoot, block.Slot, false)
 		return nil, BelowAnchor, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
+		f.markBelowAnchor(blockRoot, block.Slot, false)
 		return nil, BelowAnchor, nil
 	}
 
@@ -127,10 +127,11 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 	} else if !allowReplay {
 		return nil, ReplayRequired, nil
 	} else {
-		parentState, err = f.replayState(block.ParentRoot, true)
+		replayedState, err := f.replayState(block.ParentRoot, true)
 		if err != nil {
 			return nil, LogisticError, fmt.Errorf("AddChainSegment: %w, parentRoot: %x", err, block.ParentRoot)
 		}
+		parentState = replayedState
 	}
 
 	if parentState == nil {
@@ -143,7 +144,7 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		log.Debug(
 			"AddChainSegment: missing segment",
 			"slot", block.Slot,
-			"blockRoot", common.Hash(blockRoot),
+			"blockRoot", blockRoot,
 			"parentRoot", block.ParentRoot,
 			"currentStateRoot", currentStateRoot,
 			"currentStateSlot", currentStateSlot,
@@ -152,17 +153,23 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		)
 		return nil, MissingSegment, nil
 	}
-	finalizedBlock, hasFinalized := f.GetBlock(parentState.FinalizedCheckpoint().Root)
+	runTransition := !isBlockRootTheCurrentState
+	if !allowReplay && runTransition && f.nextEpochState != nil && block.Slot >= f.nextEpochState.Slot() {
+		return nil, PrecomputedEpochStateAvailable, nil
+	}
+	// The finalized block may be unavailable; the update is then built without finality, as create_light_client_update
+	// allows.
+	finalizedBlock, _ := f.GetBlock(parentState.FinalizedCheckpoint().Root)
 	parentBlock, hasParentBlock := f.GetBlock(block.ParentRoot)
 	seg := &ChainSegment{
 		signedBlock:    signedBlock,
-		blockRoot:      common.Hash(blockRoot),
+		blockRoot:      blockRoot,
 		fullValidation: fullValidation,
 		parentState:    parentState,
 		parentSlot:     parentState.Slot(),
-		runTransition:  !isBlockRootTheCurrentState,
+		runTransition:  runTransition,
 		storeDiffs:     f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
-		buildLCUpdate:  block.Version() >= clparams.AltairVersion && hasParentBlock && fullValidation && hasFinalized && f.rcfg.Beacon && !isBlockRootTheCurrentState,
+		buildLCUpdate:  runTransition && fullValidation && f.rcfg.Beacon && hasParentBlock && block.Version().HasLightClient() && parentState.Version().HasLightClient(),
 		finalizedBlock: finalizedBlock,
 		parentBlock:    parentBlock,
 	}
@@ -184,6 +191,14 @@ func (s *ChainSegment) Transition() {
 		s.err = s.transition()
 		s.transitioned.Store(true)
 	})
+}
+
+// PostState returns the completed valid transition state.
+func (s *ChainSegment) PostState() *state.CachingBeaconState {
+	if !s.transitioned.Load() || s.err != nil || s.transitionErr != nil {
+		return nil
+	}
+	return s.postState
 }
 
 func (s *ChainSegment) transition() error {
@@ -261,11 +276,13 @@ func (s *ChainSegment) transition() error {
 	}
 
 	if s.storeDiffs {
-		s.syncCommittees = syncCommittees{
-			currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
-			nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+		if newState.Version().HasSyncCommittee() {
+			s.syncCommittees = syncCommittees{
+				currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
+				nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+			}
 		}
-		if block.Version() >= clparams.AltairVersion {
+		if block.Version().HasLightClient() && newState.Version().HasLightClient() {
 			lightclientBootstrap, err := lightclient_utils.CreateLightClientBootstrap(newState, s.signedBlock)
 			if err != nil {
 				return err
@@ -294,7 +311,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 		return nil, PreValidated, nil
 	}
 	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(s.blockRoot, block.Slot)
+		f.markBelowAnchor(s.blockRoot, block.Slot, s.err == nil && s.transitionErr == nil)
 		return nil, BelowAnchor, nil
 	}
 
@@ -305,7 +322,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 	if s.transitionErr != nil {
 		f.blocks.Delete(s.blockRoot)
 		if !errors.Is(s.transitionErr, eth2.ErrInvalidBlockSignature) {
-			f.badBlocks.Store(s.blockRoot, block.Slot)
+			f.markFailedTransition(s.blockRoot, block.Slot)
 		}
 		return nil, InvalidBlock, s.transitionErr
 	}
@@ -327,7 +344,9 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 			f.currentIndicies.add(epoch, newState.RawCurrentEpochParticipation())
 			f.previousIndicies.add(epoch, newState.RawPreviousEpochParticipation())
 		}
-		f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		if s.syncCommittees.currentSyncCommittee != nil {
+			f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		}
 		if s.lcBootstrap != nil {
 			f.lightclientBootstraps.Store(s.blockRoot, s.lcBootstrap)
 		}
@@ -345,6 +364,7 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 
 	f.lifecycleMu.Lock()
 	f.headers.Store(s.blockRoot, header)
+	f.clearFailedTransition(s.blockRoot, block.Slot)
 	f.addValidatedChild(block.ParentRoot, s.blockRoot, block.Slot)
 	f.currentJustifiedCheckpoints.Store(s.blockRoot, currentJustified)
 	f.finalizedCheckpoints.Store(s.blockRoot, finalized)

@@ -27,7 +27,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/builder"
@@ -68,17 +67,29 @@ type stubExecutionModule struct {
 	getAssembledBlockFunc  func(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error)
 	getForkChoiceFunc      func(ctx context.Context) (execmodule.ForkChoiceState, error)
 	currentHeaderFunc      func(ctx context.Context) (*types.Header, error)
+	beforeInsert           func()
 	insertBlocksFunc       func(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error)
 	validateChainBlockFunc func(ctx context.Context, block *types.Block) (execmodule.ValidationResult, error)
 	validateChainFunc      func(ctx context.Context, blockHash common.Hash, blockNumber uint64) (execmodule.ValidationResult, error)
 	updateForkChoiceFunc   func(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (execmodule.ForkChoiceResult, error)
 	inclusionListFunc      func(ctx context.Context) (types.Transactions, error)
+	witnessView            func() error
 	addSendersRecoveryFunc func(blockHash common.Hash, recovery *exec.SendersRecovery)
+	readyFunc              func(ctx context.Context) (bool, error)
+	isCanonicalHashFunc    func(ctx context.Context, hash common.Hash) (bool, error)
+	isValidatedFunc        func(hash common.Hash) bool
+	scheduleBadBlockPurge  func(common.Hash, uint64)
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
 }
 
 var _ execmodule.ExecutionModule = (*stubExecutionModule)(nil)
+
+func (s *stubExecutionModule) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	if s.scheduleBadBlockPurge != nil {
+		s.scheduleBadBlockPurge(hash, number)
+	}
+}
 
 func (s *stubExecutionModule) GetHeader(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error) {
 	if s.getHeaderFunc != nil {
@@ -114,6 +125,18 @@ func (s *stubExecutionModule) AddSendersRecovery(blockHash common.Hash, recovery
 	}
 }
 
+func (s *stubExecutionModule) SenderCache() *types.SenderCache { return nil }
+
+func (s *stubExecutionModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (execmodule.ExecutionStatus, error) {
+	if s.beforeInsert != nil {
+		s.beforeInsert()
+	}
+	if err := check(); err != nil {
+		return 0, err
+	}
+	return s.InsertBlocks(ctx, []*types.Block{block})
+}
+
 func (s *stubExecutionModule) InsertBlocks(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error) {
 	if s.insertBlocksFunc != nil {
 		return s.insertBlocksFunc(ctx, blocks)
@@ -131,7 +154,7 @@ func (s *stubExecutionModule) ValidateChain(ctx context.Context, block *types.Bl
 	return execmodule.ValidationResult{}, nil
 }
 
-func (s *stubExecutionModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *stubExecutionModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, _ ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	if s.updateForkChoiceFunc != nil {
 		return s.updateForkChoiceFunc(ctx, headHash, safeHash, finalizedHash)
 	}
@@ -179,11 +202,17 @@ func (s *stubExecutionModule) GetPayloadBodiesByRange(_ context.Context, _, _ ui
 	return nil, nil
 }
 
-func (s *stubExecutionModule) IsCanonicalHash(_ context.Context, _ common.Hash) (bool, error) {
+func (s *stubExecutionModule) IsCanonicalHash(ctx context.Context, hash common.Hash) (bool, error) {
+	if s.isCanonicalHashFunc != nil {
+		return s.isCanonicalHashFunc(ctx, hash)
+	}
 	return false, nil
 }
 
-func (s *stubExecutionModule) IsValidated(_ common.Hash) bool {
+func (s *stubExecutionModule) IsValidated(hash common.Hash) bool {
+	if s.isValidatedFunc != nil {
+		return s.isValidatedFunc(hash)
+	}
 	return false
 }
 
@@ -197,9 +226,21 @@ func (s *stubExecutionModule) GetHeaderHashNumber(ctx context.Context, hash comm
 func (s *stubExecutionModule) GetTD(_ context.Context, _ *common.Hash, _ *uint64) (*uint256.Int, error) {
 	return nil, nil
 }
-func (s *stubExecutionModule) Ready(_ context.Context) (bool, error) { return true, nil }
+
+func (s *stubExecutionModule) Ready(ctx context.Context) (bool, error) {
+	if s.readyFunc != nil {
+		return s.readyFunc(ctx)
+	}
+	return true, nil
+}
+
 func (s *stubExecutionModule) FrozenBlocks(_ context.Context) (uint64, bool, error) {
 	return 0, false, nil
+}
+
+func (s *stubExecutionModule) ValidateChainAndView(ctx context.Context, block *types.Block, _ time.Duration, _ execmodule.BlockStateView) (execmodule.ValidationResult, func() error, error) {
+	result, err := s.ValidateChain(ctx, block)
+	return result, s.witnessView, err
 }
 
 func (s *stubExecutionModule) InclusionList(ctx context.Context) (types.Transactions, error) {
@@ -1121,12 +1162,10 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	frame := func(nonceKey, seq uint64) hexutil.Bytes {
+	frame := func(nonce uint64) hexutil.Bytes {
 		tx := &types.FrameTransaction{
-			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: seq,
-			NonceKeys: []uint256.Int{*uint256.NewInt(nonceKey)},
-			Frames:    []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
-			Fees:      types.FrameFees{FeeCap: *uint256.NewInt(1_000_000_000)},
+			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
+			Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 		}
 		var encoded bytes.Buffer
 		require.NoError(t, tx.MarshalBinary(&encoded))
@@ -1138,13 +1177,9 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 		name string
 		txs  []hexutil.Bytes
 	}{
-		{name: "keyed sequence above account nonce", txs: []hexutil.Bytes{frame(1, 7)}},
-		{name: "keyed sequence below account nonce", txs: []hexutil.Bytes{ordinary0, frame(1, 0), ordinary1}},
-		{name: "keyed frame preserves account nonce", txs: []hexutil.Bytes{frame(1, 0), ordinary0}},
-		{name: "independent keys", txs: []hexutil.Bytes{frame(1, 0), frame(2, 0), ordinary0}},
-		{name: "legacy frame consumes account nonce", txs: []hexutil.Bytes{frame(0, 0), ordinary1}},
-		{name: "legacy frame with nonzero nonce", txs: []hexutil.Bytes{frame(0, 1)}},
-		{name: "legacy frame with repeated nonce", txs: []hexutil.Bytes{ordinary0, frame(0, 0)}},
+		{name: "frame followed by ordinary transaction", txs: []hexutil.Bytes{frame(0), ordinary1}},
+		{name: "frame with nonzero nonce", txs: []hexutil.Bytes{frame(1)}},
+		{name: "ordinary transaction and frame with the same nonce", txs: []hexutil.Bytes{ordinary0, frame(0)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newTestingAPI(cfg, &stubExecutionModule{}).(*testingImpl)
@@ -1165,23 +1200,20 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		key          uint64
 		otherCreator bool
 		nonceOffset  int64
 		commit       bool
 		independent  bool
 		duplicate    bool
 	}{
-		{name: "legacy"},
-		{name: "legacy with independent successor", independent: true},
-		{name: "keyed", key: 5},
-		{name: "keyed with independent successor", key: 5, independent: true},
+		{name: "account nonce"},
+		{name: "account nonce with independent successor", independent: true},
 		{name: "other creator", otherCreator: true},
 		{name: "other creator with independent successor", otherCreator: true, independent: true},
-		{name: "nonce gap", key: 5, nonceOffset: 1},
-		{name: "consumed nonce", key: 5, nonceOffset: -1},
-		{name: "commit nonce gap", key: 5, nonceOffset: 1, commit: true},
-		{name: "duplicate before nonce gap", key: 5, nonceOffset: 1, duplicate: true},
+		{name: "nonce gap", nonceOffset: 1},
+		{name: "consumed nonce", nonceOffset: -1},
+		{name: "commit nonce gap", nonceOffset: 1, commit: true},
+		{name: "duplicate before nonce gap", nonceOffset: 1, duplicate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.AllProtocolChanges.Copy()
@@ -1197,8 +1229,7 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			genesis := &types.Genesis{
 				Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
 				Alloc: types.GenesisAlloc{
-					sender:                  {Balance: big.NewInt(common.Ether), Code: code},
-					types.FrameNonceManager: {Nonce: 1, Code: common.FromHex("60006000fd")},
+					sender: {Balance: big.NewInt(common.Ether), Code: code},
 				},
 			}
 			genesis.Alloc[creator] = types.GenesisAccount{Balance: big.NewInt(common.Ether), Code: code}
@@ -1213,23 +1244,22 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			parent := parentChain.TopBlock
 			approval := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}
 			first := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{*uint256.NewInt(tc.key)}, SenderAddress: sender,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+				ChainID: *cfg.ChainID, SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameDefault, Target: &creator, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 					approval,
 				},
 			}
-			// CREATE increments the creator's nonce, and legacy approval increments
+			// CREATE increments the creator's nonce, and payment approval increments
 			// it once more when the creator is also the transaction sender.
 			secondNonce := uint64(1)
-			if tc.key == 0 && creator == sender {
+			if creator == sender {
 				secondNonce++
 			}
 			secondNonce = uint64(int64(secondNonce) + tc.nonceOffset)
 			second := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: creator, Nonce: secondNonce,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}}, Frames: []types.Frame{approval},
+				ChainID: *cfg.ChainID, SenderAddress: creator, Nonce: secondNonce,
+				Frames: []types.Frame{approval},
 			}
 			frames := []*types.FrameTransaction{first, second}
 			if tc.duplicate {
@@ -1237,12 +1267,13 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			}
 			if tc.independent {
 				frames = append(frames, &types.FrameTransaction{
-					ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: independent,
-					Fees: types.FrameFees{FeeCap: uint256.Int{1}}, Frames: []types.Frame{approval},
+					ChainID: *cfg.ChainID, SenderAddress: independent,
+					Frames: []types.Frame{approval},
 				})
 			}
 			txs := make([]hexutil.Bytes, 0, len(frames))
 			for _, tx := range frames {
+				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 				var encoded bytes.Buffer
 				require.NoError(t, tx.MarshalBinary(&encoded))
 				txs = append(txs, encoded.Bytes())
@@ -1304,13 +1335,13 @@ func TestBuildBlockV1FrameNonceAfterOrdinaryCreate(t *testing.T) {
 		*types.MakeSigner(cfg, parent.NumberU64()+1, parent.Time()+1), key)
 	require.NoError(t, err)
 	frame := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: creator, Nonce: 1,
-		Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+		ChainID: *cfg.ChainID, SenderAddress: creator, Nonce: 1,
 		Frames: []types.Frame{{
 			Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1},
 			Limits: mdgas.MdGas{Execution: 1_000},
 		}},
 	}
+	frame.Fees.MaxFee.SetUint64(frame.GetGasLimit())
 	var txs []hexutil.Bytes
 	for _, tx := range []types.Transaction{ordinary, frame} {
 		var encoded bytes.Buffer
@@ -1396,6 +1427,21 @@ func TestTestingBlockNonceValidation(t *testing.T) {
 	}
 }
 
+func newValidForkchoiceServer(t *testing.T, cfg *chain.Config, head common.Hash) *EngineServer {
+	t.Helper()
+	module := &stubExecutionModule{
+		getHeaderFunc: getHeaderReturning(head, makeParentHeader(1000)),
+		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
+			return common.NewUint64(1), nil
+		},
+		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+			return execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess, LatestValidHash: head}, nil
+		},
+	}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	return NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, nil, 0, 0)
+}
+
 func TestForkchoiceUpdatedV2PayloadAttributesWithdrawalsValidation(t *testing.T) {
 	t.Parallel()
 
@@ -1405,29 +1451,7 @@ func TestForkchoiceUpdatedV2PayloadAttributesWithdrawalsValidation(t *testing.T)
 			SafeBlockHash:      common.Hash{0x2},
 			FinalizedBlockHash: common.Hash{0x3},
 		}
-		srv := NewEngineServer(
-			log.New(),
-			preCancunChainConfig(),
-			&stubExecutionModule{
-				getForkChoiceFunc: func(_ context.Context) (execmodule.ForkChoiceState, error) {
-					return execmodule.ForkChoiceState{
-						HeadHash:      forkchoiceState.HeadHash,
-						SafeHash:      forkchoiceState.SafeBlockHash,
-						FinalizedHash: forkchoiceState.FinalizedBlockHash,
-					}, nil
-				},
-			},
-			nil,
-			false,
-			false,
-			false,
-			true,
-			nil,
-			nil,
-			0,
-			0,
-		)
-
+		srv := newValidForkchoiceServer(t, preCancunChainConfig(), forkchoiceState.HeadHash)
 		resp, err := srv.forkchoiceUpdated(context.Background(), forkchoiceState, &engine_types.PayloadAttributes{
 			Timestamp:             hexutil.Uint64(1001),
 			PrevRandao:            common.Hash{0xaa},
@@ -1447,29 +1471,7 @@ func TestForkchoiceUpdatedV2PayloadAttributesWithdrawalsValidation(t *testing.T)
 			SafeBlockHash:      common.Hash{0x5},
 			FinalizedBlockHash: common.Hash{0x6},
 		}
-		srv := NewEngineServer(
-			log.New(),
-			preShanghaiChainConfig(),
-			&stubExecutionModule{
-				getForkChoiceFunc: func(_ context.Context) (execmodule.ForkChoiceState, error) {
-					return execmodule.ForkChoiceState{
-						HeadHash:      forkchoiceState.HeadHash,
-						SafeHash:      forkchoiceState.SafeBlockHash,
-						FinalizedHash: forkchoiceState.FinalizedBlockHash,
-					}, nil
-				},
-			},
-			nil,
-			false,
-			false,
-			false,
-			true,
-			nil,
-			nil,
-			0,
-			0,
-		)
-
+		srv := newValidForkchoiceServer(t, preShanghaiChainConfig(), forkchoiceState.HeadHash)
 		resp, err := srv.forkchoiceUpdated(context.Background(), forkchoiceState, &engine_types.PayloadAttributes{
 			Timestamp:             hexutil.Uint64(1001),
 			PrevRandao:            common.Hash{0xaa},
@@ -1548,7 +1550,7 @@ func TestForkchoiceUpdatedV3DefersAttributesValidationWhenSyncing(t *testing.T) 
 		SafeBlockHash:      common.Hash{0x2},
 		FinalizedBlockHash: common.Hash{0x3},
 	}
-	stub := &stubExecutionModule{}   // GetForkChoice/GetHeaderByHash stubs -> SYNCING
+	stub := &stubExecutionModule{}   // The requested head is unknown, so forkchoice returns SYNCING.
 	cfg := preAmsterdamChainConfig() // V3 is the correct FCU version pre-Amsterdam
 	srv := NewEngineServer(
 		log.New(),
@@ -1592,29 +1594,7 @@ func TestForkchoiceUpdatedV3RejectsMissingBeaconRootWhenValid(t *testing.T) {
 		SafeBlockHash:      common.Hash{0x2},
 		FinalizedBlockHash: common.Hash{0x3},
 	}
-	srv := NewEngineServer(
-		log.New(),
-		preAmsterdamChainConfig(), // V3 is the correct FCU version pre-Amsterdam
-		&stubExecutionModule{
-			getForkChoiceFunc: func(_ context.Context) (execmodule.ForkChoiceState, error) {
-				return execmodule.ForkChoiceState{
-					HeadHash:      forkchoiceState.HeadHash,
-					SafeHash:      forkchoiceState.SafeBlockHash,
-					FinalizedHash: forkchoiceState.FinalizedBlockHash,
-				}, nil
-			},
-		},
-		nil,
-		false,
-		false,
-		false,
-		true,
-		nil,
-		nil,
-		0,
-		0,
-	)
-
+	srv := newValidForkchoiceServer(t, preAmsterdamChainConfig(), forkchoiceState.HeadHash)
 	resp, err := srv.forkchoiceUpdated(context.Background(), forkchoiceState, &engine_types.PayloadAttributes{
 		Timestamp:             hexutil.Uint64(1001),
 		PrevRandao:            common.Hash{0xaa},
@@ -1822,10 +1802,6 @@ func TestNewPayloadRegistersSendersRecovery(t *testing.T) {
 }
 
 func TestNewPayloadRegistersSendersRecoveryForBALPayload(t *testing.T) {
-	parallel := dbg.Exec3Parallel
-	dbg.Exec3Parallel = true
-	t.Cleanup(func() { dbg.Exec3Parallel = parallel })
-
 	config := allForksChainConfig()
 	config.TerminalTotalDifficulty = nil
 	key, err := crypto.GenerateKey()
@@ -1898,7 +1874,7 @@ func TestDecodePayloadTransactionsReportsTheFirstInvalidTx(t *testing.T) {
 		{"Amsterdam state gas over block limit", []hexutil.Bytes{signed(30_000_001)}, true, protocol.ErrGasLimitReached.Error()},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam, false, nil)
+			_, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
@@ -1933,7 +1909,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 	srv := NewEngineServer(log.New(), config, &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	t.Run("every tx decoded in order", func(t *testing.T) {
-		_, transactions, _, status := srv.decodePayloadTransactions(payload(), 30_000_000, false, false, nil)
+		_, transactions, status := srv.decodePayloadTransactions(payload(), 30_000_000, false)
 		require.Nil(t, status)
 		require.Len(t, transactions, n)
 		for i, txn := range transactions {
@@ -1962,7 +1938,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			raw := payload()
 			test.mark(raw)
-			_, _, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false, false, nil)
+			_, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)

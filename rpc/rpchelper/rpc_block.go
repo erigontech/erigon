@@ -26,22 +26,25 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
-const UnknownBlockCode = -39001
-
-func unknownBlockErr(requested string, latestBlock uint64) *rpc.CustomError {
-	return &rpc.CustomError{
-		Code:    UnknownBlockCode,
-		Message: fmt.Sprintf("block %q not available (head block: %d)", requested, latestBlock),
-	}
+// unknownBlockError says that the safe or finalized tag cannot be resolved to a
+// block yet. Its code is -39001, and it unwraps to rpc.BlockNotFoundErr,
+// so a method that answers null for an unknown block also answers null for it.
+type unknownBlockError struct {
+	requested   string
+	latestBlock uint64
 }
 
+func (e *unknownBlockError) Error() string {
+	return fmt.Sprintf("block %q not available (head block: %d)", e.requested, e.latestBlock)
+}
+
+func (e *unknownBlockError) ErrorCode() int { return -39001 }
+
+func (e *unknownBlockError) Unwrap() error { return rpc.BlockNotFoundErr{BlockId: e.requested} }
+
 func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {
-	forkchoiceHeadHash := rawdb.ReadForkchoiceHead(tx)
-	if forkchoiceHeadHash != (common.Hash{}) {
-		forkchoiceHeadNum := rawdb.ReadHeaderNumber(tx, forkchoiceHeadHash)
-		if forkchoiceHeadNum != nil {
-			return *forkchoiceHeadNum, nil
-		}
+	if headNum, ok := forkchoiceHeadNumber(tx); ok {
+		return headNum, nil
 	}
 
 	blockNum, err := stages.GetStageProgress(tx, stages.Execution)
@@ -50,6 +53,18 @@ func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {
 	}
 
 	return blockNum, nil
+}
+
+func forkchoiceHeadNumber(tx kv.Getter) (uint64, bool) {
+	forkchoiceHeadHash := rawdb.ReadForkchoiceHead(tx)
+	if forkchoiceHeadHash == (common.Hash{}) {
+		return 0, false
+	}
+	forkchoiceHeadNum := rawdb.ReadHeaderNumber(tx, forkchoiceHeadHash)
+	if forkchoiceHeadNum == nil {
+		return 0, false
+	}
+	return *forkchoiceHeadNum, true
 }
 
 func GetFinalizedBlockNumber(tx kv.Tx) (uint64, error) {
@@ -62,7 +77,7 @@ func GetFinalizedBlockNumber(tx kv.Tx) (uint64, error) {
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)
-	return 0, unknownBlockErr("finalized", latest)
+	return 0, &unknownBlockError{requested: "finalized", latestBlock: latest}
 }
 
 func GetSafeBlockNumber(tx kv.Tx) (uint64, error) {
@@ -75,7 +90,7 @@ func GetSafeBlockNumber(tx kv.Tx) (uint64, error) {
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)
-	return 0, unknownBlockErr("safe", latest)
+	return 0, &unknownBlockError{requested: "safe", latestBlock: latest}
 }
 
 func GetLatestExecutedBlockNumber(tx kv.Tx) (uint64, error) {

@@ -22,12 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"time"
 
 	"github.com/holiman/uint256"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -71,10 +71,8 @@ type withdrawalBalanceDiff struct {
 }
 
 // Transaction implements trace_transaction
-func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, gasBailOut *bool, traceConfig *config.TraceConfig) (ParityTraces, error) {
-	if gasBailOut == nil {
-		gasBailOut = new(bool) // false by default
-	}
+func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -114,7 +112,7 @@ func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, ga
 	bn := hexutil.Uint64(blockNumber)
 	hash := header.Hash()
 	// Returns an array of trace arrays, one trace array for each transaction
-	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, txIndex, *gasBailOut, chainConfig, traceConfig)
+	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, txIndex, chainConfig, traceConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -134,8 +132,8 @@ func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, ga
 }
 
 // Get implements trace_get
-func (api *TraceAPIImpl) Get(ctx context.Context, txHash common.Hash, traceAddress []hexutil.Uint64, gasBailOut *bool, traceConfig *config.TraceConfig) (*ParityTrace, error) {
-	traces, err := api.Transaction(ctx, txHash, gasBailOut, traceConfig)
+func (api *TraceAPIImpl) Get(ctx context.Context, txHash common.Hash, traceAddress []hexutil.Uint64, traceConfig *config.TraceConfig) (*ParityTrace, error) {
+	traces, err := api.Transaction(ctx, txHash, traceConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -181,12 +179,10 @@ func newRewardTrace(blockHash common.Hash, blockNum uint64, author common.Addres
 }
 
 // Block implements trace_block
-func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, gasBailOut *bool, traceConfig *config.TraceConfig) (ParityTraces, error) {
+func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := rejectPendingNumber(blockNr); err != nil {
 		return nil, err
-	}
-	if gasBailOut == nil {
-		gasBailOut = new(bool) // false by default
 	}
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
@@ -222,8 +218,10 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, gas
 	if err != nil {
 		return nil, err
 	}
+	// Rewards are those of the canonical block: overridden header fields would break the uncle
+	// distances, the PoW/PoS choice and the trace_filter address index.
 	var rewards []protocolrules.Reward
-	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, *gasBailOut /* gasBailOut */, cfg, traceConfig,
+	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
 			var err error
 			rewards, err = api.engine().CalculateRewards(cfg, block.Header(), block.Uncles(), syscall)
@@ -303,7 +301,8 @@ func traceFilterBitmapsV3(tx kv.TemporalTx, req TraceFilterRequest, from, to uin
 // Filter implements trace_filter
 // NOTE: We do not store full traces - we just store index for each address
 // Pull blocks which have txs with matching address
-func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, gasBailOut *bool, traceConfig *config.TraceConfig, stream *jsonstream.Stream) error {
+func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, traceConfig *config.TraceConfig, stream *jsonstream.Stream) (err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if req.BlockHash != nil && (req.FromBlock != nil || req.ToBlock != nil) {
 		return &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
 	}
@@ -316,10 +315,6 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, gas
 		if err := rejectPendingNumber(*req.ToBlock); err != nil {
 			return err
 		}
-	}
-	if gasBailOut == nil {
-		//nolint
-		gasBailOut = new(bool) // false by default
 	}
 	dbtx, err1 := api.kv.BeginTemporalRo(ctx)
 	if err1 != nil {
@@ -364,8 +359,12 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, gas
 	if err := overrideBlockContext(traceConfig, &evmtypes.BlockContext{}); err != nil {
 		return err
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return err
+	}
 
-	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, *gasBailOut, traceConfig)
+	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, traceConfig, oeConfig)
 }
 
 // resolveFilterBound resolves an explicit trace_filter bound. A bound past the
@@ -405,9 +404,7 @@ func (api *TraceAPIImpl) resolveFilterBlockHash(ctx context.Context, tx kv.Tx, h
 }
 
 func unknownBlockAsResourceNotFound(err error) error {
-	var unresolvedTag *rpc.CustomError
-	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) ||
-		(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) {
 		return &rpc.ResourceNotFoundError{Message: err.Error()}
 	}
 	return err
@@ -423,7 +420,7 @@ func callBlockError(err error, block rpc.BlockNumberOrHash) error {
 	return unknownBlockAsResourceNotFound(err)
 }
 
-func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, gasBailOut bool, traceConfig *config.TraceConfig) error {
+func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, traceConfig *config.TraceConfig, oeConfig OeTracerConfig) error {
 	var fromTxNum, toTxNum uint64
 	var err error
 
@@ -514,10 +511,6 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	traceFilterTxn := func(blockNum, txNum uint64, txIndex int, txn types.Transaction, msg *types.Message) (*TraceCallResult, error) {
 		traceResult := &TraceCallResult{Trace: []*ParityTrace{}}
 		var ot OeTracer
-		oeConfig, err := parseOeTracerConfig(traceConfig)
-		if err != nil {
-			return nil, err
-		}
 		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
@@ -528,16 +521,14 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
-		ibs := state.New(state.NewHistoryReaderV3(dbtx, txNum))
-		defer ibs.Close()
-		transactions.VersionedCallState(ibs)
+		ts := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
+		defer ts.Close()
 
 		evmTxCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, evmTxCtx, ibs, chainConfig, vmConfig)
+		evm := vm.NewEVM(blockCtx, evmTxCtx, ts, chainConfig, vmConfig)
 
 		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		ibs.SetTxContext(blockNum, txIndex)
-		ibs.SetHooks(ot.Tracer().Hooks)
+		ts.SetHooks(ot.Tracer().Hooks)
 
 		if ot.Tracer() != nil && ot.Tracer().Hooks.OnTxStart != nil {
 			ot.Tracer().OnTxStart(evm.GetVMContext(), txn, msg.From())
@@ -547,7 +538,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if api.evmCallTimeout > 0 {
 			timer = time.AfterFunc(api.evmCallTimeout, evm.Cancel)
 		}
-		execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, gasBailOut, engine)
+		execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if timer != nil {
 			timer.Stop()
 		}
@@ -569,7 +560,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
-		if err := ethapi.FinalizeCallTx(ibs, evm.ChainRules()); err != nil {
+		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
 			return nil, err
 		}
 		return traceResult, nil
@@ -732,7 +723,6 @@ func (api *TraceAPIImpl) callBlock(
 	dbtx kv.TemporalTx,
 	block *types.Block,
 	traceTypes []string,
-	gasBailOut bool,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
 	// withSyscall, when non-nil, runs against the block's state before it is
@@ -767,27 +757,12 @@ func (api *TraceAPIImpl) callBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateCache := shards.NewStateCache(
-		32, 0, /* no limit */
-	) // this cache living only during current RPC call, but required to store state writes
-	cachedReader := state.NewCachedReader(stateReader, stateCache)
-	noop := state.NewNoopWriter()
-	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedBlockState(ibs)
-	// The block-start system calls come before tx 0, as block execution runs them.
-	ibs.SetTxContext(block.NumberU64(), -1)
-
-	logger := log.New("component", "trace_filtering")
-	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, ibs, nil, logger, nil)
+	stateCache, err := api.blockStartStateCache(dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
-		return nil, nil, err
-	}
+	cachedReader := state.NewCachedReader(stateReader, stateCache)
+	cachedWriter := state.NewCachedWriter(state.NewNoopWriter(), stateCache)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -810,8 +785,8 @@ func (api *TraceAPIImpl) callBlock(
 	// so workers never share mutable state and need no conflict detection.
 	// vmTrace is excluded because the parallel path does not initialise
 	// traceResult.VmTrace.
-	// When the parallel path is taken, ibs only has InitializeBlockExecution effects
-	// (no user-tx state); CalculateRewards is safe because rewards are header-derived.
+	// Parallel leaves ts at InitializeBlockExecution only; block-end system
+	// calls (AuRa rewards) rebuild post-tx state from history below.
 	hasStateDiff := false
 	hasVmTrace := false
 	for _, t := range traceTypes {
@@ -832,19 +807,36 @@ func (api *TraceAPIImpl) callBlock(
 	}
 
 	var traces []*TraceCallResult
-	var cmErr error
-	if isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 {
-		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, gasBailOut, traceConfig)
-	} else {
-		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
-			header, true /* requireCanonical */, gasBailOut /* gasBailout */, true /* advanceTxNum */, false /* noBaseFee */, traceConfig, nil /* overrides */)
+	cmErr := errNoReplayReadTx
+	usedParallel := false
+	// Parallel workers read canonical history. BlockOverrides only reshape the
+	// EVM context, so a reward syscall that depends on overridden tx writes
+	// (for example TIMESTAMP) would see the wrong storage. Stay sequential when
+	// a reward callback and block overrides are both present.
+	hasBlockOverrides := traceConfig != nil && traceConfig.BlockOverrides != nil
+	canParallel := isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks
+	// When BlockOverrides reshape tx execution, keep the history reader pinned
+	// at baseTxNum. Advancing it would let a cache miss pull canonical writes
+	// that the overridden replay never made; ts already carries the simulated
+	// post-state for the reward syscall.
+	freezeHistoryForOverrides := withSyscall != nil && hasBlockOverrides
+	if canParallel && !freezeHistoryForOverrides {
+		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
+		usedParallel = cmErr == nil
+	}
+	bs := state.NewBlockState(nil)
+	if errors.Is(cmErr, errNoReplayReadTx) {
+		advanceTxNum := !freezeHistoryForOverrides
+		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, bs, txs, msgs, callParams,
+			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */, math.MaxUint64/2 /* gasBudget */)
 	}
 
 	if cmErr != nil {
 		return nil, nil, cmErr
 	}
 	// Withdrawals and the block-end system calls see every tx.
-	ibs.SetTxContext(block.NumberU64(), len(txs))
+	endState := state.AcquireExec(cachedReader, bs, block.NumberU64(), len(txs))
+	defer state.ReleasePooled(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.
 	wdiffs := make([]withdrawalBalanceDiff, 0, len(block.Withdrawals()))
@@ -854,11 +846,11 @@ func (api *TraceAPIImpl) callBlock(
 		if hasStateDiff {
 			addr := accounts.InternAddress(w.Address)
 			var err error
-			prev, err = ibs.GetBalance(addr)
+			prev, err = endState.GetBalance(addr)
 			if err != nil {
 				return nil, nil, err
 			}
-			existed, err = ibs.Exist(addr)
+			existed, err = endState.Exist(addr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -873,32 +865,54 @@ func (api *TraceAPIImpl) callBlock(
 		})
 	}
 
+	blockCtx.GetHash = protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
+		return api._blockReader.Header(ctx, dbtx, hash, number)
+	})
+	// Parallel path: reward/finalize may need post-tx history. Allocate that
+	// IBS only on the first syscall. Ethash and post-Merge CalculateRewards
+	// often never call syscall, so eager allocation would be wasted on every
+	// mainnet trace_block (issue #26963).
+	syscallIbs := endState
+	var parallelRewardIbs *state.TransactionState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibs, header, engine, false /* constCall */, vm.Config{})
-		return ret, err
+		ibsForCall := syscallIbs
+		if usedParallel {
+			if parallelRewardIbs == nil {
+				// History at baseTxNum+len(txs) is the block-end txNum: after all
+				// user txs, before the reward call's own writes.
+				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs)))).WithTxContext(block.NumberU64(), len(txs))
+			}
+			ibsForCall = parallelRewardIbs
+		}
+		return protocol.SysCallContractWithBlockContext(contract, data, cfg, ibsForCall, blockCtx, false /* constCall */, vm.Config{})
 	}
 
 	if withSyscall != nil {
-		if err := withSyscall(syscall); err != nil {
+		// Register cleanup before the callback: AuRa's reward helper can panic
+		// after the first syscall (for example while decoding return data). A
+		// defer placed after withSyscall would never run in that case.
+		defer func() {
+			if parallelRewardIbs != nil {
+				parallelRewardIbs.Close()
+			}
+		}()
+		err := withSyscall(syscall)
+		if err != nil {
+			return nil, nil, err
+		}
+		checkIbs := syscallIbs
+		if parallelRewardIbs != nil {
+			checkIbs = parallelRewardIbs
+		}
+		if err := checkIbs.StateReadError(); err != nil {
 			return nil, nil, err
 		}
 	}
 	return traces, wdiffs, nil
 }
 
-type blockTraceTxJob struct {
-	txIndex   int
-	txn       types.Transaction
-	msg       *types.Message
-	callParam TraceCallParam
-}
-
-// doCallBlockParallel traces all transactions in a block concurrently using a
-// worker pool of size min(GOMAXPROCS, len(txns)).  Each worker opens its own
-// read-only temporal transaction so that the underlying MDBX transaction is
-// never accessed from more than one goroutine.  Because the temporal DB stores
-// the exact pre-state for every txNum, each transaction can be replayed
-// independently without conflict detection or state forwarding.
+// doCallBlockParallel traces all transactions in a block concurrently, each on the
+// history state before it.
 //
 // Preconditions (checked by the caller):
 //   - stateReader is a HistoricalStateReader (historical block, not latest)
@@ -911,7 +925,6 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 	msgs []*types.Message,
 	callParams []TraceCallParam,
 	header *types.Header,
-	gasBailout bool,
 	traceConfig *config.TraceConfig,
 ) ([]*TraceCallResult, error) {
 	chainConfig, err := api.chainConfig(ctx, dbtx)
@@ -930,116 +943,69 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 
 	results := make([]*TraceCallResult, len(txns))
 
-	// Cap at 32 to bound memory from concurrent IntraBlockState instances and
-	// MDBX read transactions even on high-core-count machines.
-	const maxParallelWorkers = 32
-	numWorkers := min(runtime.GOMAXPROCS(0), len(txns), maxParallelWorkers)
+	replay, err := replayTxnsParallel(ctx, api.kv, dbtx, header.Number.Uint64(), baseTxNum, len(txns), replayWorkerCount(runtime.GOMAXPROCS(0), len(txns)), len(txns), func(_ context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
+		// blockCtx captures workerTx in its GetHash closure, so it cannot
+		// be shared across workers (each needs its own copy).
+		blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, workerTx, api._blockReader, chainConfig)
+		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
+			return nil, err
+		}
+		chainRules := blockCtx.Rules(chainConfig)
+		oeConfig, err := parseOeTracerConfig(traceConfig)
+		if err != nil {
+			return nil, err
+		}
 
-	// Pre-fill a buffered channel so the main goroutine never blocks.
-	jobs := make(chan blockTraceTxJob, len(txns))
-	for txIndex, msg := range msgs {
-		jobs <- blockTraceTxJob{txIndex: txIndex, txn: txns[txIndex], msg: msg, callParam: callParams[txIndex]}
-	}
-	close(jobs)
+		return func(txIndex int) error {
+			msg := msgs[txIndex]
+			workerTs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
+			defer workerTs.Close()
 
-	g, ctx := errgroup.WithContext(ctx)
+			traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: callParams[txIndex].txHash}
 
-	for range numWorkers {
-		g.Go(func() error {
-			workerTx, err := api.kv.BeginTemporalRo(ctx)
-			if err != nil {
+			var ot OeTracer
+			ot.config = oeConfig
+			ot.compat = api.compatibility
+			ot.r = traceResult
+			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
+			ot.traceAddr = []int{}
+
+			tracer := ot.Tracer()
+			vmConfig := vm.Config{Tracer: tracer.Hooks}
+
+			workerTs.SetHooks(tracer.Hooks)
+
+			txCtx := protocol.NewEVMTxContext(msg)
+			evm := vm.NewEVM(blockCtx, txCtx, workerTs, chainConfig, vmConfig)
+			gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
+
+			if tracer.Hooks.OnTxStart != nil {
+				tracer.Hooks.OnTxStart(evm.GetVMContext(), txns[txIndex], msg.From())
+			}
+
+			execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+			if execErr != nil {
+				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, execErr)
+				return fmt.Errorf("txIndex %d: %w", txIndex, execErr)
+			}
+
+			if tracer.Hooks.HasTxEndHook() {
+				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+			}
+
+			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {
 				return err
 			}
-			defer workerTx.Rollback()
 
-			// Workers pin their own history view. Check the first replay position
-			// here; all jobs in this block read at or after it.
-			startTxNum, err := state.StateHistoryStartTxNum(workerTx)
-			if err != nil {
-				return err
-			}
-			if baseTxNum < startTxNum {
-				return fmt.Errorf("%w: requested block %d, history is available from txNum %d", state.ErrPruned, header.Number.Uint64(), startTxNum)
-			}
-
-			// Per-worker constants: same for every job this worker processes.
-			// blockCtx captures workerTx in its GetHash closure, so it cannot
-			// be shared across workers (each needs its own copy).
-			blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, workerTx, api._blockReader, chainConfig)
-			if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
-				return err
-			}
-			chainRules := blockCtx.Rules(chainConfig)
-			oeConfig, err := parseOeTracerConfig(traceConfig)
-			if err != nil {
-				return err
-			}
-
-			// traceTxnJob traces one job's transaction, closing its state on every
-			// exit path. A non-nil error aborts this worker and cancels the rest.
-			traceTxnJob := func(job blockTraceTxJob) error {
-				// Copy is needed since each worker has its own independent state.
-				// workerReader reads state up to but not including the current transaction.
-				workerReader := state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(job.txIndex))
-				workerIbs := state.New(workerReader)
-				defer workerIbs.Close()
-				transactions.VersionedCallState(workerIbs)
-
-				traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: job.callParam.txHash}
-
-				var ot OeTracer
-				ot.config = oeConfig
-				ot.compat = api.compatibility
-				ot.r = traceResult
-				// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
-				ot.traceAddr = []int{}
-
-				tracer := ot.Tracer()
-				vmConfig := vm.Config{Tracer: tracer.Hooks}
-
-				workerIbs.SetTxContext(blockCtx.BlockNumber, job.txIndex)
-				workerIbs.SetHooks(tracer.Hooks)
-
-				txCtx := protocol.NewEVMTxContext(job.msg)
-				evm := vm.NewEVM(blockCtx, txCtx, workerIbs, chainConfig, vmConfig)
-				gp := new(protocol.GasPool).AddGas(job.msg.Gas()).AddBlobGas(job.msg.BlobGas())
-
-				if tracer.Hooks.OnTxStart != nil {
-					tracer.Hooks.OnTxStart(evm.GetVMContext(), job.txn, job.msg.From())
-				}
-
-				execResult, execErr := protocol.ApplyMessage(evm, job.msg, gp, true /* refunds */, gasBailout, engine)
-				if execErr != nil {
-					tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, execErr)
-					return fmt.Errorf("txIndex %d: %w", job.txIndex, execErr)
-				}
-
-				if tracer.Hooks.HasTxEndHook() {
-					tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
-				}
-
-				if err := ethapi.FinalizeCallTx(workerIbs, chainRules); err != nil {
-					return err
-				}
-
-				traceResult.Output = bytes.Clone(execResult.ReturnData)
-				results[job.txIndex] = traceResult
-				return nil
-			}
-
-			for job := range jobs {
-				if err := common.Stopped(ctx.Done()); err != nil {
-					return err
-				}
-				if err := traceTxnJob(job); err != nil {
-					return err
-				}
-			}
+			traceResult.Output = bytes.Clone(execResult.ReturnData)
+			results[txIndex] = traceResult
 			return nil
-		})
+		}, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if err := g.Wait(); err != nil {
+	if err := replay.Wait(); err != nil {
 		return nil, err
 	}
 	return results, nil
@@ -1051,7 +1017,6 @@ func (api *TraceAPIImpl) callTransaction(
 	header *types.Header,
 	traceTypes []string,
 	txIndex int,
-	gasBailOut bool,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
 ) (*TraceCallResult, error) {
@@ -1083,23 +1048,8 @@ func (api *TraceAPIImpl) callTransaction(
 	if err != nil {
 		return nil, err
 	}
-	stateCache := shards.NewStateCache(
-		32, 0, /* no limit */
-	) // this cache living only during current RPC call, but required to store state writes
-	cachedReader := state.NewCachedReader(stateReader, stateCache)
-	noop := state.NewNoopWriter()
-	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
-
-	logger := log.New("component", "trace_filtering")
-	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ibs, nil, logger, nil)
+	stateCache, err := api.blockStartStateCache(dbtx, header, cfg, rules, stateReader)
 	if err != nil {
-		return nil, err
-	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
 		return nil, err
 	}
 
@@ -1109,8 +1059,28 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txn, callParam,
-		header, true /* requireCanonical */, gasBailOut /* gasBailout */, txIndex, traceConfig)
+	return api.doCall(ctx, dbtx, stateReader, stateCache, state.NewCachedWriter(state.NewNoopWriter(), stateCache), txn, callParam,
+		header, true /* requireCanonical */, txIndex, traceConfig)
+}
+
+// blockStartStateCache runs the block-start system calls of header on reader, before tx 0 as block execution
+// runs them, and returns the cache that holds their writes. The cache lives for one RPC call.
+func (api *BaseAPI) blockStartStateCache(dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
+	stateCache := shards.NewStateCache(32, 0 /* no limit */)
+	engine, ok := api.engine().(protocolrules.Engine)
+	if !ok {
+		return nil, errors.New("engine is not rules.Engine")
+	}
+	logger := log.New("component", "trace_filtering")
+	startState := state.AcquireExec(state.NewCachedReader(reader, stateCache), nil, header.Number.Uint64(), -1)
+	defer state.ReleasePooled(startState)
+	if err := protocol.InitializeBlockExecution(engine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
+		return nil, err
+	}
+	if err := ethapi.FinalizeCallTxTo(startState, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache)); err != nil {
+		return nil, err
+	}
+	return stateCache, nil
 }
 
 // TraceFilterRequest represents the arguments for trace_filter. As in

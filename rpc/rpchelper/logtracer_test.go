@@ -90,3 +90,16 @@ func TestLogTracerLogIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestLogTracerIgnoresLogOutsideFrame(t *testing.T) {
+	t.Parallel()
+
+	tracer := NewLogTracer(false, 1, common.Hash{}, common.Hash{}, 0)
+	tracer.onLog(&types.Log{})
+
+	tracer.Reset(common.Hash{}, 0)
+	logTracerFrame{logs: 1}.run(tracer, 0)
+	logs := tracer.Logs()
+	require.Len(t, logs, 1)
+	require.Equal(t, hexutil.Uint(0), logs[0].Index)
+}

@@ -41,7 +41,7 @@ func TestVersionedRead_RecordOnce_DirtyReResolveDoesNotOverwrite(t *testing.T) {
 	defer w.Close()
 	w.txIndex = 0
 	require.NoError(t, w.SetState(addr, key, v1))
-	mvhm.FlushVersionedWrites(w.VersionedWrites(), true)
+	mvhm.FlushWrites(w.Writes(), true)
 
 	// Reader (tx2) first read: sees the committed v1 and records the dependency.
 	r := NewWithVersionMap(reader, mvhm)
@@ -66,7 +66,7 @@ func TestVersionedRead_RecordOnce_DirtyReResolveDoesNotOverwrite(t *testing.T) {
 		"repeat read must return the first-recorded value (record-once), not re-resolve to v2")
 
 	// Final dep check: reader consumed v1, committed value is now v2 -> invalid.
-	valid := mvhm.ValidateReadSet(2, r.VersionedReads(),
+	valid := mvhm.ValidateReadSet(2, r.Reads(),
 		func(rv, wv Version) VersionValidity {
 			if rv != wv {
 				return VersionInvalid
@@ -85,11 +85,11 @@ func TestVersionedRead_RecordOnce_LoadKeepsRecordedAbsence(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
 
-	empty, err := ibs.Empty(addr)
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty)
 
@@ -99,6 +99,6 @@ func TestVersionedRead_RecordOnce_LoadKeepsRecordedAbsence(t *testing.T) {
 	vm.WriteBalance(addr, Version{TxIndex: 0}, created.Balance, true)
 	reader.accounts[addr] = created
 
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
-	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 1), "the load must keep the recorded absence, which tx 0's creation invalidates")
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.Equal(t, VersionInvalid, validateReads(vm, ts, 1), "the load must keep the recorded absence, which tx 0's creation invalidates")
 }

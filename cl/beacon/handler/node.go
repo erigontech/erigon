@@ -20,10 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -35,29 +38,31 @@ import (
 "direction": "inbound"
 */
 type peer struct {
-	PeerID             string `json:"peer_id"`
-	State              string `json:"state"`
-	Enr                string `json:"enr"`
-	LastSeenP2PAddress string `json:"last_seen_p2p_address"`
-	Direction          string `json:"direction"`
-	AgentVersion       string `json:"agent_version"`
+	PeerID             string  `json:"peer_id"`
+	State              string  `json:"state"`
+	Enr                *string `json:"enr"`
+	LastSeenP2PAddress string  `json:"last_seen_p2p_address"`
+	Direction          string  `json:"direction"`
+	AgentVersion       string  `json:"agent_version"`
 }
 
 func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) {
-	syncingStatus, err := beaconhttp.Uint64FromQueryParams(r, "syncing_status")
+	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	syncingCode := http.StatusPartialContent
-	if syncingStatus != nil {
-		if *syncingStatus < 100 || *syncingStatus > 599 {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %d", *syncingStatus)).WriteTo(w)
+	if query.Has("syncing_status") {
+		status := query.Get("syncing_status")
+		code, err := strconv.ParseUint(status, 10, 64)
+		if err != nil || code < 100 || code > 599 {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %q", status)).WriteTo(w)
 			return
 		}
-		syncingCode = int(*syncingStatus)
+		syncingCode = int(code)
 	}
-	if a.headLagsBehind() {
+	if a.headLagsBehind() || a.forkchoiceStore.IsHeadOptimistic() || a.elOffline() {
 		w.WriteHeader(syncingCode)
 		return
 	}
@@ -86,41 +91,69 @@ func (a *ApiHandler) GetEthV1NodePeerCount(w http.ResponseWriter, r *http.Reques
 	}), nil
 }
 
+var (
+	peerStates     = []string{"disconnected", "connecting", "connected", "disconnecting"}
+	peerDirections = []string{"inbound", "outbound"}
+)
+
+// peerFilter reads a list query parameter, repeated or comma-separated. Empty values are skipped, each value
+// is kept once, and an empty filter matches every value.
+func peerFilter(r *http.Request, name string, allowed []string) ([]string, error) {
+	values, err := beaconhttp.StringListFromQueryParams(r, name)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	values = slices.DeleteFunc(values, func(value string) bool { return value == "" })
+	for _, value := range values {
+		if !slices.Contains(allowed, value) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid %s: %q", name, value))
+		}
+	}
+	slices.Sort(values)
+	return slices.Compact(values), nil
+}
+
+func matchesPeerFilter(filter []string, value string) bool {
+	return len(filter) == 0 || slices.Contains(filter, value)
+}
+
+func newPeer(p *sentinelproto.Peer) peer {
+	var enr *string
+	if p.Enr != "" {
+		enr = &p.Enr
+	}
+	return peer{
+		PeerID:             p.Pid,
+		State:              p.State,
+		Enr:                enr,
+		LastSeenP2PAddress: p.Address,
+		Direction:          p.Direction,
+		AgentVersion:       p.AgentVersion,
+	}
+}
+
 func (a *ApiHandler) GetEthV1NodePeersInfos(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	state := r.URL.Query().Get("state")
-	direction := r.URL.Query().Get("direction")
-
-	var directionIn, stateIn *string
-	if state != "" {
-		stateIn = &state
+	states, err := peerFilter(r, "state", peerStates)
+	if err != nil {
+		return nil, err
 	}
-	if direction != "" {
-		directionIn = &direction
+	directions, err := peerFilter(r, "direction", peerDirections)
+	if err != nil {
+		return nil, err
 	}
 
-	ret, err := a.sentinel.PeersInfo(r.Context(), &sentinelproto.PeersInfoRequest{
-		Direction: directionIn,
-		State:     stateIn,
-	})
+	ret, err := a.sentinel.PeersInfo(r.Context(), &sentinelproto.PeersInfoRequest{})
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 	peers := make([]peer, 0, len(ret.Peers))
-	for i := range ret.Peers {
-		if ret.Peers[i].Enr == "" {
-			continue
+	for _, p := range ret.Peers {
+		if matchesPeerFilter(states, p.State) && matchesPeerFilter(directions, p.Direction) {
+			peers = append(peers, newPeer(p))
 		}
-		peers = append(peers, peer{
-			PeerID:             ret.Peers[i].Pid,
-			State:              ret.Peers[i].State,
-			Enr:                ret.Peers[i].Enr,
-			LastSeenP2PAddress: ret.Peers[i].Address,
-			Direction:          ret.Peers[i].Direction,
-			AgentVersion:       ret.Peers[i].AgentVersion,
-		})
 	}
 
-	return newBeaconResponse(peers), nil
+	return newBeaconResponse(peers).With("meta", map[string]int{"count": len(peers)}), nil
 }
 
 func (a *ApiHandler) GetEthV1NodePeerInfos(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -132,20 +165,9 @@ func (a *ApiHandler) GetEthV1NodePeerInfos(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	// find the peer with matching enr
 	for _, p := range ret.Peers {
 		if p.Pid == pid {
-			if p.Enr == "" {
-				continue
-			}
-			return newBeaconResponse(peer{
-				PeerID:             p.Pid,
-				State:              p.State,
-				Enr:                p.Enr,
-				LastSeenP2PAddress: p.Address,
-				Direction:          p.Direction,
-				AgentVersion:       p.AgentVersion,
-			}), nil
+			return newBeaconResponse(newPeer(p)), nil
 		}
 	}
 
@@ -188,8 +210,13 @@ func (a *ApiHandler) GetEthV1NodeSyncing(w http.ResponseWriter, r *http.Request)
 			"head_slot":     strconv.FormatUint(headSlot, 10),
 			"sync_distance": strconv.FormatUint(syncDistance, 10),
 			"is_syncing":    a.headLagsBehind(),
-			"is_optimistic": false, // needs to change
-			"el_offline":    false,
+			"is_optimistic": a.forkchoiceStore.IsHeadOptimistic(),
+			"el_offline":    a.elOffline(),
 		},
 	), nil
+}
+
+func (a *ApiHandler) elOffline() bool {
+	reporter, ok := a.engine.(execution_client.OfflineReporter)
+	return ok && reporter.IsOffline()
 }

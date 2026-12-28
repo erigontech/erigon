@@ -22,7 +22,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -71,10 +70,12 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	accSource AccountSource
+	Source     ReadSource
+	Version    Version
+	internal   bool // conflict-detection only; excluded from the block access list
+	fromRecord bool // a field read the account record served, as the field had no cell
+	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
+	accSource  AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -124,25 +125,57 @@ type ReadSet struct {
 	// slotMapPeak is the most slots each kept storage map has held: a cleared
 	// map keeps the buckets it grew.
 	slotMapPeak map[accounts.Address]int
+	// flatPeak is the same for the maps flatLens lists, in its order. A pointer
+	// keeps the set small for the executor, which never reuses it.
+	flatPeak *[9]int
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
-	// travels with the read-set rather than as a separate IntraBlockState cache.
+	// travels with the read-set rather than as a separate TransactionState cache.
 	access AccessSet
+}
+
+func (s *ReadSet) flatLens() [9]int {
+	return [9]int{
+		len(s.address), len(s.balance), len(s.nonce), len(s.incarnation), len(s.selfDestruct),
+		len(s.createContract), len(s.code), len(s.codeHash), len(s.codeSize),
+	}
 }
 
 func (s *ReadSet) entries() int {
 	n := len(s.address) + len(s.balance) + len(s.nonce) + len(s.incarnation) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
-	// Slots, not addresses: one contract's slot map is what a reused set keeps,
-	// and a map never shrinks back.
 	for _, inner := range s.storage {
 		n += len(inner)
 	}
 	return n
 }
 
+// pinned reports the entries the maps of this set have room for, not the
+// entries they hold: a cleared map keeps its buckets.
+func (s *ReadSet) pinned() int {
+	n := 0
+	for i, l := range s.flatLens() {
+		if s.flatPeak != nil {
+			l = max(l, s.flatPeak[i])
+		}
+		n += l
+	}
+	// Slots, not addresses: one contract's slot map is what a reused set keeps,
+	// and a map never shrinks back.
+	for addr, inner := range s.storage {
+		n += max(s.slotMapPeak[addr], len(inner))
+	}
+	return n
+}
+
 func (s *ReadSet) clearForReuse() {
+	if s.flatPeak == nil {
+		s.flatPeak = new([9]int)
+	}
+	for i, l := range s.flatLens() {
+		s.flatPeak[i] = max(s.flatPeak[i], l)
+	}
 	clear(s.address)
 	clear(s.balance)
 	clear(s.nonce)
@@ -296,7 +329,7 @@ func (s *ReadSet) GetStorage(addr accounts.Address, key accounts.StorageKey) (Ve
 }
 
 // getHeader probes the read set for path and returns the type-agnostic
-// header only.  This is the single read-set probe versionedReadCore uses —
+// header only.  This is the single read-set probe readCore uses —
 // uniform return type, so the runtime path switch works without the value
 // type leaking into the probe.
 func (s *ReadSet) getHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey) (ReadHeader, bool) {
@@ -370,14 +403,12 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	if _, ok := s.storage[addr]; ok {
-		return true
-	}
-	return false
+	// A reused read set keeps empty slot maps; only a slot in one is a read.
+	return len(s.storage[addr]) > 0
 }
 
 // setHeader records a header-only read (zero value) at (addr, path, key).
-// Used on the dependency-conflict paths where versionedReadCore records the
+// Used on the dependency-conflict paths where readCore records the
 // read purely for ValidateVersion's version check — the value is never
 // consulted there (it was zero in the legacy VersionedRead path too).
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
@@ -468,8 +499,7 @@ func (s *ReadSet) hasAddr(addr accounts.Address) bool {
 	if _, ok := s.codeSize[addr]; ok {
 		return true
 	}
-	_, ok := s.storage[addr]
-	return ok
+	return len(s.storage[addr]) > 0
 }
 
 // Delete removes every path entry for addr.
@@ -693,17 +723,13 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 	}
 }
 
-// WriteHeader is the type-agnostic part of a versioned write: address,
-// path, optional storage key, tx-version and balance-change reason.
-// Shared across every per-path write via embedding in VersionedWrite[T].
+// WriteHeader holds the metadata shared by all types of versioned write.
 type WriteHeader struct {
-	Address     accounts.Address
-	Key         accounts.StorageKey
-	Version     Version
-	Path        AccountPath
-	Reason      tracing.BalanceChangeReason
-	NonceReason tracing.NonceChangeReason
-	valStatus   valueStatus
+	Address   accounts.Address
+	Key       accounts.StorageKey
+	Version   Version
+	Path      AccountPath
+	valStatus valueStatus
 }
 
 func (h WriteHeader) String() string {
@@ -724,10 +750,11 @@ func (h WriteHeader) Deletes() bool { return h.valStatus == ValueDeleted }
 // step of an intra-tx oscillation.
 type VersionedWrite[T any] struct {
 	WriteHeader
-	Val   T
-	orig  T
-	cell  *WriteCell[T]
-	entry *AddressEntry
+	Val       T
+	orig      T
+	cell      *WriteCell[T]
+	entry     *AddressEntry
+	journaled uint64 // storage: journal.slotEpoch of the slot's latest journal entry
 }
 
 // prevFromRecord returns the slot's value before this write, empty if it had none, or nil when
@@ -997,7 +1024,7 @@ func (ws *WriteSet) newVWStorage() *VersionedWrite[uint256.Int] {
 	return getVWStorage()
 }
 
-// WriteSet is the cell-pipeline target shape for versionedWrites.
+// WriteSet is the cell-pipeline target shape for writes.
 // Symmetric with ReadSet — see that type for rationale.
 type WriteSet struct {
 	address        map[accounts.Address]*VersionedWrite[*accounts.Account]
@@ -1201,6 +1228,31 @@ func (ws *WriteSet) IsEmpty() bool {
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
 }
 
+func (ws *WriteSet) hasPath(path AccountPath) bool {
+	if ws == nil {
+		return false
+	}
+	switch path {
+	case BalancePath:
+		return len(ws.balance) > 0
+	case NoncePath:
+		return len(ws.nonce) > 0
+	case IncarnationPath:
+		return len(ws.incarnation) > 0
+	case CodeHashPath:
+		return len(ws.codeHash) > 0
+	case CodePath:
+		return len(ws.code) > 0
+	case SelfDestructPath:
+		return len(ws.selfDestruct) > 0
+	case CreateContractPath:
+		return len(ws.createContract) > 0
+	case StoragePath:
+		return len(ws.storage) > 0
+	}
+	return true
+}
+
 // Has reports whether a write exists at h's (Address, Path, Key).
 func (ws *WriteSet) Has(h WriteHeader) bool {
 	return ws.hasHeader(h)
@@ -1271,7 +1323,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 
 // Finalize produces the committable write-set for a tx from the raw recorded
 // writes: it applies the EIP-6780 net-zero storage wipe, then returns the
-// filtered Snapshot. It operates on the write-set alone — no IntraBlockState —
+// filtered Snapshot. It operates on the write-set alone — no TransactionState —
 // so the parallel finalize can be driven straight from the recorded IO.
 func (ws *WriteSet) Finalize() *WriteSet {
 	ws.zeroSameTxCreateDestructStorage()
@@ -1329,7 +1381,7 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			}
 		}
 		// CreateContract survives self-destruct: fee finalization and the BAL need
-		// the creation marker. ApplyVersionedWrites skips applying it under
+		// the creation marker. ApplyWrites skips applying it under
 		// self-destruct, so keeping it here does not resurrect the account.
 		if vw, ok := ws.createContract[addr]; ok {
 			out.SetCreateContract(addr, cloneVW(vw))
@@ -1940,24 +1992,6 @@ func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
 	}
 }
 
-func (ws *WriteSet) updateCode(addr accounts.Address, val accounts.Code) {
-	if vw, ok := ws.code[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeHash(addr accounts.Address, val accounts.CodeHash) {
-	if vw, ok := ws.codeHash[addr]; ok {
-		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateCodeSize(addr accounts.Address, val int) {
-	if vw, ok := ws.codeSize[addr]; ok {
-		vw.Val = val
-	}
-}
-
 func valueString(path AccountPath, value any) string {
 	if value == nil {
 		return "<nil>"
@@ -2014,71 +2048,13 @@ func (vr *versionedStateReader) ReadAccountData(address accounts.Address) (*acco
 		return &updated, nil
 	}
 
-	// Check version map for AddressPath — handles accounts created by
-	// prior transactions in the same block that aren't in the read set.
-	if vr.versionMap != nil {
-		// A prior tx may have self-destructed this account. Honor the destruct
-		// only if no subsequent write at a strictly higher TxIndex re-creates it,
-		// so a later tip to a pruned coinbase surfaces the re-created account.
-		if vr.versionMap.IsNetAbsent(address, vr.txIndex) {
-			// A self-destruct stamps its balance write ValueDeleted when it burns the
-			// account; a balance-preserving destruct (EIP-8246) leaves a non-deleting
-			// balance. Reconstruct the balance-only EOA only in the latter case — the
-			// delete/preserve decision rides the write, so no fork flag is needed. A
-			// net-absent account with a non-zero kept balance surfaces (an empty one is
-			// EIP-161-removed).
-			if _, res, ok := vr.versionMap.ReadBalance(address, vr.txIndex); ok && res.ValStatus() != ValueDeleted {
-				var synth accounts.Account
-				if updated := vr.applyVersionedUpdates(address, synth); !updated.Balance.IsZero() {
-					return &updated, nil
-				}
-			}
+	if vr.versionMap == nil {
+		if vr.stateReader == nil {
 			return nil, nil
 		}
-		if acc, ok := versionedUpdateAddress(vr.versionMap, address, vr.txIndex); ok && acc != nil {
-			updated := vr.applyVersionedUpdates(address, *acc)
-			return &updated, nil
-		}
+		return vr.stateReader.ReadAccountData(address)
 	}
-
-	// A BAL-marked AddressPath defers to the stored origin, so the fee calculation's per-tx reads
-	// stay in memory. An origin seeded at validation may hold in-block writes below its txIndex; it
-	// is seeded only after every lower tx is validated, so its readers read at or after that index.
-	if vr.versionMap != nil {
-		if base, ok := vr.versionMap.LoadOriginAccount(address); ok && base != nil {
-			updated := vr.applyVersionedUpdates(address, *base)
-			return &updated, nil
-		}
-	}
-
-	if vr.stateReader != nil {
-		account, err := vr.stateReader.ReadAccountData(address)
-		if err != nil {
-			return nil, err
-		}
-
-		if account != nil {
-			updated := vr.applyVersionedUpdates(address, *account)
-			return &updated, nil
-		}
-	}
-
-	// No stateReader account and no AddressPath entry. The BAL pre-population
-	// writes only field paths (not AddressPath), so an account created mid-block
-	// purely by tip credits has post-tx balances in the versionMap that
-	// ReadAccountData would otherwise miss. Synthesize an empty account and let
-	// applyVersionedUpdates apply the BAL-preloaded fields.
-	if vr.versionMap != nil {
-		var synth accounts.Account
-		updated := vr.applyVersionedUpdates(address, synth)
-		// Only return it if at least one field was applied; else this address has
-		// no versionMap entries and must stay absent.
-		if updated != synth {
-			return &updated, nil
-		}
-	}
-
-	return nil, nil
+	return vr.versionMap.ApplyView(vr.txIndex, vr.stateReader).ReadAccountData(address)
 }
 
 func (vr *versionedStateReader) ReadAccountByPlainAddr(address common.Address) (*accounts.Account, error) {
@@ -2094,17 +2070,6 @@ func (vr *versionedStateReader) HasAccount(address common.Address) (bool, error)
 // (Estimate) write exists at txIndex — a Dependency cell holds the same latest
 // in-block write a Done cell does, and finalize reconstruction must consume it
 // rather than fall back to the pre-block DB value — else zero value and ok=false.
-
-func versionedUpdateAddress(vm *VersionMap, addr accounts.Address, txIndex int) (*accounts.Account, bool) {
-	val, res, ok := vm.ReadAddress(addr, txIndex)
-	if ok && res.Status() != MVReadResultNone {
-		if res.accSource() == AccountFromBAL {
-			return nil, false
-		}
-		return val, true
-	}
-	return nil, false
-}
 
 func versionedUpdateBalance(vm *VersionMap, addr accounts.Address, txIndex int) (uint256.Int, bool) {
 	val, res, ok := vm.ReadBalance(addr, txIndex)
@@ -2160,14 +2125,6 @@ func versionedUpdateCodeHash(vm *VersionMap, addr accounts.Address, txIndex int)
 	return accounts.CodeHash{}, false
 }
 
-func versionedUpdateStorage(vm *VersionMap, addr accounts.Address, key accounts.StorageKey, txIndex int) (uint256.Int, bool) {
-	val, res, ok := liveStorageValue(vm, addr, key, txIndex)
-	if ok && res.Status() != MVReadResultNone {
-		return val, true
-	}
-	return uint256.Int{}, false
-}
-
 // applyVersionedUpdates overlays versionMap field cells onto account, so field-only updates from prior txs are not missed when only a subset of fields was read.
 func (vr versionedStateReader) applyVersionedUpdates(address accounts.Address, account accounts.Account) accounts.Account {
 	vr.versionMap.applySubFieldWrites(address, vr.txIndex, &account)
@@ -2203,25 +2160,8 @@ func (vr versionedStateReader) ReadAccountStorage(address accounts.Address, key 
 
 	// Check version map for storage written by prior transactions.
 	if vr.versionMap != nil {
-		if state, _, destroyedAt, _ := vr.versionMap.AccountLifecycleAt(address, vr.txIndex); state != LifecycleLive {
-			// Self-destructed in-block: a slot cell at or below the destruct is
-			// wiped to zero; only a write above it survives.
-			if val, res, ok := vr.versionMap.ReadStorage(address, key, vr.txIndex); ok &&
-				res.resolved() && res.DepIdx() > destroyedAt {
-				return val, true, nil
-			}
-			return uint256.Int{}, false, nil
-		}
-		// A creation clears the slots of the prior incarnation without writing them, and a
-		// seeded origin can hold their old values.
-		if created, res, ok := vr.versionMap.ReadCreateContract(address, vr.txIndex); ok && created && res.resolved() {
-			if val, slot, ok := liveStorageValue(vr.versionMap, address, key, vr.txIndex); ok && slot.Status() != MVReadResultNone && slot.DepIdx() >= res.DepIdx() {
-				return val, true, nil
-			}
-			return uint256.Int{}, false, nil
-		}
-		if val, ok := versionedUpdateStorage(vr.versionMap, address, key, vr.txIndex); ok {
-			return val, true, nil
+		if val, res, ok, wipe := liveStorageValue(vr.versionMap, address, key, vr.txIndex); ok && res.Status() != MVReadResultNone {
+			return val, wipe == wipeNone, nil
 		}
 	}
 
@@ -2235,6 +2175,8 @@ func (vr versionedStateReader) ReadAccountStorage(address accounts.Address, key 
 func (vr versionedStateReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
 	if r, ok := vr.reads.GetCode(address); ok && r.Val.Bytes != nil {
 		return r.Val.Bytes, nil
+	} else if ok && codeBytesDropped(r.Val) && vr.stateReader != nil {
+		return vr.stateReader.ReadAccountCode(address)
 	}
 
 	// Check version map for CodePath entries written by prior transactions
@@ -2262,6 +2204,8 @@ func (vr versionedStateReader) ReadAccountCode(address accounts.Address) ([]byte
 func (vr versionedStateReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
 	if r, ok := vr.reads.GetCode(address); ok && r.Val.Bytes != nil {
 		return len(r.Val.Bytes), nil
+	} else if ok && codeBytesDropped(r.Val) && vr.stateReader != nil {
+		return vr.stateReader.ReadAccountCodeSize(address)
 	}
 
 	if vr.versionMap != nil {
@@ -2434,24 +2378,6 @@ func (ws *WriteSet) TouchUpdates(updates *commitment.Updates) {
 			updates.TouchPlainKeyDirect(string(composite), &u)
 		}
 	}
-}
-
-// sortWriteHeaders sorts headers by (Address, Path, Key) for deterministic
-// processing order; WriteSet map iteration is non-deterministic in Go.
-// The sort relies on the AccountPath enum ordering defined in versionmap.go.
-func sortWriteHeaders(headers []WriteHeader) {
-	slices.SortFunc(headers, func(a, b WriteHeader) int {
-		if c := a.Address.Cmp(b.Address); c != 0 {
-			return c
-		}
-		if a.Path != b.Path {
-			if a.Path < b.Path {
-				return -1
-			}
-			return 1
-		}
-		return a.Key.Cmp(b.Key)
-	})
 }
 
 // hasHeader reports whether a write exists at h's (Address, Path, Key).
@@ -2770,8 +2696,12 @@ func (io *VersionedIO) AsBlockAccessList() types.BlockAccessList {
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
 // so a block's list can be built while its txs are published.
 type BlockAccessListBuilder struct {
-	ac   map[accounts.Address]*accountState
-	next int
+	ac    map[accounts.Address]*accountState
+	next  int
+	slots int
+
+	reserved      map[accounts.Address][]slotRange
+	reservedItems uint64
 }
 
 func NewBlockAccessListBuilder() *BlockAccessListBuilder {
@@ -2780,6 +2710,106 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 
 // Next is the tx index Add expects; indexes start at -1, the pre-block system calls.
 func (b *BlockAccessListBuilder) Next() int { return b.next }
+
+// ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
+func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
+
+type slotRange struct {
+	first uint256.Int
+	count uint64
+}
+
+// Reserve sets aside an address and count consecutive slots starting at first.
+// A zero count reserves just the address. Only actual accesses appear in the built list.
+func (b *BlockAccessListBuilder) Reserve(addr accounts.Address, first uint256.Int, count uint64) {
+	if b.reserved == nil {
+		b.reserved = make(map[accounts.Address][]slotRange)
+	}
+	ranges, exists := b.reserved[addr]
+	if !exists {
+		b.reserved[addr] = nil
+		b.reservedItems++
+	}
+	if count == 0 {
+		return
+	}
+
+	// Keep ranges disjoint. Slot arithmetic wraps at 256 bits, as in the EVM.
+	keep := ranges[:0]
+	for _, r := range ranges {
+		var offset uint256.Int
+		switch {
+		case offset.Sub(&first, &r.first).LtUint64(r.count):
+			count = max(r.count, offset.Uint64()+count)
+			first = r.first
+		case offset.Sub(&r.first, &first).LtUint64(count):
+			count = max(count, offset.Uint64()+r.count)
+		default:
+			keep = append(keep, r)
+			continue
+		}
+		b.reservedItems -= r.count
+	}
+	b.reserved[addr] = append(keep, slotRange{first, count})
+	b.reservedItems += count
+}
+
+// ReservedItems counts the distinct addresses and slots reserved for finalization.
+func (b *BlockAccessListBuilder) ReservedItems() uint64 { return b.reservedItems }
+
+// CanAdd reports whether the next transaction and finalization fit without changing the list.
+func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems uint64) bool {
+	// Each path can add one item, plus the address for each group of storage keys.
+	items := b.ItemCount()
+	upper := rs.Len() + len(rs.storage) + len(rs.access)
+	if writes != nil {
+		upper += writes.Count() + len(writes.storage)
+	}
+	if items+uint64(upper)+b.reservedItems <= maxItems {
+		return true
+	}
+
+	// Near the limit, use Add's inclusion rules to deduplicate just this candidate.
+	candidate := NewBlockAccessListBuilder()
+	candidate.Add(candidate.Next(), rs, writes)
+	for addr, incoming := range candidate.ac {
+		accepted := b.ac[addr]
+		if accepted == nil {
+			items += uint64(1 + incoming.slotCount())
+		} else {
+			for key := range incoming.slots {
+				if !accepted.hasSlot(key) {
+					items++
+				}
+			}
+		}
+		if items > maxItems {
+			return false
+		}
+	}
+	items += b.reservedItems
+	if items <= maxItems {
+		return true
+	}
+
+	// Count shared entries once. Checking the slots already touched against
+	// the reserved ranges avoids enumerating every slot in a long queue.
+	for addr, ranges := range b.reserved {
+		accepted, incoming := b.ac[addr], candidate.ac[addr]
+		if accepted == nil && incoming == nil {
+			continue
+		}
+		items--
+		if len(ranges) != 0 {
+			items -= accepted.reservedSlots(ranges, nil)
+			items -= incoming.reservedSlots(ranges, accepted)
+		}
+		if items <= maxItems {
+			return true
+		}
+	}
+	return false
+}
 
 // AddRemaining adds every index of io from Next on.
 func (b *BlockAccessListBuilder) AddRemaining(io *VersionedIO) {
@@ -2806,12 +2836,18 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 		if addr.IsNil() {
 			continue
 		}
+		account := ac[addr]
+		before := account.slotCount()
 		for key, tr := range inner {
 			if tr.internal {
 				continue
 			}
-			ensureAccountState(ac, addr).updateReadStorage(key, tr.Val)
+			if account == nil {
+				account = ensureAccountState(ac, addr)
+			}
+			account.updateReadStorage(key, tr.Val)
 		}
+		b.slots += account.slotCount() - before
 	}
 	for addr, tr := range rs.address {
 		if addr.IsNil() || tr.internal {
@@ -2900,16 +2936,24 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			if addr.IsNil() {
 				continue
 			}
-			ensureAccountState(ac, addr).applyWriteCode(w.Val, w.Version.blockAccessIndex())
+			account := ensureAccountState(ac, addr)
+			// An account absent or destroyed at the tx start had no code before the block: an account
+			// that had code before the block is never removed within it (EIP-161, EIP-6780).
+			if tr, ok := rs.address[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
+				account.initialCodeEmpty = true
+			}
+			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
 				continue
 			}
 			account := ensureAccountState(ac, addr)
+			before := account.slotCount()
 			for key, w := range byKey {
 				account.applyWriteStorage(key, w.Val, w.Version.blockAccessIndex())
 			}
+			b.slots += account.slotCount() - before
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
@@ -3023,7 +3067,7 @@ type accountState struct {
 	slotWrites          map[accounts.StorageKey]int         // slot -> index into changes.StorageChanges, built past slotIndexMin
 	storageReads        []accounts.StorageKey               // copied into changes.StorageReads by finalize
 	slotReads           map[accounts.StorageKey]int         // slot -> index into storageReads, built with slotWrites
-	initialCodeEmpty    bool                                // pre-block code was empty (created contract or empty-codehash read)
+	initialCodeEmpty    bool                                // pre-block code was empty (created contract, empty code-hash read, or the account read absent or destroyed)
 }
 
 // matches compares the account with a sidecar entry without building and sorting its lists.
@@ -3138,9 +3182,8 @@ func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, init
 	})
 }
 
-// changeTracker stores the latest written value per access index. For CodePath
-// the entry borrows the canonical bytecode owned by cache.StateCache; applyToCode
-// clones it into the BAL CodeChange so the consensus-visible output owns its bytes.
+// changeTracker keeps the last write at each block access index. Bytecode
+// is borrowed here and copied by applyToCode so the block access list owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
 }
@@ -3187,6 +3230,52 @@ func ensureAccountState(accounts map[accounts.Address]*accountState, addr accoun
 	account := newAccountState(addr)
 	accounts[addr] = account
 	return account
+}
+
+func (account *accountState) slotCount() int {
+	if account == nil {
+		return 0
+	}
+	return len(account.storageReads) + len(account.changes.StorageChanges)
+}
+
+func (account *accountState) slots(yield func(accounts.StorageKey) bool) {
+	if account == nil {
+		return
+	}
+	for _, key := range account.storageReads {
+		if !yield(key) {
+			return
+		}
+	}
+	for _, change := range account.changes.StorageChanges {
+		if !yield(change.Slot) {
+			return
+		}
+	}
+}
+
+func (account *accountState) reservedSlots(ranges []slotRange, alreadyCounted *accountState) uint64 {
+	var count uint64
+	for key := range account.slots {
+		if alreadyCounted != nil && alreadyCounted.hasSlot(key) {
+			continue
+		}
+		slot := key.Value().U256()
+		for _, r := range ranges {
+			var offset uint256.Int
+			if offset.Sub(&slot, &r.first).LtUint64(r.count) {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func (account *accountState) hasSlot(key accounts.StorageKey) bool {
+	_, read := account.storageReadValues[key]
+	return read || account.hasStorageWrite(key)
 }
 
 func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint256.Int, accessIndex uint32) {

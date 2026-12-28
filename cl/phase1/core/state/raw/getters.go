@@ -118,15 +118,18 @@ func (b *BeaconState) AppendValidator(in solid.Validator) {
 	b.validators.Append(in)
 }
 
-func (b *BeaconState) ForEachValidator(fn func(v solid.Validator, idx int, total int) bool) {
-	b.validators.Range(func(index int, value solid.Validator, length int) bool {
-		return fn(value, index, length)
-	})
+func (b *BeaconState) ForEachValidator(fn func(v solid.ValidatorView, idx int, total int) bool) {
+	total := b.validators.Length()
+	for index, value := range b.validators.All(0, total) {
+		if !fn(value, index, total) {
+			return
+		}
+	}
 }
 
-func (b *BeaconState) ValidatorForValidatorIndex(index int) (solid.Validator, error) {
+func (b *BeaconState) ValidatorForValidatorIndex(index int) (solid.ValidatorView, error) {
 	if index < 0 || index >= b.validators.Length() {
-		return nil, ErrInvalidValidatorIndex
+		return solid.ValidatorView{}, ErrInvalidValidatorIndex
 	}
 	return b.validators.Get(index), nil
 }
@@ -144,11 +147,11 @@ func (b *BeaconState) ValidatorBalance(index int) (uint64, error) {
 	return b.balances.Get(index), nil
 }
 
-func (b *BeaconState) ValidatorPublicKey(index int) (common.Bytes48, error) {
+func (b *BeaconState) ValidatorPublicKey(index int) ([]byte, error) {
 	if index < 0 || index >= b.validators.Length() {
-		return common.Bytes48{}, ErrInvalidValidatorIndex
+		return nil, ErrInvalidValidatorIndex
 	}
-	return b.validators.Get(index).PublicKey(), nil
+	return append([]byte(nil), b.validators.Get(index).PublicKeyBytes()...), nil
 }
 
 func (b *BeaconState) ValidatorExitEpoch(index int) (uint64, error) {
@@ -457,6 +460,14 @@ func (b *BeaconState) GetLatestBlockHash() common.Hash {
 
 func (b *BeaconState) GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Withdrawal] {
 	return b.payloadExpectedWithdrawals
+}
+
+func (b *BeaconState) GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration] {
+	return b.validatorPQRegistrations
+}
+
+func (b *BeaconState) GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration] {
+	return b.builderPQRegistrations
 }
 
 func (b *BeaconState) GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ] {

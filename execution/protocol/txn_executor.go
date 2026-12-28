@@ -95,7 +95,7 @@ type TxnExecutor struct {
 	isFree                bool
 	value                 uint256.Int
 	data                  []byte
-	state                 *state.IntraBlockState
+	state                 *state.TransactionState
 	evm                   *vm.EVM
 
 	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
@@ -147,20 +147,19 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 		isFree:   msg.IsFree(),
 		value:    *msg.Value(),
 		data:     msg.Data(),
-		state:    evm.IntraBlockState(),
+		state:    evm.TransactionState(),
 	}
 }
 
-// ApplyMessage computes the new state by applying the given message
-// against the old state within the environment.
+// ApplyMessage applies msg to the EVM state and returns its execution result.
+// The result contains return data, gas accounting and any EVM failure of an
+// accepted transaction. A returned error rejects or aborts the transaction.
 //
-// ApplyMessage returns the bytes returned by any EVM execution (if it took place),
-// the gas used (which includes gas refunds) and an error if it failed. An error always
-// indicates a core error meaning that the message would always fail for that particular
-// state and would never be accepted within a block.
-// `refunds` is false when it is not required to apply gas refunds
-// `gasBailout` is true when it is not required to fail transaction if the balance is not enough to pay gas.
-// for trace_call to replicate OE/Parity behaviour
+// refunds enables gas refunds. For ordinary transactions, gasBailout skips
+// sender fee debits and refunds, and allows an underfunded value transfer
+// without debiting the sender; producer tips are still credited.
+// Frame transactions ignore gasBailout and require normal payment approval
+// and value transfers.
 func ApplyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
 	return applyMessage(evm, msg, gp, refunds, gasBailout, false, false, engine)
 }
@@ -169,12 +168,11 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 	*evmtypes.ExecutionResult, error,
 ) {
 	st := NewTxnExecutor(evm, msg, gp)
-	// Only zero-gas transactions may be service ones
 	if msg.FeeCap().IsZero() && !st.isFree && engine != nil {
 		blockContext := evm.Context
 		blockContext.Coinbase = params.SystemAddress
 		syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.IntraBlockState(), blockContext, true, evm.Config())
+			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.TransactionState(), blockContext, true, evm.Config())
 			return ret, err
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)
@@ -205,6 +203,22 @@ func (st *TxnExecutor) to() accounts.Address {
 type upfrontTxnFees struct {
 	gasVal     uint256.Int
 	blobGasVal uint256.Int
+}
+
+// UpfrontFees returns the fees debited from the sender before execution: the gas limit times the gas price
+// and the blob gas times the blob base fee.
+func UpfrontFees(msg Message, blobBaseFee uint256.Int) (gasFee, blobFee uint256.Int, err error) {
+	gasFee, overflow := u256.MulOverflow(u256.U64(msg.Gas()), *msg.GasPrice())
+	if overflow {
+		return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, msg.From())
+	}
+	if blobGas := msg.BlobGas(); blobGas > 0 {
+		blobFee, overflow = u256.MulOverflow(blobBaseFee, u256.U64(blobGas))
+		if overflow {
+			return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, blobFee.String())
+		}
+	}
+	return gasFee, blobFee, nil
 }
 
 // buyGas reserves blob gas and, unless gas bailout is enabled, debits the
@@ -246,7 +260,7 @@ func CheckEip1559TxGasFeeCap(from accounts.Address, feeCap, tipCap, baseFee *uin
 // preCheck validates the transaction and computes the fees for buyGas without
 // mutating state or reserving block gas.
 // DESCRIBED: docs/programmers_guide/guide.md#nonce
-func (st *TxnExecutor) preCheck(gasBailout bool, intrinsicGasResult mdgas.IntrinsicGasCalcResult) (upfrontTxnFees, error) {
+func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCalcResult) (upfrontTxnFees, error) {
 	rules := st.evm.ChainRules()
 	from := st.msg.From()
 
@@ -281,10 +295,14 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsicGasResult mdgas.Intrin
 			// Historically there were transactions with 0 gas price and non-existing sender,
 			// so we have to allow that.
 
-			// eip-7702 allows tx origination from accounts having delegated designation code.
-			_, ok, err := st.state.GetDelegatedDesignation(from)
-			if err != nil {
-				return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+			// From Prague, only the ECDSA-enabled EIP-7702 delegation indicator
+			// exempts a sender with code from EIP-3607.
+			ok := false
+			if rules.IsPrague {
+				_, ok, err = st.state.GetDelegatedDesignation(from, false)
+				if err != nil {
+					return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+				}
 			}
 			if !ok {
 				return upfrontTxnFees{}, fmt.Errorf("%w: address %v, codehash: %s", ErrSenderNoEOA,
@@ -326,55 +344,50 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsicGasResult mdgas.Intrin
 	// EIP-4844.
 	var maxFeePerBlobGas uint256.Int
 	hasBlobGas := rules.IsCancun && blobGas > 0
+	var skipBlobCheck bool
 	if hasBlobGas {
 		blobGasPrice := st.evm.Context.BlobBaseFee
 		if feeCap := st.msg.MaxFeePerBlobGas(); feeCap != nil {
 			maxFeePerBlobGas.Set(feeCap)
 		}
-		skipBlobCheck := st.evm.Config().NoBaseFee && maxFeePerBlobGas.IsZero()
+		skipBlobCheck = st.evm.Config().NoBaseFee && maxFeePerBlobGas.IsZero()
 		if !skipBlobCheck && blobGasPrice.Cmp(&maxFeePerBlobGas) > 0 {
 			return upfrontTxnFees{}, fmt.Errorf("%w: address %v, maxFeePerBlobGas: %s < blobGasPrice: %s",
 				ErrMaxFeePerBlobGas, from, maxFeePerBlobGas.String(), blobGasPrice.String())
 		}
 	}
 
-	// EIP-7825.
-	requiredIntrinsicGas := max(intrinsicGasResult.ExecutionGas, intrinsicGasResult.FloorGasCost)
-	if st.msg.CheckGas() && rules.IsOsaka {
-		if rules.IsAmsterdam {
-			if gas > params.MaxTxnTotalGasLimit {
-				return upfrontTxnFees{}, fmt.Errorf("%w: address %v, gas limit %d", ErrGasLimitTooHigh, from, gas)
-			}
-		} else if gas > params.MaxTxnGasLimit {
-			return upfrontTxnFees{}, fmt.Errorf("%w: address %v, gas limit %d", ErrGasLimitTooHigh, from, gas)
-		}
+	if st.msg.CheckGas() && rules.IsOsaka && mdgas.ExceedsDeclaredGasCap(gas, rules.IsAmsterdam) {
+		return upfrontTxnFees{}, fmt.Errorf("%w: address %v, gas limit %d", ErrGasLimitTooHigh, from, gas)
 	}
-	// EIP-8037: TX_MAX_GAS_LIMIT applies to the execution gas dimension only.
-	if rules.IsAmsterdam && !st.msg.SkipExecutionGasCap() && requiredIntrinsicGas > params.MaxTxnGasLimit {
+	if intrinsic.ExceedsExecutionGasCap(rules.IsAmsterdam) && !st.msg.SkipExecutionGasCap() {
 		return upfrontTxnFees{}, fmt.Errorf("%w: execution gas cap %d exceeds TX_MAX_GAS_LIMIT %d",
-			ErrIntrinsicGas, requiredIntrinsicGas, params.MaxTxnGasLimit)
+			ErrIntrinsicGas, intrinsic.RequiredGas(), params.MaxTxnGasLimit)
 	}
 
-	// Match geth's EIP-7702 prerequisite precedence: after fee caps, before
-	// affordability and intrinsic gas.
-	if err := validateSetCodePrerequisites(st.msg.Authorizations(), st.msg.To().IsNil(), rules.IsPrague); err != nil {
-		return upfrontTxnFees{}, err
+	// Fee and gas caps take precedence here. To match geth's EIP-7702 error
+	// order, report SetCode prerequisite errors before checking the sender's
+	// funds or whether the gas limit covers the intrinsic cost.
+	if auths := st.msg.Authorizations(); auths != nil {
+		if err := types.ValidateSetCodePrerequisites(auths, st.msg.To().IsNil(), rules.IsPrague); err != nil {
+			return upfrontTxnFees{}, err
+		}
 	}
 
 	var (
 		fees     upfrontTxnFees
 		overflow bool
+		err      error
 	)
-	fees.gasVal, overflow = u256.MulOverflow(u256.U64(gas), *st.gasPrice)
-	if overflow {
-		return upfrontTxnFees{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, from)
+	// With NoBaseFee and a zero blob fee cap the blob fee check is skipped, so no blob fee is charged,
+	// as no gas fee is charged for zero fee fields.
+	blobBaseFee := st.evm.Context.BlobBaseFee
+	if skipBlobCheck {
+		blobBaseFee.Clear()
 	}
-
-	if hasBlobGas {
-		fees.blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(blobGas))
-		if overflow {
-			return upfrontTxnFees{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, fees.blobGasVal.String())
-		}
+	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, blobBaseFee)
+	if err != nil {
+		return upfrontTxnFees{}, err
 	}
 
 	if !gasBailout && !st.chargeSenderAtValidation {
@@ -408,8 +421,8 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsicGasResult mdgas.Intrin
 		}
 	}
 
-	if gas < requiredIntrinsicGas {
-		return upfrontTxnFees{}, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, gas, requiredIntrinsicGas)
+	if intrinsic.ExceedsGasLimit(gas) {
+		return upfrontTxnFees{}, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, gas, intrinsic.RequiredGas())
 	}
 
 	if st.msg.To().IsNil() {
@@ -436,18 +449,16 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsicGasResult mdgas.Intrin
 // However if any consensus issue encountered, return the error directly with
 // nil evm execution result.
 func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.ExecutionResult, err error) {
-	if st.evm.IntraBlockState().IsVersioned() {
-		defer func() {
-			if r := recover(); r != nil {
-				// An in-flight dependency aborts via result.Dep, it does not panic,
-				// so any panic here is a genuine failure.
-				err = fmt.Errorf("%w: %v at: %s", ErrExecPanic, r, dbg.Stack())
-			}
-		}()
-	}
+	defer func() {
+		if r := recover(); r != nil {
+			// An in-flight dependency aborts via result.Dep, it does not panic,
+			// so any panic here is a genuine failure.
+			err = fmt.Errorf("%w: %v at: %s", ErrExecPanic, r, dbg.Stack())
+		}
+	}()
 
 	if msg, ok := st.msg.(*types.Message); ok && msg.FrameTransaction() != nil {
-		return st.executeFrameTransaction(msg.FrameTransaction(), refunds, gasBailout, nil)
+		return st.executeFrameTransaction(msg.FrameTransaction(), refunds, nil)
 	}
 	coinbase := st.evm.Context.Coinbase
 	msg := st.msg
@@ -456,7 +467,9 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 	accessTuples := slices.Clone[types.AccessList](msg.AccessList())
 	auths := msg.Authorizations()
 
-	intrinsicGasResult, overflow := st.calcIntrinsicGas(contractCreation, auths, accessTuples)
+	rules := st.evm.ChainRules()
+	vmConfig := st.evm.Config()
+	intrinsicGasResult, overflow := intrinsicGas(msg, rules, vmConfig.HasEip3860(rules))
 	if overflow {
 		return nil, ErrGasUintOverflow
 	}
@@ -470,9 +483,6 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 	if err := st.buyGas(fees, gasBailout); err != nil {
 		return nil, err
 	}
-
-	rules := st.evm.ChainRules()
-	vmConfig := st.evm.Config()
 
 	if !contractCreation && !st.chargeSenderAtValidation {
 		// Increment the nonce for the next transaction
@@ -568,6 +578,7 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		case contractCreation:
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Create(sender, st.data, st.gasRemaining, st.value, nil, bailout)
 		case st.chargeSenderAtValidation && RecipientCreditedAtValidation(sender, st.to(), coinbase, st.value, vmConfig.Tracer, rules, st.state.StateReader()):
+			st.evm.TraceFrame(sender, st.to())
 			tracer := vmConfig.Tracer
 			tracer.EmitEnter(0, byte(vm.CALL), sender, st.to(), false, st.data, st.gasRemaining, st.value, nil)
 			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
@@ -654,7 +665,7 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		return nil, err
 	}
 
-	if dbg.TraceGas || st.state.Trace() || dbg.TraceAccount(st.msg.From().Handle()) {
+	if dbg.TraceGas || st.state.Trace() || dbg.TraceAccount(st.msg.From().Value()) {
 		fmt.Printf("%d (%d.%d) Fees %x: tipped: %s, burnt: %s, price: %d, gas: %d\n", st.state.BlockNumber(), st.state.TxIndex(), st.state.Incarnation(), st.msg.From(), tipAmount.String(), burnAmount.String(), st.gasPrice, st.txnGasUsed)
 	}
 
@@ -680,22 +691,6 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 	}
 
 	return result, nil
-}
-
-func validateSetCodePrerequisites(auths []types.Authorization, contractCreation, isPrague bool) error {
-	if auths == nil {
-		return nil
-	}
-	if !isPrague {
-		return errors.New("SetCode transaction not allowed before Prague fork")
-	}
-	if contractCreation {
-		return errors.New("contract creation not allowed with type4 txs")
-	}
-	if len(auths) == 0 {
-		return errors.New("SetCode transaction must have at least one authorization")
-	}
-	return nil
 }
 
 func (st *TxnExecutor) handleRuntimeFailure(typ vm.OpCode, destination accounts.Address, startGas mdgas.MdGas, err error) mdgas.MdGasUsage {
@@ -731,8 +726,9 @@ func RecipientCreditedAtValidation(from, to, coinbase accounts.Address, value ui
 	return err == nil && acc != nil && acc.CodeHash.IsEmpty()
 }
 
-// verifyAuthorities applies the EIP-7702 authorization list, mutating state;
-// callers must first validate the list with validateSetCodePrerequisites.
+// verifyAuthorities applies individual EIP-7702 authorizations after
+// types.ValidateSetCodePrerequisites checks the transaction. It skips invalid
+// tuples and updates the authority's code and nonce for each accepted tuple.
 func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *uint256.Int, gasRemaining mdgas.MdGas) (mdgas.MdGas, mdgas.MdGasUsage, error) {
 	var gasUsed mdgas.MdGasUsage
 	if auths == nil {
@@ -773,19 +769,19 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 		st.state.AddAddressToAccessList(authority)
 		st.state.MarkAddressAccess(authority, false)
 
-		// 4. authority code should be empty or already delegated
+		// 4. The authority must have empty code or an ECDSA-enabled delegation indicator.
 		codeHash, err := st.state.GetCodeHash(authority)
 		if err != nil {
 			return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 		}
-		hasDelegation := !codeHash.IsEmpty()
-		if hasDelegation {
-			_, ok, err := st.state.GetDelegatedDesignation(authority)
+		hasCode := !codeHash.IsEmpty()
+		if hasCode {
+			_, ok, err := st.state.GetDelegatedDesignation(authority, false)
 			if err != nil {
 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 			}
 			if !ok {
-				log.Debug("authority code is not empty or not delegated, skipping", "authIndex", i)
+				log.Debug("authority code disallows ECDSA authorization, skipping", "authIndex", i)
 				continue
 			}
 		}
@@ -816,7 +812,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 			}
 			preTxDelegated, seen := preTxDelegates[authority]
 			if !seen {
-				preTxDelegated = hasDelegation
+				preTxDelegated = hasCode
 				preTxDelegates[authority] = preTxDelegated
 			}
 			if auth.Address != (common.Address{}) {
@@ -856,7 +852,10 @@ func (st *TxnExecutor) payCoinbase(gasUsed uint64) (uint256.Int, error) {
 	if st.evm.ChainRules().IsLondon {
 		effectiveTip = types.CalcEffectiveGasTip(&st.evm.Context.BaseFee, st.msg.TipCap, st.msg.FeeCap)
 	}
-	tipAmount := u256.Mul(u256.U64(gasUsed), effectiveTip)
+	return st.payCoinbaseAmount(u256.Mul(u256.U64(gasUsed), effectiveTip))
+}
+
+func (st *TxnExecutor) payCoinbaseAmount(tipAmount uint256.Int) (uint256.Int, error) {
 	if st.noFeeBurnAndTip {
 		return tipAmount, nil
 	}
@@ -886,7 +885,7 @@ func (st *TxnExecutor) burnFees(gasUsed uint64, blobCost uint256.Int) (uint256.I
 func (st *TxnExecutor) refundGas(gasLeft mdgas.MdGas) error {
 	// Return ETH for remaining gas, exchanged at the original rate.
 	remaining := u256.Mul(u256.U64(gasLeft.Total()), *st.gasPrice)
-	if dbg.TraceGas || st.state.Trace() || dbg.TraceAccount(st.msg.From().Handle()) {
+	if dbg.TraceGas || st.state.Trace() || dbg.TraceAccount(st.msg.From().Value()) {
 		fmt.Printf("%d (%d.%d) Refund %x: remaining: %d, price: %d val: %s\n", st.state.BlockNumber(), st.state.TxIndex(), st.state.Incarnation(), st.msg.From(), st.gasRemaining, st.gasPrice, remaining.String())
 	}
 	if err := st.state.AddBalance(st.msg.From(), remaining, tracing.BalanceIncreaseGasReturn); err != nil {
@@ -898,23 +897,39 @@ func (st *TxnExecutor) refundGas(gasLeft mdgas.MdGas) error {
 	return nil
 }
 
-func (st *TxnExecutor) calcIntrinsicGas(contractCreation bool, auths []types.Authorization, accessTuples types.AccessList) (mdgas.IntrinsicGasCalcResult, bool) {
-	rules := st.evm.ChainRules()
-	vmConfig := st.evm.Config()
+func intrinsicGas(msg Message, rules *chain.Rules, isEIP3860 bool) (mdgas.IntrinsicGasCalcResult, bool) {
+	contractCreation := msg.To().IsNil()
+	accessList := msg.AccessList()
 	return mdgas.IntrinsicGas(mdgas.IntrinsicGasCalcArgs{
-		Data:               st.data,
-		AuthorizationsLen:  uint64(len(auths)),
-		AccessListLen:      uint64(len(accessTuples)),
-		StorageKeysLen:     uint64(accessTuples.StorageKeys()),
+		Data:               msg.Data(),
+		AuthorizationsLen:  uint64(len(msg.Authorizations())),
+		AccessListLen:      uint64(len(accessList)),
+		StorageKeysLen:     uint64(accessList.StorageKeys()),
 		IsContractCreation: contractCreation,
-		IsSelfTransfer:     !contractCreation && st.msg.To() == st.msg.From(),
-		HasValue:           !st.msg.Value().IsZero(),
+		IsSelfTransfer:     !contractCreation && msg.To() == msg.From(),
+		HasValue:           !msg.Value().IsZero(),
 		IsEIP2:             rules.IsHomestead,
 		IsEIP2028:          rules.IsIstanbul,
-		IsEIP3860:          vmConfig.HasEip3860(rules),
+		IsEIP3860:          isEIP3860,
 		IsEIP7623:          rules.IsPrague,
 		IsEIP7976:          rules.IsAmsterdam,
 		IsEIP7981:          rules.IsAmsterdam,
 		IsEIP2780:          rules.IsAmsterdam,
 	})
+}
+
+// PrecompileCallRunsOutOfGas reports whether a value transfer to a precompile cannot pay the precompile
+// gas after the intrinsic charge. Such a frame fails and reverts the transfer, so it writes nothing to
+// the recipient, but it still reads it.
+func PrecompileCallRunsOutOfGas(msg Message, rules *chain.Rules) bool {
+	p, ok := vm.Precompiles(rules)[msg.To()]
+	if !ok || len(msg.Authorizations()) > 0 {
+		return false
+	}
+	intrinsic, overflow := intrinsicGas(msg, rules, false)
+	if overflow || msg.Gas() < intrinsic.ExecutionGas {
+		return false
+	}
+	frameGas := mdgas.SplitTxnGasLimit(msg.Gas(), intrinsic.ExecutionGas, rules, msg.SkipExecutionGasCap())
+	return frameGas.Execution < p.RequiredGas(msg.Data())
 }

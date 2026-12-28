@@ -40,6 +40,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.TxPoolTraceSendersFlag,
 	&utils.TxPoolCommitEveryFlag,
 	&utils.TxPoolQueuedDormancyFlag,
+	&utils.TxPoolNewPeerAnnouncementsFlag,
 	&PruneDistanceFlag,
 	&PruneBlocksDistanceFlag,
 	&PruneModeFlag,
@@ -66,7 +67,6 @@ var DefaultFlags = []cli.Flag{
 	&utils.TLSKeyFlag,
 	&utils.TLSCACertFlag,
 	&StateStreamDisableFlag,
-	&ExperimentalBALFlag,
 	&SyncLoopThrottleFlag,
 	&BadBlockFlag,
 
@@ -120,7 +120,6 @@ var DefaultFlags = []cli.Flag{
 	&utils.AllowUnprotectedTxs,
 	&utils.RPCGlobalTxFeeCapFlag,
 	&utils.TxpoolApiAddrFlag,
-	&utils.TraceMaxtracesFlag,
 	&utils.AlwaysGenerateChangesetsFlag,
 
 	&HTTPReadTimeoutFlag,
@@ -250,6 +249,8 @@ var DefaultFlags = []cli.Flag{
 	&utils.CaplinArchiveBlobsFromSlotFlag,
 	&utils.CaplinArchiveStatesFlag,
 	&utils.CaplinImmediateBlobBackfillFlag,
+	&utils.CaplinBlobsBackfillEndpointFlag,
+	&utils.CaplinBlobsBackfillEndpointWorkersFlag,
 
 	&utils.CaplinDisableBlobPruningFlag,
 	&utils.CaplinColumnKeepSlotsFlag,
@@ -259,7 +260,9 @@ var DefaultFlags = []cli.Flag{
 	&utils.CaplinMevRelayUrl,
 	&utils.CaplinAllowPrivateBuilderURLs,
 	&utils.CaplinValidatorMonitorFlag,
+	&utils.EnableFastConfirmationFlag,
 	&utils.CaplinPayloadPreparationDisableFlag,
+	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.CaplinCustomConfigFlag,
 	&utils.CaplinCustomGenesisFlag,
 	&utils.CaplinUseEngineApiFlag,
@@ -283,6 +286,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.GDBMeFlag,
 
 	&utils.ExperimentalParallelCommitmentFlag,
+	&utils.ExperimentalCommitmentV3Flag,
 
 	&utils.MCPDisableFlag,
 	&utils.MCPAddrFlag,

@@ -5,6 +5,7 @@ import (
 
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils"
 )
@@ -20,11 +21,11 @@ import (
 // + message.topic + snappy_decompress(message.data))[:20]. Otherwise, set message-id to the first 20 bytes of the SHA256 hash of the concatenation
 // of the following data: MESSAGE_DOMAIN_INVALID_SNAPPY, the length of the topic byte string (encoded as little-endian uint64),
 // the topic byte string, and the raw message data: i.e. SHA256(MESSAGE_DOMAIN_INVALID_SNAPPY + uint_to_bytes(uint64(len(message.topic))) + message.topic + message.data)[:20].
-func (p *p2pManager) msgId(pmsg *pubsubpb.Message) string {
+func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
 	topic := *pmsg.Topic
-	domain, payload := p.cfg.NetworkConfig.MessageDomainValidSnappy, pmsg.Data
-	if decoded, err := gossip.DecompressMessage(gossip.ExtractTopicName(topic), pmsg.Data, p.cfg.BeaconConfig, p.cfg.NetworkConfig); err != nil {
-		domain = p.cfg.NetworkConfig.MessageDomainInvalidSnappy
+	domain, payload := networkCfg.MessageDomainValidSnappy, pmsg.Data
+	if decoded, err := gossip.DecompressMessage(gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg); err != nil {
+		domain = networkCfg.MessageDomainInvalidSnappy
 	} else {
 		payload = decoded
 	}
@@ -35,4 +36,8 @@ func (p *p2pManager) msgId(pmsg *pubsubpb.Message) string {
 	h.Write(payload)
 	sum := h.Sum(nil)
 	return string(sum[:20])
+}
+
+func (p *p2pManager) msgId(pmsg *pubsubpb.Message) string {
+	return MsgID(pmsg, p.cfg.BeaconConfig, p.cfg.NetworkConfig)
 }

@@ -26,7 +26,7 @@ func TestNewRPCTransaction_NullSignature(t *testing.T) {
 			To:       &to,
 		},
 	}
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	require.Nil(t, result.V)
 	require.Nil(t, result.R)
 	require.Nil(t, result.S)
@@ -45,7 +45,7 @@ func TestNewRPCTransaction_SignedLegacy(t *testing.T) {
 			S:        *uint256.NewInt(2),
 		},
 	}
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	require.NotNil(t, result.V)
 	require.NotNil(t, result.R)
 	require.NotNil(t, result.S)
@@ -59,7 +59,7 @@ func TestNewRPCTransaction_SignedLegacyEIP155(t *testing.T) {
 	chainID := uint256.NewInt(1)
 	tx, err := types.SignTx(types.NewTransaction(1, to, uint256.NewInt(0), 21000, uint256.NewInt(1), nil), *types.LatestSignerForChainID(chainID), key)
 	require.NoError(t, err)
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	// from is recovered with the chain id derived from the EIP-155 v value.
 	require.Equal(t, from, result.From)
 	require.NotNil(t, result.ChainID)
@@ -81,7 +81,7 @@ func TestNewRPCTransaction_EIP1559_YParityZero(t *testing.T) {
 		},
 		ChainID: *chainID,
 	}
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	require.NotNil(t, result.V)
 	require.NotNil(t, result.R)
 	require.NotNil(t, result.S)
@@ -100,7 +100,7 @@ func TestNewRPCTransaction_EIP1559_AllZeroSig(t *testing.T) {
 		},
 		ChainID: *chainID,
 	}
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	require.NotNil(t, result.V)
 	require.NotNil(t, result.R)
 	require.NotNil(t, result.S)
@@ -160,7 +160,7 @@ func TestSignTransactionResultMarshalJSON_EIP1559(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&buf))
 
-	fields := txFields(t, SignTransactionResult{Raw: buf.Bytes(), Tx: NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)})
+	fields := txFields(t, SignTransactionResult{Raw: buf.Bytes(), Tx: NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)})
 
 	// EIP-1559 without known baseFee: gasPrice is null (matching Geth).
 	require.Equal(t, "null", string(fields["gasPrice"]), "gasPrice must be null when baseFee is unknown")
@@ -194,7 +194,7 @@ func TestSignTransactionResultMarshalJSON_Legacy(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&buf))
 
-	fields := txFields(t, SignTransactionResult{Raw: buf.Bytes(), Tx: NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)})
+	fields := txFields(t, SignTransactionResult{Raw: buf.Bytes(), Tx: NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)})
 
 	// Legacy: gasPrice must be set.
 	gasPrice, ok := fields["gasPrice"]
@@ -231,7 +231,7 @@ func TestNewRPCTransaction_AccessList_AllZeroSig(t *testing.T) {
 		},
 		ChainID: *chainID,
 	}
-	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil)
+	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	require.NotNil(t, result.V)
 	require.NotNil(t, result.R)
 	require.NotNil(t, result.S)
@@ -254,6 +254,63 @@ func TestToTransactionBlobWithoutMaxFeePerBlobGas(t *testing.T) {
 	blobTx, ok := txn.(*types.BlobTx)
 	require.True(t, ok)
 	require.True(t, blobTx.MaxFeePerBlobGas.IsZero())
+}
+
+// A call may name gasPrice or the dynamic fee fields, not both.
+func TestToMessageGasPriceWithDynamicFee(t *testing.T) {
+	gasPrice := hexutil.U256(*uint256.NewInt(2_000_000_000))
+	maxFee := hexutil.U256(*uint256.NewInt(3_000_000_000))
+	args := CallArgs{GasPrice: &gasPrice, MaxFeePerGas: &maxFee}
+
+	_, err := args.ToMessage(50_000_000, uint256.NewInt(1_000_000_000))
+	require.ErrorContains(t, err, "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
+}
+
+// The gas price is min(tip + baseFee, maxFeePerGas). When tip + baseFee
+// exceeds 2^256 - 1 the sum is above any fee cap, so the fee cap applies.
+func TestToMessageGasPriceFeeCapClamp(t *testing.T) {
+	maxU256 := new(uint256.Int).SetAllOne()
+	maxU256Minus1 := new(uint256.Int).SubUint64(maxU256, 1)
+	gwei := uint256.NewInt(1_000_000_000)
+
+	tests := []struct {
+		name    string
+		baseFee *uint256.Int
+		tip     *uint256.Int
+		feeCap  *uint256.Int
+		want    *uint256.Int
+	}{
+		{"overflow, fee cap applies", maxU256, uint256.NewInt(1), gwei, gwei},
+		{"overflow, fee cap equals base fee", maxU256, uint256.NewInt(1), maxU256, maxU256},
+		{"no overflow, fee cap applies", maxU256Minus1, uint256.NewInt(1), gwei, gwei},
+		{"no overflow, sum applies", uint256.NewInt(10), uint256.NewInt(2), uint256.NewInt(100), uint256.NewInt(12)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			feeCap := hexutil.U256(*tt.feeCap)
+			tip := hexutil.U256(*tt.tip)
+			args := CallArgs{MaxFeePerGas: &feeCap, MaxPriorityFeePerGas: &tip}
+
+			msg, err := args.ToMessage(50_000_000, tt.baseFee)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, msg.GasPrice())
+		})
+	}
+}
+
+// A mined transaction's gas price takes the same clamp as ToMessage: when
+// tip + baseFee overflows, the fee cap applies instead of the wrapped sum.
+func TestNewRPCTransactionGasPriceFeeCapClamp(t *testing.T) {
+	maxU256 := new(uint256.Int).SetAllOne()
+	tx := &types.DynamicFeeTransaction{
+		CommonTx: types.CommonTx{GasLimit: 21000},
+		ChainID:  *uint256.NewInt(1),
+		TipCap:   *maxU256,
+		FeeCap:   *maxU256,
+	}
+	result := NewRPCTransaction(tx, common.Hash{1}, 1, 1, 0, uint256.NewInt(1), nil, 0)
+	require.NotNil(t, result.GasPrice)
+	require.Equal(t, maxU256, (*uint256.Int)(result.GasPrice))
 }
 
 // RPCMarshalHeader aliases the header it is given: the U256 quantities, the
@@ -520,7 +577,7 @@ func TestRPCTransactionMarshalFastJSONTo(t *testing.T) {
 	base := func() *RPCTransaction {
 		return &RPCTransaction{
 			BlockHash: &hash, BlockNumber: u(0x1234), BlockTimestamp: q(0x64),
-			From: to, Gas: 0x5208, GasPrice: *u(0x9), Hash: hash,
+			From: to, Gas: 0x5208, GasPrice: u(0x9), Hash: hash,
 			Input: hexutil.Bytes{0xde, 0xad}, Nonce: 3, To: &to,
 			TransactionIndex: q(2), Value: u(0x100), Type: 0,
 			V: u(0x1b), R: u(0xaa), S: u(0xbb),

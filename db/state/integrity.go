@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/stream"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -350,6 +352,84 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 			default:
 			}
 		}
+	}
+	return nil
+}
+
+const accessorSaltSampleKeys = 64
+
+func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool, fromStep uint64) error {
+	fromTxNum := fromStep * at.StepSize()
+	iis := slices.Clone(at.standaloneIIs())
+	for _, dt := range at.d {
+		if dt != nil {
+			iis = append(iis, dt.ht.iit)
+		}
+	}
+
+	var errs []error
+	add := func(err error) bool {
+		if err != nil {
+			errs = append(errs, err)
+		}
+		return failFast && len(errs) > 0
+	}
+	for _, dt := range at.d {
+		if dt == nil {
+			continue
+		}
+		for _, item := range dt.d.dirtyFiles.Items() {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *dt.salt)) || add(dt.existenceSaltErr(item)) {
+				return errors.Join(errs...)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	for _, iit := range iis {
+		for _, item := range iit.ii.dirtyFiles.Items() {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *iit.salt)) {
+				return errors.Join(errs...)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func hashMapSaltErr(idx *recsplit.Index, salt uint32) error {
+	if idx == nil || idx.Salt() == salt {
+		return nil
+	}
+	return fmt.Errorf("%s: salt %d, salt-state.txt has %d", idx.FileName(), idx.Salt(), salt)
+}
+
+func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) (err error) {
+	if item.existence == nil || item.decompressor == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s: reading the keys to probe %s: %v", item.decompressor.FileName(), item.existence.FileName, r)
+		}
+	}()
+	r := dt.dataReader(item.decompressor)
+	var key []byte
+	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
+		key, _ = r.Next(key[:0])
+		if hi, _ := dt.ht.iit.hashKey(key); !item.existence.ContainsHash(hi) {
+			return fmt.Errorf("%s: key %x of %s is absent under salt-state.txt salt %d", item.existence.FileName, key, item.decompressor.FileName(), *dt.salt)
+		}
+		r.Skip()
 	}
 	return nil
 }

@@ -17,6 +17,8 @@
 package receipts_test
 
 import (
+	"context"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -93,6 +95,22 @@ func TestGetReceiptLogIndexThroughOverlay(t *testing.T) {
 		"GetReceipt must resolve the log index through the block overlay")
 }
 
+// mockWithLogTxs builds block 1 with n contract creations that emit one log each.
+func mockWithLogTxs(t *testing.T, n int) *execmoduletester.ExecModuleTester {
+	signer := types.LatestSignerForChainID(nil)
+	logOnCreate := []byte{0x60, 0x00, 0x60, 0x00, 0xa0, 0x00} // PUSH1 0 PUSH1 0 LOG0 STOP
+	return mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
+		for range n {
+			txn, err := types.SignTx(
+				types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), logOnCreate),
+				*signer, testKey,
+			)
+			require.NoError(t, err)
+			block.AddTx(txn)
+		}
+	}, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+}
+
 // TestGetReceiptSkipsBloomOfPersistedReceipt pins that a receipt served from the persistent cache
 // keeps an empty Bloom: eth_getLogs reads only the logs, and ethutils.MarshalReceipt derives the
 // bloom for the callers that return it.
@@ -100,16 +118,7 @@ func TestGetReceiptSkipsBloomOfPersistedReceipt(t *testing.T) {
 	defer func(prev bool) { dbg.AssertEnabled = prev }(dbg.AssertEnabled)
 	dbg.AssertEnabled = false // assertions re-execute instead of serving the persistent cache
 
-	signer := types.LatestSignerForChainID(nil)
-	logOnCreate := []byte{0x60, 0x00, 0x60, 0x00, 0xa0, 0x00} // PUSH1 0 PUSH1 0 LOG0 STOP
-	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
-		txn, err := types.SignTx(
-			types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), logOnCreate),
-			*signer, testKey,
-		)
-		require.NoError(t, err)
-		block.AddTx(txn)
-	}, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+	m := mockWithLogTxs(t, 2)
 
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)
@@ -120,18 +129,20 @@ func TestGetReceiptSkipsBloomOfPersistedReceipt(t *testing.T) {
 	require.NoError(t, err)
 	minTxNum, err := m.BlockReader.TxnumReader().Min(m.Ctx, tx, blockNum)
 	require.NoError(t, err)
-	txNum := minTxNum + 1 // txIndex 0, past the block's system tx
-	header, txn := block.HeaderNoCopy(), block.Transactions()[0]
+	header := block.HeaderNoCopy()
 
 	gen := receipts.NewGenerator(m.Dirs, m.BlockReader, m.Engine, nil, time.Minute)
-	receipt, err := gen.GetReceipt(m.Ctx, m.ChainConfig, tx, header, txn, 0, txNum, nil)
-	require.NoError(t, err)
-	require.Len(t, receipt.Logs, 1)
-	require.True(t, receipt.Bloom.IsEmpty(), "a receipt served from the persistent cache must not derive its bloom")
+	for i, txn := range block.Transactions() {
+		txNum := minTxNum + 1 + uint64(i) // past the block's system tx
+		receipt, err := gen.GetReceipt(m.Ctx, m.ChainConfig, tx, header, txn, i, txNum, nil)
+		require.NoError(t, err)
+		require.Len(t, receipt.Logs, 1)
+		require.True(t, receipt.Bloom.IsEmpty(), "a receipt served from the persistent cache must not derive its bloom")
 
-	served := ethutils.MarshalReceipt(receipt, txn, m.ChainConfig, header, true, true)
-	bloom := types.CreateBloom(types.Receipts{receipt})
-	require.Equal(t, &bloom, served.LogsBloom)
+		served := ethutils.MarshalReceipt(receipt, txn, m.ChainConfig, header, true)
+		bloom := types.CreateBloom(types.Receipts{receipt})
+		require.Equal(t, &bloom, served.LogsBloom)
+	}
 }
 
 // TestGetReceiptReplayOfStorageWriteAndLog pins a replayed receipt of a contract call that writes
@@ -179,6 +190,15 @@ func TestGetReceiptReplayOfStorageWriteAndLog(t *testing.T) {
 // one destroys a contract whose storage predates the block, so each root depends on the
 // replay folding every key the block has changed so far.
 func TestPreByzantiumPostStateFromCommitmentHistory(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			testPreByzantiumPostStateFromCommitmentHistory(t)
+		})
+	}
+}
+
+func testPreByzantiumPostStateFromCommitmentHistory(t *testing.T) {
 	statecfg.EnableHistoricalCommitment()
 	cfg := chain.TestChainBerlinConfig.Copy()
 	cfg.ByzantiumBlock, cfg.ConstantinopleBlock, cfg.PetersburgBlock, cfg.IstanbulBlock, cfg.MuirGlacierBlock, cfg.BerlinBlock = nil, nil, nil, nil, nil, nil
@@ -241,4 +261,51 @@ func TestPreByzantiumPostStateFromCommitmentHistory(t *testing.T) {
 	}
 	require.Len(t, blockReceipts[2].Logs, 1)
 	require.Empty(t, blockReceipts[3].Logs, "tx 3 takes the SELFDESTRUCT branch")
+}
+
+// TestGetReceiptCommitmentHistoryReplayStopsAfterCancellation pins that the
+// commitment-history replay starts no transaction once its context is done. The
+// replay reuses one EVM, and EVM.Reset clears a cancellation that fired between two
+// replay transactions, so the loop has to check the context itself.
+func TestGetReceiptCommitmentHistoryReplayStopsAfterCancellation(t *testing.T) {
+	statecfg.EnableHistoricalCommitment()
+	cfg := chain.TestChainBerlinConfig.Copy()
+	cfg.ByzantiumBlock, cfg.ConstantinopleBlock, cfg.PetersburgBlock, cfg.IstanbulBlock, cfg.MuirGlacierBlock, cfg.BerlinBlock = nil, nil, nil, nil, nil, nil
+
+	signer := types.LatestSignerForChainID(nil)
+	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
+		nonce := block.TxNonce(testAddr)
+		for j := range 4 {
+			signed, err := types.SignTx(types.NewTransaction(nonce+uint64(j), common.Address{0x01}, uint256.NewInt(1), 21_000, uint256.NewInt(1), nil), *signer, testKey)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	}, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(1000000)}}}))
+
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	const blockNum, index = uint64(1), 3
+	block, err := m.BlockReader.BlockByNumber(m.Ctx, tx, blockNum)
+	require.NoError(t, err)
+	txns := block.Transactions()
+	require.Len(t, txns, 4)
+	minTxNum, err := m.BlockReader.TxnumReader().Min(m.Ctx, tx, blockNum)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(m.Ctx)
+	defer cancel()
+	var started []int
+	receipts.SetTestHookBeforeReplayTx(t, func(txnIndex int) {
+		started = append(started, txnIndex)
+		if txnIndex == 1 {
+			cancel() // after replay tx 0 has finished, before replay tx 1 resets the EVM
+		}
+	})
+
+	gen := receipts.NewGenerator(m.Dirs, m.BlockReader, m.Engine, nil, time.Minute)
+	_, err = gen.GetReceipt(ctx, cfg, tx, block.HeaderNoCopy(), txns[index], index, minTxNum+1+index, &receipts.PostStateInfo{Txns: txns, CommitmentHistory: true})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int{0, 1}, started, "replay transactions started")
 }

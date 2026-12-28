@@ -97,7 +97,7 @@ func TestValidateOnAttestationPayloadPresentVote(t *testing.T) {
 			store.beaconCfg = &cfg
 			graph := payloadVoteForkGraph{
 				hasEnvelope:        test.hasEnvelope,
-				invalidatedHeader:  &common.Hash{},
+				invalidatedRoots:   map[common.Hash]bool{},
 				unavailablePayload: &common.Hash{},
 				acceptedPayloads:   map[common.Hash]bool{},
 			}
@@ -208,7 +208,7 @@ func TestOnAttestationUsesTargetShuffling(t *testing.T) {
 			}
 			store := newAttestationTestStore(t, fixture.cfg, headState, fixture.headRoot, fixture.attestationSlot, graph)
 			if test.headEpochOffset > 0 {
-				store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
+				store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*fixture.cfg.SecondsPerSlot) * 1000)
 			}
 			attestation := &solid.Attestation{
 				AggregationBits: aggregationBits(fixture.committeeSize(t, test.targetRoot), int(fixture.cfg.MaxValidatorsPerCommittee), fixture.committeePosition),
@@ -258,8 +258,8 @@ func TestTargetBeaconCommitteeUsesCheckpointState(t *testing.T) {
 	committee, committeesPerSlot, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
 	require.NoError(t, err)
 	require.Equal(t, fixture.targetState.CommitteeCount(fixture.targetEpoch), committeesPerSlot)
-	require.Equal(t, fixture.targetValidator, committee[fixture.committeePosition])
-	require.NotContains(t, committee, fixture.headValidator)
+	require.Equal(t, uint32(fixture.targetValidator), committee[fixture.committeePosition])
+	require.NotContains(t, committee, uint32(fixture.headValidator))
 
 	committee, count, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, committeesPerSlot, nil)
 	require.NoError(t, err)
@@ -337,11 +337,11 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds)
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
 	headerCalls, blockCalls := graph.forkGraphCalls()
-	require.Zero(t, headerCalls)
+	require.Equal(t, 1, headerCalls)
 	require.Zero(t, blockCalls)
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds - 1)
@@ -426,8 +426,8 @@ func TestTargetBeaconCommitteeWaitersShareInFlightBuild(t *testing.T) {
 
 func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	fixture := newTargetShufflingFixture(t)
-	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
-	targetSlot := fixture.targetEpoch * fixture.cfg.SlotsPerEpoch
+	exactAgeTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 4, Root: fixture.targetRoot}
+	olderTarget := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
 
 	for _, test := range []struct {
 		name      string
@@ -438,14 +438,14 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 	}{
 		{
 			name:      "older than four epochs",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch + 1,
+			target:    olderTarget,
+			slot:      (fixture.targetEpoch + 5) * fixture.cfg.SlotsPerEpoch,
 			finalized: true,
 		},
 		{
 			name:      "exactly four epochs old",
-			target:    target,
-			slot:      targetSlot + 4*fixture.cfg.SlotsPerEpoch,
+			target:    exactAgeTarget,
+			slot:      (fixture.targetEpoch + 4) * fixture.cfg.SlotsPerEpoch,
 			wantRead:  true,
 			finalized: true,
 		},
@@ -470,9 +470,32 @@ func TestTargetBeaconCommitteeLimitsCheckpointBlockAge(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+			require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 			require.Empty(t, graph.stateRoots())
 		})
 	}
+}
+
+func TestTargetBeaconCommitteeRejectsOverHorizonAcrossCacheWarmup(t *testing.T) {
+	fixture := newTargetShufflingFixture(t)
+	graph := fixture.forkGraph(false)
+	graph.states[fixture.targetRoot] = fixture.targetState
+	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
+	target := solid.Checkpoint{Epoch: fixture.targetEpoch + 5, Root: fixture.targetRoot}
+
+	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+
+	_, err = store.getCheckpointState(target)
+	require.NoError(t, err)
+
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
+	require.ErrorContains(t, err, "target checkpoint block is too old")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+	// A warm cache changes neither the status nor the error class of the refusal.
+	_, err = store.ResolveTargetCommittees(target, nil)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 }
 
 func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
@@ -558,6 +581,7 @@ func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
 					headRoot: checkpointBase,
 				},
 			}
+			linkHeadersToBlocks(graph)
 			store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
 			attestation := &solid.Attestation{
 				AggregationBits: aggregationBits(len(targetCommittee), int(cfg.MaxValidatorsPerCommittee), committeePosition),
@@ -570,11 +594,11 @@ func TestOnAttestationHeadStateTooOldUsesTargetState(t *testing.T) {
 			}
 
 			require.NoError(t, store.OnAttestation(attestation, true, false))
-			message, credited := store.getLatestMessage(targetValidator)
+			message, credited := store.getLatestMessage(uint64(targetValidator))
 			require.True(t, credited, "target-state validator was not credited")
 			require.Equal(t, headRoot, message.Root)
 			if test.wantDifferentShuffling {
-				_, credited = store.getLatestMessage(headValidator)
+				_, credited = store.getLatestMessage(uint64(headValidator))
 				require.False(t, credited, "old-head-state validator was credited")
 			}
 			if test.wantStateRead {
@@ -621,8 +645,9 @@ func TestOnAttestationRandaoMixWrapUsesTargetState(t *testing.T) {
 			targetRoot: targetState,
 		},
 	}
+	linkHeadersToBlocks(graph)
 	store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
-	store.timeMs.Store((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (headState.Slot()+1)*cfg.SecondsPerSlot) * 1000)
 	targetCommittee, err := targetState.GetBeaconCommitee(attestationSlot, committeeIndex)
 	require.NoError(t, err)
 	attestation := &solid.Attestation{
@@ -636,10 +661,10 @@ func TestOnAttestationRandaoMixWrapUsesTargetState(t *testing.T) {
 	}
 
 	require.NoError(t, store.OnAttestation(attestation, true, false))
-	message, credited := store.getLatestMessage(targetValidator)
+	message, credited := store.getLatestMessage(uint64(targetValidator))
 	require.True(t, credited, "target-state validator was not credited")
 	require.Equal(t, targetRoot, message.Root)
-	_, credited = store.getLatestMessage(headValidator)
+	_, credited = store.getLatestMessage(uint64(headValidator))
 	require.False(t, credited, "wrapped-head-state validator was credited")
 	require.Equal(t, []common.Hash{targetRoot}, graph.stateRoots())
 }
@@ -685,13 +710,14 @@ func TestCheckpointStateAttestingIndiciesCoversAllCommittees(t *testing.T) {
 	checkpointState := newCheckpointState(
 		&cfg,
 		public_keys_registry.NewInMemoryPublicKeysRegistry(),
-		validators,
+		beaconState.ValidatorSet(),
 		beaconState.RandaoMixes(),
 		beaconState.GenesisValidatorsRoot(),
 		beaconState.Fork(),
 		beaconState.GetTotalActiveBalance(),
 		0,
 		solid.Checkpoint{},
+		nil,
 	)
 
 	bitlistLimit := int(cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee)
@@ -711,7 +737,7 @@ func TestCheckpointStateAttestingIndiciesCoversAllCommittees(t *testing.T) {
 				0,
 				len(firstCommittee)+thirdPosition,
 			),
-			wantIndices: []uint64{firstCommittee[0], thirdCommittee[thirdPosition]},
+			wantIndices: []uint64{uint64(firstCommittee[0]), uint64(thirdCommittee[thirdPosition])},
 		},
 		{
 			name:             "rejects an out-of-range committee bit",
@@ -784,8 +810,8 @@ func newTargetShufflingFixture(t *testing.T) targetShufflingFixture {
 		attestationSlot:     attestationSlot,
 		committeeIndex:      committeeIndex,
 		committeePosition:   committeePosition,
-		headValidator:       headValidator,
-		targetValidator:     targetValidator,
+		headValidator:       uint64(headValidator),
+		targetValidator:     uint64(targetValidator),
 		dependentSlot:       dependentSlot,
 		headDependentRoot:   common.Hash{0xa2},
 		targetDependentRoot: common.Hash{0xb2},
@@ -836,6 +862,7 @@ func (f targetShufflingFixture) forkGraph(unresolvedAncestors bool) *getFinalize
 		graph.blocks[f.headDependentRoot] = testSignedBeaconBlock(f.cfg, f.dependentSlot, f.commonRoot)
 		graph.blocks[f.targetDependentRoot] = testSignedBeaconBlock(f.cfg, f.dependentSlot, f.commonRoot)
 	}
+	linkHeadersToBlocks(graph)
 	return graph
 }
 
@@ -860,7 +887,7 @@ func newAttestationTestStore(
 	}
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	store.gloasWeightTree = newGloasWeightTree(store)
-	store.timeMs.Store((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
+	store.setTimeWithSlotStartsRun((store.genesisTime + (attestationSlot+1)*cfg.SecondsPerSlot) * 1000)
 	store.SetSynced(true)
 	return store
 }
@@ -877,7 +904,7 @@ func findDifferentCommitteeMember(
 	first *state.CachingBeaconState,
 	second *state.CachingBeaconState,
 	epoch uint64,
-) (uint64, uint64, int, uint64, uint64) {
+) (uint64, uint64, int, uint32, uint32) {
 	t.Helper()
 	for slot := epoch * first.BeaconConfig().SlotsPerEpoch; slot < (epoch+1)*first.BeaconConfig().SlotsPerEpoch; slot++ {
 		for committeeIndex := range first.CommitteeCount(epoch) {
@@ -911,4 +938,54 @@ func testSignedBeaconBlock(cfg *clparams.BeaconChainConfig, slot uint64, parentR
 	block.Block.Slot = slot
 	block.Block.ParentRoot = parentRoot
 	return block
+}
+
+// linkHeadersToBlocks gives each stored block's header the block's parent root, as the fork graph stores it.
+func linkHeadersToBlocks(graph *getFinalizedExecutionHashForkGraph) {
+	for root, block := range graph.blocks {
+		if header := graph.headers[root]; header != nil {
+			header.ParentRoot = block.Block.ParentRoot
+		}
+	}
+}
+
+// The clock can enter the next slot before that slot start runs. A vote of the slot that has just ended must wait
+// for it.
+func TestOnAttestationBeforeTheDeferredSlotStartIsPending(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	headState := decodeAttestationAnchorState(t, cfg)
+	targetEpoch := state.Epoch(headState.BeaconState) + 1
+	attestationSlot := targetEpoch * cfg.SlotsPerEpoch
+	committee, err := headState.GetBeaconCommitee(attestationSlot, 0)
+	require.NoError(t, err)
+	headRoot, dependentRoot := common.Hash{0xe1}, common.Hash{0xe2}
+	graph := &getFinalizedExecutionHashForkGraph{
+		headers: map[common.Hash]*cltypes.BeaconBlockHeader{
+			headRoot:      {Slot: headState.Slot()},
+			dependentRoot: {Slot: computeShufflingDependentSlot(targetEpoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)},
+		},
+		blocks: map[common.Hash]*cltypes.SignedBeaconBlock{headRoot: testSignedBeaconBlock(cfg, headState.Slot(), dependentRoot)},
+	}
+	linkHeadersToBlocks(graph)
+	store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
+	store.slotStartsRunThrough = attestationSlot
+	attestation := &solid.Attestation{
+		AggregationBits: aggregationBits(len(committee), int(cfg.MaxValidatorsPerCommittee), 0),
+		Data: &solid.AttestationData{
+			Slot:            attestationSlot,
+			BeaconBlockRoot: headRoot,
+			Target:          solid.Checkpoint{Epoch: targetEpoch, Root: headRoot},
+		},
+	}
+
+	require.NoError(t, store.OnAttestation(attestation, true, false))
+	_, credited := store.getLatestMessage(uint64(committee[0]))
+	require.False(t, credited, "the vote counted before the next slot start")
+
+	store.mu.Lock()
+	store.runSlotStartsToStoreSlotLocked()
+	store.mu.Unlock()
+	message, credited := store.getLatestMessage(uint64(committee[0]))
+	require.True(t, credited)
+	require.Equal(t, headRoot, message.Root)
 }

@@ -17,40 +17,47 @@
 package statechange_test
 
 import (
-	"encoding/binary"
+	"errors"
 	"testing"
 
-	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
-	"github.com/erigontech/erigon/common"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/clparams/devgenesis"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/stretchr/testify/require"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/common"
 )
 
-func TestProcessSyncCommittee(t *testing.T) {
-	pkBytes := common.Hex2Bytes("88c141df77cd9d8d7a71a75c826c41a9c9f03c6ee1b180f3e7852f6a280099ded351b58d66e653af8e42816a4d8f532e")
-	var pk [48]byte
-	copy(pk[:], pkBytes)
-	validatorNum := 10_000
-	s := state.New(&clparams.MainnetBeaconConfig)
-	currentCommittee := &solid.SyncCommittee{}
-	nextCommittee := &solid.SyncCommittee{}
-	for i := range validatorNum {
-		var pubKey [48]byte
-		binary.BigEndian.PutUint64(pubKey[:], uint64(i))
-		v := solid.NewValidator()
-		v.SetExitEpoch(clparams.MainnetBeaconConfig.FarFutureEpoch)
-		v.SetPublicKey(pk)
-		v.SetEffectiveBalance(2000000000)
-		require.NoError(t, s.AddValidator(v, 2000000000))
+func syncCommitteeGenesis(t *testing.T, version clparams.StateVersion) (*state.CachingBeaconState, uint64) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	if version == clparams.AltairVersion {
+		cfg.AltairForkEpoch = 0
 	}
-	require.NoError(t, s.SetCurrentSyncCommittee(currentCommittee))
-	require.NoError(t, s.SetNextSyncCommittee(nextCommittee))
-	prevNextSyncCommittee := s.NextSyncCommittee()
-	require.NoError(t, s.SetSlot(8160))
-	require.NoError(t, statechange.ProcessSyncCommitteeUpdate(s))
-	require.Equal(t, s.CurrentSyncCommittee(), prevNextSyncCommittee)
-	require.NotEqual(t, s.NextSyncCommittee(), prevNextSyncCommittee)
+	cfg.InitializeForkSchedule()
+	s, _, err := devgenesis.BuildGenesisState("sync-committee", int(cfg.MinGenesisActiveValidatorCount), &cfg, 0, common.Hash{})
+	require.NoError(t, err)
+	require.Equal(t, version, s.Version())
+	return s, cfg.SlotsPerEpoch * cfg.EpochsPerSyncCommitteePeriod
+}
+
+func TestProcessSyncCommittee(t *testing.T) {
+	s, period := syncCommitteeGenesis(t, clparams.AltairVersion)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, period))
+	previousNext := s.NextSyncCommittee().Copy()
+	require.NotEqual(t, previousNext, s.CurrentSyncCommittee())
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, 2*period))
+	require.Equal(t, previousNext, s.CurrentSyncCommittee())
+	require.NotEqual(t, previousNext, s.NextSyncCommittee())
+}
+
+func TestEpochSkipsSyncCommitteeUpdateBeforeAltair(t *testing.T) {
+	s, period := syncCommitteeGenesis(t, clparams.Phase0Version)
+	unexpectedCommittee := func(*solid.SyncCommittee) error { return errors.New("unexpected Phase0 sync committee update") }
+	s.SetEvents(raw.Events{OnNewCurrentSyncCommittee: unexpectedCommittee, OnNewNextSyncCommittee: unexpectedCommittee})
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, period))
 }

@@ -18,7 +18,9 @@ package execution_client
 
 import (
 	"context"
+	"errors"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
@@ -32,7 +34,12 @@ const (
 	PayloadStatusValidated
 )
 
-// InvalidPayloadError accompanies an INVALID verdict whose latestValidHash is known.
+// ErrInvalidEnvelope signals a Gloas INVALID verdict with a null latestValidHash.
+// The direct client also uses it for an invalid fork choice, even if the module returns a hash.
+var ErrInvalidEnvelope = errors.New("execution engine rejected the envelope without a latest valid hash")
+
+// InvalidPayloadError carries the latestValidHash from an INVALID verdict. In Gloas,
+// an explicit zero hash in an Engine API response counts as a supplied hash.
 type InvalidPayloadError struct {
 	LatestValidHash common.Hash
 	Err             error
@@ -46,6 +53,16 @@ func (e *InvalidPayloadError) Error() string {
 }
 
 func (e *InvalidPayloadError) Unwrap() error { return e.Err }
+
+func invalidPayloadError(version clparams.StateVersion, latestValidHash *common.Hash, err error) error {
+	if latestValidHash != nil && (version >= clparams.GloasVersion || *latestValidHash != (common.Hash{})) {
+		return &InvalidPayloadError{LatestValidHash: *latestValidHash, Err: err}
+	}
+	if version >= clparams.GloasVersion {
+		return errors.Join(ErrInvalidEnvelope, err)
+	}
+	return err
+}
 
 // ValidationInterrupted reports a NewPayload call that ended with the context instead of an EL
 // verdict; such a result must not be recorded as a payload status.

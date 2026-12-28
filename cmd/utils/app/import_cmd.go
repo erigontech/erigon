@@ -83,9 +83,7 @@ func importChain(ctx context.Context, cliCtx *cli.Command) error {
 
 	// Force-disable subsystems the one-shot import doesn't need, via the normal
 	// flag path so the downstream config build skips their setup entirely.
-	// --nat=none in particular avoids a ~2s UPnP/NAT-PMP autodiscovery probe in
-	// downloadernat.DoNat that otherwise dominates per-run startup (observable
-	// in hive eest/consume-rlp).
+	// --nat=none in particular avoids a UPnP/NAT-PMP autodiscovery probe.
 	for flag, value := range map[string]string{
 		utils.NATFlag.Name:               "none",
 		utils.NoDownloaderFlag.Name:      "true",
@@ -113,14 +111,14 @@ func importChain(ctx context.Context, cliCtx *cli.Command) error {
 	// p2p has no disable flag; a one-shot import needs no peers.
 	nodeCfg.DisableSentry = true
 
-	ethCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
 	// Skip the ~2s KZG warmup: Stop waits it out on exit, and kzg.Ctx()
 	// lazy-inits if a block actually needs the trusted setup.
 	ethCfg.WarmupKzgCtxOnInit = false
 	stack := makeConfigNode(ctx, nodeCfg, logger)
 	defer stack.Close()
 
-	ethereum, err := eth.New(ctx, stack, ethCfg, logger, tracer)
+	ethereum, err := eth.New(ctx, stack, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {
 		return err
 	}

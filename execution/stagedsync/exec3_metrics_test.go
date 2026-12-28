@@ -1,0 +1,125 @@
+package stagedsync
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/exec"
+	"github.com/erigontech/erigon/execution/state"
+)
+
+func TestProgressLogCompleteBuildsNoFieldsWhenInfoIsFiltered(t *testing.T) {
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.DiscardHandler()))
+	p := NewProgress(0, 0, 0, "test", logger)
+	rs := state.NewStateV3(nil, false, logger)
+	pe := &parallelExecutor{}
+
+	allocs := testing.AllocsPerRun(10, func() { p.LogComplete(rs, pe, 0) })
+	require.Zero(t, allocs)
+}
+
+func TestProgressLogCompleteIsTraceDuringForkValidation(t *testing.T) {
+	for _, tc := range []struct {
+		isForkValidation bool
+		want             log.Lvl
+	}{{true, log.LvlTrace}, {false, log.LvlInfo}} {
+		rec := &levelRecorder{}
+		logger := log.New()
+		logger.SetHandler(rec)
+		p := NewProgress(0, 0, 0, "test", logger)
+		pe := &parallelExecutor{txExecutor: txExecutor{isForkValidation: tc.isForkValidation}}
+
+		p.LogComplete(state.NewStateV3(nil, false, logger), pe, 0)
+
+		require.Equal(t, []log.Lvl{tc.want}, rec.levelsOf(""), "isForkValidation=%v", tc.isForkValidation)
+	}
+}
+
+func TestProgressLogLeavesOutZeroDiagnostics(t *testing.T) {
+	rec := &levelRecorder{}
+	logger := log.New()
+	logger.SetHandler(rec)
+	p := NewProgress(0, 0, 0, "test", logger)
+	extra := []any{"abort", "0", "tdur", time.Duration(0), "rd", "0,a=0,s=0,c=0", "invalid", "13", "buf", "0B/0B"}
+
+	p.log("executed", " parallel", &txExecutor{}, nil, time.Second, 0, 0, 0, 0, 0, 0, 0, extra)
+
+	require.Len(t, rec.records, 1)
+	var keys []any
+	for i := 0; i < len(rec.records[0].Ctx); i += 2 {
+		keys = append(keys, rec.records[0].Ctx[i])
+	}
+	require.Equal(t, []any{"blk", "blks", "blk/s", "txs", "tx/s", "gas/s", "invalid", "buf", "alloc", "sys", "isForkValidation", "isApplyingBlocks"}, keys)
+}
+
+func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
+	_, tx := temporaltest.NewTestTx(t)
+	quiet := log.New()
+	quiet.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.DiscardHandler()))
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	for _, tc := range []struct {
+		isForkValidation bool
+		want             log.Lvl
+	}{{true, log.LvlTrace}, {false, log.LvlDebug}} {
+		t.Run(fmt.Sprint("isForkValidation=", tc.isForkValidation), func(t *testing.T) {
+			rec := &levelRecorder{}
+			log.Root().SetHandler(rec)
+			doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+			require.NoError(t, err)
+			defer doms.Close()
+			sc := cache.NewDefaultStateCache()
+			t.Cleanup(sc.Close)
+			doms.BindStateCache(sc)
+			pe := &parallelExecutor{txExecutor: txExecutor{
+				rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+				progress: NewProgress(0, 0, 0, "test", quiet), isForkValidation: tc.isForkValidation,
+				taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+			}}
+
+			pe.LogExecution()
+
+			require.Equal(t, []log.Lvl{tc.want, tc.want, tc.want}, rec.levelsOf(" stats"))
+		})
+	}
+}
+
+func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
+	_, tx := temporaltest.NewTestTx(t)
+	quiet := log.New()
+	quiet.SetHandler(log.DiscardHandler())
+	doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+	require.NoError(t, err)
+	defer doms.Close()
+	pe := &parallelExecutor{txExecutor: txExecutor{
+		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+		progress:        NewProgress(0, 0, 0, "test", quiet),
+		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+	}}
+	flush := func() { pe.progress.FlushReruns(&pe.txExecutor) }
+
+	for _, tick := range []struct {
+		publish       func()
+		kept, aborted int64
+	}{
+		{pe.LogExecution, 3, 1},
+		{pe.LogExecution, 1, 2},
+		{flush, 2, 5},
+		{flush, 0, 0},
+	} {
+		execs, repeats, aborts := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal), sumExecMetric(mxDiscardsTotal, "abort")
+		pe.keptRuns.Add(tick.kept)
+		pe.reruns[rerunAbort].Add(tick.aborted)
+		tick.publish()
+		require.Equal(t, float64(tick.kept+tick.aborted), sumExecMetric(mxExecsTotal)-execs)
+		require.Equal(t, float64(tick.aborted), sumExecMetric(mxRepeatsTotal)-repeats)
+		require.Equal(t, float64(tick.aborted), sumExecMetric(mxDiscardsTotal, "abort")-aborts)
+	}
+}

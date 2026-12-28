@@ -81,6 +81,10 @@ func (*forkChoiceSpectestEngine) ForkChoiceUpdate(context.Context, common.Hash, 
 	return nil, nil
 }
 
+func (*forkChoiceSpectestEngine) ForkChoiceUpdateHead(context.Context, common.Hash, common.Hash, common.Hash, clparams.StateVersion) (bool, error) {
+	return false, nil
+}
+
 func (*forkChoiceSpectestEngine) SupportInsertion() bool { return false }
 
 func (*forkChoiceSpectestEngine) InsertBlocks(context.Context, []*types.Block) error {
@@ -344,7 +348,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 	emitters := beaconevents.NewEventEmitter()
 	_, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	ethClock := eth_clock.NewEthereumClock(genesisState.GenesisTime(), genesisState.GenesisValidatorsRoot(), beaconConfig)
-	blobStorage := blob_storage.NewBlobStore(mdbxtest.New(t, "/tmp", dbcfg.ChainDB), afero.NewMemMapFs())
+	blobStorage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), &clparams.MainnetBeaconConfig, emitters)
 	peerDasState := peerdasstate.NewPeerDasState(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{})
 	peerDas := das.NewPeerDas(nil, &clparams.MainnetBeaconConfig, &clparams.CaplinConfig{}, columnStorage, blobStorage, nil, enode.ID{}, ethClock, peerDasState, nil, nil, nil)
@@ -379,7 +383,8 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttesterSlashing(data, false)
+			// The spec handler has no EIP-8560 check. OnAttesterSlashing adds the one for slashings outside blocks.
+			err = forkStore.OnBlockAttesterSlashing(data)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -424,10 +429,9 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 					column := cltypes.NewDataColumnSidecar()
 					err := spectest.ReadSsz(root, c.Version(), filename+".ssz_snappy", column)
 					require.NoError(t, err, stepstr)
-					if das.VerifyDataColumnSidecar(column) && das.VerifyDataColumnSidecarInclusionProof(column) && das.VerifyDataColumnSidecarKZGProofs(column) {
-						// write to columnStorage
-						blockRoot, err := blk.Block.HashSSZ()
-						require.NoError(t, err)
+					blockRoot, err := blk.Block.HashSSZ()
+					require.NoError(t, err)
+					if das.VerifyDataColumnSidecarForBlock(column, blockRoot) && das.VerifyDataColumnSidecarKZGProofs(column) {
 						err = columnStorage.WriteColumnSidecars(ctx, blockRoot, int64(column.Index), column)
 						require.NoError(t, err)
 					} else {
@@ -444,6 +448,13 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			err = forkStore.OnBlock(ctx, blk, true, true, true)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
+				// An on_block step also delivers the attester slashings of the block.
+				blk.Block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
+					if err := forkStore.OnBlockAttesterSlashing(slashing); !errors.Is(err, forkchoice.ErrIgnore) {
+						require.NoError(t, err, stepstr)
+					}
+					return true
+				})
 			} else {
 				require.Error(t, err, stepstr)
 			}

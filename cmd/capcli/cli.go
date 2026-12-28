@@ -33,11 +33,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/blobfetch"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -57,11 +57,13 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -83,6 +85,27 @@ type chainCfg struct {
 
 type outputFolder struct {
 	Datadir string
+}
+
+// lockDatadir takes the lock that a running node holds on the datadir, then creates the datadir's
+// directories. Call unlock only after every database in the datadir is closed.
+func (o outputFolder) lockDatadir() (dirs datadir.Dirs, unlock func(), err error) {
+	unlock, err = tryLockDatadir(datadir.Open(o.Datadir))
+	if err != nil {
+		return dirs, nil, err
+	}
+	return datadir.New(o.Datadir), unlock, nil
+}
+
+func tryLockDatadir(dirs datadir.Dirs) (unlock func(), err error) {
+	unlock, err = dirs.TryFlock()
+	if errors.Is(err, datadir.ErrDataDirLocked) {
+		return nil, fmt.Errorf("stop the node that uses the datadir first: %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock the datadir: %w", err)
+	}
+	return unlock, nil
 }
 
 type withSentinel struct {
@@ -115,34 +138,42 @@ type Chain struct {
 }
 
 func (c *Chain) Run(ctx context.Context) error {
-	s, err := c.withSentinel.connectSentinel()
+	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
-	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
+	s, err := c.withSentinel.connectSentinel()
 	if err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
-
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
 	csn := freezeblocks.NewCaplinSnapshots(freezingCfg, beaconConfig, dirs, log.Root())
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType).GetLatestBeaconState(ctx)
+	defer csn.Close()
+	genesisValidatorsRoot, err := initial_state.GetGenesisValidatorsRoot(networkType)
+	if err != nil {
+		return err
+	}
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}
 
 	ethClock := eth_clock.NewEthereumClock(bs.GenesisTime(), bs.GenesisValidatorsRoot(), beaconConfig)
-	db, blobStorage, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer closeDBs()
 
 	beacon := rpc.NewBeaconRpcP2P(ctx, s, beaconConfig, ethClock)
 
@@ -169,12 +200,12 @@ func (c *Chain) Run(ctx context.Context) error {
 
 	downloader := network.NewBackwardBeaconDownloader(ctx, beacon, nil, nil, db, beaconConfig)
 	downloader.SetCurrentSlotSampler(ethClock.GetCurrentSlot)
-	downloader.SetGloasSuccessorValidator(network.NewGloasSuccessorValidator(bs, bRoot))
+	downloader.SetGloasSuccessorValidator(network.NewGloasSuccessorValidator(bs, bRoot, false))
 	downloader.SetGloasEnvelopeSignatureValidator(bs)
 	if urls := clparams.GetAllCheckpointSyncEndpoints(networkType); len(urls) > 0 {
 		downloader.SetHTTPFallbackURL(urls[0])
 	}
-	cfg := stages.StageHistoryReconstruction(downloader, antiquary.NewAntiquary(ctx, nil, nil, nil, nil, dirs, nil, nil, nil, nil, nil, nil, nil, false, false, false, false, nil), csn, db, nil, beaconConfig, clparams.CaplinConfig{}, true, bRoot, bs.Slot(), "/tmp", 300*time.Millisecond, nil, nil, blobStorage, log.Root(), nil, nil)
+	cfg := stages.StageHistoryReconstruction(downloader, antiquary.NewAntiquary(ctx, nil, nil, nil, nil, dirs, nil, nil, nil, nil, nil, nil, nil, false, false, false, false, 0, nil, nil), csn, db, nil, beaconConfig, clparams.CaplinConfig{}, true, bRoot, bs.Slot(), "/tmp", 300*time.Millisecond, nil, nil, blobStorage, log.Root(), nil, nil)
 	return stages.SpawnStageHistoryDownload(cfg, ctx, log.Root())
 }
 
@@ -186,16 +217,16 @@ type ChainEndpoint struct {
 }
 
 func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfig *clparams.BeaconChainConfig, uri string, expectedBlockRoot *common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	log.Debug("[Checkpoint Sync] Requesting beacon block", "endpoint", redactEndpoint(uri))
+	log.Debug("[Checkpoint Sync] Requesting beacon block", "endpoint", blobfetch.RedactEndpoint(uri))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
-		return nil, redactURLError(err)
+		return nil, blobfetch.RedactURLError(err)
 	}
 
 	req.Header.Set("Accept", "application/octet-stream")
 	r, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, redactURLError(err)
+		return nil, blobfetch.RedactURLError(err)
 	}
 	defer func() {
 		err = r.Body.Close()
@@ -203,7 +234,7 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -230,76 +261,26 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	return block, nil
 }
 
-// maxBlobSidecarJSONSize bounds one sidecar in a JSON response: the hex blob is 256 KiB.
-const maxBlobSidecarJSONSize = 512 << 10
-
-// retrieveBlobsFromRemoteEndpoint fetches the blob sidecars of root from a beacon API base URL, which
-// may carry a query such as an API key. A response with more than maxSidecars entries is refused
-// before they are decoded: an empty entry is a few bytes on the wire but a whole blob in memory.
-func retrieveBlobsFromRemoteEndpoint(ctx context.Context, endpoint string, root common.Hash, maxSidecars int) ([]*cltypes.BlobSidecar, error) {
-	base, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, redactURLError(err)
-	}
-	blobUri := base.JoinPath("eth/v1/beacon/blob_sidecars", fmt.Sprintf("0x%x", root))
-	log.Debug("[Blob Retrieval] Requesting blob sidecars", "endpoint", redactURL(base), "blockRoot", root)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobUri.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, redactURLError(err)
-	}
-	defer r.Body.Close()
-
-	if r.StatusCode == http.StatusNotFound {
-		// No blobs for this block (pre-Deneb or no blob transactions)
-		return nil, nil
-	}
-	if r.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("blob retrieval failed, bad status code %d", r.StatusCode)
-	}
-
-	var blobsResponse struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	body := io.LimitReader(r.Body, int64(maxSidecars+1)*maxBlobSidecarJSONSize)
-	if err := json.NewDecoder(body).Decode(&blobsResponse); err != nil {
-		return nil, fmt.Errorf("blob retrieval decode failed %w", err)
-	}
-	if len(blobsResponse.Data) > maxSidecars {
-		return nil, fmt.Errorf("blob response has %d sidecars, the block has %d commitments", len(blobsResponse.Data), maxSidecars)
-	}
-	sidecars := make([]*cltypes.BlobSidecar, len(blobsResponse.Data))
-	for i, raw := range blobsResponse.Data {
-		sidecars[i] = &cltypes.BlobSidecar{}
-		if err := sidecars[i].UnmarshalJSON(raw); err != nil {
-			return nil, fmt.Errorf("blob retrieval decode failed %w", err)
-		}
-	}
-	return sidecars, nil
-}
-
 func (c *ChainEndpoint) Run(ctx context.Context) error {
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
-	if !validEndpoint(c.Endpoint) {
+	if !blobfetch.ValidEndpoint(c.Endpoint) {
 		return errors.New("--endpoint is not an http or https URL with a host")
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
-	db, blobDB, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer unlock()
+	db, blobDB, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 
 	// open caplin snapshots too
 	freezingCfg := ethconfig.Defaults.Snapshot
@@ -312,14 +293,15 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 	snr := freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig)
 	defer csn.Close()
 
-	baseUri, err := url.JoinPath(c.Endpoint, "eth/v2/beacon/blocks")
+	baseUri, err := url.Parse(c.Endpoint)
 	if err != nil {
 		return err
 	}
+	blocksUri := baseUri.JoinPath("eth/v2/beacon/blocks")
 
-	log.Info("Hooked", "endpoint", redactEndpoint(c.Endpoint))
+	log.Info("Hooked", "endpoint", blobfetch.RedactEndpoint(c.Endpoint))
 	// Let's fetch the head first
-	currentBlock, err := retrieveAndSanitizeBlockFromRemoteEndpoint(ctx, beaconConfig, baseUri+"/head", nil)
+	currentBlock, err := retrieveAndSanitizeBlockFromRemoteEndpoint(ctx, beaconConfig, blocksUri.JoinPath("head").String(), nil)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve head: %w", err)
 	}
@@ -338,12 +320,13 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 	if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, currentBlock, true); err != nil {
 		return err
 	}
-	if err := c.storeBlobsForBlock(ctx, blobDB, beaconConfig, currentBlock); err != nil {
+	if err := c.storeBlobsForBlock(ctx, blobDB, beaconConfig, currentBlock, nil); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	child := currentBlock
 	previousLogBlock := currentBlock.Block.Slot
 
 	logInterval := time.NewTicker(30 * time.Second)
@@ -359,7 +342,7 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 		stringifiedRoot := common.Bytes2Hex(currentRoot[:])
 
 		// Let's fetch the head first
-		currentBlock, err := retrieveAndSanitizeBlockFromRemoteEndpoint(ctx, beaconConfig, fmt.Sprintf("%s/0x%s", baseUri, stringifiedRoot), (*common.Hash)(&currentRoot))
+		currentBlock, err := retrieveAndSanitizeBlockFromRemoteEndpoint(ctx, beaconConfig, blocksUri.JoinPath("0x"+stringifiedRoot).String(), (*common.Hash)(&currentRoot))
 		if err != nil {
 			return false, fmt.Errorf("failed to retrieve block 0x%s: %w", stringifiedRoot, err)
 		}
@@ -370,9 +353,10 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, currentBlock, true); err != nil {
 			return false, err
 		}
-		if err := c.storeBlobsForBlock(ctx, blobDB, beaconConfig, currentBlock); err != nil {
+		if err := c.storeBlobsForBlock(ctx, blobDB, beaconConfig, currentBlock, child); err != nil {
 			return false, err
 		}
+		child = currentBlock
 
 		currentRoot = currentBlock.Block.ParentRoot
 		currentSlot := currentBlock.Block.Slot
@@ -401,17 +385,16 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 
 				// Look the blobs up under the walked root: before Gloas the stored body has no execution
 				// transactions or withdrawals, so its own hash is not the block root.
-				kzgCommitments := 0
-				if c := block.Block.Body.GetBlobKzgCommitments(); c != nil {
-					kzgCommitments = c.Len()
+				if n := expectedBlobsForChild(block, child); n > 0 {
+					stored, err := blob_storage.BlobsStored(ctx, blobDB, *slot, currentRoot, n)
+					if err != nil {
+						return false, err
+					}
+					if !stored {
+						break
+					}
 				}
-				stored, err := localBlobsStored(ctx, blobDB, *slot, currentRoot, kzgCommitments)
-				if err != nil {
-					return false, err
-				}
-				if !stored {
-					break
-				}
+				child = block
 			}
 			currentRoot, err = beacon_indicies.ReadParentBlockRoot(tx, currentRoot)
 			if err != nil {
@@ -454,16 +437,21 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 	if _, _, _, err := clparams.GetConfigsByNetworkName(c.Chain); err != nil {
 		return err
 	}
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started chain download", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	var to uint64
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
 		if c.To == 0 {
@@ -476,12 +464,7 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 		return err
 	}
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
-
-	return freezeblocks.DumpBeaconBlocks(ctx, db, 0, to, salt, dirs, estimate.CompressSnapshot.Workers(), log.LvlInfo, log.Root())
+	return freezeblocks.DumpBeaconBlocks(ctx, db, 0, to, 0, dirs, estimate.CompressSnapshot.Workers(), log.LvlInfo, log.Root())
 }
 
 type CheckSnapshots struct {
@@ -495,17 +478,22 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain, "datadir", c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
-
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
 	}
+	defer closeDBs()
 	var to uint64
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
@@ -526,6 +514,7 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 
 	genesisHeader, _, _, err := csn.ReadHeader(0, nil)
 	if err != nil {
@@ -577,22 +566,26 @@ type LoopSnapshots struct {
 }
 
 func (c *LoopSnapshots) Run(ctx context.Context) error {
-	c.withProfile()
-
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started the checking process", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	c.withProfile()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started the checking process", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	var to uint64
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
@@ -613,6 +606,7 @@ func (c *LoopSnapshots) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 
 	br := &snapshot_format.MockBlockReader{}
 	snReader := freezeblocks.NewBeaconSnapshotReader(csn, br, beaconConfig)
@@ -641,11 +635,19 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dirs := datadir.New(r.Datadir)
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := r.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 
 	tx, err := db.BeginRo(ctx)
@@ -660,6 +662,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err := allSnapshots.OpenFolder(); err != nil {
 		return err
 	}
+	defer allSnapshots.Close()
 	if err := state_accessors.ReadValidatorsTable(tx, vt); err != nil {
 		return err
 	}
@@ -672,6 +675,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return fmt.Errorf("opening chaindata for EL payload reads: %w", err)
 	}
 	defer chainDB.Close()
+	if err := dbstate.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 	erigonDBSettings, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), false)
 	if err != nil {
 		return err
@@ -694,6 +700,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 	snr := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 	gSpot, err := initial_state.GetGenesisState(ctx, t)
 	if err != nil {
@@ -705,11 +712,13 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err := stateSn.OpenFolder(); err != nil {
 		return err
 	}
-	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(log.Root(), stateSn, vt); err != nil {
+	defer stateSn.Close()
+	if _, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, log.Root(), stateSn, vt); err != nil {
 		return err
 	}
 
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t).GetLatestBeaconState(ctx)
+	genesisValidatorsRoot := gSpot.GenesisValidatorsRoot()
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}
@@ -777,32 +786,32 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if hRoot != wRoot {
 		haveState.PrintLeaves()
 		wantState.PrintLeaves()
-		for i := 0; i < haveState.ValidatorLength(); i++ {
-			haveState.ValidatorSet().Get(i)
+		for i := range min(haveState.ValidatorLength(), wantState.ValidatorLength()) {
+			have, want := haveState.ValidatorSet().Get(i), wantState.ValidatorSet().Get(i)
 			// Compare each field
-			if haveState.ValidatorSet().Get(i).PublicKey() != wantState.ValidatorSet().Get(i).PublicKey() {
-				log.Error("PublicKey mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).PublicKey(), "want", wantState.ValidatorSet().Get(i).PublicKey())
+			if have.PublicKey() != want.PublicKey() {
+				log.Error("PublicKey mismatch", "index", i, "have", have.PublicKey(), "want", want.PublicKey())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawalCredentials() != wantState.ValidatorSet().Get(i).WithdrawalCredentials() {
-				log.Error("WithdrawalCredentials mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawalCredentials(), "want", wantState.ValidatorSet().Get(i).WithdrawalCredentials())
+			if have.WithdrawalCredentials() != want.WithdrawalCredentials() {
+				log.Error("WithdrawalCredentials mismatch", "index", i, "have", have.WithdrawalCredentials(), "want", want.WithdrawalCredentials())
 			}
-			if haveState.ValidatorSet().Get(i).EffectiveBalance() != wantState.ValidatorSet().Get(i).EffectiveBalance() {
-				log.Error("EffectiveBalance mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).EffectiveBalance(), "want", wantState.ValidatorSet().Get(i).EffectiveBalance())
+			if have.EffectiveBalance() != want.EffectiveBalance() {
+				log.Error("EffectiveBalance mismatch", "index", i, "have", have.EffectiveBalance(), "want", want.EffectiveBalance())
 			}
-			if haveState.ValidatorSet().Get(i).Slashed() != wantState.ValidatorSet().Get(i).Slashed() {
-				log.Error("Slashed mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).Slashed(), "want", wantState.ValidatorSet().Get(i).Slashed())
+			if have.Slashed() != want.Slashed() {
+				log.Error("Slashed mismatch", "index", i, "have", have.Slashed(), "want", want.Slashed())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch() != wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch() {
-				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch())
+			if have.ActivationEligibilityEpoch() != want.ActivationEligibilityEpoch() {
+				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", have.ActivationEligibilityEpoch(), "want", want.ActivationEligibilityEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEpoch() != wantState.ValidatorSet().Get(i).ActivationEpoch() {
-				log.Error("ActivationEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEpoch())
+			if have.ActivationEpoch() != want.ActivationEpoch() {
+				log.Error("ActivationEpoch mismatch", "index", i, "have", have.ActivationEpoch(), "want", want.ActivationEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ExitEpoch() != wantState.ValidatorSet().Get(i).ExitEpoch() {
-				log.Error("ExitEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ExitEpoch(), "want", wantState.ValidatorSet().Get(i).ExitEpoch())
+			if have.ExitEpoch() != want.ExitEpoch() {
+				log.Error("ExitEpoch mismatch", "index", i, "have", have.ExitEpoch(), "want", want.ExitEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawableEpoch() != wantState.ValidatorSet().Get(i).WithdrawableEpoch() {
-				log.Error("WithdrawableEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawableEpoch(), "want", wantState.ValidatorSet().Get(i).WithdrawableEpoch())
+			if have.WithdrawableEpoch() != want.WithdrawableEpoch() {
+				log.Error("WithdrawableEpoch mismatch", "index", i, "have", have.WithdrawableEpoch(), "want", want.WithdrawableEpoch())
 			}
 		}
 		return fmt.Errorf("state mismatch: got %s, want %s", common.Hash(hRoot), common.Hash(wRoot))
@@ -819,75 +828,102 @@ type ArchiveSanitizer struct {
 	FaultOut     string
 }
 
-func getHead(ctx context.Context, beaconApiURL string) (uint64, error) {
-	headResponse := map[string]any{}
-	req, err := http.NewRequestWithContext(ctx, "GET", beaconApiURL+"/eth/v2/debug/beacon/heads", nil)
+func getBeaconJSON(ctx context.Context, beaconApiURL, path string, out any) (int, error) {
+	base, err := url.Parse(beaconApiURL)
 	if err != nil {
-		return 0, redactURLError(err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath(path).String(), nil)
 	if err != nil {
-		return 0, redactURLError(err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&headResponse); err != nil {
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("beacon %s: bad status code %d", path, resp.StatusCode)
+	}
+	if err := json.NewDecoder(blobfetch.RedactBody(resp.Body)).Decode(out); err != nil {
+		return resp.StatusCode, fmt.Errorf("beacon %s: %w", path, err)
+	}
+	return resp.StatusCode, nil
+}
+
+func getHead(ctx context.Context, beaconApiURL string) (uint64, error) {
+	var headResponse struct {
+		Data []struct {
+			Slot string `json:"slot"`
+		} `json:"data"`
+	}
+	if _, err := getBeaconJSON(ctx, beaconApiURL, "eth/v2/debug/beacon/heads", &headResponse); err != nil {
 		return 0, err
 	}
-	data := headResponse["data"].([]any)
-	if len(data) == 0 {
-		return 0, errors.New("no head found")
+	if len(headResponse.Data) == 0 {
+		return 0, errors.New("beacon eth/v2/debug/beacon/heads: no head found")
 	}
-	head := data[0].(map[string]any)
-	slotStr, ok := head["slot"].(string)
-	if !ok {
-		return 0, errors.New("no slot found")
-	}
-	slot, err := strconv.ParseUint(slotStr, 10, 64)
+	slot, err := strconv.ParseUint(headResponse.Data[0].Slot, 10, 64)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("beacon eth/v2/debug/beacon/heads: invalid beacon head slot")
 	}
 	return slot, nil
 }
 
+var errNoStateRoot = errors.New("no state root found")
+
+type beaconRoot struct {
+	hash common.Hash
+}
+
+func (r *beaconRoot) UnmarshalJSON(b []byte) error {
+	var s *string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	if s == nil || *s == "" {
+		return errNoStateRoot
+	}
+	if err := r.hash.UnmarshalText([]byte(*s)); err != nil {
+		return err
+	}
+	if r.hash == (common.Hash{}) {
+		return errNoStateRoot
+	}
+	return nil
+}
+
 func getStateRootAtSlot(ctx context.Context, beaconApiURL string, slot uint64) (common.Hash, error) {
-	response := map[string]any{}
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/eth/v1/beacon/states/%d/root", beaconApiURL, slot), nil)
-	if err != nil {
-		return common.Hash{}, redactURLError(err)
+	var response struct {
+		Data struct {
+			Root beaconRoot `json:"root"`
+		} `json:"data"`
 	}
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return common.Hash{}, redactURLError(err)
-	}
-	if resp.StatusCode == http.StatusNotFound {
+	path := fmt.Sprintf("eth/v1/beacon/states/%d/root", slot)
+	status, err := getBeaconJSON(ctx, beaconApiURL, path, &response)
+	if status == http.StatusNotFound {
 		return common.Hash{}, nil
 	}
-	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+	if err != nil {
 		return common.Hash{}, err
 	}
-	data := response["data"].(map[string]any)
-	if len(data) == 0 {
-		return common.Hash{}, errors.New("no head found")
+	if response.Data.Root.hash == (common.Hash{}) {
+		return common.Hash{}, fmt.Errorf("beacon %s: %w", path, errNoStateRoot)
 	}
-	rootStr := data["root"].(string)
-
-	return common.HexToHash(rootStr), nil
+	return response.Data.Root.hash, nil
 }
 
 func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfig, uri string, slot uint64) (*state.CachingBeaconState, error) {
-	log.Info("[Checkpoint Sync] Requesting beacon state", "endpoint", redactEndpoint(uri), "slot", slot)
+	log.Info("[Checkpoint Sync] Requesting beacon state", "endpoint", blobfetch.RedactEndpoint(uri), "slot", slot)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
-		return nil, redactURLError(err)
+		return nil, blobfetch.RedactURLError(err)
 	}
 
 	req.Header.Set("Accept", "application/octet-stream")
 	r, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, redactURLError(err)
+		return nil, blobfetch.RedactURLError(err)
 	}
 	defer func() {
 		err = r.Body.Close()
@@ -895,7 +931,7 @@ func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -915,6 +951,10 @@ func (a *ArchiveSanitizer) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	base, err := url.Parse(a.BeaconApiURL)
+	if err != nil {
+		return blobfetch.RedactURLError(err)
+	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 
 	// retrieve the head slot first through /eth/v2/debug/beacon/heads
@@ -931,7 +971,7 @@ func (a *ArchiveSanitizer) Run(ctx context.Context) error {
 		if stateRoot == (common.Hash{}) {
 			continue
 		}
-		state, err := getBeaconState(ctx, beaconConfig, fmt.Sprintf("%s/eth/v2/debug/beacon/states/%d", a.BeaconApiURL, i), i)
+		state, err := getBeaconState(ctx, beaconConfig, base.JoinPath(fmt.Sprintf("eth/v2/debug/beacon/states/%d", i)).String(), i)
 		if err != nil {
 			return err
 		}
@@ -956,6 +996,68 @@ func (a *ArchiveSanitizer) Run(ctx context.Context) error {
 	return nil
 }
 
+type CompareRoots struct {
+	Ref, Target string
+	From, To    uint64
+	OutCSV      string
+}
+
+func (c *CompareRoots) Run(ctx context.Context) (err error) {
+	if c.From >= c.To {
+		return errors.New("--from must be less than --to")
+	}
+	nodes := [...]struct{ name, url string }{{"ref", c.Ref}, {"target", c.Target}}
+	for _, node := range nodes {
+		if !blobfetch.ValidEndpoint(node.url) {
+			return fmt.Errorf("--%s is not an http or https URL with a host", node.name)
+		}
+	}
+	out, err := os.Create(c.OutCSV)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+	if _, err := fmt.Fprintln(out, "slot,result,ref_root,target_root,ref_ns,target_ns"); err != nil {
+		return err
+	}
+	order := [2]int{0, 1}
+	var mismatched, missing uint64
+	for slot := c.From; slot < c.To; slot++ {
+		var roots [2]string
+		var elapsed [2]time.Duration
+		for _, i := range order {
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			start := time.Now()
+			root, err := getStateRootAtSlot(reqCtx, nodes[i].url, slot)
+			elapsed[i] = time.Since(start)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", nodes[i].name, err)
+			}
+			if root != (common.Hash{}) {
+				roots[i] = root.Hex()
+			}
+		}
+		order[0], order[1] = order[1], order[0]
+		result := "match"
+		switch {
+		case roots[0] == "" || roots[1] == "":
+			result = "missing"
+			missing++
+		case roots[0] != roots[1]:
+			result = "mismatch"
+			mismatched++
+		}
+		if _, err := fmt.Fprintf(out, "%d,%s,%s,%s,%d,%d\n", slot, result, roots[0], roots[1], elapsed[0].Nanoseconds(), elapsed[1].Nanoseconds()); err != nil {
+			return err
+		}
+	}
+	if mismatched != 0 || missing != 0 {
+		return fmt.Errorf("state roots: %d mismatched, %d missing", mismatched, missing)
+	}
+	return nil
+}
+
 type BenchmarkNode struct {
 	chainCfg
 	BaseURL  string
@@ -971,6 +1073,10 @@ func (b *BenchmarkNode) Run(ctx context.Context) error {
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(b.Chain)
 	if err != nil {
 		return err
+	}
+	base, err := url.Parse(b.BaseURL)
+	if err != nil {
+		return blobfetch.RedactURLError(err)
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 
@@ -997,10 +1103,15 @@ func (b *BenchmarkNode) Run(ctx context.Context) error {
 	}
 
 	for i := uint64(startSlot); i < headSlot; i += uint64(interval) {
-		uri := b.BaseURL + b.Endpoint
-		uri = strings.Replace(uri, "{slot}", strconv.FormatUint(i, 10), 1)
-		uri = strings.Replace(uri, "{epoch}", strconv.FormatUint(i/beaconConfig.SlotsPerEpoch, 10), 1)
-		elapsed, err := timeRequest(ctx, uri, b.Accept, b.Method, b.Body)
+		path := strings.Replace(b.Endpoint, "{slot}", strconv.FormatUint(i, 10), 1)
+		path = strings.Replace(path, "{epoch}", strconv.FormatUint(i/beaconConfig.SlotsPerEpoch, 10), 1)
+		ref, err := url.Parse(path)
+		if err != nil {
+			return blobfetch.RedactURLError(err)
+		}
+		u := base.JoinPath(ref.EscapedPath())
+		u.RawQuery = joinRawQueries(base.RawQuery, ref.RawQuery)
+		elapsed, err := timeRequest(ctx, u.String(), b.Accept, b.Method, b.Body)
 		if err != nil {
 			log.Warn("Failed to benchmark", "slot", i, "error", err)
 			continue
@@ -1014,10 +1125,21 @@ func (b *BenchmarkNode) Run(ctx context.Context) error {
 	return nil
 }
 
+func joinRawQueries(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "&" + b
+	}
+}
+
 func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, method, uri, nil)
 	if err != nil {
-		return 0, redactURLError(err)
+		return 0, blobfetch.RedactURLError(err)
 	}
 	if method == "POST" {
 		req.Body = io.NopCloser(strings.NewReader(body))
@@ -1026,13 +1148,13 @@ func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Du
 	start := time.Now()
 	r, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, redactURLError(err)
+		return 0, blobfetch.RedactURLError(err)
 	}
 	defer r.Body.Close()
 	if r.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("bad status code %d", r.StatusCode)
 	}
-	_, err = io.ReadAll(r.Body) // we wait for the body to be read
+	_, err = io.ReadAll(blobfetch.RedactBody(r.Body)) // we wait for the body to be read
 	if err != nil {
 		return 0, err
 	}
@@ -1047,6 +1169,45 @@ type BlobArchiveStoreCheck struct {
 	chainCfg
 	outputFolder
 	FromSlot uint64
+	MinSlot  uint64
+}
+
+type blobSlotRange struct{ first, last uint64 }
+
+type blobSlotRanges []blobSlotRange
+
+func hotBlobRanges(segments []*snapshotsync.VisibleSegment, first, last uint64) blobSlotRanges {
+	var ranges blobSlotRanges
+	for _, segment := range segments {
+		if segment.From() > last {
+			break
+		}
+		if first < segment.From() {
+			ranges = append(ranges, blobSlotRange{first, segment.From() - 1})
+		}
+		first = max(first, segment.To())
+	}
+	if first <= last {
+		ranges = append(ranges, blobSlotRange{first, last})
+	}
+	return ranges
+}
+
+func (ranges blobSlotRanges) backward(yield func(uint64) bool) {
+	for _, slots := range slices.Backward(ranges) {
+		for slot := slots.last; slot >= slots.first; slot-- {
+			if !yield(slot) {
+				return
+			}
+			if slot == slots.first {
+				break
+			}
+		}
+	}
+}
+
+func (b *BlobArchiveStoreCheck) storeCheckRanges(cfg *clparams.BeaconChainConfig, segments []*snapshotsync.VisibleSegment) blobSlotRanges {
+	return hotBlobRanges(segments, max(cfg.DenebForkEpoch*cfg.SlotsPerEpoch, b.MinSlot), b.FromSlot)
 }
 
 func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
@@ -1054,16 +1215,20 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-	log.Info("Started archive node checking", "chain", b.Chain)
-
-	dirs := datadir.New(b.Datadir)
-
-	db, blobStorage, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := b.lockDatadir()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer unlock()
+
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+	log.Info("Started archive node checking", "chain", b.Chain)
+
+	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = b.Chain
@@ -1071,35 +1236,30 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 	snr := freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig)
 
-	targetSlot := storeCheckFloor(beaconConfig, csn.FrozenBlobs())
+	view := csn.View()
+	defer view.Close()
+	ranges := b.storeCheckRanges(beaconConfig, view.BlobSidecars())
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	mismatched, unresolved, err := checkBlobStore(ctx, tx, snr, blobStorage, b.FromSlot, targetSlot, b.RemoveMismatched)
+	mismatched, unresolved, err := checkBlobStore(ctx, tx, snr, blobStorage, ranges, b.RemoveMismatched)
 	log.Info("Blob archive store check finished", "mismatchedSlots", mismatched, "unresolvedSlots", unresolved,
-		"scannedFrom", b.FromSlot, "scannedTo", targetSlot, "removed", b.RemoveMismatched)
+		"scannedRanges", ranges, "removed", b.RemoveMismatched)
 	return err
 }
 
-// storeCheckFloor is the lowest slot the store check scans. Below the frozen blob frontier the API
-// serves sidecars from segments and the store holds none by design, so a slot there could only be
-// reported as a false mismatch, and --remove-mismatched would delete what the store holds.
-func storeCheckFloor(beaconConfig *clparams.BeaconChainConfig, frozenBlobs uint64) uint64 {
-	return max(beaconConfig.DenebForkEpoch*beaconConfig.SlotsPerEpoch, frozenBlobs)
-}
-
 // checkBlobStore reports how many blob-bearing slots hold a different number of sidecars than
-// their block commits to, and how many could not be checked at all. Unresolved slots are an error:
+// their block commits to (a Gloas block whose payload was skipped may also hold none), and how many
+// could not be checked at all. Unresolved slots are an error:
 // an audit that silently skips them reports completeness it never established.
-func checkBlobStore(ctx context.Context, tx kv.Tx, snr freezeblocks.BeaconSnapshotReader, blobStorage blob_storage.BlobStorage, fromSlot, targetSlot uint64, removeMismatched bool) (uint64, uint64, error) {
+func checkBlobStore(ctx context.Context, tx kv.Tx, snr freezeblocks.BeaconSnapshotReader, blobStorage blob_storage.BlobStorage, ranges blobSlotRanges, removeMismatched bool) (uint64, uint64, error) {
 	var mismatched, unresolved uint64
-	// done is set from the slot just checked, so the countdown neither wraps below a floor of 0 (a
-	// chain with Deneb at genesis) nor overflows at the largest fromSlot.
-	for i, done := fromSlot, fromSlot < targetSlot; !done; i, done = i-1, i == targetSlot {
+	for i := range ranges.backward {
 		blk, err := snr.ReadBeaconBlockBodyBySlot(ctx, tx, i)
 		if err != nil {
 			return mismatched, unresolved, err
@@ -1129,17 +1289,21 @@ func checkBlobStore(ctx context.Context, tx kv.Tx, snr freezeblocks.BeaconSnapsh
 		if err != nil {
 			return mismatched, unresolved, err
 		}
-		wantBlobs := 0
-		if c := blk.Block.Body.GetBlobKzgCommitments(); c != nil {
-			wantBlobs = c.Len()
+		wantBlobs, payloadUnresolved, err := blobfetch.ExpectedBlobs(ctx, tx, snr, blockRoot, blk)
+		if err != nil {
+			return mismatched, unresolved, err
 		}
-		// A count row does not prove its sidecar files are on disk, so a matching count is not
-		// evidence the store can still serve the slot. Stat each expected file rather than reading
-		// it back: the scan runs to the Deneb fork, so decoding every blob is not affordable, and
-		// an absent file is the failure this has to catch.
+		if payloadUnresolved && haveBlobs == 0 {
+			unresolved++
+			log.Warn("Slot has an unknown payload status, cannot be checked", "slot", i, "blockRoot", fmt.Sprintf("%x", blockRoot))
+			continue
+		}
+		if wantBlobs == 0 && haveBlobs > 0 {
+			wantBlobs = blobfetch.BlobCount(blk)
+		}
 		missingIndex := -1
 		if haveBlobs == uint32(wantBlobs) {
-			for idx := 0; idx < wantBlobs; idx++ {
+			for idx := range wantBlobs {
 				present, err := blobStorage.BlobSidecarExists(ctx, i, blockRoot, uint64(idx))
 				if err != nil {
 					return mismatched, unresolved, err
@@ -1163,7 +1327,7 @@ func checkBlobStore(ctx context.Context, tx kv.Tx, snr freezeblocks.BeaconSnapsh
 		}
 	}
 	if unresolved > 0 {
-		return mismatched, unresolved, fmt.Errorf("%d slots could not be checked: no canonical block root, so the index is incomplete over this range", unresolved)
+		return mismatched, unresolved, fmt.Errorf("%d slots could not be checked: no canonical block root or unknown payload status, so the audit is incomplete over this range", unresolved)
 	}
 	return mismatched, unresolved, nil
 }
@@ -1181,16 +1345,21 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, blobStorage, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started chain download", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	var to uint64
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
 		if c.To == 0 {
@@ -1222,15 +1391,10 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	}
 	log.Info("Dumping blob segments", "segments", len(starts), "to", to, "frozenBlocks", frozenBlocks, "overwrite", c.Overwrite)
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
-
 	blobCount := freezeblocks.BlobCountFromBlocks(ctx, csn, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig))
 
 	for _, start := range starts {
-		if err := dumpBlobSegment(ctx, db, blobStorage, start, salt, dirs, blobCount); err != nil {
+		if err := dumpBlobSegment(ctx, db, blobStorage, start, 0, dirs, blobCount); err != nil {
 			return err
 		}
 	}
@@ -1276,7 +1440,7 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 				continue
 			}
 			if i := slices.IndexFunc(pinned, covers); i >= 0 {
-				return nil, fmt.Errorf("%s pins slots %d-%d in %s, so it is repaired by downloading it again, not by overwriting it", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
+				return nil, fmt.Errorf("%s pins slots %d-%d in %s; rebuild it with capcli blob-snapshots-repair", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
 			}
 			if i := slices.IndexFunc(onDisk, func(f snaptype.FileInfo) bool { return covers(f) && f.Version != current }); i >= 0 {
 				return nil, fmt.Errorf("%s covers slots %d-%d at a version other than %s, so overwriting it would leave two segments for one range", onDisk[i].Name(), start, end, current)
@@ -1287,20 +1451,31 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 	return starts, nil
 }
 
+func readPreverified(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	hashes, err := downloader.ParseChainToml(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return hashes, nil
+}
+
 func frozenBlobSegments(dirs datadir.Dirs) (onDisk, pinned []snaptype.FileInfo, lockFound bool, err error) {
 	onDisk, err = snaptype.Segments(dirs.Snap)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	lock, err := os.ReadFile(dirs.PreverifiedPath())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	hashes, err := readPreverified(dirs.PreverifiedPath())
+	if err != nil {
 		return nil, nil, false, err
 	}
-	lockFound = err == nil
-	var hashes map[string]string
-	if err := toml.Unmarshal(lock, &hashes); err != nil {
-		return nil, nil, false, fmt.Errorf("%s: %w", dirs.PreverifiedPath(), err)
-	}
+	lockFound = hashes != nil
 	for name := range hashes {
 		if f, _, ok := snaptype.ParseFileName(dirs.Snap, name); ok {
 			pinned = append(pinned, f)
@@ -1323,16 +1498,22 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.withProfile()
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, blobStorage, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	c.withProfile()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started the checking process", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
@@ -1345,6 +1526,7 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 	to := csn.FrozenBlobs()
 
 	for i := beaconConfig.SlotsPerEpoch*beaconConfig.DenebForkEpoch + 1; i < to; i++ {
@@ -1386,16 +1568,22 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.withProfile()
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	c.withProfile()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started the checking process", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
@@ -1408,8 +1596,10 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 	to := csn.FrozenBlobs()
 	snr := freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig)
+	blobCountFn := freezeblocks.BlobCountFromBlocks(ctx, csn, snr)
 	start := max(beaconConfig.SlotsPerEpoch*beaconConfig.DenebForkEpoch+1, c.From)
 	slotsToRegen := map[uint64]struct{}{}
 	for i := start; i < to; i++ {
@@ -1428,6 +1618,15 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 		wantCommitments := 0
 		if c := bBlock.Block.Body.GetBlobKzgCommitments(); c != nil {
 			wantCommitments = c.Len()
+		}
+		if wantCommitments > 0 && len(sds) == 0 {
+			count, payloadSkipped, err := blobCountFn(tx, i)
+			if err != nil {
+				return err
+			}
+			if payloadSkipped {
+				wantCommitments = int(count)
+			}
 		}
 		if len(sds) != wantCommitments {
 			if !c.CheckNeedRegen {
@@ -1459,16 +1658,22 @@ func (c *DumpBlobsSnapshotsToStore) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.withProfile()
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started the dumping process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, blobStore, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	c.withProfile()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started the dumping process", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, blobStore, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
@@ -1481,6 +1686,7 @@ func (c *DumpBlobsSnapshotsToStore) Run(ctx context.Context) error {
 	if err := csn.OpenFolder(); err != nil {
 		return err
 	}
+	defer csn.Close()
 	to := csn.FrozenBlobs()
 	start := max(beaconConfig.SlotsPerEpoch * beaconConfig.DenebForkEpoch)
 	for i := start; i < to; i++ {
@@ -1518,16 +1724,21 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
-	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
-	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	dirs, unlock, err := c.lockDatadir()
 	if err != nil {
 		return err
 	}
+	defer unlock()
+
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
+	log.Info("Started chain download", "chain", c.Chain)
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+
+	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	if err != nil {
+		return err
+	}
+	defer closeDBs()
 	var to uint64
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
 		if c.To == 0 {
@@ -1543,19 +1754,16 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
 	snTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(db, beaconConfig)
 	stateSn := snapshotsync.NewCaplinStateSnapshots(freezingCfg, dirs, snTypes, log.Root())
 	if err := stateSn.OpenFolder(); err != nil {
 		return err
 	}
+	defer stateSn.Close()
 	r, _ := stateSn.Get(kv.BlockRoot, 999424)
 	fmt.Printf("%x\n", r)
 
-	if err := stateSn.DumpCaplinState(ctx, to, c.StepSize, salt, dirs, runtime.NumCPU(), log.LvlInfo, log.Root()); err != nil {
+	if err := stateSn.DumpCaplinState(ctx, to, c.StepSize, 0, dirs, runtime.NumCPU(), log.LvlInfo, log.Root()); err != nil {
 		return err
 	}
 	if err := stateSn.OpenFolder(); err != nil {
@@ -1677,44 +1885,4 @@ func (m *MakeDepositArgs) Run(ctx context.Context) error {
 	}
 	fmt.Println(string(depositJSON))
 	return nil
-}
-
-// redactURL keeps only the scheme and host of u for logs and errors: beacon API providers put the API key in
-// the user info, the path or the query.
-func redactURL(u *url.URL) string {
-	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
-}
-
-// redactURLError redacts the request URL that a *url.Error from net/http carries.
-func redactURLError(err error) error {
-	ue, ok := errors.AsType[*url.Error](err)
-	if !ok {
-		return err
-	}
-	if ue.Op == "parse" {
-		// The parse error quotes the malformed part of the URL, which can be the key.
-		return errors.New("malformed endpoint URL")
-	}
-	ue.URL = redactEndpoint(ue.URL)
-	if strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
-		// net/http quotes the header, and a server can repeat the request's path and query in it.
-		ue.Err = errors.New("malformed redirect Location header")
-	}
-	return err
-}
-
-// validEndpoint reports whether endpoint is an http or https URL with a host. Callers do not echo a rejected value: it
-// can carry an API key.
-func validEndpoint(endpoint string) bool {
-	u, err := url.Parse(endpoint)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
-}
-
-// redactEndpoint is redactURL for an --endpoint value.
-func redactEndpoint(endpoint string) string {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return "<invalid endpoint>"
-	}
-	return redactURL(u)
 }

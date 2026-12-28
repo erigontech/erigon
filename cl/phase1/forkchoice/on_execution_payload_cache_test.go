@@ -77,7 +77,7 @@ func TestRejectEnvelopePreservesHeadCacheOnRepeat(t *testing.T) {
 	root := envelope.Message.BeaconBlockRoot
 	store.headHash = root
 	store.headPayloadStatus = cltypes.PayloadStatusFull
-	store.selectedHead.Store(&ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull})
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}})
 
 	store.RejectEnvelope(root)
 
@@ -85,7 +85,7 @@ func TestRejectEnvelopePreservesHeadCacheOnRepeat(t *testing.T) {
 	require.Zero(t, store.headHash)
 	require.Equal(t, cltypes.PayloadStatusPending, store.headPayloadStatus)
 	require.Nil(t, store.selectedHead.Load())
-	head := ForkChoiceNode{Root: common.Hash{1}, PayloadStatus: cltypes.PayloadStatusEmpty}
+	head := publishedHead{ForkChoiceNode: ForkChoiceNode{Root: common.Hash{1}, PayloadStatus: cltypes.PayloadStatusEmpty}}
 	store.headHash = head.Root
 	store.headPayloadStatus = head.PayloadStatus
 	store.selectedHead.Store(&head)

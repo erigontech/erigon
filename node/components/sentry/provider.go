@@ -324,7 +324,8 @@ func (p *Provider) startSharedP2PServer(cfg *p2p.Config, chainBootnodes []string
 	}
 
 	// Apply DNS discovery to each Protocol's DialCandidates, then merge.
-	if !cfg.NoDiscovery && len(cfg.DiscoveryDNS) == 0 && chainDNSNetwork != "" {
+	// An explicit empty list from --discovery.dns "" keeps DNS discovery off.
+	if !cfg.NoDiscovery && cfg.DiscoveryDNS == nil && chainDNSNetwork != "" {
 		cfg.DiscoveryDNS = []string{chainDNSNetwork}
 	}
 

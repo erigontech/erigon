@@ -59,8 +59,9 @@ Methods Naming:
  BuildFiles: write (and index) collated steps into new immutable files
  Merge: fold adjacent visible files into a bigger one - only produces a new file; the small inputs become garbage
  Retire: drop old visible files past the prune window; unlink deferred until no reader references them
-   Merge and Retire read/delete only visible files. Invisible garbage (subsumed/overlapping) is dropped by a
-   separate clean-up: RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
+   Merge reads and deletes only visible files. Retire also detaches invisible files that end at or before its
+   boundary. Other invisible garbage (subsumed/overlapping) is dropped by a separate clean-up:
+   RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
  Get: exact match of criteria
  Range: [from, to). from=nil means StartOfTable, to=nil means EndOfTable, rangeLimit=-1 means Unlimited
      Range is analog of SQL's: SELECT * FROM Table WHERE k>=from AND k<to ORDER BY k ASC/DESC LIMIT n
@@ -104,17 +105,13 @@ See Tx and RwTx for transaction and cursor ownership rules.
 Lifetime: read data valid until end of transaction.
 Example:
 
-	tx, err := db.BeginRo()
+	tx, err := db.BeginRo(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // it's safe to Rollback after `tx.Commit()`
+	defer tx.Rollback()
 
 	... application logic using `tx`
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 */
 type RoDB interface {
 	Closer
@@ -211,9 +208,11 @@ type RwTx interface {
 	RwCursor(table string) (RwCursor, error)
 	RwCursorDupSort(table string) (RwCursorDupSort, error)
 
-	Commit() error // Commit all the operations of a transaction into the database.
+	// DeleteRange deletes all keys in [from, to) and returns the number of removed key/value pairs.
+	// to==nil deletes through the last key. A non-zero limit deletes at most that many keys, the first ones of the range.
+	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
-	ApplyRw(ctx context.Context, f func(tx RwTx) error) error
+	Commit() error // Commit all the operations of a transaction into the database.
 }
 
 /*
@@ -352,11 +351,6 @@ func (c *RwCursorPseudoDupSort) CountDuplicates() (uint64, error) {
 }
 
 const Unlim int = -1 // const Unbounded/EOF/EndOfTable []byte = nil
-
-type StatelessRwTx interface {
-	Getter
-	Putter
-}
 
 type GetPut interface {
 	Getter
@@ -625,6 +619,7 @@ type TemporalDebugTx interface {
 	Retire(ctx context.Context, cutoffs RetireCutoffs) (retiredCount int, err error)
 	Dirs() datadir.Dirs
 
+	// NewMemBatch returns nil when the transaction reads a remote database.
 	NewMemBatch(ioMetrics any) TemporalMemBatch
 }
 
@@ -673,14 +668,19 @@ func WithFlushCallback(domain Domain, cb func(k []byte, v []byte, step Step, txN
 
 type TemporalMemBatch interface {
 	DomainPut(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
+	// DomainPutOwned is DomainPut that keeps v instead of a copy: v must be heap
+	// memory that nobody changes after the call.
+	DomainPutOwned(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
 	DomainDel(domain Domain, k string, txNum uint64, preval []byte) error
 	// GetLatest returns the key's latest in-mem value. On a miss, step carries
 	// the key's in-flight-unwind bound — NoStepBound when none — so callers
 	// can bound their fall-through read.
 	GetLatest(domain Domain, key []byte) (v []byte, step Step, ok bool)
 	GetDiffset(tx RwTx, blockHash common.Hash, blockNumber uint64) ([DomainLen][]DomainEntryDiff, bool, error)
+	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
+	// IteratePrefix with a nil roTx visits only the keys written in memory; only the storage domain supports it.
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
 	SizeEstimate() uint64
 	Flush(ctx context.Context, tx RwTx, opts ...FlushOption) error
@@ -689,6 +689,13 @@ type TemporalMemBatch interface {
 	Unwind(txNumUnwindTo uint64, changeset *[DomainLen][]DomainEntryDiff)
 	GetAsOf(domain Domain, key []byte, ts uint64) (v []byte, ok bool, err error)
 	HistorySeek(domain Domain, key []byte, ts uint64) (v []byte, ok bool, err error)
+}
+
+// BufferedWrites are writes detached from a TemporalMemBatch. Flush them before the batch's own Flush: the batch holds
+// newer values. Flush releases the writes, also when it fails; Close releases writes that are not flushed.
+type BufferedWrites interface {
+	Flush(ctx context.Context, tx RwTx) error
+	Close()
 }
 
 type WithFreezeInfo interface {
@@ -736,13 +743,6 @@ type TemporalPutDel interface {
 	DomainDelPrefix(domain Domain, prefix []byte, txNum uint64) error
 }
 
-type FinalityContext interface {
-	PruneToBlockNum() uint64
-	RetireToBlockNum() uint64
-	MaxReorgDepth() uint64
-	ReadyForCollation(ctx context.Context, db TemporalRoDB, stepLastTxNum uint64) (finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB uint64, ok bool, err error)
-}
-
 type TemporalRoDB interface {
 	RoDB
 	SnapshotNotifier
@@ -759,10 +759,11 @@ type TemporalRwDB interface {
 	BeginTemporalRwNosync(ctx context.Context) (TemporalRwTx, error)
 	UpdateTemporal(ctx context.Context, f func(tx TemporalRwTx) error) error
 	OpenStateSnapshots(ctx context.Context) error
-	BuildFiles2(ctx context.Context, fromStep, toStep Step, finalityCtx FinalityContext, doMerge bool) error
-	BuildFilesInBackground(finalityCtx FinalityContext) chan struct{}
+	// collateToTxNum is the last txnum no unwind can reach; only steps ending at or below it are collated.
+	BuildFiles2(ctx context.Context, fromStep, toStep Step, collateToTxNum uint64, doMerge bool) error
+	BuildFilesInBackground(collateToTxNum uint64) chan struct{}
 	BuildMissedAccessors(ctx context.Context, workers int, opts ...BuildAccessorsOption) error
-	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (FinalityContext, error)) (bool, <-chan struct{}, error)
+	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (collateToTxNum uint64, err error)) (bool, <-chan struct{}, error)
 }
 
 // ---- non-important utilities
@@ -773,14 +774,6 @@ type HasSpaceDirty interface {
 	SpaceDirty() (uint64, uint64, error)
 }
 
-// HasDeleteRange deletes all keys in [from, to) (to==nil deletes through the
-// last key) and returns the number removed. mdbx implements it as a native bulk
-// B-tree cut — far faster than per-key deletion; other backends may emulate it
-// by iterating, so hot-path callers should prefer the mdbx-backed tx.
-type HasDeleteRange interface {
-	DeleteRange(table string, from, to []byte) (uint64, error)
-}
-
 // BucketMigrator used for buckets migration, don't use it in usual app code
 type BucketMigrator interface {
 	ListTables() ([]string, error)
@@ -788,16 +781,6 @@ type BucketMigrator interface {
 	CreateTable(string) error
 	ExistsTable(string) (bool, error)
 	ClearTable(string) error
-}
-
-// PendingMutations in-memory storage of changes
-// Later they can either be flushed to the database or abandon
-type PendingMutations interface {
-	Putter
-	// Flush all in-memory data into `tx`
-	Flush(ctx context.Context, tx RwTx) error
-	Close()
-	BatchSize() int
 }
 
 type (
@@ -918,8 +901,9 @@ var ErrAttemptToDeleteNonDeprecatedBucket = errors.New("only buckets from dbutil
 //DbGcSelfPnlMergeVolume = metrics.NewCounter(`db_gc_pnl{phase="self_merge_volume"}`)               //nolint
 //DbGcSelfPnlMergeCalls  = metrics.NewCounter(`db_gc_pnl{phase="slef_merge_calls"}`)                //nolint
 
-// ErrReadTxLimitExceeded is returned by BeginRo when the read-tx semaphore is full and no slot is
-// available for a new concurrent read transaction. The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
+// ErrReadTxLimitExceeded is returned by a non-blocking BeginRo that gets no read-tx permit: the limit
+// is reached, another caller waits, or a free permit moved between shards during the scan.
+// The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
 var ErrReadTxLimitExceeded = errors.New("read-tx limit exceeded: too many concurrent read transactions")
 
 // ErrPrefetchIncomplete reports a batch prefetch that stopped with key lookups still pending.
@@ -928,8 +912,8 @@ var ErrPrefetchIncomplete = errors.New("batch prefetch stopped with lookups pend
 type nonBlockingAcquireKey struct{}
 
 // WithNonBlockingAcquire tags ctx to request fail-fast semaphore acquisition in BeginRo.
-// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if the
-// read-tx semaphore is full, instead of blocking until a slot is available.
+// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if it gets
+// no read-tx permit, instead of blocking until one is free.
 func WithNonBlockingAcquire(ctx context.Context) context.Context {
 	return context.WithValue(ctx, nonBlockingAcquireKey{}, struct{}{})
 }
@@ -937,6 +921,20 @@ func WithNonBlockingAcquire(ctx context.Context) context.Context {
 // IsNonBlockingAcquire reports whether ctx was tagged by WithNonBlockingAcquire.
 func IsNonBlockingAcquire(ctx context.Context) bool {
 	return ctx.Value(nonBlockingAcquireKey{}) != nil
+}
+
+type requestAcquireKey struct{}
+
+// WithRequestAcquire tags the ctx of a served request. At the read-tx limit a local database refuses it with
+// ErrReadTxLimitExceeded; a remote one, whose limit is about one per core, lets it wait. A request that already holds
+// a read tx must open another one with WithNonBlockingAcquire: requests that wait for each other never end.
+func WithRequestAcquire(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestAcquireKey{}, struct{}{})
+}
+
+// IsRequestAcquire reports whether ctx was tagged by WithRequestAcquire.
+func IsRequestAcquire(ctx context.Context) bool {
+	return ctx.Value(requestAcquireKey{}) != nil
 }
 
 type Closer interface {

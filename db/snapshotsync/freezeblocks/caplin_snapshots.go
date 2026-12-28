@@ -98,6 +98,13 @@ func (s *CaplinSnapshots) Close() {
 	s.BaseRoSnapshots.Close()
 }
 
+func (s *CaplinSnapshots) RemoveOverlaps(onDelete func(l []string) error) error {
+	if s == nil {
+		return nil
+	}
+	return s.BaseRoSnapshots.RemoveOverlaps(onDelete)
+}
+
 func (s *CaplinSnapshots) SegmentsMax() uint64 { return s.IndicesMax() }
 
 func (s *CaplinSnapshots) LogStat(str string) {
@@ -148,6 +155,10 @@ func (s *CaplinSnapshots) OpenBeaconBlocks() error {
 	return s.openFolder(false, func(f snaptype.FileInfo) bool {
 		return f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks
 	})
+}
+
+func (s *CaplinSnapshots) OpenFolderOptimistically() error {
+	return s.openFolder(true, nil)
 }
 
 func (s *CaplinSnapshots) openFolder(optimistic bool, fileFilter func(snaptype.FileInfo) bool) error {
@@ -234,7 +245,10 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
-		if dump == nil {
+		if len(dump) == 0 && blockRoot != (common.Hash{}) {
+			return fmt.Errorf("canonical block %x at slot %d has no body", blockRoot, i)
+		}
+		if len(dump) == 0 {
 			skippedInARow++
 		} else {
 			prevBlockRoot = blockRoot
@@ -298,9 +312,15 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 		if err != nil {
 			return err
 		}
-		blobCount, err := blobCountFn(i)
+		blobCount, payloadSkipped, err := blobCountFn(tx, i)
 		if err != nil {
 			return err
+		}
+		if payloadSkipped {
+			if err := sn.AddWord(nil); err != nil {
+				return err
+			}
+			continue
 		}
 		if blobCount != uint64(commitmentsCount) {
 			return fmt.Errorf("blob storage count mismatch at slot %d: %d != %d", i, blobCount, commitmentsCount)
@@ -388,29 +408,88 @@ func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, 
 	return nil
 }
 
-type BlobCountBySlotFn func(slot uint64) (uint64, error)
+type BlobCountBySlotFn func(tx kv.Tx, slot uint64) (count uint64, payloadSkipped bool, err error)
 
 func BlobCountFromBlocks(ctx context.Context, sn *CaplinSnapshots, r BeaconSnapshotReader) BlobCountBySlotFn {
-	return func(slot uint64) (uint64, error) {
-		block, err := r.ReadBeaconBlockBodyBySlot(ctx, nil, slot)
-		if err != nil {
-			return 0, err
+	return func(tx kv.Tx, slot uint64) (uint64, bool, error) {
+		view := sn.View()
+		_, ok := view.BeaconBlocksSegment(slot)
+		view.Close()
+		if !ok {
+			return 0, false, fmt.Errorf("slot %d: no frozen beacon block segment to count its blobs against", slot)
 		}
-		if block == nil {
-			view := sn.View()
-			_, ok := view.BeaconBlocksSegment(slot)
-			view.Close()
-			if !ok {
-				return 0, fmt.Errorf("slot %d: no frozen beacon block segment to count its blobs against", slot)
-			}
-			return 0, nil
+		block, root, err := readCanonicalBlock(ctx, tx, r, slot)
+		if err != nil || block == nil {
+			return 0, false, err
 		}
 		commitments := block.Block.Body.GetBlobKzgCommitments()
-		if commitments == nil {
-			return 0, nil
+		if commitments == nil || commitments.Len() == 0 {
+			return 0, false, nil
 		}
-		return uint64(commitments.Len()), nil
+		if block.Version() >= clparams.GloasVersion {
+			skipped, err := PayloadSkipped(ctx, tx, sn, r, block, root)
+			if err != nil || skipped {
+				return 0, skipped, err
+			}
+		}
+		return uint64(commitments.Len()), false, nil
 	}
+}
+
+func PayloadSkipped(ctx context.Context, tx kv.Tx, sn *CaplinSnapshots, r BeaconSnapshotReader, block *cltypes.SignedBeaconBlock, root common.Hash) (bool, error) {
+	finalized, err := beacon_indicies.ReadHighestFinalized(tx)
+	if err != nil {
+		return false, err
+	}
+	checkpoint := finalized / sn.beaconCfg.SlotsPerEpoch * sn.beaconCfg.SlotsPerEpoch
+	for slot := block.Block.Slot + 1; slot <= max(sn.BlocksAvailable(), checkpoint); slot++ {
+		child, _, err := readCanonicalBlock(ctx, tx, r, slot)
+		if err != nil {
+			return false, err
+		}
+		if child == nil {
+			continue
+		}
+		if child.Version() < clparams.GloasVersion {
+			return false, fmt.Errorf("block at slot %d: pre-Gloas block after a Gloas block", slot)
+		}
+		return child.Block.ParentRoot == root && child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash, nil
+	}
+	if finalized == 0 {
+		return false, errors.New("the finalized slot is not known yet; run the node until fork choice stores one")
+	}
+	return false, nil
+}
+
+func readCanonicalBlock(ctx context.Context, tx kv.Tx, r BeaconSnapshotReader, slot uint64) (block *cltypes.SignedBeaconBlock, root common.Hash, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, common.Hash{}, err
+	}
+	block, err = r.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	if block == nil {
+		if canonicalRoot != (common.Hash{}) {
+			return nil, common.Hash{}, fmt.Errorf("canonical block at slot %d is missing", slot)
+		}
+		return nil, common.Hash{}, nil
+	}
+	if block.Version() < clparams.GloasVersion {
+		return block, common.Hash{}, nil
+	}
+	root, err = block.Block.HashSSZ()
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	if block.Block.Slot != slot || root != canonicalRoot {
+		return nil, common.Hash{}, fmt.Errorf("block at slot %d is not canonical", slot)
+	}
+	return block, root, nil
 }
 
 func DumpBlobsSidecar(ctx context.Context, blobStorage blob_storage.BlobStorage, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, compressWorkers int, blobCountFn BlobCountBySlotFn, lvl log.Lvl, logger log.Logger) error {
@@ -439,7 +518,7 @@ func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Lo
 	if s == nil {
 		return nil
 	}
-	if err := s.openFolder(true, nil); err != nil {
+	if err := s.OpenFolderOptimistically(); err != nil {
 		return err
 	}
 	return s.IndexMissed(ctx, "caplin", s.tmpdir, nil, logger)
@@ -469,17 +548,21 @@ func (s *CaplinSnapshots) ReadFrozenBeaconBlockBodyForIntegrity(slot uint64) (*c
 }
 
 func (s *CaplinSnapshots) ReadHeader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	view := s.View()
+	defer view.Close()
+	sn, ok := view.BeaconBlocksSegment(slot)
+	if !ok {
+		return nil, 0, common.Hash{}, nil
+	}
+	return s.readHeader(sn, slot, tx)
+}
+
+func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Sprintf("ReadHeader(%d), %s, %s\n", slot, rec, dbg.Stack()))
 		}
 	}()
-
-	sn, ok, closeSegment := s.ViewSingleFile(snaptype.BeaconBlocks, slot)
-	defer closeSegment()
-	if !ok {
-		return nil, 0, common.Hash{}, nil
-	}
 
 	buf, err := sn.Get(slot)
 	if err != nil {
@@ -556,8 +639,26 @@ func (s *CaplinSnapshots) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar,
 	return sidecars, nil
 }
 
-// FrozenBlobs is exclusive - the first slot NOT frozen - because its consumers compare
-// with `slot < FrozenBlobs()` and resume dumping at it. Do not swap in a To-1 accessor.
+type BlobSegmentReader interface {
+	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
+}
+
+func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) (sidecars []*cltypes.BlobSidecar, decoded bool, err error) {
+	if segments == nil {
+		return nil, false, nil
+	}
+	sidecars, err = segments.ReadBlobSidecars(slot)
+	if err != nil || len(sidecars) == 0 {
+		return nil, false, err
+	}
+	root, err := sidecars[0].SignedBlockHeader.Header.HashSSZ()
+	if err != nil || root != blockRoot {
+		return nil, true, err
+	}
+	return sidecars, true, nil
+}
+
+// Do not swap in a To-1 accessor.
 func (s *CaplinSnapshots) FrozenBlobs() uint64 {
 	if s.beaconCfg.DenebForkEpoch == math.MaxUint64 {
 		return 0

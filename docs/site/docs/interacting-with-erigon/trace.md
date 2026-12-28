@@ -73,37 +73,35 @@ Besides the parameters described for each method, Erigon accepts optional traili
 
 | Method | Optional trailing parameters |
 | --- | --- |
-| `trace_call` | 4. trace settings |
-| `trace_callMany` | 3. trace settings |
+| `trace_call` | 4. trace settings, 5. block overrides |
+| `trace_callMany` | 3. trace settings, 4. block overrides |
 | `trace_rawTransaction` | none (a third parameter returns `-32602`) |
-| `trace_replayTransaction`, `trace_replayBlockTransactions` | 3. `gasBailOut`, 4. trace settings |
-| `trace_block`, `trace_transaction` | 2. `gasBailOut`, 3. trace settings |
-| `trace_get` | 3. `gasBailOut`, 4. trace settings |
-| `trace_filter` | 2. `gasBailOut`, 3. trace settings |
+| `trace_replayTransaction`, `trace_replayBlockTransactions` | 3. trace settings |
+| `trace_block`, `trace_transaction` | 2. trace settings |
+| `trace_get` | 3. trace settings |
+| `trace_filter` | 2. trace settings |
 
-`gasBailOut` is a boolean, `false` by default; see [The gasBailOut option](#the-gasbailout-option).
-
-The trace settings object accepts the following members. Member names are matched case-insensitively, and unknown members are ignored.
+The trace settings object accepts the following members. Member names are matched case-insensitively. In `trace_call` and `trace_callMany`, a member the trace settings do not define, two spellings of the same member that differ only in case, or an unknown `blockOverrides` member returns `-32602`; a member repeated with the same spelling is decoded again over the earlier value, so a repeated object is merged with it. The other methods ignore unknown members.
 
 | Member | Type | Accepted by | Description |
 | --- | --- | --- | --- |
 | `stateOverrides` | Object | `trace_call`, `trace_callMany` | State overrides in the `eth_call` format (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`), applied before execution; in `trace_callMany` once, before the first call. The `stateDiff` output is relative to the overridden state. Setting both `state` and `stateDiff` for an account returns an error. |
 | `blockOverrides` | Object | all methods with trace settings | Replaces fields of the block environment the transactions run with (for example `number`, `time`, `baseFeePerGas`, `feeRecipient`, `prevRandao`, `gasLimit`). `beaconRoot`, `withdrawals` and `blockHash` are rejected. In `trace_call` and `trace_callMany` a call with a zero effective gas price sees `BASEFEE` 0 even when the base fee is overridden. |
-| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). |
+| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). An unknown member returns `-32602`, except when there is nothing to trace: for the genesis block in `trace_block` and for an unknown transaction the settings are not checked. |
 | `IncludeWithdrawals` | Boolean | `trace_block`, `trace_replayBlockTransactions` | Reports beacon-chain withdrawals; see [Beacon-chain withdrawals](#beacon-chain-withdrawals). |
 | `tracer` | String | — | Not supported: a non-empty value returns an error. Use the `debug_trace*` methods for named or JavaScript tracers. |
 
 Members of the object used by the `debug_trace*` methods, such as `timeout` or `noRefunds`, are accepted and ignored.
 
 :::warning
-State overrides must be wrapped in the trace settings object: `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`. An address-keyed override map passed directly as the fourth parameter of `trace_call` (or the third of `trace_callMany`) is read as a trace settings object with no known members, so the overrides are silently ignored. The replay, block and filter methods also accept `stateOverrides` without applying it.
+`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members is rejected with `-32602`. Block overrides are taken in the same two forms: as `blockOverrides` in the trace settings, or as the next positional parameter (the fifth of `trace_call`, the fourth of `trace_callMany`); setting both returns `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
 :::
 
 ## Precompile frames
 
 All methods apply the same rule to calls to precompiled contracts:
 
-* A transaction that calls a precompile directly always has its root frame.
+* A transaction that calls a precompile directly always has its root frame. In a frame transaction, a frame that calls a precompile is kept in the same way.
 * A nested call to a precompile is omitted when it carries no value, also when it fails a depth or balance check. `CALL` and `CALLCODE` use their value operand, `DELEGATECALL` the value it inherits from its caller, and `STATICCALL` always has zero value.
 * A nested call to a precompile with a nonzero value, transferred or inherited, is kept, whether it succeeds or fails.
 
@@ -113,16 +111,14 @@ Omitted frames do not take a `traceAddress` index, which also determines the pat
 
 Beacon-chain withdrawals credit balances outside of any transaction, so by default no
 trace mentions them. `trace_block` and `trace_replayBlockTransactions` can be asked to
-include them by passing a trace-settings object as the last positional parameter. It is
-positional, so the parameters before it have to be supplied even when they are not
-otherwise needed:
+include them by passing a trace-settings object as the last positional parameter:
 
 ```js
-// trace_block(blockNumber, gasBailOut, traceSettings)
-["0x1194bf0", false, { "IncludeWithdrawals": true }]
+// trace_block(blockNumber, traceSettings)
+["0x1194bf0", { "IncludeWithdrawals": true }]
 
-// trace_replayBlockTransactions(blockNumber, traceTypes, gasBailOut, traceSettings)
-["0x1194bf0", ["stateDiff"], false, { "IncludeWithdrawals": true }]
+// trace_replayBlockTransactions(blockNumber, traceTypes, traceSettings)
+["0x1194bf0", ["stateDiff"], { "IncludeWithdrawals": true }]
 ```
 
 The default is off — omit the object, or leave the field out, and withdrawals are not
@@ -149,58 +145,15 @@ appear depends on the method:
 
 Withdrawal entries are an Erigon extension: other clients report one result per transaction and no withdrawal records.
 
-## The gasBailOut option
+## Fee accounting
 
-`gasBailOut` relaxes the balance rules during replay. It is exposed as a parameter by
-`trace_replayBlockTransactions`, `trace_replayTransaction`, `trace_block`,
-`trace_transaction`, `trace_get` and `trace_filter`, defaulting to `false` in each.
-`trace_call`, `trace_callMany` and `trace_rawTransaction` never enable it.
-`trace_call` and `trace_callMany` run each call object with the fees and block
-environment `eth_call` gives it: a call with a zero effective gas price runs free and sees `BASEFEE` 0,
-and a priced call is checked and pays for its gas. A signed transaction passed to
-`trace_rawTransaction` pays for its gas as it would in a block. The gas
-is bought before execution, so `BALANCE(ORIGIN)`, or `SELFBALANCE` in a delegated sender,
-reads the balance after that charge; this shows in `trace` and `vmTrace` as well as in
-`stateDiff`.
+Historical replays and `trace_rawTransaction` apply normal fee accounting, including
+upfront charges, refunds and block-producer payments. This also applies to frame
+transactions, so frames observe the same balances as during block execution.
 
-:::warning
-`gasBailOut` is not only a bypass for senders who cannot afford the gas charge. It
-changes replayed state in ways that make the output unsuitable for reconstructing
-balances:
-
-* **Gas and blob fees are never deducted.** `TxnExecutor.buyGas` skips both `SubBalance`
-  calls whenever the flag is set, for *every* replayed transaction — funded senders
-  included, not only underfunded ones. The check that the sender can pay the upfront cost
-  is skipped as well.
-* **Refunds are skipped.** The gas-refund path is gated on `refunds && !gasBailout` — that
-  is the internal Go parameter, spelled with a lowercase `o`, not the JSON-RPC
-  `gasBailOut` this section documents. Before Amsterdam, the EIP-7623 calldata floor is
-  not applied either.
-* **The producer is paid on the gas used before refunds.** The block producer's tip is
-  `gasUsed * effectiveTip`, and with the flag set `gasUsed` does not subtract the refund,
-  so for a transaction with a refund the credit is larger than the canonical one.
-* **An unaffordable value transfer is credited anyway.** When the sender cannot cover a
-  non-zero `value`, the EVM-level bailout engages and `Transfer` skips the sender debit
-  while still crediting the recipient. Value appears from nowhere, so a trace can show
-  what looks like balance creation.
-* **Where the chain configures a burn contract, that contract is credited too.** A
-  **non-free** London transaction credits the configured `burntContract` with
-  `gasUsed * baseFee`, using the same unrefunded `gasUsed`; on Aura from Prague the blob
-  fee is added on top. Gnosis and Chiado are the chains that configure one. The sender
-  was never debited, so this is a second source of apparent balance creation in
-  `stateDiff`. Aura marks zero-fee certified service transactions as free and the credit
-  is guarded by `!msg.IsFree()`, so those are excluded. Chains with no configured
-  contract never receive this extra credit — every other effect above still applies to
-  them.
-:::
-
-Whether one transaction's altered state is visible to the next depends on the execution
-path. Replaying a block for traces alone, the latest block included, runs each
-transaction in parallel against its own canonical pre-state, so nothing propagates. The
-sequential path — taken when `stateDiff` or `vmTrace` is requested, and for
-single-transaction blocks — carries the altered state forward to every later transaction
-in the block. `trace_replayTransaction`, `trace_transaction` and `trace_get` replay only
-the selected transaction on its canonical pre-state, so nothing propagates there.
+`trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas
+price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas.
+The gas is bought before execution, so balance reads observe the charge.
 
 ## Errors
 
@@ -208,26 +161,24 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Code | Cause |
 | --- | --- |
-| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an integer element in a `trace_get` path; a malformed raw transaction; the `trace_filter` errors listed under [trace\_filter](#trace_filter). |
+| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; an unsupported or unknown `blockOverrides` member; the `trace_filter` errors listed under [trace\_filter](#trace_filter). |
 | `-32001` | The selected block is unknown: a block number above the head, a hash the node does not know, or a `safe` or `finalized` tag that cannot be resolved. Also a known hash that is not canonical, in `trace_replayBlockTransactions` and with `requireCanonical: true` in `trace_call` and `trace_callMany`. |
-| `4444` | `trace_call`, `trace_callMany`: a known hash that is not canonical, without `requireCanonical`. The node keeps state only for canonical blocks. |
+| `4444` | History outside the retention window, with the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. Also, in `trace_call` and `trace_callMany`, a known hash that is not canonical, without `requireCanonical`: the node keeps state only for canonical blocks. |
 | `-38012` | `trace_call`, `trace_callMany`: the fee cap or gas price is below the block base fee. |
 | `-38013` | `trace_call`, `trace_callMany`: the gas limit is below the intrinsic gas. |
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
-| `-38026` | `trace_rawTransaction`: the gas limit, or the size of the authorization list, exceeds `--rpc.gascap`. |
-| `-32000` | Any other error, with a descriptive message. This includes: history outside the retention window (`old data not available due to pruning: … available from block N`); the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, blob fields without blob hashes, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; an unsupported `blockOverrides` member; the `tracer` member; a timeout. |
+| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at 7,816 gas each, at every fork. For a frame transaction, the execution gas and the state gas are each compared with the cap, not their sum. `trace_callMany`: the earlier calls of the request used all of `--rpc.gascap`. With `--rpc.gascap=0` none of these checks applies. |
+| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout; a known block that is not executed yet (`block N is not executed (last executed: M)`), except in `trace_filter`. |
 
 ## Configuration flags
 
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
-| `--rpc.gascap` | `50000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
-| `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_callMany` and the replay methods check it between transactions. |
-| `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range; `0` means no limit. |
+| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. All calls of a `trace_callMany` request share it (see [trace\_callMany](#trace_callmany)). A `trace_rawTransaction` transaction above it is rejected (`-38026`). `0` means no cap: a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. |
+| `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
+| `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
-
-`--trace.maxtraces` is accepted but currently has no effect: `trace_filter` returns all matching records unless `count` limits them.
 
 ## JSON-RPC methods
 
@@ -302,7 +253,7 @@ The `action` object's shape depends on `type`:
 | Field | Type | Description |
 | --- | --- | --- |
 | `callType` | String | `"call"`, `"callcode"`, `"delegatecall"`, or `"staticcall"`. |
-| `from` | DATA, 20 BYTES | Caller address. For `delegatecall` and `callcode`, the address whose code is executing. |
+| `from` | DATA, 20 BYTES | Caller address: the account in whose context the calling code runs. For `delegatecall` and `callcode` this is also the account whose storage the called code uses. |
 | `to` | DATA, 20 BYTES | Target address. For `delegatecall` and `callcode`, the address of the code that is run. |
 | `value` | QUANTITY | Wei value transferred. A `delegatecall` reports the value it inherits from its caller (no transfer takes place), a `staticcall` reports 0. |
 | `gas` | QUANTITY | Gas available to this call frame. For the root call, the transaction gas limit minus the intrinsic gas (access list and authorization costs included). For a nested call, the gas forwarded to the child (at most all but 1/64 of the caller's remaining gas) plus the 2,300 stipend when value is transferred. |
@@ -365,18 +316,18 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members:
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation. At a frame transaction root, `gas` is the transaction gas limit, state gas included, and `gasUsed` is the receipt `gasUsed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`create` actions) State gas available to the creation. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas of its frame receipt. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 
@@ -391,7 +342,7 @@ For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame w
 
 `storage` maps 32-byte slot keys to changes of 32-byte words. A slot of an existing account uses `*`, also when the new value is zero; a slot written with its original value is not listed. A created account lists its nonzero slots with `+`. Slots never use `=`. A deleted account has empty `storage`. An existing empty account (zero balance and nonce, no code) that the execution touches is removed under EIP-161, so it appears as deleted.
 
-Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no fee at all. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
+Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no gas fee, but a blob call with a positive `maxFeePerBlobGas` still pays the blob fee. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
 
 System operations of a block (the EIP-4788 and EIP-2935 calls before the transactions, the EIP-7002 and EIP-7251 calls after them), withdrawals and rewards belong to no transaction's `stateDiff`, so concatenating the diffs of a block does not reproduce its post-state.
 
@@ -432,14 +383,16 @@ The call runs on the state at the end of the selected block, with the block envi
 
 1. `Object` - Call object. Supported fields: `from`, `to`, `gas`, `gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`, `maxFeePerBlobGas`, `value`, `data` or `input`, `accessList`, `nonce`, `chainId`, `blobVersionedHashes`, `authorizationList`. All fields are optional, and `null` is the same as omitting a field. An omitted or `null` `to` creates a contract. `data` and `input` must be equal when both are set. `nonce` is accepted but neither checked nor used, so a creation derives its address from the sender's nonce in the state. `type` and unknown fields are ignored.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
-3. `Quantity`, `Tag` or `Hash` - (optional) Block number, one of the tags `"latest"` (default), `"earliest"`, `"safe"`, `"finalized"`, or a block hash, as a string or as an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`). `null` is the same as `"latest"`. A hash selects its block even if it is not canonical, but the node keeps no state for such a block, so the call returns `4444`; with `requireCanonical: true` it returns `-32001`. `"pending"` is not supported and returns `-32602`: the call is executed against committed state, so there is no pending block to execute on top of.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Quantity`, `Tag` or `Hash` - (optional) Block number, one of the tags `"latest"` (default), `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or a block hash, as a string or as an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`). `null` is the same as `"latest"`. A hash selects its block even if it is not canonical, but the node keeps no state for such a block, so the call returns `4444`; with `requireCanonical: true` it returns `-32001`. `"pending"` is not supported and returns `-32602`: the call is executed against committed state, so there is no pending block to execute on top of.
+4. `Object` - (optional) Trace settings, or an address-keyed state override map; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+5. `Object` - (optional) Block overrides, with the members of `blockOverrides` in the trace settings.
 
 Fees and gas follow `eth_call`:
 
-* With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0; a blob call without `maxFeePerBlobGas` sees `BLOBBASEFEE` 0. The sender must still be able to transfer `value`.
+* With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
+* The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is only a limit: it must not be below the blob base fee of the block, which is the price the sender pays, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 * A priced call is validated against the block base fee and charged for its gas.
-* Without `gas`, the call gets `--rpc.gascap` (50,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. Unlike `eth_call`, an explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
+* Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With `--rpc.gascap=0` a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
 #### Returns
 
@@ -484,21 +437,30 @@ With a state override, wrapped in the trace settings:
 curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"stateOverrides":{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}}}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
+With a positional state override map and positional block overrides:
+
+```bash
+curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db089934071355e5743bf21d60","to":"0x000000000000000000000000000000000000dead","value":"0x1"},["stateDiff"],"latest",{"0x28c6c06298d514db089934071355e5743bf21d60":{"balance":"0x100"}},{"number":"0x3e7","time":"0x6553f100"}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+```
+
 ***
 
 ### trace\_callMany
 
 Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
 
-All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace\_call](#trace_call). The state overrides of the trace settings are applied once, before the first call. An empty array returns `[]`.
+All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace\_call](#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
 
-If a call fails validation, the whole request returns one error and no results. The message gives the zero-based index of the failing call (`first run for txIndex N error: …` or `call N: …`); errors found while decoding or converting a call object do not include it.
+All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, so a call left with less than its intrinsic gas returns `-38013`, and a call that finds the budget used up returns `-38026`. With `--rpc.gascap=0` there is no budget.
+
+If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
 #### Parameters
 
 1. `Array` - List of `[call, traceTypes]` pairs: a call object as in `trace_call` and its trace types, zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 2. `Quantity`, `Tag` or `Hash` - (optional) Block selector as in `trace_call`, default `"latest"`. `'pending'` is not supported and returns `-32602`: the calls are executed against committed state, so there is no pending block to execute on top of.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings, or an address-keyed state override map, as in `trace_call`.
+4. `Object` - (optional) Block overrides, as in `trace_call`.
 
 ```js
 params: [
@@ -551,7 +513,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -573,7 +535,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -598,7 +560,9 @@ Response
 
 Traces a call to `eth_sendRawTransaction` without making the call, returning the traces.
 
-The transaction runs on the latest state, with the block environment of the latest block. It is validated as it would be for inclusion in a block: the signature and chain ID, a nonce equal to the sender's nonce (too low and too high are both rejected), the balance for the value and the gas, the intrinsic gas, the fees, the sender-code rule of EIP-3607 (with the EIP-7702 delegation exception) and the gas limit cap of EIP-7825. A transaction that fails validation returns an error; a valid transaction that reverts or halts returns its trace. The sender pays for the gas, and `gasBailOut` is not available.
+The transaction runs on the latest state, with the block environment of the latest block. It is validated as it would be for inclusion in a block. For ordinary transactions this includes the signature and chain ID, a nonce equal to the sender's nonce (too low and too high are both rejected), the balance for the value and the gas, the intrinsic gas, the fees, the sender-code rule of EIP-3607 (with the EIP-7702 delegation exception) and the gas limit cap of EIP-7825. The sender pays for the gas.
+
+Frame transactions use their own approval, nonce and gas-budget rules. Gas is charged to the approved payer, which can differ from the sender. For either transaction type, a validation failure returns an error; a valid transaction that reverts or halts returns its trace.
 
 #### Parameters
 
@@ -660,10 +624,9 @@ Replays all transactions in a block returning the requested traces for each tran
 
 #### Parameters
 
-1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is block 0, which is outside the retention window of a pruned node. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
+1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, tracing it returns the pruning error. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
-3. `Boolean` - (optional) `gasBailOut`, default `false`.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 ```js
 params: [
@@ -674,7 +637,7 @@ params: [
 
 #### Returns
 
-`Array<Object>` — one entry per transaction in the block. Each entry is shaped like the `trace_call` response plus a `transactionHash` field identifying the transaction. See [Response Fields Reference](#response-fields-reference).
+`Array<Object>` — one entry per transaction in the block. Each entry is shaped like the `trace_call` response plus a `transactionHash` field identifying the transaction. The genesis block and a block without transactions return `[]`. With `IncludeWithdrawals`, one more entry can follow; see [Beacon-chain withdrawals](#beacon-chain-withdrawals). See [Response Fields Reference](#response-fields-reference).
 
 #### Example
 
@@ -723,8 +686,7 @@ Replays a transaction, returning the traces.
 
 1. `Hash` - Transaction hash.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
-3. `Boolean` - (optional) `gasBailOut`, default `false`.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 ```js
 params: [
@@ -782,8 +744,7 @@ Returns traces created at the given block.
 #### Parameters
 
 1. `Quantity` or `Tag` - Block number, or one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`. A block hash is not accepted. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
-2. `Boolean` - (optional) `gasBailOut`, default `false`.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+2. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 ```js
 params: [
@@ -848,20 +809,19 @@ Returns traces matching the given filter.
 1. `Object` - The filter object
    * `fromBlock`: `Quantity` or `Tag` - (optional) From this block. Defaults to the latest executed block; to search history, set it explicitly.
    * `toBlock`: `Quantity` or `Tag` - (optional) To this block. Defaults to the latest executed block. A `toBlock` below `fromBlock`, including the default start, returns `-32602`.
-   * `blockHash`: `Data`, 32 Bytes - (optional) Selects exactly the block with this hash, as in `eth_getLogs`, instead of a range. The result, including `[]`, is for that block, and address matching, `mode`, `after` and `count` apply as for a single-block range. Setting it together with `fromBlock` or `toBlock` returns `-32602`. A hash that does not name a canonical, executed block, including one reorganized out of the chain, returns `-32001`, even with `count` 0; a block outside the retention window returns an error naming the first available block (`-32000`).
+   * `blockHash`: `Data`, 32 Bytes - (optional) Selects exactly the block with this hash, as in `eth_getLogs`, instead of a range. The result, including `[]`, is for that block, and address matching, `mode`, `after` and `count` apply as for a single-block range. Setting it together with `fromBlock` or `toBlock` returns `-32602`. A hash that does not name a canonical, executed block, including one reorganized out of the chain, returns `-32001`, even with `count` 0; a block outside the retention window returns `4444`, with an error naming the first available block.
    * `fromAddress`: `Array` - (optional) Sent from these addresses.
    * `toAddress`: `Array` - (optional) Sent to these addresses.
    * `after`: `Integer` - (optional) Number of matching records to skip. A JSON number; a hex string returns `-32602`.
    * `count`: `Integer` - (optional) Maximum number of records to return. A JSON number; a hex string returns `-32602`. Without `count`, all matching records are returned. `count: 0` returns `[]` after the other members have been validated.
    * `mode`: `String` - (optional) Default is `"intersection"`: OR within each address list, AND between the two lists. An omitted, `null`, or empty list imposes no restriction. Set `"union"` to match either populated list and preserve the previous behavior when both lists are set. A `null` mode is the same as an omitted one. Other mode values, including `""` and values in a different case such as `"Union"`, return `-32602`.
 
-   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is block 0, so on a pruned node it returns the pruning error; use a block number inside the retention window instead. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
+   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, a range from it returns the pruning error. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
 
    A bound past the latest executed block returns `-32602`, as in `eth_getLogs`, rather than an empty or truncated result. As in `eth_getLogs`, a bound is a block number or tag: a block hash or an EIP-1898 object returns `-32602`; use `blockHash` to select a block by hash. An explicit `null` for `blockHash`, `fromBlock` or `toBlock` is the same as omitting it.
 
-   A range wider than `--rpc.blockrange.limit` (1,000 blocks by default) returns `-32602`, as in `eth_getLogs`. An unknown member, for example a misspelled one, returns `-32602`; member names are matched case-insensitively.
-2. `Boolean` - (optional) `gasBailOut`, default `false`.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+   A range whose `toBlock - fromBlock` is above `--rpc.blockrange.limit` (1,000 by default) returns `-32602`, as in `eth_getLogs`. An unknown member, for example a misspelled one, returns `-32602`; member names are matched case-insensitively.
+2. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 Matching and order:
 
@@ -874,7 +834,6 @@ params: [{
   "fromBlock": "0x2ed0c4", // 3068100
   "toBlock": "0x2ed128", // 3068200
   "toAddress": ["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],
-  "after": 1000,
   "count": 100
 }]
 ```
@@ -888,7 +847,7 @@ params: [{
 Request
 
 ```bash
-curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"after":1000,"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
 
@@ -935,8 +894,7 @@ Returns the call frame at the given `traceAddress` path.
 
 1. `Hash` - Transaction hash.
 2. `Array` - `traceAddress` path of the call frame, as hex quantities: `[]` for the root call, `["0x1", "0x0"]` for the first child of the second child of the root. The `traceAddress` returned in traces uses JSON numbers, so convert each element to a hex string; an integer element returns `-32602`.
-3. `Boolean` - (optional) `gasBailOut`, default `false`.
-4. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 ```js
 params: [
@@ -999,8 +957,7 @@ Returns all traces of the given transaction.
 #### Parameters
 
 1. `Hash` - Transaction hash
-2. `Boolean` - (optional) `gasBailOut`, default `false`.
-3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
+2. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
 ```js
 params: ["0x17104ac9d3312d8c136b7f44d4b8b47852618065ebfa534bd2d3b5ef218ca1f3"]
@@ -1027,6 +984,27 @@ Response
   "id": 1,
   "jsonrpc": "2.0",
   "result": [
+    {
+      "action": {
+        "callType": "call",
+        "from": "0x83806d539d4ea1c140489a06660319c9a303f874",
+        "gas": "0x1a1f8",
+        "input": "0x",
+        "to": "0x1c39ba39e4735cb65978d4db400ddd70a72dc750",
+        "value": "0x7a16c911b4d00000"
+      },
+      "blockHash": "0x7eb25504e4c202cf3d62fd585d3e238f592c780cca82dacb2ed3cb5b38883add",
+      "blockNumber": 3068185,
+      "result": {
+        "gasUsed": "0x2982",
+        "output": "0x"
+      },
+      "subtraces": 2,
+      "traceAddress": [],
+      "transactionHash": "0x17104ac9d3312d8c136b7f44d4b8b47852618065ebfa534bd2d3b5ef218ca1f3",
+      "transactionPosition": 2,
+      "type": "call"
+    },
     {
       "action": {
         "callType": "call",

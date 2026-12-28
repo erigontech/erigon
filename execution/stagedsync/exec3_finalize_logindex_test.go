@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
-	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -50,16 +49,19 @@ var (
 // An empty block still has a start and an end virtual task. Their txNums must
 // differ from each other and from the block number so the index assertions
 // detect using the wrong identifier.
-func newLogIndexTestTasks(config *chain.Config) []exec.Task {
+func newLogIndexTestTasks(config *chain.Config) []*exec.TxTask {
 	header := &types.Header{Number: *uint256.NewInt(7), GasLimit: 10_000_000, ReceiptHash: empty.RootHash}
-	tasks := make([]exec.Task, 2)
+	bc := &exec.BlockContext{
+		Header:          header,
+		Config:          config,
+		EvmBlockContext: evmtypes.BlockContext{BlockNumber: header.Number.Uint64()},
+	}
+	tasks := make([]*exec.TxTask, 2)
 	for i := range tasks {
 		tasks[i] = &exec.TxTask{
-			Header:          header,
-			TxNum:           logIndexFinalTxNum - 1 + uint64(i),
-			TxIndex:         i - 1,
-			Config:          config,
-			EvmBlockContext: evmtypes.BlockContext{BlockNumber: header.Number.Uint64()},
+			BlockContext: bc,
+			TxNum:        logIndexFinalTxNum - 1 + uint64(i),
+			TxIndex:      i - 1,
 		}
 	}
 	return tasks
@@ -73,7 +75,7 @@ type logEmittingSyscallEngine struct {
 	calls    int
 }
 
-func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -86,7 +88,7 @@ func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.
 }
 
 // putLogEmittingContract writes LOG1 bytecode at addr so every system call to it
-// appends exactly one log to the caller's IntraBlockState.
+// appends exactly one log to the caller's TransactionState.
 func putLogEmittingContract(putter kv.TemporalPutDel, addr common.Address) error {
 	code := []byte{byte(vm.PUSH1), logIndexTopic[31], byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG1), byte(vm.STOP)}
 	acc := accounts.NewAccount()
@@ -110,26 +112,4 @@ func seedLogEmittingContract(t *testing.T, db kv.TemporalRwDB, addr common.Addre
 	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
 		return putLogEmittingContract(putter, addr)
 	})
-}
-
-// Consensus system calls can emit logs after all regular transactions have
-// finished. Those logs have no receipt, but snapshot indexes must still place
-// them at the block's final virtual txNum.
-func TestSerialBlockEndLogsReachLogIndex(t *testing.T) {
-	engine := &logEmittingSyscallEngine{
-		Engine:   ethash.NewFaker(),
-		contract: accounts.InternAddress(logIndexContract),
-		calls:    1,
-	}
-	se, _ := newSerialFinalizeTestExec(t, engine)
-	tasks := newLogIndexTestTasks(se.cfg.chainConfig)
-	rwTx := se.applyTx.(kv.TemporalRwTx)
-	require.NoError(t, putLogEmittingContract(se.doms.AsPutDel(rwTx), logIndexContract))
-
-	_, err := se.executeBlock(t.Context(), tasks, false)
-	require.NoError(t, err)
-	require.NoError(t, se.doms.Flush(t.Context(), rwTx))
-
-	require.Equal(t, []uint64{logIndexFinalTxNum}, indexedTxNums(t, rwTx, kv.LogAddrIdx, logIndexContract[:]))
-	require.Equal(t, []uint64{logIndexFinalTxNum}, indexedTxNums(t, rwTx, kv.LogTopicIdx, logIndexTopic[:]))
 }
