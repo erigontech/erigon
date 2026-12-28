@@ -382,9 +382,9 @@ func TestPeerTrackerInterruptedReplay(t *testing.T) {
 	pt.PeerConnected(first)
 	pt.PeerConnected(second)
 	pt.BlockNumMissing(second, 50)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.PeerConnected(first)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	require.Empty(t, pt.ListPeers())
 	pt.PeerConnected(second)
 	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
@@ -399,17 +399,17 @@ func TestPeerTrackerProgressAcrossDisjointReplays(t *testing.T) {
 	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
 	pt.PeerConnected(old)
 	pt.BlockNumMissing(old, 50)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.PeerConnected(fresh)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.PeerConnected(old)
 	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	for i := uint64(3); i < 10; i++ {
 		peer := PeerIdFromUint64(i)
 		pt.PeerConnected(peer)
 		pt.BlockNumMissing(peer, 100)
-		pt.resetPeers()
+		pt.resetPeers(nil)
 		require.LessOrEqual(t, len(pt.previousProgress), 1)
 		require.Contains(t, pt.previousProgress, *peer)
 	}
@@ -421,19 +421,49 @@ func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
 	pt.PeerConnected(old)
 	pt.PeerConnected(fresh)
 	pt.BlockNumMissing(old, 50)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.PeerConnected(fresh)
 	pt.BALNumMissing(fresh, 100)
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.PeerConnected(old)
 	pt.PeerConnected(fresh)
 	require.False(t, pt.PeerMayHaveBALNum(fresh, 100))
 	require.Equal(t, []*PeerId{fresh}, pt.ListPeersMayHaveBlockNum(100))
-	pt.resetPeers()
+	pt.resetPeers(nil)
 	pt.BlockNumPresent(old, 100)
 	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
 	pt.PeerConnected(old)
 	require.Equal(t, []*PeerId{old}, pt.ListPeersMayHaveBlockNum(100))
+}
+
+func TestPeerTrackerCarriesBALOnlyAcrossDisjointReplays(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
+	pt.PeerConnected(old)
+	pt.BALNumMissing(old, 100)
+	pt.resetPeers(nil)
+	pt.PeerConnected(fresh)
+	pt.resetPeers(nil)
+	pt.PeerConnected(old)
+	require.False(t, pt.PeerMayHaveBALNum(old, 100))
+}
+
+func TestPeerTrackerInterruptedReplayLateReport(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	first, late, bal := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
+	pt.PeerConnected(first)
+	pt.PeerConnected(late)
+	pt.PeerConnected(bal)
+	pt.BALNumMissing(bal, 100)
+	pt.resetPeers(nil)
+	pt.PeerConnected(first)
+	pt.resetPeers(nil)
+	pt.BlockNumMissing(late, 50)
+	require.Empty(t, pt.ListPeers())
+	pt.PeerConnected(late)
+	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
+	pt.PeerConnected(bal)
+	require.False(t, pt.PeerMayHaveBALNum(bal, 100))
 }
 
 func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
@@ -442,8 +472,8 @@ func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
 	pt.PeerConnected(id)
 	pt.BlockHashPresent(id, hash)
 	require.Empty(t, pt.ListPeersMayMissBlockHash(hash))
-	pt.resetPeers()
-	pt.resetPeers() // the replay stream ended before its first event
+	pt.resetPeers(nil)
+	pt.resetPeers(nil) // the replay stream ended before its first event
 	pt.BlockNumMissing(id, 50)
 	pt.BALNumMissing(id, 100)
 	require.Empty(t, pt.ListPeers())

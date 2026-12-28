@@ -159,34 +159,40 @@ func (psp *peerSyncProgress) hasMissingRange() bool {
 	return psp.minMissingBlockNum != 0 && !psp.minMissingBlockNumTsExpired() || !psp.maxMissingBALNumTsExpired()
 }
 
-// Keep the last live set for late responses, even for peers without a
-// missing range yet. Carry older ranges across partial replays only within
-// the largest observed live set's budget.
-func (pt *PeerTracker) resetPeers() {
+// Keep late reports for peers awaiting replay, with priority for existing
+// missing ranges. Never withdraw peers still present on another sentry.
+func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	if len(pt.peerSyncProgresses) == 0 {
-		return // another interruption before the first Connect
+	if len(pt.peerSyncProgresses) == len(remaining) {
+		return
 	}
 	pt.progressLimit = max(pt.progressLimit, len(pt.peerSyncProgresses))
+	saved := make(map[PeerId]*peerSyncProgress)
 	room := pt.progressLimit
-	for _, progress := range pt.peerSyncProgresses {
+	for id, progress := range pt.peerSyncProgresses {
+		if remaining[id] != 0 {
+			continue
+		}
+		saved[id] = progress
+		delete(pt.peerSyncProgresses, id)
+		delete(pt.peerKnownBlockAnnounces, id)
 		if progress.hasMissingRange() {
 			room--
 		}
 	}
-	for id, progress := range pt.previousProgress {
-		if room == 0 {
-			break
-		}
-		if _, live := pt.peerSyncProgresses[id]; !live && progress.hasMissingRange() {
-			pt.peerSyncProgresses[id] = progress
-			room--
+	for _, missing := range []bool{true, false} {
+		for id, progress := range pt.previousProgress {
+			if room == 0 || !missing && len(saved) >= pt.progressLimit {
+				break
+			}
+			if saved[id] == nil && remaining[id] == 0 && progress.hasMissingRange() == missing {
+				saved[id] = progress
+				room--
+			}
 		}
 	}
-	pt.previousProgress = pt.peerSyncProgresses
-	pt.peerSyncProgresses = make(map[PeerId]*peerSyncProgress)
-	clear(pt.peerKnownBlockAnnounces)
+	pt.previousProgress = saved
 }
 
 func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {

@@ -3802,6 +3802,44 @@ func waitingForRetryRoom(t *testing.T) (*announceFetchTest, [64]byte, [32]byte) 
 	return a, to, a.fetch.waiting[0].hash
 }
 
+func TestPeerReplayRepeatBeforeRetryClaim(t *testing.T) {
+	for _, loss := range []string{"disconnect", "stream"} {
+		t.Run(loss, func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			from, to := [64]byte{1}, [64]byte{2}
+			h1, h2 := [32]byte{1}, [32]byte{2}
+			for _, peer := range [][64]byte{from, to} {
+				a.announceSized(t, peer, 131*1024, h1, h2)
+			}
+			a.onSend = func() {
+				a.announce(t, to, h2)
+				if loss == "stream" {
+					a.fetch.dropSentryAlternates(a.sentryClient)
+				} else {
+					a.fetch.dropAlternate(fetchPeer{a.sentryClient, to})
+				}
+			}
+			a.timeoutSweep()
+			require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+			a.sentHashes = nil
+			a.timeoutSweep()
+			require.Equal(t, []Hashes{h2[:]}, a.sentHashes)
+		})
+	}
+}
+
+func TestPeerReplayLossWhileWaitingForRetryRoom(t *testing.T) {
+	a, to, last := waitingForRetryRoom(t)
+	a.announce(t, to, last)
+	*a.now = a.now.Add(3 * txFetchTimeout)
+	a.fetch.dropSentryAlternates(a.sentryClient)
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(to), EventId: sentryproto.PeerEvent_Connect}))
+	a.sentHashes = nil
+	a.fetch.requestFromAlternates(a.ctx, nil)
+	require.Equal(t, []Hashes{last[:]}, a.sentHashes)
+}
+
 func TestPeerReplayAfterWaitingForRetryRoom(t *testing.T) {
 	a, to, last := waitingForRetryRoom(t)
 	a.announce(t, to, last) // this repeat predates the stream loss

@@ -60,6 +60,20 @@ func NewSentryMultiplexer(clients []sentryproto.SentryClient) *sentryMultiplexer
 	return mux
 }
 
+// PeerEventSources lets a membership tracker reconnect each sentry independently.
+// Keep the shared protocol cache used by the multiplexer's message routing.
+func PeerEventSources(s sentryproto.SentryClient) []sentryproto.SentryClient {
+	m, ok := s.(*sentryMultiplexer)
+	if !ok || len(m.clients) <= 1 {
+		return []sentryproto.SentryClient{s}
+	}
+	sources := make([]sentryproto.SentryClient, len(m.clients))
+	for i := range m.clients {
+		sources[i] = &sentryMultiplexer{clients: m.clients[i : i+1]}
+	}
+	return sources
+}
+
 // fanOut calls call concurrently on every client whose negotiated protocol is
 // at least minProtocol (noProtocol admits clients that have not handshaken
 // yet) and feeds each reply to collect (may be nil) under a shared mutex. A

@@ -61,7 +61,7 @@ func WithReplayConnected(ctx context.Context) RegisterOpt {
 	}
 }
 
-func withPeerStreamEnd(onStreamEnd func()) RegisterOpt {
+func withPeerStreamEnd(onStreamEnd func(map[PeerId]int)) RegisterOpt {
 	return func(opts *registerOptions) {
 		opts.onStreamEnd = onStreamEnd
 	}
@@ -70,7 +70,7 @@ func withPeerStreamEnd(onStreamEnd func()) RegisterOpt {
 type registerOptions struct {
 	replayConnected    bool
 	replayConnectedCtx context.Context
-	onStreamEnd        func()
+	onStreamEnd        func(map[PeerId]int)
 }
 
 func applyRegisterOptions(opts []RegisterOpt) *registerOptions {
@@ -167,13 +167,71 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 	if options.replayConnected {
 		// we always need to open a new stream to replay connected peers
 		ctx, cancel := context.WithCancel(options.replayConnectedCtx)
-		go ml.listenPeerEvents(ctx, uuid.New().String(), options.onStreamEnd, func(peerEvent *sentryproto.PeerEvent) error {
+		if options.onStreamEnd != nil {
+			ml.trackPeerSources(ctx, observer, options.onStreamEnd)
+			return UnregisterFunc(cancel)
+		}
+		go ml.listenPeerEvents(ctx, ml.sentryClient, uuid.New().String(), nil, func(peerEvent *sentryproto.PeerEvent) error {
 			observer(peerEvent)
 			return nil
 		})
 		return UnregisterFunc(cancel)
 	}
 	return ml.peerEventObservers.Register(observer)
+}
+
+// Keep independent replay streams for the tracker. A peer can be visible on
+// more than one sentry, so only its last source can withdraw it.
+func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.Observer[*sentryproto.PeerEvent], reset func(map[PeerId]int)) {
+	var mu sync.Mutex
+	counts := make(map[PeerId]int)
+	sources := libsentry.PeerEventSources(ml.sentryClient)
+	if len(sources) == 1 {
+		go ml.listenPeerEvents(ctx, sources[0], uuid.New().String(), func() { reset(nil) }, func(msg *sentryproto.PeerEvent) error {
+			observer(msg)
+			return nil
+		})
+		return
+	}
+	for _, source := range sources {
+		live := make(map[PeerId]bool)
+		drop := func(id PeerId) {
+			delete(live, id)
+			counts[id]--
+			if counts[id] == 0 {
+				delete(counts, id)
+			}
+		}
+		onEnd := func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for id := range live {
+				drop(id)
+			}
+			reset(counts)
+		}
+		go ml.listenPeerEvents(ctx, source, uuid.New().String(), onEnd, func(msg *sentryproto.PeerEvent) error {
+			id := *PeerIdFromH512(msg.PeerId)
+			mu.Lock()
+			defer mu.Unlock()
+			switch msg.EventId {
+			case sentryproto.PeerEvent_Connect:
+				if !live[id] {
+					live[id] = true
+					counts[id]++
+				}
+			case sentryproto.PeerEvent_Disconnect:
+				if live[id] {
+					drop(id)
+				}
+				if counts[id] != 0 {
+					return nil
+				}
+			}
+			observer(msg)
+			return nil
+		})
+	}
 }
 
 func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
@@ -191,7 +249,7 @@ func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
 		return sentryClient.Messages(ctx, &messagesRequest, grpc.WaitForReady(true))
 	}
 
-	streamMessages(ctx, ml, "InboundMessages", streamFactory, func(message *sentryproto.InboundMessage) error {
+	streamMessages(ctx, ml, ml.sentryClient, "InboundMessages", streamFactory, func(message *sentryproto.InboundMessage) error {
 		switch message.Id {
 		case sentryproto.MessageId_NEW_BLOCK_66:
 			return notifyInboundMessageObservers(ctx, ml.logger, ml.peerPenalizer, ml.newBlockObservers, message)
@@ -208,7 +266,7 @@ func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
 }
 
 func (ml *MessageListener) listenPeerEventsBackground(ctx context.Context) {
-	ml.listenPeerEvents(ctx, "Background", nil, ml.notifyPeerEventObservers)
+	ml.listenPeerEvents(ctx, ml.sentryClient, "Background", nil, ml.notifyPeerEventObservers)
 }
 
 // End the old membership before the reconnect delay, even if the next
@@ -220,7 +278,7 @@ type peerEventStream struct {
 
 func (s *peerEventStream) OnStreamEnd() { s.onEnd() }
 
-func (ml *MessageListener) listenPeerEvents(ctx context.Context, suffix string, onEnd func(), handler func(*sentryproto.PeerEvent) error) {
+func (ml *MessageListener) listenPeerEvents(ctx context.Context, source sentryproto.SentryClient, suffix string, onEnd func(), handler func(*sentryproto.PeerEvent) error) {
 	streamFactory := func(ctx context.Context, sentryClient sentryproto.SentryClient) (grpc.ClientStream, error) {
 		stream, err := sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
 		if err != nil || onEnd == nil {
@@ -229,7 +287,7 @@ func (ml *MessageListener) listenPeerEvents(ctx context.Context, suffix string, 
 		return &peerEventStream{ClientStream: stream, onEnd: onEnd}, nil
 	}
 
-	streamMessages(ctx, ml, fmt.Sprintf("PeerEvents-%s", suffix), streamFactory, handler)
+	streamMessages(ctx, ml, source, fmt.Sprintf("PeerEvents-%s", suffix), streamFactory, handler)
 }
 
 func (ml *MessageListener) notifyPeerEventObservers(peerEvent *sentryproto.PeerEvent) error {
@@ -242,6 +300,7 @@ func (ml *MessageListener) notifyPeerEventObservers(peerEvent *sentryproto.PeerE
 func streamMessages[TMessage any](
 	ctx context.Context,
 	ml *MessageListener,
+	source sentryproto.SentryClient,
 	name string,
 	streamFactory libsentry.MessageStreamFactory,
 	handler func(event *TMessage) error,
@@ -252,7 +311,7 @@ func streamMessages[TMessage any](
 
 	libsentry.ReconnectAndPumpStreamLoop(
 		ctx,
-		ml.sentryClient,
+		source,
 		ml.statusDataFactory,
 		name,
 		streamFactory,

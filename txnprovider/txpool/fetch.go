@@ -61,7 +61,7 @@ const maxAlternatesPerPeer = 4096
 
 const maxFetchRequests = 64 * 1024
 
-// disconnectedPeerMemory is longer than an announcement of a peer waits in the inbound queue.
+// disconnectedPeerMemory bounds how long to remember disconnects and unconfirmed repeats.
 const disconnectedPeerMemory = time.Minute
 
 // maxRetryRequestsPerPeer bounds a peer's unanswered retry requests well under sentry's 32-message outbound queue,
@@ -768,7 +768,7 @@ func (f *Fetch) addAlternate(r *fetchRequest, peer fetchPeer) (repeat bool) {
 	}
 	if peer == r.peer && (r.owner == nil || r.owner == f.owners[peer]) {
 		if r.requestID <= initialRequestID || f.retrySlot(peer, r.requestID) != nil {
-			return r.owner != nil // an unsent packet will use the current connection
+			return r.owner != nil || r.requestID > initialRequestID // a disconnect can revoke an unclaimed retry
 		}
 	}
 	if f.alternatesOf[peer] >= maxAlternatesPerPeer {

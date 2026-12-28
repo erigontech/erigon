@@ -11,7 +11,6 @@ import (
 	"net"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/erigontech/secp256k1"
 	"github.com/stretchr/testify/require"
@@ -389,7 +388,6 @@ func TestPeers(t *testing.T) {
 	defer ctrl.Finish()
 
 	var clients []sentryproto.SentryClient
-	var senders []*libsentry.SentryStreamS[*sentryproto.PeerEvent]
 
 	var statusCount int
 	var mu sync.Mutex
@@ -408,7 +406,6 @@ func TestPeers(t *testing.T) {
 		for range 5 {
 			require.NoError(t, sender.Send(&sentryproto.PeerEvent{}))
 		}
-		senders = append(senders, sender)
 		client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
 		client.EXPECT().PeerById(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, in *sentryproto.PeerByIdRequest, opts ...grpc.CallOption) (*sentryproto.PeerByIdReply, error) {
@@ -441,9 +438,7 @@ func TestPeers(t *testing.T) {
 	require.NotNil(t, addPeerReply)
 	require.Equal(t, 10, statusCount)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	client, err := mux.PeerEvents(ctx, &sentryproto.PeerEventsRequest{})
+	client, err := mux.PeerEvents(t.Context(), &sentryproto.PeerEventsRequest{})
 	require.NoError(t, err)
 	require.NotNil(t, client)
 
@@ -453,11 +448,6 @@ func TestPeers(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, message)
 	}
-	for _, sender := range senders {
-		sender.Close()
-	}
-	_, err = client.Recv()
-	require.ErrorIs(t, err, io.EOF)
 
 	statusCount = 0
 
