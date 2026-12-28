@@ -507,7 +507,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 				_, err := dbstate.GetStateIndicesSalt(dirs, true, log.New())
 				require.NoError(t, err)
 				writeELHeaderSnapshotFixture(t, dirs, 0, snaptype.CaplinMergeLimit)
-				chainDB, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Open(ctx)
+				chainDB, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MapSize(datasize.GB).GrowthStep(16 * datasize.MB).Open(ctx)
 				require.NoError(t, err)
 				chainDB.Close()
 			}
