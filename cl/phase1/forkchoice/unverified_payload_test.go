@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -56,6 +57,18 @@ func (g pruneAfterVerdictGraph) PayloadAccepted(root common.Hash) (verified, ok 
 		}
 	}
 	return verified, ok
+}
+
+type failingPruneGraph struct {
+	fork_graph.ForkGraph
+	retainedBlockGuard
+}
+
+func (g failingPruneGraph) Prune(slot uint64) error {
+	if err := g.ForkGraph.Prune(slot); err != nil {
+		return err
+	}
+	return errors.New("remove pruned file")
 }
 
 func importUnverifiedBlocks(t *testing.T, store *ForkChoiceStore, blocks []*cltypes.SignedBeaconBlock) []common.Hash {
@@ -371,6 +384,23 @@ func TestPruneDropsOptimisticRootsWithoutValidAnswer(t *testing.T) {
 
 	store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
 	requireOptimistic(t, store, false, pruned...)
+}
+
+func TestFailedFileRemovalStillDropsPrunedOptimisticRoots(t *testing.T) {
+	prunedRoot, retainedRoot := common.Hash{2}, common.Hash{35}
+	store := newGloasPayloadTestStore(t)
+	store.beaconCfg.GloasForkEpoch = 1
+	graph := newOptimisticTestGraph(store)
+	addNotValidatedBlock(t, store, graph, prunedRoot, newInvalidAncestorsBlock(store.beaconCfg, 2))
+	addNotValidatedBlock(t, store, graph, retainedRoot, newInvalidAncestorsBlock(store.beaconCfg, 35))
+	store.forkGraph = failingPruneGraph{ForkGraph: graph, retainedBlockGuard: graph}
+
+	store.queuePrune(32)
+	store.drainQueuedWork()
+
+	require.NotContains(t, graph.blocks, prunedRoot)
+	require.False(t, store.optimisticStore.IsOptimistic(prunedRoot))
+	require.True(t, store.optimisticStore.IsOptimistic(retainedRoot))
 }
 
 func finalizeAndPrune(t *testing.T, store *ForkChoiceStore, finalizedRoot, headRoot common.Hash) {
