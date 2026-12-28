@@ -3,7 +3,6 @@ package stages
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -1017,26 +1016,39 @@ func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
 	return &hits
 }
 
-func TestEnsureAnchorEnvelopeSkipsFetchForGenesis(t *testing.T) {
-	for _, emptySlots := range []uint64{0, 3} {
-		t.Run(fmt.Sprintf("empty slots %d", emptySlots), func(t *testing.T) {
+func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
+	for _, test := range []struct {
+		name                            string
+		blockSlot, stateSlot, forkEpoch uint64
+	}{
+		{name: "genesis"},
+		{name: "genesis after empty slots", stateSlot: 3},
+		{name: "last block before the fork", blockSlot: 64, stateSlot: 72, forkEpoch: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			f, store, _ := newAnchorGateFixture(t)
 			hits := countCheckpointRequests(t, f.cfg)
-			genesisSlot := f.cfg.beaconCfg.GenesisSlot
+			f.cfg.beaconCfg.GloasForkEpoch = test.forkEpoch
 			header := f.graph.parentState.LatestBlockHeader()
-			header.Slot = genesisSlot
+			header.Slot = test.blockSlot
 			f.graph.parentState.SetLatestBlockHeader(&header)
 			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
-			bid.Slot = genesisSlot
+			bid.Slot = test.blockSlot
 			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
-			require.NoError(t, f.graph.parentState.SetSlot(genesisSlot+emptySlots))
+			require.NoError(t, f.graph.parentState.SetSlot(test.stateSlot))
 			f.graph.current = store.AnchorRoot()
 			anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
 			require.NoError(t, err)
-			require.Equal(t, genesisSlot+emptySlots, anchor.Slot())
-			require.Equal(t, genesisSlot, anchor.LatestBlockHeader().Slot)
-			require.Equal(t, genesisSlot, anchor.GetLatestExecutionPayloadBid().Slot)
+			require.Equal(t, test.stateSlot, anchor.Slot())
+			require.Equal(t, test.blockSlot, anchor.LatestBlockHeader().Slot)
+			require.Equal(t, test.blockSlot, anchor.GetLatestExecutionPayloadBid().Slot)
+			require.Equal(t, bid.BlockHash, f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash)
 
+			recover := func(context.Context) error {
+				t.Error("the anchor has no envelope to recover")
+				return nil
+			}
+			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, f.full))
 			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
 			require.Zero(t, f.sentinel.calls)
