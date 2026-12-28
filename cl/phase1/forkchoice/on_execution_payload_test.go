@@ -34,6 +34,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -900,6 +901,22 @@ func TestExecutionPayloadFirstArrivalSurvivesUnrelatedRoots(t *testing.T) {
 	}
 
 	require.True(t, f.ExecutionPayloadReceivedBefore(timelyRoot, timelyArrival.Add(time.Nanosecond)))
+}
+
+func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	f := newBlockTestStore(t, anchor)
+	for i := range gossipEnvelopeCacheSize + 1 {
+		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}}})
+	}
+
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.False(t, ok)
+	for i := 1; i <= gossipEnvelopeCacheSize; i++ {
+		envelope, ok := f.GetGossipEnvelope(common.Hash{byte(i)})
+		require.True(t, ok)
+		require.Equal(t, common.Hash{byte(i)}, envelope.Message.BeaconBlockRoot)
+	}
 }
 
 func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
