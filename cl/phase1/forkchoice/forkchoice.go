@@ -1477,7 +1477,6 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
 	finalized, _ := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	coversFinalized := false
 	for root := head; ; {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
@@ -1491,7 +1490,6 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 			break
 		}
 		if root == finalized.Root {
-			coversFinalized = true
 			f.verifiedFinalizedSlot.Store(block.Block.Slot)
 		}
 		if payload := block.Block.Body.ExecutionPayload; payload != nil {
@@ -1500,14 +1498,7 @@ func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 		root = block.Block.ParentRoot
 	}
 	f.validatedHead = head
-	if !coversFinalized {
-		f.advanceVerifiedFinalizedSlotLocked()
-		return
-	}
-	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
-		_, retained := f.forkGraph.GetHeader(root)
-		return !retained
-	})
+	f.advanceVerifiedFinalizedSlotLocked()
 }
 
 func (f *ForkChoiceStore) advanceVerifiedFinalizedSlotLocked() {

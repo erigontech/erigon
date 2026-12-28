@@ -323,6 +323,56 @@ func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	requireOptimistic(t, store, false, roots...)
 }
 
+func TestPruneDropsOptimisticRootsWithoutValidAnswer(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	blocks = blocks[:40]
+	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot()}
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		roots[i] = mustRoot(t, block)
+		slots[roots[i]] = block.Block.Slot
+	}
+	writeBlockSlots(t, store, slots)
+	for _, block := range blocks {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	head := roots[len(roots)-1]
+	headState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
+	store.mu.Lock()
+	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: head})
+	store.mu.Unlock()
+	store.drainQueuedWork()
+
+	var pruned []common.Hash
+	for _, root := range roots {
+		if _, retained := store.forkGraph.GetHeader(root); !retained {
+			pruned = append(pruned, root)
+		}
+	}
+	require.NotEmpty(t, pruned)
+
+	outsideForkGraph := 0
+	store.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		if _, retained := store.forkGraph.GetHeader(root); !retained {
+			outsideForkGraph++
+		}
+		return false
+	})
+	require.Zero(t, outsideForkGraph)
+
+	requireOptimistic(t, store, true, pruned...)
+	store.payloadStatusByRoot.Purge()
+	requireOptimistic(t, store, true, pruned...)
+
+	store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
+	requireOptimistic(t, store, false, pruned...)
+}
+
 func finalizeAndPrune(t *testing.T, store *ForkChoiceStore, finalizedRoot, headRoot common.Hash) {
 	t.Helper()
 	headState, err := store.GetStateAtBlockRoot(headRoot)
@@ -413,6 +463,7 @@ func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {
 				store.forkGraph = pruneAfterVerdictGraph{ForkGraph: graph, retainedBlockGuard: graph, root: unverifiedRoot, slot: 3}
 			}
 			store.RecordGloasPayloadResult(headRoot, head, execution_client.PayloadStatusValidated, nil)
+			store.pruneOptimisticPayloads()
 			require.NotContains(t, graph.blocks, notValidatedRoot)
 			requireOptimistic(t, store, false, notValidatedRoot, unverifiedRoot)
 			require.True(t, store.optimisticStore.IsOptimistic(retainedRoot))
