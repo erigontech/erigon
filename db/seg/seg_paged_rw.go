@@ -355,12 +355,12 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return ctx.Err() // channel closed
+				return context.Cause(ctx) // channel closed
 			}
 			processItem(item)
 
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 	}
 }
@@ -504,23 +504,20 @@ func (c *PagedWriter) Flush() error {
 		return nil
 	}
 	// Flush partial page
-	if err := c.writePage(); err != nil {
-		return err
-	}
+	err := c.writePage()
 	if c.workCh == nil {
-		c.resetPage()
-		return nil
+		return err
 	}
 	// Signal workers to stop; reducer drains resultCh and writes in order
 	if !c.workersShutdown {
 		close(c.workCh)
 		c.workersShutdown = true
 	}
-	defer func() {
-		c.eg.Wait() //nolint:errcheck
-		c.resetPage()
-	}()
-	return c.eg.Wait()
+	waitErr := c.eg.Wait()
+	if err != nil {
+		return err
+	}
+	return waitErr
 }
 
 func (c *PagedWriter) bytesUncompressed() (wholePage []byte, notEmpty bool) {

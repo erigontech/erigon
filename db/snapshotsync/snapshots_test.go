@@ -1320,9 +1320,47 @@ func TestReclaimKeepsIndexOfPinnedNewerRetiredSegment(t *testing.T) {
 	require.NoFileExists(t, idx+".torrent")
 }
 
-func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
-	s, pin, _, idx := openPinnedHeaders(t)
+func TestReclaimKeepsIndexBeforeReplacementOpens(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	require.NoError(t, s.RemoveOverlaps(nil))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	openHeaderSurvivor(t, s, idx)
+}
+
+func TestReclaimKeepsIndexOnSegmentRemovalFailure(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
 	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	later.Close()
+	if runtime.GOOS == "windows" {
+		survivor.Decompressor.Close()
+	}
+	require.NoError(t, dir2.RemoveFile(newSeg))
+	require.NoError(t, os.Mkdir(newSeg, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(newSeg, "entry"), nil, 0o644))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.DirExists(t, newSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
+func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+
+	later.Close()
 
 	trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
 	defer func() {
@@ -1330,10 +1368,13 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 		log.Root().SetHandler(handler)
 	}()
 	dbg.TraceDeletion = true
-	var observed, unlocked bool
+	var observed, unlocked, segmentsGone bool
 	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
-		if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
+		if !observed && r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
 			observed = true
+			_, oldErr := os.Stat(oldSeg)
+			_, newErr := os.Stat(newSeg)
+			segmentsGone = os.IsNotExist(oldErr) && os.IsNotExist(newErr)
 			unlocked = s.dirtyLock.TryLock()
 			if unlocked {
 				s.dirtyLock.Unlock()
@@ -1344,6 +1385,7 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 	pin.Close()
 
 	require.True(t, observed)
+	require.True(t, segmentsGone)
 	require.False(t, unlocked, "OpenFolder could take dirtyLock before index removal")
 	require.NoFileExists(t, idx)
 }

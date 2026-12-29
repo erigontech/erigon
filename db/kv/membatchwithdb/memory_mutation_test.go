@@ -1796,3 +1796,66 @@ func tableRows(tb testing.TB, tx kv.Tx, table string) []string {
 	require.Equal(tb, rows, rangeRows, "cursor and Range disagree")
 	return rows
 }
+
+func TestDeleteAfterFailedSeek(t *testing.T) {
+	for _, backend := range []string{"memory", "mdbx"} {
+		for _, cleared := range []bool{true, false} {
+			for _, op := range []string{"seek_exact", "seek_both_exact", "seek_both_range", "seek_past_end"} {
+				t.Run(fmt.Sprintf("%s/clear=%t/%s", backend, cleared, op), func(t *testing.T) {
+					_, tx := newTestTx(t)
+					var batch *membatchwithdb.MemoryMutation
+					var err error
+					if backend == "memory" {
+						batch, err = membatchwithdb.NewMemoryBatch(tx)
+					} else {
+						batch, err = membatchwithdb.NewMemoryBatchMDBX(tx, t.TempDir(), log.New())
+					}
+					require.NoError(t, err)
+					defer batch.Close()
+					table := kv.TblAccountHistoryVals
+					if op == "seek_exact" || op == "seek_past_end" {
+						table = kv.HeaderNumber
+					}
+					if cleared {
+						require.NoError(t, batch.ClearTable(table))
+					}
+					require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+					c, err := batch.RwCursorDupSort(table)
+					require.NoError(t, err)
+					defer c.Close()
+					k, _, err := c.First()
+					require.NoError(t, err)
+					require.Equal(t, "B", string(k))
+					var v []byte
+					switch op {
+					case "seek_past_end":
+						k, v, err = c.Seek([]byte("Z"))
+					case "seek_exact":
+						k, v, err = c.SeekExact([]byte("A"))
+					case "seek_both_exact":
+						k, v, err = c.SeekBothExact([]byte("B"), []byte("1"))
+					case "seek_both_range":
+						k = nil
+						v, err = c.SeekBothRange([]byte("A"), []byte("1"))
+					}
+					require.NoError(t, err)
+					require.Nil(t, k)
+					require.Nil(t, v)
+					k, _, err = c.Current()
+					require.NoError(t, err)
+					require.Nil(t, k)
+					k, _, err = c.Next()
+					require.NoError(t, err)
+					require.Nil(t, k)
+					require.NoError(t, c.DeleteCurrent())
+					require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+					k, _, err = c.SeekExact([]byte("B"))
+					require.NoError(t, err)
+					require.Equal(t, "B", string(k))
+					require.NoError(t, c.DeleteCurrent())
+					require.Empty(t, tableRows(t, batch, table))
+				})
+			}
+		}
+	}
+}

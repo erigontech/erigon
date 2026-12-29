@@ -150,21 +150,6 @@ func testPagedWriter(t *testing.T, f func(*testing.T)) {
 	synctest.Test(t, f)
 }
 
-func TestPagedWriterAddReturnsWriteError(t *testing.T) {
-	testPagedWriter(t, func(t *testing.T) {
-		errWrite := errors.New("no space left on device")
-		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
-		close(parent.release)
-		synctest.Wait()
-
-		var err error
-		for i := 0; err == nil && i < 100; i++ {
-			err = w.Add([]byte("k"), []byte("v"))
-		}
-		require.ErrorIs(t, err, errWrite)
-	})
-}
-
 func TestPagedWriterAddRejectsPageAfterWriteError(t *testing.T) {
 	for range 50 {
 		testPagedWriter(t, func(t *testing.T) {
@@ -188,6 +173,42 @@ func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 			close(parent.release)
 		}()
 		require.ErrorIs(t, w.Flush(), errWrite)
+	})
+}
+
+func TestPagedWriterCancelledFlushWaitsForWrite(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+		synctest.Wait()
+		pages := cap(w.workCh) + w.numWorkers + cap(w.resultCh)
+		for range pages*w.pageSize + 1 {
+			require.NoError(t, w.Add([]byte("k"), []byte("v")))
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- w.Flush() }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		returned := len(done) != 0
+		close(parent.release)
+		require.False(t, returned, "Flush returned while the parent write was blocked")
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+}
+
+func TestPagedWriterFlushPreservesCancellationCause(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+		synctest.Wait()
+		cause := errors.New("stop compression")
+		cancel(cause)
+		synctest.Wait()
+		close(parent.release)
+		require.ErrorIs(t, w.Flush(), cause)
 	})
 }
 

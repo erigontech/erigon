@@ -563,6 +563,7 @@ func (c *memStoreCursor) SeekExact(key []byte) ([]byte, []byte, error) {
 	if k != nil && bytes.Equal(k, key) {
 		return k, v, nil
 	}
+	c.valid = false
 	return nil, nil, nil
 }
 
@@ -670,6 +671,7 @@ func (c *memStoreCursor) SeekBothRange(key, value []byte) ([]byte, error) {
 	c.current = iter.Item()
 	iter.Release()
 	if !bytes.Equal(c.current.k, key) {
+		c.valid = false
 		return nil, nil
 	}
 	return bytes.Clone(c.current.v), nil
@@ -689,6 +691,7 @@ func (c *memStoreCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error
 	c.current = iter.Item()
 	iter.Release()
 	if !bytes.Equal(c.current.k, key) || !bytes.Equal(c.current.v, value) {
+		c.valid = false
 		return nil, nil, nil
 	}
 	return bytes.Clone(c.current.k), bytes.Clone(c.current.v), nil

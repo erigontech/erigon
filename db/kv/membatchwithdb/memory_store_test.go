@@ -953,3 +953,29 @@ func TestMemStore_DeleteCurrentAfterDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestMemStoreFailedSeek(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	s := newMemStore()
+	require.NoError(t, s.Put(table, []byte("B"), []byte("2")))
+	c := s.newCursor(table)
+	defer c.Close()
+	k, _, err := c.SeekExact([]byte("A"))
+	require.NoError(t, err)
+	require.Nil(t, k)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
+	k, _, err = c.SeekBothExact([]byte("B"), []byte("1"))
+	require.NoError(t, err)
+	require.Nil(t, k)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
+	v, err := c.SeekBothRange([]byte("A"), []byte("1"))
+	require.NoError(t, err)
+	require.Nil(t, v)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
+}

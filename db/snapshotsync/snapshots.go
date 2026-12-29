@@ -334,25 +334,17 @@ func (s *DirtySegment) close() {
 	}
 }
 
-func (s *DirtySegment) closeAndRemoveFiles(heldIdxFiles map[string]bool) {
-	if s != nil {
-		toRemove := make([]string, 0, 1+len(s.indexes))
-		if s.Decompressor != nil {
-			toRemove = append(toRemove, s.FilePath())
-		}
-		for _, index := range s.indexes {
-			if index == nil {
-				continue
-			}
-			if heldIdxFiles[index.FilePath()] {
-				continue
-			}
-			toRemove = append(toRemove, index.FilePath())
-		}
-		s.closeIdx()
-		s.closeSeg()
-		removeOldFiles(toRemove)
+func (s *DirtySegment) closeAndRemoveSegment() bool {
+	if s.Decompressor == nil {
+		return true
 	}
+	path := s.FilePath()
+	s.closeSeg()
+	if err := dir.RemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	_ = dir.RemoveFile(path + ".torrent")
+	return true
 }
 
 func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []string) (err error) {
@@ -1131,6 +1123,10 @@ func retire(reason mvcc.RetireReason, segs retiredSegments) {
 
 // reclaimSegments removes deletable segments after drained close-only handles have closed.
 func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]bool) {
+	if len(segs) == 0 {
+		return
+	}
+	pending := make(map[string]string)
 	for _, sn := range segs {
 		s.dirty[sn.Type().Enum()].Ascend(&DirtySegment{Range: sn.Range}, func(survivor *DirtySegment) bool {
 			if survivor.Range != sn.Range {
@@ -1143,7 +1139,56 @@ func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]
 			}
 			return true
 		})
-		sn.closeAndRemoveFiles(held)
+		removed := sn.closeAndRemoveSegment()
+		for _, index := range sn.indexes {
+			if index == nil {
+				continue
+			}
+			if !removed {
+				held[index.FilePath()] = true
+			} else if !held[index.FilePath()] {
+				pending[index.FilePath()] = snaptype.SegmentFileMask(sn.from, sn.to, sn.Type().Enum())
+			}
+		}
+		sn.closeIdx()
+	}
+	s.removeUnusedIndexes(pending, held)
+}
+
+func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held map[string]bool) {
+	if len(pending) == 0 {
+		return
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	files := make(map[string][]string)
+	for _, entry := range entries {
+		ext := filepath.Ext(entry.Name())
+		if entry.IsDir() || (ext != ".seg" && ext != ".idx") {
+			continue
+		}
+		mask, err := version.ReplaceVersionWithMask(entry.Name())
+		if err == nil {
+			files[mask] = append(files[mask], entry.Name())
+		}
+	}
+	for path, segmentMask := range pending {
+		if held[path] {
+			continue
+		}
+		if len(files[segmentMask]) != 0 {
+			mask, err := version.ReplaceVersionWithMask(filepath.Base(path))
+			if err != nil {
+				continue
+			}
+			best, _, ok, err := version.MatchVersionedFile(mask, files[mask], s.dir)
+			if err != nil || !ok || best == path {
+				continue
+			}
+		}
+		removeOldFiles([]string{path})
 	}
 }
 
