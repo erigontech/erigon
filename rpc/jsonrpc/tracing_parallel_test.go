@@ -308,8 +308,37 @@ func TestTraceBlockParallelReturnsReceiptReadError(t *testing.T) {
 	require.ErrorIs(t, api.TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), nil, jsonstream.New(io.Discard)), errRead)
 }
 
+func TestTraceBlockReturnsStateReadErrorOnAnyCores(t *testing.T) {
+	m := createClearSlotTestModule(t)
+	errRead := errors.New("read failed")
+	api := newDebugApiForTest(m)
+	api.db = &historyHookDB{TemporalRoDB: m.DB, hook: func(name kv.Domain, _ uint64) error {
+		if name == kv.StorageDomain {
+			return errRead
+		}
+		return nil
+	}}
+	callTracer := "callTracer"
+	for _, cpus := range []int{1, 16} {
+		withReplayCPUs(t, cpus)
+		for name, config := range map[string]*tracersConfig.TraceConfig{"struct logger": nil, callTracer: {Tracer: &callTracer}} {
+			require.ErrorIs(t, api.TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), config, jsonstream.New(io.Discard)), errRead, "cpus=%d %s", cpus, name)
+		}
+	}
+}
+
 func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 	m := createLargeTraceTestModule(t)
+	// The client stops reading in the last transaction and then leaves, while the trace waits for a free chunk.
+	prev := maxWaitingTraceChunks
+	maxWaitingTraceChunks = 1
+	t.Cleanup(func() { maxWaitingTraceChunks = prev })
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	block, err := m.BlockReader.BlockByNumber(m.Ctx, tx, 1)
+	require.NoError(t, err)
+	lastHash := []byte(block.Transactions()[block.Transactions().Len()-1].Hash().Hex())
 	errGone := errors.New("client is gone")
 	for _, cpus := range []int{1, 16} {
 		withReplayCPUs(t, cpus)
@@ -317,9 +346,9 @@ func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 		db.left.Store(100)
 		api := newDebugApiForTest(m)
 		api.db = db
-		written := 0
 		stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
-			if written += len(p); written > 1<<20 {
+			if bytes.Contains(p, lastHash) {
+				time.Sleep(200 * time.Millisecond) // time to fill the chunks
 				return 0, errGone
 			}
 			return len(p), nil

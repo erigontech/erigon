@@ -29,12 +29,13 @@ import (
 const (
 	// traceChunkSize has headroom over FlushThreshold, which a stream crosses before it flushes.
 	traceChunkSize = jsonstream.FlushThreshold + 16*1024
-	// maxWaitingTraceChunks bounds what one request holds for transactions that wait for their
-	// turn: about 64 MB.
-	maxWaitingTraceChunks = 256
 	// turnTraceChunks lets the transaction being written encode ahead of the writer.
 	turnTraceChunks = 4
 )
+
+// maxWaitingTraceChunks bounds what one request holds for transactions that wait for their
+// turn: about 64 MB. Only tests change it.
+var maxWaitingTraceChunks = 256
 
 var (
 	traceChunkPool = sync.Pool{New: func() any { return new([traceChunkSize]byte) }}
