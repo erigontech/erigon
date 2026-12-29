@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/recsplit/eliasfano32"
 	"github.com/erigontech/erigon/db/seg"
 )
@@ -67,8 +68,9 @@ func NewBpsTreeWithNodes(kv *seg.Reader, offt *eliasfano32.EliasFano, m uint64, 
 	bt := &BpsTree{M: m, offt: offt, dataLookupFunc: dataLookup, keysBlob: keysBlob}
 	bt.setPivots(nd)
 	if envAssertBTKeys {
+		reader := offt.Reader(kv.Probe())
 		for i := range bt.numNodes() {
-			if cmp, _ := bt.compareKey(kv, bt.nodeKey(i), bt.nodeDi(i)); cmp != 0 {
+			if cmp, _ := bt.compareKey(kv, bt.nodeKey(i), bt.nodeDi(i), &reader); cmp != 0 {
 				panic(fmt.Errorf("key mismatch at di=%d i=%d cmp=%d", bt.nodeDi(i), i, cmp))
 			}
 			kv.Skip() // skip value
@@ -83,8 +85,9 @@ type BpsTree struct {
 	keysBlob []byte
 	pivots
 
-	M     uint64 // limit on amount of 'children' for node
-	trace bool
+	M          uint64 // limit on amount of 'children' for node
+	trace      bool
+	smallPairs bool
 
 	dataLookupFunc dataLookupFunc
 	cursorGetter   cursorGetter
@@ -116,6 +119,7 @@ func nodePrefix(k []byte) uint32 {
 
 func (b *BpsTree) setPivots(nd pivots) {
 	b.pivots = nd
+	b.smallPairs = b.offt.Count() > 1 && b.offt.Max()/(b.offt.Count()-1) <= 128
 	for p := 1; p < len(nd.prefixLo); p++ {
 		size := nd.prefixLo[p]
 		nd.prefixLo[p] += nd.prefixLo[p-1]
@@ -185,11 +189,11 @@ func (b *BpsTree) nodeDi(i int) uint64 { return uint64(i) * b.stride }
 // Returns Compare(key, fileKey): 0 on match, <0 if key < fileKey, >0 if key > fileKey.
 // On match, g is advanced past the key (ready to read value). On mismatch, g position is reset.
 // Panics if di >= offt.Count().
-func (b *BpsTree) compareKey(g *seg.Reader, key []byte, di uint64) (int, uint64) {
+func (b *BpsTree) compareKey(g *seg.Reader, key []byte, di uint64, reader *eliasfano32.Reader) (int, uint64) {
 	if di >= b.offt.Count() {
 		panic(fmt.Errorf("compareKey: di=%d >= count=%d, file: %s", di, b.offt.Count(), g.FileName()))
 	}
-	offset := b.offt.GetProbe(di, g.Probe())
+	offset := reader.Get(di)
 	g.Reset(offset)
 	return g.MatchCmp(key), offset
 }
@@ -409,7 +413,7 @@ func (b *BpsTree) WarmUp(kv *seg.Reader) error {
 	return nil
 }
 
-func (b *BpsTree) bs(x []byte) (dl, dr uint64, klo, khi []byte) {
+func (b *BpsTree) bs(x []byte, probe *mmap.Probe) (dl, dr uint64, klo, khi []byte) {
 	l, r := 0, b.numNodes() //nolint
 
 	if b.prefixLo != nil && r > 0 {
@@ -422,6 +426,9 @@ func (b *BpsTree) bs(x []byte) (dl, dr uint64, klo, khi []byte) {
 		}
 	}
 
+	if probe == nil && l < r {
+		b.offt.LoadJump(b.nodeDi(max(l-1, 0)), min(b.nodeDi(r), b.offt.Count()-1))
+	}
 	for l < r {
 		m := (l + r) >> 1
 		k := b.nodeKey(m)
@@ -484,7 +491,7 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 	}
 
 	// check cached nodes and narrow roi
-	l, r, klo, khi := b.bs(seekKey) // l===r when key is found
+	l, r, klo, khi := b.bs(seekKey, g.Probe()) // l===r when key is found
 	if l == r {
 		// l can be Count() when seeking past the last key (insertion point);
 		// Reset then reports out-of-bounds and Seek's contract is (nil, nil).
@@ -501,7 +508,8 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 	var m uint64
 	var cmp int
 
-	l, r, at, _, found := b.interpNarrow(g, seekKey, klo, khi, l, r)
+	reader := b.offt.Reader(g.Probe())
+	l, r, at, _, found := b.interpNarrow(g, seekKey, klo, khi, l, r, &reader)
 	if found {
 		if err := cur.resetNoRead(at, g); err != nil {
 			return nil, err
@@ -540,7 +548,7 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 			return cur, nil
 		}
 
-		cmp, _ = b.compareKey(g, seekKey, m)
+		cmp, _ = b.compareKey(g, seekKey, m, &reader)
 		if b.trace {
 			fmt.Printf("[%d %d] cmp: %d\n", l, r, cmp)
 		}
@@ -604,19 +612,20 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 		fmt.Printf("get   %x\n", key)
 	}
 
-	l, r, klo, khi := b.bs(key) // l===r when key is found
+	l, r, klo, khi := b.bs(key, g.Probe()) // l===r when key is found
 	if b.trace {
 		fmt.Printf("pivot di(LR): [%d %d] k: %x found: %t\n", l, r, key, l == r)
 		defer func() { fmt.Printf("found %x [%d %d]\n", key, l, r) }()
 	}
 
-	l, r, _, offset, found := b.interpNarrow(g, key, klo, khi, l, r)
+	reader := b.offt.Reader(g.Probe())
+	l, r, _, offset, found := b.interpNarrow(g, key, klo, khi, l, r, &reader)
 	if found {
 		return true, offset, nil
 	}
 	for l < r && r-l > DefaultBtreeStartSkip {
 		m := (l + r) >> 1
-		cmp, off := b.compareKey(g, key, m)
+		cmp, off := b.compareKey(g, key, m, &reader)
 		switch {
 		case cmp == 0:
 			if !g.HasNext() {
@@ -634,7 +643,7 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 	}
 
 	if l < r {
-		offset = b.offt.GetProbe(l, g.Probe())
+		offset = reader.Get(l)
 		g.Reset(offset)
 		for ; l < r; l++ {
 			if cmp := g.MatchCmp(key); cmp < 0 {
@@ -651,7 +660,7 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 	if l >= b.offt.Count() {
 		return false, 0, nil
 	}
-	cmp, offset := b.compareKey(g, key, l)
+	cmp, offset := b.compareKey(g, key, l, &reader)
 	if cmp != 0 {
 		return false, 0, nil
 	}
@@ -664,7 +673,7 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 // Interpolation search narrows the window with position estimates from the
 // bound keys; after BtInterpBudget probes fall back to binary. at is meaningful
 // only when found; on the not-found return g is left at the last probe.
-func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64) (nl, nr, at, offset uint64, found bool) {
+func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64, reader *eliasfano32.Reader) (nl, nr, at, offset uint64, found bool) {
 	if klo == nil {
 		return l, r, 0, 0, false
 	}
@@ -672,8 +681,11 @@ func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64)
 	km := kmArr[:0]
 	for probes := uint64(0); l < r && r-l > DefaultBtreeStartSkip && probes < BtInterpBudget; probes++ {
 		m := interpMid(key, klo, khi, l, r)
-		offset = b.offt.GetProbe(m, g.Probe())
+		offset = reader.Get(m)
 		g.Reset(offset)
+		if probes == 0 && b.smallPairs {
+			g.LoadNeighbours()
+		}
 		km, _ = g.Next(km[:0])
 		switch cmp := bytes.Compare(key, km); {
 		case cmp == 0:

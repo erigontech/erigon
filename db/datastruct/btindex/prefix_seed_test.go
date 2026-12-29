@@ -25,7 +25,7 @@ func bsWith(b *BpsTree, seed bool, x []byte) bsResult {
 	if !seed {
 		b.prefixLo = nil
 	}
-	dl, dr, klo, khi := b.bs(x)
+	dl, dr, klo, khi := b.bs(x, nil)
 	return bsResult{dl: dl, dr: dr, klo: append([]byte(nil), klo...), khi: append([]byte(nil), khi...)}
 }
 
@@ -225,8 +225,8 @@ func TestBucketSeed(t *testing.T) {
 					ref := *b
 					ref.seeds = nil
 					check := func(x []byte) {
-						l, r, lo, hi := b.bs(x)
-						wl, wr, wlo, whi := ref.bs(x)
+						l, r, lo, hi := b.bs(x, nil)
+						wl, wr, wlo, whi := ref.bs(x, nil)
 						if l != wl || r != wr || (lo == nil) != (wlo == nil) || (hi == nil) != (whi == nil) || !bytes.Equal(lo, wlo) || !bytes.Equal(hi, whi) {
 							t.Fatalf("%x: got [%d,%d) %x %x, want [%d,%d) %x %x", x, l, r, lo, hi, wl, wr, wlo, whi)
 						}
@@ -244,7 +244,7 @@ func TestBucketSeed(t *testing.T) {
 						at := tc.n / 4
 						x := b.nodeKey(at)
 						clear(b.nodeKey(tc.n / 2))
-						l, r, _, _ := b.bs(x)
+						l, r, _, _ := b.bs(x, nil)
 						require.Equal(t, b.nodeDi(at), l, "lookup read the distant midpoint")
 						require.Equal(t, l, r)
 					}
@@ -260,7 +260,7 @@ func TestFixedPivotLength(t *testing.T) {
 		x := bytes.Clone(b.nodeKey(2))
 		off := b.nodeBase + 2*b.nodeWidth
 		clear(b.keysBlob[off : off+2])
-		l, r, lo, hi := b.bs(x)
+		l, r, lo, hi := b.bs(x, nil)
 		require.Equal(t, bsResult{512, 512, x, x}, bsResult{l, r, lo, hi})
 	}
 }
