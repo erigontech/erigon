@@ -67,3 +67,81 @@ func BenchmarkBlockAccessListValidate(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkBALFields(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{"one", 1},
+		{"many", 512},
+		{"reads", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			addrs := make([]accounts.Address, 512)
+			for i := range addrs {
+				addrs[i] = accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
+			}
+			writes := make([]WriteSet, 512)
+			for i := range writes {
+				a := addrs[i/max(tc.n, 1)]
+				h := WriteHeader{Address: a, Version: Version{TxIndex: i}}
+				writes[i].SetNonce(a, &VersionedWrite[uint64]{WriteHeader: h, Val: uint64(i + 1)})
+				writes[i].SetBalance(a, &VersionedWrite[uint256.Int]{WriteHeader: h, Val: uint256.Int{uint64(i + 2)}})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.n == 0 {
+					if len(readOnlyBuilder(addrs).Build()) != len(addrs) {
+						b.Fatal("missing reads")
+					}
+					continue
+				}
+				builder := NewBlockAccessListBuilder()
+				builder.Add(-1, ReadSet{}, nil)
+				for i := range writes {
+					builder.Add(i, ReadSet{}, &writes[i])
+				}
+				bal := builder.Build()
+				if len(bal) != len(writes)/tc.n || len(bal[0].NonceChanges) != tc.n || len(bal[0].BalanceChanges) != tc.n {
+					b.Fatal("missing changes")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkBALMixed(b *testing.B) {
+	addrs := make([]accounts.Address, 512)
+	for i := range addrs {
+		addrs[i] = accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
+	}
+	writes := make([]WriteSet, 128)
+	for i := range writes {
+		ver := Version{TxIndex: i}
+		sender := addrs[i+1]
+		h := WriteHeader{Address: sender, Version: ver}
+		writes[i].SetNonce(sender, &VersionedWrite[uint64]{WriteHeader: h, Val: 1})
+		writes[i].SetBalance(sender, &VersionedWrite[uint256.Int]{WriteHeader: h})
+		h.Address = addrs[0]
+		writes[i].SetBalance(addrs[0], &VersionedWrite[uint256.Int]{WriteHeader: h, Val: uint256.Int{uint64(i + 2)}})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		builder := readOnlyBuilder(addrs)
+		builder.Add(-1, ReadSet{}, nil)
+		for i := range writes {
+			builder.Add(i, ReadSet{}, &writes[i])
+		}
+		bal := builder.Build()
+		if len(bal) != len(addrs) || len(bal[0].BalanceChanges) != len(writes) {
+			b.Fatal("missing changes")
+		}
+		for i := range writes {
+			sender := &bal[i+1]
+			if len(sender.BalanceChanges) != 1 || len(sender.NonceChanges) != 1 {
+				b.Fatal("missing sender changes")
+			}
+		}
+	}
+}
