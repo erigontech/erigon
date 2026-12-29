@@ -109,14 +109,11 @@ else
   LOG_FILE="$WORKSPACE/rpc-tests/integration/$CHAIN/results/output.log"
 fi
 
-# Run the RPC integration tests
-set +e # Disable exit on error for test run
-
-
-# Move to home dir of rpc-tests
+# A failed build can leave an older rpc_int in the cache.
 cd ..
 make rpc_int
 
+set +e # Retry test failures only
 retries=0
 attempt=0
 while true; do
