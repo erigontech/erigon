@@ -293,9 +293,7 @@ func TestVersionedRead_DestructedStorageRecordsBALReadAfterRevert(t *testing.T) 
 	require.Equal(t, []common.Hash{key.Value()}, blockAccessList[0].StorageReads)
 }
 
-// A fee credit revives a destroyed account without writing a code-hash cell, so
-// the keccak("") read must carry the version of the stale cell below the destruct.
-func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
+func TestVersionedRead_RevivedStaleCodeHashTracksWipe(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca})
 	vm := NewVersionMap(nil)
@@ -312,83 +310,117 @@ func TestVersionedRead_RevivedStaleCodeHashUsesCodeHashVersion(t *testing.T) {
 	codeHash, err := ibs.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
-	reads := ibs.Reads()
-	io := NewVersionedIO(4)
-	io.RecordReads(Version{TxIndex: 3}, reads)
-	require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
+	require.Equal(t, VersionValid, validateReads(vm, ibs, 3))
+
+	vm.WriteCodeHash(addr, Version{TxIndex: 2}, accounts.InternCodeHash(common.Hash{0x02}), true)
+	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 3))
+	again, err := ibs.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, codeHash, again)
 }
 
-// A field read past a self-destruct returns zero and records the wiped read at
-// the destruct's version, so a lower tx that later revives the field invalidates it.
+func TestVersionedRead_WipedCodeHashAfterBalanceChange(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xcc})
+	vm := NewVersionMap(nil)
+	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+	ibs := newNoMaterializeTx(vm, 3)
+	defer ibs.Close()
+	hash, err := ibs.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, accounts.NilCodeHash, hash)
+	require.Equal(t, VersionValid, validateReads(vm, ibs, 3))
+
+	vm.WriteBalance(addr, Version{TxIndex: 2}, *uint256.NewInt(1), true)
+	fresh := newNoMaterializeTx(vm, 3)
+	defer fresh.Close()
+	hash, err = fresh.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, accounts.EmptyCodeHash, hash)
+	require.Equal(t, VersionValid, validateReads(vm, fresh, 3))
+	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 3))
+}
+
 func TestVersionedRead_RevivedFieldWipedReadCaughtAtCommit(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name    string
-		read    func(*IntraBlockState, accounts.Address) (bool, error)
-		version func(ReadSet, accounts.Address) (Version, bool)
-		revive  func(*VersionMap, accounts.Address, Version)
+		path   AccountPath
+		read   func(*IntraBlockState, accounts.Address) (bool, error)
+		revive func(*VersionMap, accounts.Address, Version)
 	}{
 		{
-			"balance",
+			BalancePath,
 			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetBalance(a)
 				return v.IsZero(), err
 			},
-			func(rs ReadSet, a accounts.Address) (Version, bool) {
-				r, ok := rs.GetBalance(a)
-				return r.Version, ok
-			},
 			func(vm *VersionMap, a accounts.Address, v Version) { vm.WriteBalance(a, v, *uint256.NewInt(777), true) },
 		},
 		{
-			"nonce",
+			NoncePath,
 			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetNonce(a)
 				return v == 0, err
 			},
-			func(rs ReadSet, a accounts.Address) (Version, bool) {
-				r, ok := rs.GetNonce(a)
-				return r.Version, ok
-			},
 			func(vm *VersionMap, a accounts.Address, v Version) { vm.WriteNonce(a, v, 1, true) },
 		},
 		{
-			"code size",
+			IncarnationPath,
+			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+				v, err := ibs.GetIncarnation(a)
+				return v == 0, err
+			},
+			func(vm *VersionMap, a accounts.Address, v Version) { vm.WriteIncarnation(a, v, 1, true) },
+		},
+		{
+			CodeHashPath,
+			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
+				v, err := ibs.GetCodeHash(a)
+				return v == accounts.NilCodeHash, err
+			},
+			func(vm *VersionMap, a accounts.Address, v Version) {
+				vm.WriteCodeHash(a, v, accounts.InternCodeHash(common.Hash{1}), true)
+			},
+		},
+		{
+			CodeSizePath,
 			func(ibs *IntraBlockState, a accounts.Address) (bool, error) {
 				v, err := ibs.GetCodeSize(a)
 				return v == 0, err
-			},
-			func(rs ReadSet, a accounts.Address) (Version, bool) {
-				r, ok := rs.GetCodeSize(a)
-				return r.Version, ok
 			},
 			func(vm *VersionMap, a accounts.Address, v Version) { vm.WriteCodeSize(a, v, 3, true) },
 		},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			addr := accounts.InternAddress([20]byte{0xcb})
-			vm := NewVersionMap(nil)
-			destructor := newNoMaterializeTx(vm, 1)
-			require.NoError(t, destructor.CreateAccount(addr, true))
-			_, err := destructor.Selfdestruct(addr, false)
-			require.NoError(t, err)
-			vm.FlushWrites(destructor.Writes(), true)
-			ibs := NewWithVersionMap(&emptyReader{}, vm)
-			defer ibs.Close()
-			ibs.SetTxContext(1, 3)
-			zero, err := tt.read(ibs, addr)
-			require.NoError(t, err)
-			require.True(t, zero)
-			reads := ibs.Reads()
-
-			io := NewVersionedIO(4)
-			io.RecordReads(Version{TxIndex: 3}, reads)
-			require.Equal(t, VersionValid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
-			tt.revive(vm, addr, Version{TxIndex: 2})
-			require.Equal(t, VersionInvalid, vm.ValidateVersion(3, io, validateEqualVersion, true, ""))
-		})
+		for _, timing := range []string{"resolved", "late"} {
+			t.Run(tt.path.String()+"/"+timing, func(t *testing.T) {
+				t.Parallel()
+				addr := accounts.InternAddress([20]byte{0xcb})
+				vm := NewVersionMap(nil)
+				if timing == "late" {
+					vm.fieldMissHook = func() {
+						vm.fieldMissHook = nil
+						vm.WriteSelfDestruct(addr, Version{TxIndex: 1, Incarnation: 2}, true, true)
+					}
+				} else {
+					destructor := newNoMaterializeTx(vm, 1)
+					defer destructor.Close()
+					require.NoError(t, destructor.CreateAccount(addr, true))
+					_, err := destructor.Selfdestruct(addr, false)
+					require.NoError(t, err)
+					vm.FlushWrites(destructor.Writes(), true)
+				}
+				ibs := newNoMaterializeTx(vm, 3)
+				defer ibs.Close()
+				zero, err := tt.read(ibs, addr)
+				require.NoError(t, err)
+				require.Nil(t, vm.fieldMissHook)
+				require.True(t, zero)
+				require.Equal(t, VersionValid, validateReads(vm, ibs, 3))
+				tt.revive(vm, addr, Version{TxIndex: 2})
+				require.Equal(t, VersionInvalid, validateReads(vm, ibs, 3))
+			})
+		}
 	}
 }
 
@@ -1393,7 +1425,7 @@ func TestVersionedRead_B_RepeatedTouchIsNoop(t *testing.T) {
 // destroyed.
 func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *testing.T) {
 	t.Parallel()
-	for _, firstRead := range []string{"nonce", "balance", "codehash"} {
+	for _, firstRead := range []string{"nonce", "balance", "codehash", "balance with own write"} {
 		t.Run(firstRead, func(t *testing.T) {
 			_, tx, domains := NewTestRwTx(t)
 			addr := accounts.InternAddress([20]byte{0xc7})
@@ -1407,7 +1439,7 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			switch firstRead {
 			case "nonce":
 				_, err = ibs.GetNonce(addr)
-			case "balance":
+			case "balance", "balance with own write":
 				_, err = ibs.GetBalance(addr)
 			case "codehash":
 				_, err = ibs.GetCodeHash(addr)
@@ -1419,10 +1451,22 @@ func TestVersionedRead_CreateCarriesRevivedBalanceAfterEarlierDestroyedRead(t *t
 			vm.WriteBalance(addr, Version{TxIndex: 1}, revived.Balance, true)
 			vm.WriteAddress(addr, Version{TxIndex: 1}, &revived, true)
 
+			want := uint64(1000)
+			if firstRead == "balance with own write" {
+				require.NoError(t, ibs.SetBalance(addr, uint256.Int{}, 0))
+				want = 0
+			}
 			require.NoError(t, ibs.CreateAccount(addr, true))
 			bal, err := ibs.GetBalance(addr)
 			require.NoError(t, err)
-			require.EqualValues(t, 1000, bal.Uint64())
+			require.Equal(t, want, bal.Uint64())
+			if firstRead == "balance" || firstRead == "balance with own write" {
+				reads := ibs.Reads()
+				prior, ok := reads.GetBalance(addr)
+				require.True(t, ok && prior.wiped)
+				require.Equal(t, Version{TxIndex: 0}, prior.Version)
+				require.Equal(t, VersionInvalid, validateReads(vm, ibs, 2))
+			}
 		})
 	}
 }

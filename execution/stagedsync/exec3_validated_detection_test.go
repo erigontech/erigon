@@ -571,6 +571,78 @@ func TestEstimateReexecWaitsForWriterCommit(t *testing.T) {
 	require.Same(t, pt, pe.pool.pop())
 }
 
+func TestWipedCodeHashTracksRevival(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 1}
+	for name, writes := range map[string]*state.WriteSet{
+		"balance": newWS().bal(addr, writer, *uint256.NewInt(1)).build(),
+		"nonce":   newWS().nonce(addr, writer, 1).build(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := newDetExecutor(t, 3)
+			be.versionMap.WriteSelfDestruct(addr, state.Version{TxIndex: 0}, true, true)
+			be.versionMap.FlushWrites(writes, false)
+			be.versionMap.MarkWritesValidated(writes, nil)
+
+			reader := state.NewWithVersionMap(state.NewNoopReader(), be.versionMap)
+			defer reader.Close()
+			reader.SetTxContext(1, 2)
+			hash, err := reader.GetCodeHash(addr)
+			require.NoError(t, err)
+			require.Equal(t, accounts.EmptyCodeHash, hash)
+			be.blockIO.RecordReads(state.Version{TxIndex: 2}, reader.Reads())
+			be.indexReads(2, reader.Reads())
+			require.True(t, be.validateNow(2))
+			be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{Task: be.tasks[2].Task}}
+			markValidated(be, 2)
+
+			// The finalize filter must include the field that revived the account.
+			be.markReadersDirty(1, writes)
+			if !be.revalidate[2] {
+				t.Error("revival write did not flag the code hash reader")
+			}
+
+			// On retry the writer drops its only write. Only the old set names the dependency.
+			retry := state.Version{TxIndex: 1, Incarnation: 1}
+			empty := &state.WriteSet{}
+			be.selfLoopFlush(retry, &exec.TxResult{Task: be.tasks[1].Task, TxOut: empty}, writes)
+			be.blockIO.RecordWrites(retry, empty)
+			require.False(t, be.validateNow(2))
+			be.revalidateCommittedDependents(1, writes)
+			require.False(t, be.validateTasks.checkComplete(2))
+			require.True(t, be.poolTasks[2].pending)
+		})
+	}
+}
+
+func TestWipedReadTracksRepublishedWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 0}
+	be.versionMap.WriteSelfDestruct(addr, writer, true, true)
+	reader := state.NewWithVersionMap(state.NewNoopReader(), be.versionMap)
+	defer reader.Close()
+	reader.SetTxContext(1, 3)
+	balance, err := reader.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reader.Reads())
+	require.True(t, be.validateNow(3))
+
+	writer.Incarnation++
+	be.versionMap.WriteSelfDestruct(addr, writer, true, true)
+	require.False(t, be.validateNow(3))
+	stale, blocker, scanned := be.staleReadSet(3, be.blockIO.ReadSet(3))
+	require.True(t, stale)
+	require.True(t, scanned)
+	require.Equal(t, -1, blocker, "same writer already republished")
+
+	be.versionMap.WriteSelfDestruct(addr, state.Version{TxIndex: 1}, true, true)
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 1, blocker, "wait for the new writer, not the unrelated predecessor")
+}
+
 func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
 	_, be := newPoolUnit(t, 4)
 	be.blockIO = &state.VersionedIO{}
