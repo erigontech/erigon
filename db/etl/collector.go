@@ -412,14 +412,15 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 		}
 
 		var err error
-		if element.Key, element.Value, err = provider.Next(); err == nil {
-			if h.Len() > 1 {
-				down(h, 0, h.Len())
+		if element.Key, element.Value, err = provider.Next(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				return fmt.Errorf("%s: error while reading next element from disk: %w", logPrefix, err)
 			}
-		} else if !errors.Is(err, io.EOF) {
-			return fmt.Errorf("%s: error while reading next element from disk: %w", logPrefix, err)
-		} else {
-			heapPop(h)
+			h.Swap(0, h.Len()-1)
+			h.Pop()
+		}
+		if h.Len() > 1 {
+			down(h, 0, h.Len())
 		}
 	}
 

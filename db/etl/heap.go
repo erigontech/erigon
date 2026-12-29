@@ -75,16 +75,6 @@ func heapInit(h *Heap) {
 	}
 }
 
-// Pop removes and returns the minimum element (according to Less) from the heap.
-// The complexity is O(log n) where n = h.Len().
-// Pop is equivalent to Remove(h, 0).
-func heapPop(h *Heap) *HeapElem {
-	n := h.Len() - 1
-	h.Swap(0, n)
-	down(h, 0, n)
-	return h.Pop()
-}
-
 func down(h *Heap, root, n int) {
 	i := root
 	top := h.elems[i]

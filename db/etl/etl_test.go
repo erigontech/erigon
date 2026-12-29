@@ -1603,12 +1603,11 @@ func TestMergeLoadDuplicateKeys(t *testing.T) {
 	defer second.Close()
 	third := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
 	defer third.Close()
-	for _, entry := range []struct{ key, value byte }{{1, 'a'}, {1, 'b'}, {3, 'c'}} {
-		require.NoError(t, first.Collect([]byte{entry.key}, []byte{entry.value}))
-	}
-	for _, entry := range []struct{ key, value byte }{{1, 'd'}, {2, 'e'}} {
-		require.NoError(t, second.Collect([]byte{entry.key}, []byte{entry.value}))
-	}
+	require.NoError(t, first.Collect([]byte{1}, []byte{'a'}))
+	require.NoError(t, first.Collect([]byte{1}, []byte{'b'}))
+	require.NoError(t, first.Collect([]byte{3}, []byte{'c'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'d'}))
+	require.NoError(t, second.Collect([]byte{2}, []byte{'e'}))
 	require.NoError(t, third.Collect([]byte{1}, []byte{'f'}))
 	var got []string
 	require.NoError(t, MergeLoad(t.Name(), []*Collector{first, second, third}, func(k, v []byte) error {
