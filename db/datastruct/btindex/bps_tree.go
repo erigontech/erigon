@@ -665,7 +665,7 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 // bound keys; after BtInterpBudget probes fall back to binary. at is meaningful
 // only when found; on the not-found return g is left at the last probe.
 func (b *BpsTree) interpNarrow(g *seg.Reader, key, klo, khi []byte, l, r uint64) (nl, nr, at, offset uint64, found bool) {
-	if !BtInterp || len(klo) == 0 || len(khi) == 0 {
+	if klo == nil {
 		return l, r, 0, 0, false
 	}
 	var kmArr, kloArr, khiArr [64]byte // stack; spills to heap only for keys > 64B

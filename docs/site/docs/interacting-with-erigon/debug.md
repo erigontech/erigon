@@ -583,7 +583,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 
 ### debug\_executionWitness
 
-Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx).
+Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx). On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 
