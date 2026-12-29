@@ -178,8 +178,7 @@ type ForkChoiceStore struct {
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
 	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
 	// from their block, Gloas payloads whose envelope passed gossip validation.
-	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	gossipEnvelopes                *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
+	gossipEnvelopes *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	// childrens
 	childrens sync.Map
 
@@ -484,10 +483,6 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	gossipExecutionPayloadGasLimit, err := lru.New[common.Hash, uint64](checkpointsPerCache)
-	if err != nil {
-		return nil, err
-	}
 	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	if err != nil {
 		return nil, err
@@ -568,7 +563,6 @@ func NewForkChoiceStore(
 		executionPayloadStatus:         executionPayloadStatus,
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
-		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		gossipEnvelopes:                gossipEnvelopes,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
@@ -673,13 +667,11 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 	})
 }
 
-// GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	if f.executionHashMarkedInvalid(executionBlockHash) {
+		return 0, false
+	}
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
-}
-
-func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
-	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
 }
 
 func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
@@ -699,10 +691,6 @@ func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.Sig
 		return nil, false
 	}
 	return signedEnvelope, true
-}
-
-func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
-	return f.gossipExecutionPayloadGasLimit.Get(executionBlockHash)
 }
 
 // IsBlobDataAvailable returns the local node's assessment of blob data availability

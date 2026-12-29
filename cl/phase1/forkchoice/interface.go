@@ -164,19 +164,15 @@ type ForkChoiceStorageReader interface {
 	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
 	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
-	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
+	// GetExecutionPayloadGasLimit returns the gas limit of a recently imported execution payload.
+	// The payload can be optimistic, but not invalid.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
-	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
-	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
-	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
 type ForkChoiceStorageWriter interface {
 	LockExecutionHead(ctx context.Context) (unlock func(), err error)
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
-	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
 	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
