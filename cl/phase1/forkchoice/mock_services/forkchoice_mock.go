@@ -153,6 +153,7 @@ type ForkChoiceStorageMock struct {
 	ExecutionPayloadGasLimitMap map[common.Hash]uint64
 	// GossipExecutionPayloadGasLimitMap holds payloads whose envelope passed gossip validation.
 	GossipExecutionPayloadGasLimitMap map[common.Hash]uint64
+	GossipEnvelopes                   map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 }
 
 func (f *ForkChoiceStorageMock) BeginPayloadImport(slot uint64) func() {
@@ -313,6 +314,7 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
 		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
 		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
+		GossipEnvelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 	}
 }
 
@@ -833,6 +835,22 @@ func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	defer f.envelopesMu.RUnlock()
 	_, ok := f.Envelopes[blockRoot]
 	return ok
+}
+
+func (f *ForkChoiceStorageMock) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	f.envelopesMu.Lock()
+	defer f.envelopesMu.Unlock()
+	if f.GossipEnvelopes == nil {
+		f.GossipEnvelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	}
+	f.GossipEnvelopes[signedEnvelope.Message.BeaconBlockRoot] = signedEnvelope
+}
+
+func (f *ForkChoiceStorageMock) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
+	f.envelopesMu.RLock()
+	defer f.envelopesMu.RUnlock()
+	signedEnvelope, ok := f.GossipEnvelopes[blockRoot]
+	return signedEnvelope, ok
 }
 
 func (f *ForkChoiceStorageMock) IsEnvelopeRejected(blockRoot common.Hash) bool {
