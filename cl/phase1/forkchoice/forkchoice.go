@@ -1342,13 +1342,17 @@ func (f *ForkChoiceStore) MarkPayloadInvalid(blockRoot common.Hash, executionBlo
 func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.Hash) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if headRoot == f.validatedHead {
-		return
-	}
 	if bid := f.executionPayloadBid(headRoot); bid != nil {
-		if executionHead == bid.BlockHash || executionHead == bid.ParentBlockHash {
+		if (executionHead != bid.BlockHash && executionHead != bid.ParentBlockHash) || f.executionHashMarkedInvalid(executionHead) {
+			return
+		}
+		f.validateOptimisticHashesLocked(executionHead)
+		if headRoot != f.validatedHead {
 			f.validateAncestorsLocked(headRoot)
 		}
+		return
+	}
+	if headRoot == f.validatedHead {
 		return
 	}
 	head, ok := f.forkGraph.GetBlock(headRoot)
@@ -1743,7 +1747,18 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 	if f.forkGraph != nil {
 		if hash, ok := f.executionHead(node); ok {
 			_, optimistic := f.optimisticPayloads.Load(hash)
-			return optimistic
+			if optimistic || node.PayloadStatus == cltypes.PayloadStatusFull {
+				return optimistic
+			}
+			block, ok := f.forkGraph.GetBlock(node.Root)
+			if !ok || block == nil {
+				return false
+			}
+			parentRoot := block.Block.ParentRoot
+			parent, ok := f.forkGraph.GetBlock(parentRoot)
+			return ok && parent != nil && parent.Version() < clparams.GloasVersion &&
+				hasInlinePayload(parent) && parent.Block.Body.ExecutionPayload.BlockHash == hash &&
+				f.hasUnverifiedInlinePayload(parentRoot)
 		}
 	}
 	if f.optimisticStore == nil || !f.optimisticStore.IsOptimistic(node.Root) {

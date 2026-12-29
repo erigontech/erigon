@@ -791,13 +791,17 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 
 func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) {
 	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	for parent := payload.ParentHash; ; {
-		next, found := f.optimisticPayloads.Load(parent)
+	f.validateOptimisticHashesLocked(payload.ParentHash)
+}
+
+func (f *ForkChoiceStore) validateOptimisticHashesLocked(hash common.Hash) {
+	for {
+		next, found := f.optimisticPayloads.Load(hash)
 		if !found {
 			return
 		}
-		f.resolveOptimisticPayloadLocked(parent, execution_client.PayloadStatusValidated)
-		parent = next.(*optimisticPayload).parentHash
+		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
+		hash = next.(*optimisticPayload).parentHash
 	}
 }
 
