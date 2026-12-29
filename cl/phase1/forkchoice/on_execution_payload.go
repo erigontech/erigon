@@ -1514,18 +1514,20 @@ func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPa
 		return f.parkEnvelopeLocked(signedEnvelope, receivedAt, replace)
 	}()
 	if result == envelopeAlreadyStored {
-		f.recordStoredEnvelopeArrival(signedEnvelope, nil, receivedAt)
+		f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
 	}
 	return result != envelopeNeedsVerification
 }
 
-// Compare signed copies outside the fork-choice lock. Share the disk read with index repair in either order.
-func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed, stored *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) *cltypes.SignedExecutionPayloadEnvelope {
-	if receivedAt.IsZero() {
-		return stored
+func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if !receivedAt.IsZero() {
+		f.reconcileStoredEnvelopeArrival(signed, nil, f.rememberPendingEnvelopeArrival(signed, receivedAt, false))
 	}
+}
+
+// Compare signed copies outside the fork-choice lock. Share the disk read with index repair in either order.
+func (f *ForkChoiceStore) reconcileStoredEnvelopeArrival(signed, stored *cltypes.SignedExecutionPayloadEnvelope, receipt pendingEnvelopeReceipt) *cltypes.SignedExecutionPayloadEnvelope {
 	root := signed.Message.BeaconBlockRoot
-	receipt := f.rememberPendingEnvelopeArrival(signed, receivedAt, false)
 	if f.ExecutionPayloadReceivedBefore(root, receipt.receivedAt) {
 		return stored
 	}
@@ -1581,7 +1583,7 @@ func (f *ForkChoiceStore) queuePendingEnvelopeWhileYieldingForkChoiceLock(signed
 	}
 	_ = f.withForkChoiceLockYielded(func() error {
 		if result == envelopeAlreadyStored {
-			f.recordStoredEnvelopeArrival(signedEnvelope, nil, receivedAt)
+			f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
 		} else {
 			f.verifyAndParkEnvelope(signedEnvelope, receivedAt)
 		}
@@ -2210,13 +2212,14 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 	if err != nil {
 		return err
 	}
+	// A background repair can finish before the first disk read returns.
+	var receipt pendingEnvelopeReceipt
+	if validatePayload && !applied && !receivedAt.IsZero() {
+		receipt = f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
+	}
 	token, tracked, err := f.claimEnvelopeIndexRepair(common.Hash(beaconBlockRoot), signedEnvelope, applied)
-	if validatePayload && !applied {
-		if err != nil {
-			f.RememberEnvelopeArrival(signedEnvelope, receivedAt)
-		} else {
-			token.persisted = f.recordStoredEnvelopeArrival(signedEnvelope, token.persisted, receivedAt)
-		}
+	if !receipt.receivedAt.IsZero() && (err == nil || receipt.validated) {
+		token.persisted = f.reconcileStoredEnvelopeArrival(signedEnvelope, token.persisted, receipt)
 	}
 	if err != nil {
 		if tracked {
