@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"math/rand/v2"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	btree2 "github.com/tidwall/btree"
 
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -343,4 +347,69 @@ func TestWalkLatestInDB(t *testing.T) {
 	}
 	require.Equal(t, []string{"b=new", "c=", "d=only"}, walk(10))
 	require.Equal(t, []string{"b=new"}, walk(1))
+}
+
+func TestDomain_IteratePrefix_MatchesModel(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(16)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, stepSize)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	rnd := rand.New(rand.NewPCG(1, 2))
+	model := map[string]string{}
+	randomRow := func() (k, v []byte) {
+		k = []byte{byte(1 + rnd.IntN(30)), 0, byte(rnd.IntN(20))}
+		if rnd.IntN(4) > 0 {
+			v = []byte{byte(1 + rnd.IntN(255)), byte(rnd.IntN(255))}
+		}
+		model[string(k)] = string(v)
+		return k, v
+	}
+
+	dt := d.beginForTests()
+	for _, step := range []uint64{0, 1, 2, 4, 7, 8} { // the DB has step gaps
+		w := dt.NewWriter(db)
+		for range 40 {
+			k, v := randomRow()
+			require.NoError(t, w.PutWithPrev(k, v, step*stepSize, nil))
+		}
+		require.NoError(t, w.Flush(t.Context(), tx))
+		w.Close()
+	}
+	dt.Close()
+	for step := range kv.Step(3) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	var ram btree2.Map[string, []dataWithTxNum]
+	for range 40 {
+		k, v := randomRow()
+		ram.Set(string(k), []dataWithTxNum{{data: []byte("older")}, {data: v}})
+	}
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(t, dt.files, 3)
+	for addr := range byte(33) { // 0, 31 and 32 are outside of the written range
+		prefix := []byte{addr, 0}
+		want := map[string]string{}
+		for k, v := range model {
+			if strings.HasPrefix(k, string(prefix)) {
+				want[k] = v
+			}
+		}
+		var keys, vals [][]byte
+		require.NoError(t, dt.debugIteratePrefixLatest(prefix, ram.Iter(), func(k, v []byte) (bool, error) {
+			keys, vals = append(keys, k), append(vals, v)
+			return true, nil
+		}, tx))
+		require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
+		got := map[string]string{}
+		for i := range keys { // read after the walk: advancing must not overwrite earlier rows
+			got[string(keys[i])] = string(vals[i])
+		}
+		require.Len(t, keys, len(got))
+		require.Equal(t, want, got, "prefix %x", prefix)
+	}
 }

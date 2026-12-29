@@ -21,6 +21,7 @@ import (
 	"container/heap"
 	"fmt"
 	"math"
+	"strings"
 
 	btree2 "github.com/tidwall/btree"
 
@@ -49,17 +50,16 @@ type CursorItem struct {
 	dbCursor kv.Cursor // over dbStep of the domain values table
 	dbStep   kv.Step
 
-	iter         btree2.MapIter[string, []dataWithTxNum]
-	kvReader     *seg.Reader
-	hist         *seg.PagedReader
-	btCursor     *btindex.Cursor
-	key          []byte
-	val          []byte
-	startTxNum   uint64
-	endTxNum     uint64
-	latestOffset uint64     // offset of the latest value in the file
-	t            CursorType // Whether this item represents state file or DB record, or tree
-	reverse      bool       // controls tiebreaker direction of endTxNum between entries with equal keys (not key order itself)
+	iter       btree2.MapIter[string, []dataWithTxNum]
+	kvReader   *seg.Reader
+	hist       *seg.PagedReader
+	btCursor   *btindex.Cursor
+	key        []byte
+	val        []byte
+	startTxNum uint64
+	endTxNum   uint64
+	t          CursorType // Whether this item represents state file or DB record, or tree
+	reverse    bool       // controls tiebreaker direction of endTxNum between entries with equal keys (not key order itself)
 }
 
 type CursorHeap []*CursorItem
@@ -145,32 +145,38 @@ func (hi *DomainLatestIterFile) closeCursorItem(item *CursorItem) {
 // pushDBCursors adds one cursor per step of the values table that files don't cover.
 func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRange func(k []byte) bool) error {
 	minStep := dt.FirstStepNotInFiles()
-	for maxStep := kv.NoStepBound; ; {
-		c, err := roTx.Cursor(dt.d.ValuesTable) //nolint:gocritic
-		if err != nil {
-			return err
+	c, err := roTx.Cursor(dt.d.ValuesTable) //nolint:gocritic
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if c != nil {
+			c.Close()
 		}
-		k, _, err := c.Seek(valsKey(nil, nil, maxStep))
+	}()
+	buf := make([]byte, 0, 8+len(from))
+	for step := kv.NoStepBound; ; {
+		k, v, err := c.Seek(valsKey(buf, from, step))
 		if err != nil || k == nil || valsKeyStep(k) < minStep {
-			c.Close()
 			return err
 		}
-		step := valsKeyStep(k)
-		ci := &CursorItem{t: DB_CURSOR, dbCursor: c, dbStep: step, endTxNum: step.ToTxNum(dt.stepSize), reverse: true}
-		k, v, err := c.Seek(valsKey(nil, from, step))
-		if err != nil {
-			c.Close()
-			return err
+		if rowStep := valsKeyStep(k); rowStep < step {
+			step = rowStep // nothing in the requested step: look up the range in this older one
+			continue
 		}
-		if ci.setDBRow(k, v, inRange) {
-			heap.Push(h, ci)
-		} else {
-			c.Close()
+		if inRange(k[8:]) {
+			heap.Push(h, &CursorItem{t: DB_CURSOR, dbCursor: c, dbStep: step, key: bytes.Clone(k[8:]), val: bytes.Clone(v), endTxNum: step.ToTxNum(dt.stepSize), reverse: true})
+			c = nil
 		}
-		if step == 0 {
+		if step <= minStep {
 			return nil
 		}
-		maxStep = step - 1
+		step--
+		if c == nil {
+			if c, err = roTx.Cursor(dt.d.ValuesTable); err != nil { //nolint:gocritic
+				return err
+			}
+		}
 	}
 }
 
@@ -385,7 +391,7 @@ func (hi *DomainLatestIterFile) Next() ([]byte, []byte, error) {
 // debugIteratePrefixLatest iterates over key-value pairs of the storage domain that start with given prefix,
 // including tombstones (empty v).
 //
-// k and v lifetime is bounded by the lifetime of the iterator
+// k and v are read-only and stay valid until dt is closed: they may point into its files.
 func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.MapIter[string, []dataWithTxNum], it func(k []byte, v []byte) (cont bool, err error), roTx kv.Tx) error {
 	// Implementation:
 	//     File endTxNum  = last txNum of file step
@@ -397,11 +403,8 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 
 	var cp CursorHeap
-	cpPtr := &cp
-	heap.Init(cpPtr)
 	defer func() {
-		for cp.Len() > 0 {
-			ci := heap.Pop(cpPtr).(*CursorItem)
+		for _, ci := range cp {
 			if ci.btCursor != nil {
 				ci.btCursor.Close()
 			}
@@ -410,19 +413,15 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 			}
 		}
 	}()
-	var k []byte
 	hasPrefix := func(k []byte) bool { return bytes.HasPrefix(k, prefix) }
 
-	if ramIter.Seek(string(prefix)) {
-		ramKey := common.ToBytesZeroCopy(ramIter.Key())
-		ramVal := ramIter.Value()[len(ramIter.Value())-1].data
-
-		if len(ramKey) > 0 && bytes.HasPrefix(ramKey, prefix) {
-			heap.Push(cpPtr, &CursorItem{t: RAM_CURSOR, key: bytes.Clone(ramKey), val: bytes.Clone(ramVal), iter: ramIter, endTxNum: math.MaxUint64, reverse: true})
-		}
+	if ramIter.Seek(string(prefix)) && strings.HasPrefix(ramIter.Key(), string(prefix)) {
+		ci := &CursorItem{t: RAM_CURSOR, iter: ramIter, endTxNum: math.MaxUint64, reverse: true}
+		ci.setRAMRow()
+		heap.Push(&cp, ci)
 	}
 
-	if err := dt.pushDBCursors(cpPtr, roTx, prefix, hasPrefix); err != nil {
+	if err := dt.pushDBCursors(&cp, roTx, prefix, hasPrefix); err != nil {
 		return err
 	}
 
@@ -434,75 +433,49 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 		if cursor == nil {
 			continue
 		}
-
-		key := cursor.Key()
-		if key != nil && bytes.HasPrefix(key, prefix) {
-			val := cursor.Value()
-			txNum := item.endTxNum - 1 // !important: .kv files have semantic [from, t)
-			heap.Push(cpPtr, &CursorItem{t: FILE_CURSOR, key: key, val: val, btCursor: cursor, endTxNum: txNum, reverse: true})
+		if !hasPrefix(cursor.Key()) {
+			cursor.Close()
+			continue
 		}
+		txNum := item.endTxNum - 1 // !important: .kv files have semantic [from, t)
+		heap.Push(&cp, &CursorItem{t: FILE_CURSOR, key: cursor.Key(), val: cursor.Value(), btCursor: cursor, endTxNum: txNum, reverse: true})
 	}
 
 	for cp.Len() > 0 {
-		lastKey := bytes.Clone(cp[0].key)
-		lastVal := bytes.Clone(cp[0].val)
+		// Advancing a cursor replaces its key and val, never overwrites them: no copy is needed.
+		k, v := cp[0].key, cp[0].val
 		// Advance all the items that have this key (including the top)
-		for cp.Len() > 0 && bytes.Equal(cp[0].key, lastKey) {
-			ci1 := heap.Pop(cpPtr).(*CursorItem)
-			switch ci1.t {
+		for cp.Len() > 0 && bytes.Equal(cp[0].key, k) {
+			ci := heap.Pop(&cp).(*CursorItem)
+			switch ci.t {
 			case RAM_CURSOR:
-				if ci1.iter.Next() {
-					k = common.ToBytesZeroCopy(ci1.iter.Key())
-					if k != nil && bytes.HasPrefix(k, prefix) {
-						ci1.key = bytes.Clone(k)
-						ci1.val = bytes.Clone(ci1.iter.Value()[len(ci1.iter.Value())-1].data)
-						heap.Push(cpPtr, ci1)
-					}
+				if ci.iter.Next() && strings.HasPrefix(ci.iter.Key(), string(prefix)) {
+					ci.setRAMRow()
+					heap.Push(&cp, ci)
 				}
 			case FILE_CURSOR:
-				indexList := dt.d.Accessors
-				if indexList.Has(statecfg.AccessorBTree) {
-					if ci1.btCursor.Next() {
-						ci1.key = ci1.btCursor.Key()
-						if ci1.key != nil && bytes.HasPrefix(ci1.key, prefix) {
-							ci1.val = ci1.btCursor.Value()
-							heap.Push(cpPtr, ci1)
-						} else {
-							ci1.btCursor.Close()
-						}
-					} else {
-						ci1.btCursor.Close()
-					}
-				}
-				if indexList.Has(statecfg.AccessorHashMap) {
-					ci1.kvReader.Reset(ci1.latestOffset)
-					if !ci1.kvReader.HasNext() {
-						break
-					}
-					key, _ := ci1.kvReader.Next(nil)
-					if key != nil && bytes.HasPrefix(key, prefix) {
-						ci1.key = key
-						ci1.val, ci1.latestOffset = ci1.kvReader.Next(nil)
-						heap.Push(cpPtr, ci1)
-					} else {
-						ci1.kvReader = nil
-					}
+				if ci.btCursor.Next() && hasPrefix(ci.btCursor.Key()) {
+					ci.key, ci.val = ci.btCursor.Key(), ci.btCursor.Value()
+					heap.Push(&cp, ci)
+				} else {
+					ci.btCursor.Close()
 				}
 			case DB_CURSOR:
-				if err := ci1.advanceDB(cpPtr, hasPrefix); err != nil {
+				if err := ci.advanceDB(&cp, hasPrefix); err != nil {
 					return err
 				}
 			}
 		}
-		cont, err := it(lastKey, lastVal)
-		if err != nil {
+		if cont, err := it(k, v); err != nil || !cont {
 			return err
-		}
-		if !cont {
-			return nil
 		}
 	}
 	return nil
+}
+
+func (ci *CursorItem) setRAMRow() {
+	vals := ci.iter.Value()
+	ci.key, ci.val = common.ToBytesZeroCopy(ci.iter.Key()), vals[len(vals)-1].data
 }
 
 type SegStreamReader struct {
