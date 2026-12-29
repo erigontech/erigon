@@ -36,6 +36,28 @@ type CaplinRetention struct {
 	Sidecars       CaplinFloor
 }
 
+func (r CaplinRetention) WithDeprecatedFlags(next CaplinRetention) CaplinRetention {
+	r.Blocks = r.Blocks || next.Blocks
+	r.States = r.States || next.States
+	if !r.Sidecars.Archive && !next.Sidecars.Archive {
+		r.Sidecars.Distance = max(r.Sidecars.Distance, next.Sidecars.Distance)
+	}
+	return r
+}
+
+func (c *CaplinConfig) WithBlobPruningWarning(advice string) string {
+	if !c.BlobPruningDisabled || c.Retention.Sidecars == (CaplinFloor{Archive: true}) {
+		return advice
+	}
+	if !c.PruneFlagsSet {
+		advice += "; --caplin.blobs-no-pruning has no new form"
+	}
+	if c.Retention.Sidecars.Archive {
+		return advice + ": without it, Caplin deletes blobs older than both the start slot and the serving window"
+	}
+	return advice + ": without it, Caplin deletes expired blob folders except those kept as history"
+}
+
 func (r CaplinRetention) MayChangeTo(next CaplinRetention, sidecarWindow uint64) bool {
 	if next.Blocks && !r.Blocks || next.States && !r.States {
 		return false

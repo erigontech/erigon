@@ -199,13 +199,17 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
 	}
 	source := "requested"
-	if previous != nil && !config.PruneFlagsSet && (config.Retention == (clparams.CaplinRetention{}) || !config.Retention.MayChangeTo(*previous, sidecarWindow)) {
-		config.Retention = *previous
-		source = "stored"
-		if stored == nil {
-			source = "pending"
+	noRequest := config.Retention == (clparams.CaplinRetention{})
+	if previous != nil && !config.PruneFlagsSet && (ran || noRequest) {
+		kept := previous.WithDeprecatedFlags(config.Retention)
+		if noRequest || kept != config.Retention {
+			config.Retention = kept
+			source = "stored"
+			if stored == nil {
+				source = "pending"
+			}
+			logger.Info("Using "+source+" Caplin retention", "flags", config.Retention.Flags())
 		}
-		logger.Info("Using "+source+" Caplin retention", "flags", config.Retention.Flags())
 	}
 	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
 		return fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",

@@ -1098,7 +1098,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. A plain start stores the pending setting. Only --caplin.prune.* flags can reduce retention. After Caplin runs, it refuses increases to pending or stored settings. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. A plain start stores the pending setting. Before Caplin first runs, --caplin.prune.* flags or an active deprecated archive flag replace the whole setting. After Caplin runs, only --caplin.prune.* flags can reduce retention. Caplin refuses increases to pending or stored settings after it has run. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1949,6 +1949,9 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
 		cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 	}
+	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
+		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
+	}
 
 	pruneSet := caplinPruneFlagsSet(ctx)
 	cfg.CaplinConfig.PruneFlagsSet = pruneSet && !cfg.CaplinConfig.EnableEngineAPI
@@ -2367,10 +2370,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.OverrideAmsterdamTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
-
-	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
-		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
-	}
 
 	if ctx.IsSet(TrustedSetupFile.Name) {
 		libkzg.SetTrustedSetupFilePath(ctx.String(TrustedSetupFile.Name))

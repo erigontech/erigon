@@ -302,19 +302,21 @@ func New(
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
-		if caplinConfig.RetentionAdvice != "" {
+		if caplinConfig.RetentionAdvice != "" || caplinConfig.AdvisedRetention != (clparams.CaplinRetention{}) {
+			advised := caplinConfig.Retention.WithDeprecatedFlags(caplinConfig.AdvisedRetention)
 			engineOverride := caplinConfig.EnableEngineAPI && (caplinConfig.ColumnKeepSlots > 0 || caplinConfig.ImmediateBlobsBackfilling)
 			switch {
 			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
-				!caplinConfig.Retention.MayChangeTo(caplinConfig.AdvisedRetention, beaconCfg.DefaultSidecarWindowSlots()):
-				advised := caplinConfig.AdvisedRetention
-				advised.Blocks = advised.Blocks || caplinConfig.Retention.Blocks
-				advised.States = advised.States || caplinConfig.Retention.States
+				!caplinConfig.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
 				logger.Warn("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database")
-			case caplinConfig.RetentionStored && !engineOverride:
+			case caplinConfig.RetentionStored && caplinConfig.RetentionAdvice != "" && advised == caplinConfig.Retention && !engineOverride:
 				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
 			case !caplinConfig.EnableEngineAPI:
-				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
+				advice := caplinConfig.RetentionAdvice
+				if advice == "" || advised != caplinConfig.AdvisedRetention {
+					advice = caplinConfig.WithBlobPruningWarning("use " + advised.Flags())
+				}
+				logger.Warn("Deprecated Caplin flags: " + advice)
 			}
 		}
 	}

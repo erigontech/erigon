@@ -284,29 +284,134 @@ func TestCaplinCanKeepMoreBeforeItRuns(t *testing.T) {
 
 const engineColumnAdvice = "the --caplin.prune.* flags are ignored when engine API is enabled; --caplin.columns-keep-slots still applies and has no replacement in this mode"
 
+func caplinConfigFromFlags(t *testing.T, stack *node.Node, flags ...string) (ethconfig.Config, string) {
+	t.Helper()
+	var logs strings.Builder
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	defer log.Root().SetHandler(previous)
+	cfg := ethconfig.Defaults
+	chain, data, downloader := utils.ChainFlag, utils.DataDirFlag, utils.DownloaderAddrFlag
+	engine, columns, mode := utils.CaplinUseEngineApiFlag, utils.CaplinColumnKeepSlotsFlag, utils.CaplinPruneModeFlag
+	blocks, states, blobs := utils.CaplinArchiveBlocksFlag, utils.CaplinArchiveStatesFlag, utils.CaplinArchiveBlobsFlag
+	immediate, noPruning := utils.CaplinImmediateBlobBackfillFlag, utils.CaplinDisableBlobPruningFlag
+	app := cli.Command{
+		Flags: []cli.Flag{&chain, &data, &downloader, &engine, &columns, &mode, &blocks, &states, &blobs, &immediate, &noPruning},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			utils.SetEthConfig(ctx, cmd, stack.Config(), &cfg, log.New())
+			return nil
+		},
+	}
+	args := []string{"erigon", "--chain=mainnet", "--datadir=" + stack.Config().Dirs.DataDir, "--downloader.api.addr=localhost:9090"}
+	require.NoError(t, app.Run(t.Context(), append(args, flags...)))
+	return cfg, logs.String()
+}
+
 func TestCaplinEngineAPIIgnoresPruneFlagsWithColumnOverride(t *testing.T) {
 	for _, prune := range []bool{false, true} {
 		stack := newStackWithTmpFile(t)
-		cfg := ethconfig.Defaults
-		chain, data, downloader := utils.ChainFlag, utils.DataDirFlag, utils.DownloaderAddrFlag
-		engine, columns, mode := utils.CaplinUseEngineApiFlag, utils.CaplinColumnKeepSlotsFlag, utils.CaplinPruneModeFlag
-		app := cli.Command{
-			Flags: []cli.Flag{&chain, &data, &downloader, &engine, &columns, &mode},
-			Action: func(ctx context.Context, cmd *cli.Command) error {
-				utils.SetEthConfig(ctx, cmd, stack.Config(), &cfg, log.New())
-				return nil
-			},
-		}
-		args := []string{"erigon", "--chain=mainnet", "--datadir=" + stack.Config().Dirs.DataDir, "--downloader.api.addr=localhost:9090", "--caplin.use-engine-api", "--caplin.columns-keep-slots=1"}
+		args := []string{"--caplin.use-engine-api", "--caplin.columns-keep-slots=1"}
 		if prune {
 			args = append(args, "--caplin.prune.mode=minimal")
 		}
-		require.NoError(t, app.Run(t.Context(), args))
+		cfg, _ := caplinConfigFromFlags(t, stack, args...)
 		_, err := newWithCaplinLogs(t, stack, &cfg)
 		require.Equal(t, engineColumnAdvice, cfg.CaplinConfig.RetentionAdvice, "flags: %v, start: %v", args, err)
 		require.ErrorContains(t, err, "clean tmp dir")
 		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, nil, &clparams.CaplinRetention{})
 	}
+}
+
+func TestCaplinArchiveFlagsKeepSidecarDistance(t *testing.T) {
+	window := clparams.CaplinFloor{Distance: 131_072}
+	for _, flag := range []string{"--caplin.blocks-archive", "--caplin.states-archive"} {
+		t.Run(flag, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			stored := clparams.CaplinRetention{Blocks: true, States: flag == "--caplin.states-archive", Sidecars: window}
+			runCaplinWithRetention(t, stack, caplinPruneConfig(stored))
+			cfg, _ := caplinConfigFromFlags(t, stack, flag)
+			_, err := newWithCaplinLogs(t, stack, &cfg)
+			require.ErrorContains(t, err, "clean tmp dir")
+			require.Equal(t, stored, cfg.CaplinConfig.Retention)
+			require.True(t, cfg.CaplinConfig.IsArchivedMode())
+			requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &stored, nil)
+		})
+	}
+	t.Run("add one window without prune flags", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		runCaplinWithRetention(t, stack, caplinPruneConfig(clparams.CaplinRetention{Blocks: true}))
+		next := clparams.CaplinRetention{Blocks: true, Sidecars: window}
+		runCaplinWithRetention(t, stack, clparams.CaplinConfig{Retention: next})
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &next, nil)
+	})
+}
+
+func TestCaplinArchiveFlagsReplaceRetentionBeforeFirstRun(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	indexPath := stack.Config().Dirs.CaplinIndexing
+	first, _ := caplinConfigFromFlags(t, stack, "--caplin.states-archive")
+	_, err := newWithCaplinLogs(t, stack, &first)
+	require.ErrorContains(t, err, "clean tmp dir")
+	requireCaplinRetention(t, indexPath, &clparams.CaplinRetention{Blocks: true, States: true}, nil)
+
+	blobs := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	for start := 2; start <= 3; start++ {
+		cfg, _ := caplinConfigFromFlags(t, stack, "--caplin.blobs-archive")
+		_, err = newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "clean tmp dir", "start %d", start)
+		require.Equal(t, blobs, cfg.CaplinConfig.Retention, "start %d", start)
+		requireCaplinRetention(t, indexPath, &blobs, nil)
+		markCaplinRan(t, indexPath)
+	}
+}
+
+func TestCaplinAdviceKeepsActiveRetention(t *testing.T) {
+	for _, tc := range []struct {
+		first []string
+		next  string
+		want  string
+		short string
+	}{
+		{
+			first: []string{"--caplin.states-archive", "--caplin.blobs-immediate-backfill"},
+			next:  "--caplin.blobs-immediate-backfill",
+			want:  "--caplin.prune.distance=keep-all --caplin.prune.states=keep-all --caplin.prune.sidecars=131072",
+			short: "--caplin.prune.sidecars=131072",
+		},
+		{
+			first: []string{"--caplin.blobs-archive", "--caplin.blobs-no-pruning"},
+			next:  "--caplin.columns-keep-slots=200000",
+			want:  "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all",
+			short: "--caplin.prune.sidecars=200000",
+		},
+		{
+			first: []string{"--caplin.states-archive"},
+			next:  "--caplin.blocks-archive",
+			want:  "--caplin.prune.distance=keep-all --caplin.prune.states=keep-all",
+			short: "--caplin.prune.distance=keep-all",
+		},
+	} {
+		t.Run(tc.next, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			first, _ := caplinConfigFromFlags(t, stack, tc.first...)
+			runCaplinWithRetention(t, stack, first.CaplinConfig)
+			cfg, early := caplinConfigFromFlags(t, stack, tc.next)
+			logs, err := newWithCaplinLogs(t, stack, &cfg)
+			require.ErrorContains(t, err, "clean tmp dir")
+			require.NotContains(t, early+logs, "use "+tc.short+`"`)
+			require.NotContains(t, early+logs, "use "+tc.short+";")
+			require.Contains(t, logs, "Deprecated Caplin flags: use "+tc.want)
+		})
+	}
+}
+
+func TestCaplinAdviceKeepsBlobDeletionWarning(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	first, _ := caplinConfigFromFlags(t, stack, "--caplin.blocks-archive", "--caplin.blobs-no-pruning")
+	runCaplinWithRetention(t, stack, first.CaplinConfig)
+	cfg, _ := caplinConfigFromFlags(t, stack, "--caplin.blobs-no-pruning")
+	logs := runCaplinWithRetention(t, stack, cfg.CaplinConfig)
+	require.Contains(t, logs, "use --caplin.prune.distance=keep-all; --caplin.blobs-no-pruning has no new form: without it, Caplin deletes expired blob folders except those kept as history")
 }
 
 func TestCaplinColumnOverrideOnRestart(t *testing.T) {

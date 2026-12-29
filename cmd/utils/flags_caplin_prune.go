@@ -54,7 +54,7 @@ func caplinRetentionBeaconConfig(cfg *ethconfig.Config) (*clparams.BeaconChainCo
 }
 
 func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
-	return beaconCfg.SlotsPerEpoch * max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
+	return max(beaconCfg.MinSlotsForBlobsSidecarsRequest(), beaconCfg.MinSlotsForDataColumnSidecarsRequests())
 }
 
 func caplinPruneRetention(ctx *cli.Command, cfg *ethconfig.Config) (clparams.CaplinRetention, error) {
@@ -177,28 +177,17 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config)
 			}
 			return "", advised
 		}
-		sidecars := cfg.CaplinConfig.Retention.Sidecars
-		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
 		var advice string
 		if !caplinPruneFlagsSet(ctx) {
 			advice, advised = caplinNewRetentionForm(ctx, cfg)
-			if wouldDelete {
-				advice += "; --caplin.blobs-no-pruning has no new form"
-			}
 		} else if ctx.IsSet(CaplinDisableBlobPruningFlag.Name) {
 			advice = "it has no new form"
 		}
-		if wouldDelete {
-			if sidecars.Archive {
-				advice += ": without it, Caplin deletes blobs older than both the start slot and the serving window"
-			} else {
-				advice += ": without it, Caplin deletes expired blob folders except those kept as history"
-			}
-		}
+		advice = cfg.CaplinConfig.WithBlobPruningWarning(advice)
 		var deferred string
 		if deferAdvice {
 			deferred = advice
-		} else if advice != "" {
+		} else if advice != "" && (!cfg.InternalCL || advised == (clparams.CaplinRetention{})) {
 			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
