@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common"
 )
 
 var indexedAttestationJSON = `{"attesting_indices":["1"],"data":{"slot":"1","index":"0",` +
@@ -31,6 +32,39 @@ var indexedAttestationJSON = `{"attesting_indices":["1"],"data":{"slot":"1","ind
 	`"source":{"epoch":"0","root":"0x0000000000000000000000000000000000000000000000000000000000000000"},` +
 	`"target":{"epoch":"0","root":"0x0000000000000000000000000000000000000000000000000000000000000000"}},` +
 	`"signature":"0x` + strings.Repeat("0", 192) + `"}`
+
+func TestBeaconBlockHeaderJSONRequiredFields(t *testing.T) {
+	want := BeaconBlockHeader{
+		Slot: 1, ProposerIndex: 0, ParentRoot: common.Hash{2}, Root: common.Hash{3}, BodyRoot: common.Hash{4},
+	}
+	complete, err := json.Marshal(want)
+	require.NoError(t, err)
+	var got BeaconBlockHeader
+	require.NoError(t, json.Unmarshal(complete, &got))
+	require.Equal(t, want, got)
+
+	before := BeaconBlockHeader{
+		Slot: 5, ProposerIndex: 6, ParentRoot: common.Hash{7}, Root: common.Hash{8}, BodyRoot: common.Hash{9},
+	}
+	for _, field := range []string{"slot", "proposer_index", "parent_root", "state_root", "body_root"} {
+		t.Run(field, func(t *testing.T) {
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(complete, &body))
+			check := func() {
+				t.Helper()
+				input, err := json.Marshal(body)
+				require.NoError(t, err)
+				got := before
+				require.Error(t, json.Unmarshal(input, &got))
+				require.Equal(t, before, got)
+			}
+			delete(body, field)
+			check()
+			body[field] = nil
+			check()
+		})
+	}
+}
 
 func TestBeaconBodyJSONRejectsIncompleteAttesterSlashing(t *testing.T) {
 	for _, tc := range []struct {
@@ -41,6 +75,7 @@ func TestBeaconBodyJSONRejectsIncompleteAttesterSlashing(t *testing.T) {
 		{name: "missing attestation_2", input: `{"attestation_1":` + indexedAttestationJSON + `}`},
 		{name: "null attestation_1", input: `{"attestation_1":null,"attestation_2":` + indexedAttestationJSON + `}`},
 		{name: "null attestation_2", input: `{"attestation_1":` + indexedAttestationJSON + `,"attestation_2":null}`},
+		{name: "missing data", input: `{"attestation_1":{"attesting_indices":["1"]},"attestation_2":` + indexedAttestationJSON + `}`},
 		{name: "both missing", input: `{}`},
 		{name: "both null", input: `{"attestation_1":null,"attestation_2":null}`},
 	} {
@@ -78,10 +113,11 @@ func TestBeaconBodyJSONKeepsValidAttesterSlashingForkLimits(t *testing.T) {
 	}
 }
 
-func TestIndexedAttestationJSONRejectsNullData(t *testing.T) {
-	att := NewIndexedAttestation(clparams.FuluVersion)
-
-	require.ErrorContains(t, json.Unmarshal([]byte(`{"data":null}`), att), "indexed attestation data is null")
+func TestIndexedAttestationJSONRequiresData(t *testing.T) {
+	for _, input := range []string{`{"attesting_indices":["1"]}`, `{"data":null}`} {
+		att := NewIndexedAttestation(clparams.FuluVersion)
+		require.ErrorContains(t, json.Unmarshal([]byte(input), att), "indexed attestation data is missing or null")
+	}
 }
 
 func TestProposerSlashingJSONRejectsIncompleteHeaders(t *testing.T) {
