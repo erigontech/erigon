@@ -336,5 +336,5 @@ func TestDeserialiseV3_Truncated(t *testing.T) {
 	t.Parallel()
 	// nonce=0, balance=0, codehash=0 then the buffer ends before the
 	// incarnation length byte.
-	require.ErrorContains(t, DeserialiseV3(&Account{}, []byte{0x00, 0x00, 0x00}), "deserialse2")
+	require.ErrorContains(t, DeserialiseV3(&Account{}, []byte{0x00, 0x00, 0x00}), "invalid account encoding at byte 3")
 }
