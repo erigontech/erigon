@@ -372,16 +372,27 @@ func BenchmarkHashFeed(b *testing.B) {
 }
 
 func BenchmarkStructuredFeed(b *testing.B) {
-	for _, shape := range []string{"accounts", "storage"} {
-		feed := feedOf(benchEntries(shape, 4096))
+	for _, shape := range []string{"accounts", "storage", "wipes"} {
+		var feed *commitment.Feed
+		if shape == "wipes" {
+			feed = feedOf(benchEntries("accounts", 4096))
+			for i := range feed.Accounts {
+				feed.Accounts[i].Update.DeleteStorageSubtree = true
+			}
+		} else {
+			feed = feedOf(benchEntries(shape, 4096))
+		}
 		b.Run(shape, func(b *testing.B) {
 			input := slices.Clone(feed.Accounts)
 			b.ReportAllocs()
 			for b.Loop() {
 				copy(input, feed.Accounts)
-				_, accounts := partitionAccounts(input, 4)
+				storage, accounts := partitionAccounts(input, 4)
 				if len(accounts) != len(input) {
 					b.Fatal("missing accounts")
+				}
+				if shape != "accounts" && len(storage) != len(input) {
+					b.Fatal("missing storage tasks")
 				}
 			}
 		})

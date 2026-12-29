@@ -191,7 +191,7 @@ func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTas
 		keys, tasks := len(bucket), 0
 		for i := range bucket {
 			keys += len(bucket[i].Slots)
-			if len(bucket[i].Slots) != 0 {
+			if u := bucket[i].Update; len(bucket[i].Slots) != 0 || u != nil && (u.Deleted() || u.DeleteStorageSubtree) {
 				tasks++
 			}
 		}
