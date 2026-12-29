@@ -226,7 +226,7 @@ func (f *Follower) lowerFinalized(ctx context.Context) (*types.Header, error) {
 			return nil, err
 		}
 	}
-	f.logger.Info("[eez] syncing L2 history from peers", "event", "eez.node.sync.rewound", "finalized", number)
+	f.logger.Info("[eez] syncing L2 history from peers", "event", "eez.node.sync.from_peers", "finalized", number)
 	return p, nil
 }
 

@@ -184,7 +184,7 @@ safe_past() { [ "$(block "$1" safe | cut -d' ' -f1)" -ge "$2" ]; }
 until_true 1200 seeded f1 0 || { tail -30 "$OUT/f1.log"; fail "f1 did not seed derivation from L1 finality"; }
 read -r f1_l1 f1_l2 < <(seeded_after f1 0)
 grep -q 'event=eez.node.sync.mode .*mode=peers' "$OUT/f1.log" || fail "f1 did not boot in peers mode"
-grep -q 'event=eez.node.sync.rewound' "$OUT/f1.log" || fail "f1 synced no history from peers"
+grep -q 'event=eez.node.sync.from_peers' "$OUT/f1.log" || fail "f1 synced no history from peers"
 ! grep -q 'deriving from the registry deploy block' "$OUT/f1.log" || fail "f1 derived from the registry deploy block"
 [ "$f1_l2" -ge "$root" ] || fail "f1 seeded at L2 block $f1_l2, below L1's finalized root $root"
 log "T-NET-18: f1 synced history from peers to L2 block $f1_l2 and derives from L1 block $f1_l1"
@@ -307,16 +307,16 @@ mark=$(wc -l < "$OUT/f1.log")
 start_f1
 until_true 1200 seeded f1 "$mark" || { tail -30 "$OUT/f1.log"; fail "f1 did not seed again after its restart"; }
 read -r f1_l1 f1_l2 < <(seeded_after f1 "$mark")
-rewound=$(tail -n +$((mark + 1)) "$OUT/f1.log" | grep -m1 'event=eez.node.sync.rewound' | sed -E 's/.*finalized=([0-9]+).*/\1/' || true)
-if [ "$ALL_IN_ONE" = 1 ] && [ -z "$rewound" ]; then
+synced=$(tail -n +$((mark + 1)) "$OUT/f1.log" | grep -m1 'event=eez.node.sync.from_peers' | sed -E 's/.*finalized=([0-9]+).*/\1/' || true)
+if [ "$ALL_IN_ONE" = 1 ] && [ -z "$synced" ]; then
 	[ "$f1_l2" -ge "$f1_final" ] || fail "f1 seeded at L2 block $f1_l2 after its restart, below its finalized block $f1_final"
 	until_true 1200 safe_past "$F1_RPC" "$root" || fail "f1's safe block did not reach L1's finalized root $root"
 	log "T-NET-18: restarted $((root - f1_final)) blocks behind, f1 seeded at L2 block $f1_l2 and derived past $root"
 else
-	[ -n "$rewound" ] || fail "f1 synced no history after its restart"
-	[ "$rewound" -ge "$f1_final" ] && [ "$rewound" -lt "$root" ] || fail "f1 resynced from block $rewound, not from its finalized block $f1_final"
+	[ -n "$synced" ] || fail "f1 synced no history after its restart"
+	[ "$synced" -ge "$f1_final" ] && [ "$synced" -lt "$root" ] || fail "f1 resynced from block $synced, not from its finalized block $f1_final"
 	[ "$f1_l2" -ge "$root" ] || fail "f1 seeded at L2 block $f1_l2 after its restart, below L1's finalized root $root"
-	log "T-NET-18: restarted $((root - f1_final)) blocks behind, f1 resynced from block $rewound to $f1_l2"
+	log "T-NET-18: restarted $((root - f1_final)) blocks behind, f1 resynced from block $synced to $f1_l2"
 fi
 until_true 120 tracks "$F1_RPC" || fail "f1 did not reach the signed head after its restart"
 track_samples "$F1_RPC"
