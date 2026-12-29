@@ -76,8 +76,8 @@ func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
 }
 
 // First move cursor to first position and return key and value accordingly.
-func (m *memoryMutationCursor) First() ([]byte, []byte, error) {
-	m.seekMiss = false
+func (m *memoryMutationCursor) First() (k, v []byte, err error) {
+	defer func() { m.seekMiss = k == nil || err != nil }()
 	memKey, memValue, err := m.memCursor.First()
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err

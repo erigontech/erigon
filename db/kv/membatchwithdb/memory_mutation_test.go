@@ -1812,6 +1812,33 @@ func newCursorBatch(t *testing.T, backend string) *membatchwithdb.MemoryMutation
 	return batch
 }
 
+func TestDeleteCurrentAfterEmptyFirst(t *testing.T) {
+	const table = kv.HeaderNumber
+	for _, backend := range []string{"memory", "mdbx"} {
+		t.Run(backend, func(t *testing.T) {
+			batch := newCursorBatch(t, backend)
+			key := []byte("B")
+			require.NoError(t, batch.Put(table, key, []byte("2")))
+			c, err := batch.RwCursor(table)
+			require.NoError(t, err)
+			defer c.Close()
+			k, _, err := c.SeekExact([]byte("A"))
+			require.NoError(t, err)
+			require.Nil(t, k)
+			require.NoError(t, batch.Delete(table, key))
+			k, _, err = c.First()
+			require.NoError(t, err)
+			require.Nil(t, k)
+			require.NoError(t, batch.Put(table, key, []byte("3")))
+			k, _, err = c.Current()
+			require.NoError(t, err)
+			assert.Nil(t, k)
+			require.NoError(t, c.DeleteCurrent())
+			require.Equal(t, []string{"B=3"}, tableRows(t, batch, table))
+		})
+	}
+}
+
 func TestDeleteCurrentAfterLast(t *testing.T) {
 	const table = kv.HeaderNumber
 	for _, backend := range []string{"memory", "mdbx"} {
