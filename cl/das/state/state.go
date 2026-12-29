@@ -63,6 +63,13 @@ func (s *PeerDasState) SetLocalReadFloor(slot uint64) {
 	s.prunedFloor.Store(slot)
 }
 
+// AdvancePruneFloor stops offering expired slots before a bucket disappears.
+// The single pruning worker reconciles both values after the exact scan.
+func (s *PeerDasState) AdvancePruneFloor(slot uint64) {
+	s.prunedFloor.Store(max(slot, s.prunedFloor.Load()))
+	s.earliestAvailableSlot.Store(max(slot, s.earliestAvailableSlot.Load()))
+}
+
 func (s *PeerDasState) GetRealCgc() uint64 {
 	s.cgcMutex.RLock()
 	defer s.cgcMutex.RUnlock()

@@ -51,11 +51,14 @@ import (
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
@@ -473,6 +476,66 @@ func (api *BaseAPI) engine() rules.EngineReader {
 	return api._engine
 }
 
+// engineForReplay returns the engine one request runs block hooks with. AuRa keeps finality state and epochs between
+// blocks, so the request gets its own copy, which rebuilds them from the chain's history in tx instead of changing the
+// node's engine. The rebuild reads the logs and the state of the blocks after the newest epoch the engine's copies
+// rebuilt before, from block 1 the first time, so a node that pruned them returns the pruning error.
+func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config) rules.EngineReader {
+	engine := api.engine()
+	e, ok := engine.(interface {
+		ForReplay(history aura.ChainHistory) rules.Engine
+	})
+	if !ok {
+		return engine
+	}
+	tx = rpchelper.PinToOverlay(tx, nil) // the log query would read receipts through a newer overlay
+	return e.ForReplay(aura.ChainHistory{
+		Ctx: ctx,
+		Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+			crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
+			if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
+				return nil, err
+			}
+			return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+		},
+		SystemCall: func(number uint64) rules.SystemCall {
+			return func(contract accounts.Address, data []byte) ([]byte, error) {
+				return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
+			}
+		},
+		CanonicalHash: func(number uint64) (common.Hash, bool, error) {
+			return api.viewReader().CanonicalHash(ctx, tx, number)
+		},
+	})
+}
+
+// systemCallAfter runs a read-only system call on the state after the canonical block number.
+func (api *BaseAPI) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, fmt.Errorf("header not found: %d", number)
+	}
+	txNum, err := api._txNumReader.Min(ctx, tx, number+1)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, tx, number, txNum, api._txNumReader)
+	if err != nil {
+		return nil, err
+	}
+	getHash := func(n uint64) (common.Hash, error) {
+		hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, n)
+		if err == nil && !ok {
+			err = fmt.Errorf("canonical hash of block %d: %w", n, rules.ErrUnknownAncestor)
+		}
+		return hash, err
+	}
+	return protocol.SysCallContract(contract, data, chainConfig, state.New(reader), header, api.engine(), true, vm.Config{}, getHash)
+}
+
 func (api *BaseAPI) txnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
 	return api._txnReader.TxnLookup(ctx, tx, txnHash)
 }
@@ -742,11 +805,6 @@ func (api *BaseAPI) checkPruneState(ctx context.Context, tx kv.Tx, block uint64)
 	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.postState })
 }
 
-// checkPruneStateAfterSystemTx matches state readers opened at Min(block+1)+1.
-func (api *BaseAPI) checkPruneStateAfterSystemTx(ctx context.Context, tx kv.Tx, block uint64) error {
-	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.stateAfterSystemTx })
-}
-
 func (api *BaseAPI) checkHistoryFloor(ctx context.Context, tx kv.Tx, block uint64, pick func(historyPruneFloors) uint64) error {
 	return api.checkPruneField(tx, block, func(p *prune.Mode) prune.BlockAmount { return p.History }, "history is available", func(head uint64) (uint64, error) {
 		floors, err := api.historyStartBlocks(ctx, tx, head)
@@ -845,11 +903,10 @@ func (api *BaseAPI) blocksAvailableFrom(ctx context.Context, tx kv.Tx, head uint
 }
 
 type historyPruneFloors struct {
-	startTxNum         uint64
-	postState          uint64
-	stateAfterSystemTx uint64
-	wholeBlock         uint64
-	replay             uint64
+	startTxNum uint64
+	postState  uint64
+	wholeBlock uint64
+	replay     uint64
 }
 
 var errHistoryViewChanged = errors.New("history view changed during availability lookup")
@@ -963,11 +1020,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	if !ok {
 		// No historical block can be proven available; the current state remains readable.
 		return historyPruneFloors{
-			startTxNum:         startTxNum,
-			postState:          head,
-			stateAfterSystemTx: head,
-			wholeBlock:         head,
-			replay:             head,
+			startTxNum: startTxNum,
+			postState:  head,
+			wholeBlock: head,
+			replay:     head,
 		}, nil
 	}
 	// Genesis writes its state at a system txNum inside block 0, and nothing precedes
@@ -982,11 +1038,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	// State queries read at the next block's start, while whole-block history
 	// reads need this block's start. Transaction replay skips the initial system tx.
 	floors := historyPruneFloors{
-		startTxNum:         startTxNum,
-		postState:          containingBlock,
-		stateAfterSystemTx: containingBlock,
-		wholeBlock:         containingBlock,
-		replay:             containingBlock,
+		startTxNum: startTxNum,
+		postState:  containingBlock,
+		wholeBlock: containingBlock,
+		replay:     containingBlock,
 	}
 	if !hasStart || startTxNum > blockStartTxNum {
 		floors.wholeBlock = min(containingBlock+1, head)
@@ -995,8 +1050,6 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	}
 	if !hasStart || startTxNum > blockStartTxNum+1 {
 		floors.replay = min(containingBlock+1, head)
-	} else {
-		floors.stateAfterSystemTx = containingBlock - 1
 	}
 	return floors, nil
 }

@@ -439,16 +439,16 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNrOrHash rpc.BlockNumb
 		return nil, fmt.Errorf("header not found")
 	}
 
-	if err := api.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64()); err != nil {
+	if err := api.checkPruneState(ctx, tx, header.Number.Uint64()); err != nil {
 		return nil, err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
 
-	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, header, nil, nil, api.gasCap, chainConfig, stateReader, api.viewReader(), api.evmCallTimeout)
 	if err != nil {
 		return nil, err
 	}

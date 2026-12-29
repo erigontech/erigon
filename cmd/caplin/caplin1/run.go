@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"time"
 
@@ -153,15 +154,6 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 
 func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
 	indexPath := dirs.CaplinIndexing
-	existed, err := dir.FileExist(filepath.Join(indexPath, "mdbx.dat"))
-	if err != nil {
-		return err
-	}
-	if !existed && config.RetentionAdvice == "" {
-		if err := checkCaplinColumnKeepSlots(config, beaconCfg, "requested"); err != nil {
-			return err
-		}
-	}
 	db, err := OpenCaplinIndexDb(ctx, indexPath)
 	if err != nil {
 		return err
@@ -178,34 +170,23 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return err
 	}
 	config.RetentionStored = stored != nil
-	config.RetentionPending = false
+	ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+	if err != nil {
+		return err
+	}
 	previous := stored
 	if stored == nil {
 		previous, err = beacon_indicies.ReadCaplinRetentionPending(tx)
 		if err != nil {
 			return err
 		}
-		if previous == nil && !config.PruneFlagsSet {
-			ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
-			if err != nil || ran {
-				return err
-			}
+		if previous == nil && ran && !config.PruneFlagsSet {
+			return nil
 		}
 		config.RetentionPending = config.RetentionAdvice != ""
 	}
-	source := "requested"
-	if stored != nil && !config.PruneFlagsSet && config.Retention == (clparams.CaplinRetention{}) {
-		config.Retention = *stored
-		source = "stored"
-		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
-	}
-	if existed && !config.RetentionPending {
-		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
-			return err
-		}
-	}
 	sidecarWindow := beaconCfg.DefaultSidecarWindowSlots()
-	if previous != nil && !previous.MayChangeTo(config.Retention, sidecarWindow) {
+	if previous != nil && ran && !previous.MayChangeTo(config.Retention, sidecarWindow) {
 		origin := "stored"
 		if stored == nil {
 			origin = "earlier starts of this datadir used deprecated flags, retention limit"
@@ -216,6 +197,28 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		}
 		return fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
 			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
+	}
+	source := "requested"
+	noRequest := config.Retention == (clparams.CaplinRetention{})
+	if previous != nil && !config.PruneFlagsSet && (ran || noRequest) {
+		kept := previous.WithDeprecatedFlags(config.Retention)
+		if noRequest || kept != config.Retention {
+			config.Retention = kept
+			source = "stored"
+			if stored == nil {
+				source = "pending"
+			}
+			logger.Info("Using "+source+" Caplin retention", "flags", config.Retention.Flags())
+		}
+	}
+	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
+		return fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
+			config.Retention.Flags())
+	}
+	if !config.RetentionPending {
+		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
+			return err
+		}
 	}
 	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
 		return nil
@@ -444,10 +447,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	go func(ctx context.Context) {
-		<-ctx.Done()
-		closeDBs()
-	}(ctx)
+	// Join maintenance before closing the databases it uses.
+	defer closeDBs()
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -580,7 +581,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
-	das.InitEarliestAvailableSlot(peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
+	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
+	defer stopCleanup()
+	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
 	var envelopeRebuilder interface {
 		handlers.EnvelopeRebuilder
 		Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
@@ -823,6 +826,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		apiHandler.LogGraffitiIdentification()
 	}
 
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
+	}
+
 	stageCfg := stages.ClStagesCfg(
 		ctx,
 		beaconRpc,
@@ -845,6 +854,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		peerDas,
 	)
 	defer stageCfg.Close()
+	stopMaintenance := stageCfg.StartSidecarMaintenance(ctx, logger)
+	defer stopMaintenance()
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")

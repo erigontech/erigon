@@ -659,7 +659,7 @@ func (api *BaseAPI) buildAccessedState(
 	header := block.HeaderNoCopy()
 
 	// Create EVM block context
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api._blockReader, chainConfig)
 	blockRules := blockCtx.Rules(chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, header.Time)
 
@@ -1110,7 +1110,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 		return nil, err
 	}
 
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 
 	var parent commitmentdb.ParentState
 	if hc != nil && hc.records != nil {

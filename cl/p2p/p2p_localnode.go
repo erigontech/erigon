@@ -70,10 +70,10 @@ func newLocalNode(
 		advertiseIP = externalIP
 	} else if ipAddr.IsUnspecified() {
 		if detected := detectOutboundIP(ipAddr); detected != nil {
-			logger.Info("[Caplin] Discovery address is unspecified, using detected outbound IP for ENR. Set --caplin.discovery.addr explicitly to override", "detected", detected)
+			logger.Info("[Caplin] Discovery address is unspecified, using detected outbound IP for ENR. Set --caplin.discovery.addr (standalone: --discovery.addr) explicitly to override", "detected", detected)
 			advertiseIP = detected
 		} else {
-			logger.Warn("[Caplin] Discovery address is unspecified and outbound IP detection failed, ENR will have no IP. Set --caplin.discovery.addr to your public IP")
+			logger.Warn("[Caplin] Discovery address is unspecified and outbound IP detection failed, ENR will have no IP. Set --caplin.discovery.addr (standalone: --discovery.addr) to your public IP")
 			advertiseIP = nil
 		}
 	}

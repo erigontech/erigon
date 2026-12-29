@@ -58,8 +58,8 @@ func caplinTestFlags() []cli.Flag {
 	fromSlot, columns, noPruning := CaplinArchiveBlobsFromSlotFlag, CaplinColumnKeepSlotsFlag, CaplinDisableBlobPruningFlag
 	immediate, snapgen, engineAPI := CaplinImmediateBlobBackfillFlag, CaplinEnableSnapshotGeneration, CaplinUseEngineApiFlag
 	customConfig, customGenesis := CaplinCustomConfigFlag, CaplinCustomGenesisFlag
-	endpoint := CaplinBlobsBackfillEndpointFlag
-	return []cli.Flag{&mode, &distance, &sidecars, &pruneStates, &blocks, &states, &blobs, &fromSlot, &columns, &noPruning, &immediate, &snapgen, &engineAPI, &customConfig, &customGenesis, &endpoint}
+	endpoint, external := CaplinBlobsBackfillEndpointFlag, ExternalConsensusFlag
+	return []cli.Flag{&mode, &distance, &sidecars, &pruneStates, &blocks, &states, &blobs, &fromSlot, &columns, &noPruning, &immediate, &snapgen, &engineAPI, &customConfig, &customGenesis, &endpoint, &external}
 }
 
 func parseCaplin(t *testing.T, networkID uint64, args ...string) (clparams.CaplinConfig, string) {
@@ -342,13 +342,19 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"--caplin.columns-keep-slots, --caplin.blobs-immediate-backfill" + plural + "; " + engineAPINoForm + engineColumns + engineImmediate,
 			engineAPINoForm + engineColumns + engineImmediate,
 		},
-		{"--caplin.use-engine-api --caplin.prune.mode=archive --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, ""},
+		{"--caplin.use-engine-api --caplin.prune.mode=archive --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, engineAPINoForm},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			cfg, logs := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(tc.args)...)
 			lines := deprecationLines(logs)
 			require.Len(t, lines, 1)
-			require.Contains(t, lines[0], `msg="`+tc.want+`"`)
+			warning, flags, archive := strings.Cut(tc.want, "; use --")
+			require.Contains(t, lines[0], `msg="`+warning+`"`)
+			if archive {
+				require.Equal(t, "--"+flags, cfg.AdvisedRetention.Flags())
+				_, external := parseCaplin(t, chainspec.MainnetChainID, append(strings.Fields(tc.args), "--externalcl")...)
+				require.Contains(t, external, `msg="`+tc.want+`"`)
+			}
 			require.Equal(t, tc.advice, cfg.RetentionAdvice)
 			if strings.HasPrefix(tc.advice, "use --") {
 				flags, _, _ := strings.Cut(strings.TrimPrefix(tc.advice, "use "), ";")
@@ -407,6 +413,9 @@ func TestCaplinPrintedNewFormGivesTheRetentionOfTheOldFlags(t *testing.T) {
 			old, logs := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(tc.old)...)
 			if old.RetentionAdvice != "" {
 				logs += "; " + old.RetentionAdvice
+			} else if old.AdvisedRetention != (clparams.CaplinRetention{}) {
+				_, logs = parseCaplin(t, chainspec.MainnetChainID, append(strings.Fields(tc.old), "--externalcl")...)
+				require.Contains(t, logs, "; use "+old.AdvisedRetention.Flags()+`"`)
 			}
 			_, form, found := strings.Cut(logs, "; use ")
 			require.True(t, found, logs)

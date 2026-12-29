@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
@@ -82,8 +83,8 @@ func TestCleanupAndPruningLogsPruneErrors(t *testing.T) {
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(200_000))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(68_928), uint64(131_072)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(uint64(68_928)).Return(blobErr)
-	peerDas.EXPECT().PruneBelow(uint64(199_900)).Return(columnErr)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(68_928)).Return(blobErr)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), uint64(199_900)).Return(columnErr)
 
 	handler := &pruningLogHandler{}
 	logger := log.New()
@@ -127,8 +128,8 @@ func TestCleanupAndPruningKeepsEveryBlobUnderArchiveFlags(t *testing.T) {
 			clock.EXPECT().GetCurrentSlot().Return(uint64(200_000))
 			// A zero floor is what makes PruneBelow a no-op; any other value deletes the
 			// archive these flags exist to keep.
-			blobStore.EXPECT().PruneBelow(uint64(0)).Return(nil)
-			peerDas.EXPECT().PruneBelow(uint64(199_900)).Return(nil)
+			blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(0)).Return(nil)
+			peerDas.EXPECT().PruneBelow(gomock.Any(), uint64(199_900)).Return(nil)
 
 			cfg := &Cfg{
 				indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
@@ -166,8 +167,8 @@ func TestCleanupAndPruningBoundedBlobArchiveKeepsFromSlotAndServingWindow(t *tes
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 
 			clock.EXPECT().GetCurrentSlot().Return(currentSlot)
-			blobStore.EXPECT().PruneBelow(test.wantFloor).Return(nil)
-			peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+			blobStore.EXPECT().PruneBelow(gomock.Any(), test.wantFloor).Return(nil)
+			peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 
 			cfg := &Cfg{
 				indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
@@ -207,8 +208,8 @@ func TestCleanupAndPruningResolvesZeroColumnKeepSlotsToTheSpecWindow(t *testing.
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(68_928), uint64(131_072)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(uint64(68_928)).Return(nil)
-	peerDas.EXPECT().PruneBelow(head - specWindow).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(68_928)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), head-specWindow).Return(nil)
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 }
@@ -240,7 +241,7 @@ func TestCleanupAndPruningKeepsConfiguredBlobRequestWindowWritable(t *testing.T)
 	}
 
 	clock.EXPECT().GetCurrentSlot().Return(head)
-	peerDas.EXPECT().PruneBelow(head - 1).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), head-1).Return(nil)
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 
 	root := common.Hash{1}
@@ -302,7 +303,7 @@ func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.
 	}
 
 	clock.EXPECT().GetCurrentSlot().Return(head)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(columns.PruneBelow)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).DoAndReturn(columns.PruneBelow)
 	cfg := &Cfg{
 		indiciesDB:   db,
 		ethClock:     clock,
@@ -328,7 +329,7 @@ func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.
 	}
 }
 
-func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T) {
+func TestCleanupAndPruningKeepsSnapshotsForDistanceOrCanceledPrune(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	ctrl := gomock.NewController(t)
 	blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
@@ -357,8 +358,8 @@ func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(1_000_000))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(700_000), uint64(131_072)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(uint64(700_000)).Return(nil)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(700_000)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 	cfg := &Cfg{
 		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
 		ethClock:     clock,
@@ -371,9 +372,24 @@ func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 
-	view := sn.View()
-	defer view.Close()
-	require.Len(t, view.BlobSidecars(), 2)
+	checkBothSegments := func() {
+		t.Helper()
+		view := sn.View()
+		defer view.Close()
+		require.Len(t, view.BlobSidecars(), 2)
+	}
+	checkBothSegments()
+
+	// With an explicit archive floor, a running worker would retire the first segment.
+	cfg.caplinConfig.Retention.Sidecars = clparams.CaplinFloor{Archive: true, Slot: limit}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	blobStore.EXPECT().PruneBelow(ctx, uint64(limit)).DoAndReturn(func(context.Context, uint64) error {
+		cancel()
+		return context.Canceled
+	})
+	cfg.pruneSidecars(ctx, log.New(), 1_000_000)
+	checkBothSegments()
 }
 
 func writePruningBlobSegment(t *testing.T, dirs datadir.Dirs, f snaptype.FileInfo, blobSlot uint64) {
@@ -411,6 +427,7 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		sidecars  clparams.CaplinFloor
 		disabled  bool
 		unopened  bool
+		worker    bool
 		published []uint64
 		wantFloor uint64
 		wantFirst uint64
@@ -433,6 +450,9 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		{name: "blobs-no-pruning", head: 160_000, stored: true, disabled: true},
 		{name: "from slot", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
 		{name: "from slot without a stored regime", head: 160_000, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
+		{name: "worker with stored retention", worker: true, head: 166_080, stored: true, published: []uint64{0, 2 * limit}, wantFloor: 35_008, wantFirst: limit, wantLog: true},
+		{name: "worker with a from slot archive", worker: true, head: 160_000, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
+		{name: "worker without stored retention or a from slot", worker: true, head: 166_080, published: []uint64{0}, wantFloor: 35_008},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -465,8 +485,8 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 			if tc.wantFloor > 0 && !tc.sidecars.Archive {
 				blobStore.EXPECT().KeepHistory(gomock.Any(), tc.wantFloor, uint64(131_072)).Return(uint64(0), nil)
 			}
-			blobStore.EXPECT().PruneBelow(tc.wantFloor).Return(nil)
-			peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+			blobStore.EXPECT().PruneBelow(gomock.Any(), tc.wantFloor).Return(nil)
+			peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 			retention := clparams.CaplinRetention{Blocks: tc.sidecars.Archive, Sidecars: tc.sidecars}
 			cfg := &Cfg{
 				indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
@@ -477,7 +497,17 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 				antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, retention.Blocks, tc.sidecars.Archive, false, tc.sidecars.Slot, clock.GetCurrentSlot, nil),
 				caplinConfig: clparams.CaplinConfig{Retention: retention, RetentionStored: tc.stored, BlobPruningDisabled: tc.disabled},
 			}
-			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+			if tc.worker {
+				clock.EXPECT().GetCurrentSlot().Return(tc.head)
+				synctest.Test(t, func(t *testing.T) {
+					stop := cfg.StartSidecarMaintenance(t.Context(), log.New())
+					defer stop()
+					require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+					synctest.Wait()
+				})
+			} else {
+				require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+			}
 			for from := uint64(0); from < end; from += limit {
 				f := snaptype.BlobSidecars.FileInfo(dirs.Snap, from, from+limit)
 				idx := filepath.Join(dirs.Snap, snaptype.BlobSidecars.IdxFileName(f.Version, f.From, f.To))
@@ -514,7 +544,7 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 	}
 }
 
-func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T) {
+func TestCleanupAndPruningPrunesColumnsAfterBlobSnapshotRetirementPanics(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	unsupported := snaptype.BlobSidecars.Versions().Current.BumpMajor()
 	name := snaptype.BlobSidecars.FileName(unsupported, 0, snaptype.CaplinMergeLimit)
@@ -534,8 +564,20 @@ func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(uint64(160_000))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(28_928), uint64(131_072)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+	handler := &pruningLogHandler{}
+	logger := log.New()
+	logger.SetHandler(handler)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, uint64) error {
+		require.Len(t, handler.records, 1)
+		record := handler.records[0]
+		require.Equal(t, "failed to retire blob snapshots", record.Msg)
+		require.Equal(t, log.LvlError, record.Lvl)
+		require.GreaterOrEqual(t, len(record.Ctx), 2)
+		require.Equal(t, "panic", record.Ctx[0])
+		require.Contains(t, record.Ctx[1], "Snapshot file is newer than this Erigon build supports: file="+name)
+		return nil
+	})
 	cfg := &Cfg{
 		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
 		ethClock:     clock,
@@ -546,17 +588,14 @@ func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T
 		caplinConfig: clparams.CaplinConfig{RetentionStored: true},
 	}
 
-	defer func() {
-		assert.Contains(t, recover(), "Snapshot file is newer than this Erigon build supports: file="+name)
-	}()
-	_ = cleanupAndPruning(t.Context(), log.New(), cfg, Args{})
+	require.NoError(t, cleanupAndPruning(t.Context(), logger, cfg, Args{}))
 }
 
 func newBlobPruningCfg(t *testing.T, caplin clparams.CaplinConfig, storage blob_storage.BlobStorage, heads ...uint64) *Cfg {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	peerDas := das_mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil).AnyTimes()
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	for _, head := range heads {
 		clock.EXPECT().GetCurrentSlot().Return(head)
@@ -604,7 +643,7 @@ func TestCleanupAndPruningDeletesNoBlobUntilTheHistoryCheckSucceeds(t *testing.T
 		return blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(868_928), uint64(131_072)).Return(uint64(0), err).Call
 	}
 	prune := func() *gomock.Call {
-		return blobStore.EXPECT().PruneBelow(uint64(868_928)).Return(nil).Call
+		return blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(868_928)).Return(nil).Call
 	}
 	gomock.InOrder(check(errors.New("listing failed")), check(nil), prune(), check(nil), prune())
 
@@ -921,8 +960,8 @@ func TestCleanupAndPruningColumnFloorLandsOnTheEpochBoundary(t *testing.T) {
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(9_996), uint64(49_152)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(uint64(9_996)).Return(nil)
-	peerDas.EXPECT().PruneBelow(uint64(wantFloor)).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(9_996)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), uint64(wantFloor)).Return(nil)
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 }
@@ -951,8 +990,8 @@ func TestCleanupAndPruningKeepsExplicitColumnSlotsUnaligned(t *testing.T) {
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
 	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(9_996), uint64(49_152)).Return(uint64(0), nil)
-	blobStore.EXPECT().PruneBelow(uint64(9_996)).Return(nil)
-	peerDas.EXPECT().PruneBelow(uint64(head - 1_000)).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), uint64(9_996)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), uint64(head-1_000)).Return(nil)
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 }
@@ -989,8 +1028,8 @@ func TestCleanupAndPruningFollowsBlockArchivePolicyForEnvelopeSignatures(t *test
 			}))
 
 			clock.EXPECT().GetCurrentSlot().Return(head)
-			blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-			peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+			blobStore.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+			peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 			cfg := &Cfg{
 				indiciesDB: db,
 				ethClock:   clock,
@@ -1042,8 +1081,8 @@ func runBlockPruning(t *testing.T, seenSlot, currentSlot, highestFinalized uint6
 	require.NoError(t, tx.Commit())
 
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot)
-	blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{seenSlot: seenSlot}))
 
 	roTx, err := db.BeginRo(t.Context())
@@ -1108,8 +1147,8 @@ func TestCleanupAndPruningBoundsEnvelopeSignaturesPrunedPerRun(t *testing.T) {
 	}))
 
 	clock.EXPECT().GetCurrentSlot().Return(head)
-	blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	blobStore.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{seenSlot: head}))
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {

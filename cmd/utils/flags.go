@@ -955,7 +955,8 @@ var (
 	CaplinNATFlag = cli.StringFlag{
 		Name: "caplin.nat",
 		Usage: `NAT port mapping for Caplin P2P. Sets the external IP advertised in the discv5 ENR and libp2p
-		multiaddrs while the socket still binds to --caplin.discovery.addr (typically 0.0.0.0).
+		multiaddrs while the socket still binds to --caplin.discovery.addr (default 0.0.0.0), or to
+		--discovery.addr in the standalone caplin command (default 127.0.0.1).
 		Required when running inside Docker or behind NAT to allow incoming peer connections.
 		         ""               Default — no NAT, use bind address as-is
 		         "extip:1.2.3.4"  Explicit public IP (recommended for VPS/Docker with static IP)
@@ -1097,7 +1098,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. Pending and stored settings both prevent increases. A plain start while pending stores minimal. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. A plain start stores the pending setting. Before Caplin first runs, --caplin.prune.* flags or an active deprecated archive flag replace the whole setting. After Caplin runs, only --caplin.prune.* flags can reduce retention. Caplin refuses increases to pending or stored settings after it has run. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1123,12 +1124,12 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. Switching from a bounded archive to a full blob archive requires a reset. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. If Caplin has run with a stored or pending bounded archive, reset before switching to a full blob archive. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored or pending slot. If Caplin has run with that setting, reset before lowering the slot or switching to a full blob archive.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1948,6 +1949,9 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
 		cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 	}
+	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
+		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
+	}
 
 	pruneSet := caplinPruneFlagsSet(ctx)
 	cfg.CaplinConfig.PruneFlagsSet = pruneSet && !cfg.CaplinConfig.EnableEngineAPI
@@ -2366,10 +2370,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.OverrideAmsterdamTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
-
-	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
-		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
-	}
 
 	if ctx.IsSet(TrustedSetupFile.Name) {
 		libkzg.SetTrustedSetupFilePath(ctx.String(TrustedSetupFile.Name))
