@@ -775,10 +775,21 @@ func newLocalSnapshotTest(t *testing.T) (d *Downloader, logs *logBuffer, name, p
 	return
 }
 
+// A sidecar derived from the bytes on disk cannot match a manifest hash the
+// test picked, so it puts the name in the one state where invalidation is
+// legitimate: a metainfo that contradicts the manifest. Absence alone does not,
+// being indistinguishable from the seeder not having run yet.
+func contradictManifestHash(t *testing.T, d *Downloader, name string) {
+	t.Helper()
+	_, err := BuildTorrentIfNeed(t.Context(), name, d.snapDir(), d.torrentFS)
+	require.NoError(t, err)
+}
+
 // Discarding data leaves a hole in the snapshot tier, so it must be logged at warn or louder.
 func TestInvalidateDataDiscardsLocalFile(t *testing.T) {
 	require := require.New(t)
 	d, logs, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
 	differentPreverifiedInfoHash := snaptype.Hex2InfoHash("aa")
 
 	_, download := prepareLocalDataForDownload(t, d, differentPreverifiedInfoHash, name)
@@ -795,6 +806,7 @@ func TestInvalidateDataDiscardsLocalFile(t *testing.T) {
 func TestInvalidateDataLeavesNothingAtTheDownloadTarget(t *testing.T) {
 	require := require.New(t)
 	d, _, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
 
 	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
 	require.True(download)
@@ -903,8 +915,10 @@ func TestInvalidateDataQuietWithoutLocalData(t *testing.T) {
 	require.Empty(logs.String())
 }
 
-// An unreadable metainfo costs the file only while the manifest is still authoritative.
-func TestUnreadableMetainfoEvictsOnlyDuringInitialDownload(t *testing.T) {
+// An unreadable metainfo says no more about the data than a missing one, so it
+// costs the file nothing either way. The kept-local seeding path removes it and
+// derives a new one from the bytes that survived.
+func TestUnreadableMetainfoKeepsTheData(t *testing.T) {
 	for _, initialDownloadComplete := range []bool{false, true} {
 		t.Run(fmt.Sprint("initialDownloadComplete=", initialDownloadComplete), func(t *testing.T) {
 			require := require.New(t)
@@ -915,13 +929,9 @@ func TestUnreadableMetainfoEvictsOnlyDuringInitialDownload(t *testing.T) {
 			}
 
 			_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
-			if initialDownloadComplete {
-				require.False(download)
-				require.FileExists(path)
-			} else {
-				require.True(download)
-				require.NoFileExists(path)
-			}
+
+			require.False(download)
+			require.FileExists(path)
 		})
 	}
 }
@@ -1392,7 +1402,7 @@ func TestInitialDownloadCompletingMidRunKeepsLocalData(t *testing.T) {
 	d := newDownloaderTest(t).downloader
 
 	beforeName := "domain/v2.0-accounts.0-1024.kv"
-	writeLocalSnapshot(t, d, beforeName, localSnapshotState{data: true, metainfo: "none"})
+	writeLocalSnapshot(t, d, beforeName, localSnapshotState{data: true, metainfo: "stale"})
 	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), beforeName)
 	require.True(download)
 	require.NoFileExists(d.filePathForName(beforeName))
@@ -1400,7 +1410,7 @@ func TestInitialDownloadCompletingMidRunKeepsLocalData(t *testing.T) {
 	markInitialDownloadComplete(t, d)
 
 	afterName := "domain/v2.0-accounts.1024-2048.kv"
-	writeLocalSnapshot(t, d, afterName, localSnapshotState{data: true, metainfo: "none"})
+	writeLocalSnapshot(t, d, afterName, localSnapshotState{data: true, metainfo: "stale"})
 	_, download = prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), afterName)
 	require.False(download)
 	require.FileExists(d.filePathForName(afterName))
@@ -1894,4 +1904,18 @@ func TestSeedRPCUnknownELFile(t *testing.T) {
 		t.Fatalf("Seed(%q) = %v, want success", name, err)
 	}
 	require.Contains(t, d.downloader.torrentsByName, name)
+}
+
+// The seeder mints metainfo asynchronously, so a file that has landed may not
+// have one yet. OnValidation reads that absence as "retry on the next sweep";
+// the download path must not read the same absence as a verdict on the bytes.
+func TestMissingMetainfoDefersRatherThanDiscards(t *testing.T) {
+	require := require.New(t)
+	d, _, name, path := newLocalSnapshotTest(t)
+
+	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
+
+	require.False(download, "a file whose metainfo is merely absent must not be downloaded over")
+	require.FileExists(path)
+	require.NoFileExists(path + ".part")
 }

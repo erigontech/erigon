@@ -42,6 +42,7 @@ func writeSnapFile(t *testing.T, d *Downloader, name string) string {
 func TestInvalidateDataDiscardsThePrimarysAccessors(t *testing.T) {
 	require := require.New(t)
 	d, _, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
 	accessor := writeSnapFile(t, d, "domain/v1.2-accounts.0-1024.kvei")
 	bt := writeSnapFile(t, d, "domain/v2.0-accounts.0-1024.bt")
 
@@ -60,6 +61,7 @@ func TestInvalidateDataDiscardsThePrimarysAccessors(t *testing.T) {
 func TestInvalidateDataKeepsIndependentPrimariesOfTheSameCoordinate(t *testing.T) {
 	require := require.New(t)
 	d, _, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
 	history := writeSnapFile(t, d, "history/v2.1-accounts.0-1024.v")
 	idx := writeSnapFile(t, d, "idx/v3.1-accounts.0-1024.ef")
 	historyAccessor := writeSnapFile(t, d, "accessor/v1.2-accounts.0-1024.vi")

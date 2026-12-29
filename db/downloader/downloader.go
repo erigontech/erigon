@@ -2200,6 +2200,11 @@ func (d *Downloader) prepareLocalDataForDownload(
 		d.log(log.LvlWarn, "error loading metainfo from disk", "err", loadErr, "name", name)
 	}
 	localMetainfoUnbacked := false
+	// A metainfo that disagrees with the manifest is a verdict on the data. One
+	// that is merely absent is not: the seeder mints them asynchronously, which
+	// is why OnValidation pauses on the same absence instead of condemning the
+	// file.
+	contradicted := false
 	if localMetainfo.Ok {
 		localInfoHash := localMetainfo.Value.HashInfoBytes()
 		if localInfoHash == preverifiedInfoHash {
@@ -2214,6 +2219,7 @@ func (d *Downloader) prepareLocalDataForDownload(
 			d.log(log.LvlWarn, "error unmarshalling local metainfo", "err", infoErr, "name", name)
 		}
 		localMetainfoUnbacked = infoErr == nil && !d.snapshotDataSizesMatch(&info)
+		contradicted = true
 		// Forget the metainfo we loaded, it's wrong (probably changed hash but not name...)
 		localMetainfo.SetNone()
 	} else {
@@ -2248,6 +2254,19 @@ func (d *Downloader) prepareLocalDataForDownload(
 		}
 		d.log(log.LvlWarn, "keeping local snapshot, skipping preverified download", "name", name)
 		return localMetainfo, false, nil
+	}
+
+	if !contradicted {
+		// Nothing has judged these bytes yet. Keep them and let the caller seed
+		// them: that derives the metainfo this pass lacked, so the next one
+		// decides on evidence rather than on silence.
+		exists, err := d.snapshotDataExists(name)
+		if err != nil {
+			return localMetainfo, false, err
+		}
+		if exists {
+			return localMetainfo, false, nil
+		}
 	}
 
 	if err := d.invalidateData(name, preverifiedInfoHash); err != nil {
