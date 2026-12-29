@@ -264,11 +264,15 @@ way: the node takes the archive's head as its tip and syncs from there —
 `FillDBFromSnapshots` advances the stage progress to `blockReader.FrozenBlocks()`,
 and only forward. After an unwind it runs the usual way: the tip was deliberately
 placed below the archive, so coverage comes down to it and then follows it back
-up. The two cannot collide only because the unwind trims in the same act as it
-moves the tip. Leave the archive head above the tip and the forward-only reset
-pulls the node back up to it at the next start, undoing the unwind — which is the
-reason the trim belongs inside the unwind rather than after it. An unwind
-therefore returns the node from tip processing to initial sync, never to initial
+up. The two collide whenever the archive head is left above the tip: the
+forward-only reset pulls the node back up to it at the next start, undoing the
+unwind. The trim is what stops that, and it cannot be in the same act as the
+cut — the cut is a db commit and the trim is file removal that can only follow
+it. So the two are separate durable acts with a window between them, and what
+closes the window is a record of the target written with the cut and cleared
+with the trim: while it stands, the files above the tip are accounted for and
+the reset is bounded by it rather than by the frontier. An unwind therefore
+returns the node from tip processing to initial sync, never to initial
 download.
 
 The rest of the property is still what the soak tests by brute force.

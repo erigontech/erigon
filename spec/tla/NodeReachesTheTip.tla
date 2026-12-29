@@ -10,6 +10,13 @@
 (* there. That is what makes a fresh join, a restart behind the last flush,  *)
 (* a wipe and an unwind one shape. `Start` is that observation as one action: *)
 (* the tip becomes the greater of where it was and what its files cover.     *)
+(*                                                                          *)
+(* An unwind is two durable acts, not one. The cut commits the tip; the trim *)
+(* removes the files above it afterwards. A stop in between is an ordinary   *)
+(* interleaving here, and it is the interleaving the forward-only reset reads *)
+(* as coverage: the files still hold what the node has disowned, so the next  *)
+(* start raises the tip back over them. The record of the target is what      *)
+(* survives the stop and bounds that reset.                                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -22,24 +29,32 @@ CONSTANTS
     MaxUnwinds,       \* bound on unwinds, same reason
     RetireDistance,   \* files may hold up to the anchor less this
     ArchiveAssists,   \* FALSE models a fleet with no archive to sync from
-    TrimInsideUnwind  \* FALSE models an unwind that moves the tip and not the files
+    TrimInsideUnwind, \* FALSE models an unwind that moves the tip and not the files
+    RecordUnwindIntent \* FALSE models a cut whose target is never written down
 
 VARIABLES
     head, safe, finalized, reorgs,  \* the anchor, refined from Chain
     live,     \* per node: it is up
     tip,      \* per node: where its coverage ends - the one non-monotone quantity
     filesTo,  \* per node: what its files cover, and what a start resumes from
+    pending,  \* per node: the trim this process still owes - in memory, lost on stop
+    unwindTo, \* per node: the same target written down, and so surviving a stop
     starts,
     unwinds
 
 C == INSTANCE Chain
 
 chainVars == <<head, safe, finalized, reorgs>>
-nodeVars == <<live, tip, filesTo, starts, unwinds>>
-vars == <<head, safe, finalized, reorgs, live, tip, filesTo, starts, unwinds>>
+nodeVars == <<live, tip, filesTo, pending, unwindTo, starts, unwinds>>
+vars == <<head, safe, finalized, reorgs, live, tip, filesTo, pending, unwindTo,
+          starts, unwinds>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
+
+\* No unwind outstanding. A block number would make "none" indistinguishable
+\* from a target of that block, and a target of 0 is a legitimate unwind.
+NoIntent == MaxBlock + 1
 
 \* The last block files may hold. Retire is an offset to the anchor like
 \* every other archive position, so a node cannot publish what a reorg could
@@ -65,6 +80,8 @@ TypeOK ==
     /\ live    \in [Nodes -> BOOLEAN]
     /\ tip     \in [Nodes -> 0..MaxBlock]
     /\ filesTo \in [Nodes -> 0..MaxBlock]
+    /\ pending  \in [Nodes -> 0..NoIntent]
+    /\ unwindTo \in [Nodes -> 0..NoIntent]
     /\ starts  \in 0..MaxStarts
     /\ unwinds \in 0..MaxUnwinds
 
@@ -73,6 +90,8 @@ Init ==
     /\ live    = [n \in Nodes |-> FALSE]
     /\ tip     = [n \in Nodes |-> 0]
     /\ filesTo = [n \in Nodes |-> 0]
+    /\ pending  = [n \in Nodes |-> NoIntent]
+    /\ unwindTo = [n \in Nodes |-> NoIntent]
     /\ starts  = 0
     /\ unwinds = 0
 
@@ -88,14 +107,25 @@ Start(n) ==
     /\ ~live[n]
     /\ starts < MaxStarts
     /\ live' = [live EXCEPT ![n] = TRUE]
-    /\ tip' = [tip EXCEPT ![n] = Max(tip[n], filesTo[n])]
+    \* The reset carries the tip up to what the files cover. A standing record
+    \* names files the node has already disowned, so it bounds the resume: the
+    \* tip comes up to the frontier only as far as the record allows.
+    /\ tip' = [tip EXCEPT ![n] =
+                 IF unwindTo[n] = NoIntent
+                 THEN Max(tip[n], filesTo[n])
+                 ELSE Min(Max(tip[n], filesTo[n]), unwindTo[n])]
+    \* Resuming is re-staging: the trim the dead process owed is owed again.
+    /\ pending' = [pending EXCEPT ![n] = unwindTo[n]]
     /\ starts' = starts + 1
-    /\ UNCHANGED <<chainVars, filesTo, unwinds>>
+    /\ UNCHANGED <<chainVars, filesTo, unwindTo, unwinds>>
 
+\* Going down, by any cause. The staged trim is this process's own list and
+\* goes with it; the record is in the datadir and does not.
 Stop(n) ==
     /\ live[n]
     /\ live' = [live EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<chainVars, tip, filesTo, starts, unwinds>>
+    /\ pending' = [pending EXCEPT ![n] = NoIntent]
+    /\ UNCHANGED <<chainVars, tip, filesTo, unwindTo, starts, unwinds>>
 
 \* Starting from scratch: the datadir goes, so both the tip and the files do.
 \* It is the same gap as every other cause, which is the point of having it
@@ -105,6 +135,8 @@ Wipe(n) ==
     /\ tip[n] + filesTo[n] > 0
     /\ tip' = [tip EXCEPT ![n] = 0]
     /\ filesTo' = [filesTo EXCEPT ![n] = 0]
+    /\ pending' = [pending EXCEPT ![n] = NoIntent]
+    /\ unwindTo' = [unwindTo EXCEPT ![n] = NoIntent]
     /\ UNCHANGED <<chainVars, live, starts, unwinds>>
 
 \* The slow path, and the one that is always there: execute the next block.
@@ -114,7 +146,7 @@ Execute(n) ==
     /\ live[n]
     /\ tip[n] < head
     /\ tip' = [tip EXCEPT ![n] = tip[n] + 1]
-    /\ UNCHANGED <<chainVars, live, filesTo, starts, unwinds>>
+    /\ UNCHANGED <<chainVars, live, filesTo, pending, unwindTo, starts, unwinds>>
 
 \* The fast path: take another node's files and let the forward-only reset
 \* carry the tip up with them. This is the whole of what an archive buys - it
@@ -124,7 +156,7 @@ Seed(n) ==
     /\ ArchiveOffer(n) > filesTo[n]
     /\ filesTo' = [filesTo EXCEPT ![n] = ArchiveOffer(n)]
     /\ tip' = [tip EXCEPT ![n] = Max(tip[n], ArchiveOffer(n))]
-    /\ UNCHANGED <<chainVars, live, starts, unwinds>>
+    /\ UNCHANGED <<chainVars, live, pending, unwindTo, starts, unwinds>>
 
 \* A node turns what it has executed into files, bounded by the retire
 \* offset so nothing is published that a reorg could still contradict.
@@ -132,20 +164,36 @@ Produce(n) ==
     /\ live[n]
     /\ filesTo[n] < Min(tip[n], RetireBound)
     /\ filesTo' = [filesTo EXCEPT ![n] = filesTo[n] + 1]
-    /\ UNCHANGED <<chainVars, live, tip, starts, unwinds>>
+    /\ UNCHANGED <<chainVars, live, tip, pending, unwindTo, starts, unwinds>>
 
-\* Removes the data and sets the tip in one act. The trim is part of that
-\* act: leave the files above the tip and the next start's forward-only reset
-\* undoes the unwind.
-Unwind(n, k) ==
+\* The cut: the tip commits, and the files above it are now the node's to
+\* remove rather than to serve. The removal is separate work, so the cut
+\* writes the target down as well as staging it - the staged list dies with
+\* the process and the written one is what a resume has to go on.
+UnwindCut(n, k) ==
     /\ live[n]
     /\ unwinds < MaxUnwinds
+    /\ pending[n] = NoIntent
+    /\ unwindTo[n] = NoIntent
     /\ k < tip[n]
     /\ tip' = [tip EXCEPT ![n] = k]
-    /\ filesTo' = [filesTo EXCEPT ![n] =
-                     IF TrimInsideUnwind THEN Min(filesTo[n], k) ELSE filesTo[n]]
+    /\ pending' = [pending EXCEPT ![n] = k]
+    /\ unwindTo' = [unwindTo EXCEPT ![n] =
+                       IF RecordUnwindIntent THEN k ELSE NoIntent]
     /\ unwinds' = unwinds + 1
-    /\ UNCHANGED <<chainVars, live, starts>>
+    /\ UNCHANGED <<chainVars, live, filesTo, starts>>
+
+\* The trim, and the discharge of what the cut owed. `TrimInsideUnwind` FALSE
+\* keeps the owing standing for ever, which is the unwind that moves the tip
+\* and not the files.
+UnwindTrim(n) ==
+    /\ live[n]
+    /\ pending[n] # NoIntent
+    /\ TrimInsideUnwind
+    /\ filesTo' = [filesTo EXCEPT ![n] = Min(filesTo[n], pending[n])]
+    /\ pending' = [pending EXCEPT ![n] = NoIntent]
+    /\ unwindTo' = [unwindTo EXCEPT ![n] = NoIntent]
+    /\ UNCHANGED <<chainVars, live, tip, starts, unwinds>>
 
 NodeNext ==
     \/ \E n \in Nodes : Start(n)
@@ -154,15 +202,19 @@ NodeNext ==
     \/ \E n \in Nodes : Execute(n)
     \/ \E n \in Nodes : Seed(n)
     \/ \E n \in Nodes : Produce(n)
-    \/ \E n \in Nodes, k \in 0..MaxBlock : Unwind(n, k)
+    \/ \E n \in Nodes, k \in 0..MaxBlock : UnwindCut(n, k)
+    \/ \E n \in Nodes : UnwindTrim(n)
 
 Next == ChainStep \/ NodeNext
 
 (***************************************************************************)
 (* Executing is strongly fair: enabled only while the node is up and behind,  *)
 (* and stopping keeps taking that away. Starting is weakly fair so a node     *)
-(* that went down comes back. Stopping, wiping and unwinding are not fair,    *)
+(* that went down comes back. Stopping, wiping and cutting are not fair,      *)
 (* nor is seeding - an archive that must be used is not an optimization.      *)
+(* Trimming is fair, and is the one action here that is fair without being a  *)
+(* choice: the cut already made it, and a node that owes it owes it until it  *)
+(* is done.                                                                  *)
 (***************************************************************************)
 Spec ==
     /\ Init
@@ -172,13 +224,18 @@ Spec ==
     /\ WF_vars(Finalizes)
     /\ \A n \in Nodes : SF_vars(Execute(n))
     /\ \A n \in Nodes : WF_vars(Start(n))
+    /\ \A n \in Nodes : WF_vars(UnwindTrim(n))
 
 RefinesChain == C!ChainSpec
 
-\* Files never cover more than the node has executed. Break it and they sit
-\* above the tip - both a claim to serve what the node lacks and the input
-\* the next start resets from.
-FilesNeverAboveTip == \A n \in Nodes : filesTo[n] <= tip[n]
+\* Files never cover more than the node has executed, except while a record
+\* says the node has disowned the excess and still owes its removal. Files
+\* above the tip with nothing saying so are both a claim to serve what the
+\* node lacks and the input the next start resets from - the second is the
+\* worse half, because the reset reads them as coverage and raises the tip
+\* back over the range the cut removed.
+FilesNeverAboveTip ==
+    \A n \in Nodes : filesTo[n] <= tip[n] \/ unwindTo[n] # NoIntent
 
 \* Nothing is published that a reorg could still contradict.
 FilesStayBelowRetire == \A n \in Nodes : filesTo[n] <= Max(RetireBound, 0)
@@ -188,5 +245,14 @@ FilesStayBelowRetire == \A n \in Nodes : filesTo[n] <= Max(RetireBound, 0)
 EveryLiveNodeReachesTheTip ==
     \A n \in Nodes, b \in 1..MaxBlock :
         (live[n] /\ b <= finalized) ~> (tip[n] >= b \/ ~live[n])
+
+\* The cut's other half is owed, not optional. A stop between the two loses the
+\* staged list, so the only thing that can bring the trim back is the record;
+\* without one the owing is discharged by nothing and the files stay up. Same
+\* escape as the tip question: a node that has left owes the fleet nothing, and
+\* while it is gone the record is what keeps the files it left accounted for.
+EveryCutIsEventuallyTrimmed ==
+    \A n \in Nodes :
+        (live[n] /\ unwindTo[n] # NoIntent) ~> (unwindTo[n] = NoIntent \/ ~live[n])
 
 =============================================================================

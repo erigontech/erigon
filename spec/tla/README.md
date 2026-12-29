@@ -96,16 +96,30 @@ and where an archive fits.
   four causes, and syncing is derived (`live /\ tip < head`) rather than carried.
 - The archive is a sync optimization and is configured as one. `ArchiveAssists`
   turns seeding off, `_NoArchive` has to pass, and both configs reach the same
-  15,053 distinct states from fewer generated ones: the archive adds edges to the
+  49,917 distinct states from fewer generated ones: the archive adds edges to the
   same graph, so it can shorten the route and cannot change the destination.
-- `Execute` is strongly fair and `Start` weakly fair; stopping, wiping, unwinding
+- An unwind is two acts, `UnwindCut` and `UnwindTrim`, because that is how many
+  durable acts it is: the tip commits, and the files above it come off
+  afterwards. The window between them is where a stop lands, and the staged list
+  of what to remove is this process's own — it dies with it. `unwindTo` is the
+  same target written to the datadir, so a resume has something to go on; the
+  cut writes both and the trim discharges both.
+- `Execute` is strongly fair and `Start` weakly fair; stopping, wiping, cutting
   and seeding are not fair at all. An archive that had to be used would not be an
-  optimization.
+  optimization. `UnwindTrim` is fair without being a choice — the cut made the
+  choice, and a node that owes the trim owes it until it is done.
 
 `NodeReachesTheTip_Defect_UnwindWithoutTrim` sets `TrimInsideUnwind = FALSE` and
-violates `FilesNeverAboveTip`. That is the prose claim below — leave the archive
-head above the tip and the forward-only reset undoes the unwind at the next start
-— turned into a checked invariant.
+violates `EveryCutIsEventuallyTrimmed`. That is the prose claim below — leave the
+archive head above the tip and the forward-only reset undoes the unwind at the
+next start — as a checked property.
+
+`NodeReachesTheTip_Defect_NoUnwindIntent` sets `RecordUnwindIntent = FALSE` and
+violates `FilesNeverAboveTip` at the cut itself. It is the sharper half of the
+same claim: trimming in the same process is not enough, because the staged list
+is not durable and the cut is. With no record, the files sit above the tip with
+nothing saying so, and `Start` cannot tell that range from coverage — it reads
+the frontier and raises the tip back over everything the cut removed.
 
 `FirstManifestPublish.tla` — the storage file lifecycle as the sweep driver
 (`node/components/storage/lifecycle/driver.go`) and the first-publish gate
@@ -276,12 +290,13 @@ it runs the other way: the node takes the archive's head as its tip and syncs
 from there, which is `FillDBFromSnapshots` advancing stage progress to
 `FrozenBlocks()`, and only forward. After an unwind it runs the usual way,
 because the tip was deliberately placed below the archive. The two cannot
-collide only because the unwind trims in the same act as it moves the tip —
-leave the archive head above the tip and that forward-only reset undoes the
-unwind at the next start, which is why the trim belongs inside the unwind. That
-last step is no longer prose: `NodeReachesTheTip` carries it as
-`FilesNeverAboveTip`, and the config that moves the trim outside the unwind
-violates it.
+collide only because the files above the tip come off — leave the archive head
+above the tip and that forward-only reset undoes the unwind at the next start.
+The trim cannot be in the same act as the cut, though: the cut is a db commit
+and the trim is file removal that follows it. So what closes the window is the
+record. That last step is no longer prose: `NodeReachesTheTip` carries it as
+`FilesNeverAboveTip` and `EveryCutIsEventuallyTrimmed`, and the configs that
+drop the record or the trim violate one each.
 
 `CoverageFollowsTheTip` is what makes this checkable, and it replaced a weaker
 form that asked only for a range to stop being `Removed`. A node that stopped at
@@ -381,9 +396,10 @@ is what the property wanted to know anyway.
 |---|---|
 | `Chain` | no error, 105 states |
 | `Chain_Defect_ReorgBelowFinality` | `FinalityIsOneWay` violated |
-| `NodeReachesTheTip` | no error, 15,053 states |
-| `NodeReachesTheTip_NoArchive` | no error, 15,053 states — the same reachable set, fewer generated |
-| `NodeReachesTheTip_Defect_UnwindWithoutTrim` | `FilesNeverAboveTip` violated |
+| `NodeReachesTheTip` | no error, 49,917 states |
+| `NodeReachesTheTip_NoArchive` | no error, 49,917 states — the same reachable set, fewer generated |
+| `NodeReachesTheTip_Defect_UnwindWithoutTrim` | `EveryCutIsEventuallyTrimmed` violated |
+| `NodeReachesTheTip_Defect_NoUnwindIntent` | `FilesNeverAboveTip` violated |
 | `FirstManifestPublish` | no error, 86,144 states |
 | `FirstManifestPublish_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
 | `FirstManifestPublish_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
