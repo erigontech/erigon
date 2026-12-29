@@ -1963,3 +1963,29 @@ func TestInventoryDoesNotProtectAnUnvouchedName(t *testing.T) {
 	require.True(download)
 	require.NoFileExists(path)
 }
+
+// Bootstrap enters files the node already holds at LifecycleIndexed: visible in
+// AllSnapshots or the Aggregator means bytes on disk with accessors built, from
+// a run that served them. Validation has not re-run yet, so they are not
+// advertised, but they are not the manifest's to destroy either — a divergence
+// there is for the replacement path, which stages and renames, not for a
+// discard that leaves a hole.
+func TestHeldAndIndexedFileSurvivesADivergentManifest(t *testing.T) {
+	require := require.New(t)
+	d, logs, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
+
+	inv := storagesnapshot.NewInventory()
+	require.NoError(inv.AddFile(&storagesnapshot.FileEntry{
+		Name:  filepath.Base(name),
+		Local: true,
+	}))
+	inv.AdvanceTo(filepath.Base(name), storagesnapshot.LifecycleIndexed)
+	d.SetInventory(inv)
+
+	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
+
+	require.False(download, "a file the node holds indexed must not be downloaded over")
+	require.FileExists(path)
+	requireLoggedForName(t, logs, "keeping local snapshot", name)
+}

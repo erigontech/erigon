@@ -1400,15 +1400,19 @@ func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 // must be kept.
 // nodeEstablished reports whether this node's own record vouches for a name.
 // The storage orchestrator owns that record and the inventory is where it keeps
-// it, so a name this node advertises, or whose bytes it built, is not the
-// manifest's to replace. A name the record does not vouch for falls back to the
-// phase marker, which is the only record a node without the orchestrator has.
+// it, so a name this node advertises, holds indexed, or built is not the
+// manifest's to replace — a divergence there belongs to the replacement path,
+// which stages and renames, rather than to a discard that leaves a hole. A name
+// the record does not vouch for falls back to the phase marker, the only record
+// a node without the orchestrator has.
 func (d *Downloader) nodeEstablished(name string) (bool, error) {
 	if inv := d.inventory; inv != nil {
-		if entry, ok := inv.GetByName(filepath.Base(filepath.ToSlash(name))); ok {
-			if entry.Advertisable || entry.ProducedBy.Built() {
-				return true, nil
-			}
+		key := filepath.Base(filepath.ToSlash(name))
+		if state, ok := inv.LifecycleState(key); ok && state >= storagesnapshot.LifecycleIndexed {
+			return true, nil
+		}
+		if entry, ok := inv.GetByName(key); ok && entry.ProducedBy.Built() {
+			return true, nil
 		}
 	}
 	return d.initialDownloadComplete()
