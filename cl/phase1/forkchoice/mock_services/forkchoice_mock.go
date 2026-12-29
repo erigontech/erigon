@@ -92,6 +92,7 @@ type ForkChoiceStorageMock struct {
 	ParticipationVal map[uint64]*solid.ParticipationBitList
 
 	IsRootOptimisticVal bool
+	IsRootOptimisticFn  func(common.Hash) bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
 	BlockRewardsVal                                    map[common.Hash]*eth2.BlockRewardsCollector
@@ -165,6 +166,7 @@ type ForkChoiceStorageMock struct {
 	ExecutionPayloadGasLimitMap map[common.Hash]uint64
 	// GossipExecutionPayloadGasLimitMap holds payloads whose envelope passed gossip validation.
 	GossipExecutionPayloadGasLimitMap map[common.Hash]uint64
+	GossipEnvelopes                   map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 }
 
 func (f *ForkChoiceStorageMock) BeginPayloadImport(slot uint64) func() {
@@ -325,6 +327,7 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
 		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
 		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
+		GossipEnvelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 	}
 }
 
@@ -544,10 +547,6 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 		attesterSlashing,
 	)
 	return nil
-}
-
-func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
-	return f.OnAttesterSlashing(attesterSlashing, false, false)
 }
 
 func (f *ForkChoiceStorageMock) OnBlock(
@@ -893,6 +892,22 @@ func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	f.envelopesMu.Lock()
+	defer f.envelopesMu.Unlock()
+	if f.GossipEnvelopes == nil {
+		f.GossipEnvelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	}
+	f.GossipEnvelopes[signedEnvelope.Message.BeaconBlockRoot] = signedEnvelope
+}
+
+func (f *ForkChoiceStorageMock) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
+	f.envelopesMu.RLock()
+	defer f.envelopesMu.RUnlock()
+	signedEnvelope, ok := f.GossipEnvelopes[blockRoot]
+	return signedEnvelope, ok
+}
+
 func (f *ForkChoiceStorageMock) IsEnvelopeRejected(blockRoot common.Hash) bool {
 	return f.IsEnvelopeRejectedFunc != nil && f.IsEnvelopeRejectedFunc(blockRoot)
 }
@@ -1041,6 +1056,9 @@ func (f *ForkChoiceStorageMock) ProcessAttestingIndicies(
 }
 
 func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
+	if f.IsRootOptimisticFn != nil {
+		return f.IsRootOptimisticFn(root)
+	}
 	return f.IsRootOptimisticVal
 }
 

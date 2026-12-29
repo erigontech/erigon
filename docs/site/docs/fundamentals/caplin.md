@@ -95,6 +95,10 @@ For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sideca
 
 * The deprecated `--caplin.columns-keep-slots` flag sets the number of slots to keep for this run. The default `0` uses the sidecar distance if set, or the chain's serving window otherwise. The window is `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH` (131072 slots, about 18 days on mainnet). On a supernode, a nonzero value also turns off [lazy blob mode](#lazy-blob-mode).
 
+Caplin combines finalized columns into pack files in the background. Late arrivals and slots skipped during a restart can remain in individual files. Both formats are readable. On Windows, background compaction is disabled, but batch writes can still create packs.
+
+**Before downgrading** to Erigon 3.8 or earlier, make sure your backup contains the columns you need as individual files. A recent backup may already contain packs, even on Windows. Older versions without pack support cannot serve columns stored only in packs. To serve them again, restore the individual files or run Erigon 3.9 or later.
+
 ### Lazy Blob Mode
 
 From Fulu on, a supernode (a node that has every data column in custody) can rebuild the blobs of a block from its columns, so it does not need to store the blob sidecars as well. In lazy mode Caplin stores the columns of a block but no blob sidecars, and the blob endpoints build the blobs from the columns when they are requested: `/eth/v1/beacon/blobs` for every block from Fulu on, and `/eth/v1/beacon/blob_sidecars` for Fulu blocks only.

@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"time"
 
@@ -444,10 +445,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	go func(ctx context.Context) {
-		<-ctx.Done()
-		closeDBs()
-	}(ctx)
+	// Join maintenance before closing the databases it uses.
+	defer closeDBs()
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -821,6 +820,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}()
 		log.Info("Beacon API started", "addr", config.BeaconAPIRouter.Address)
 		apiHandler.LogGraffitiIdentification()
+	}
+
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
 	}
 
 	stageCfg := stages.ClStagesCfg(
