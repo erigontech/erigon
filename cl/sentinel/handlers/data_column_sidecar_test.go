@@ -712,7 +712,7 @@ func TestDataColumnSidecarsByRangeBeforeFirstStoredColumn(t *testing.T) {
 				}
 			}
 			require.NoError(t, tx.Commit())
-			das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
+			das.InitEarliestAvailableSlot(t.Context(), state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
 			if !tc.emptyStore {
 				require.Equal(t, first+2, state.GetEarliestAvailableSlot())
 			}
@@ -756,7 +756,7 @@ func TestDataColumnSidecarsByRangeRefusesMissingBodyBeforeFirstColumn(t *testing
 
 	check := func(t *testing.T, earliest uint64) {
 		t.Helper()
-		das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
+		das.InitEarliestAvailableSlot(t.Context(), state, store, cfg, &clparams.CaplinConfig{}, clock.GetCurrentSlot())
 		require.Equal(t, earliest, state.GetEarliestAvailableSlot())
 		require.Empty(t, columnsByRangeReply(t, server, client, cfg, first, 5, []uint64{0}))
 		requireColumnResourceUnavailable(t, columnsByRangeReply(t, server, client, cfg, first, 5, []uint64{1}))
@@ -776,7 +776,7 @@ func TestDataColumnSidecarsByRangeWithEmptyStore(t *testing.T) {
 	state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
 	state.RaiseAdvertisedCgc(80)
 	ctx, server, client, _, db, store := setupDataColumnSidecarHandlerTestWithClock(t, clock, cfg, state)
-	das.InitEarliestAvailableSlot(state, store, cfg, &clparams.CaplinConfig{}, first+4)
+	das.InitEarliestAvailableSlot(t.Context(), state, store, cfg, &clparams.CaplinConfig{}, first+4)
 	require.Equal(t, first+5, state.GetEarliestAvailableSlot())
 
 	tx, err := db.BeginRw(ctx)
