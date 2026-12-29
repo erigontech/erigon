@@ -948,18 +948,10 @@ func (ss *GrpcServer) connectPeer(peer *p2p.Peer, rw p2p.MsgReadWriter, minBlock
 	}
 	pi := NewPeerInfo(peer, rw)
 	pi.SetEthProtocol(ss.ethVersion)
-	if ss.ethVersion >= direct.ETH69 {
-		pi.SetBlockRange(minBlock, latestBlock)
-	}
+	pi.SetBlockRange(minBlock, latestBlock)
 	store.peers[id] = pi
 	store.notify(pi, sentryproto.PeerEvent_Connect)
 	return pi, nil
-}
-
-func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
-	if pi := ss.peers.Load().disconnect(peerID, nil); pi != nil {
-		pi.Remove(reason)
-	}
 }
 
 func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) {
@@ -967,21 +959,17 @@ func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) 
 	peerInfo.Remove(reason)
 }
 
-func (ss *GrpcServer) deletePeerInfo(peerInfo *PeerInfo) {
-	ss.peers.Load().disconnect(peerInfo.ID(), peerInfo)
-}
-
 // An old connection's deferred cleanup must not disconnect its replacement.
-func (store *PeerStore) disconnect(id [64]byte, expected *PeerInfo) *PeerInfo {
+func (ss *GrpcServer) deletePeerInfo(pi *PeerInfo) {
+	id := pi.ID()
+	store := ss.peers.Load()
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	pi := store.peers[id]
-	if pi == nil || (expected != nil && pi != expected) {
-		return nil
+	if store.peers[id] != pi {
+		return
 	}
 	delete(store.peers, id)
 	store.notify(pi, sentryproto.PeerEvent_Disconnect)
-	return pi
 }
 
 func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode uint64, data []byte, ttl time.Duration) {
@@ -1032,7 +1020,7 @@ func (ss *GrpcServer) PenalizePeer(_ context.Context, req *sentryproto.PenalizeP
 	peerID := ConvertH512ToPeerID(req.PeerId)
 	peerInfo := ss.getPeer(peerID)
 	if ss.GetStatus() != nil && peerInfo != nil && !peerInfo.peer.Info().Network.Static && !peerInfo.peer.Info().Network.Trusted {
-		ss.removePeer(peerID, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "penalized peer"))
+		ss.removePeerInfo(peerInfo, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "penalized peer"))
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -1068,7 +1056,7 @@ func (ss *GrpcServer) findBestPeersWithPermit(peerCount int) []*PeerInfo {
 	var pokePeer *PeerInfo // Peer with the earliest dealine, to be "poked" by the request
 	var pokeDeadline time.Time
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		deadlines := peerInfo.ClearDeadlines(now, false /* givePermit */)
@@ -1107,7 +1095,7 @@ func (ss *GrpcServer) findPeerByMinBlock(minBlock uint64) (*PeerInfo, bool) {
 	var maxPermits int
 	now := time.Now()
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		if peerInfo.MinBlock() >= minBlock {
@@ -1385,7 +1373,7 @@ func (ss *GrpcServer) SimplePeerCount() map[uint]int {
 		// visible to all sentries). Snapshot via the locked accessor and
 		// use the local for both filter and increment.
 		pv := peerInfo.EthProtocol()
-		if pv == 0 || pv != ss.ethVersion {
+		if pv != ss.ethVersion {
 			return true
 		}
 		counts[pv]++

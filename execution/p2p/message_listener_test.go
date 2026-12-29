@@ -72,17 +72,22 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 			return &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: id.H512()}
 		}
 		require.NoError(t, first.Send(connect(gone)))
+		require.NoError(t, first.Send(connect(gone)))
 		require.NoError(t, first.Send(connect(shared)))
 		require.NoError(t, other.Send(connect(shared)))
 		require.NoError(t, other.Send(connect(keep)))
 		synctest.Wait()
 		require.Len(t, pt.ListPeers(), 3)
 		pt.BlockNumMissing(keep, 100)
+		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect, PeerId: keep.H512()}))
 		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect, PeerId: shared.H512()}))
 		synctest.Wait()
 		require.ElementsMatch(t, []*PeerId{gone, shared, keep}, pt.ListPeers())
 		require.NoError(t, first.Send(connect(shared)))
 		synctest.Wait()
+		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect, PeerId: gone.H512()}))
+		synctest.Wait()
+		require.ElementsMatch(t, []*PeerId{shared, keep}, pt.ListPeers())
 		first.Close()
 		synctest.Wait()
 		time.Sleep(4 * time.Second)
@@ -120,20 +125,28 @@ func TestPeerTrackerWaitsForStreamShutdown(t *testing.T) {
 	})
 }
 
+func TestPeerTrackerUnavailableReplay(t *testing.T) {
+	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
+		first.Err(status.Error(codes.Unavailable, "reconnect"))
+		synctest.Wait()
+		time.Sleep(time.Second)
+	}, true)
+}
+
 func TestPeerTrackerStreamOverflowReplay(t *testing.T) {
 	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
 		first.Err(status.Error(codes.ResourceExhausted, "peer event queue overflow"))
-	})
+	}, false)
 }
 
 func TestPeerTrackerStreamObserverPanic(t *testing.T) {
 	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
 		// A malformed event reaches the observer without a peer ID.
 		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect}))
-	})
+	}, false)
 }
 
-func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS[*sentryproto.PeerEvent])) {
+func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS[*sentryproto.PeerEvent]), checkDelay bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		test := newMessageListenerTest(t)
@@ -156,9 +169,13 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 		tracker.BlockNumMissing(keep, 100)
 		end(first)
 		synctest.Wait()
+		if checkDelay {
+			require.ElementsMatch(t, []*PeerId{keep, gone}, tracker.ListPeers())
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
 		require.Empty(t, tracker.ListPeers())
 		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))
-		time.Sleep(3 * time.Second)
 		synctest.Wait()
 		require.Equal(t, []*PeerId{keep}, tracker.ListPeers())
 		require.Empty(t, tracker.ListPeersMayHaveBlockNum(100))

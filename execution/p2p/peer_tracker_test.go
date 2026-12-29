@@ -274,7 +274,7 @@ func (ptt *peerTrackerTest) mockPeerEvents(events <-chan *sentryproto.PeerEvent,
 		DoAndReturn(func(observer event.Observer[*sentryproto.PeerEvent], opts ...RegisterOpt) UnregisterFunc {
 			options := applyRegisterOptions(opts)
 			var ctx context.Context
-			if options.replayConnected {
+			if options.onReplay != nil {
 				ctx = options.replayConnectedCtx
 				for _, peerId := range alreadyConnected {
 					observer(&sentryproto.PeerEvent{
@@ -394,29 +394,6 @@ func TestPeerTrackerInterruptedReplay(t *testing.T) {
 	require.Equal(t, []*PeerId{second}, pt.ListPeersMayHaveBlockNum(100))
 }
 
-func TestPeerTrackerProgressAcrossDisjointReplays(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
-	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
-	pt.PeerConnected(old)
-	pt.BlockNumMissing(old, 50)
-	pt.resetPeers(nil)
-	pt.PeerConnected(fresh)
-	pt.resetPeers(nil)
-	require.Len(t, pt.previousProgress, pt.progressLimit)
-	require.Contains(t, pt.previousProgress, *old)
-	pt.PeerConnected(old)
-	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
-	pt.resetPeers(nil)
-	for i := uint64(3); i < 10; i++ {
-		peer := PeerIdFromUint64(i)
-		pt.PeerConnected(peer)
-		pt.BlockNumMissing(peer, 100)
-		pt.resetPeers(nil)
-		require.LessOrEqual(t, len(pt.previousProgress), 1)
-		require.Contains(t, pt.previousProgress, *peer)
-	}
-}
-
 func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
 	pt := newPeerTrackerTest(t).peerTracker
 	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
@@ -444,6 +421,7 @@ func TestPeerTrackerCarriesBALOnlyAcrossDisjointReplays(t *testing.T) {
 	pt.PeerConnected(old)
 	pt.BALNumMissing(old, 100)
 	pt.resetPeers(nil)
+	require.False(t, pt.PeerMayHaveBALNum(old, 100))
 	pt.PeerConnected(fresh)
 	pt.resetPeers(nil)
 	pt.PeerConnected(old)

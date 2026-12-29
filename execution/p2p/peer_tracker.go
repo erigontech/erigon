@@ -30,7 +30,12 @@ import (
 )
 
 func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, opts ...PeerTrackerOption) *PeerTracker {
+	previous, err := simplelru.NewLRU[PeerId, *peerSyncProgress](1024, nil)
+	if err != nil {
+		panic(err)
+	}
 	pt := &PeerTracker{
+		previousProgress:        previous,
 		logger:                  logger,
 		peerEventRegistrar:      peerEventRegistrar,
 		peerSyncProgresses:      map[PeerId]*peerSyncProgress{},
@@ -50,8 +55,7 @@ type PeerTracker struct {
 	peerEventRegistrar      peerEventRegistrar
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
-	previousProgress        map[PeerId]*peerSyncProgress
-	progressLimit           int
+	previousProgress        *simplelru.LRU[PeerId, *peerSyncProgress]
 	peerKnownBlockAnnounces map[PeerId]simplelru.LRUCache[common.Hash, struct{}]
 	peerShuffle             PeerShuffle
 }
@@ -60,7 +64,7 @@ func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
 	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
-		newPeerEventObserver(pt), WithReplayConnected(ctx), withPeerStreamEnd(pt.resetPeers),
+		newPeerEventObserver(pt), WithReplayConnected(ctx, pt.resetPeers),
 	)
 	defer peerEventUnreg()
 
@@ -123,8 +127,8 @@ func (pt *PeerTracker) PeerMayHaveBALNum(peerId *PeerId, blockNum uint64) bool {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
-	peerSyncProgress, ok := pt.peerSyncProgresses[*peerId]
-	return !ok || peerSyncProgress.peerMayHaveBALNum(blockNum)
+	progress := pt.progress(*peerId)
+	return progress == nil || progress.peerMayHaveBALNum(blockNum)
 }
 
 func (pt *PeerTracker) ListPeersMayMissBlockHash(blockHash common.Hash) []*PeerId {
@@ -155,40 +159,26 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
-func (psp *peerSyncProgress) hasMissingRange() bool {
-	return psp.minMissingBlockNum != 0 && !psp.minMissingBlockNumTsExpired() || !psp.maxMissingBALNumTsExpired()
-}
-
-// Keep late reports for peers awaiting replay, with priority for existing
-// missing ranges. Never withdraw peers still present on another sentry.
+// Only withdraw peers absent from every other sentry. Late responses can
+// update their saved ranges without making them eligible for new requests.
 func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	if len(pt.peerSyncProgresses) == len(remaining) {
-		return
-	}
-	pt.progressLimit = max(pt.progressLimit, len(pt.peerSyncProgresses))
-	saved := make(map[PeerId]*peerSyncProgress)
-	// Prefer unexpired missing ranges, breaking ties in favor of the newest stream.
-	for _, missingOnly := range []bool{true, false} {
-		for _, peers := range []map[PeerId]*peerSyncProgress{pt.peerSyncProgresses, pt.previousProgress} {
-			for id, progress := range peers {
-				if len(saved) == pt.progressLimit {
-					break
-				}
-				if remaining[id] == 0 && (!missingOnly || progress.hasMissingRange()) {
-					saved[id] = progress
-				}
-			}
-		}
-	}
-	for id := range pt.peerSyncProgresses {
+	for id, progress := range pt.peerSyncProgresses {
 		if remaining[id] == 0 {
+			pt.previousProgress.Add(id, progress)
 			delete(pt.peerSyncProgresses, id)
 			delete(pt.peerKnownBlockAnnounces, id)
 		}
 	}
-	pt.previousProgress = saved
+}
+
+func (pt *PeerTracker) progress(id PeerId) *peerSyncProgress {
+	if p := pt.peerSyncProgresses[id]; p != nil {
+		return p
+	}
+	p, _ := pt.previousProgress.Get(id)
+	return p
 }
 
 func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
@@ -198,7 +188,7 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	defer pt.mu.Unlock()
 
 	delete(pt.peerSyncProgresses, *peerId)
-	delete(pt.previousProgress, *peerId)
+	pt.previousProgress.Remove(*peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
 
@@ -214,7 +204,8 @@ func (pt *PeerTracker) peerConnected(peerId *PeerId) {
 
 	peerIdVal := *peerId
 	if _, ok := pt.peerSyncProgresses[peerIdVal]; !ok {
-		progress := pt.previousProgress[peerIdVal]
+		progress, _ := pt.previousProgress.Peek(peerIdVal)
+		pt.previousProgress.Remove(peerIdVal)
 		if progress == nil {
 			progress = &peerSyncProgress{peerId: peerId}
 		}
@@ -235,16 +226,9 @@ func (pt *PeerTracker) updatePeerSyncProgress(peerId *PeerId, update func(psp *p
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
-	peerSyncProgress, ok := pt.peerSyncProgresses[*peerId]
-	if !ok {
-		// A response can arrive before the peer is replayed. Update its saved
-		// range without making it eligible for new requests.
-		peerSyncProgress = pt.previousProgress[*peerId]
-		if peerSyncProgress == nil {
-			return
-		}
+	if progress := pt.progress(*peerId); progress != nil {
+		update(progress)
 	}
-	update(peerSyncProgress)
 }
 
 func newPeerEventObserver(pt *PeerTracker) event.Observer[*sentryproto.PeerEvent] {

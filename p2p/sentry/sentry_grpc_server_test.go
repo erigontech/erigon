@@ -1857,7 +1857,9 @@ func TestPeerEventsDisconnectDuringReplay(t *testing.T) {
 			go func() { done <- ss.PeerEvents(nil, stream) }()
 		}
 		synctest.Wait()
-		ss.deletePeerInfo(pi)
+		ss.statusData = &sentryproto.StatusData{NetworkId: 1}
+		_, penaltyErr := ss.PenalizePeer(ctx, &sentryproto.PenalizePeerRequest{PeerId: gointerfaces.ConvertHashToH512(id)})
+		require.NoError(t, penaltyErr)
 		synctest.Wait()
 		fastCount := len(fast.events)
 		// The same ID reconnects on a different ETH version. Neither its
@@ -1870,6 +1872,10 @@ func TestPeerEventsDisconnectDuringReplay(t *testing.T) {
 		replacement, err := other.connectPeer(pi.peer, pi.rw, 1, 100)
 		require.Nil(t, err)
 		defer replacement.Close()
+		require.Equal(t, uint64(1), replacement.MinBlock())
+		require.Equal(t, uint64(100), replacement.Height())
+		_, duplicateErr := other.connectPeer(pi.peer, pi.rw, 2, 200)
+		require.NotNil(t, duplicateErr)
 		ss.deletePeerInfo(pi)
 		require.Same(t, replacement, other.getPeer(id))
 		other.deletePeerInfo(replacement)
@@ -1913,7 +1919,9 @@ func TestPeerEventsOverflowDuringReplay(t *testing.T) {
 		for range libsentry.MessagesQueueSize/2 + 1 {
 			store.notify(pi, sentryproto.PeerEvent_Disconnect)
 		}
+		n := len(store.subscribers)
 		store.mu.Unlock()
+		require.Zero(t, n)
 		synctest.Wait()
 		require.Len(t, done, 1)
 		require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
@@ -2243,7 +2251,7 @@ func TestWritePeer_LateWriteErrorKeepsReconnectedPeer(t *testing.T) {
 		ss.writePeer("", old, eth.BlockHeadersMsg, nil, 0)
 		synctest.Wait()
 
-		ss.removePeer(id, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, nil, "closed"))
+		ss.removePeerInfo(old, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, nil, "closed"))
 		reconnected, _ := newTestPeerInfoWithEth(t)
 		ss.peers.Load().peers[id] = reconnected
 		close(writer.release)
