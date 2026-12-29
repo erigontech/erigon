@@ -543,8 +543,8 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	// Apply global block overrides as the baseline for all bundles.
 	// Use OverrideBlockContext (not Override) so that BlockHash overrides are also merged
 	// into overrideBlockHash and honoured by the getHash closure above.
-	if config.BlockOverrides != nil {
-		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
+	if err := config.BlockOverrides.OverrideBlockContextChecked(&blockCtx, overrideBlockHash); err != nil {
+		return err
 	}
 	// Get a new instance of the EVM
 	evm = vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
@@ -564,7 +564,9 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	for _, bundle := range bundles {
 		stream.WriteArrayStart()
 		// first change block context
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
+		if err := bundle.BlockOverride.OverrideBlockContextChecked(&blockCtx, overrideBlockHash); err != nil {
+			return err
+		}
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
