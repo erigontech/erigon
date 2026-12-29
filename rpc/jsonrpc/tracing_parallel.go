@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -47,7 +48,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 
 	ctx, cancel := context.WithCancel(ctx)
 	replay, err := replayTxnsParallel(ctx, api.db, tx, header.Number.Uint64(), baseTxNum, len(txns), workers, 2*workers, func(ctx context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
-		blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, workerTx, api._blockReader, chainConfig)
+		blockCtx := protocol.NewEVMBlockContext(header, transactions.ReplayBlockHashProvider(ctx, workerTx, api.viewReader(), header), engine, accounts.NilAddress, chainConfig)
 		return func(txnIndex int) error {
 			txNum := baseTxNum + uint64(txnIndex)
 			firstLogIndex, err := rawtemporaldb.FirstLogIndex(workerTx, txNum, txnIndex)
@@ -74,6 +75,9 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
 			// say so, so it is not written.
 			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {
+				return err
+			}
+			if err := ts.StateReadError(); err != nil {
 				return err
 			}
 			return s.Flush()

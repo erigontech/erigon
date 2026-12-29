@@ -838,6 +838,10 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	if err := a.refuseOptimisticBlock(attestationData.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
+
 	// Cached data is shared across committees and keeps CommitteeIndex at zero.
 	// The API returns the requested index before Electra, leaves it zero in Electra
 	// and Fulu, and uses it to signal payload presence from Gloas.
@@ -3016,7 +3020,9 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.Unmarshal(body, block)
+		if err = json.Unmarshal(body, block); err == nil {
+			err = requireSignedBlock(body)
+		}
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -3024,6 +3030,21 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	return block, nil
+}
+
+// requireSignedBlock returns an error when the JSON has no signed_block. The decoder ignores unknown keys,
+// so a block sent without this wrapper would decode to an empty block.
+func requireSignedBlock(body []byte) error {
+	var request struct {
+		SignedBlock *struct{} `json:"signed_block"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.SignedBlock == nil {
+		return errors.New("signed_block is missing or null")
+	}
+	return nil
 }
 
 // publishedBlockBodyLimit uses the larger JSON budget for JSON and SSZ bodies.

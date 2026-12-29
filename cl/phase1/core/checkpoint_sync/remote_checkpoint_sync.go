@@ -144,34 +144,39 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	return nil, err
 }
 
-// FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
-func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	uris := clparams.GetCustomCheckpointSyncEndpoints()
-	for _, uri := range uris {
-		env, err := r.fetchEnvelope(ctx, uri)
+// FetchAnchorEnvelope returns the first envelope that validate accepts from the custom checkpoint
+// sync endpoints, or nil. validate must check that the envelope is for root; this method does not.
+func (r *RemoteCheckpointSync) FetchAnchorEnvelope(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) *cltypes.SignedExecutionPayloadEnvelope {
+	for _, uri := range clparams.GetCustomCheckpointSyncEndpoints() {
+		env, err := r.fetchEnvelope(ctx, uri, root)
+		if err == nil {
+			err = validate(env)
+		}
 		if err != nil {
-			log.Debug("[Checkpoint Sync] Failed to fetch finalized envelope", "uri", uri, "err", err)
+			log.Info("[Checkpoint Sync] Failed to fetch anchor envelope", "uri", uri, "err", err)
 			continue
 		}
-		return env, nil
+		return env
 	}
-	return nil, nil // Non-fatal: anchor envelope is best-effort
+	return nil
 }
 
-func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string, root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	stateURI = normalizeCheckpointURL(stateURI)
 
-	before, _, found := strings.Cut(stateURI, "/eth/")
+	before, after, found := strings.Cut(stateURI, "/eth/")
 	if !found {
 		return nil, fmt.Errorf("cannot derive envelope URL from %s", stateURI)
 	}
-	stateId := stateURI[strings.LastIndex(stateURI, "/")+1:]
-	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + stateId
+	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + root.Hex()
+	if _, query, ok := strings.Cut(after, "?"); ok {
+		envelopeURI += "?" + query
+	}
 
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
-	log.Info("[Checkpoint Sync] Requesting finalized envelope", "uri", envelopeURI)
+	log.Info("[Checkpoint Sync] Requesting anchor envelope", "uri", envelopeURI)
 	req, err := http.NewRequestWithContext(ctxWithTimeout, http.MethodGet, envelopeURI, nil)
 	if err != nil {
 		return nil, err
@@ -184,34 +189,28 @@ func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI strin
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		// 404 means the finalized block was EMPTY (no envelope exists) — this is normal
-		log.Info("[Checkpoint Sync] Finalized envelope not found (block may be EMPTY)")
-		return nil, nil
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("finalized envelope fetch failed, status %d", resp.StatusCode)
+		return nil, fmt.Errorf("anchor envelope fetch failed, status %d", resp.StatusCode)
 	}
 
 	marshaled, err := readEnvelopeHTTPBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("finalized envelope read failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope read failed: %w", err)
 	}
 	version, err := cltypes.ParseExecutionPayloadEnvelopeVersion(resp.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
-		return nil, fmt.Errorf("finalized envelope consensus version: %w", err)
+		return nil, fmt.Errorf("anchor envelope consensus version: %w", err)
 	}
 
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{
 		Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(r.beaconConfig, version),
 	}
 	if err := envelope.DecodeSSZStrict(marshaled, int(version)); err != nil {
-		return nil, fmt.Errorf("finalized envelope decode failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope decode failed: %w", err)
 	}
 	if err := envelope.ValidateForConfig(r.beaconConfig); err != nil {
-		return nil, fmt.Errorf("finalized envelope validation failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope validation failed: %w", err)
 	}
-	log.Info("[Checkpoint Sync] Finalized envelope retrieved", "beaconBlockRoot", envelope.Message.BeaconBlockRoot)
 	return envelope, nil
 }
 
