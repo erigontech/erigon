@@ -34,6 +34,35 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func gasSetSelfDelegate(evm *EVM, scope *CallContext, _ mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
+	if evm.readOnly {
+		return mdgas.MdGasCost{}, ErrWriteProtection
+	}
+	ts := evm.TransactionState()
+	code, err := ts.GetCode(scope.Address())
+	if err != nil {
+		return mdgas.MdGasCost{}, stateFailed(err)
+	}
+	current, delegated := types.ParseDelegationForExecution(code, true)
+	// Let the opcode report a missing delegation. Returning that error here
+	// would cause the interpreter to wrap it with ErrOutOfGas.
+	scope.hasDelegation = delegated
+	delegate := scope.peekAddress(evm)
+	if !delegated || delegate == accounts.ZeroAddress {
+		return mdgas.MdGasCost{}, nil
+	}
+	// A pending indicator is always ECDSA-disabled. With no pending change,
+	// retiring an enabled key costs a write even when the delegate stays the same.
+	previous := ts.PendingDelegation(scope.Address())
+	if previous.IsNil() && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix) {
+		previous = current
+	}
+	if delegate == previous {
+		return mdgas.MdGasCost{}, nil
+	}
+	return mdgas.MdGasCost{Execution: params.AccountWriteCostEIP8038}, nil
+}
+
 func callValueTransferGas(rules *chain.Rules) uint64 {
 	if rules.IsAmsterdam {
 		return params.CallValueTransferGasEIP8038
@@ -466,7 +495,7 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
 	} else {
 		nonce, err := evm.intraBlockState.GetNonce(caller)
 		if err != nil {
-			prepared.err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			prepared.err = stateFailed(err)
 			return gas, nil
 		}
 		prepared.address = accounts.InternAddress(types.CreateAddress(caller.Value(), nonce))
@@ -755,9 +784,7 @@ func statelessGasDelegateCall(evm *EVM, callContext *CallContext, availableGas m
 }
 
 func gasProofStaticCall(evm *EVM, call *CallContext, gas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
-	to := evm.intraBlockState.InternAddress(call.Stack.back(1))
-	p, active := evm.precompile(to)
-	if _, stateful := p.(StatefulPrecompiledContract); !active || stateful {
+	if !evm.IsPurePrecompile(evm.intraBlockState.InternAddress(call.Stack.back(1))) {
 		return mdgas.MdGasCost{}, ErrProofStaticCallTarget
 	}
 	// Eligible precompiles are always warm during proof execution, so pricing
@@ -855,4 +882,13 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 		evm.TransactionState().AddRefund(params.SelfdestructRefundGas)
 	}
 	return gas, nil
+}
+
+// gasHasClaim charges 3 gas per word of a claim-sized slice plus memory
+// expansion. Other lengths cost only the constant 3 gas.
+func gasHasClaim(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	if _, ok := hasClaimLength(callContext.Stack.back(2)); !ok {
+		return mdgas.MdGasCost{}, nil
+	}
+	return gasCallDataCopy(evm, callContext, scopeGas, memorySize)
 }

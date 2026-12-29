@@ -20,11 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -45,20 +47,22 @@ type peer struct {
 }
 
 func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) {
-	syncingStatus, err := beaconhttp.Uint64FromQueryParams(r, "syncing_status")
+	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	syncingCode := http.StatusPartialContent
-	if syncingStatus != nil {
-		if *syncingStatus < 100 || *syncingStatus > 599 {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %d", *syncingStatus)).WriteTo(w)
+	if query.Has("syncing_status") {
+		status := query.Get("syncing_status")
+		code, err := strconv.ParseUint(status, 10, 64)
+		if err != nil || code < 100 || code > 599 {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %q", status)).WriteTo(w)
 			return
 		}
-		syncingCode = int(*syncingStatus)
+		syncingCode = int(code)
 	}
-	if a.headLagsBehind() {
+	if a.headLagsBehind() || a.forkchoiceStore.IsHeadOptimistic() || a.elOffline() {
 		w.WriteHeader(syncingCode)
 		return
 	}
@@ -149,7 +153,7 @@ func (a *ApiHandler) GetEthV1NodePeersInfos(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	return newBeaconResponse(peers), nil
+	return newBeaconResponse(peers).With("meta", map[string]int{"count": len(peers)}), nil
 }
 
 func (a *ApiHandler) GetEthV1NodePeerInfos(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -206,8 +210,13 @@ func (a *ApiHandler) GetEthV1NodeSyncing(w http.ResponseWriter, r *http.Request)
 			"head_slot":     strconv.FormatUint(headSlot, 10),
 			"sync_distance": strconv.FormatUint(syncDistance, 10),
 			"is_syncing":    a.headLagsBehind(),
-			"is_optimistic": false, // needs to change
-			"el_offline":    false,
+			"is_optimistic": a.forkchoiceStore.IsHeadOptimistic(),
+			"el_offline":    a.elOffline(),
 		},
 	), nil
+}
+
+func (a *ApiHandler) elOffline() bool {
+	reporter, ok := a.engine.(execution_client.OfflineReporter)
+	return ok && reporter.IsOffline()
 }

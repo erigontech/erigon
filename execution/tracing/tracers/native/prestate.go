@@ -154,8 +154,10 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnTxEndV2:           t.OnTxEndV2,
 			OnOpcodeV2:          t.OnOpcodeV2,
 			OnOpcodeMask:        tracers.StateAccessOpcodes,
+			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
+			OnStorageAccess:     t.OnStorageAccess,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -176,6 +178,22 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 			return
 		}
 		account.selfdestructed = selfdestructed
+	}
+}
+
+// Each EIP-8141 frame enters directly from the protocol. An earlier frame can
+// change which delegate supplies the code for the next frame.
+func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+	if t.frameTx == nil || depth != 1 || precompile || t.interrupt.Load() {
+		return
+	}
+	op := vm.OpCode(typ)
+	if op != vm.CALL && op != vm.STATICCALL {
+		return
+	}
+	// A frame at a keyed account loads nothing from its delegate.
+	if code, _ := t.env.TransactionState.GetCode(to); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+		t.lookupDelegate(to)
 	}
 }
 
@@ -206,13 +224,7 @@ func (t *prestateTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cos
 	case stackLen >= 5 && (op == vm.DELEGATECALL || op == vm.CALL || op == vm.STATICCALL || op == vm.CALLCODE):
 		addr := accounts.InternAddress(stackData[stackLen-2].Bytes20())
 		t.lookupAccount(addr)
-		// Lookup the delegation target
-		if t.env.ChainConfig.IsPrague(t.env.Time) {
-			code, _ := t.env.TransactionState.GetCode(addr)
-			if target, ok := types.ParseDelegation(code); ok {
-				t.lookupAccount(target)
-			}
-		}
+		t.lookupDelegate(addr)
 
 	case op == vm.CREATE:
 		nonce, _ := t.env.TransactionState.GetNonce(caller)
@@ -238,20 +250,25 @@ func (t *prestateTracer) OnAccountRead(addr accounts.Address) {
 	}
 }
 
+func (t *prestateTracer) OnStorageAccess(addr accounts.Address, slot accounts.StorageKey) {
+	if !t.interrupt.Load() {
+		t.lookupAccount(addr)
+		t.lookupStorage(addr, slot.Value())
+	}
+}
+
 func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
 	t.env = env
 	t.frameTx, _ = tx.Unwrap().(*types.FrameTransaction)
 	t.lookupAccount(from)
 	t.lookupAccount(env.Coinbase)
 	if frameTx := t.frameTx; frameTx != nil {
-		// Capture direct targets before any frame runs; earlier frames may change
-		// the account state or delegation that a later frame will observe.
+		// Capture the original state of all frame targets before execution can change them.
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
-			code, _ := env.TransactionState.GetCode(target)
-			if delegated, ok := types.ParseDelegation(code); ok {
-				t.lookupAccount(delegated)
+			if code, _ := env.TransactionState.GetCode(target); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+				t.lookupDelegate(target)
 			}
 		}
 	} else if tx.IsContractDeploy() {
@@ -260,13 +277,7 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 	} else if tx.GetTo() != nil {
 		to := accounts.InternAddress(*tx.GetTo())
 		t.lookupAccount(to)
-		// Lookup the delegation target
-		if t.env.ChainConfig.IsPrague(t.env.Time) {
-			code, _ := t.env.TransactionState.GetCode(to)
-			if target, ok := types.ParseDelegation(code); ok {
-				t.lookupAccount(target)
-			}
-		}
+		t.lookupDelegate(to)
 	}
 
 	// Add accounts with authorizations to the prestate before they get applied.
@@ -436,6 +447,16 @@ func (t *prestateTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 func (t *prestateTracer) Stop(err error) {
 	t.reason.Store(&err)
 	t.interrupt.Store(true)
+}
+
+func (t *prestateTracer) lookupDelegate(addr accounts.Address) {
+	if !t.env.ChainConfig.IsPrague(t.env.Time) {
+		return
+	}
+	code, _ := t.env.TransactionState.GetCode(addr)
+	if delegate, ok := types.ParseDelegationForExecution(code, t.env.ChainConfig.IsBogota(t.env.Time)); ok {
+		t.lookupAccount(delegate)
+	}
 }
 
 // lookupAccount fetches details of an account and adds it to the prestate

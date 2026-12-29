@@ -20,6 +20,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -100,6 +103,59 @@ func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
 				if tc.cancelWait {
 					require.ErrorIs(t, err, context.Canceled)
 				}
+			})
+		})
+	}
+}
+
+type hostRecorder struct {
+	mu    sync.Mutex
+	hosts []string
+}
+
+func (r *hostRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hosts = append(r.hosts, req.URL.Host)
+	return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+}
+
+func TestDownloadHistoricalBlocksHTTPFallbackUsesOnlyCustomURLs(t *testing.T) {
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	_, _, head := tests.GetPhase0Random()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
+
+	for _, tc := range []struct {
+		name string
+		urls []string
+		want []string
+	}{
+		{name: "no custom URL"},
+		{name: "custom URL", urls: []string{"http://checkpoint.invalid"}, want: []string{"checkpoint.invalid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &hostRecorder{}
+				previous, urls := http.DefaultTransport, clparams.ConfigurableCheckpointsURLs
+				defer func() {
+					http.DefaultTransport, clparams.ConfigurableCheckpointsURLs = previous, urls
+				}()
+				http.DefaultTransport, clparams.ConfigurableCheckpointsURLs = transport, tc.urls
+				// Longer than the downloader's P2P deadline.
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cfg := &Cfg{
+					state:        head,
+					beaconCfg:    beaconCfg,
+					caplinConfig: clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID},
+					ethClock:     clock,
+					rpc:          rpc.NewBeaconRpcP2P(ctx, &forwardSyncTipSentinel{}, beaconCfg, clock),
+				}
+
+				action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+				require.ErrorIs(t, action(ctx, log.New(), cfg, Args{}), context.DeadlineExceeded)
+				slices.Sort(transport.hosts)
+				require.Equal(t, tc.want, slices.Compact(transport.hosts))
 			})
 		})
 	}

@@ -1,10 +1,13 @@
 package bls_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -251,6 +254,90 @@ func TestVerifyAggregateEmptyPublicKeys(t *testing.T) {
 	require.False(t, valid)
 }
 
+func TestVerifyAggregateReportsFirstBadKey(t *testing.T) {
+	bls.SetEnabledCaching(true)
+	t.Cleanup(func() { bls.SetEnabledCaching(false) })
+
+	_, publicKeyBytes, signatures := generateAggregateInputs(t, 1)
+	notDecodable := bytes.Repeat([]byte{0xff}, 48)
+	infinity := append([]byte{0xc0}, make([]byte, 47)...)
+	badKeys := []struct {
+		name string
+		key  []byte
+		want string
+	}{
+		{name: "wrong length", key: publicKeyBytes[0][:47], want: "bls(public): invalid key length. should be 48"},
+		{name: "not decodable", key: notDecodable, want: bls.ErrDeserializePublicKey.Error()},
+		{name: "infinity", key: infinity, want: bls.ErrInfinitePublicKey.Error()},
+	}
+	for first, test := range badKeys {
+		t.Run(test.name, func(t *testing.T) {
+			// Random keys are not in the cache yet, so many goroutines decode them.
+			keys := make([][]byte, 512)
+			for i := range keys {
+				privateKey, err := bls.GenerateKey()
+				require.NoError(t, err)
+				keys[i] = bls.CompressPublicKey(privateKey.PublicKey())
+			}
+			// Next to each other, so that they are decoded at the same time.
+			for i := range badKeys {
+				keys[100+i] = badKeys[(first+i)%len(badKeys)].key
+			}
+			valid, err := bls.VerifyAggregate(signatures[0], aggregateMessage, keys)
+			require.EqualError(t, err, test.want)
+			require.False(t, valid)
+		})
+	}
+}
+
+func TestVerifyAggregateConcurrentUncachedKeys(t *testing.T) {
+	const keyCount, window, calls = 256, 128, 16
+	bls.SetEnabledCaching(true)
+	t.Cleanup(func() { bls.SetEnabledCaching(false) })
+
+	// Random keys, so that no earlier test or run has cached them.
+	publicKeyBytes := make([][]byte, keyCount)
+	signatures := make([][]byte, keyCount)
+	for i := range keyCount {
+		privateKey, err := bls.GenerateKey()
+		require.NoError(t, err)
+		publicKeyBytes[i] = bls.CompressPublicKey(privateKey.PublicKey())
+		signatures[i] = privateKey.Sign(aggregateMessage).Bytes()
+	}
+	var aggregates [calls][]byte
+	for i := range calls {
+		start := i * (keyCount - window) / (calls - 1)
+		aggregated, err := bls.AggregateSignatures(signatures[start : start+window])
+		require.NoError(t, err)
+		aggregates[i] = aggregated
+	}
+
+	// Cache some keys of every window, so that the calls mix cached and uncached keys.
+	for i := 0; i < keyCount; i += 8 {
+		_, err := bls.NewPublicKeyFromBytes(publicKeyBytes[i])
+		require.NoError(t, err)
+	}
+
+	var valid [calls]bool
+	var errs [calls]error
+	var workers sync.WaitGroup
+	for i := range calls {
+		workers.Go(func() {
+			start := i * (keyCount - window) / (calls - 1)
+			message := aggregateMessage
+			if i%2 == 1 {
+				message = []byte("wrong aggregate verification message")
+			}
+			valid[i], errs[i] = bls.VerifyAggregate(aggregates[i], message, publicKeyBytes[start:start+window])
+		})
+	}
+	workers.Wait()
+	for i := range calls {
+		require.NoError(t, errs[i])
+		require.Equal(t, i%2 == 0, valid[i], "call %d", i)
+	}
+}
+
 func TestSigningAndVerifying(t *testing.T) {
 	// Create privatekey
 	privateKey, err := bls.NewPrivateKeyFromBytes(convertHexToPrivateKey("328388aff0d4a5b7dc9205abd374e7e98f3cd9f3418edb4eafda5fb16473d216"))
@@ -451,7 +538,7 @@ func TestVerifyMultipleSignaturesDecompressedReturnsTheVerifiedSignatures(t *tes
 	for name, messages := range map[string][][]byte{"grouped": {[]byte("a"), []byte("b")}, "distinct": distinct} {
 		t.Run(name, func(t *testing.T) {
 			sigs, msgs, pks := sharedMessageBatch(t, 8, messages...)
-			valid, decompressed, err := bls.VerifyMultipleSignaturesDecompressed(sigs, msgs, pks)
+			valid, decompressed, err := bls.VerifyMultipleSignaturesDecompressed(sigs, msgs, pks, nil)
 			require.NoError(t, err)
 			require.True(t, valid)
 			require.Len(t, decompressed, len(sigs))
@@ -460,10 +547,118 @@ func TestVerifyMultipleSignaturesDecompressedReturnsTheVerifiedSignatures(t *tes
 			}
 
 			sigs[0], sigs[1] = sigs[1], sigs[0]
-			valid, decompressed, err = bls.VerifyMultipleSignaturesDecompressed(sigs, msgs, pks)
+			valid, decompressed, err = bls.VerifyMultipleSignaturesDecompressed(sigs, msgs, pks, nil)
 			require.NoError(t, err)
 			require.False(t, valid)
 			require.Nil(t, decompressed)
 		})
 	}
+}
+
+func TestAggregateSignaturesRejectsInfiniteAggregate(t *testing.T) {
+	privateKey, err := bls.GenerateKey()
+	require.NoError(t, err)
+	signature := privateKey.Sign([]byte("cancelling signatures"))
+
+	_, err = bls.AggregateSignatures([][]byte{signature.Bytes(), negativeSignature(t, signature.Bytes())})
+	require.ErrorIs(t, err, bls.ErrInfiniteAggregate)
+}
+
+func TestAggregateValidatedPublicKeysMatchesAggregatePublickKeys(t *testing.T) {
+	publicKeys, publicKeyBytes, _ := generateAggregateInputs(t, 1025)
+	cases := map[string]struct {
+		keys  []bls.PublicKey
+		bytes [][]byte
+	}{
+		"1":        {publicKeys[:1], publicKeyBytes[:1]},
+		"2":        {publicKeys[:2], publicKeyBytes[:2]},
+		"128":      {publicKeys[:128], publicKeyBytes[:128]},
+		"513":      {publicKeys[:513], publicKeyBytes[:513]},
+		"1025":     {publicKeys[:1025], publicKeyBytes[:1025]},
+		"repeated": {[]bls.PublicKey{publicKeys[0], publicKeys[0], publicKeys[1]}, [][]byte{publicKeyBytes[0], publicKeyBytes[0], publicKeyBytes[1]}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			want, err := bls.AggregatePublickKeys(c.bytes)
+			require.NoError(t, err)
+			got, err := bls.AggregateValidatedPublicKeys(c.keys)
+			require.NoError(t, err)
+			require.Equal(t, want, bls.CompressPublicKey(got))
+		})
+	}
+}
+
+func TestAggregateValidatedPublicKeysRejectsInvalidInput(t *testing.T) {
+	publicKeys, _, _ := generateAggregateInputs(t, 1)
+	negative := bls.PublicKey(new(blst.P1).Sub((*blst.P1Affine)(publicKeys[0])).ToAffine())
+
+	_, err := bls.AggregateValidatedPublicKeys(nil)
+	require.Error(t, err)
+	_, err = bls.AggregateValidatedPublicKeys([]bls.PublicKey{publicKeys[0], nil})
+	require.Error(t, err)
+	_, err = bls.AggregateValidatedPublicKeys([]bls.PublicKey{publicKeys[0], negative})
+	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
+}
+
+func TestVerifyMultipleSignaturesDecompressedUsesValidatedKeys(t *testing.T) {
+	const signers = 8
+	privateKeys := make([]*bls.PrivateKey, signers)
+	affines := make([]*blst.P1Affine, signers)
+	for i := range privateKeys {
+		var ikm [32]byte
+		binary.LittleEndian.PutUint64(ikm[:], uint64(1000+i))
+		key, err := bls.NewPrivateKeyFromIKM(ikm[:])
+		require.NoError(t, err)
+		privateKeys[i] = key
+		affines[i] = (*blst.P1Affine)(key.PublicKey())
+	}
+	agg := new(blst.P1Aggregate)
+	require.True(t, agg.Aggregate(affines, false))
+	aggregateKey := bls.PublicKey(agg.ToAffine())
+	aggregateMsg := []byte("aggregate entry message")
+	signaturesOf := func(n int) []byte {
+		sigs := make([][]byte, n)
+		for i := range sigs {
+			sigs[i] = privateKeys[i].Sign(aggregateMsg).Bytes()
+		}
+		aggregated, err := bls.AggregateSignatures(sigs)
+		require.NoError(t, err)
+		return aggregated
+	}
+
+	for name, singleMessages := range map[string][][]byte{
+		"grouped":  {aggregateMsg, aggregateMsg, aggregateMsg, aggregateMsg},
+		"distinct": {[]byte("a"), []byte("b"), []byte("c"), []byte("d")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sigs, msgs, pks [][]byte
+			var validated []bls.PublicKey
+			for i, msg := range singleMessages {
+				sigs = append(sigs, privateKeys[i].Sign(msg).Bytes())
+				msgs = append(msgs, msg)
+				pks = append(pks, bls.CompressPublicKey(privateKeys[i].PublicKey()))
+				validated = append(validated, nil)
+			}
+			msgs = append(msgs, aggregateMsg)
+			pks = append(pks, []byte{1})
+			validated = append(validated, aggregateKey)
+
+			valid, _, err := bls.VerifyMultipleSignaturesDecompressed(append(slices.Clone(sigs), signaturesOf(signers)), msgs, pks, validated)
+			require.NoError(t, err)
+			require.True(t, valid)
+
+			valid, _, err = bls.VerifyMultipleSignaturesDecompressed(append(slices.Clone(sigs), signaturesOf(signers-1)), msgs, pks, validated)
+			require.NoError(t, err)
+			require.False(t, valid)
+
+			for i := range pks {
+				pks[i] = bls.CompressPublicKey(privateKeys[0].PublicKey())
+			}
+			_, _, err = bls.VerifyMultipleSignaturesDecompressed(append(slices.Clone(sigs), signaturesOf(signers)), msgs, pks, validated[1:])
+			require.Error(t, err)
+		})
+	}
+
+	_, _, err := bls.VerifyMultipleSignaturesDecompressed(nil, nil, nil, []bls.PublicKey{aggregateKey})
+	require.Error(t, err)
 }

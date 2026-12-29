@@ -67,7 +67,7 @@ const (
 const (
 	dbNodeExpiration = 24 * time.Hour // Time after which an unseen node should be dropped.
 	dbCleanupCycle   = time.Hour      // Time period for running the expiration task.
-	dbVersion        = 10
+	dbVersion        = 11             // 11: flush records whose values are not canonical RLP, which the decoder rejects
 
 	dbSyncBytesThreshold = 5 * datasize.MB // see BenchmarkNodeDBGeometry
 	dbSyncPeriod         = 2 * time.Second // see BenchmarkNodeDBGeometry

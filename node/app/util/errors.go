@@ -25,10 +25,7 @@ import (
 	"strings"
 )
 
-var (
-	ErrUnexpectedType = errors.New("unexpected type")
-	ErrToDo           = errors.New("TODO") //nolint
-)
+var ErrUnexpectedType = errors.New("unexpected type")
 
 type DescriptiveErrorSetter func(descriptive bool)
 

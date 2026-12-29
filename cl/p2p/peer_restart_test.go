@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"slices"
 	"sync"
@@ -110,9 +111,11 @@ func TestPubsubKeepsSubscriptionsOfPeerThatReconnectsBeforeOldConnectionCloses(t
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	manager, digests := newTestManager(t, "mainnet")
+	manager := newTestManager(t, "mainnet")
 	beaconConfig := manager.cfg.BeaconConfig
-	topic := "/eth2/" + digests[0] + "/" + gossip.TopicNameBeaconBlock + "/" + gossip.SSZSnappyCodec
+	digest, err := manager.ethClock.ComputeForkDigest(0)
+	require.NoError(t, err)
+	topic := "/eth2/" + hex.EncodeToString(digest[:]) + "/" + gossip.TopicNameBeaconBlock + "/" + gossip.SSZSnappyCodec
 
 	caplinKey, _, err := crypto.GenerateSecp256k1Key(rand.Reader)
 	require.NoError(t, err)
@@ -190,11 +193,13 @@ func TestPubsubGossipsToPeerThatRestartsWithinItsPruneBackoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
-	manager, digests := newTestManager(t, "mainnet")
+	manager := newTestManager(t, "mainnet")
 	networkConfig, beaconConfig := manager.cfg.NetworkConfig, manager.cfg.BeaconConfig
+	digest, err := manager.ethClock.ComputeForkDigest(0)
+	require.NoError(t, err)
 	topics := make([]string, networkConfig.AttestationSubnetCount)
 	for i := range topics {
-		topics[i] = "/eth2/" + digests[0] + "/" + gossip.TopicNameBeaconAttestation(uint64(i)) + "/" + gossip.SSZSnappyCodec
+		topics[i] = "/eth2/" + hex.EncodeToString(digest[:]) + "/" + gossip.TopicNameBeaconAttestation(uint64(i)) + "/" + gossip.SSZSnappyCodec
 	}
 
 	caplinKey, _, err := crypto.GenerateSecp256k1Key(rand.Reader)

@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -381,6 +382,15 @@ func StateStep(chainReader rules.ChainReader, engine rules.Engine, sd *execctx.S
 	return nil
 }
 
+func snapshotsCaplinRetention(cfg *ethconfig.Config) clparams.CaplinRetention {
+	if !cfg.InternalCL {
+		return clparams.CaplinRetention{}
+	}
+	retention := cfg.CaplinConfig.Retention
+	retention.Sidecars.Slot = cfg.CaplinConfig.SnapshotBlobsFromSlot()
+	return retention
+}
+
 func NewDefaultStages(ctx context.Context,
 	db kv.TemporalRwDB,
 	cfg *ethconfig.Config,
@@ -400,7 +410,7 @@ func NewDefaultStages(ctx context.Context,
 	}
 	dirs := cfg.Dirs
 	blockWriter := blockio.NewBlockWriter()
-	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.SnapshotBlobsFromSlot(), cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
+	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, snapshotsCaplinRetention(cfg), cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
 	snapCfg.SetLifecycleDrivenByStorage(cfg.Snapshot.LifecycleDrivenByStorage)
 	snapCfg.SetInitialStateReady(cfg.Snapshot.InitialStateReady)
 	snapCfg.SetRetirementPublishers(cfg.Snapshot.PublishRetirementStart, cfg.Snapshot.PublishRetirementDone)
@@ -441,7 +451,7 @@ func NewPipelineStages(ctx context.Context,
 	}
 	_ = depositContract
 
-	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.SnapshotBlobsFromSlot(), cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
+	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, snapshotsCaplinRetention(cfg), cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
 	snapCfg.SetLifecycleDrivenByStorage(cfg.Snapshot.LifecycleDrivenByStorage)
 	snapCfg.SetInitialStateReady(cfg.Snapshot.InitialStateReady)
 	snapCfg.SetRetirementPublishers(cfg.Snapshot.PublishRetirementStart, cfg.Snapshot.PublishRetirementDone)

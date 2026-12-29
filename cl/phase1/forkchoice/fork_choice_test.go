@@ -614,10 +614,10 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(0x511ad), rewards.Attestations)
 	// test randao mix
-	mixes := solid.NewHashVector(int(clparams.MainnetBeaconConfig.EpochsPerHistoricalVector))
-	require.True(t, store.RandaoMixes(intermediaryBlockRoot, mixes))
-	for i := 0; i < mixes.Length(); i++ {
-		require.Equal(t, mixes.Get(i), intermediaryState.RandaoMixes().Get(i), "mixes mismatch at index %d, have: %x, expected: %x", i, mixes.Get(i), intermediaryState.RandaoMixes().Get(i))
+	for i := 0; i <= int(intermediaryState.Slot()/cfg.SlotsPerEpoch); i++ {
+		mix, ok := store.RandaoMix(intermediaryBlockRoot, uint64(i))
+		require.True(t, ok)
+		require.Equal(t, intermediaryState.RandaoMixes().Get(i), mix, "mixes mismatch at index %d, have: %x, expected: %x", i, mix, intermediaryState.RandaoMixes().Get(i))
 	}
 	currentIntermediarySyncCommittee, nextIntermediarySyncCommittee, ok := store.GetSyncCommittees(cfg.SyncCommitteePeriod(store.HighestSeen()))
 	require.True(t, ok)
@@ -699,13 +699,12 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 		store.OnHeadPayloadValidated(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
 	})
-	// A head imported without NewPayload is not optimistic, but the EL has not validated it either.
 	t.Run("head imported without NewPayload", func(t *testing.T) {
 		store, _ := newStore(t)
 		for i, block := range blocks[:len(roots)] {
 			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false), i)
 		}
-		require.False(t, store.IsRootOptimistic(roots[2]))
+		require.True(t, store.IsRootOptimistic(roots[2]))
 		require.NotEqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[2]))
 	})
 	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.

@@ -253,7 +253,7 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 		txNum := item.endTxNum - 1 // !important: .kv files have semantic [from, t)
 		if domainRoTx.d.Accessors.Has(statecfg.AccessorBTree) {
 			// Use BTree cursor for domains with BTree accessor
-			btCursor, err := domainRoTx.statelessBtree(i).Seek(domainRoTx.reusableReader(i), hi.from)
+			btCursor, err := item.src.bindex.Seek(domainRoTx.reusableReader(i), hi.from)
 			if err != nil {
 				return err
 			}

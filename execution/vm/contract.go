@@ -20,10 +20,13 @@
 package vm
 
 import (
+	"encoding/binary"
+	"math/bits"
+
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
-	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -47,6 +50,9 @@ type Contract struct {
 
 	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
 	jumpsWithoutAnalysis uint8
+	analysisFrameLocal   bool // the bitmap has no verified code hash
+	analysisLookedUp     bool // this frame took the bitmap from the shared cache or put it there
+	isInitCode           bool
 }
 
 // around 64MB cache in the worst case.
@@ -103,27 +109,53 @@ func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 	return c.analysis != nil && dest.IsUint64() && dest.Uint64() < uint64(len(c.Code)) && c.analysis.isJumpdest(dest.Uint64())
 }
 
-// jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
-func (c *Contract) jumpdestAnalysis() bitvec {
-	var codeHash common.Hash
-	isCodeHashZero := c.CodeHash.IsZero()
-	if !isCodeHashZero {
-		codeHash = c.CodeHash.Value()
+// leadingJumpdests returns how many JUMPDEST bytes start code, at most limit. Bytes that
+// follow a JUMPDEST are opcodes, so the count needs no analysis. The scan reads no byte
+// past the limit, so a frame that has gas for a few JUMPDESTs does not scan the whole code.
+func leadingJumpdests(code []byte, limit uint64) uint64 {
+	const jumpdests = 0x5b5b5b5b5b5b5b5b
+	code = code[:min(limit, uint64(len(code)))]
+	if len(code) == 0 || code[0] != byte(JUMPDEST) {
+		return 0
 	}
-
-	if !isCodeHashZero {
-		if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
-			return analysis
+	n := 0
+	for ; n+8 <= len(code); n += 8 {
+		if x := binary.LittleEndian.Uint64(code[n:]) ^ jumpdests; x != 0 {
+			return uint64(n + bits.TrailingZeros64(x)/8)
 		}
 	}
+	for n < len(code) && code[n] == byte(JUMPDEST) {
+		n++
+	}
+	return uint64(n)
+}
 
-	analysis := codeBitmap(c.Code)
-
-	if !isCodeHashZero {
-		// content-addressed by codeHash and never unwound, so txNum is irrelevant
-		jumpDestCache.Put(codeHash[:], analysis, 0)
+// jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
+func (c *Contract) jumpdestAnalysis() bitvec {
+	if c.CodeHash.IsZero() {
+		c.analysisFrameLocal = true
+		return codeBitmap(c.Code)
+	}
+	codeHash := c.CodeHash.Value()
+	analysis, seen := jumpDestCache.Get(codeHash[:])
+	if len(analysis) > 0 {
+		c.analysisLookedUp = true
+		return analysis
 	}
 
+	analysis = codeBitmap(c.Code)
+	// A speculative state read can pair bytecode with a hash from a different version,
+	// so a bitmap is shared only after its code hashes to the key. That Keccak costs more
+	// than the analysis, so a hash seen for the first time only leaves an empty marker.
+	// CREATE2 hashes the initcode itself.
+	c.analysisFrameLocal = !c.isInitCode && (!seen || crypto.Keccak256Hash(c.Code) != codeHash)
+	switch {
+	case !c.analysisFrameLocal:
+		c.analysisLookedUp = true
+		jumpDestCache.Put(codeHash[:], analysis, 0)
+	case !seen:
+		jumpDestCache.PutIfAbsent(codeHash[:], bitvec{}, 0)
+	}
 	return analysis
 }
 

@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -43,7 +44,7 @@ var TxPoolAPIVersion = &typesproto.VersionReply{Major: 1, Minor: 0, Patch: 0}
 
 type txPool interface {
 	PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64) (bool, error)
-	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
+	GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error)
 	AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error)
 	deprecatedForEach(f func(rlp []byte, sender common.Address, t SubPoolType), tx kv.Tx)
 	CountContent() (int, int, int)
@@ -111,12 +112,13 @@ type GrpcServer struct {
 	db              kv.RoDB
 	newSlotsStreams *NewSlotsStreams
 
-	chainID uint256.Int
-	logger  log.Logger
+	chainID     uint256.Int
+	logger      log.Logger
+	senderCache *types.SenderCache
 }
 
-func NewGrpcServer(ctx context.Context, txPool txPool, db kv.RoDB, newSlotsStreams *NewSlotsStreams, chainID uint256.Int, logger log.Logger) *GrpcServer {
-	return &GrpcServer{ctx: ctx, txPool: txPool, db: db, newSlotsStreams: newSlotsStreams, chainID: chainID, logger: logger}
+func NewGrpcServer(ctx context.Context, txPool txPool, db kv.RoDB, newSlotsStreams *NewSlotsStreams, chainID uint256.Int, logger log.Logger, opts ...Option) *GrpcServer {
+	return &GrpcServer{ctx: ctx, txPool: txPool, db: db, newSlotsStreams: newSlotsStreams, chainID: chainID, logger: logger, senderCache: applyOpts(opts...).senderCache}
 }
 
 func (s *GrpcServer) Version(context.Context, *emptypb.Empty) (*typesproto.VersionReply, error) {
@@ -180,6 +182,7 @@ func (s *GrpcServer) FindUnknown(ctx context.Context, in *txpoolproto.TxHashes) 
 func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpoolproto.AddReply, error) {
 	var slots TxnSlots
 	parseCtx := NewTxnParseContext(s.chainID).ChainIDRequired().WithPoolRules()
+	parseCtx.senderCache = s.senderCache
 	parseCtx.ValidateRLP(ValidateSerializedTxn)
 	parseCtx.RejectPrefix(s.txPool.RejectFramePrefix)
 
@@ -283,7 +286,7 @@ func mapDiscardReasonToProto(reason txpoolcfg.DiscardReason) txpoolproto.ImportR
 		txpoolcfg.TypeNotActivated, txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.BlobNonceGap,
 		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.BlobReplacementTypeMismatch, txpoolcfg.NoAuthorizations, txpoolcfg.InvalidAuthorizationNonce,
 		txpoolcfg.TipAboveFeeCap, txpoolcfg.DelegatedNonceGap, txpoolcfg.DelegatedTxnLimit, txpoolcfg.InvalidFrame,
-		txpoolcfg.FrameProxyLimit, txpoolcfg.FrameSignerLimit:
+		txpoolcfg.FrameSignerLimit:
 		// INVALID includes rejections under current fork rules or pool policy;
 		// it does not imply that the transaction can never be accepted.
 		return txpoolproto.ImportResult_INVALID
@@ -307,7 +310,7 @@ func (s *GrpcServer) Transactions(ctx context.Context, in *txpoolproto.Transacti
 	reply := &txpoolproto.TransactionsReply{RlpTxs: make([][]byte, len(in.Hashes))}
 	for i := range in.Hashes {
 		h := gointerfaces.ConvertH256ToHash(in.Hashes[i])
-		txnRlp, err := s.txPool.GetRlp(tx, h[:])
+		txnRlp, err := s.txPool.GetRlpByTxnHash(tx, h)
 		if err != nil {
 			return nil, err
 		}

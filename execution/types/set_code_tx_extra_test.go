@@ -62,16 +62,16 @@ func TestParseAndAddressToDelegation(t *testing.T) {
 	code := AddressToDelegation(addr)
 	require.Len(t, code, DelegateDesignationCodeSize)
 
-	got, ok := ParseDelegation(code)
+	got, ok := ParseECDSAEnabledDelegation(code)
 	require.True(t, ok)
 	require.Equal(t, addr.Value(), got.Value())
 
 	// Wrong length.
-	_, ok = ParseDelegation(make([]byte, DelegateDesignationCodeSize-1))
+	_, ok = ParseECDSAEnabledDelegation(make([]byte, DelegateDesignationCodeSize-1))
 	require.False(t, ok)
 
 	// Right length, wrong prefix.
-	_, ok = ParseDelegation(make([]byte, DelegateDesignationCodeSize))
+	_, ok = ParseECDSAEnabledDelegation(make([]byte, DelegateDesignationCodeSize))
 	require.False(t, ok)
 }
 

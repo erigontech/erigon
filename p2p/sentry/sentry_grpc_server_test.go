@@ -15,7 +15,10 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
 	grpcmetadata "google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -650,8 +653,12 @@ func TestSentryServerImpl_SetStatusInitPanic(t *testing.T) {
 // newTestPeerInfoWithEth returns a peer with a completed ETH handshake.
 func newTestPeerInfoWithEth(t *testing.T) (*PeerInfo, [64]byte) {
 	t.Helper()
-	var pubkey [64]byte
-	pubkey[0] = 0x01
+	return testPeerWithInfo(t, 1, nil)
+}
+
+func testPeerWithInfo(t *testing.T, key byte, info func([64]byte) any) (*PeerInfo, [64]byte) {
+	t.Helper()
+	pubkey := [64]byte{key}
 	id := enode.ID{}
 	copy(id[:], pubkey[:])
 
@@ -659,7 +666,7 @@ func newTestPeerInfoWithEth(t *testing.T) (*PeerInfo, [64]byte) {
 		{Name: eth.ProtocolName, Version: direct.ETH68},
 	}
 	protocols := []p2p.Protocol{
-		{Name: eth.ProtocolName, Version: direct.ETH68, Length: eth.ProtocolLengths[direct.ETH68]},
+		{Name: eth.ProtocolName, Version: direct.ETH68, Length: eth.ProtocolLengths[direct.ETH68], PeerInfo: info},
 	}
 	peer := p2p.NewPeerWithProtocols(id, pubkey, "test-peer", caps, protocols, false)
 
@@ -896,6 +903,316 @@ func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
 	require.ErrorIs(t, peerErr.Err, io.EOF)
 	require.GreaterOrEqual(t, forwarded, blockAnnouncementsBurst)
 	require.Less(t, forwarded, 40)
+}
+
+func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const burst = pooledTxRequestsBurst
+		for _, tc := range []struct {
+			requests       int
+			hasSubscribers bool
+			wantForwarded  int
+		}{
+			{requests: burst + 1, hasSubscribers: true, wantForwarded: burst},
+			// The second peer gets a fresh burst before the clock advances.
+			{requests: burst, hasSubscribers: true, wantForwarded: burst},
+			{requests: burst + 1, hasSubscribers: false, wantForwarded: 0},
+		} {
+			peer, id := newTestPeerInfoWithEth(t)
+			rw := NewMockMsgReadWriter()
+			for range tc.requests {
+				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: eth.GetPooledTransactionsMsg}))
+			}
+			rw.WriteToReadBuffer(rw.ReadAllWritten())
+			forwarded := 0
+			start := time.Now()
+			peerErr := runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()},
+				rw, peer, func(msgID sentryproto.MessageId, _ [64]byte, _ []byte) {
+					require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, msgID)
+					forwarded++
+				}, func(sentryproto.MessageId) bool { return tc.hasSubscribers }, log.Root())
+			require.ErrorIs(t, peerErr.Err, io.EOF)
+			require.Equal(t, tc.wantForwarded, forwarded)
+			require.Equal(t, start, time.Now())
+		}
+	})
+}
+
+func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer, id := newTestPeerInfoWithEth(t)
+		rw := peer.rw.(*RLPReadWriter)
+		const (
+			burst    = pooledTxRequestsBurst
+			requests = 4 * 12 // Each 100 KiB pool announcement can trigger 12 requests of up to 256 hashes.
+			interval = 100 * time.Millisecond
+		)
+		rw.readCh = make(chan p2p.Msg, requests+1)
+		for i := range requests {
+			rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{byte(i)}}
+		}
+		rw.readCh <- p2p.Msg{Code: eth.BlockHeadersMsg}
+
+		forwarded := make(chan byte, requests+1)
+		var headers bool
+		go func() {
+			_ = runPeer(t.Context(), id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()}, rw, peer,
+				func(msgID sentryproto.MessageId, _ [64]byte, data []byte) {
+					switch msgID {
+					case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
+						forwarded <- data[0]
+					case sentryproto.MessageId_BLOCK_HEADERS_66:
+						headers = true
+					}
+				}, func(sentryproto.MessageId) bool { return true }, log.Root())
+		}()
+
+		synctest.Wait()
+		require.True(t, headers, "block headers arrive while excess transaction requests wait for credit")
+		require.Len(t, forwarded, burst)
+		time.Sleep(interval)
+		synctest.Wait()
+		require.Len(t, forwarded, burst+1)
+		time.Sleep((requests - burst - 1) * interval)
+		synctest.Wait()
+		require.Len(t, forwarded, requests)
+		for i := range requests {
+			require.Equal(t, byte(i), <-forwarded)
+		}
+
+		rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg, Data: []byte{requests}}
+		synctest.Wait()
+		peer.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
+		time.Sleep(interval)
+		synctest.Wait()
+		require.Empty(t, forwarded, "removing the peer cancels a deferred request")
+	})
+}
+
+func TestRunPeer_ServerShutdownCancelsQueuedPooledRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		peer, id := newTestPeerInfoWithEth(t)
+		rw := peer.rw.(*RLPReadWriter)
+		var forwarded int
+		go func() {
+			_ = runPeer(ctx, id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()}, rw, peer,
+				func(sentryproto.MessageId, [64]byte, []byte) { forwarded++ },
+				func(sentryproto.MessageId) bool { return true }, log.Root())
+		}()
+
+		for range pooledTxRequestsBurst + 1 {
+			rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg}
+		}
+		synctest.Wait()
+		require.Equal(t, pooledTxRequestsBurst, forwarded)
+
+		// Keep ReadMsg blocked so only server shutdown can cancel the queued request.
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, pooledTxRequestsBurst, forwarded, "the worker must drop the queued request on shutdown")
+	})
+}
+
+func TestPooledTxRequestsBurstAfterIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var forwarded int
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send: func([]byte) {
+				time.Sleep(time.Millisecond)
+				forwarded++
+			},
+		}
+		// The first burst starts the worker. After idle, the peer has full credit again.
+		for _, requests := range []int{pooledTxRequestsBurst + 1, pooledTxRequestsBurst} {
+			for range requests {
+				q.forward(t.Context(), []byte{1})
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			require.Equal(t, requests, forwarded)
+			forwarded = 0
+		}
+	})
+}
+
+func TestPooledTxRequestsPreserveOrderWhileSending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var forwarded [][]byte
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(1, 1),
+			send: func(data []byte) {
+				if len(data) == 0 {
+					<-release
+				}
+				forwarded = append(forwarded, data)
+			},
+		}
+		q.forward(t.Context(), []byte{1})
+		q.forward(t.Context(), nil)
+		// Let the limiter refill while the worker is still sending the empty request.
+		time.Sleep(2 * time.Second)
+		q.forward(t.Context(), []byte{3})
+		close(release)
+		synctest.Wait()
+		require.Equal(t, [][]byte{{1}, nil, {3}}, forwarded)
+		require.Zero(t, q.outstanding.Load())
+	})
+}
+
+func TestPooledTxRequestsKeepUpWithAnnouncements(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var forwarded int
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send:    func([]byte) { forwarded++ },
+		}
+		const (
+			interval = 100 * time.Millisecond
+			requests = int(time.Minute / interval)
+		)
+		for range requests {
+			q.forward(t.Context(), nil)
+			time.Sleep(interval)
+		}
+		synctest.Wait()
+		require.Equal(t, requests, forwarded)
+	})
+}
+
+func TestPooledTxRequestsLimitEncodedSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxRequestID = ^uint64(0)
+		atLimit, err := rlp.EncodeToBytes([]any{maxRequestID, make([]common.Hash, 4096)})
+		require.NoError(t, err)
+		overLimit := make([]byte, len(atLimit)+1)
+		var forwarded []int
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(1, 1),
+			send:    func(data []byte) { forwarded = append(forwarded, len(data)) },
+		}
+
+		q.forward(t.Context(), overLimit)
+		q.forward(t.Context(), atLimit)
+		synctest.Wait()
+		require.Equal(t, []int{len(atLimit)}, forwarded, "an oversized request must leave credit for a full announcement")
+
+		q.forward(t.Context(), atLimit)
+		q.forward(t.Context(), overLimit)
+		require.Equal(t, int32(1), q.outstanding.Load(), "an oversized request must not enter the queue")
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Equal(t, []int{len(atLimit), len(atLimit)}, forwarded, "queued requests obey the same size limit")
+	})
+}
+
+func TestPooledTxRequestsForwardBeforePeerTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var forwarded []byte
+		var lastForwarded time.Duration
+		q := pooledTxRequests{
+			limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+			send: func(data []byte) {
+				forwarded = append(forwarded, data[0])
+				lastForwarded = time.Since(start)
+			},
+		}
+		data := []byte{1}
+		for range pooledTxRequestsBurst + 1 {
+			q.forward(t.Context(), data)
+		}
+		synctest.Wait() // The worker holds one request while waiting for credit.
+		for range pooledTxRequestsQueueSize {
+			q.forward(t.Context(), data)
+		}
+		// Reusing the read buffer for the excess request must leave queued data intact.
+		data[0] = 2
+		q.forward(t.Context(), data)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		const accepted = pooledTxRequestsBurst + 1 + pooledTxRequestsQueueSize
+		require.Equal(t, bytes.Repeat([]byte{1}, accepted), forwarded)
+		require.Less(t, lastForwarded, 5*time.Second)
+	})
+}
+
+func TestWritePeer_PacesPooledTransactionBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		peer, _ := newTestPeerInfoWithEth(t)
+		other, _ := newTestPeerInfoWithEth(t)
+		writes, otherWrites := new(countingMsgReadWriter), new(countingMsgReadWriter)
+		peer.rw, other.rw = writes, otherWrites
+		packet := make([]byte, eth.ProtocolMaxMsgSize)
+		next := packet[:256*1024]
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, packet, 0)
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
+		synctest.Wait()
+		ss.writePeer("", peer, eth.GetBlockHeadersMsg, nil, 0)
+		ss.writePeer("", other, eth.PooledTransactionsMsg, next, 0)
+
+		synctest.Wait()
+		require.Equal(t, 2, writes.count(), "a block request can pass a reply waiting for bandwidth")
+		require.Equal(t, 1, otherWrites.count())
+		time.Sleep(249 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, writes.count())
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, writes.count())
+
+		ss.writePeer("", peer, eth.PooledTransactionsMsg, next, 0)
+		synctest.Wait()
+		require.Equal(t, len(next), peer.queuedBytes, "a reply waiting for credit stays in the queue byte budget")
+		closedAt := time.Now()
+		peer.Close()
+		synctest.Wait()
+		require.Zero(t, peer.queuedBytes, "closing the connection releases deferred replies")
+		require.Equal(t, closedAt, time.Now(), "closing the connection interrupts the bandwidth wait")
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, writes.count(), "closing the connection cancels pending writes")
+	})
+}
+
+func TestWritePeer_PacesPooledRepliesWhenWriterResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		peer, _ := newTestPeerInfoWithEth(t)
+		wire := peer.rw.(*RLPReadWriter).writeCh
+		peer.pooledReplyBytes.SetBurst(4)
+		peer.pooledReplyBytes.SetLimit(4)
+		resume := blockPeerWorker(t, peer, 0)
+		oversized := make([]byte, 5)
+		first, second, third := []byte{1, 1, 1, 1}, []byte{2, 2, 2, 2}, []byte{3}
+		for _, data := range [][]byte{oversized, first, second, third} {
+			ss.writePeer("", peer, eth.PooledTransactionsMsg, data, 0)
+		}
+		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
+		time.Sleep(3 * time.Second)
+		resume()
+		synctest.Wait()
+		require.Len(t, wire, 2, "the writer drops the oversized reply and sends the first valid reply and block headers")
+		require.Equal(t, first, (<-wire).Data)
+		require.EqualValues(t, eth.BlockHeadersMsg, (<-wire).Code)
+
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, wire, "the smaller reply must wait for the earlier reply")
+		time.Sleep(750 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, wire, 1)
+		require.Equal(t, second, (<-wire).Data)
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		require.Len(t, wire, 1)
+		require.Equal(t, third, (<-wire).Data)
+	})
 }
 
 func newGetBlockHeadersReadWriter(t *testing.T, requests int) *MockMsgReadWriter {
@@ -1176,11 +1493,6 @@ func TestGrpcServer_SetP2PServer_FlagsAndIdempotency(t *testing.T) {
 	require.Error(t, ss.SetP2PServer(srv))
 }
 
-// TestGrpcServer_PeersFiltersByProtocol covers the per-sentry filter on
-// Peers: a GrpcServer only reports peers whose negotiated eth version
-// matches its own. Three entries — one matching this sentry's version,
-// one ghost (protocol == 0), one on a different eth version — only the
-// matching entry comes through.
 func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	srv := minimalP2PServer(t)
 	ss := &GrpcServer{
@@ -1199,16 +1511,9 @@ func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	ownedKey[0] = 0x42
 	store.peers[ownedKey] = owned
 
-	// Ghost: no protocol set anywhere yet (RLPx-only / in-flight handshake).
-	ghost, _ := newTestPeerInfoWithEth(t)
-	ghost.protocol = 0
-	var ghostKey [64]byte
-	ghostKey[0] = 0x43
-	store.peers[ghostKey] = ghost
-
 	// Owned-by-another-sentry: eth Run for a different version populated
 	// this PeerInfo (shared PeerStore in shared-Server mode).
-	otherVersion, _ := newTestPeerInfoWithEth(t)
+	otherVersion, _ := testPeerWithInfo(t, 2, nil)
 	otherVersion.protocol = direct.ETH69
 	var otherKey [64]byte
 	otherKey[0] = 0x44
@@ -1217,6 +1522,7 @@ func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	reply, err := ss.Peers(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, reply.Peers, 1, "only the entry matching this sentry's eth version should be reported")
+	require.Equal(t, owned.peer.Info().ID, reply.Peers[0].Id)
 }
 
 // TestGrpcServer_CloseDoesNotStopExternalServer verifies that GrpcServer.Close
@@ -1402,14 +1708,19 @@ func TestGrpcServer_SetP2PServer_RejectsNil(t *testing.T) {
 // mockPeerEventsStream is a minimal sentryproto.Sentry_PeerEventsServer
 // implementation that collects sent PeerEvents in-memory.
 type mockPeerEventsStream struct {
-	ctx    context.Context
-	mu     sync.Mutex
-	events []*sentryproto.PeerEvent
+	pauseConnect <-chan struct{}
+	ctx          context.Context
+	events       []*sentryproto.PeerEvent
 }
 
 func (m *mockPeerEventsStream) Send(e *sentryproto.PeerEvent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.pauseConnect != nil && e.EventId == sentryproto.PeerEvent_Connect {
+		select {
+		case <-m.pauseConnect:
+		case <-m.ctx.Done():
+			return m.ctx.Err()
+		}
+	}
 	m.events = append(m.events, e)
 	return nil
 }
@@ -1444,15 +1755,9 @@ func TestGrpcServer_FindBestPeersWithPermit_FiltersVersion(t *testing.T) {
 	key69[0] = 0x22
 	store.peers[key69] = pi69
 
-	// in-flight (protocol==0) — must also be ignored.
-	pi0, _ := newTestPeerInfoWithEth(t)
-	pi0.protocol = 0
-	var key0 [64]byte
-	key0[0] = 0x33
-	store.peers[key0] = pi0
-
 	got := ss.findBestPeersWithPermit(10)
 	require.Len(t, got, 1, "findBestPeersWithPermit must only return peers matching this sentry's eth version")
+	require.Same(t, pi68, got[0])
 }
 
 // TestGrpcServer_FindPeerByMinBlock_FiltersVersion verifies that
@@ -1481,56 +1786,171 @@ func TestGrpcServer_FindPeerByMinBlock_FiltersVersion(t *testing.T) {
 	require.False(t, found, "findPeerByMinBlock must not return a peer from a different eth version")
 }
 
+func TestPeerEventsDirectLargeReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ss := &GrpcServer{ctx: ctx, ethVersion: direct.ETH68}
+		store := NewPeerStore()
+		ss.SetSharedPeerStore(store)
+		expected := make(map[[64]byte]bool)
+		for i := range libsentry.MessagesQueueSize/2 + 1 {
+			id := [64]byte{byte(i), byte(i >> 8)}
+			expected[id] = true
+			store.peers[id] = &PeerInfo{protocol: direct.ETH68, peer: p2p.NewPeerWithProtocols(enode.ID{}, id, "peer", nil, nil, false)}
+		}
+		client, err := direct.NewSentryClientDirect(direct.ETH68, ss)
+		require.NoError(t, err)
+		stream, err := client.PeerEvents(ctx, &sentryproto.PeerEventsRequest{})
+		require.NoError(t, err)
+		synctest.Wait()
+		for len(expected) > 0 {
+			event, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, sentryproto.PeerEvent_Connect, event.EventId)
+			id := gointerfaces.ConvertH512ToHash(event.PeerId)
+			require.True(t, expected[id])
+			delete(expected, id)
+		}
+
+		// Leave another replay blocked on its transport. Stopping only the
+		// server must release both subscriptions even if the client is idle.
+		idleCtx, stopIdle := context.WithCancel(t.Context())
+		defer stopIdle()
+		_, err = client.PeerEvents(idleCtx, &sentryproto.PeerEventsRequest{})
+		require.NoError(t, err)
+		synctest.Wait()
+		require.Len(t, store.subscribers, 2)
+		cancel()
+		synctest.Wait()
+		require.Empty(t, store.subscribers)
+	})
+}
+
+func TestPeerEventsDisconnectDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ss := &GrpcServer{ctx: ctx, ethVersion: direct.ETH68}
+		store := NewPeerStore()
+		ss.SetSharedPeerStore(store)
+		pi, id := newTestPeerInfoWithEth(t)
+		store.peers[id] = pi
+		resume := make(chan struct{})
+		slow := &mockPeerEventsStream{ctx: ctx, pauseConnect: resume}
+		fast := &mockPeerEventsStream{ctx: ctx}
+		done := make(chan error, 3)
+		for _, stream := range []*mockPeerEventsStream{slow, fast} {
+			go func() { done <- ss.PeerEvents(nil, stream) }()
+		}
+		synctest.Wait()
+		ss.statusData = &sentryproto.StatusData{NetworkId: 1}
+		_, penaltyErr := ss.PenalizePeer(ctx, &sentryproto.PenalizePeerRequest{PeerId: gointerfaces.ConvertHashToH512(id)})
+		require.NoError(t, penaltyErr)
+		synctest.Wait()
+		fastCount := len(fast.events)
+		// The same ID reconnects on a different ETH version. Neither its
+		// live events nor late cleanup of the old session may leak through.
+		other := &GrpcServer{ctx: ctx, ethVersion: direct.ETH69}
+		other.SetSharedPeerStore(store)
+		live := &mockPeerEventsStream{ctx: ctx}
+		go func() { done <- other.PeerEvents(nil, live) }()
+		synctest.Wait()
+		replacement, err := other.connectPeer(pi.peer, pi.rw, 1, 100)
+		require.Nil(t, err)
+		defer replacement.Close()
+		require.Equal(t, uint64(1), replacement.MinBlock())
+		require.Equal(t, uint64(100), replacement.Height())
+		_, duplicateErr := other.connectPeer(pi.peer, pi.rw, 2, 200)
+		require.NotNil(t, duplicateErr)
+		ss.deletePeerInfo(pi)
+		require.Same(t, replacement, other.getPeer(id))
+		other.deletePeerInfo(replacement)
+		close(resume)
+		synctest.Wait()
+		cancel()
+		for range 3 {
+			require.NoError(t, <-done)
+		}
+		require.Equal(t, 2, fastCount, "the slow stream must not block other subscribers")
+		for _, stream := range []*mockPeerEventsStream{slow, fast, live} {
+			require.Len(t, stream.events, 2)
+			for _, event := range stream.events {
+				require.Equal(t, id, gointerfaces.ConvertH512ToHash(event.PeerId))
+			}
+			require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+			require.Equal(t, sentryproto.PeerEvent_Disconnect, stream.events[1].EventId)
+		}
+	})
+}
+
+func TestPeerEventsOverflowDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{ctx: t.Context(), ethVersion: direct.ETH68}
+		store := NewPeerStore()
+		ss.SetSharedPeerStore(store)
+		pi, id := newTestPeerInfoWithEth(t)
+		store.peers[id] = pi
+		// The transport only cancels a flow-controlled Send after the handler returns.
+		transport, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		slow := &mockPeerEventsStream{ctx: transport, pauseConnect: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			done <- ss.PeerEvents(nil, slow)
+			cancel()
+		}()
+		synctest.Wait()
+		store.mu.Lock()
+		before := peerEventOverflows.GetValue()
+		for range libsentry.MessagesQueueSize/2 + 1 {
+			store.notify(pi, sentryproto.PeerEvent_Disconnect)
+		}
+		n := len(store.subscribers)
+		store.mu.Unlock()
+		require.Zero(t, n)
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
+		require.Empty(t, store.subscribers)
+		require.Equal(t, before+1, peerEventOverflows.GetValue())
+	})
+}
+
 // TestGrpcServer_PeerEvents_ReplayFiltersByVersion verifies that the
 // replay pass inside PeerEvents only emits Connect events for peers
 // whose negotiated eth version matches this sentry's ethVersion.
 func TestGrpcServer_PeerEvents_ReplayFiltersByVersion(t *testing.T) {
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
 
-	ss := &GrpcServer{
-		ctx:          ctx,
-		statusReady:  make(chan struct{}),
-		ethVersion:   direct.ETH68,
-		peersStreams: NewPeersStreams(),
-	}
-	ss.peers.Store(NewPeerStore())
-	store := ss.peers.Load()
+		ss := &GrpcServer{
+			ctx:         ctx,
+			statusReady: make(chan struct{}),
+			ethVersion:  direct.ETH68,
+		}
+		ss.peers.Store(NewPeerStore())
+		store := ss.peers.Load()
 
-	// ETH68 peer — should appear in the replay.
-	pi68, _ := newTestPeerInfoWithEth(t)
-	var key68 [64]byte
-	key68[0] = 0x10
-	store.peers[key68] = pi68
+		key68, key69 := [64]byte{0x10}, [64]byte{0x20}
+		for id, version := range map[[64]byte]uint{key68: direct.ETH68, key69: direct.ETH69} {
+			store.peers[id] = &PeerInfo{protocol: version, peer: p2p.NewPeerWithProtocols(enode.ID{}, id, "peer", nil, nil, false)}
+		}
 
-	// ETH69 peer — must NOT appear (different version).
-	pi69, _ := newTestPeerInfoWithEth(t)
-	pi69.protocol = direct.ETH69
-	var key69 [64]byte
-	key69[0] = 0x20
-	store.peers[key69] = pi69
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		stream := &mockPeerEventsStream{ctx: streamCtx}
 
-	// in-flight (protocol==0) — must NOT appear.
-	pi0, _ := newTestPeerInfoWithEth(t)
-	pi0.protocol = 0
-	var key0 [64]byte
-	key0[0] = 0x30
-	store.peers[key0] = pi0
+		done := make(chan error, 1)
+		go func() { done <- ss.PeerEvents(nil, stream) }()
 
-	streamCtx, streamCancel := context.WithCancel(ctx)
-	stream := &mockPeerEventsStream{ctx: streamCtx}
+		synctest.Wait()
+		streamCancel()
+		require.NoError(t, <-done)
 
-	done := make(chan error, 1)
-	go func() { done <- ss.PeerEvents(nil, stream) }()
-
-	// Give the replay goroutine time to flush, then cancel the stream.
-	time.Sleep(50 * time.Millisecond)
-	streamCancel()
-	require.NoError(t, <-done)
-
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	require.Len(t, stream.events, 1, "PeerEvents replay must only emit Connect for the ETH68 peer")
-	require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+		require.Len(t, stream.events, 1)
+		require.Equal(t, key68, gointerfaces.ConvertH512ToHash(stream.events[0].PeerId))
+		require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+	})
 }
 
 // countingMsgReadWriter counts WriteMsg calls; ReadMsg is never used by the
@@ -1609,111 +2029,115 @@ func TestGrpcServer_SendMessageById_SharedStore_NoDuplicateWrites(t *testing.T) 
 	require.Equal(t, 1, rw.count(), "peer negotiated eth/70: only the eth/70 sentry must write")
 }
 
+func enqueueTestTask(pi *PeerInfo, size int, run func()) {
+	pi.enqueueTask(peerTask{run: run, size: size}, log.New())
+}
+
 // blockPeerWorker runs a task with a size-byte payload that holds the peer's
 // worker until the returned function is called.
 func blockPeerWorker(t *testing.T, pi *PeerInfo, size int) func() {
 	t.Helper()
 	started := make(chan struct{})
 	release := make(chan struct{})
-	pi.Async(func() {
+	enqueueTestTask(pi, size, func() {
 		close(started)
 		<-release
-	}, size, log.New())
+	})
 	<-started
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 	return unblock
 }
 
-func TestPeerInfo_AsyncBoundsQueuedBytes(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, eth.ProtocolMaxMsgSize)
+func TestPeerInfo_BoundsQueuedBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, eth.ProtocolMaxMsgSize)
 
-	const size = 2 * 1024 * 1024
-	const tasks = 12
-	var mu sync.Mutex
-	var ran []int
-	for i := range tasks {
-		pi.Async(func() {
-			mu.Lock()
-			ran = append(ran, i)
-			mu.Unlock()
-		}, size, log.New())
-		require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
-	}
-	kept := peerTasksByteLimit / size
-	require.Len(t, pi.tasks, kept)
-	require.Equal(t, int64(kept*size), pi.queuedBytes.Load())
+		const size = 2 * 1024 * 1024
+		const tasks = 12
+		var ran []int
+		for i := range tasks {
+			enqueueTestTask(pi, size, func() { ran = append(ran, i) })
+			require.LessOrEqual(t, pi.queuedBytes, peerTasksByteLimit)
+		}
+		kept := peerTasksByteLimit / size
+		require.Len(t, pi.tasks, kept)
+		require.Equal(t, kept*size, pi.queuedBytes)
 
-	unblock()
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(ran) == kept
-	}, time.Second, 5*time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
-	expected := make([]int, 0, kept)
-	for i := tasks - kept; i < tasks; i++ {
-		expected = append(expected, i)
-	}
-	require.Equal(t, expected, ran, "the newest tasks within the byte budget must run in order")
+		unblock()
+		synctest.Wait()
+		require.Zero(t, pi.queuedBytes)
+		expected := make([]int, 0, kept)
+		for i := tasks - kept; i < tasks; i++ {
+			expected = append(expected, i)
+		}
+		require.Equal(t, expected, ran, "the newest tasks within the byte budget must run in order")
+	})
 }
 
-func TestPeerInfo_AsyncAdmitsMaxSizeMessage(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, 0)
+func TestPeerInfo_AdmitsMaxSizeMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, 0)
 
-	for range 4 {
-		pi.Async(func() {}, 4*1024*1024, log.New())
-	}
-	ran := make(chan struct{})
-	pi.Async(func() { close(ran) }, eth.ProtocolMaxMsgSize, log.New())
-	require.LessOrEqual(t, pi.queuedBytes.Load(), int64(peerTasksByteLimit))
+		for range 4 {
+			enqueueTestTask(pi, 4*1024*1024, func() {})
+		}
+		ran := false
+		enqueueTestTask(pi, eth.ProtocolMaxMsgSize, func() { ran = true })
+		require.LessOrEqual(t, pi.queuedBytes, peerTasksByteLimit)
 
-	unblock()
-	select {
-	case <-ran:
-	case <-time.After(time.Second):
-		t.Fatal("a maximum-size message must be queued and run")
-	}
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+		unblock()
+		synctest.Wait()
+		require.True(t, ran, "a maximum-size message must be queued and run")
+		require.Zero(t, pi.queuedBytes)
+	})
 }
 
-func TestPeerInfo_AsyncDropsMessageAboveByteLimit(t *testing.T) {
+func TestPeerInfo_DropsMessageAboveByteLimit(t *testing.T) {
 	pi, _ := newTestPeerInfoWithEth(t)
 	blockPeerWorker(t, pi, 0)
 
-	pi.Async(func() {}, 1, log.New())
-	pi.Async(func() {}, peerTasksByteLimit+1, log.New())
+	enqueueTestTask(pi, 1, func() {})
+	enqueueTestTask(pi, peerTasksByteLimit+1, func() {})
 	require.Len(t, pi.tasks, 1)
-	require.Equal(t, int64(1), pi.queuedBytes.Load())
+	require.Equal(t, 1, pi.queuedBytes)
 }
 
-func TestPeerInfo_AsyncCountEvictionReleasesBytes(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
-	unblock := blockPeerWorker(t, pi, 0)
+func TestPeerInfo_CountEvictionReleasesBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pi, _ := newTestPeerInfoWithEth(t)
+		unblock := blockPeerWorker(t, pi, 0)
 
-	for range peerTasksQueueSize {
-		pi.Async(func() {}, 1, log.New())
+		for range peerTasksQueueSize {
+			enqueueTestTask(pi, 1, func() {})
+		}
+		require.Len(t, pi.tasks, peerTasksQueueSize/2)
+		require.Equal(t, peerTasksQueueSize/2, pi.queuedBytes)
+
+		unblock()
+		synctest.Wait()
+		require.Zero(t, pi.queuedBytes)
+	})
+}
+
+func TestPeerInfo_EnqueueAfterRemoveLeavesNoQueuedBytes(t *testing.T) {
+	pi, _ := newTestPeerInfoWithEth(t)
+	// Keep the writer from draining any task that slips through after removal.
+	blockPeerWorker(t, pi, 0)
+
+	cancel := pi.ctxCancel
+	pi.ctxCancel = func() {
+		assert.Nil(t, pi.RemoveReason(), "removal is published after the writer is canceled")
+		cancel()
 	}
-	require.Len(t, pi.tasks, peerTasksQueueSize/2)
-	require.Equal(t, int64(peerTasksQueueSize/2), pi.queuedBytes.Load())
-
-	unblock()
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
-}
-
-func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
-	pi, _ := newTestPeerInfoWithEth(t)
 	pi.Remove(p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "test"))
+	pi.ctxCancel = cancel
 
-	for range peerTasksQueueSize {
-		pi.Async(func() {}, 1024, log.New())
-	}
-	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+	enqueueTestTask(pi, 1024, func() {})
+	require.Empty(t, pi.tasks)
+	require.Zero(t, pi.queuedBytes)
 }
 
 func TestRunPeer_InvalidMessageCodeKicksPeer(t *testing.T) {
@@ -1791,4 +2215,98 @@ func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
 			})
 		}
 	}
+}
+
+type blockedFailingWriter struct {
+	countingMsgReadWriter
+	release chan struct{}
+}
+
+func (w *blockedFailingWriter) WriteMsg(p2p.Msg) error {
+	<-w.release
+	return io.ErrClosedPipe
+}
+
+func TestWritePeer_LateWriteErrorKeepsReconnectedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		old, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		old.rw = writer
+		ss.peers.Load().peers[id] = old
+		ss.writePeer("", old, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		ss.removePeerInfo(old, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, nil, "closed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		close(writer.release)
+		synctest.Wait()
+
+		require.Same(t, reconnected, ss.getPeer(id))
+		require.NoError(t, reconnected.ctx.Err())
+		require.Nil(t, reconnected.RemoveReason())
+	})
+}
+
+func TestWritePeer_WriteErrorRemovesCurrentPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		peer, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		close(writer.release)
+		peer.rw = writer
+		ss.peers.Load().peers[id] = peer
+		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		require.Nil(t, ss.getPeer(id))
+		require.Error(t, peer.ctx.Err())
+		require.NotNil(t, peer.RemoveReason())
+	})
+}
+
+func TestRun_LateExitKeepsReconnectedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := NewGrpcServer(t.Context(), func() enode.Iterator { return nil }, nil, &p2p.Config{}, direct.ETH69, log.New(), nil, "")
+		status := createDummyStatusData(1, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
+		ss.statusData = status
+
+		old, id := newTestPeerInfoWithEth(t)
+		local, remote := p2p.MsgPipe()
+		done := make(chan *p2p.PeerError, 1)
+		go func() { done <- ss.Protocols[0].Run(old.peer, local) }()
+		_, peerErr := handShake[eth.StatusPacket69](t.Context(), status, remote, direct.ETH69, direct.ETH69, encodeStatusPacket69, compatStatusPacket69, handshakeTimeout)
+		require.Nil(t, peerErr)
+		synctest.Wait() // Run is registered and blocked in ReadMsg
+		require.NotNil(t, ss.getPeer(id))
+
+		ss.removePeerInfo(ss.getPeer(id), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, io.ErrClosedPipe, "write failed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		require.NoError(t, remote.Close())
+		<-done
+
+		require.Same(t, reconnected, ss.getPeer(id))
+	})
+}
+
+func TestGrpcServer_DelayedPenalty(t *testing.T) {
+	ss := &GrpcServer{ethVersion: direct.ETH68, statusData: &sentryproto.StatusData{NetworkId: 1}}
+	store := NewPeerStore()
+	ss.SetSharedPeerStore(store)
+	next, id := newTestPeerInfoWithEth(t)
+	// Peer.Info queries the protocol after PenalizePeer has selected the old session.
+	old, _ := testPeerWithInfo(t, id[0], func([64]byte) any {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.peers[id] = next
+		return nil
+	})
+	store.peers[id] = old
+	_, err := ss.PenalizePeer(t.Context(), &sentryproto.PenalizePeerRequest{PeerId: gointerfaces.ConvertHashToH512(id)})
+	require.NoError(t, err)
+	require.Same(t, next, ss.getPeer(id))
 }

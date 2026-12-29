@@ -225,12 +225,8 @@ func TestEmptyCodeTrigger_OnAccountLoad(t *testing.T) {
 	})
 }
 
-// TestCollectAccessedState_Legacy7702Designator asserts the legacy code set carries the
-// EIP-7702 delegation designator. For a delegated account the designator is read first
-// (AccessedCode[A]=designator) then overwritten by the resolved target code on the second
-// read (AccessedCode[A]=target, last-write-wins); the designator survives only in
-// PreStateCode. Without it, stateless verification of a block touching the delegated
-// account recomputes the wrong state root.
+// A legacy witness needs the original EIP-7702 delegation indicator to verify
+// the state root, even when AccessedCode holds only the delegate's code.
 func TestCollectAccessedState_Legacy7702Designator(t *testing.T) {
 	eoa := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	target := common.HexToAddress("0x3fc8c2b6e4ea901721aef251c67bc7c2591a1e1f")
@@ -282,7 +278,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ts.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader, false)
 					return err
 				default:
 					_, err := ts.GetCode(reader)
@@ -920,9 +916,96 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	bn := rpc.BlockNumber(1)
-	got, err := api.GetWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.ErrorContains(t, err, "requires commitment history")
+	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+	got, err := api.GetWitness(ctx, at)
+	require.ErrorContains(t, err, "eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
 	require.Nil(t, got)
+
+	got, err = api.GetTxWitness(ctx, at, 0)
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, got)
+
+	witness, err := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, witness)
+
+	missing := rpc.BlockNumberOrHashWithNumber(1_000_000)
+	_, err = api.GetWitness(ctx, missing)
+	require.ErrorContains(t, err, "block not found")
+	_, err = newDebugApiForTest(m).ExecutionWitness(ctx, missing, nil)
+	require.ErrorContains(t, err, "block not found")
+	require.NotErrorIs(t, err, state.ErrPruned)
+}
+
+func TestGetWitnessCommitmentNotAtParentBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testGetWitnessCommitmentNotAtParentBlock)
+}
+
+func testGetWitnessCommitmentNotAtParentBlock(t *testing.T, v3 bool) {
+	m, _ := chainWithoutStoredCommitmentHistory(t, v3)
+	ctx := t.Context()
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	at := rpc.BlockNumberOrHashWithNumber(1)
+
+	_, witnessErr := ethAPI.GetWitness(ctx, at)
+	_, txWitnessErr := ethAPI.GetTxWitness(ctx, at, 0)
+	_, executionWitnessErr := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil)
+	for name, err := range map[string]error{
+		"eth_getWitness":         witnessErr,
+		"eth_getTxWitness":       txWitnessErr,
+		"debug_executionWitness": executionWitnessErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, err, "commitment trie for block 1")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
+}
+
+func TestGetWitnessRejectsPrunedCommitmentHistory(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	debugAPI := newDebugApiForTest(m)
+
+	const blockNumber = 3
+	var firstTxNum uint64
+	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		firstTxNum, err = ethAPI._txNumReader.Min(ctx, tx, blockNumber)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(blockNumber)
+	calls := map[string]func() error{
+		"eth_getWitness":         func() error { _, err := ethAPI.GetWitness(ctx, at); return err },
+		"eth_getTxWitness":       func() error { _, err := ethAPI.GetTxWitness(ctx, at, 0); return err },
+		"debug_executionWitness": func() error { _, err := debugAPI.ExecutionWitness(ctx, at, nil); return err },
+	}
+	setCommitmentStart := func(txNum uint64) {
+		db := historyFloorDB{TemporalRoDB: m.DB, starts: map[kv.Domain]uint64{kv.CommitmentDomain: txNum}}
+		ethAPI.db, debugAPI.db = db, db
+	}
+
+	setCommitmentStart(firstTxNum)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setCommitmentStart(firstTxNum + 1)
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorContains(t, err, "commitment history pruned")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 // A witness whose state nodes are wrong is caught only by the stateless replay, so the

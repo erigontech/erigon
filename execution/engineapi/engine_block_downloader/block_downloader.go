@@ -345,7 +345,7 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 	if err != nil {
 		return fmt.Errorf("request chain tip validation failed: %w", err)
 	}
-	if status == execmodule.ExecutionStatusTooFarAway || status == execmodule.ExecutionStatusBusy {
+	if status == execmodule.ExecutionStatusTooFarAway || status == execmodule.ExecutionStatusBusy || status == execmodule.ExecutionStatusMissingSegment {
 		e.logger.Info("[EngineBlockDownloader] block verification skipped")
 		return nil
 	}

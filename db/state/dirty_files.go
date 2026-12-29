@@ -865,7 +865,8 @@ func (d *Domain) openDirtyFiles(ctx context.Context, dirEntries []string) error 
 		}
 		if item.existence == nil && d.Accessors.Has(statecfg.AccessorExistence) {
 			openDirtyAccessor(d.kvExistenceIdxFileNameMaskForItem(item), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string, _ version.Version) (err error) {
-				item.existence, err = d.openExistenceFilter(fPath)
+				fromStep, _ := item.StepRange(d.stepSize)
+				item.existence, err = d.openExistenceFilter(fPath, fromStep)
 				return err
 			}, tag, d.logger)
 		}
@@ -1024,12 +1025,17 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 		if checker != nil && !checker(item.startTxNum, item.endTxNum) {
 			continue
 		}
+		var reader *recsplit.IndexReader
+		if item.index != nil {
+			reader = item.index.Reader()
+		}
 		cands = append(cands, candidate{
 			item: item,
 			tagged: fileset.Tagged{
 				Range: fileset.Range{From: item.startTxNum, To: item.endTxNum},
 			},
 			visible: visibleFile{
+				reader:     reader,
 				startTxNum: item.startTxNum,
 				endTxNum:   item.endTxNum,
 				src:        item,

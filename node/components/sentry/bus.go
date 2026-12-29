@@ -235,7 +235,7 @@ func (p *Provider) EnablePeerEventAutoWire(ctx context.Context) (execp2p.Unregis
 		}
 	}
 
-	unreg := p.ExecutionP2PMessageListener.RegisterPeerEventObserver(observer, execp2p.WithReplayConnected(ctx))
+	unreg := p.ExecutionP2PMessageListener.RegisterPeerEventObserver(observer, execp2p.WithReplayConnected(ctx, nil))
 	return unreg, nil
 }
 

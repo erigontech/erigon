@@ -38,10 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	"github.com/erigontech/erigon/execution/protocol/params"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/testutil"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
@@ -72,70 +69,6 @@ type testcase struct {
 
 func TestPrestateTracerLegacy(t *testing.T) {
 	testPrestateTracer("prestateTracerLegacy", "prestate_tracer_legacy", t)
-}
-
-func TestPrestateTracerLegacySetCodeFrom(t *testing.T) {
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = new(uint64)
-	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
-	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
-	initialBalance := uint256.NewInt(1_000_000)
-
-	trace := func(t *testing.T, code []byte, gasLimit uint64) (prestateTrace, *evmtypes.ExecutionResult) {
-		t.Helper()
-		ts := state.New(state.NewNoopReader())
-		defer ts.Close()
-		require.NoError(t, ts.SetBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
-		require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
-
-		block := evmtypes.BlockContext{
-			CanTransfer: protocol.CanTransfer,
-			Transfer:    misc.Transfer,
-			Coinbase:    accounts.ZeroAddress,
-			GasLimit:    gasLimit,
-			BaseFee:     *uint256.NewInt(1),
-		}
-		tx := types.NewTransaction(0, contract.Value(), nil, gasLimit, uint256.NewInt(2), nil)
-		tx.SetSender(sender)
-		msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
-		require.NoError(t, err)
-		tracer, err := tracers.New("prestateTracerLegacy", nil, nil)
-		require.NoError(t, err)
-		ts.SetHooks(tracer.Hooks)
-		evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{Tracer: tracer.Hooks})
-		tracer.OnTxStart(evm.GetVMContext(), tx, sender)
-		result, err := protocol.NewTxnExecutor(evm, msg, protocol.NewGasPool(gasLimit, 0)).Execute(true, false)
-		require.NoError(t, err)
-		tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
-		out, err := tracer.GetResult()
-		require.NoError(t, err)
-		var pre prestateTrace
-		require.NoError(t, json.Unmarshal(out, &pre))
-		return pre, result
-	}
-
-	t.Run("sender balance before gas payment", func(t *testing.T) {
-		const gasLimit = uint64(100_000)
-		pre, result := trace(t, []byte{byte(vm.ORIGIN), byte(vm.SETCODEFROM), byte(vm.STOP)}, gasLimit)
-		require.NoError(t, result.Err)
-		require.Less(t, result.ReceiptGasUsed, gasLimit)
-		require.Contains(t, pre, sender)
-		require.Equal(t, initialBalance.Hex(), pre[sender].Balance)
-	})
-	const source = 0x42
-	readSource := []byte{byte(vm.PUSH1), source, byte(vm.SETCODEFROM), byte(vm.STOP)}
-	address := accounts.InternAddress(common.Address{19: source})
-	t.Run("paid source read", func(t *testing.T) {
-		pre, result := trace(t, readSource, 100_000)
-		require.NoError(t, result.Err)
-		require.Contains(t, pre, address)
-	})
-	t.Run("unpaid source read", func(t *testing.T) {
-		const gasThroughPush = params.TxBaseEIP2780 + params.ColdAccountAccessEIP2780 + vm.GasFastestStep
-		pre, result := trace(t, readSource, gasThroughPush)
-		require.ErrorIs(t, result.Err, vm.ErrOutOfGas)
-		require.NotContains(t, pre, address)
-	})
 }
 
 func TestPrestateTracer(t *testing.T) {

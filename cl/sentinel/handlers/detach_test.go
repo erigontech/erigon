@@ -68,7 +68,7 @@ func startStoppedHandlers(t *testing.T) (srv, cli host.Host) {
 	c := NewConsensusHandlers(
 		ctx, beaconDB, indiciesDB, srv,
 		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, getEthClock(t),
-		nil, f, nil, nil, nil, true, nil,
+		nil, f, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	c.Stop()

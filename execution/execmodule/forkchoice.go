@@ -893,20 +893,38 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 
+	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
+	const smallBlockJumpThreshold = 16
+	headNum := fcuHeader.Number.Uint64()
+	// initialCycle is the historical-catchup mode — full staged-sync pipeline
+	// including OtterSync. Above the frozen tip is chain-tip territory, where
+	// initialCycle's OtterSync would hold the semaphore for its P2P manifest
+	// wait while chain-tip inserts contend for the same lock. With no frozen
+	// blocks the comparison says nothing, so the jump distance decides alone.
+	frozenBlocks := e.blockReader.FrozenBlocks()
+	initialCycle := (frozenBlocks == 0 || finishProgressBefore < frozenBlocks) &&
+		headNum > finishProgressBefore &&
+		headNum-finishProgressBefore > smallBlockJumpThreshold
+
 	mergeExtendingFork := blockHash == e.forkValidator.ExtendingForkHeadHash()
 	stateFlushingInParallel := mergeExtendingFork && e.syncCfg.ParallelStateFlushing
+	// unwindIfNeeded has installed the candidate chain. Reject inconsistent hashes
+	// before catch-up can execute or commit any batch, regardless of batch size.
+	checkBeforeRun := initialCycle || stateFlushingInParallel
+	if checkBeforeRun {
+		why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+		if err != nil {
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+		}
+		if why != nil {
+			sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
+				"head", blockHash, "safe", safeHash, "finalized", finalizedHash), false)
+			return nil
+		}
+	}
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")
 		if stateFlushingInParallel {
-			why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-			if err != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
-			}
-			if why != nil {
-				sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
-					"head", blockHash, "safe", safeHash, "finalized", finalizedHash), false)
-				return nil
-			}
 			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 				LatestValidHash: blockHash,
 				Status:          ExecutionStatusSuccess,
@@ -919,28 +937,9 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
 	}
-	// Run the forkchoice.
-	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
-	const smallBlockJumpThreshold = 16
-	headNum := fcuHeader.Number.Uint64()
-	// initialCycle is the historical-catchup mode — full staged-sync
-	// pipeline including OtterSync. Gate on finishProgress < frozen
-	// tip: above frozen tip is chain-tip territory (FCU-driven
-	// Execution-only), and initialCycle's OtterSync would hold the
-	// semaphore for its 2-min P2P manifest wait while chain-tip
-	// inserts contend for the same lock.
-	// With no frozen blocks the comparison says nothing — every block is above
-	// a tip that does not exist — so the jump distance decides on its own.
-	frozenBlocks := e.blockReader.FrozenBlocks()
-	initialCycle := (frozenBlocks == 0 || finishProgressBefore < frozenBlocks) &&
-		headNum > finishProgressBefore &&
-		headNum-finishProgressBefore > smallBlockJumpThreshold
-
-	// Snapshot reconciliation: when the prior mode-B unwind trimmed
-	// snapshot files, signal this cycle as the FirstCycle so OtterSync
-	// runs DownloadAndIndexSnapshotsIfNeed → ReconcilePreverifiedAgainstDisk
-	// and re-fetches the trimmed files. takeSnapshotReconcileSignal is
-	// atomic Swap, so the flag is consumed exactly once.
+	// A prior mode-B unwind that trimmed snapshot files signals this cycle as
+	// the FirstCycle, so OtterSync reconciles preverified against disk and
+	// re-fetches what the trim removed. The signal is consumed exactly once.
 	firstCycle := e.pipelineExecutor.takeSnapshotReconcileSignal()
 	tx, currentContext, err = e.pipelineExecutor.RunLoop(ctx, currentContext, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
@@ -1104,14 +1103,16 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 
-		why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-		if err != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-		if why != nil {
-			sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
-				"head", blockHash, "safe", safeHash, "finalized", finalizedHash), stateFlushingInParallel)
-			return nil
+		if !checkBeforeRun {
+			why, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+			if err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+			}
+			if why != nil {
+				sendForkchoiceResultWithoutWaiting(outcomeCh, *e.refuseForkchoice(why.String(),
+					"head", blockHash, "safe", safeHash, "finalized", finalizedHash), stateFlushingInParallel)
+				return nil
+			}
 		}
 		if err := truncateCanonicalAfter(tx, *headNumber); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)

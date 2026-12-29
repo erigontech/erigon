@@ -19,12 +19,14 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -43,8 +45,6 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-var ErrResourceUnavailable = errors.New("resource unavailable")
-
 type ConsensusHandlers struct {
 	handlers     map[protocol.ID]network.StreamHandler
 	hs           *handshake.HandShaker
@@ -60,6 +60,7 @@ type ConsensusHandlers struct {
 	me                 *enode.LocalNode
 	netCfg             *clparams.NetworkConfig
 	blobsStorage       blob_storage.BlobStorage
+	blobSegments       freezeblocks.BlobSegmentReader
 	dataColumnStorage  blob_storage.DataColumnStorage
 	peerdasStateReader peerdasstate.PeerDasStateReader
 	enableBlocks       bool
@@ -79,6 +80,9 @@ const (
 	ServerErrorPrefix         = 0x02
 	ResourceUnavailablePrefix = 0x03
 	StreamDeadline            = 5 * time.Second
+	chunkWriteDeadline        = 10 * time.Second
+	responseBudget            = 30 * time.Second
+	responseHardStop          = responseBudget + chunkWriteDeadline
 )
 
 func NewConsensusHandlers(
@@ -93,6 +97,7 @@ func NewConsensusHandlers(
 	hs *handshake.HandShaker,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
 	blobsStorage blob_storage.BlobStorage,
+	blobSegments freezeblocks.BlobSegmentReader,
 	dataColumnStorage blob_storage.DataColumnStorage,
 	peerDasStateReader peerdasstate.PeerDasStateReader,
 	enabledBlocks bool,
@@ -112,6 +117,7 @@ func NewConsensusHandlers(
 		me:                 me,
 		netCfg:             netCfg,
 		blobsStorage:       blobsStorage,
+		blobSegments:       blobSegments,
 		dataColumnStorage:  dataColumnStorage,
 		peerdasStateReader: peerDasStateReader,
 		envelopeRebuilder:  rebuilder,
@@ -213,22 +219,14 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 
 		peerID := s.Conn().RemotePeer().String()
 
-		// Enforce per-peer concurrent stream cap.
-		if !c.rateLimiter.acquireConcurrency(peerID) {
+		if !c.rateLimiter.acquireConcurrency(peerID, name) {
 			log.Debug("[pubsubhandler] too many concurrent requests", "protocol", name, "peer", peerID)
 			_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 			_ = s.Close() // graceful close so the peer reads the error response
 			return
 		}
-		defer c.rateLimiter.releaseConcurrency(peerID)
-
-		// Charge admission before decoding the request; see consumeRateLimit for batch charges.
-		if !c.rateLimiter.allowRequest(peerID, name, 1) {
-			log.Debug("[pubsubhandler] rate limit exceeded", "protocol", name, "peer", peerID)
-			_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-			_ = s.Close() // graceful close so the peer reads the error response
-			return
-		}
+		accepted := &acceptedStream{Stream: s, accepted: time.Now()}
+		s = accepted
 
 		l := log.Ctx{
 			"name": name,
@@ -240,17 +238,19 @@ func (c *ConsensusHandlers) wrapStreamHandler(name string, fn func(s network.Str
 			}
 		}
 
-		if err := fn(s); err != nil {
+		err = func() error {
+			defer c.rateLimiter.releaseConcurrency(peerID, name)
+			if _, _, err := c.consumeRateLimit(s, 1); err != nil {
+				return err
+			}
+			defer accepted.finish()
+			return fn(s)
+		}()
+		if err != nil {
 			if (errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) || errors.Is(err, ssz_snappy.ErrTrailingData)) &&
 				ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix) == nil {
 				_ = s.Close()
 				return
-			}
-			if errors.Is(err, ErrResourceUnavailable) {
-				// write resource unavailable prefix
-				if _, err := s.Write([]byte{ResourceUnavailablePrefix}); err != nil {
-					log.Debug("failed to write resource unavailable prefix", "err", err)
-				}
 			}
 			log.Trace("[pubsubhandler] stream handler returned error", "protocol", name, "peer", s.Conn().RemotePeer().String(), "err", err)
 			_ = s.Reset()
@@ -277,20 +277,79 @@ func replyInvalidRequestOnDecodeErr(s network.Stream, err error) error {
 	return err
 }
 
-// consumeRateLimit consumes additional rate-limit tokens for a batch request.
-// Handlers estimate cost from the request before reading or building responses,
-// excluding the admission token already consumed by the stream wrapper.
-// It returns false and writes an SSZ error response if cost is negative or credit is insufficient.
-func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) bool {
-	if cost == 0 {
-		return true
+type acceptedStream struct {
+	network.Stream
+	accepted time.Time
+	running  *semaphore.Weighted
+}
+
+func (s *acceptedStream) finish() {
+	if s.running != nil {
+		s.running.Release(1)
 	}
+}
+
+func (s *acceptedStream) Stat() network.Stats {
+	stat := s.Stream.Stat()
+	stat.Opened = s.accepted
+	return stat
+}
+
+func (c *ConsensusHandlers) consumeRateLimit(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
 	peerID := s.Conn().RemotePeer().String()
 	protocol := string(s.Protocol())
-	if !c.rateLimiter.consumeTokens(peerID, protocol, cost) {
-		log.Debug("[pubsubhandler] rate limit exceeded (batch)", "protocol", protocol, "peer", peerID, "cost", cost)
-		_ = ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		return false
+	waited, paid := c.rateLimiter.waitForTokens(c.ctx, peerID, protocol, cost, s.Stat().Opened.Add(maxRateLimitWait))
+	if waited > 0 {
+		if err := s.SetDeadline(time.Now().Add(StreamDeadline)); err != nil {
+			return 0, waited, err
+		}
 	}
-	return true
+	if !paid {
+		log.Debug("[pubsubhandler] rate limit exceeded", "protocol", protocol, "peer", peerID, "cost", cost)
+		return 1, waited, nil
+	}
+	return cost + 1, waited, nil
+}
+
+func (c *ConsensusHandlers) startDBRequest(s network.Stream, cost int) (limit int, waited time.Duration, err error) {
+	accepted, ok := s.(*acceptedStream)
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot limit the DB requests of a %T", s)
+	}
+	limit, waited, err = c.consumeRateLimit(s, cost)
+	if err != nil {
+		return limit, waited, err
+	}
+	running, slotWait, err := c.rateLimiter.startRequest(c.ctx, s.Conn().RemotePeer().String(), string(s.Protocol()))
+	if err != nil {
+		return 0, waited, err
+	}
+	accepted.running = running
+	if slotWait > 0 {
+		err = s.SetDeadline(time.Now().Add(StreamDeadline))
+	}
+	return limit, waited + slotWait, err
+}
+
+func (c *ConsensusHandlers) responseBudgetSpent(start time.Time, served int) bool {
+	return served > 0 && c.now().Sub(start) >= responseBudget
+}
+
+func (c *ConsensusHandlers) renewChunkWriteDeadline(s network.Stream, start time.Time) error {
+	deadline := c.now().Add(chunkWriteDeadline)
+	if hardStop := start.Add(responseHardStop); deadline.After(hardStop) {
+		deadline = hardStop
+	}
+	return s.SetWriteDeadline(deadline)
+}
+
+func (c *ConsensusHandlers) writeChunkHeader(s network.Stream, start time.Time, forkDigest common.Bytes4) error {
+	if err := c.renewChunkWriteDeadline(s, start); err != nil {
+		return err
+	}
+	if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
+		return err
+	}
+	_, err := s.Write(forkDigest[:])
+	return err
 }

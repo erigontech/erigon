@@ -65,6 +65,14 @@ type Timing struct {
 	took     time.Duration
 }
 
+// PruneCopy returns a copy whose RunPrune can run while s runs its stages.
+func (s *Sync) PruneCopy() *Sync {
+	c := *s
+	c.timings = nil
+	c.metricsCache = newMetricsCache()
+	return &c
+}
+
 func (s *Sync) Len() int {
 	return len(s.stages)
 }
@@ -160,7 +168,7 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("too far unwind. requested=%d, minAllowed=%d", unwindPoint, unwindPointWithCommitment)
+				return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindPoint, unwindPointWithCommitment)
 			}
 			unwindPoint = unwindPointWithCommitment
 		}

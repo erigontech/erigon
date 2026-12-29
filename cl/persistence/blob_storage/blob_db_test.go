@@ -18,6 +18,7 @@ package blob_storage
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -148,6 +149,20 @@ func setupTestDB(t *testing.T) kv.RwDB {
 	return db
 }
 
+func TestKeepHistoryRejectsAStoredEndOfTheWrongLength(t *testing.T) {
+	for _, length := range []int{1, 7, 9} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, make([]byte, length))
+			}))
+
+			_, err := NewBlobStore(db, afero.NewMemMapFs()).KeepHistory(t.Context(), 100_000, 20_000)
+			require.ErrorContains(t, err, fmt.Sprintf("incorrect length of caplin blobs history end: %d", length))
+		})
+	}
+}
+
 func TestBlobDB(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -187,7 +202,7 @@ func TestBlobStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T) {
 	existingRoot := common.Hash{1}
 	require.NoError(t, bs.WriteBlobSidecars(t.Context(), existingRoot, []*cltypes.BlobSidecar{testSidecar(100, 0, 1)}))
 
-	require.NoError(t, bs.PruneBelow(500))
+	require.NoError(t, bs.PruneBelow(t.Context(), 500))
 	require.NoError(t, bs.RemoveBlobSidecars(t.Context(), 100, existingRoot))
 	_, found, err := bs.ReadBlobSidecars(t.Context(), 100, existingRoot)
 	require.NoError(t, err)
@@ -218,7 +233,7 @@ func TestBlobStorePruneDropsTheCountRowsOfPrunedBuckets(t *testing.T) {
 	require.NoError(t, bs.WriteBlobSidecars(t.Context(), prunedToo, []*cltypes.BlobSidecar{testSidecar(200, 0, 3)}))
 	require.NoError(t, bs.WriteBlobSidecars(t.Context(), kept, []*cltypes.BlobSidecar{testSidecar(subdivisionSlot, 0, 2)}))
 
-	require.NoError(t, bs.PruneBelow(subdivisionSlot))
+	require.NoError(t, bs.PruneBelow(t.Context(), subdivisionSlot))
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		for _, root := range []common.Hash{pruned, prunedToo} {
@@ -293,7 +308,7 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 	cancelWriter()
 
 	pruneDone := make(chan error, 1)
-	go func() { pruneDone <- storage.PruneBelow(slot + 1) }()
+	go func() { pruneDone <- storage.PruneBelow(t.Context(), slot+1) }()
 	select {
 	case err := <-pruneDone:
 		require.NoError(t, err)
@@ -321,7 +336,7 @@ func TestBlobStoreRejectsMixedSlotBatchAcrossPruneFloor(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 	bs := NewBlobStore(db, afero.NewMemMapFs())
-	require.NoError(t, bs.PruneBelow(500))
+	require.NoError(t, bs.PruneBelow(t.Context(), 500))
 	root := common.Hash{1}
 
 	err := bs.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{

@@ -33,6 +33,7 @@ func (b *CachingBeaconState) copyInto(bs *CachingBeaconState, totalActiveBalance
 	}
 
 	bs.publicKeyIndices = pubkeyIndexFromBase(b.publicKeyIndices, bs.ValidatorSet())
+	bs.publicKeyIndices.syncCommittee = b.publicKeyIndices.syncCommittee
 	pubkeyIndexDeltaSize.SetInt(len(bs.publicKeyIndices.delta))
 	err = bs.reinitCaches(totalActiveBalance)
 	if err != nil {

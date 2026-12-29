@@ -397,10 +397,41 @@ func TestEIP2780AuthorizationChargesAtRuntime(t *testing.T) {
 	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce+1, nonce)
-	delegatedTo, ok, err := ts.GetDelegatedDesignation(authority)
+	delegatedTo, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, accounts.InternAddress(auth.Address), delegatedTo)
+}
+
+func TestECDSADisabledDelegationRejectsOrdinaryTxAndSkipsAuthorization(t *testing.T) {
+	const gasLimit = 1_000_000
+	auth, authority := eip2780TestAuthorization()
+	cfg := eip2780TestConfig(t)
+	cfg.BogotaTime = new(uint64)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	wallet := accounts.InternAddress(common.Address{19: 0x42})
+	indicator := types.AddressToECDSADisabledDelegation(wallet)
+	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	evm := newTestEVM(ts, cfg, gasLimit)
+	recipient := accounts.InternAddress(common.Address{19: 0x30})
+	msg := newSimpleTransferMsg(authority, recipient, 100_000, true)
+	msg.SetCheckTransaction(true)
+	_, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.ErrorIs(t, err, ErrSenderNoEOA)
+
+	msg = newSimpleTransferMsg(accounts.InternAddress(common.Address{19: 0x40}), recipient, 100_000, true)
+	msg.SetAuthorizations([]types.Authorization{auth})
+	result, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, indicator, got)
+	nonce, err := ts.GetNonce(authority)
+	require.NoError(t, err)
+	require.Equal(t, auth.Nonce, nonce)
 }
 
 func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
@@ -427,7 +458,7 @@ func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
 	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce, nonce)
-	_, ok, err := ts.GetDelegatedDesignation(authority)
+	_, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.False(t, ok)
 }
@@ -586,6 +617,29 @@ func TestEIP2780DelegationTargetAccessUsesWarmCost(t *testing.T) {
 	require.NoError(t, result.Err)
 	require.Equal(t, intrinsic.ExecutionGas+params.WarmStorageReadCostEIP2929, result.BlockExecutionGasUsed)
 	require.Zero(t, result.BlockStateGasUsed)
+}
+
+func TestECDSADisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = new(uint64)
+	used := func(code []byte) uint64 {
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.SetCode(recipient, code, tracing.CodeChangeUnspecified))
+		evm := newTestEVM(ts, cfg, blockGasLimit)
+		msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
+		result, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		return result.BlockExecutionGasUsed
+	}
+	enabled := used(types.AddressToDelegation(delegatedTo))
+	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
+	require.Equal(t, enabled, used(types.AddressToECDSADisabledDelegation(delegatedTo)))
 }
 
 func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing.T) {
@@ -1916,9 +1970,8 @@ func TestPrecompileCallRunsOutOfGas(t *testing.T) {
 	require.False(t, PrecompileCallRunsOutOfGas(hash(need), beforeFloor))
 }
 
-// TestSenderWithDelegationDesignatorIsNotEOABeforePrague pins that the EIP-7702 exemption
-// from EIP-3607 starts at Prague: before it, a sender whose code is a delegation designator
-// is a contract like any other.
+// Before Prague, EIP-3607 rejects senders whose code matches the EIP-7702
+// delegation indicator just as it rejects senders with any other code.
 func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
 	const blockGasLimit = 1_000_000
 	const gasLimit = 100_000
@@ -1961,5 +2014,28 @@ func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
 			}
 			require.ErrorIs(t, err, ErrSenderNoEOA)
 		})
+	}
+}
+
+func TestNestedReadErrorFailsMessage(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("header read failed")
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	outer, inner := common.HexToAddress("0xc0de"), common.HexToAddress("0xc0df")
+	outerCode := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH20)}
+	outerCode = append(outerCode, inner[:]...)
+	outerCode = append(outerCode, byte(vm.PUSH2), 0x20, 0, byte(vm.CALL), byte(vm.STOP))
+	for _, hashErr := range []error{nil, readErr} {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetCode(accounts.InternAddress(outer), outerCode, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(inner), []byte{byte(vm.PUSH1), 9, byte(vm.BLOCKHASH), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		evm := vm.NewEVM(evmtypes.BlockContext{
+			CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000, BlockNumber: 10,
+			GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, hashErr },
+		}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true})
+		result, err := ApplyMessage(evm, newSimpleTransferMsg(sender, accounts.InternAddress(outer), 200_000, true), new(GasPool).AddGas(1_000_000), true, false, nil)
+		require.ErrorIs(t, err, hashErr)
+		require.Equal(t, hashErr == nil, result != nil)
 	}
 }

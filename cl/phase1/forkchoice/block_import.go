@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"bytes"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -32,7 +34,7 @@ type preparedAttestingIndices struct {
 }
 
 type preparedPostState struct {
-	randaoMixes         solid.HashVectorSSZ
+	randaoMixes         []byte
 	randaoDelta         randaoDelta
 	participationEpoch  uint64
 	participation       *solid.ParticipationBitList
@@ -69,8 +71,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 	}
 	postState.ProposerLookahead().CopyTo(prepared.proposerLookahead)
 	if postState.Slot()%cfg.SlotsPerEpoch == 0 {
-		prepared.randaoMixes = solid.NewHashVector(int(cfg.EpochsPerHistoricalVector))
-		postState.RandaoMixes().CopyTo(prepared.randaoMixes)
+		prepared.randaoMixes = bytes.Clone(postState.RandaoMixes().Bytes())
 	} else {
 		prepared.randaoDelta = randaoDelta{
 			epoch: state.Epoch(postState),
@@ -186,9 +187,11 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
 		return false, err
 	}
-	if _, ok := f.proposerLookahead.Get(blockEpoch); !ok {
-		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
+	proposerLookahead := prepared.proposerLookahead
+	if parentLookahead, ok := f.proposerLookahead.Peek(block.ParentRoot); ok && bytes.Equal(parentLookahead.Bytes(), proposerLookahead.Bytes()) {
+		proposerLookahead = parentLookahead
 	}
+	f.proposerLookahead.Add(blockRoot, proposerLookahead)
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)
@@ -210,6 +213,12 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		source := &blockAttestationSource{state: postState, root: blockRoot, attestingIndices: prepared.attestingIndices[i]}
 		if err := f.onAttestationLocked(attestation, true, source); err != nil {
 			log.Debug("[OnBlock] block attestation not applied", "slot", block.Slot, "err", err)
+		}
+		return true
+	})
+	block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
+		if err := f.onBlockAttesterSlashingLocked(slashing, blockVersion, block.Slot); err != nil {
+			log.Debug("[OnBlock] block attester slashing not applied", "slot", block.Slot, "err", err)
 		}
 		return true
 	})

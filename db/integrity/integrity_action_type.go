@@ -126,6 +126,8 @@ const (
 	// publishing snapshots for external distribution.
 	Publishable Check = "Publishable"
 
+	AccessorSalt Check = "AccessorSalt"
+
 	// ReceiptRootIntegrity verifies that receipts from RCache domain produce receipt roots
 	// matching block headers. Reads receipts from RCache, computes the receipt root via
 	// DeriveSha, and compares it with block.header.ReceiptHash. Similar to StateRootVerifyByHistory
@@ -150,6 +152,8 @@ const (
 	CaplinBlocks Check = "CaplinBlocks"
 
 	CaplinState Check = "CaplinState"
+
+	CaplinStateReplay Check = "CaplinStateReplay"
 
 	// TorrentPieces re-hashes data files against their .torrent piece hashes. With
 	// --file-integrity-cache it runs as a pre-pass, otherwise from the check loop when
@@ -177,13 +181,13 @@ const (
 // FastChecks is ordered cheapest → heaviest so time-budgeted runs give unused
 // budget to the heavier checks at the tail.
 var FastChecks = []Check{
-	Publishable, BlockEntryCounts, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
+	Publishable, BlockEntryCounts, AccessorSalt, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
 	ReceiptsNoDups, RCacheNoDups, ReceiptRootIntegrity, InvertedIndex, CommitmentRoot, CommitmentKvi,
 	HistoryNoSystemTxs, CommitmentHistVal, StateRootVerifyByHistory,
 }
 
 var (
-	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount, CommitmentClaims}
+	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinStateReplay, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount, CommitmentClaims}
 	DeprecatedChecks = []Check{
 		CommitmentKvDeref, // StateVerify - will overcome
 		StateProgress,

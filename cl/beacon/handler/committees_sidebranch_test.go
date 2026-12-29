@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -179,6 +180,14 @@ func TestGetCommitteesCanonicalAncestor(t *testing.T) {
 		require.Equal(t, committeesOf(t, requested, e, slotsPerEpoch), body.Data, "epoch %d", e)
 	}
 	require.Equal(t, 1, stateReads)
+
+	t.Run("missing randao mix", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(2*slotsPerEpoch))
+		}))
+		rec := requireCommitteeStatus(t, h, stateID, epoch+2, http.StatusNotFound)
+		require.Contains(t, rec.Body.String(), "randao mix")
+	})
 }
 
 func TestGetCommitteesCanonicalAncestorWithExpiredHeadSeed(t *testing.T) {

@@ -240,6 +240,10 @@ func (sc *sendersBatch) info(cacheView kvcache.CacheView, id uint64) (uint64, ui
 	if !ok {
 		return 0, uint256.Int{}, accounts.CodeHash{}, ErrSenderIDNotRegistered
 	}
+	return accountInfo(cacheView, addr)
+}
+
+func accountInfo(cacheView kvcache.CacheView, addr common.Address) (uint64, uint256.Int, accounts.CodeHash, error) {
 	encoded, err := cacheView.Get(addr[:])
 	if err != nil {
 		return 0, uint256.Int{}, accounts.EmptyCodeHash, err

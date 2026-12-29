@@ -290,9 +290,9 @@ func runDatadirMode(ctx context.Context, logger log.Logger, dataDir, privAPI, lo
 			return fmt.Errorf("failed to register %s API: %w", api.Namespace, err)
 		}
 	}
-	// NonBlockingAcquire so BeginRo fails fast instead of blocking MCP
+	// RequestAcquire so BeginRo fails fast instead of blocking MCP
 	// handlers when all DB read slots are held.
-	client := rpc.DialInProcWithContext(kv.WithNonBlockingAcquire(ctx), rpcSrv, logger)
+	client := rpc.DialInProcWithContext(kv.WithRequestAcquire(ctx), rpcSrv, logger)
 	defer client.Close()
 
 	srv := mcpserver.NewErigonMCPServer(client, logDir, false)

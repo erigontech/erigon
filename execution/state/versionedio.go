@@ -22,7 +22,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -75,7 +74,7 @@ type ReadHeader struct {
 	Version    Version
 	internal   bool // conflict-detection only; excluded from the block access list
 	fromRecord bool // a field read the account record served, as the field had no cell
-	wiped      bool // a balance read of the zero a destruct left, at the destruct's version
+	wiped      bool // the field was cleared by the self-destruct at Version
 	accSource  AccountSource
 }
 
@@ -126,6 +125,9 @@ type ReadSet struct {
 	// slotMapPeak is the most slots each kept storage map has held: a cleared
 	// map keeps the buckets it grew.
 	slotMapPeak map[accounts.Address]int
+	// flatPeak is the same for the maps flatLens lists, in its order. A pointer
+	// keeps the set small for the executor, which never reuses it.
+	flatPeak *[9]int
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
@@ -133,18 +135,47 @@ type ReadSet struct {
 	access AccessSet
 }
 
+func (s *ReadSet) flatLens() [9]int {
+	return [9]int{
+		len(s.address), len(s.balance), len(s.nonce), len(s.incarnation), len(s.selfDestruct),
+		len(s.createContract), len(s.code), len(s.codeHash), len(s.codeSize),
+	}
+}
+
 func (s *ReadSet) entries() int {
 	n := len(s.address) + len(s.balance) + len(s.nonce) + len(s.incarnation) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
-	// Slots, not addresses: one contract's slot map is what a reused set keeps,
-	// and a map never shrinks back.
 	for _, inner := range s.storage {
 		n += len(inner)
 	}
 	return n
 }
 
+// pinned reports the entries the maps of this set have room for, not the
+// entries they hold: a cleared map keeps its buckets.
+func (s *ReadSet) pinned() int {
+	n := 0
+	for i, l := range s.flatLens() {
+		if s.flatPeak != nil {
+			l = max(l, s.flatPeak[i])
+		}
+		n += l
+	}
+	// Slots, not addresses: one contract's slot map is what a reused set keeps,
+	// and a map never shrinks back.
+	for addr, inner := range s.storage {
+		n += max(s.slotMapPeak[addr], len(inner))
+	}
+	return n
+}
+
 func (s *ReadSet) clearForReuse() {
+	if s.flatPeak == nil {
+		s.flatPeak = new([9]int)
+	}
+	for i, l := range s.flatLens() {
+		s.flatPeak[i] = max(s.flatPeak[i], l)
+	}
 	clear(s.address)
 	clear(s.balance)
 	clear(s.nonce)
@@ -376,10 +407,7 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	return len(s.storage[addr]) > 0
 }
 
-// setHeader records a header-only read (zero value) at (addr, path, key).
-// Used on the dependency-conflict paths where readCore records the
-// read purely for ValidateVersion's version check — the value is never
-// consulted there (it was zero in the legacy VersionedRead path too).
+// SetHeader records the path's zero value with the given dependency.
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
 	switch path {
 	case AddressPath:
@@ -694,12 +722,11 @@ func (s ReadSet) RangeFullHeaders(yield func(accounts.Address, AccountPath, acco
 
 // WriteHeader holds the metadata shared by all types of versioned write.
 type WriteHeader struct {
-	Address    accounts.Address
-	Key        accounts.StorageKey
-	Version    Version
-	Path       AccountPath
-	CodeReason tracing.CodeChangeReason // For CodePath, determines how the BAL represents the write.
-	valStatus  valueStatus
+	Address   accounts.Address
+	Key       accounts.StorageKey
+	Version   Version
+	Path      AccountPath
+	valStatus valueStatus
 }
 
 func (h WriteHeader) String() string {
@@ -720,10 +747,11 @@ func (h WriteHeader) Deletes() bool { return h.valStatus == ValueDeleted }
 // step of an intra-tx oscillation.
 type VersionedWrite[T any] struct {
 	WriteHeader
-	Val   T
-	orig  T
-	cell  *WriteCell[T]
-	entry *AddressEntry
+	Val       T
+	orig      T
+	cell      *WriteCell[T]
+	entry     *AddressEntry
+	journaled uint64 // storage: journal.slotEpoch of the slot's latest journal entry
 }
 
 // prevFromRecord returns the slot's value before this write, empty if it had none, or nil when
@@ -2911,11 +2939,7 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			if tr, ok := rs.address[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
-			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
-			if w.CodeReason == tracing.CodeChangeAdoption {
-				change.Bytecode, change.CodeHash = nil, w.Val.Hash
-			}
-			account.code.recordWrite(change.Index, change)
+			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
@@ -3033,7 +3057,7 @@ type accountState struct {
 	changes             types.AccountChanges
 	balance             fieldTracker[uint256.Int]
 	nonce               fieldTracker[uint64]
-	code                fieldTracker[types.CodeChange]
+	code                fieldTracker[accounts.Code]
 	balanceValue        g.Option[uint256.Int]               // tracks latest seen balance
 	initialBalanceValue g.Option[uint256.Int]               // tracks pre-block balance for net-zero detection
 	storageReadValues   map[accounts.StorageKey]uint256.Int // original read values for net-zero detection
@@ -3136,24 +3160,26 @@ func applyToNonce(nt *fieldTracker[uint64], ac *types.AccountChanges) {
 	})
 }
 
-func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, initialCodeEmpty bool) {
+func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, initialCodeEmpty bool) {
 	// A first code change back to empty when pre-block code was already empty
 	// (e.g. an EIP-7702 delegation set then cleared in the same tx) is a net-zero
 	// change and is omitted, matching EELS's post-vs-pre code-hash diff.
 	firstFiltered := false
-	ct.changes.apply(func(_ uint32, value types.CodeChange) {
+	ct.changes.apply(func(idx uint32, value accounts.Code) {
 		if !firstFiltered {
 			firstFiltered = true
-			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
+			if initialCodeEmpty && len(value.Bytes) == 0 {
 				return
 			}
 		}
-		value.Bytecode = bytes.Clone(value.Bytecode)
-		ac.CodeChanges = append(ac.CodeChanges, &value)
+		ac.CodeChanges = append(ac.CodeChanges, &types.CodeChange{
+			Index:    idx,
+			Bytecode: bytes.Clone(value.Bytes),
+		})
 	})
 }
 
-// changeTracker keeps the last write at each block access index. Inline bytecode
+// changeTracker keeps the last write at each block access index. Bytecode
 // is borrowed here and copied by applyToCode so the block access list owns its bytes.
 type changeTracker[T any] struct {
 	entries map[uint32]T
@@ -3264,6 +3290,10 @@ func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint
 
 func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
+}
+
+func (account *accountState) applyWriteCode(val accounts.Code, accessIndex uint32) {
+	account.code.recordWrite(accessIndex, val)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {
@@ -3505,10 +3535,26 @@ func anyCommonKey[K comparable, A, B any](a map[K]A, b map[K]B) bool {
 	return false
 }
 
-// DependsOn reports whether a write of h can invalidate a read in s: a read of the same
-// cell, or any read of the address when h changes the account lifecycle.
+// A balance or nonce write can revive an account without writing its code hash.
+// A wiped hash then changes from NilCodeHash to EmptyCodeHash.
+const codeHashRevivalPaths uint16 = 1<<BalancePath | 1<<NoncePath
+
+// DependencyMask includes the paths to index for this read. Whole-account
+// writes already match every path at the address.
+func (h ReadHeader) DependencyMask(path AccountPath) uint16 {
+	mask := uint16(1) << path
+	if h.wiped && path == CodeHashPath {
+		mask |= codeHashRevivalPaths
+	}
+	return mask
+}
+
+// DependsOn reports whether a write of h can invalidate a read in s.
 func (s ReadSet) DependsOn(h WriteHeader) bool {
 	if _, ok := s.getHeader(h.Address, h.Path, h.Key); ok {
+		return true
+	}
+	if codeHashRevivalPaths&(1<<h.Path) != 0 && s.codeHash[h.Address].wiped {
 		return true
 	}
 	return h.Path.AffectsAccountLifecycle() && s.hasAnyReadAt(h.Address)

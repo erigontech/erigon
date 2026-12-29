@@ -502,37 +502,42 @@ func (p *PersistentBlockCollector) dbSize() uint64 {
 	return size
 }
 
-func (p *PersistentBlockCollector) decodeBlock(v []byte) (*types.Block, error) {
+func (p *PersistentBlockCollector) decodePayload(v []byte) (*cltypes.Eth1Block, []byte, error) {
 	if len(v) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	v, err := utils.DecompressSnappy(v, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(v) < blockPrefixLen {
-		return nil, fmt.Errorf("persistent block value too short: have %d, want at least %d", len(v), blockPrefixLen)
+		return nil, nil, fmt.Errorf("persistent block value too short: have %d, want at least %d", len(v), blockPrefixLen)
 	}
 
 	version := clparams.StateVersion(v[0])
-	parentRoot := common.BytesToHash(v[1:blockPrefixLen])
-	requestsHash := common.Hash{}
-
+	prefixLen := blockPrefixLen
 	if version >= clparams.ElectraVersion {
+		prefixLen = electraBlockPrefixLen
 		if len(v) < electraBlockPrefixLen {
-			return nil, fmt.Errorf("persistent block value too short for execution requests: have %d, want at least %d", len(v), electraBlockPrefixLen)
+			return nil, nil, fmt.Errorf("persistent block value too short for execution requests: have %d, want at least %d", len(v), electraBlockPrefixLen)
 		}
-		requestsHash = common.BytesToHash(v[blockPrefixLen:electraBlockPrefixLen])
-		v = v[electraBlockPrefixLen:]
-	} else {
-		v = v[blockPrefixLen:]
 	}
 
 	executionPayload := cltypes.NewEth1Block(version, p.beaconChainCfg)
-	if err := executionPayload.DecodeSSZ(v, int(version)); err != nil {
+	if err := executionPayload.DecodeSSZ(v[prefixLen:], int(version)); err != nil {
+		return nil, nil, err
+	}
+	return executionPayload, v[:prefixLen], nil
+}
+
+func (p *PersistentBlockCollector) decodeBlock(v []byte) (*types.Block, error) {
+	executionPayload, prefix, err := p.decodePayload(v)
+	if err != nil || executionPayload == nil {
 		return nil, err
 	}
+	parentRoot := common.BytesToHash(prefix[1:blockPrefixLen])
+	requestsHash := common.BytesToHash(prefix[blockPrefixLen:])
 
 	body := executionPayload.Body()
 	txs, err := execution_client.DecodePayloadTransactions(executionPayload)
@@ -698,6 +703,14 @@ func (p *PersistentBlockCollector) doForkChoiceUpdate(ctx context.Context, lastB
 
 // HasBlock checks if a block with the given number is already in the collector
 func (p *PersistentBlockCollector) HasBlock(blockNumber uint64) bool {
+	return p.hasBlock(blockNumber, nil)
+}
+
+func (p *PersistentBlockCollector) HasBlockHash(blockNumber uint64, hash common.Hash) bool {
+	return p.hasBlock(blockNumber, &hash)
+}
+
+func (p *PersistentBlockCollector) hasBlock(blockNumber uint64, hash *common.Hash) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -715,15 +728,23 @@ func (p *PersistentBlockCollector) HasBlock(blockNumber uint64) bool {
 		// Keys are prefixed with block number (8 bytes big-endian)
 		prefix := make([]byte, 8)
 		binary.BigEndian.PutUint64(prefix, blockNumber)
-		k, _, err := cursor.Seek(prefix)
+		k, v, err := cursor.Seek(prefix)
 		if err != nil {
 			return err
 		}
 		// Check if the key starts with our block number
 		hasBlock = len(k) >= 8 && binary.BigEndian.Uint64(k[:8]) == blockNumber
+		if hasBlock && hash != nil {
+			payload, _, err := p.decodePayload(v)
+			if err != nil {
+				return err
+			}
+			hasBlock = payload != nil && payload.BlockHash == *hash
+		}
 		return nil
 	}); err != nil {
 		p.logger.Warn("[BlockCollector] Failed to check for block", "err", err)
+		return false
 	}
 
 	return hasBlock

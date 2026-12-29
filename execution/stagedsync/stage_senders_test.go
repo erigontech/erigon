@@ -283,7 +283,7 @@ func TestSendersRegisteredRecovery(t *testing.T) {
 	require.NoError(stages.SaveStageProgress(tx, stages.Bodies, 1))
 
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, signer, signed(recoveredKey)))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, signer, signed(recoveredKey)))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, "", m.BlockReader, readAheader)
 	require.NoError(stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -321,7 +321,7 @@ func TestSendersAttachesSendersToCachedBody(t *testing.T) {
 	hash, body := writeSignedBlock(t, tx, header, key)
 	readAheader := exec.NewBlockReadAheader()
 	readAheader.AddHeaderAndBody(m.Ctx, nil, nil, header, body)
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -359,7 +359,7 @@ func TestSendersWritesBALBlockSenders(t *testing.T) {
 	readAheader := exec.NewBlockReadAheader()
 	readAheader.AddHeaderAndBody(m.Ctx, nil, nil, header, body)
 	readAheader.AddBlockAccessList(hash, types.NewBlockAccessListSidecar(types.BlockAccessList{{Address: common.Address{0x02}}}))
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -380,7 +380,7 @@ func TestSendersRecoversWhenRegisteredRecoveryFails(t *testing.T) {
 	hash, _ := writeSignedBlock(t, tx, header, key)
 	unsigned := types.Transactions{&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000}, GasPrice: u256.Num1}}
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), unsigned))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), unsigned))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -529,7 +529,7 @@ func TestSendersMixesRegisteredAndRecoveredBlocks(t *testing.T) {
 	require.NoError(stages.SaveStageProgress(tx, stages.Bodies, 2))
 
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hashes[1], exec.StartSendersRecovery(m.Ctx, signer, registered))
+	readAheader.AddSendersRecovery(hashes[1], exec.StartSendersRecovery(m.Ctx, nil, signer, registered))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, "", m.BlockReader, readAheader)
 	require.NoError(stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 2, m.Ctx, log.New()))

@@ -46,7 +46,7 @@ func TestCloseAndRemoveFiles_RemovesIndexesItNeverOpened(t *testing.T) {
 	s := NewDirtySegment(snaptype2.Headers, ver, 0, 1000, false)
 	require.NoError(t, s.Open(dir), "the segment opens its data without its indexes")
 
-	s.closeAndRemoveFiles()
+	s.closeAndRemoveFiles(nil)
 
 	require.NoFileExists(t, segPath)
 	require.NoFileExists(t, idxPath, "index outlived the segment it points into")

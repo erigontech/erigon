@@ -27,7 +27,7 @@ import (
 	"runtime"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
 

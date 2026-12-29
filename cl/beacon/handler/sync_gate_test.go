@@ -221,6 +221,7 @@ func TestBlockProductionRefusesHeadBehindImportedBlocks(t *testing.T) {
 
 func TestBlockProductionRefusesHistoricSlot(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	handler.beaconChainCfg.InitializeForkSchedule()
 	targetSlot := postState.Slot() + 1
@@ -295,7 +296,7 @@ func TestValidatorEndpointsRefuseHeadBehindImportedBlocks(t *testing.T) {
 		{http.MethodPost, "/eth/v1/validator/duties/attester/0", `["1"]`},
 		{http.MethodGet, "/eth/v1/validator/duties/proposer/0", ""},
 		{http.MethodGet, "/eth/v2/validator/duties/proposer/0", ""},
-		{http.MethodPost, "/eth/v1/validator/duties/sync/0", `["1"]`},
+		{http.MethodPost, "/eth/v1/validator/duties/sync/1", `["1"]`},
 		{http.MethodPost, "/eth/v1/validator/duties/ptc/0", `["1"]`},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {

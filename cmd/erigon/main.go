@@ -27,7 +27,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cmd/erigon/node"
+	"github.com/erigontech/erigon/cmd/utils"
 	erigonapp "github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -36,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/diagnostics/syscheck"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/types"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/spec/ruletrace"
@@ -59,6 +63,14 @@ func main() {
 }
 
 func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
+	var devnet *clparams.DevnetConfig
+	if !cliCtx.Bool(utils.ExternalConsensusFlag.Name) && cliCtx.String(utils.ChainFlag.Name) != networkname.Dev {
+		devnet, err = clparams.ReadDevnetConfig(cliCtx.String(utils.CaplinCustomConfigFlag.Name), cliCtx.String(utils.CaplinCustomGenesisFlag.Name))
+		if err != nil {
+			return err
+		}
+	}
+
 	logger, tracer, metricsMux, pprofMux, err := debug.Setup(ctx, cliCtx, true /* rootLogger */)
 	if err != nil {
 		return
@@ -66,6 +78,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 	syscheck.CheckKernelAllocationHints(ctx, logger)
 	go crypto.PrefaultKeccakCache()
+	go types.PrefaultSenderCache()
 
 	debugMux := cmp.Or(metricsMux, pprofMux)
 
@@ -87,6 +100,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 
 	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg.CaplinConfig.Devnet = devnet
 
 	// After the flags are applied, so --spec.trace and SPEC_TRACE_COMPONENTS
 	// decide this together. Components resolve the provider when they report,

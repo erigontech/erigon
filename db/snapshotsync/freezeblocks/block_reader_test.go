@@ -54,14 +54,14 @@ import (
 )
 
 // createTestSegmentFile creates a minimal snapshot segment file for testing
-func createTestSegmentFile(t testing.TB, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
+func createTestSegmentFile(t testing.TB, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger, payload ...byte) {
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer c.Close()
 	c.DisableFsync()
-	err = c.AddWord([]byte{1})
+	err = c.AddWord(append([]byte{1}, payload...))
 	require.NoError(t, err)
 	err = c.Compress()
 	require.NoError(t, err)

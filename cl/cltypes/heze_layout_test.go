@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,8 +67,9 @@ func TestHezeBeaconBodyDropsEth1Fields(t *testing.T) {
 	require.NoError(t, err)
 	encoded, err := heze.EncodeSSZ(nil)
 	require.NoError(t, err)
-	// eth1_data (72 bytes) and the deposits offset (4 bytes) are gone.
-	require.Equal(t, len(gloasEncoded)-72-4, len(encoded))
+	// eth1_data (72 bytes) and the deposits offset (4 bytes) are gone, and the parent execution
+	// requests carry two more list offsets.
+	require.Equal(t, len(gloasEncoded)-72-4+2*4, len(encoded))
 
 	root, err := heze.HashSSZ()
 	require.NoError(t, err)
@@ -144,13 +146,13 @@ func TestHezeBeaconBodyJSONRejectsRemovedFields(t *testing.T) {
 		for _, value := range []any{eth1, []any{}, nil} {
 			fields := marshalBodyFields(t, clparams.HezeVersion)
 			fields[name] = value
-			require.ErrorContains(t, unmarshalBody(t, clparams.HezeVersion, fields), "removed field", "%s=%v", name, value)
+			require.ErrorContains(t, unmarshalBody(t, clparams.HezeVersion, fields), "heze beacon body contains "+strings.ToLower(name), "%s=%v", name, value)
 		}
 	}
 	valid, err := json.Marshal(marshalBodyFields(t, clparams.HezeVersion))
 	require.NoError(t, err)
 	duplicate := append([]byte(`{"deposits":[],"deposits":null,`), valid[1:]...)
-	require.ErrorContains(t, json.Unmarshal(duplicate, NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)), "removed field")
+	require.ErrorContains(t, json.Unmarshal(duplicate, NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)), "heze beacon body contains deposits")
 	require.NoError(t, json.Unmarshal(valid, NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)))
 }
 

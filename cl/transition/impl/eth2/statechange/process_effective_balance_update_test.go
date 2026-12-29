@@ -17,6 +17,7 @@
 package statechange
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -117,4 +118,90 @@ func setEffectiveBalanceCase(t testing.TB, s *state.CachingBeaconState, index in
 	require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(index, effectiveBalance))
 	require.NoError(t, s.SetValidatorBalance(index, balance))
 	require.NoError(t, s.SetWithdrawalCredentialForValidatorAtIndex(index, credentials))
+}
+
+func TestProcessEffectiveBalanceUpdatesWordBoundaries(t *testing.T) {
+	for _, name := range []string{"sparse", "dense", "hook"} {
+		t.Run(name, func(t *testing.T) {
+			const n = 2053
+			s := newRewardsTestState(t, n)
+			upgradeTo(t, s, clparams.FuluVersion)
+			cfg := s.BeaconConfig()
+			high := cfg.MinActivationBalance
+			low := high - 2*cfg.EffectiveBalanceIncrement
+			changed := map[int]bool{0: true, 63: true, 64: true, 65: true, 1023: true, 1024: true, n - 1: true}
+			for i := range n {
+				if name == "dense" || changed[i] {
+					require.NoError(t, s.SetValidatorBalance(i, low))
+				} else {
+					require.NoError(t, s.SetValidatorBalance(i, high+2*cfg.EffectiveBalanceIncrement))
+				}
+			}
+			original, err := s.HashSSZ()
+			require.NoError(t, err)
+			cp, err := s.Copy()
+			require.NoError(t, err)
+			if name == "hook" {
+				stop := errors.New("stop")
+				var seen []int
+				cp.SetEvents(raw.Events{OnNewValidatorEffectiveBalance: func(i int, balance uint64) error {
+					seen = append(seen, i)
+					if i == 64 {
+						return stop
+					}
+					return nil
+				}})
+				require.ErrorIs(t, ProcessEffectiveBalanceUpdates(cp), stop)
+				require.Equal(t, []int{0, 63, 64}, seen)
+			} else {
+				require.NoError(t, ProcessEffectiveBalanceUpdates(cp))
+			}
+			for i := range n {
+				want := high
+				if name == "dense" || changed[i] && (name != "hook" || i < 64) {
+					want = low
+				}
+				got, err := cp.ValidatorEffectiveBalance(i)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "index %d", i)
+			}
+			requireWarmRootEqualsColdRoot(t, cp)
+			after, err := s.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, original, after)
+			requireWarmRootEqualsColdRoot(t, s)
+		})
+	}
+}
+
+func TestProcessEffectiveBalanceUpdatesHookChangesFork(t *testing.T) {
+	s := newRewardsTestState(t, 2053)
+	upgradeTo(t, s, clparams.DenebVersion)
+	cfg := s.BeaconConfig()
+	high := cfg.MinActivationBalance
+	setEffectiveBalanceCase(t, s, 0, high, high-2*cfg.EffectiveBalanceIncrement, common.Hash{})
+	setEffectiveBalanceCase(t, s, 1, high, high*2, common.Hash{byte(cfg.CompoundingWithdrawalPrefix)})
+	s.SetEvents(raw.Events{OnNewValidatorEffectiveBalance: func(index int, _ uint64) error {
+		if index == 0 {
+			s.SetVersion(clparams.ElectraVersion)
+		}
+		return nil
+	}})
+	require.NoError(t, ProcessEffectiveBalanceUpdates(s))
+	got, err := s.ValidatorEffectiveBalance(1)
+	require.NoError(t, err)
+	require.Equal(t, high*2, got)
+}
+
+func TestProcessEffectiveBalanceUpdatesShortBalances(t *testing.T) {
+	s := newRewardsTestState(t, 2053)
+	cfg := s.BeaconConfig()
+	low := cfg.MinActivationBalance - 2*cfg.EffectiveBalanceIncrement
+	setEffectiveBalanceCase(t, s, 0, cfg.MinActivationBalance, low, common.Hash{})
+	s.Balances().Pop()
+
+	require.ErrorIs(t, ProcessEffectiveBalanceUpdates(s), raw.ErrInvalidValidatorIndex)
+	got, err := s.ValidatorEffectiveBalance(0)
+	require.NoError(t, err)
+	require.Equal(t, low, got)
 }

@@ -579,15 +579,12 @@ func (br *BlockRetire) MergeBlocks(
 		return false, nil
 	}
 	merged = true
-	// Capture every merged-file name so we can fire
-	// NotifyOnFilesChange after the merge — drives the Provider's
-	// onChange hook (inv.AddFile). Without it the merged entry never
-	// lands in Inventory, straddleBlockFileForType returns nil at
-	// unwind time, the rebuild loop is empty, and the stale wider
-	// .seg stays on disk past the new EL head (live-caught 2026-06-17
-	// soak v11 iter 1 mode_b).
+	// Every merged-file name is captured so NotifyOnFilesChange can fire after
+	// the merge: without it the merged entry never reaches the Inventory and
+	// the unwind's rebuild loop finds nothing to replace the wider file with.
 	var mergedFiles []string
 	onMerge := func(mergedFileNames []string) error {
+		merged = true
 		if notifier != nil && !reflect.ValueOf(notifier).IsNil() { // notify about new snapshots of any size
 			notifier.OnNewSnapshot()
 		}
@@ -624,6 +621,9 @@ func (br *BlockRetire) MergeBlocks(
 	}
 	if err := merger.Merge(ctx, &snapshots.BaseRoSnapshots, snapshots.Types(), rangesToMerge, snapshots.Dir(), true /* doIndex */, onMerge, captureDelete); err != nil {
 		return false, err
+	}
+	if !merged {
+		return false, nil
 	}
 
 	// remove old garbage files
@@ -1223,8 +1223,8 @@ var bufPool = sync.Pool{
 	},
 }
 
-// DumpTxs - [from, to)
-// Format: hash[0]_1byte + sender_address_20bytes + txnRlp
+// DumpTxs writes [from, to) as hash[0] + sender_address_20bytes + txnRlp.
+// A system transaction without an EthTx row produces an empty record.
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()

@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Executable slots guaranteed per account. The pool caps frame transactions per proxy at max(1, AccountSlots).
+	AccountSlots        uint64 // Per-sender spam threshold for ordinary transactions from peers. The count includes frame transactions.
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction
@@ -134,14 +134,13 @@ const (
 	FrameStateChanged          // Revalidation or payer reservation failed after admission; the transaction may be retried
 	NonceTooDistant            // Gap exceeds MaxNonceGap; the transaction can be retried after the gap shrinks
 	QueuedDormant              // The sender's queued transactions exceeded the dormancy threshold.
-	ErrGetSenderInfo           // Error getting sender nonce/balance from state during validation
+	ErrGetSenderInfo           // Error getting sender or authority state during validation
 	TipAboveFeeCap             // EIP-1559: max priority fee per gas cannot exceed max fee per gas
 	DelegatedNonceGap          // Delegated account transaction nonce is not currently executable
 	DelegatedTxnLimit          // Delegated account already has an executable transaction
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
-	FrameProxyLimit
 	FrameSignerLimit
 )
 
@@ -227,8 +226,6 @@ func (r DiscardReason) String() string {
 		return "EIP-7702 transaction with authority already reserved"
 	case InvalidFrame:
 		return "frame transaction failed validation"
-	case FrameProxyLimit:
-		return "frame proxy transaction limit reached"
 	case FrameValidationUnavailable:
 		return "frame transaction validation unavailable"
 	case FrameStateChanged:
@@ -238,7 +235,7 @@ func (r DiscardReason) String() string {
 	case QueuedDormant:
 		return "queued sender dormant: no on-chain state change for too long"
 	case ErrGetSenderInfo:
-		return "error getting sender state during tx validation"
+		return "error getting account state during tx validation"
 	case TipAboveFeeCap:
 		return "max priority fee per gas higher than max fee per gas"
 	case DelegatedNonceGap:

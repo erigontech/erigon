@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/disk"
@@ -1761,6 +1762,8 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.E3EfFiles(ctx, db, failFast, fromStep)
 		case integrity.HistoryVi:
 			return integrity.HistoryValueAccessorFiles(ctx, db, failFast, fromStep, logger)
+		case integrity.AccessorSalt:
+			return integrity.CheckAccessorSalt(ctx, db, failFast, fromStep, logger)
 		case integrity.HistoryNoSystemTxs:
 			return integrity.HistoryCheckNoSystemTxs(ctx, db, blockReader)
 		case integrity.StateProgress:
@@ -1783,6 +1786,9 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return err
 			}
 			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
+		case integrity.CaplinStateReplay:
+			beaconBlocks := freezeblocks.NewBeaconSnapshotReader(res.CaplinSnaps, nil, res.BeaconConfig)
+			return integrity.CheckCaplinStateReplay(ctx, integrity.SamplerCfg{Seed: sc.Seed, SampleRatio: sc.SampleRatio / integrity.CaplinStateReplaySampleDivisor}, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
@@ -2202,7 +2208,7 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 
 	// Open MDBX without Accede so it creates the DB if needed (memState-only setups have no chaindata).
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
@@ -2225,7 +2231,7 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 func doVerifyHistory(ctx context.Context, cliCtx *cli.Command, logger log.Logger) error {
 	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
@@ -2336,7 +2342,7 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 
 	to := int64(-1)
 	for table := range stateSnapTypes.KeyValueGetters {
-		if table == kv.PtcWindowEpochTable {
+		if table == kv.PtcWindowEpochTable || table == kv.PQRegistrations {
 			continue
 		}
 		uto, empty, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
@@ -2352,16 +2358,21 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 		to = int64(uto)
 	}
 
-	ptcWindowEpochRequired := to >= 0 && uint64(to) > stateSnapTypes.GloasForkSlot
-	ptcWindowEpochTo := int64(-1)
-	if ptcWindowEpochRequired {
-		ptcWindowEpochTo = to
-	}
-	if _, _, err := CheckFilesForSchema(caplinSchema.GetState(kv.PtcWindowEpochTable), CheckFilesParams{
-		checkLastFileTo: ptcWindowEpochTo,
-		emptyOk:         !ptcWindowEpochRequired,
-	}); err != nil {
-		return err
+	for table, forkSlot := range map[string]uint64{
+		kv.PtcWindowEpochTable: stateSnapTypes.GloasForkSlot,
+		kv.PQRegistrations:     stateSnapTypes.HezeForkSlot,
+	} {
+		required := to >= 0 && uint64(to) > forkSlot
+		requiredTo := int64(-1)
+		if required {
+			requiredTo = to
+		}
+		if _, _, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
+			checkLastFileTo: requiredTo,
+			emptyOk:         !required,
+		}); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -2908,11 +2919,11 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 
 	var beaconConfig *clparams.BeaconChainConfig
 	if chainName == "" {
-		log.Warn("[publishable] PtcWindowEpoch content check skipped", "reason", "chain config is missing")
+		log.Warn("[publishable] sparse Caplin state table content check skipped", "reason", "chain config is missing")
 	} else {
 		_, resolvedBeaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
 		if err != nil {
-			log.Warn("[publishable] PtcWindowEpoch content check skipped", "chain", chainName, "err", err)
+			log.Warn("[publishable] sparse Caplin state table content check skipped", "chain", chainName, "err", err)
 		} else {
 			beaconConfig = resolvedBeaconConfig
 		}
@@ -2926,6 +2937,9 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	}
 	if beaconConfig != nil {
 		if err := integrity.CheckPtcWindowEpoch(ctx, dat, beaconConfig); err != nil {
+			return err
+		}
+		if err := integrity.CheckPQRegistrations(ctx, dat, beaconConfig); err != nil {
 			return err
 		}
 	}
@@ -3082,7 +3096,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	if strings.HasSuffix(fname, ".seg") || strings.HasSuffix(fname, ".kv") || strings.HasSuffix(fname, ".v") || strings.HasSuffix(fname, ".ef") {
 		src, err := seg.NewDecompressor(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		var keysSize, valsSize datasize.ByteSize
@@ -3100,7 +3114,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		kvFPath := before + ".kv"
 		src, err := seg.NewDecompressor(kvFPath)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		bt, err := btindex.OpenBtreeIndexWithDecompressor(fname, seg.NewReader(src.MakeGetter(), seg.CompressNone))
@@ -3133,7 +3147,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer idx.Close()
 		total, offsets, ef, golombRice, existence, layer1 := idx.Sizes()
@@ -3836,6 +3850,10 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		return err
 	}
 
+	if err := caplinSnaps.RemoveOverlaps(nil); err != nil {
+		return err
+	}
+
 	if err := caplinStateSnaps.BuildMissingIndices(ctx, logger); err != nil {
 		return err
 	}
@@ -4000,7 +4018,7 @@ func doCompareIdx(ctx context.Context, cliCtx *cli.Command) error {
 }
 
 func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	return mdbx.New(label, log.New()).Path(path).
 		RoTxsLimiter(limiterB).
 		Accede(true) // integration tool: open db without creation and without blocking erigon
@@ -4316,7 +4334,7 @@ func duComputeEstimates(ctx context.Context, tx kv.Tx, br snapshotsync.BlockRead
 	}
 	estimates := make([]duEstimate, 0, len(modes))
 	for _, m := range modes {
-		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, false, false, snapshotsync.BlobRetention{}, m.mode, snapshotsync.NoCaplin,
+		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, clparams.CaplinRetention{}, snapshotsync.BlobRetention{}, m.mode,
 			tx, br, cc, ethconfig.Defaults.Sync, stepSize, snapcfg.Preverified{Items: items}, 0, kv.Step(math.MaxUint64))
 		if err != nil {
 			return nil, fmt.Errorf("%s estimate: %w", m.name, err)

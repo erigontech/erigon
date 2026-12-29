@@ -118,7 +118,7 @@ func (d *segDriver) destroy(c setmodel.Coordinate) error {
 		return errNotADestruction
 	}
 	d.destroyed[key] = true
-	s.closeAndRemoveFiles()
+	s.closeAndRemoveFiles(nil)
 	return errNotADestruction
 }
 

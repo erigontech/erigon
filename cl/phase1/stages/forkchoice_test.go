@@ -683,6 +683,8 @@ func setGloasClockAndRPC(t *testing.T, cfg *Cfg, currentSlot uint64) {
 	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GenesisTime().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).DoAndReturn(
+		func(slot uint64) time.Time { return time.Unix(int64(slot*cfg.beaconCfg.SecondsPerSlot), 0) }).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(currentSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(
@@ -962,7 +964,7 @@ func TestPostForkchoiceOperationsDoesNotInvertSyncedDataLockOrder(t *testing.T) 
 	}()
 
 	requireLockOrderOperationCompletes(t, fixture, done)
-	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg)
+	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg, fixture.headState.GenesisValidatorsRoot())
 	require.NoError(t, err)
 }
 
@@ -1721,7 +1723,7 @@ func TestCanonicalRootsLeaveSkippedSlotsEmpty(t *testing.T) {
 					roots[block.Block.Slot] = root
 					if i == 0 || !viaForkChoice {
 						require.NoError(t, cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-							return writeDownloadedBlock(tx, block, nil, false, false)
+							return writeDownloadedBlock(tx, block, nil, false, false, false)
 						}))
 						continue
 					}
@@ -2759,7 +2761,14 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 				rpc:        rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, beaconCfg, clock),
 			}
 
+			result := "unconfirmed"
+			if headValid {
+				result = "valid"
+			}
+			counter := headUpdateResult(result)
+			before := counter.GetValue()
 			require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, forkchoice.ForkChoiceNode{Root: headRoot}, head.Block.Slot))
+			require.Equal(t, before+1, counter.GetValue())
 
 			require.Equal(t, !headValid, store.IsRootOptimistic(headRoot))
 		})
@@ -2767,6 +2776,6 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 }
 
 func notifyServicesOfHeadErr(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
-	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot, time.Now())
 	return err
 }

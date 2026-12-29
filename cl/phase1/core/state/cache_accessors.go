@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -47,18 +48,10 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 		return cachedIndicies
 	}
 
-	decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
+	cachedIndicies, lookaheadRoot, ok := caches.GetActiveValidators(b.BeaconConfig(), epoch, b.shufflingDecisionRootsAtSlot)
 	if ok {
-		if cachedIndicies, hit := caches.ActiveValidatorsCacheGlobal.Get(epoch, decisionRoot); hit && len(cachedIndicies) > 0 {
-			b.activeValidatorsCache.Add(epoch, cachedIndicies)
-			return cachedIndicies
-		}
-		if lookaheadRoot != (common.Hash{}) {
-			if cachedIndicies, hit := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, lookaheadRoot); hit && len(cachedIndicies) > 0 {
-				b.activeValidatorsCache.Add(epoch, cachedIndicies)
-				return cachedIndicies
-			}
-		}
+		b.activeValidatorsCache.Add(epoch, cachedIndicies)
+		return cachedIndicies
 	}
 
 	// Compute active validators
@@ -81,12 +74,7 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	return indicies
 }
 
-func (b *CachingBeaconState) shufflingDecisionRoots(epoch uint64) (common.Hash, common.Hash, bool) {
-	if epoch < 2 {
-		return common.Hash{}, common.Hash{}, false
-	}
-	slotsPerEpoch := b.BeaconConfig().SlotsPerEpoch
-	decisionSlot := (epoch-1)*slotsPerEpoch - 1
+func (b *CachingBeaconState) shufflingDecisionRootsAtSlot(decisionSlot uint64) (common.Hash, common.Hash, bool) {
 	if decisionSlot > b.Slot() {
 		return common.Hash{}, common.Hash{}, false
 	}
@@ -139,16 +127,8 @@ func (b *CachingBeaconState) ComputeCommittee(
 	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(seed); ok {
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
-		decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
-		if ok {
-			if cachedIndicies, hit := caches.ShuffledIndiciesCacheGlobal.Get(epoch, decisionRoot); hit {
-				shuffledIndicies = cachedIndicies
-			} else if lookaheadRoot != (common.Hash{}) {
-				if cachedIndicies, hit := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, lookaheadRoot); hit {
-					shuffledIndicies = cachedIndicies
-				}
-			}
-		}
+		var lookaheadRoot common.Hash
+		shuffledIndicies, lookaheadRoot, _ = caches.GetShuffledIndicies(beaconConfig, epoch, b.shufflingDecisionRootsAtSlot)
 		if shuffledIndicies == nil {
 			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()
@@ -656,22 +636,9 @@ func (b *CachingBeaconState) GetPTCFromWindow(slot uint64) ([]uint64, error) {
 }
 
 // ComputePTC computes the Payload Timeliness Committee for a given slot from scratch.
-// This is used internally by ProcessPtcWindow and InitializePtcWindow to populate the window.
+// InitializePtcWindow and the single-slot fallbacks use it.
 func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
-	beaconConfig := b.BeaconConfig()
-	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
-		beaconConfig.EpochsPerHistoricalVector
-	mix := b.GetRandaoMix(int(mixPosition))
-	baseSeed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainPtcAttester)
-
-	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
-	slotBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(slotBytes, slot)
-	seedInput := make([]byte, 0, len(baseSeed)+len(slotBytes))
-	seedInput = append(seedInput, baseSeed[:]...)
-	seedInput = append(seedInput, slotBytes...)
-	seed := crypto.Sha256(seedInput)
 
 	// Concatenate all committees for this slot in order
 	indices := []uint32{}
@@ -688,19 +655,56 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 
+	return b.selectPTC(slot, indices, b.ptcSeed(epoch))
+}
+
+func (b *CachingBeaconState) ptcSeed(epoch uint64) [32]byte {
+	cfg := b.BeaconConfig()
+	mixPos := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector
+	return shuffling.GetSeed(b.GetRandaoMix(int(mixPos)), epoch, cfg.DomainPtcAttester)
+}
+
+func (b *CachingBeaconState) ComputeEpochPTCs(epoch uint64) ([][]uint64, error) {
+	slots := b.BeaconConfig().SlotsPerEpoch
+	active := b.GetActiveValidatorsIndices(epoch)
+	if len(active) == 0 {
+		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
+	shuffled, err := b.ComputeCommittee(active, epoch*slots, 0, 1)
+	if err != nil {
+		return nil, err
+	}
+	baseSeed := b.ptcSeed(epoch)
+	out := make([][]uint64, slots)
+	errs := make([]error, slots)
+	var wg sync.WaitGroup
+	n := uint64(len(shuffled))
+	for i := range slots {
+		wg.Go(func() {
+			out[i], errs[i] = b.selectPTC(epoch*slots+i, shuffled[n*i/slots:n*(i+1)/slots], baseSeed)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (b *CachingBeaconState) selectPTC(slot uint64, indices []uint32, baseSeed [32]byte) ([]uint64, error) {
+	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
+	seed := crypto.Sha256(baseSeed[:], utils.Uint64ToLE(slot))
+
 	// compute_balance_weighted_selection with shuffle_indices=false
-	ptcIndices, err := shuffling.ComputeBalanceWeightedSelection(
+	return shuffling.ComputeBalanceWeightedSelection(
 		b.BeaconState,
 		indices,
 		seed,
 		b.BeaconConfig().PtcSize,
 		false,
 	)
-	if err != nil {
-		return nil, err
-	}
-
-	return ptcIndices, nil
 }
 
 // InitializePtcWindow populates the ptc_window for a fork upgrade to Gloas.

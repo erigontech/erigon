@@ -154,6 +154,18 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 // SpawnCustomTrace is the caller that asks for progress-to-head: it derives the
 // range its outputs do not yet reach and hands it to the producer.
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
+	if cfg.Produce.RCacheDomain {
+		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
+			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
+		}); err != nil {
+			return err
+		}
+		// rcache is off in the default schema, and a disabled domain discards writes.
+		// Producing it is an explicit request, so turn it on for this run.
+		cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).EnableDomain(kv.RCacheDomain)
+	}
+
+	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
 	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
 
 	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
@@ -175,7 +187,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 			return fmt.Errorf("getting last executed block: %w", err)
 		}
 		if !ok {
-			panic(ok)
+			return fmt.Errorf("no block holds txnum %d, the progress of the produced domains", fromTxNum)
 		}
 		return nil
 	}); err != nil {

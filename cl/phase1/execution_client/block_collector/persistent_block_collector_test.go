@@ -178,6 +178,16 @@ func TestDecodeBlockRejectsShortPersistentValue(t *testing.T) {
 	}
 }
 
+func TestHasBlockHashRejectsTruncatedPayload(t *testing.T) {
+	c := newFlushTestHarness(t, 0).collector
+	block := makeBeaconBlock(t, 7, 'a', common.Hash{})
+	require.NoError(t, c.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.Headers, payloadKey(block.Body.ExecutionPayload), utils.CompressSnappy([]byte{byte(clparams.DenebVersion)}))
+	}))
+	require.True(t, c.HasBlock(7))
+	require.False(t, c.HasBlockHash(7, blockHash(block)))
+}
+
 func TestFlushTypedTransactionEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

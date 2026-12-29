@@ -665,7 +665,7 @@ func openBtreeIndex(indexPath string, kvGetter *seg.Reader, inMem bool) (bt *BtI
 
 	defer kvGetter.MadvNormal().DisableReadAhead()
 
-	if nd.nodeOfft == nil {
+	if nd.count == 0 {
 		idx.bplus = NewBpsTree(kvGetter, idx.ef, m, idx.dataLookup)
 	} else {
 		idx.bplus = NewBpsTreeWithNodes(kvGetter, idx.ef, m, idx.dataLookup, keysBlob, nd)

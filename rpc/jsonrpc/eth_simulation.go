@@ -119,6 +119,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
 			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
+			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
 		res.StateOverrides = &overrides
@@ -198,17 +201,18 @@ type SimulatedBlockResult = *ethapi.RPCBlock
 type SimulationResult = ethapi.RPCBlocks
 
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
-func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (_ SimulationResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
 	}
-	// Default to the latest block if no block parameter is given.
-	if blockParameter.BlockHash == nil && blockParameter.BlockNumber == nil {
-		latestBlock := rpc.LatestBlockNumber
-		blockParameter.BlockNumber = &latestBlock
+	// The block parameter is optional: omitted or null, it is latest.
+	blockParameter := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	if blockNrOrHash != nil && (blockNrOrHash.BlockHash != nil || blockNrOrHash.BlockNumber != nil) {
+		blockParameter = *blockNrOrHash
 	}
 	if err := rejectPendingState(blockParameter); err != nil {
 		return nil, err
@@ -251,7 +255,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
-	sim := newSimulator(&req, header, chainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	engine := api.engineForReplay(ctx, tx, chainConfig)
+	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api.viewReader(), api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err
@@ -286,7 +291,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		simulatedBlockResults = append(simulatedBlockResults, blockResult)
-		headers[index] = current.Header()
+		// The sealed copy caches its hash for the engine's lookups by hash in the later blocks.
+		headers[index] = current.WithSeal(current.HeaderNoCopy()).HeaderNoCopy()
 		parent = current.Header()
 	}
 
@@ -671,7 +677,7 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 }
 
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
-const maxSimReplacedSlots = 100_000
+var maxSimReplacedSlots = 100_000
 
 func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
 	for addr, account := range *stateOverrides {
@@ -794,10 +800,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
-	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
-		blockCtx.BlobBaseFee = uint256.Int{}
-	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
@@ -863,13 +865,20 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	// System calls run in the block context of the calls, with its overrides and blob base fee.
-	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, _ *types.Header, constCall bool) ([]byte, error) {
+	// System calls run in the block context of the calls, with its overrides and blob base fee. A call for another block's
+	// header runs in that block's context, as on import.
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, h *types.Header, constCall bool) ([]byte, error) {
+		if h == nil {
+			return nil, protocolrules.ErrUnknownAncestor
+		}
+		if h.Number != header.Number {
+			return protocol.SysCallContract(contract, data, s.chainConfig, ts, h, engine, constCall, vmConfig, blockCtx.GetHash)
+		}
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
-		parent: parent,
+		Reader:  consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		headers: ancestors,
 	}
 	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
 	if s.traceTransfers {
@@ -937,7 +946,11 @@ func (s *simulator) simulateBlock(
 		return systemCallCustom(contract, data, endState, header, false)
 	}
 	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
-		receiptList, withdrawals, nil, systemCall, nil, s.logger)
+		receiptList, withdrawals, chainReader, systemCall, nil, s.logger)
+	// The flag stays set for the block, so this also covers a miss in Initialize.
+	if err == nil && chainReader.missing {
+		err = protocolrules.ErrUnknownAncestor
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1125,8 +1138,10 @@ func (s *simulator) simulateCall(
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)
@@ -1201,18 +1216,45 @@ func (s *simulator) simulateCall(
 	return &callResult, txn, receipt, nil
 }
 
-// simulatedChainReader lets block initialization read the timestamp of a parent
-// built earlier in the same simulation, even when it exists only in memory.
+// simulatedChainReader lets the rules engine read the blocks built earlier in the
+// same simulation, even when they exist only in memory.
 type simulatedChainReader struct {
 	*consensuschain.Reader
-	parent *types.Header
+	headers []*types.Header
+	// missing records a header that was asked for and not found: the AuRa engine reads a missing ancestor as nothing
+	// finalized, or as an epoch without a validator set, so the block would get another root without an error.
+	missing bool
 }
 
 func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if parent := matchingParent(s.parent, hash, number); parent != nil {
-		return parent
+	for _, header := range s.headers {
+		if header := matchingParent(header, hash, number); header != nil {
+			return header
+		}
 	}
 	return s.Reader.GetHeader(hash, number)
+}
+
+func (s *simulatedChainReader) GetHeaderByNumber(number uint64) *types.Header {
+	for _, header := range s.headers {
+		if header.Number.Uint64() == number {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByNumber(number)
+	s.missing = s.missing || header == nil
+	return header
+}
+
+func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
+	for _, header := range s.headers {
+		if header.Hash() == hash {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByHash(hash)
+	s.missing = s.missing || header == nil
+	return header
 }
 
 type simulatedCanonicalReader struct {

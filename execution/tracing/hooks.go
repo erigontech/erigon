@@ -178,14 +178,19 @@ type (
 		- State events -
 	*/
 
-	// AccountAccessHook reports an account access by a precompile or SETCODEFROM
+	// AccountAccessHook reports an account access by a precompile
 	// before its gas charge. The charge can fail, so handlers must leave the
 	// account unread and its warmth unchanged in execution state.
 	AccountAccessHook = func(addr accounts.Address)
 
-	// AccountReadHook runs before a precompile or SETCODEFROM reads the account,
+	// AccountReadHook runs before a precompile reads the account,
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
+
+	// StorageAccessHook runs when protocol code reads or writes a storage slot
+	// without executing SLOAD or SSTORE. It runs after the charge for the
+	// access succeeds and before a write changes the slot.
+	StorageAccessHook = func(addr accounts.Address, slot accounts.StorageKey)
 
 	// BalanceChangeHook is called when the balance of an account changes.
 	BalanceChangeHook = func(addr accounts.Address, prev, new uint256.Int, reason BalanceChangeReason)
@@ -237,6 +242,7 @@ type Hooks struct {
 	// State events
 	OnAccountAccess AccountAccessHook
 	OnAccountRead   AccountReadHook
+	OnStorageAccess StorageAccessHook
 	OnBalanceChange BalanceChangeHook
 	OnNonceChange   NonceChangeHook
 	OnNonceChangeV2 NonceChangeHookV2
@@ -459,7 +465,7 @@ const (
 	GasChangeCallStorageColdAccess GasChangeReason = 13
 	// GasChangeCallFailedExecution burns the remaining execution gas on an exceptional halt or a rejected proof.
 	GasChangeCallFailedExecution GasChangeReason = 14
-	// GasChangeDelegatedDesignation is the amount of gas that will be charged for resolution of delegated designation.
+	// GasChangeDelegatedDesignation records the gas charged to access the delegate.
 	GasChangeDelegatedDesignation GasChangeReason = 15
 	// GasChangeCallStateGasReturned is EIP-8037 state gas moving out of the reservoir back into gas_left, after a
 	// child frame refilled a slot this frame had spilled gas_left to allocate. This value is always positive. It is
@@ -547,8 +553,9 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
-	// CodeChangeAdoption records a code hash change made by SETCODEFROM, including during creation.
-	CodeChangeAdoption CodeChangeReason = 7
+	// CodeChangeSelfDelegation records the ECDSA-disabled delegation indicator
+	// installed by SETSELFDELEGATE or EIP-8141's default setDelegate call.
+	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 
 // OpcodeMask is the set of opcodes a tracer asks to see, one bit per opcode so the

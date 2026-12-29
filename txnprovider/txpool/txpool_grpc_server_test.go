@@ -67,7 +67,9 @@ type addMockTxPool struct {
 func (m *addMockTxPool) PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64) (bool, error) {
 	return false, nil
 }
-func (m *addMockTxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) { return nil, nil }
+
+func (m *addMockTxPool) GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error) { return nil, nil }
+
 func (m *addMockTxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	m.addLocalCalls++
 	m.addLocalSlotsLen = len(newTxns.Txns)
@@ -106,7 +108,6 @@ func TestMapDiscardReasonToProto(t *testing.T) {
 		{txpoolcfg.NotReplaced, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.ReplacedByHigherTip, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.InvalidFrame, txpoolproto.ImportResult_INVALID},
-		{txpoolcfg.FrameProxyLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameValidationUnavailable, txpoolproto.ImportResult_INTERNAL_ERROR},
 		{txpoolcfg.FrameSignerLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameStateChanged, txpoolproto.ImportResult_INTERNAL_ERROR},
