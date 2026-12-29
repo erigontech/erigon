@@ -2399,6 +2399,50 @@ func TestHistoryVOffsetV1Empty(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRangeAsOf_FileUpperBound(t *testing.T) {
+	ctx := t.Context()
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}},
+		"b": {{txNum: 2}},
+		"c": {{txNum: 3}},
+		"d": {{txNum: 17}},
+	})
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Len(t, hc.files, 2)
+	require.Len(t, hc.iit.files, 2)
+
+	t.Run("advance", func(t *testing.T) {
+		it := &HistoryRangeAsOfFiles{hc: hc, toPrefix: []byte("c"), orderAscend: order.Asc, limit: kv.Unlim, ctx: ctx}
+		require.NoError(t, it.init(hc.iit.files[:1]))
+		defer it.Close()
+		require.Len(t, it.h, 1)
+		g := it.h[0].g
+		keys, _, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("a"), []byte("b")}, keys)
+		require.True(t, g.HasNext(), "the excluded key's sequence must remain unread")
+	})
+
+	hc.files = hc.files[:1]
+	for _, to := range []string{"d", "cz"} {
+		t.Run("seek/"+to, func(t *testing.T) {
+			it, err := hc.RangeAsOf(ctx, 0, []byte("b"), []byte(to), order.Asc, kv.Unlim, tx)
+			require.NoError(t, err)
+			defer it.Close()
+			keys, _, err := stream.ToArrayKV(it)
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{[]byte("b"), []byte("c")}, keys)
+		})
+	}
+	_, err := hc.RangeAsOf(ctx, 0, []byte("d"), nil, order.Asc, kv.Unlim, tx)
+	require.ErrorContains(t, err, "file found for [64]")
+}
+
 // The II and history file lists are chosen independently, so a positional .vi
 // can be reached from an .ef built over another range. Answering that would
 // return a different key's value, so the .v file has to be found by pairing the

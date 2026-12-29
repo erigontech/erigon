@@ -81,6 +81,9 @@ func (hi *HistoryRangeAsOfFiles) init(iiFiles visibleFiles) error {
 		g.Reset(offset)
 		if g.HasNext() {
 			key, _ := g.Next(nil)
+			if hi.toPrefix != nil && bytes.Compare(key, hi.toPrefix) >= 0 {
+				continue
+			}
 			var val []byte
 			if g.HasNext() {
 				val, _ = g.Next(nil)
@@ -111,12 +114,12 @@ func (hi *HistoryRangeAsOfFiles) advanceInFiles() error {
 		if top.g.HasNext() {
 			top.keyOrdinal++
 			top.key, _ = top.g.Next(nil)
-			if top.g.HasNext() {
-				top.val, _ = top.g.Next(nil)
-			} else {
-				top.val = nil
-			}
 			if hi.toPrefix == nil || bytes.Compare(top.key, hi.toPrefix) < 0 {
+				if top.g.HasNext() {
+					top.val, _ = top.g.Next(nil)
+				} else {
+					top.val = nil
+				}
 				heap.Fix(&hi.h, 0) // sift-down only, O(log n) vs Pop+Push O(2 log n)
 			} else {
 				heap.Pop(&hi.h)
@@ -158,20 +161,7 @@ func (hi *HistoryRangeAsOfFiles) advanceInFiles() error {
 }
 
 func (hi *HistoryRangeAsOfFiles) HasNext() bool {
-	if hi.limit == 0 { // limit reached
-		return false
-	}
-	if hi.nextKey == nil { // EndOfTable
-		return false
-	}
-	if hi.toPrefix == nil { // s.nextK == nil check is above
-		return true
-	}
-
-	// Asc:  [from, to) AND from < to
-	// Desc: [from, to) AND from > to
-	cmp := bytes.Compare(hi.nextKey, hi.toPrefix)
-	return (bool(hi.orderAscend) && cmp < 0) || (!bool(hi.orderAscend) && cmp > 0)
+	return hi.limit != 0 && hi.nextKey != nil
 }
 
 func (hi *HistoryRangeAsOfFiles) Next() ([]byte, []byte, error) {
