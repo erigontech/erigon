@@ -1102,17 +1102,111 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	epoch := post.Slot()/h.beaconChainCfg.SlotsPerEpoch - 1
 	requireCommitteeStatus(t, h, fmt.Sprint(post.Slot()), epoch, http.StatusOK)
 
-	side := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
-		Slot:       post.Slot(),
+	side := writeNoncanonicalHeader(t, db, post.Slot())
+	rec := requireCommitteeStatus(t, h, side.Root.Hex(), epoch, http.StatusNotFound)
+	require.Contains(t, rec.Body.String(), "state not found")
+}
+
+func writeNoncanonicalHeader(t *testing.T, db kv.RwDB, slot uint64) *cltypes.BeaconBlockHeader {
+	t.Helper()
+	header := &cltypes.BeaconBlockHeader{
+		Slot:       slot,
 		ParentRoot: common.Hash{0x01},
 		Root:       common.Hash{0x02},
 		BodyRoot:   common.Hash{0x03},
-	}}
+	}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, side, false)
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, &cltypes.SignedBeaconBlockHeader{Header: header}, false)
 	}))
-	rec := requireCommitteeStatus(t, h, side.Header.Root.Hex(), epoch, http.StatusNotFound)
-	require.Contains(t, rec.Body.String(), "state not found")
+	return header
+}
+
+func TestGetStateArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := post.Slot()
+	fcu.FinalizedSlotVal = slot + 1
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	fcu.JustifiedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	stateRoot, err := post.HashSSZ()
+	require.NoError(t, err)
+	side := writeNoncanonicalHeader(t, db, slot)
+
+	requests := []struct{ method, endpoint, body string }{
+		{http.MethodGet, "validators", ""},
+		{http.MethodPost, "validators", "{}"},
+		{http.MethodGet, "validators/0", ""},
+		{http.MethodGet, "validator_balances", ""},
+		{http.MethodPost, "validator_balances", "[]"},
+		{http.MethodGet, "validator_identities", ""},
+		{http.MethodPost, "validator_identities", "[]"},
+		{http.MethodGet, "finality_checkpoints", ""},
+	}
+	requireNoState := func(t *testing.T, method, endpoint, body string) {
+		t.Helper()
+		status, body := dutiesSpecStatusRequest(t, h, method, "/eth/v1/beacon/states/"+side.Root.Hex()+"/"+endpoint, body)
+		require.Equal(t, http.StatusNotFound, status, body)
+		require.Contains(t, body, "state not found")
+	}
+	for _, tc := range requests {
+		t.Run(tc.method+" "+tc.endpoint, func(t *testing.T) {
+			for _, stateID := range []string{common.Hash(stateRoot).Hex(), strconv.FormatUint(slot, 10), "finalized", "justified"} {
+				status, body := dutiesSpecStatusRequest(t, h, tc.method, "/eth/v1/beacon/states/"+stateID+"/"+tc.endpoint, tc.body)
+				require.Equal(t, http.StatusOK, status, "state %s: %s", stateID, body)
+				require.Contains(t, body, `"finalized":true`)
+			}
+			requireNoState(t, tc.method, tc.endpoint, tc.body)
+		})
+	}
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.TruncateCanonicalChain(tx, slot)
+	}))
+	for _, tc := range requests {
+		t.Run(tc.method+" "+tc.endpoint+" without a canonical block", func(t *testing.T) {
+			requireNoState(t, tc.method, tc.endpoint, tc.body)
+		})
+	}
+}
+
+func TestGetStateValidatorsNoncanonicalForkchoice(t *testing.T) {
+	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := post.Slot()
+	side := writeNoncanonicalHeader(t, db, slot)
+	sideRoot, err := side.HashSSZ()
+	require.NoError(t, err)
+	fcu.StateAtBlockRootVal[sideRoot] = post
+
+	for _, tc := range []struct {
+		lowestAvailableSlot uint64
+		status              int
+	}{
+		{slot, http.StatusOK},
+		{slot + 1, http.StatusNotFound},
+	} {
+		fcu.LowestAvailableSlotVal = &tc.lowestAvailableSlot
+		for _, endpoint := range []string{"validators", "validators/0", "validator_balances", "validator_identities"} {
+			status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/states/"+side.Root.Hex()+"/"+endpoint)
+			require.Equal(t, tc.status, status, "%s, lowest available slot %d: %s", endpoint, tc.lowestAvailableSlot, body)
+		}
+	}
+}
+
+func TestGetStateFinalityCheckpointsNoncanonicalForkchoice(t *testing.T) {
+	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot()
+	lowestAvailableSlot := post.Slot() + 1
+	fcu.LowestAvailableSlotVal = &lowestAvailableSlot
+	side := writeNoncanonicalHeader(t, db, post.Slot())
+	sideRoot, err := side.HashSSZ()
+	require.NoError(t, err)
+	fcu.GetFinalityCheckpointsVal[sideRoot] = [3]solid.Checkpoint{{Epoch: 1, Root: common.Hash{1}}, {Epoch: 3, Root: common.Hash{3}}, {Epoch: 2, Root: common.Hash{2}}}
+
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/states/"+side.Root.Hex()+"/finality_checkpoints")
+	require.Equal(t, http.StatusOK, status, body)
+	require.Contains(t, body, `"current_justified":{"epoch":"3","root":"`+common.Hash{3}.Hex()+`"}`)
+	require.Contains(t, body, `"execution_optimistic":false,"finalized":false`)
 }
 
 func TestGetCommitteesMissingActiveIndicesReturns404(t *testing.T) {
@@ -1122,6 +1216,7 @@ func TestGetCommitteesMissingActiveIndicesReturns404(t *testing.T) {
 	fcu.LowestAvailableSlotVal = &lowest
 	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
 	epoch := slot/slotsPerEpoch + 1
+	requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), slot/slotsPerEpoch+3, http.StatusBadRequest)
 
 	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusNotFound)
 	require.Contains(t, rec.Body.String(), "active validator indices not found")

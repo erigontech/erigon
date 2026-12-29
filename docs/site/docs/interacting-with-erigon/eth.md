@@ -83,7 +83,7 @@ It returns one array per bundle, with one object per call. The format differs fr
 `eth_callBundle` is not in the standard set. It runs transactions that are already in the chain again, one after the other, in a simulated block on top of the selected one. Its parameters are:
 
 1. an array of transaction hashes;
-2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block. For a block older than that, the state also includes the system calls that open the next block, such as the one that stores its beacon root;
+2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block;
 3. timeout in milliseconds (optional, default `5000`). It cannot raise the server limit `--rpc.evmtimeout`.
 
 It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. `value` always has 32 bytes: shorter data is padded with zeros on the left, so empty data looks like a zero word. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
@@ -212,12 +212,17 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299,
+because Erigon rebuilds the validator sets from them.
+
 `eth_getWitness requires commitment history` means the node lacks commitment history.
 A node without commitment history that runs the head-capture witness cache
 (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
 `requested block is outside the head-capture witness cache window` instead, for every
 block above genesis. `commitment history pruned` gives the start of commitment history
-and the first transaction number of the requested block.
+and the first transaction number of the requested block. `commitment trie for block ... is at
+block ...` means the commitment history does not reach the parent block. These errors, except
+the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth\_fillTransaction
 

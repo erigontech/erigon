@@ -80,6 +80,9 @@ func (a *ApiHandler) GetEthV1BeaconRewardsBlocks(w http.ResponseWriter, r *http.
 			Total:             blkRewards.Attestations + blkRewards.ProposerSlashings + blkRewards.AttesterSlashings + blkRewards.SyncAggregate,
 		}).WithFinalized(isFinalized).WithOptimistic(isOptimistic), nil
 	}
+	if err := requireCanonicalState(tx, slot, root); err != nil {
+		return nil, err
+	}
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 

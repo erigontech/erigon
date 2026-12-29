@@ -379,11 +379,11 @@ func (r *ReaderSharded) ContainsHash(v uint64) bool {
 const xorfilterFirstSeed uint64 = 0x910a2dec89025cc1
 
 type Lookup struct {
-	key, mixed uint64
+	key, mixed, seed uint64
 }
 
 func NewLookup(key uint64) Lookup {
-	return Lookup{key, mix(key + xorfilterFirstSeed)}
+	return Lookup{key, mix(key + xorfilterFirstSeed), xorfilterFirstSeed}
 }
 
 func (l Lookup) Key() uint64 { return l.key }
@@ -394,7 +394,7 @@ func (r *ReaderSharded) ContainsLookup(l Lookup) bool {
 		return false
 	}
 	h := l.mixed
-	if s.Seed != xorfilterFirstSeed || h == 0 {
+	if s.Seed != l.seed {
 		h = mix(l.key + s.Seed)
 	}
 	i, j, k := positions(s, h)
