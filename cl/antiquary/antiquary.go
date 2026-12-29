@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -653,15 +654,19 @@ func (s *Antiquary) mergeBlocks() error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	onMerge := func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
-	var onDelete func(context.Context, []string) error
-	if s.downloader != nil {
-		if s.blocks {
-			onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
-		} else if err := s.dropBlockDownloads(ranges[0].From(), ranges[0].To()); err != nil {
+	if !s.blocks {
+		from, to := ranges[0].From(), ranges[0].To()
+		if err := s.dropBlockDownloads(from, to); err != nil {
 			return err
 		}
-		onDelete = s.downloader.Delete
+		mask := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BeaconBlockSlot.Name)
+		if err := dir.RemoveFilesByMask(filepath.Join(s.sn.Dir(), mask)); err != nil {
+			return err
+		}
+	}
+	onMerge, onDelete := s.mergeHooks()
+	if !s.blocks || onMerge == nil {
+		onMerge = func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
 	}
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
