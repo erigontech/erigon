@@ -19,11 +19,14 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -31,6 +34,9 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 type onePendingTxPool struct {
@@ -62,4 +68,75 @@ func TestGetRawTransactionByHashReturnsPoolTransaction(t *testing.T) {
 	raw, err := api.GetRawTransactionByHash(context.Background(), txn.Hash())
 	require.NoError(t, err)
 	require.Equal(t, hexutil.Bytes(buf.Bytes()), raw, "eth_getRawTransactionByHash must return the pool transaction too")
+}
+
+func TestTransactionByHashNotInPool(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	base := newBaseApiForTest(m)
+	hash := common.Hash{1}
+
+	for name, pool := range map[string]txpoolproto.TxpoolClient{
+		"unknown hash":                 onePendingTxPool{rlp: []byte{}},
+		"empty pool reply":             failingTxPool{},
+		"no pool client":               nil,
+		"pool disabled, direct client": failingTxPool{err: txpool.ErrPoolDisabled},
+		"pool disabled, remote client": failingTxPool{err: status.Error(codes.Unknown, txpool.ErrPoolDisabled.Error())},
+		"pool not reachable":           failingTxPool{err: status.Error(codes.Unavailable, "connection refused")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newEthApiForTest(base, m.DB, pool, nil)
+
+			txn, err := api.GetTransactionByHash(t.Context(), hash)
+			require.NoError(t, err)
+			require.Nil(t, txn)
+
+			raw, err := api.GetRawTransactionByHash(t.Context(), hash)
+			require.NoError(t, err)
+			require.Nil(t, raw)
+		})
+	}
+
+	t.Run("pool error", func(t *testing.T) {
+		poolErr := errors.New("pool failed")
+		api := newEthApiForTest(base, m.DB, failingTxPool{err: poolErr}, nil)
+
+		_, err := api.GetTransactionByHash(t.Context(), hash)
+		require.ErrorIs(t, err, poolErr)
+		_, err = api.GetRawTransactionByHash(t.Context(), hash)
+		require.ErrorIs(t, err, poolErr)
+	})
+}
+
+func TestPendingTransactionCountWithoutPool(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	base := newBaseApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	want, err := newEthApiForTest(base, m.DB, nil, nil).GetTransactionCount(t.Context(), m.Address, &latest)
+	require.NoError(t, err)
+	require.NotZero(t, *want)
+
+	for name, pool := range map[string]txpoolproto.TxpoolClient{
+		"no pool client":               nil,
+		"pool disabled, direct client": failingTxPool{err: txpool.ErrPoolDisabled},
+		"pool disabled, remote client": failingTxPool{err: status.Error(codes.Unknown, txpool.ErrPoolDisabled.Error())},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newEthApiForTest(base, m.DB, pool, nil)
+			got, err := api.GetTransactionCount(t.Context(), m.Address, &pending)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+
+			filled, err := api.FillTransaction(t.Context(), ethapi.CallArgs{From: &m.Address, To: &common.Address{1}})
+			require.NoError(t, err)
+			require.Equal(t, *want, filled.Tx.Nonce)
+		})
+	}
+
+	t.Run("pool not reachable", func(t *testing.T) {
+		poolErr := status.Error(codes.Unavailable, "connection refused")
+		api := newEthApiForTest(base, m.DB, failingTxPool{err: poolErr}, nil)
+		_, err := api.GetTransactionCount(t.Context(), m.Address, &pending)
+		require.ErrorIs(t, err, poolErr)
+	})
 }

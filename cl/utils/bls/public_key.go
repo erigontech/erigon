@@ -3,6 +3,7 @@ package bls
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 
 	blst "github.com/supranational/blst/bindings/go"
@@ -28,12 +29,10 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 		return nil, fmt.Errorf("bls(public): invalid key length. should be %d", publicKeyLength)
 	}
 
-	cacheKey := [publicKeyLength]byte(b)
-	if enabledCache {
-		if cached, ok := pkCache.Load(cacheKey); ok {
-			return cached, nil
-		}
+	if cached, ok := cachedPublicKey(b); ok {
+		return cached, nil
 	}
+	cacheKey := [publicKeyLength]byte(b)
 
 	// Subgroup check NOT done when decompressing pubkey.
 	p := new(blst.P1Affine).Uncompress(b)
@@ -50,6 +49,17 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 
 	return p, nil
 }
+
+func cachedPublicKey(b []byte) (PublicKey, bool) {
+	if !enabledCache || len(b) != publicKeyLength {
+		return nil, false
+	}
+	return pkCache.Load([publicKeyLength]byte(b))
+}
+
+// One slot per key being decoded, shared by all calls so that concurrent calls do not multiply the parallelism.
+// Blocked senders are served in order, so each call keeps making progress.
+var publicKeyDecodeSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 
 // AggregateValidatedPublicKeys sums keys that already passed KeyValidate, for example from NewPublicKeyFromBytes. The
 // sum is not subgroup-checked again, but an infinite sum is rejected as KeyValidate would.

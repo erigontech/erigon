@@ -174,7 +174,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 		s.p2p.Host(),
 		s.cfg.NetworkConfig,
 		s.p2p.UDPv5Listener().LocalNode(),
-		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks, s.cfg.EnvelopeRebuilder,
+		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.cfg.BlobSegments, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks, s.cfg.EnvelopeRebuilder,
 	).Start()
 
 	/*if err := s.connectToBootnodes(); err != nil {
@@ -344,7 +344,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 
 	nodeIP := s.listener.LocalNode().Node().IP()
 	if nodeIP == nil {
-		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check caplin.discovery.addr configuration and host IPv6 setup")
+		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check --caplin.discovery.addr (standalone: --discovery.addr) and host IPv6 setup")
 	} else {
 		protocol := "ip4"
 		if nodeIP.To4() == nil {

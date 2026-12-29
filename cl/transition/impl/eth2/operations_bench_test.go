@@ -19,6 +19,8 @@ package eth2
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -169,5 +172,30 @@ func BenchmarkBuilderPQRegistrationBatchIneligible(b *testing.B) {
 		require.NoError(b, err)
 		b.StartTimer()
 		require.NoError(b, ProcessBuilderPQRegistrations(s, requests))
+	}
+}
+
+func BenchmarkVerifyAttestations(b *testing.B) {
+	const count = 51_200
+	bls.SetEnabledCaching(true)
+	b.Cleanup(func() { bls.SetEnabledCaching(false) })
+	cfg := clparams.MainnetBeaconConfig
+	keys := slices.Repeat([]*bls.PrivateKey{testBLSKey(b, 0)}, count)
+	s := attestationTestState(b, &cfg, keys)
+	indices := make([]uint64, count)
+	for i, v := range rand.New(rand.NewPCG(1, 2)).Perm(count) {
+		indices[i] = uint64(v)
+	}
+	att := &solid.Attestation{Data: &solid.AttestationData{}}
+	att.Signature = signAttestation(b, s, att.Data, keys, indices)
+	list := attestationList(att)
+
+	for b.Loop() {
+		b.StopTimer()
+		attestingIndices := [][]uint64{slices.Clone(indices)}
+		b.StartTimer()
+		valid, err := verifyAttestations(s, list, attestingIndices)
+		require.NoError(b, err)
+		require.True(b, valid)
 	}
 }

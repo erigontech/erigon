@@ -269,8 +269,8 @@ type elColumnsPublisher interface {
 }
 
 // ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
-// first response that validate accepts.
-type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error)
+// first response that validate accepts, with a function that bans the peer that served it.
+type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error)
 
 type blockService struct {
 	// ctx is independent of the gossip validator's context.
@@ -420,7 +420,7 @@ func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
 			delete(b.envelopeFetches, root)
 			b.envelopeFetchMu.Unlock()
 		}()
-		envelope, err := b.fetchParentEnvelope(b.ctx, root, b.validateFetchedEnvelope)
+		envelope, banServer, err := b.fetchParentEnvelope(b.ctx, root, b.validateFetchedEnvelope)
 		if err != nil || envelope == nil {
 			log.Debug("Failed to fetch parent envelope by root", "root", root, "err", err)
 			return
@@ -430,6 +430,9 @@ func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
 		defer cancel()
 		if err := b.forkchoiceStore.OnExecutionPayload(ctx, envelope, true, b.engine != nil); err != nil {
 			log.Debug("Failed to apply fetched parent envelope", "root", root, "err", err)
+			if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+				banServer(context.WithoutCancel(ctx))
+			}
 		}
 	}()
 }
@@ -1737,7 +1740,6 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		if !accepted {
 			return false, nil
 		}
-		go b.importBlockOperations(block)
 	}
 	return true, b.writeAcceptedBlock(ctx, block, persisted)
 }
@@ -1778,32 +1780,7 @@ func (b *blockService) writeAcceptedBlock(ctx context.Context, block *cltypes.Si
 		}
 		b.emitter.NotifyBlockIndicesChanged()
 	}
-
-	if err := b.db.Update(ctx, func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHighestFinalized(tx, b.forkchoiceStore.FinalizedSlot())
-	}); err != nil && !isCallerCancellation(ctx, err) {
-		// Import has succeeded; failure to update this local index is not a peer fault.
-		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
-	}
 	return nil
-}
-
-// importBlockOperations imports block operations in parallel
-func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			log.Warn("recovered from panic", "err", r)
-		}
-	}()
-	start := time.Now()
-	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnBlockAttesterSlashing(a); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
-			log.Debug("bad attester slashing received", "err", err)
-		}
-		return true
-	})
-	log.Trace("import operations", "time", time.Since(start))
 }
 
 func drainBlockRoots(queued <-chan common.Hash, first common.Hash) map[[32]byte]struct{} {

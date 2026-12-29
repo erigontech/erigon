@@ -134,6 +134,7 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.
 		CaplinDiscoveryQUICPort:   uint64(cfg.ServerQUICPort),
 		CaplinDisableQUIC:         cfg.ServerQUICDisable,
 		LocalDiscovery:            cfg.LocalDiscovery,
+		CaplinNAT:                 cliCtx.String(utils.CaplinNATFlag.Name),
 		MevRelayUrl:               cfg.MevRelayUrl,
 		AllowPrivateBuilderURLs:   cfg.AllowPrivateBuilderURLs,
 		CustomConfigPath:          cfg.CustomConfig,

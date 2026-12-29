@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -106,11 +107,6 @@ func TestBlockServiceGossipDecodeRejectsNonCanonicalExecutionPayloadBid(t *testi
 	require.Error(t, err)
 }
 
-type attesterSlashingErrorStore struct {
-	forkchoice.ForkChoiceStorage
-	err error
-}
-
 type onBlockErrorStore struct {
 	forkchoice.ForkChoiceStorage
 	err     error
@@ -128,10 +124,6 @@ type doneObservedContext struct {
 func (c *doneObservedContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.doneObserved) })
 	return c.Context.Done()
-}
-
-func (s attesterSlashingErrorStore) OnBlockAttesterSlashing(*cltypes.AttesterSlashing) error {
-	return s.err
 }
 
 func (s *onBlockErrorStore) OnBlock(_ context.Context, block *cltypes.SignedBeaconBlock, _, _, _ bool) error {
@@ -1238,14 +1230,14 @@ func (s *parentPayloadGatedStore) OnBlock(ctx context.Context, block *cltypes.Si
 func TestBlockServiceImportsChildAfterFetchingParentEnvelopeByRoot(t *testing.T) {
 	requested := make(chan common.Hash, 1)
 	release := make(chan struct{})
-	fetch := func(ctx context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(ctx context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		requested <- root
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, func(context.Context) {}, ctx.Err()
 		}
-		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, nil
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, func(context.Context) {}, nil
 	}
 	service, child, parentRoot, applied := newParentEnvelopeFetchFixture(t, fetch)
 	processing := &parentPayloadGatedStore{&onBlockErrorStore{ForkChoiceStorage: service.forkchoiceStore}}
@@ -1288,8 +1280,8 @@ func TestBlockServiceValidatesFetchedParentEnvelopeWithEngine(t *testing.T) {
 	require.Equal(t, [2]bool{true, true}, receiveWithTimeout(t, applied, "fetched parent envelope was not applied"), "checkBlobData, validatePayload")
 }
 
-func fetchedParentEnvelope(_ context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, nil
+func fetchedParentEnvelope(_ context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
+	return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, func(context.Context) {}, nil
 }
 
 func TestBlockServiceNotifiesArrivalOfFetchedParentEnvelope(t *testing.T) {
@@ -1303,9 +1295,9 @@ func TestBlockServiceNotifiesArrivalOfFetchedParentEnvelope(t *testing.T) {
 
 func TestBlockServiceFetchesParentEnvelopeWithGossipValidation(t *testing.T) {
 	validated := make(chan error, 1)
-	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		validated <- validate(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}})
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
 	errBadSignature := errors.New("bad builder signature")
@@ -1318,9 +1310,9 @@ func TestBlockServiceFetchesParentEnvelopeWithGossipValidation(t *testing.T) {
 
 func TestBlockServiceAcceptsFetchedParentEnvelopeWithUnavailableState(t *testing.T) {
 	validated := make(chan error, 1)
-	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		validated <- validate(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}})
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
 	service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
@@ -1328,6 +1320,57 @@ func TestBlockServiceAcceptsFetchedParentEnvelopeWithUnavailableState(t *testing
 	service.fetchParentEnvelopeAsync(parentRoot)
 
 	require.NoError(t, receiveWithTimeout(t, validated, "fetched parent envelope was not validated"))
+}
+
+func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testing.T) {
+	badSignature := fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
+	for _, tc := range []struct {
+		name          string
+		applyErr      error
+		cancelOnApply bool
+		wantBanCtxErr []error
+	}{
+		{name: "bad signature", applyErr: badSignature, wantBanCtxErr: []error{nil}},
+		{name: "other failure", applyErr: errors.New("payload invalid")},
+		{name: "bad signature with cancelled fetch context", applyErr: badSignature, cancelOnApply: true, wantBanCtxErr: []error{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var banCtxErrs []error
+			fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
+				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
+				if err := validate(envelope); err != nil {
+					t.Errorf("validate: %v", err)
+					return nil, func(context.Context) {}, err
+				}
+				return envelope, func(ctx context.Context) {
+					banCtxErrs = append(banCtxErrs, ctx.Err())
+				}, nil
+			}
+			service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
+			fetchCtx, cancel := context.WithCancel(t.Context())
+			service.ctx = fetchCtx
+			applied := make(chan struct{})
+			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+			store.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
+			store.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
+				defer close(applied)
+				if tc.cancelOnApply {
+					cancel()
+				}
+				return tc.applyErr
+			}
+
+			service.fetchParentEnvelopeAsync(parentRoot)
+
+			receiveWithTimeout(t, applied, "fetched parent envelope was not applied")
+			require.Eventually(t, func() bool {
+				service.envelopeFetchMu.Lock()
+				defer service.envelopeFetchMu.Unlock()
+				return len(service.envelopeFetches) == 0
+			}, 5*time.Second, time.Millisecond)
+			require.Equal(t, tc.wantBanCtxErr, banCtxErrs)
+		})
+	}
 }
 
 func TestBlockServiceBoundsFetchedParentEnvelopeImport(t *testing.T) {
@@ -1362,13 +1405,13 @@ func blockingParentEnvelopeFetcher(t *testing.T) (ParentEnvelopeFetcher, *atomic
 	var calls atomic.Int32
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	return func(ctx context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	return func(ctx context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		calls.Add(1)
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}, &calls
 }
 
@@ -1382,9 +1425,9 @@ func requireNoParentEnvelopeFetch(t *testing.T, svc *blockService, calls *atomic
 
 func TestBlockServiceRefetchesParentEnvelopeAfterFetchEnds(t *testing.T) {
 	var calls atomic.Int32
-	fetch := func(_ context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		calls.Add(1)
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, child, _, _ := newParentEnvelopeFetchFixture(t, fetch)
 	inFlight := func() int {
@@ -2512,53 +2555,6 @@ func newGloasGossipValidationFixtureWithBlobsAndBody(t *testing.T, childParentHa
 	return service, child, fcu, parentRoot, parentBlockHash
 }
 
-func TestImportBlockOperationsAttesterSlashingLogging(t *testing.T) {
-	tests := []struct {
-		name       string
-		err        error
-		wantLogged bool
-	}{
-		{name: "ignored", err: forkchoice.ErrIgnore},
-		{name: "rejected", err: errors.New("invalid attester slashing"), wantLogged: true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			output := captureServiceLogs(t)
-
-			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
-			block.Block.Body.AttesterSlashings.Append(&cltypes.AttesterSlashing{})
-			service := blockService{forkchoiceStore: attesterSlashingErrorStore{err: tc.err}}
-
-			service.importBlockOperations(block)
-
-			require.Equal(t, tc.wantLogged, bytes.Contains(output.Bytes(), []byte("bad attester slashing received")))
-		})
-	}
-}
-
-type attestationCountingStore struct {
-	forkchoice.ForkChoiceStorage
-	attestations int
-}
-
-func (s *attestationCountingStore) OnAttestation(*solid.Attestation, bool, bool) error {
-	s.attestations++
-	return nil
-}
-
-// OnBlock already applies body attestations, so the gossip path must not apply them again.
-func TestImportBlockOperationsLeavesAttestationsToOnBlock(t *testing.T) {
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
-	block.Block.Body.Attestations.Append(&solid.Attestation{})
-	store := &attestationCountingStore{}
-	service := blockService{forkchoiceStore: store}
-
-	service.importBlockOperations(block)
-
-	require.Zero(t, store.attestations)
-}
-
 func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxProposerSlashings = 1
@@ -3010,23 +3006,28 @@ func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 }
 
 func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
+	const disabledEpoch = 2
+	firstSlot := disabledEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	for _, test := range []struct {
 		name      string
+		slot      uint64
 		slashings int
-		enforced  bool
 		reject    bool
 	}{
-		{name: "one slashing", slashings: 1, enforced: true, reject: true},
-		{name: "no slashing", enforced: true},
-		{name: "not enforced", slashings: 1},
+		{name: "last slot before the epoch", slot: firstSlot - 1, slashings: 1},
+		{name: "first slot of the epoch", slot: firstSlot, slashings: 1, reject: true},
+		{name: "no slashing", slot: firstSlot},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Slot = test.slot
 				for range test.slashings {
 					block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 				}
 			})
-			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
+			cfg := service.(*blockService).beaconCfg
+			cfg.AttesterSlashingsDisabledEpoch = disabledEpoch
+			fcu.RejectsAttesterSlashingsFn = cfg.AttesterSlashingsDisabled
 			fcu.SlotVal = child.Block.Slot + 1000
 			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
 
@@ -3043,17 +3044,18 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 }
 
 func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
+	setFutureSlot := func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+		ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+		ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+		service.ethClock = ethClock
+	}
 	for _, test := range []struct {
 		name       string
 		setup      func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock)
 		wantIgnore string
 	}{
-		{name: "future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
-			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
-			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
-			service.ethClock = ethClock
-		}},
+		{name: "future slot", setup: setFutureSlot},
 		{name: "finalized slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
 			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: child.Block.Slot/service.beaconCfg.SlotsPerEpoch + 1}
 		}},
@@ -3061,6 +3063,17 @@ func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
 			delete(fcu.Headers, child.Block.ParentRoot)
 		}},
 		{name: "unverified parent payload"},
+		{name: "Fulu block from the disabled epoch, future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			epoch := child.Block.Slot / service.beaconCfg.SlotsPerEpoch
+			service.beaconCfg.GloasForkEpoch = epoch + 1
+			service.beaconCfg.AttesterSlashingsDisabledEpoch = epoch
+			fulu := cltypes.NewSignedBeaconBlock(service.beaconCfg, clparams.FuluVersion)
+			fulu.Block.Slot = child.Block.Slot
+			fulu.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			*child = *fulu
+			fcu.RejectsAttesterSlashingsFn = service.beaconCfg.AttesterSlashingsDisabled
+			setFutureSlot(service, child, fcu)
+		}},
 		{name: "syncing node", setup: func(service *blockService, _ *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
 			service.syncedData = synced_data.NewSyncedDataManager(service.beaconCfg, true)
 		}, wantIgnore: "syncing"},

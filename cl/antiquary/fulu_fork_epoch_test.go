@@ -82,7 +82,7 @@ func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 	genesis, err := preState.Copy()
 	require.NoError(t, err)
 	ctx := context.Background()
-	a := NewAntiquary(ctx, nil, preState, state_accessors.NewStaticValidatorTable(), &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, preState, state_accessors.NewStaticValidatorTable(), &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, last.Block.Slot+33))
 
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {

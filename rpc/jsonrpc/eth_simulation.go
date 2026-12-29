@@ -276,7 +276,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 			},
 		})
 	}
-	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api.viewReader(), api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err
@@ -885,8 +885,15 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	// System calls run in the block context of the calls, with its overrides and blob base fee.
-	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, _ *types.Header, constCall bool) ([]byte, error) {
+	// System calls run in the block context of the calls, with its overrides and blob base fee. A call for another block's
+	// header runs in that block's context, as on import.
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, h *types.Header, constCall bool) ([]byte, error) {
+		if h == nil {
+			return nil, protocolrules.ErrUnknownAncestor
+		}
+		if h.Number != header.Number {
+			return protocol.SysCallContract(contract, data, s.chainConfig, ts, h, engine, constCall, vmConfig, blockCtx.GetHash)
+		}
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
@@ -1710,7 +1717,7 @@ func (api *APIImpl) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chain
 		return nil, err
 	}
 	getHash := func(n uint64) (common.Hash, error) {
-		hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, n)
 		if err == nil && !ok {
 			err = fmt.Errorf("canonical hash of block %d: %w", n, protocolrules.ErrUnknownAncestor)
 		}

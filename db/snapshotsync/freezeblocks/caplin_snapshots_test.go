@@ -219,7 +219,6 @@ func TestCaplinWatermarks(t *testing.T) {
 	require.Equal(t, uint64(2*limit-1), sn.SegmentsMax())
 	require.Equal(t, uint64(2*limit-1), sn.IndicesMax())
 	require.Equal(t, uint64(2*limit-1), sn.BlocksAvailable())
-	// visible-backed, exclusive To — cl/beacon/handler/blobs.go compares slot < FrozenBlobs().
 	require.Equal(t, uint64(limit), sn.FrozenBlobs())
 }
 
@@ -1517,6 +1516,84 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
 		return nil
 	}))
+}
+
+func TestReadBlockBySlotWithCoverage(t *testing.T) {
+	const from = snaptype.CaplinMergeLimit
+	stored := rangeBlock(from + 5)
+	reader, db := readerWithBeaconSegment(t, from, stored)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	for slot, want := range map[uint64]bool{
+		0:                                    false,
+		from - 1:                             false,
+		from:                                 true,
+		from + 5:                             true,
+		from + snaptype.CaplinMergeLimit - 1: true,
+		from + snaptype.CaplinMergeLimit:     false,
+	} {
+		block, frozen, err := reader.ReadBlockBySlotWithCoverage(t.Context(), tx, slot)
+		require.NoError(t, err)
+		require.Equal(t, want, frozen, "slot %d", slot)
+		require.Equal(t, slot == stored.Block.Slot, block != nil, "slot %d", slot)
+
+		header, err := reader.ReadFrozenHeaderBySlot(slot)
+		require.NoError(t, err)
+		if block == nil {
+			require.Nil(t, header, "slot %d", slot)
+			continue
+		}
+		wantRoot, err := stored.Block.HashSSZ()
+		require.NoError(t, err)
+		root, err := header.Header.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, common.Hash(wantRoot), common.Hash(root))
+	}
+}
+
+func TestSnapshotReadsAfterTheIndexEnd(t *testing.T) {
+	const indexed = 1000
+	cfg := &clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	for _, segment := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		writeCaplinSegment(t, dirs, segment, 0, indexed, true, func(uint64) []byte { return nil })
+	}
+	files, err := filepath.Glob(filepath.Join(dirs.Snap, "*-000000-000001-*"))
+	require.NoError(t, err)
+	require.Len(t, files, 4)
+	for _, file := range files {
+		require.NoError(t, os.Rename(file, strings.Replace(file, "-000001-", "-000010-", 1)))
+	}
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Equal(t, uint64(snaptype.CaplinMergeLimit-1), snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	for name, read := range map[string]func(slot uint64) (found bool, err error){
+		"header": func(slot uint64) (bool, error) {
+			header, err := reader.ReadFrozenHeaderBySlot(slot)
+			return header != nil, err
+		},
+		"block body": func(slot uint64) (bool, error) {
+			block, err := snapshots.ReadFrozenBeaconBlockBodyForIntegrity(slot)
+			return block != nil, err
+		},
+		"blob sidecars": func(slot uint64) (bool, error) {
+			sidecars, err := snapshots.ReadBlobSidecars(slot)
+			return sidecars != nil, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			found, err := read(indexed - 1)
+			require.NoError(t, err)
+			require.False(t, found)
+			_, err = read(indexed)
+			require.ErrorContains(t, err, "slot 1000 is at or after the index end 1000")
+		})
+	}
 }
 
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {

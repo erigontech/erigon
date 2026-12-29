@@ -48,9 +48,12 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -154,6 +157,99 @@ func TestAddNewSeedableFileCaplinStateType(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(test.dirs.Snap, "caplin"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), nil, 0o644))
 	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+}
+
+func TestCaplinStateDumpReplacesARegisteredTorrentWithoutAnOpenSegment(t *testing.T) {
+	for _, source := range []string{"empty segment on disk", "cancelled download"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := t.Context()
+			test := newDownloaderTest(t)
+			d, dirs := test.downloader, test.dirs
+			server, err := NewGrpcServer(d)
+			require.NoError(t, err)
+			client := NewRpcClient(DirectGrpcServerClient(server), dirs.Snap)
+			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 10_000)
+			name := "caplin/" + f.Name()
+			if source == "empty segment on disk" {
+				require.NoError(t, os.WriteFile(f.Path, nil, 0o644))
+				_, err := BuildTorrentIfNeed(ctx, name, dirs.Snap, d.torrentFS)
+				require.NoError(t, err)
+				_, err = d.AddTorrentsFromDisk(ctx)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, d.testStartSingleDownloadNoWait(ctx, snaptype.Hex2InfoHash("aa"), name))
+				require.NoFileExists(t, f.Path+".torrent")
+			}
+			require.Contains(t, d.torrentsByName, name)
+			old := d.torrentsByName[name].InfoHash()
+			types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+				kv.BlockRoot: func(uint64) ([]byte, []byte, error) { return nil, make([]byte, 32), nil },
+			}}
+			s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
+			t.Cleanup(s.Close)
+			require.NoError(t, s.OpenFolder())
+			require.NoError(t, s.DumpCaplinStateWithDelete(ctx, 10_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New(), client.Delete))
+			require.NoError(t, s.OpenFolder())
+			files := s.SegFileNames(0, 10_000)
+			require.Equal(t, []string{f.Path}, files)
+			require.NoError(t, client.Seed(ctx, files))
+			require.NotEqual(t, old, d.torrentsByName[name].InfoHash())
+		})
+	}
+}
+
+func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
+	for _, op := range []string{"dump", "merge"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			test := newDownloaderTest(t)
+			d, dirs := test.downloader, test.dirs
+			server, err := NewGrpcServer(d)
+			require.NoError(t, err)
+			client := NewRpcClient(DirectGrpcServerClient(server), dirs.Snap)
+			root := make([]byte, 32)
+			types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+				kv.BlockRoot: func(uint64) ([]byte, []byte, error) { return nil, root, nil },
+			}}
+			s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
+			t.Cleanup(s.Close)
+			dump := func(to, step uint64) {
+				t.Helper()
+				require.NoError(t, s.DumpCaplinStateWithDelete(ctx, to, step, 0, dirs, 1, log.LvlDebug, log.New(), client.Delete))
+				require.NoError(t, s.OpenFolder())
+			}
+			width := uint64(10_000)
+			if op == "merge" {
+				width = 1_000_000
+			}
+			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, width)
+			name := "caplin/" + f.Name()
+			dump(width, width)
+			require.NoError(t, client.Seed(ctx, []string{f.Path}))
+			require.NoError(t, s.OpenList(nil, false))
+			require.NoError(t, dir.RemoveFile(f.Path))
+			require.FileExists(t, f.Path+".torrent")
+			require.Contains(t, d.torrentsByName, name)
+			old := d.torrentsByName[name].InfoHash()
+
+			root[0] = 1
+			if op == "merge" {
+				dump(width, 100_000)
+				require.NoError(t, s.MergeCaplinState(ctx, func(paths []string) error {
+					return client.Seed(ctx, paths)
+				}, client.Delete))
+			} else {
+				dump(20_000, 10_000)
+				next := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 10_000, 20_000)
+				files := s.SegFileNames(0, 20_000)
+				require.Equal(t, []string{f.Path, next.Path}, files)
+				assert.NoError(t, client.Seed(ctx, files))
+				require.Contains(t, d.torrentsByName, "caplin/"+next.Name())
+			}
+			require.Contains(t, d.torrentsByName, name)
+			require.NotEqual(t, old, d.torrentsByName[name].InfoHash())
+		})
+	}
 }
 
 const (

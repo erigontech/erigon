@@ -19,7 +19,6 @@ package rpctest
 import (
 	"fmt"
 	"math/rand"
-	"sort"
 	"sync"
 	"time"
 
@@ -124,9 +123,6 @@ func BenchEthGetBalanceRandomAccount(erigonURL string, concurentRequests int) er
 
 	go func() {
 		lastPrint := time.Now()
-		p50 := float64(0)
-		p90 := float64(0)
-		p99 := float64(0)
 		rps := float64(0)
 
 		for {
@@ -134,12 +130,8 @@ func BenchEthGetBalanceRandomAccount(erigonURL string, concurentRequests int) er
 			time.Sleep(time.Second)
 			m.Lock()
 
+			p50, p90, p99 := latencyPercentiles(latency)
 			if len(latency) > 0 {
-				sort.Ints(latency)
-
-				p50 = float64(latency[len(latency)/2]) / 1000 // convert to ms
-				p90 = float64(latency[len(latency)/10*9]) / 1000
-				p99 = float64(latency[len(latency)/100*99]) / 1000
 				rps = float64(finishedRequests) / float64(time.Since(lastPrint).Seconds())
 
 				lastPrint = time.Now()

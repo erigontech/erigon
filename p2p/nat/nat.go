@@ -43,7 +43,7 @@ type Interface interface {
 	// protocol is "UDP" or "TCP". Some implementations allow setting
 	// a display name for the mapping. The mapping may be removed by
 	// the gateway when its lifetime ends.
-	AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) error
+	AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error)
 	DeleteMapping(protocol string, extport, intport int) error
 	SupportsMapping() bool
 
@@ -102,8 +102,9 @@ func Parse(spec string) (Interface, error) {
 }
 
 const (
-	mapTimeout       = 10 * time.Minute
-	mapRetryInterval = 30 * time.Second
+	mapRefreshInterval = 10 * time.Minute
+	mapLifetime        = 2 * mapRefreshInterval
+	mapRetryInterval   = 30 * time.Second
 
 	minDiscoveryBackoff = time.Minute
 	maxDiscoveryBackoff = time.Hour
@@ -111,32 +112,39 @@ const (
 
 // Map adds a port mapping on m and keeps it alive until c is closed.
 // This function is typically invoked in its own goroutine.
-func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, name string, logger log.Logger) {
+func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, name string, logger log.Logger, assigned func(port uint16)) {
 	if !m.SupportsMapping() {
 		panic("Port mapping is not supported")
 	}
 
 	logger1 := logger.New("proto", protocol, "extport", extport, "intport", intport, "interface", m)
-	refresh := time.NewTimer(mapTimeout)
+	port := extport
+	refresh := time.NewTimer(mapRefreshInterval)
 	defer func() {
 		refresh.Stop()
 		logger1.Trace("Deleting port mapping")
-		if err := m.DeleteMapping(protocol, extport, intport); err != nil {
+		if err := m.DeleteMapping(protocol, port, intport); err != nil {
 			logger1.Debug("Couldn't delete port mapping", "err", err)
 		}
 	}()
 	mapped, retry := false, mapRetryInterval
 	addMapping := func() {
-		if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
+		got, err := m.AddMapping(protocol, port, intport, name, mapLifetime)
+		if err != nil {
 			logger1.Debug("Couldn't add port mapping", "err", err)
 			refresh.Reset(retry)
-			mapped, retry = false, min(2*retry, mapTimeout)
+			mapped, retry = false, min(2*retry, mapRefreshInterval)
 			return
 		}
-		if !mapped {
-			logger1.Info("Mapped network port")
+		changed := int(got) != port
+		port = int(got)
+		if changed && assigned != nil {
+			assigned(got)
 		}
-		refresh.Reset(mapTimeout)
+		if changed || !mapped {
+			logger1.Info("Mapped network port", "assigned", port)
+		}
+		refresh.Reset(mapRefreshInterval)
 		mapped, retry = true, mapRetryInterval
 	}
 	addMapping()
@@ -163,9 +171,11 @@ func (n ExtIP) String() string              { return fmt.Sprintf("ExtIP(%v)", ne
 
 // These do nothing.
 
-func (ExtIP) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (ExtIP) DeleteMapping(string, int, int) error                     { return nil }
-func (ExtIP) SupportsMapping() bool                                    { return false }
+func (ExtIP) AddMapping(_ string, extport, _ int, _ string, _ time.Duration) (uint16, error) {
+	return uint16(extport), nil
+}
+func (ExtIP) DeleteMapping(string, int, int) error { return nil }
+func (ExtIP) SupportsMapping() bool                { return false }
 
 // Any returns a port mapper that tries to discover any supported
 // mechanism on the local network.
@@ -227,14 +237,14 @@ func startautodisc(what string, doit func() Interface) Interface {
 	return &autodisc{what: what, doit: doit}
 }
 
-func (n *autodisc) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) error {
+func (n *autodisc) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
 	found, err := n.discover()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	err = found.AddMapping(protocol, extport, intport, name, lifetime)
+	port, err := found.AddMapping(protocol, extport, intport, name, lifetime)
 	found.failed.Store(err != nil)
-	return err
+	return port, err
 }
 
 func (n *autodisc) DeleteMapping(protocol string, extport, intport int) error {

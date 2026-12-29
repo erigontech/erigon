@@ -239,8 +239,9 @@ func BenchmarkBpsTree_bs(b *testing.B) {
 			}
 			ef.Build()
 
-			bt := &BpsTree{M: uint64(cfg.M), offt: ef, keysBlob: blob, nodeOfft: nd.nodeOfft, nodeStride: uint64(cfg.M)}
-			bt.setPrefixIndex(nd)
+			nd.stride = uint64(cfg.M)
+			bt := &BpsTree{M: uint64(cfg.M), offt: ef, keysBlob: blob}
+			bt.setPivots(nd)
 
 			lookupKeys := make([][]byte, 10000)
 			for i := range lookupKeys {

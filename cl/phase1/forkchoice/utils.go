@@ -17,8 +17,11 @@
 package forkchoice
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -93,7 +96,6 @@ func (f *ForkChoiceStore) runQueuedWork(work queuedWork) {
 	for _, pruneSlot := range work.prunes {
 		if err := f.forkGraph.Prune(pruneSlot); err != nil {
 			log.Warn("Failed to prune fork graph", "pruneSlot", pruneSlot, "err", err)
-			continue
 		}
 		f.pruneOptimisticPayloads()
 		f.pruneExecutionPayloadFirstSeen(pruneSlot)
@@ -164,7 +166,7 @@ func (f *ForkChoiceStore) updateCheckpoints(justifiedCheckpoint, finalizedCheckp
 			Block:               finalizedCheckpoint.Root,
 			Epoch:               finalizedCheckpoint.Epoch,
 			State:               blockHeader.Root,
-			ExecutionOptimistic: false,
+			ExecutionOptimistic: f.IsRootOptimistic(blockRoot),
 		}
 		f.queueEmit(func() { f.emitters.State().SendFinalizedCheckpoint(data) })
 	}
@@ -216,9 +218,32 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 		}
 		return true
 	})
+	f.advanceVerifiedFinalizedSlotLocked()
+	// No block is imported on top of a fork that conflicts with finality, so a verdict for its blocks may never come.
+	if f.optimisticStore != nil {
+		ancestors := map[common.Hash]struct{}{}
+		lowestSlot := uint64(math.MaxUint64)
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			ancestors[root], lowestSlot = struct{}{}, header.Slot
+			root = header.ParentRoot
+		}
+		f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has || header.Slot < lowestSlot || header.Slot > finalizedSlot {
+				return false
+			}
+			_, isAncestor := ancestors[root]
+			return !isAncestor
+		})
+	}
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
+	maps.DeleteFunc(f.unappliedSlashings, func(_ [sha256.Size]byte, slot uint64) bool { return slot <= finalizedSlot })
 	// Clean up GLOAS-specific payload votes for finalized blocks.
 	// Note: envelope files are cleaned up in forkGraph.Prune().
 	if newFinalized.Epoch >= f.beaconCfg.GloasForkEpoch {
@@ -242,6 +267,17 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	// Guard against uint64 underflow during the first 3 epochs after genesis.
 	if newFinalized.Epoch > 3 {
 		slotToPrune := ((newFinalized.Epoch - 3) * f.beaconCfg.SlotsPerEpoch) - 1
+		for root := newFinalized.Root; ; {
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			slotToPrune = min(slotToPrune, header.Slot)
+			if f.forkGraph.HasBeaconStateOnDisk(root) {
+				break
+			}
+			root = header.ParentRoot
+		}
 		f.queuePrune(slotToPrune)
 	}
 }
