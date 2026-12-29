@@ -76,17 +76,14 @@ func (e *ExecModule) overlayLocked() *membatchwithdb.MemoryMutation {
 	return sd.BlockOverlay()
 }
 
-func (e *ExecModule) pinOverlay(tx kv.TemporalTx, overlay *membatchwithdb.MemoryMutation) (kv.TemporalTx, bool) {
-	ok := false
-	defer kv.RollbackUnless(&ok, tx)
+func (e *ExecModule) pinOverlay(tx kv.TemporalTx, overlay *membatchwithdb.MemoryMutation) (view kv.TemporalTx, stable bool) {
+	defer kv.RollbackUnless(&stable, tx)
 	e.lock.RLock()
 	defer e.lock.RUnlock()
 	if e.overlayLocked() != overlay {
 		return nil, false
 	}
-	view := overlay.NewReadView(tx)
-	ok = true
-	return view, true
+	return overlay.NewReadView(tx), true
 }
 
 // resolveSegment converts optional (blockHash, blockNumber) to a concrete
