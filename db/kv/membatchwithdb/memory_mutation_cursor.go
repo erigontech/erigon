@@ -385,8 +385,11 @@ func (m *memoryMutationCursor) SeekBothRange(key, value []byte) (v []byte, err e
 	return retValue, err
 }
 
-func (m *memoryMutationCursor) Last() ([]byte, []byte, error) {
-	m.seekMiss = false
+func (m *memoryMutationCursor) Last() (k, v []byte, err error) {
+	defer func() {
+		m.currentPair = cursorEntry{k, v}
+		m.seekMiss = k == nil || err != nil
+	}()
 	memKey, memValue, err := m.memCursor.Last()
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err

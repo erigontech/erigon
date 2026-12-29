@@ -176,6 +176,40 @@ func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 	})
 }
 
+func TestPagedWriterCancelledAddWaitsForWrite(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancel_before_add=%t", before), func(t *testing.T) {
+			testPagedWriter(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+				synctest.Wait()
+				pages := cap(w.workCh) + w.numWorkers + cap(w.resultCh)
+				for range pages*w.pageSize + 1 {
+					require.NoError(t, w.Add([]byte("k"), []byte("v")))
+				}
+
+				cause := errors.New("stop compression")
+				if before {
+					cancel(cause)
+					synctest.Wait()
+				}
+				done := make(chan error, 1)
+				go func() { done <- w.Add([]byte("k"), []byte("v")) }()
+				synctest.Wait()
+				if !before {
+					cancel(cause)
+					synctest.Wait()
+				}
+				returned := len(done) != 0
+				close(parent.release)
+				require.False(t, returned, "Add returned while the parent write was blocked")
+				require.ErrorIs(t, <-done, cause)
+			})
+		})
+	}
+}
+
 func TestPagedWriterCancelledFlushWaitsForWrite(t *testing.T) {
 	testPagedWriter(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

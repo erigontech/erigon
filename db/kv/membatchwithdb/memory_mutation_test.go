@@ -1797,21 +1797,66 @@ func tableRows(tb testing.TB, tx kv.Tx, table string) []string {
 	return rows
 }
 
+func newCursorBatch(t *testing.T, backend string) *membatchwithdb.MemoryMutation {
+	t.Helper()
+	_, tx := newTestTx(t)
+	var batch *membatchwithdb.MemoryMutation
+	var err error
+	if backend == "memory" {
+		batch, err = membatchwithdb.NewMemoryBatch(tx)
+	} else {
+		batch, err = membatchwithdb.NewMemoryBatchMDBX(tx, t.TempDir(), log.New())
+	}
+	require.NoError(t, err)
+	t.Cleanup(batch.Close)
+	return batch
+}
+
+func TestDeleteCurrentAfterLast(t *testing.T) {
+	const table = kv.HeaderNumber
+	for _, backend := range []string{"memory", "mdbx"} {
+		for _, cleared := range []bool{true, false} {
+			for _, miss := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/clear=%t/miss=%t", backend, cleared, miss), func(t *testing.T) {
+					batch := newCursorBatch(t, backend)
+					if cleared {
+						require.NoError(t, batch.ClearTable(table))
+					}
+					require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+					require.NoError(t, batch.Put(table, []byte("C"), []byte("3")))
+					c, err := batch.RwCursor(table)
+					require.NoError(t, err)
+					defer c.Close()
+					k, _, err := c.First()
+					require.NoError(t, err)
+					require.Equal(t, "B", string(k))
+					if miss {
+						k, _, err = c.SeekExact([]byte("A"))
+						require.NoError(t, err)
+						require.Nil(t, k)
+					}
+					k, v, err := c.Last()
+					require.NoError(t, err)
+					require.Equal(t, "C", string(k))
+					require.Equal(t, "3", string(v))
+					k, v, err = c.Current()
+					require.NoError(t, err)
+					assert.Equal(t, "C", string(k))
+					assert.Equal(t, "3", string(v))
+					require.NoError(t, c.DeleteCurrent())
+					require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+				})
+			}
+		}
+	}
+}
+
 func TestDeleteAfterFailedSeek(t *testing.T) {
 	for _, backend := range []string{"memory", "mdbx"} {
 		for _, cleared := range []bool{true, false} {
 			for _, op := range []string{"seek_exact", "seek_both_exact", "seek_both_range", "seek_past_end"} {
 				t.Run(fmt.Sprintf("%s/clear=%t/%s", backend, cleared, op), func(t *testing.T) {
-					_, tx := newTestTx(t)
-					var batch *membatchwithdb.MemoryMutation
-					var err error
-					if backend == "memory" {
-						batch, err = membatchwithdb.NewMemoryBatch(tx)
-					} else {
-						batch, err = membatchwithdb.NewMemoryBatchMDBX(tx, t.TempDir(), log.New())
-					}
-					require.NoError(t, err)
-					defer batch.Close()
+					batch := newCursorBatch(t, backend)
 					table := kv.TblAccountHistoryVals
 					if op == "seek_exact" || op == "seek_past_end" {
 						table = kv.HeaderNumber

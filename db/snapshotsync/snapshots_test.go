@@ -1193,7 +1193,7 @@ func TestReclaimKeepsIndexAdoptedBySameRangeSegment(t *testing.T) {
 	require.FileExists(t, idx+".torrent")
 }
 
-func closePinnedHeaderSurvivor(t *testing.T) (*BaseRoSnapshots, *View, string, string) {
+func closePinnedHeaderSurvivor(t *testing.T, legacyIndex bool) (*BaseRoSnapshots, *View, string, string) {
 	t.Helper()
 	logger := log.New()
 	dir := t.TempDir()
@@ -1202,6 +1202,11 @@ func closePinnedHeaderSurvivor(t *testing.T) (*BaseRoSnapshots, *View, string, s
 	createTestSegmentOnlyFile(t, 0, 500_000, headers, dir, version.V1_2, logger)
 	oldSeg := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 500_000, headers))
 	idx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 500_000, headers.String()))
+	if legacyIndex {
+		legacy := filepath.Join(dir, "v1-000000-000500-headers.idx")
+		require.NoError(t, os.Rename(idx, legacy))
+		idx = legacy
+	}
 	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
 
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
@@ -1219,7 +1224,7 @@ func closePinnedHeaderSurvivor(t *testing.T) (*BaseRoSnapshots, *View, string, s
 }
 
 func TestReclaimKeepsAdoptedIndexAfterClose(t *testing.T) {
-	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
+	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t, false)
 	pin.Close()
 
 	require.NoFileExists(t, oldSeg)
@@ -1235,23 +1240,41 @@ func TestReclaimKeepsAdoptedIndexAfterClose(t *testing.T) {
 }
 
 func TestReclaimDropsSupersededIndexAfterReopen(t *testing.T) {
-	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
-	newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, snaptype2.Enums.Headers.String()))
-	data, err := os.ReadFile(idx)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(newIdx, data, 0o644))
-	require.NoError(t, s.OpenFolder())
-	view := s.View()
-	defer view.Close()
-	survivor, ok := view.Segment(snaptype2.Headers, 0)
-	require.True(t, ok)
-	require.Equal(t, newIdx, survivor.Src().Index().FilePath())
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t, legacy)
+			newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, snaptype2.Enums.Headers.String()))
+			data, err := os.ReadFile(idx)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(newIdx, data, 0o644))
+			require.NoError(t, s.OpenFolder())
+			view := s.View()
+			defer view.Close()
+			survivor, ok := view.Segment(snaptype2.Headers, 0)
+			require.True(t, ok)
+			require.Equal(t, newIdx, survivor.Src().Index().FilePath())
+			pin.Close()
+
+			require.NoFileExists(t, oldSeg)
+			require.NoFileExists(t, idx)
+			require.NoFileExists(t, idx+".torrent")
+			require.FileExists(t, newIdx)
+		})
+	}
+}
+
+func TestReclaimKeepsIndexOfUnopenedLegacySegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	headers := snaptype2.Enums.Headers
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, s.Dir(), version.V1_0, s.logger)
+	canonical := filepath.Join(s.Dir(), snaptype.SegmentFileName(version.V1_0, 0, 500_000, headers))
+	require.NoError(t, os.Rename(canonical, filepath.Join(s.Dir(), "v1-000000-000500-headers.seg")))
 	pin.Close()
 
 	require.NoFileExists(t, oldSeg)
-	require.NoFileExists(t, idx)
-	require.NoFileExists(t, idx+".torrent")
-	require.FileExists(t, newIdx)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
 }
 
 func TestReclaimDeletesIndexSupersededBySameRangeSegment(t *testing.T) {

@@ -214,6 +214,7 @@ func TestFindFilesWithVersionsByPattern_GlobMetaInDir(t *testing.T) {
 func TestGroupByMaskedName(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{
+		"v1-accounts.0-64.kv",
 		"v1.0-accounts.0-64.kv",
 		"v1.1-accounts.0-64.kv", // same logical file, different version
 		"v1.0-storage.0-64.kv",
@@ -236,8 +237,8 @@ func TestGroupByMaskedName(t *testing.T) {
 	if len(groups) != 2 {
 		t.Fatalf("expected 2 masked groups, got %d: %v", len(groups), groups)
 	}
-	if got := groups["*-accounts.0-64.kv"]; len(got) != 2 {
-		t.Fatalf("expected 2 versions of accounts, got %d: %v", len(got), got)
+	if got := groups["*-accounts.0-64.kv"]; len(got) != 3 {
+		t.Fatalf("expected 3 accounts files, got %d: %v", len(got), got)
 	}
 	if got := groups["*-storage.0-64.kv"]; len(got) != 1 {
 		t.Fatalf("expected 1 version of storage, got %d: %v", len(got), got)

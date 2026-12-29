@@ -449,6 +449,10 @@ func (c *PagedWriter) writePage() error {
 	if len(c.kLengths) == 0 {
 		return nil
 	}
+	if c.egCtx.Err() != nil {
+		c.resetPage()
+		return context.Cause(c.egCtx)
+	}
 
 	item := getPageWorkItem()
 
@@ -485,11 +489,9 @@ func (c *PagedWriter) Add(k, v []byte) (err error) {
 	c.vals = append(c.vals, v...)
 	isFull := c.pairs%c.pageSize == 0
 	if isFull {
-		if c.workCh != nil && c.egCtx.Err() != nil {
-			c.resetPage()
-			return context.Cause(c.egCtx)
+		if err := c.writePage(); err != nil {
+			return c.finish(err)
 		}
-		return c.writePage()
 	}
 	return nil
 }
@@ -504,7 +506,10 @@ func (c *PagedWriter) Flush() error {
 		return nil
 	}
 	// Flush partial page
-	err := c.writePage()
+	return c.finish(c.writePage())
+}
+
+func (c *PagedWriter) finish(err error) error {
 	if c.workCh == nil {
 		return err
 	}
