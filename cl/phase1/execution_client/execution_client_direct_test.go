@@ -303,6 +303,7 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 	powParent := &types.Header{}
 	powParent.Difficulty.SetUint64(1)
 	posHash := posParent.Hash()
+	powHash := powParent.Hash()
 	for _, tc := range []struct {
 		name            string
 		version         clparams.StateVersion
@@ -312,10 +313,11 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 		invalidEnvelope bool
 	}{
 		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
+		{name: "Fulu bad block with PoW ancestor", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: &powHash},
 		{name: "Fulu bad block without lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock},
 		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent},
 		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
-		{name: "Gloas bad block with PoW ancestor", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: new(common.Hash)},
+		{name: "Gloas bad block with PoW ancestor", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: &powHash},
 		{name: "Gloas bad block without lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, invalidEnvelope: true},
 		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent, invalidEnvelope: true},
 	} {
