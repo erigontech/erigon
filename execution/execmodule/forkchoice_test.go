@@ -288,6 +288,76 @@ func TestRepeatedForkchoiceWithLaggingFinish(t *testing.T) {
 	}
 }
 
+func TestInvalidForkchoiceDoesNotCommitCatchup(t *testing.T) {
+	for _, field := range []string{"safe", "finalized"} {
+		t.Run(field, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			chain, err := m.GenerateChain(99, nil)
+			require.NoError(t, err)
+			status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+			head := chain.Blocks[0].Hash()
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, head, head, head).Status)
+
+			safe, finalized := head, head
+			if field == "safe" {
+				safe = common.Hash{0xde}
+			} else {
+				finalized = common.Hash{0xde}
+			}
+			result := updateForkChoice(t, m, chain.TopBlock.Hash(), safe, finalized)
+			require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+			assertPersistedForkchoice(t, m.DB, head, head, head)
+			require.Zero(t, canonicalHashAt(t, m, 2))
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, head, head, head).Status)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, chain.TopBlock.Hash(), chain.Blocks[1].Hash(), head).Status)
+		})
+	}
+}
+
+func TestInvalidSafeHashStopsCatchupBeforeBlockExecution(t *testing.T) {
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(20, nil)
+	require.NoError(t, err)
+	bad := tamperBlockGasUsed(t, chain.TopBlock, 1)
+	chain.Blocks[len(chain.Blocks)-1] = bad
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+
+	result := updateForkChoice(t, m, bad.Hash(), common.Hash{0xde}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+	require.Zero(t, canonicalHashAt(t, m, 1))
+	result = updateForkChoice(t, m, bad.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+}
+
+func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
+	var commits int
+	m := execmoduletester.New(t, execmoduletester.WithBatchSize(1),
+		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionFCUCatchupCommitComplete {
+				commits++
+			}
+		}))
+	chain, err := m.GenerateChain(30, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+
+	head, safe, finalized := chain.TopBlock.Hash(), chain.Blocks[28].Hash(), chain.Blocks[10].Hash()
+	result := updateForkChoice(t, m, head, common.Hash{0xde}, finalized)
+	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+	require.Zero(t, commits)
+
+	result = updateForkChoice(t, m, head, safe, finalized)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	require.Greater(t, commits, 1)
+	assertPersistedForkchoice(t, m.DB, head, safe, finalized)
+}
+
 func TestCatchupCommitObservations(t *testing.T) {
 	var mu sync.Mutex
 	var observed []execmodule.StateTransitionPoint

@@ -579,7 +579,7 @@ func TestPruneForgetsTheWarnedCorruptPacksItRemoves(t *testing.T) {
 		require.False(t, exists)
 	}
 
-	require.NoError(t, h.storage.PruneBelow(subdivisionSlot))
+	require.NoError(t, h.storage.PruneBelow(t.Context(), subdivisionSlot))
 
 	_, warned := implOf(h).warnedCorruptPacks.Load(pruned)
 	require.False(t, warned)
@@ -689,7 +689,7 @@ func TestEarliestStoredSlotCountsABucketHoldingOnlyAPack(t *testing.T) {
 	require.NoError(t, afero.WriteFile(handles, tempFile, []byte{1}, 0o644))
 	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), looseRoot, 0, createTestDataColumnSidecar(looseSlot, 0)))
 
-	earliest, found, err := h.storage.EarliestStoredSlot()
+	earliest, found, err := h.storage.EarliestStoredSlot(t.Context())
 
 	require.NoError(t, err)
 	require.True(t, found)
@@ -710,7 +710,7 @@ func TestEarliestStoredSlotIgnoresAColumnLeftUnderItsTempName(t *testing.T) {
 	_, file := h.storage.(*dataColumnStorageImpl).path(tempSlot, tempRoot, 0)
 	require.NoError(t, mem.Rename(file, file+tmpSuffix))
 
-	earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+	earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot(t.Context())
 
 	require.NoError(t, err)
 	require.True(t, found)
@@ -722,7 +722,7 @@ func TestEarliestStoredSlotReturnsTheErrorOfTheOnlyUnreadableBucket(t *testing.T
 	mem := afero.NewMemMapFs()
 	require.NoError(t, newBatchHarness(t, mem).storage.WriteColumnSidecars(t.Context(), common.Hash{3}, 0, createTestDataColumnSidecar(slot, 0)))
 
-	_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: "3"}).storage.EarliestStoredSlot()
+	_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: "3"}).storage.EarliestStoredSlot(t.Context())
 
 	require.ErrorIs(t, err, os.ErrPermission)
 }
@@ -742,7 +742,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		flipPackMagic(t, mem, badSlot, badRoot)
 		writePack(t, mem, goodSlot, goodRoot)
 
-		earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		require.True(t, found)
@@ -754,7 +754,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		writePack(t, mem, badSlot, badRoot)
 		flipPackMagic(t, mem, badSlot, badRoot)
 
-		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		require.False(t, found)
@@ -765,7 +765,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		writePack(t, mem, badSlot, badRoot)
 		writePack(t, mem, goodSlot, goodRoot)
 
-		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		require.True(t, found)
@@ -776,7 +776,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		mem := afero.NewMemMapFs()
 		writePack(t, mem, badSlot, badRoot)
 
-		_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
+		_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot(t.Context())
 
 		require.ErrorIs(t, err, os.ErrPermission)
 	})
@@ -790,7 +790,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, unreadableRoot.String()+packSuffix, infos[0].Name(), "the unreadable pack comes first in directory order")
 
-		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, unreadableRoot)}).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, unreadableRoot)}).storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		require.True(t, found)
@@ -806,7 +806,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		require.Equal(t, []uint64{0, 1, 2, 3}, saved)
 		flipPackMagic(t, mem, badSlot, badRoot)
 
-		_, _, err = storage.EarliestStoredSlot()
+		_, _, err = storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		exists, err := storage.ColumnSidecarExists(t.Context(), badSlot, badRoot, 1)
@@ -832,7 +832,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 			require.NoError(t, afero.WriteFile(mem, "3/packs/"+name+".pack", packBytes, 0o644))
 		}
 
-		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot(t.Context())
 
 		require.NoError(t, err)
 		require.False(t, found)
@@ -918,7 +918,7 @@ func TestColumnsStoredInBothALooseFileAndThePack(t *testing.T) {
 	require.Zero(t, fs.count(opCreate))
 	require.Empty(t, b.drainEvents())
 
-	require.NoError(t, b.storage.PruneBelow(subdivisionSlot))
+	require.NoError(t, b.storage.PruneBelow(t.Context(), subdivisionSlot))
 	require.Empty(t, listFiles(t, fs))
 	packsExist, err := afero.DirExists(fs, path.Dir(testPackFile(slot, root)))
 	require.NoError(t, err)
@@ -1303,7 +1303,7 @@ func TestPackRewriteDoesNotInterleaveWithPrune(t *testing.T) {
 	go func() { removeDone <- h.storage.RemoveColumnSidecars(t.Context(), slot, root, 1) }()
 	requireReached(t, fs.createEntered, "the rewrite never created its temp")
 	pruneDone := make(chan error, 1)
-	go func() { pruneDone <- h.storage.PruneBelow(subdivisionSlot) }()
+	go func() { pruneDone <- h.storage.PruneBelow(t.Context(), subdivisionSlot) }()
 
 	requireNotReached(t, fs.removeEntered, "the prune removed the bucket under a rewrite")
 	releaseCreate()
@@ -1326,7 +1326,7 @@ func TestPruneHoldingTheBucketDelaysThePackRewrite(t *testing.T) {
 	releaseRemove := closeOnce(t, fs.removeRelease)
 
 	pruneDone := make(chan error, 1)
-	go func() { pruneDone <- h.storage.PruneBelow(subdivisionSlot) }()
+	go func() { pruneDone <- h.storage.PruneBelow(t.Context(), subdivisionSlot) }()
 	requireReached(t, fs.removeEntered, "the prune never reached the bucket")
 	removeDone := make(chan error, 1)
 	go func() { removeDone <- h.storage.RemoveColumnSidecars(t.Context(), slot, root, 1) }()

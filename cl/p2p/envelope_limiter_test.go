@@ -35,14 +35,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 )
-
-var testForkDigests = map[string]clparams.StateVersion{
-	"00000000": clparams.GloasVersion,
-	"11111111": clparams.GloasVersion,
-}
 
 func TestEnvelopesOverThePeerBudgetAreAcceptedFromAnotherPeer(t *testing.T) {
 	t.Parallel()
@@ -145,7 +139,7 @@ func TestEnvelopeInspectorDropsOnlyEnvelopesOverTheBudget(t *testing.T) {
 	const bid = "/eth2/00000000/execution_payload_bid/ssz_snappy"
 	const block = "/eth2/00000000/beacon_block/ssz_snappy"
 	const unknown = "/other/execution_payload/ssz_snappy"
-	// Duplicates and other fork digests use the same budget.
+	// Duplicates and all fork digests use the same budget.
 	rpc := rpcWithMessages(
 		[2]string{unknown, "i"}, [2]string{envelope, "a"}, [2]string{bid, "b"}, [2]string{envelope, "a"}, [2]string{otherDigest, "c"},
 		[2]string{block, "d"}, [2]string{envelope, "e"}, [2]string{envelope, "a"}, [2]string{bid, "f"},
@@ -161,7 +155,7 @@ func TestEnvelopeInspectorDropsOnlyEnvelopesOverTheBudget(t *testing.T) {
 	)
 	wantRest := proto.Clone(&pb.RPC{Subscriptions: rpc.Subscriptions, Control: rpc.Control})
 
-	require.NoError(t, newEnvelopeInspector(testForkDigests)("peer", rpc))
+	require.NoError(t, newEnvelopeInspector()("peer", rpc))
 	require.Equal(t, want.Publish, rpc.Publish)
 	gotRest := &pb.RPC{Subscriptions: rpc.Subscriptions, Control: rpc.Control}
 	require.True(t, proto.Equal(wantRest, gotRest), "subscriptions or control changed: %v", gotRest)
@@ -170,7 +164,7 @@ func TestEnvelopeInspectorDropsOnlyEnvelopesOverTheBudget(t *testing.T) {
 func TestEnvelopeInspectorBudgetIsPerPeerAndRefills(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		inspect := newEnvelopeInspector(testForkDigests)
+		inspect := newEnvelopeInspector()
 		accepted := func(from peer.ID) int {
 			envelope := [2]string{"/eth2/00000000/execution_payload/ssz_snappy", "a"}
 			rpc := rpcWithMessages(envelope, envelope, envelope, envelope, envelope, envelope)
