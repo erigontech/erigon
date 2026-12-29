@@ -116,6 +116,46 @@ func (c *MockBeaconStateAddCurrentEpochParticipationFlagsCall) DoAndReturn(f fun
 	return c
 }
 
+// AddEpochParticipation mocks base method.
+func (m *MockBeaconState) AddEpochParticipation(isCurrentEpoch bool, indices []uint64, flags cltypes.ParticipationFlags) ([3]uint64, uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddEpochParticipation", isCurrentEpoch, indices, flags)
+	ret0, _ := ret[0].([3]uint64)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// AddEpochParticipation indicates an expected call of AddEpochParticipation.
+func (mr *MockBeaconStateMockRecorder) AddEpochParticipation(isCurrentEpoch, indices, flags any) *MockBeaconStateAddEpochParticipationCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddEpochParticipation", reflect.TypeOf((*MockBeaconState)(nil).AddEpochParticipation), isCurrentEpoch, indices, flags)
+	return &MockBeaconStateAddEpochParticipationCall{Call: call}
+}
+
+// MockBeaconStateAddEpochParticipationCall wrap *gomock.Call
+type MockBeaconStateAddEpochParticipationCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateAddEpochParticipationCall) Return(increments [3]uint64, newBalance uint64, err error) *MockBeaconStateAddEpochParticipationCall {
+	c.Call = c.Call.Return(increments, newBalance, err)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateAddEpochParticipationCall) Do(f func(bool, []uint64, cltypes.ParticipationFlags) ([3]uint64, uint64, error)) *MockBeaconStateAddEpochParticipationCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateAddEpochParticipationCall) DoAndReturn(f func(bool, []uint64, cltypes.ParticipationFlags) ([3]uint64, uint64, error)) *MockBeaconStateAddEpochParticipationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // AddEth1DataVote mocks base method.
 func (m *MockBeaconState) AddEth1DataVote(vote *cltypes.Eth1Data) error {
 	m.ctrl.T.Helper()

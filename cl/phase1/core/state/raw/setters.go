@@ -18,10 +18,12 @@ package raw
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/utils/threading"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -402,6 +404,79 @@ func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool
 		}
 	}
 	list.Set(index, byte(flags))
+}
+
+// AddEpochParticipation adds flags to the participation of each validator in indices, which must be unique.
+// increments[i] sums the effective balance increments of the validators that gained flag i, and newBalance sums
+// the effective balance of the validators that had no flag and gained one.
+func (b *BeaconState) AddEpochParticipation(isCurrentEpoch bool, indices []uint64, flags cltypes.ParticipationFlags) (increments [3]uint64, newBalance uint64, err error) {
+	list, leaf := b.previousEpochParticipation, PreviousEpochParticipationLeafIndex
+	if isCurrentEpoch {
+		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
+	}
+	length := uint64(min(list.Length(), b.validators.Length()))
+	for _, index := range indices {
+		if index >= length {
+			return increments, 0, ErrInvalidValidatorIndex
+		}
+	}
+
+	targetFlag := int(b.beaconConfig.TimelyTargetFlagIndex)
+	trackTarget := flags.HasFlag(targetFlag) && b.targetCacheLive()
+	targetEpoch := b.targetBalances.epoch
+	targetTotal := &b.targetBalances.current
+	if !isCurrentEpoch {
+		targetTotal = &b.targetBalances.previous
+		if targetEpoch > 0 {
+			targetEpoch--
+		}
+	}
+
+	var mu sync.Mutex
+	var changed bool
+	err = threading.ParallelChunks(len(indices), func(from, to int) error {
+		var sums [3]uint64
+		var fresh, target uint64
+		var dirty bool
+		for _, index := range indices[from:to] {
+			i := int(index)
+			old := cltypes.ParticipationFlags(list.Get(i))
+			added := flags &^ old
+			if added == 0 {
+				continue
+			}
+			list.Set(i, byte(old|flags))
+			dirty = true
+			v := b.validators.Get(i)
+			balance := v.EffectiveBalance()
+			for f := range sums {
+				if added.HasFlag(f) {
+					sums[f] += balance / b.beaconConfig.EffectiveBalanceIncrement
+				}
+			}
+			if old == 0 {
+				fresh += balance
+			}
+			if trackTarget && added.HasFlag(targetFlag) && !v.Slashed() && v.Active(targetEpoch) {
+				target += balance
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for f := range sums {
+			increments[f] += sums[f]
+		}
+		newBalance += fresh
+		changed = changed || dirty
+		if trackTarget {
+			*targetTotal += target
+		}
+		return nil
+	})
+	if changed {
+		b.markLeaf(leaf)
+	}
+	return increments, newBalance, err
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {

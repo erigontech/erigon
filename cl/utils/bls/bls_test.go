@@ -662,3 +662,31 @@ func TestVerifyMultipleSignaturesDecompressedUsesValidatedKeys(t *testing.T) {
 	_, _, err := bls.VerifyMultipleSignaturesDecompressed(nil, nil, nil, []bls.PublicKey{aggregateKey})
 	require.Error(t, err)
 }
+
+func TestVerifyAggregateManyCachedKeys(t *testing.T) {
+	bls.SetEnabledCaching(true)
+	t.Cleanup(func() { bls.SetEnabledCaching(false) })
+
+	const count = 5000
+	_, distinctKeys, distinctSignatures := generateAggregateInputs(t, 5)
+	keys := make([][]byte, count)
+	signatures := make([][]byte, count)
+	for i := range count {
+		keys[i], signatures[i] = distinctKeys[i%4], distinctSignatures[i%4]
+	}
+	signature := aggregateSignature(t, signatures).Bytes()
+
+	valid, err := bls.VerifyAggregate(signature, aggregateMessage, keys)
+	require.NoError(t, err)
+	require.True(t, valid)
+
+	keys[count/2+1] = distinctKeys[4]
+	valid, err = bls.VerifyAggregate(signature, aggregateMessage, keys)
+	require.NoError(t, err)
+	require.False(t, valid)
+
+	keys[count/2+1] = bytes.Repeat([]byte{0xff}, 48)
+	valid, err = bls.VerifyAggregate(signature, aggregateMessage, keys)
+	require.EqualError(t, err, bls.ErrDeserializePublicKey.Error())
+	require.False(t, valid)
+}

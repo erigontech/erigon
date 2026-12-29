@@ -2,6 +2,7 @@ package threading
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -70,4 +71,24 @@ func ParallellForLoop(numWorkers int, from, to int, f func(int) error) error {
 		})
 	}
 	return wp.Execute()
+}
+
+const (
+	minItemsPerChunk = 1024
+	maxChunkWorkers  = 8
+)
+
+// ParallelChunks splits [0, n) into ranges and runs f on them. A small n stays on the calling goroutine.
+func ParallelChunks(n int, f func(from, to int) error) error {
+	workers := min(maxChunkWorkers, n/minItemsPerChunk)
+	if workers > 1 { // GOMAXPROCS takes a scheduler lock
+		workers = min(workers, runtime.GOMAXPROCS(0))
+	}
+	if workers <= 1 {
+		return f(0, n)
+	}
+	size := (n + workers - 1) / workers
+	return ParallellForLoop(workers, 0, workers, func(w int) error {
+		return f(w*size, min((w+1)*size, n))
+	})
 }

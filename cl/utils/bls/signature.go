@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	blst "github.com/supranational/blst/bindings/go"
+
+	"github.com/erigontech/erigon/cl/utils/threading"
 )
 
 // InfiniteSignature represents an infinite signature (G2 Point at Infinity).
@@ -142,11 +144,15 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
+	_ = threading.ParallelChunks(len(publicKeysBytes), func(from, to int) error {
+		for i := from; i < to; i++ {
+			publicKeys[i], _ = cachedPublicKey(publicKeysBytes[i])
+		}
+		return nil
+	})
 	var uncached []int
-	for i, publicKey := range publicKeysBytes {
-		if cached, ok := cachedPublicKey(publicKey); ok {
-			publicKeys[i] = cached
-		} else {
+	for i, publicKey := range publicKeys {
+		if publicKey == nil {
 			uncached = append(uncached, i)
 		}
 	}

@@ -190,14 +190,15 @@ func IsValidUniqueIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.I
 
 func verifyIndexedAttestationSignature(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
 	inds := att.AttestingIndices
-	pks := make([][]byte, 0, inds.Length())
-	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
-		val, err := b.ValidatorForValidatorIndex(int(v))
-		if err != nil {
-			return err
+	pks := make([][]byte, inds.Length())
+	if err := threading.ParallelChunks(len(pks), func(from, to int) error {
+		for i := from; i < to; i++ {
+			val, err := b.ValidatorForValidatorIndex(int(inds.Get(i)))
+			if err != nil {
+				return err
+			}
+			pks[i] = val.PublicKeyBytes()
 		}
-		pk := val.PublicKeyBytes()
-		pks = append(pks, pk)
 		return nil
 	}); err != nil {
 		return false, err

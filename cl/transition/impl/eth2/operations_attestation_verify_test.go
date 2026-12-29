@@ -24,9 +24,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 )
@@ -233,4 +235,91 @@ func TestBeaconCommitteesOfOneSlotAreDisjoint(t *testing.T) {
 	require.Len(t, indices, size)
 	slices.Sort(indices)
 	require.Len(t, slices.Compact(indices), size)
+}
+
+// gloasAttestationFixture returns a state and an attestation of the whole committee of the previous slot.
+func gloasAttestationFixture(t *testing.T) (*state.CachingBeaconState, *solid.Attestation, []uint64) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+	vals := make([]solid.Validator, 256)
+	for i := range vals {
+		balance := uint64(20+i%12) * 1_000_000_000
+		vals[i] = solid.NewValidatorFromParameters([48]byte{byte(i), 1}, common.Hash{}, balance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	}
+	s := electraStateWith(t, &cfg, vals...)
+	s.SetVersion(clparams.GloasVersion)
+	epochStart := s.Slot()
+	require.NoError(t, s.SetSlot(epochStart+2))
+	require.NoError(t, s.SetBlockRootAt(int(epochStart%cfg.SlotsPerHistoricalRoot), common.Hash{1}))
+	require.NoError(t, s.SetBlockRootAt(int((epochStart+1)%cfg.SlotsPerHistoricalRoot), common.Hash{2}))
+
+	committee, err := s.GetBeaconCommitee(epochStart+1, 0)
+	require.NoError(t, err)
+	require.Greater(t, len(committee), 2)
+	bits := make([]byte, len(committee)/8+1)
+	for i := range len(committee) + 1 { // the last one is the bitlist length marker
+		bits[i/8] |= 1 << (i % 8)
+	}
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	require.NoError(t, committeeBits.SetBitAt(0, true))
+	att := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes(bits, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee)),
+		Data: &solid.AttestationData{
+			Slot:            epochStart + 1,
+			BeaconBlockRoot: common.Hash{2},
+			Source:          s.CurrentJustifiedCheckpoint(),
+			Target:          solid.Checkpoint{Epoch: state.Epoch(s), Root: common.Hash{1}},
+		},
+		CommitteeBits: committeeBits,
+	}
+	indices, err := s.GetAttestingIndicies(att, true)
+	require.NoError(t, err)
+	return s, att, indices
+}
+
+func TestProcessAttestationsGloasBuilderPaymentWeight(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		blockRoot common.Hash
+		amount    uint64
+		counted   bool
+	}{
+		{name: "same slot", blockRoot: common.Hash{2}, amount: 1, counted: true},
+		{name: "not same slot", blockRoot: common.Hash{1}, amount: 1},
+		{name: "zero amount", blockRoot: common.Hash{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, att, indices := gloasAttestationFixture(t)
+			att.Data.BeaconBlockRoot = tc.blockRoot
+			s.SetEpochParticipationForValidatorIndex(true, int(indices[0]), cltypes.ParticipationFlags(0).Add(int(s.BeaconConfig().TimelySourceFlagIndex)))
+			paymentIndex := int(s.BeaconConfig().SlotsPerEpoch + att.Data.Slot%s.BeaconConfig().SlotsPerEpoch)
+			payments := s.GetBuilderPendingPayments()
+			payments.Set(paymentIndex, &cltypes.BuilderPendingPayment{Weight: 5, Withdrawal: &cltypes.BuilderPendingWithdrawal{Amount: tc.amount}})
+			s.SetBuilderPendingPayments(payments)
+
+			want := uint64(5)
+			if tc.counted {
+				for _, index := range indices[1:] {
+					balance, err := s.ValidatorEffectiveBalance(int(index))
+					require.NoError(t, err)
+					want += balance
+				}
+			}
+
+			require.NoError(t, (&impl{}).ProcessAttestations(s, attestationList(att), att.Data.Slot))
+			require.True(t, s.EpochParticipationForValidatorIndex(true, int(indices[1])).HasFlag(int(s.BeaconConfig().TimelyTargetFlagIndex)))
+			require.Equal(t, want, s.GetBuilderPendingPayments().Get(paymentIndex).Weight)
+		})
+	}
+}
+
+func TestProcessAttestationsReturnsParticipationError(t *testing.T) {
+	s, att, _ := gloasAttestationFixture(t)
+	s.SetCurrentEpochParticipation(solid.NewParticipationBitList(0, int(s.BeaconConfig().ValidatorRegistryLimit)))
+
+	err := (&impl{}).ProcessAttestations(s, attestationList(att), att.Data.Slot)
+	require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
 }
