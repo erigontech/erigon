@@ -174,11 +174,9 @@ type ForkChoiceStore struct {
 	envelopeAppliesMu        sync.Mutex
 	envelopeApplies          map[common.Hash]int // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
-	// Used by block production to request builder bids.
+	// Used by block production and bid gossip.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
-	// from their block, Gloas payloads whose envelope passed gossip validation.
-	gossipEnvelopes *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
+	gossipEnvelopes          *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	// childrens
 	childrens sync.Map
 
