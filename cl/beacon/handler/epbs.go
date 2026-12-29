@@ -1140,7 +1140,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		BuilderIndex:    signedEnvelope.Message.BuilderIndex,
 	}
 	recordStoredArrival := func(persisted *cltypes.SignedExecutionPayloadEnvelope) bool {
-		if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
+		if !persisted.Equal(signedEnvelope) {
 			return false
 		}
 		payload := signedEnvelope.Message.Payload
@@ -1399,12 +1399,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			gossipValidated = true
 		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
-			sameEnvelope := signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope)
-			// Sync may have stored this exact envelope while the POST was in validation.
-			// Keep the earlier receipt even when a fresh consensus claim is rejected.
-			if sameEnvelope && !a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash) {
-				a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
-			}
+			// Preserve an earlier receipt even if the consensus claim is rejected.
+			sameEnvelope := recordStoredArrival(persisted)
 			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return
@@ -1544,15 +1540,6 @@ func (a *ApiHandler) readExecutionPayloadEnvelopeForAdmissionRetry(key execution
 		a.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(key.BeaconBlockRoot, key.BuilderIndex)
 	}
 	return persisted
-}
-
-func signedExecutionPayloadEnvelopesEqual(left, right *cltypes.SignedExecutionPayloadEnvelope) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	leftSSZ, leftErr := left.EncodeSSZ(nil)
-	rightSSZ, rightErr := right.EncodeSSZ(nil)
-	return leftErr == nil && rightErr == nil && bytes.Equal(leftSSZ, rightSSZ)
 }
 
 func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {

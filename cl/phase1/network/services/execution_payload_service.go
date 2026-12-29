@@ -428,13 +428,7 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 			return nil
 		}
 	}
-	if stored == nil || stored.Message == nil || stored.Signature != incoming.Signature {
-		return nil
-	}
-	storedRoot, storedErr := stored.Message.HashSSZ()
-	incomingRoot, incomingErr := incoming.Message.HashSSZ()
-	if storedErr == nil && incomingErr == nil && storedRoot == incomingRoot &&
-		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
+	if stored.Equal(incoming) && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
 		s.forkchoiceStore.RecordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
 	}
 	return nil

@@ -31,6 +31,24 @@ func TestExecutionRequestsStrictDecodeRejectsNonCanonicalOffset(t *testing.T) {
 	require.Error(t, decoded.DecodeSSZStrict(encoded, int(clparams.GloasVersion)))
 }
 
+func TestSignedExecutionPayloadEnvelopeEqual(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	left := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(cfg)}
+	right := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(cfg)}
+	require.True(t, left.Equal(right))
+	right.Signature[0]++
+	require.False(t, left.Equal(right))
+	require.True(t, left.Message.Equal(right.Message))
+	right.Signature = left.Signature
+	right.Message.BuilderIndex++
+	require.False(t, left.Equal(right))
+	require.False(t, left.Equal(nil))
+	require.False(t, (*SignedExecutionPayloadEnvelope)(nil).Equal(left))
+	incomplete := new(SignedExecutionPayloadEnvelope)
+	require.False(t, incomplete.Equal(new(SignedExecutionPayloadEnvelope)))
+	require.False(t, left.Equal(incomplete))
+}
+
 func TestParseExecutionPayloadEnvelopeVersion(t *testing.T) {
 	for _, header := range []string{"", "GLOAS", "glamsterdam"} {
 		version, err := ParseExecutionPayloadEnvelopeVersion(header)

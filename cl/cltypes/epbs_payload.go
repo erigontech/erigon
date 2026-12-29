@@ -693,6 +693,16 @@ func validateExecutionPayloadEnvelopeCommitments(beaconCfg *clparams.BeaconChain
 	return nil
 }
 
+// Equal compares the SSZ roots of two complete envelope messages.
+func (e *ExecutionPayloadEnvelope) Equal(other *ExecutionPayloadEnvelope) bool {
+	left, err := e.HashSSZ()
+	if err != nil {
+		return false
+	}
+	right, err := other.HashSSZ()
+	return err == nil && left == right
+}
+
 func (e *ExecutionPayloadEnvelope) HashSSZ() ([32]byte, error) {
 	if e == nil || e.Payload == nil || e.ExecutionRequests == nil {
 		return [32]byte{}, errors.New("execution payload envelope is incomplete")
@@ -874,6 +884,11 @@ func (s *SignedExecutionPayloadEnvelope) ValidateForPersistence(cfg *clparams.Be
 		return fmt.Errorf("block access list exceeds decoder resource limit: %w", err)
 	}
 	return nil
+}
+
+// Equal requires both the same signature and the same envelope message.
+func (s *SignedExecutionPayloadEnvelope) Equal(other *SignedExecutionPayloadEnvelope) bool {
+	return s != nil && other != nil && s.Signature == other.Signature && s.Message.Equal(other.Message)
 }
 
 func (s *SignedExecutionPayloadEnvelope) HashSSZ() ([32]byte, error) {
