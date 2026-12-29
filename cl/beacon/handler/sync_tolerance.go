@@ -18,6 +18,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -43,6 +44,13 @@ const syncToleranceEpochs = 1
 func (a *ApiHandler) refuseLaggingHead() error {
 	if err := a.headLag(); err != nil {
 		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
+	}
+	return nil
+}
+
+func (a *ApiHandler) refuseOptimisticBlock(root common.Hash) error {
+	if a.forkchoiceStore.IsRootOptimistic(root) {
+		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("beacon block root %x is optimistic", root))
 	}
 	return nil
 }

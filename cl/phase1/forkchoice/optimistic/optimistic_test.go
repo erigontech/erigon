@@ -105,9 +105,9 @@ func (t *optimisticTestSuite) TestAddOptimisticCandidate() {
 	node, ok := t.opStore.optimisticRoots.Load(mockBlock1Root)
 	t.Require().True(ok)
 	t.Require().Equal(&opNode{
-		execBlockNum: mockBlock1.Body.ExecutionPayload.BlockNumber,
-		parent:       mockBlock1.ParentRoot,
-		children:     []common.Hash{},
+		parent:     mockBlock1.ParentRoot,
+		children:   []common.Hash{},
+		optimistic: true,
 	}, node)
 
 	// Add a child block
@@ -118,20 +118,20 @@ func (t *optimisticTestSuite) TestAddOptimisticCandidate() {
 	node, ok = t.opStore.optimisticRoots.Load(mockBlock1Root)
 	t.Require().True(ok)
 	t.Require().Equal(&opNode{
-		execBlockNum: 1,
-		parent:       common.Hash{0},
-		children:     []common.Hash{mockBlock2Root},
+		parent:     common.Hash{0},
+		children:   []common.Hash{mockBlock2Root},
+		optimistic: true,
 	}, node)
 	node, ok = t.opStore.optimisticRoots.Load(mockBlock2Root)
 	t.Require().True(ok)
 	t.Require().Equal(&opNode{
-		execBlockNum: mockBlock2.Body.ExecutionPayload.BlockNumber,
-		parent:       mockBlock2.ParentRoot,
-		children:     []common.Hash{},
+		parent:     mockBlock2.ParentRoot,
+		children:   []common.Hash{},
+		optimistic: true,
 	}, node)
 }
 
-func (t *optimisticTestSuite) TestValidateBlock() {
+func (t *optimisticTestSuite) TestValidateChain() {
 	for _, blockWithRoot := range []struct {
 		root  common.Hash
 		block *cltypes.BeaconBlock
@@ -146,28 +146,119 @@ func (t *optimisticTestSuite) TestValidateBlock() {
 	}
 
 	// Validate the last block
-	err := t.opStore.ValidateBlock(mockBlock4Root, mockBlock3_2)
-	t.Require().NoError(err)
+	t.opStore.ValidateChain(mockBlock4Root)
 	// Check optimisticRoots table
 	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
 	node, ok := t.opStore.optimisticRoots.Load(mockBlock3Root)
 	t.Require().True(ok)
 	t.Require().Equal(&opNode{
-		execBlockNum: mockBlock3_1.Body.ExecutionPayload.BlockNumber,
-		parent:       mockBlock3_1.ParentRoot,
-		children:     []common.Hash{},
+		parent:     mockBlock3_1.ParentRoot,
+		children:   []common.Hash{},
+		optimistic: true,
 	}, node)
 }
 
-func (t *optimisticTestSuite) TestValidateBlockSweepsLowerNumberedRoots() {
-	err := t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1)
-	t.Require().NoError(err)
+func (t *optimisticTestSuite) TestValidateChainKeepsRootsOfOtherForks() {
+	side2Root := common.Hash{15}
+	side2 := &cltypes.BeaconBlock{
+		StateRoot:  common.Hash{5},
+		ParentRoot: mockBlock1Root,
+		Body: &cltypes.BeaconBody{
+			ExecutionPayload: &cltypes.Eth1Block{
+				BlockNumber: 2,
+			},
+		},
+	}
+	for _, blockWithRoot := range []struct {
+		root  common.Hash
+		block *cltypes.BeaconBlock
+	}{
+		{root: mockBlock1Root, block: mockBlock1},
+		{root: mockBlock2Root, block: mockBlock2},
+		{root: mockBlock3Root, block: mockBlock3_1},
+		{root: side2Root, block: side2},
+	} {
+		t.Require().NoError(t.opStore.AddOptimisticCandidate(blockWithRoot.root, blockWithRoot.block))
+	}
 
-	// mockBlock4Root was never added, so the ancestor walk stops at once and only the
-	// execution-block-number sweep can remove the candidate.
-	err = t.opStore.ValidateBlock(mockBlock4Root, mockBlock3_2)
-	t.Require().NoError(err)
+	t.opStore.ValidateChain(mockBlock3Root)
+	t.Require().True(t.opStore.IsOptimistic(side2Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestValidateChainPassesImportedBlocks() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock2.ParentRoot)
+	t.Require().False(t.opStore.IsOptimistic(mockBlock2Root))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock4Root, mockBlock3_2))
+	t.opStore.AddImportedBlock(mockBlock3Root, mockBlock3_1.ParentRoot)
+
+	t.opStore.ValidateChain(mockBlock3Root)
+	t.Require().False(t.opStore.IsOptimistic(mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock4Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestAddImportedBlock() {
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock2.ParentRoot)
 	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 0))
+
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock2.ParentRoot)
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock3Root, mockBlock3_1))
+	t.Require().False(t.opStore.IsOptimistic(mockBlock2Root))
+	t.opStore.InvalidateSubtree(mockBlock1Root)
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 0))
+
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock2.ParentRoot)
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock3Root, mockBlock3_1))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock2Root, mockBlock2))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
+	t.opStore.InvalidateSubtree(mockBlock2Root)
+	t.Require().False(t.opStore.IsOptimistic(mockBlock3Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock1Root))
+}
+
+func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root)
+	t.opStore.AddImportedBlock(common.Hash{17}, mockBlock2Root)
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock3Root, &cltypes.BeaconBlock{
+		ParentRoot: mockBlock1Root,
+		Body:       &cltypes.BeaconBody{ExecutionPayload: &cltypes.Eth1Block{BlockNumber: 2}},
+	}))
+	side := common.Hash{15}
+	t.opStore.AddImportedBlock(side, mockBlock1Root)
+
+	t.opStore.ValidateChain(side)
+	t.opStore.AddImportedBlock(common.Hash{16}, mockBlock2Root)
+	t.Require().True(t.opStore.IsOptimistic(mockBlock3Root))
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestAddImportedBlockLinksChildStoredBeforeParent() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock2Root, mockBlock2))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.Require().False(t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root))
+	t.Require().False(t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
+	node, ok := t.opStore.optimisticRoots.Load(mockBlock1Root)
+	t.Require().True(ok)
+	t.Require().Equal([]common.Hash{mockBlock2Root}, node.(*opNode).children)
+	t.Require().True(t.opStore.AddImportedBlock(common.Hash{17}, mockBlock2Root))
+	t.Require().False(t.opStore.AddImportedBlock(common.Hash{18}, common.Hash{19}))
+
+	t.opStore.InvalidateSubtree(mockBlock1Root)
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 0))
+}
+
+func (t *optimisticTestSuite) TestPruneRoots() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock2Root, mockBlock2))
+	t.opStore.PruneRoots(func(root common.Hash) bool { return root == mockBlock1Root })
+	t.Require().False(t.opStore.IsOptimistic(mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
 }
 
 func (t *optimisticTestSuite) TestInvalidateBlock() {
