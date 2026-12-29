@@ -78,7 +78,6 @@ const (
 	maxTargetCheckpointBlockAge        = 4
 	allowedCachedStates                = 8
 	queueCacheSize                     = 128
-	gossipEnvelopeCacheSize            = 4
 	pendingELPayloadsShrinkCap         = 256 // drain releases the backing array when cap exceeds this
 	maxPendingELPayloads               = 1024
 )
@@ -483,7 +482,7 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](gossipEnvelopeCacheSize)
+	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	if err != nil {
 		return nil, err
 	}
@@ -678,6 +677,13 @@ func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common
 }
 
 func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	finalizedSlot := f.FinalizedSlot()
+	for _, blockRoot := range f.gossipEnvelopes.Keys() {
+		held, ok := f.gossipEnvelopes.Peek(blockRoot)
+		if ok && (held.Message.Payload.SlotNumber < finalizedSlot || f.forkGraph.HasEnvelope(blockRoot)) {
+			f.gossipEnvelopes.Remove(blockRoot)
+		}
+	}
 	f.gossipEnvelopes.Add(signedEnvelope.Message.BeaconBlockRoot, signedEnvelope)
 }
 

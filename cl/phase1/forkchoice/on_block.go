@@ -1025,6 +1025,7 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 		}
 		return
 	}
+	f.dropInvalidGossipEnvelope(blockRoot, pending, err)
 	f.forgetPendingEnvelopeArrival(pending)
 	f.mu.Lock()
 	defer f.mu.Unlock()
