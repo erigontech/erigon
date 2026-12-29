@@ -24,7 +24,7 @@ var errCompressedTooLarge = errors.New("gossip: compressed data exceeds max_comp
 
 // ExtractTopicName returns the name segment of a "/eth2/<fork_digest>/<name>/<codec>" topic, or "" for any other shape.
 func ExtractTopicName(topic string) string {
-	tokens := strings.Split(topic, "/")
+	tokens := strings.SplitN(topic, "/", 6) // The topic can come from a peer and be long.
 	if len(tokens) != 5 {
 		return ""
 	}
