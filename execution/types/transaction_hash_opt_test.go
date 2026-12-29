@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 // The reference*Hash helpers reproduce the historical reflection-based ([]any)
@@ -130,11 +129,10 @@ func assertHash(t *testing.T, name string, got, want common.Hash) {
 	}
 }
 
-// Without PROOF frames, the signing hash covers the full wire encoding,
-// including the type byte. The transaction ID also commits to the empty
-// sequence of witness digests. MarshalBinary and SigningHash share the RLP
+// Without PROOF frames, the signing preimage is the full wire encoding,
+// including the type byte. MarshalBinary and SigningHash share the RLP
 // encoder, so this test cannot catch encoding errors common to both.
-func TestFrameHashWithoutWitnesses(t *testing.T) {
+func TestFrameHashWithoutProofs(t *testing.T) {
 	t.Parallel()
 	tr := NewTRand()
 	for range 100 {
@@ -143,9 +141,8 @@ func TestFrameHashWithoutWitnesses(t *testing.T) {
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
 		}
-		signing, witness := common.Hash(sha3.SumSHAKE256(buf.Bytes(), 32)), crypto.Keccak256Hash(nil)
-		if got, want := tx.Hash(), prefixedRlpHash(FrameTxType, []common.Hash{signing, witness}); got != want {
-			t.Fatalf("Frame Hash %x != signature and empty witness hash %x", got, want)
+		if got, want := tx.Hash(), common.Hash(sha3.SumSHAKE256(buf.Bytes(), 32)); got != want {
+			t.Fatalf("Frame Hash %x != signature hash %x", got, want)
 		}
 	}
 }
