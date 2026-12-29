@@ -2954,14 +2954,18 @@ func TestMergeTriesSmallerRangesInsideARangeThatATypeDoesNotTile(t *testing.T) {
 	}
 }
 
-func TestMergeSkipsSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
+func TestMergeSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		bodies       []uint64
 		transactions []uint64
+		doIndex      bool
+		wantMerge    bool
 	}{
-		{"no base file", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}},
-		{"no bodies file", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}},
+		{"no base file without indexing", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}, false, false},
+		{"no base file with indexing", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}, true, false},
+		{"larger bodies file without indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, false, true},
+		{"larger bodies file with indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := log.New()
@@ -2978,7 +2982,14 @@ func TestMergeSkipsSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 			require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 
 			before := fileNames(t, d)
-			require.NoError(t, m.Merge(t.Context(), s, s.Types(), ranges, d, false, nil, nil))
+			require.NoError(t, m.Merge(t.Context(), s, s.Types(), ranges, d, tc.doIndex, nil, nil))
+			if tc.wantMerge {
+				require.FileExists(t, snaptype2.Transactions.FileInfo(d, 180_000, 190_000).Path)
+				require.FileExists(t, snaptype2.Headers.FileInfo(d, 180_000, 190_000).Path)
+				require.FileExists(t, filepath.Join(d, snaptype2.Bodies.FileName(version.V1_0, 0, 195_000)))
+				require.NoFileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path)
+				return
+			}
 			require.NoFileExists(t, snaptype2.Headers.FileInfo(d, 180_000, 190_000).Path)
 			require.Equal(t, before, fileNames(t, d))
 		})
