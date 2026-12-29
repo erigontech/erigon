@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -730,6 +731,36 @@ func TestOverlayGetLogsReorgDuringReplay(t *testing.T) {
 		}
 	}}
 	api := NewOverlayAPI(remoteLogBase(m, m.DB, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
+	_, err := api.GetLogs(m.Ctx, filters.FilterCriteria{BlockHash: new(requested.Blocks[0].Hash())}, nil, nil)
+	require.ErrorContains(t, err, "block is no longer canonical")
+}
+
+type onBodyClient struct {
+	remoteproto.ETHBACKENDClient
+	onBody func()
+}
+
+func (c onBodyClient) CanonicalBodyForStorage(ctx context.Context, req *remoteproto.CanonicalBodyForStorageRequest, opts ...grpc.CallOption) (*remoteproto.CanonicalBodyForStorageReply, error) {
+	defer c.onBody()
+	return c.ETHBACKENDClient.CanonicalBodyForStorage(ctx, req, opts...)
+}
+
+// TestOverlayGetLogsReorgAfterHashLookup checks a reorg right after a remote request found the block of its hash: the
+// hash the workers compare with is of the request's view, not of the backend's newer one.
+func TestOverlayGetLogsReorgAfterHashLookup(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain := func(topic byte, length int) *blockgen.ChainPack {
+		pack, err := m.GenerateChain(length, logTopicAt(t, -1, common.Hash{topic}))
+		require.NoError(t, err)
+		return pack
+	}
+	requested, replacement := chain(1, 1), chain(2, 2)
+	require.NoError(t, m.InsertChain(requested))
+	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	db, _ := remoteHistoryDB(t, m.DB)
+	reorg := sync.OnceFunc(func() { require.NoError(t, m.InsertChain(replacement)) })
+	client := onBodyClient{remoteproto.NewETHBACKENDClient(conn), reorg}
+	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
 	_, err := api.GetLogs(m.Ctx, filters.FilterCriteria{BlockHash: new(requested.Blocks[0].Hash())}, nil, nil)
 	require.ErrorContains(t, err, "block is no longer canonical")
 }
