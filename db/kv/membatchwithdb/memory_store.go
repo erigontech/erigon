@@ -44,8 +44,9 @@ type memEntry struct {
 
 // memTable is a single table backed by a btree.
 type memTable struct {
-	tree    *btree2.BTreeG[memEntry]
-	dupSort bool
+	tree       *btree2.BTreeG[memEntry]
+	dupSort    bool
+	generation uint64
 }
 
 func newMemTable(dupSort bool) *memTable {
@@ -215,6 +216,10 @@ func (s *memStore) Put(table string, k, v []byte) error {
 func (s *memStore) Delete(table string, k []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deleteLocked(table, k)
+}
+
+func (s *memStore) deleteLocked(table string, k []byte) error {
 	t, ok := s.tables[table]
 	if !ok {
 		return nil
@@ -324,6 +329,7 @@ func (s *memStore) ClearTable(table string) error {
 	defer s.mu.Unlock()
 	if t, ok := s.tables[table]; ok {
 		t.tree.Clear()
+		t.generation++
 	}
 	return nil
 }
@@ -489,16 +495,22 @@ func (s *memStore) newCursor(table string) *memStoreCursor {
 var _ kv.RwCursorDupSort = (*memStoreCursor)(nil)
 
 type memStoreCursor struct {
-	store   *memStore
-	table   *memTable
-	bucket  string
-	valid   bool
-	current memEntry
+	store      *memStore
+	table      *memTable
+	bucket     string
+	valid      bool
+	current    memEntry
+	generation uint64
+}
+
+func (c *memStoreCursor) positioned() bool {
+	return c.valid && c.generation == c.table.generation
 }
 
 func (c *memStoreCursor) First() ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	c.generation = c.table.generation
 	iter := c.table.tree.Iter()
 	c.valid = iter.First()
 	if !c.valid {
@@ -514,6 +526,7 @@ func (c *memStoreCursor) First() ([]byte, []byte, error) {
 func (c *memStoreCursor) Last() ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	c.generation = c.table.generation
 	iter := c.table.tree.Iter()
 	c.valid = iter.Last()
 	if !c.valid {
@@ -529,6 +542,7 @@ func (c *memStoreCursor) Last() ([]byte, []byte, error) {
 func (c *memStoreCursor) Seek(seek []byte) ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	c.generation = c.table.generation
 	iter := c.table.tree.Iter()
 	c.valid = iter.Seek(memEntry{k: seek})
 	if !c.valid {
@@ -553,11 +567,11 @@ func (c *memStoreCursor) SeekExact(key []byte) ([]byte, []byte, error) {
 }
 
 func (c *memStoreCursor) Next() ([]byte, []byte, error) {
-	if !c.valid {
-		return nil, nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil, nil
+	}
 	iter := c.table.tree.Iter()
 	c.valid = c.seekToNext(&iter)
 	if !c.valid {
@@ -571,11 +585,11 @@ func (c *memStoreCursor) Next() ([]byte, []byte, error) {
 }
 
 func (c *memStoreCursor) Prev() ([]byte, []byte, error) {
-	if !c.valid {
-		return nil, nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil, nil
+	}
 	iter := c.table.tree.Iter()
 	if iter.Seek(c.current) {
 		c.valid = iter.Prev()
@@ -593,11 +607,11 @@ func (c *memStoreCursor) Prev() ([]byte, []byte, error) {
 }
 
 func (c *memStoreCursor) Current() ([]byte, []byte, error) {
-	if !c.valid {
-		return nil, nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil, nil
+	}
 	iter := c.table.tree.Iter()
 	defer iter.Release()
 	if !iter.Seek(c.current) {
@@ -608,11 +622,11 @@ func (c *memStoreCursor) Current() ([]byte, []byte, error) {
 }
 
 func (c *memStoreCursor) NextDup() ([]byte, []byte, error) {
-	if !c.valid {
-		return nil, nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil, nil
+	}
 	iter := c.table.tree.Iter()
 	defer iter.Release()
 	if !c.seekToNext(&iter) || !bytes.Equal(iter.Item().k, c.current.k) {
@@ -623,11 +637,11 @@ func (c *memStoreCursor) NextDup() ([]byte, []byte, error) {
 }
 
 func (c *memStoreCursor) NextNoDup() ([]byte, []byte, error) {
-	if !c.valid {
-		return nil, nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil, nil
+	}
 	iter := c.table.tree.Iter()
 	currentKey := c.current.k
 	for c.valid = c.seekToNext(&iter); c.valid; c.valid = iter.Next() {
@@ -645,6 +659,7 @@ func (c *memStoreCursor) NextNoDup() ([]byte, []byte, error) {
 func (c *memStoreCursor) SeekBothRange(key, value []byte) ([]byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	c.generation = c.table.generation
 	iter := c.table.tree.Iter()
 	c.valid = iter.Seek(memEntry{k: key, v: value})
 	if !c.valid {
@@ -663,6 +678,7 @@ func (c *memStoreCursor) SeekBothRange(key, value []byte) ([]byte, error) {
 func (c *memStoreCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	c.generation = c.table.generation
 	iter := c.table.tree.Iter()
 	c.valid = iter.Seek(memEntry{k: key, v: value})
 	if !c.valid {
@@ -679,11 +695,11 @@ func (c *memStoreCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error
 }
 
 func (c *memStoreCursor) FirstDup() ([]byte, error) {
-	if !c.valid {
-		return nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil
+	}
 	currentKey := bytes.Clone(c.current.k)
 	iter := c.table.tree.Iter()
 	c.valid = iter.Seek(memEntry{k: currentKey})
@@ -697,11 +713,11 @@ func (c *memStoreCursor) FirstDup() ([]byte, error) {
 }
 
 func (c *memStoreCursor) LastDup() ([]byte, error) {
-	if !c.valid {
-		return nil, nil
-	}
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
+	if !c.positioned() {
+		return nil, nil
+	}
 	currentKey := bytes.Clone(c.current.k)
 	iter := c.table.tree.Iter()
 	nextKey, ok := kv.NextSubtree(currentKey)
@@ -736,11 +752,11 @@ func (c *memStoreCursor) AppendDup(k, v []byte) error { return c.store.Put(c.buc
 func (c *memStoreCursor) Delete(k []byte) error       { return c.store.Delete(c.bucket, k) }
 
 func (c *memStoreCursor) DeleteCurrent() error {
-	if !c.valid {
-		return nil
-	}
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	if !c.positioned() {
+		return nil
+	}
 	iter := c.table.tree.Iter()
 	defer iter.Release()
 	if !iter.Seek(c.current) {
@@ -764,10 +780,12 @@ func (c *memStoreCursor) DeleteExact(k, v []byte) error {
 }
 
 func (c *memStoreCursor) DeleteCurrentDuplicates() error {
-	if !c.valid {
+	c.store.mu.Lock()
+	defer c.store.mu.Unlock()
+	if !c.positioned() {
 		return nil
 	}
-	return c.store.Delete(c.bucket, c.current.k)
+	return c.store.deleteLocked(c.bucket, c.current.k)
 }
 
 func (c *memStoreCursor) PutNoDupData(key, value []byte) error { panic("PutNoDupData not implemented") }

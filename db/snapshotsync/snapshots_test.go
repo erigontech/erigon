@@ -1301,6 +1301,25 @@ func TestReclaimDeletesIndexSharedByPinnedCloseOnlyHandle(t *testing.T) {
 	require.NoFileExists(t, idx+".torrent")
 }
 
+func TestReclaimKeepsIndexOfPinnedNewerRetiredSegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, newSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	later.Close()
+
+	require.NoFileExists(t, newSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
 func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 	s, pin, _, idx := openPinnedHeaders(t)
 	require.NoError(t, s.RetireFilesAbove(499_999, nil))

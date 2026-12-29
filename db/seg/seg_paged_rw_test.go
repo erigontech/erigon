@@ -165,6 +165,20 @@ func TestPagedWriterAddReturnsWriteError(t *testing.T) {
 	})
 }
 
+func TestPagedWriterAddRejectsPageAfterWriteError(t *testing.T) {
+	for range 50 {
+		testPagedWriter(t, func(t *testing.T) {
+			errWrite := errors.New("no space left on device")
+			w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+			close(parent.release)
+			synctest.Wait()
+
+			require.NoError(t, w.Add([]byte("k"), []byte("v")))
+			require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), errWrite)
+		})
+	}
+}
+
 func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 	testPagedWriter(t, func(t *testing.T) {
 		errWrite := errors.New("no space left on device")

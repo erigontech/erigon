@@ -1084,6 +1084,18 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 		h.retired = nil
 		s.oldestVisible = h.next
 	}
+	if len(toDelete) > 0 {
+		s.forEachRetired(func(sn *DirtySegment) {
+			if !sn.canDelete.Load() {
+				return
+			}
+			for _, index := range sn.indexes {
+				if index != nil {
+					held[index.FilePath()] = true
+				}
+			}
+		})
+	}
 	s.reclaimSegments(toDelete, held)
 }
 

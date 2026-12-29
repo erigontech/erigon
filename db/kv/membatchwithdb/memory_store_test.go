@@ -560,6 +560,28 @@ func TestMemStore_NextDupPastLastDuplicate(t *testing.T) {
 	}
 }
 
+func TestMemStore_ClearInvalidatesPosition(t *testing.T) {
+	s := newMemStore()
+	const table = kv.TblAccountHistoryVals
+	c := s.newCursor(table)
+	defer c.Close()
+	require.NoError(t, s.Put(table, []byte("A"), []byte("1")))
+	k, _, err := c.First()
+	require.NoError(t, err)
+	require.Equal(t, "A", string(k))
+	require.NoError(t, s.ClearTable(table))
+	require.NoError(t, s.Put(table, []byte("A"), []byte("2")))
+	require.NoError(t, c.DeleteCurrentDuplicates())
+	k, v, err := c.SeekBothExact([]byte("A"), []byte("2"))
+	require.NoError(t, err)
+	require.Equal(t, "A", string(k))
+	require.Equal(t, "2", string(v))
+	require.NoError(t, c.DeleteCurrentDuplicates())
+	k, _, err = c.First()
+	require.NoError(t, err)
+	require.Nil(t, k)
+}
+
 func TestMemStore_CurrentAfterDelete(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

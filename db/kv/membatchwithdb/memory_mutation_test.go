@@ -600,6 +600,104 @@ func TestDeleteCurrentAfterClearTable(t *testing.T) {
 	}
 }
 
+func TestDeleteCurrentOnCursorStaleByClearTable(t *testing.T) {
+	for _, table := range []string{kv.HeaderNumber, kv.TblAccountHistoryVals} {
+		for _, origin := range []string{"db", "batch"} {
+			t.Run(table+"/"+origin, func(t *testing.T) {
+				_, tx := newTestTx(t)
+				if origin == "db" {
+					require.NoError(t, tx.Put(table, []byte("A"), []byte("1")))
+				}
+				batch, err := membatchwithdb.NewMemoryBatch(tx)
+				require.NoError(t, err)
+				defer batch.Close()
+				if origin == "batch" {
+					require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+				}
+				c, err := batch.RwCursor(table)
+				require.NoError(t, err)
+				defer c.Close()
+				k, _, err := c.SeekExact([]byte("A"))
+				require.NoError(t, err)
+				require.Equal(t, "A", string(k))
+
+				require.NoError(t, batch.ClearTable(table))
+				require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+				require.NoError(t, c.DeleteCurrent())
+
+				require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+			})
+		}
+	}
+}
+
+func TestDeleteCurrentOnCursorStaleBySecondClearTable(t *testing.T) {
+	for _, table := range []string{kv.HeaderNumber, kv.TblAccountHistoryVals} {
+		t.Run(table, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			c, err := batch.RwCursor(table)
+			require.NoError(t, err)
+			defer c.Close()
+
+			require.NoError(t, batch.ClearTable(table))
+			require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+			k, _, err := c.SeekExact([]byte("A"))
+			require.NoError(t, err)
+			require.Equal(t, "A", string(k))
+
+			require.NoError(t, batch.ClearTable(table))
+			require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+			require.NoError(t, c.DeleteCurrent())
+
+			require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+		})
+	}
+}
+
+func TestClearedTableInvalidatesDupSortPosition(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	for _, op := range []string{"next_dup", "delete_duplicates", "current", "reinsert"} {
+		t.Run(op, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+			c, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer c.Close()
+			k, _, err := c.SeekExact([]byte("A"))
+			require.NoError(t, err)
+			require.Equal(t, "A", string(k))
+
+			require.NoError(t, batch.ClearTable(table))
+			require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+			switch op {
+			case "next_dup":
+				k, _, err := c.NextDup()
+				require.NoError(t, err)
+				require.Nil(t, k)
+				require.NoError(t, c.DeleteCurrent())
+			case "delete_duplicates":
+				require.NoError(t, c.DeleteCurrentDuplicates())
+			case "current":
+				k, _, err := c.Current()
+				require.NoError(t, err)
+				require.Nil(t, k)
+			case "reinsert":
+				require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+				require.NoError(t, c.DeleteCurrentDuplicates())
+				require.Equal(t, []string{"A=1", "B=2"}, tableRows(t, batch, table))
+				return
+			}
+			require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+		})
+	}
+}
+
 func TestFirstAfterClearBucket(t *testing.T) {
 	_, rwTx := newTestTx(t)
 

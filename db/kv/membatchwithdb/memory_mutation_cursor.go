@@ -314,15 +314,15 @@ func (m *memoryMutationCursor) Delete(k []byte) error {
 }
 
 func (m *memoryMutationCursor) DeleteCurrent() error {
+	m.mutation.mu.Lock()
+	defer m.mutation.mu.Unlock()
 	if m.isTableCleared() {
-		m.mutation.mu.Lock()
-		defer m.mutation.mu.Unlock()
 		return m.memCursor.DeleteCurrent()
 	}
 	if !m.pureDupSort {
-		return m.mutation.Delete(m.table, m.currentPair.key)
+		return m.mutation.deleteLocked(m.table, m.currentPair.key)
 	}
-	return m.mutation.deleteDup(m.table, m.currentPair.key, m.currentPair.value)
+	return m.mutation.deleteDupLocked(m.table, m.currentPair.key, m.currentPair.value)
 }
 
 func (m *memoryMutationCursor) DeleteExact(k, v []byte) error {
@@ -330,12 +330,14 @@ func (m *memoryMutationCursor) DeleteExact(k, v []byte) error {
 }
 
 func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
+	m.mutation.mu.Lock()
+	defer m.mutation.mu.Unlock()
 	k, _, err := m.Current()
 	if err != nil {
 		return err
 	}
 	if k != nil {
-		return m.Delete(k)
+		return m.mutation.deleteLocked(m.table, k)
 	}
 	return nil
 }
