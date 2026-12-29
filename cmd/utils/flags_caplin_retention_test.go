@@ -157,7 +157,7 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 		engineAPI,
 	)
 	fromSlotOrFile := append(slices.Clip(fromSlot), configFileFromSlot)
-	dir := t.TempDir()
+	dir := filepath.Clean(t.TempDir())
 	custom, genesis := caplinDevnetFlags(t, dir, `ALTAIR_FORK_EPOCH: 74240
 BELLATRIX_FORK_EPOCH: 144896
 CAPELLA_FORK_EPOCH: 194048

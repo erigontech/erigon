@@ -38,11 +38,18 @@ func TestMatcherWhitelist(t *testing.T) {
 		}
 	}
 
+	if err := os.Mkdir(filepath.Join(dir, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	tm := new(testutil.TestMatcher)
 	tm.Whitelist("invalid*")
-	tm.Walk(t, dir, func(t *testing.T, name string, test *testutil.RLPTest) {
-		if name != "invalidRLPTest.json" {
-			t.Fatalf("unexpected test: %s", name)
-		}
-	})
+	sep := string(filepath.Separator)
+	for _, root := range []string{dir, dir + sep, dir + sep + "child" + sep + ".."} {
+		tm.Walk(t, root, func(t *testing.T, name string, test *testutil.RLPTest) {
+			if name != "invalidRLPTest.json" {
+				t.Fatalf("unexpected test: %s", name)
+			}
+		})
+	}
 }

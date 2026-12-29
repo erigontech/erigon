@@ -156,7 +156,8 @@ func (tm *TestMatcher) CheckFailureForName(name string, err error) error {
 // runTest should be a function of type func(t *testing.T, name string, x <TestType>),
 // where TestType is the type of the test contained in test files.
 func (tm *TestMatcher) Walk(t *testing.T, dir string, runTest any) {
-	// Walk the directory.
+	// WalkDir reports cleaned paths, so dir must be clean to be stripped from them.
+	dir = filepath.Clean(dir)
 	dirinfo, err := os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
