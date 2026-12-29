@@ -136,8 +136,8 @@ func benchInitBtreeIndex(b *testing.B, params bTreeParameters, compression seg.F
 	return kv, bt, keys, dataPath
 }
 
-func Benchmark_BTree_SeekVsGetCompressedKV(b *testing.B) {
-	compress := seg.CompressKeys | seg.CompressVals
+func Benchmark_BTree_SeekVsGetCompressedK(b *testing.B) {
+	compress := seg.CompressKeys
 	keyCount := 1_000_000
 	if testing.Short() {
 		keyCount = 10_000
@@ -150,7 +150,7 @@ func Benchmark_BTree_SeekVsGetCompressedKV(b *testing.B) {
 	rnd := newRnd(uint64(time.Now().UnixNano()))
 	getter := seg.NewReader(kv.MakeGetter(), compress)
 
-	b.Run("seek_only_kv", func(b *testing.B) {
+	b.Run("seek_only_k", func(b *testing.B) {
 		for b.Loop() {
 			p := rnd.IntN(len(keys))
 
@@ -165,7 +165,7 @@ func Benchmark_BTree_SeekVsGetCompressedKV(b *testing.B) {
 		}
 	})
 
-	b.Run("get_only_kv", func(b *testing.B) {
+	b.Run("get_only_k", func(b *testing.B) {
 		for b.Loop() {
 			p := rnd.IntN(len(keys))
 

@@ -667,43 +667,6 @@ func TestDispatchWindow(t *testing.T) {
 	}
 }
 
-func runParallelGetMetadata(tb testing.TB, tasks []*testExecTask, validation propertyCheck) map[int]map[int]bool {
-	tb.Helper()
-	ctx := tb.Context()
-
-	logger := log.Root()
-
-	dirs := datadir.New(tb.TempDir())
-	db := temporaltest.NewTestDB(tb, dirs)
-
-	tx, err := db.BeginTemporalRo(ctx) //nolint:gocritic
-	assert.NoError(tb, err)
-	defer tx.Rollback()
-
-	domains, err := execctx.NewSharedDomains(ctx, tx, log.New())
-	assert.NoError(tb, err)
-	defer domains.Close()
-
-	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
-
-	pe := newSimExecutor(chainSpec.Config, db, domains, logger)
-	pe.prevBlocks = state.NewPrevBlockList()
-
-	executorContext, executorCancel, err := pe.run(ctx)
-	defer executorCancel(nil)
-	assert.NoError(tb, err, "error occur during parallel init")
-
-	for _, task := range tasks {
-		task.ctx = executorContext //nolint:fatcontext
-	}
-
-	res, err := executeParallelWithCheck(tb, pe, tasks, true, validation)
-
-	assert.NoError(tb, err, "error occur during parallel execution")
-
-	return res.AllDeps
-}
-
 // runProfileAndExecute profiles tasks to discover dependencies, then re-runs with that metadata.
 // Uses a single DB stack for both passes, halving the MDBX/aggregator/temporal setup cost.
 func runProfileAndExecute(tb testing.TB, tasks []*testExecTask, validation propertyCheck, logger log.Logger) time.Duration {

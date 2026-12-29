@@ -255,9 +255,8 @@ func BenchmarkBpsTree_bs(b *testing.B) {
 
 			b.ResetTimer()
 			b.ReportAllocs()
-			for b.Loop() {
-				p := b.N % len(lookupKeys)
-				bt.bs(lookupKeys[p])
+			for i := 0; b.Loop(); i++ {
+				bt.bs(lookupKeys[i%len(lookupKeys)])
 			}
 		})
 	}

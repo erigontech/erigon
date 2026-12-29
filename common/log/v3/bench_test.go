@@ -2,6 +2,8 @@ package log
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"testing"
 	"time"
 )
@@ -95,4 +97,48 @@ func BenchmarkDescendant8(b *testing.B) {
 	for b.Loop() {
 		lg.Info("test message")
 	}
+}
+
+// Copied from https://github.com/uber-go/zap/blob/master/benchmarks/log15_bench_test.go
+// (MIT License)
+func newLog15() Logger {
+	logger := New()
+	logger.SetHandler(StreamHandler(io.Discard, JsonFormat()))
+	return logger
+}
+
+var errExample = errors.New("fail")
+
+type user struct {
+	Name      string    `json:"name"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+var _jane = user{
+	Name:      "Jane Doe",
+	Email:     "jane@test.com",
+	CreatedAt: time.Date(1980, 1, 1, 12, 0, 0, 0, time.UTC),
+}
+
+func BenchmarkLog15AddingFields(b *testing.B) {
+	logger := newLog15()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			logger.Info(
+				"Go fast.",
+				"int", 1,
+				"int64", int64(1),
+				"float", 3.0,
+				"string", "four!",
+				"bool", true,
+				"time", time.Unix(0, 0),
+				"error", errExample.Error(),
+				"duration", time.Second,
+				"user-defined type", _jane,
+				"another string", "done!",
+			)
+		}
+	})
 }
