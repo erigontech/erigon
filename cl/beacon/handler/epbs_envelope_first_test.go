@@ -770,6 +770,50 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 	}
 }
 
+func TestPostEnvelopeHeldByGossip(t *testing.T) {
+	for _, tc := range []struct {
+		mode                  string
+		mismatch, invalidated bool
+	}{
+		{mode: "consensus"},
+		{mode: "gossip"},
+		{mode: "gossip", mismatch: true},
+		{mode: "consensus", invalidated: true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				f.markSeenThroughGossip()
+				deadline := time.Now().Add(time.Millisecond)
+				f.onClaim = func() {
+					time.Sleep(2 * time.Millisecond)
+					held := *f.signedEnvelope
+					if tc.mismatch {
+						held.Signature[0] ^= 1
+					}
+					f.forkchoice.RecordGossipEnvelope(&held)
+					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+					f.payloadInvalidated = tc.invalidated
+				}
+				resp := f.postAllBlobs(false, "?broadcast_validation="+tc.mode)
+				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+				require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			})
+		})
+	}
+}
+
+func TestPostEnvelopeAlreadySeenSkipsLaterRead(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	f.markSeenThroughGossip()
+	f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now().Add(-time.Second))
+	f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		t.Error("later POST cannot improve the recorded time")
+		return nil, nil
+	}
+	require.Equal(t, http.StatusBadRequest, f.postAllBlobs(true, "?broadcast_validation=consensus").Code)
+}
+
 func TestPostBareEnvelopePendingIndices(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string

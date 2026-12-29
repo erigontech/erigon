@@ -1139,8 +1139,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		BeaconBlockRoot: signedEnvelope.Message.BeaconBlockRoot,
 		BuilderIndex:    signedEnvelope.Message.BuilderIndex,
 	}
-	recordStoredArrival := func(persisted *cltypes.SignedExecutionPayloadEnvelope) bool {
-		if !persisted.Equal(signedEnvelope) {
+	recordMatchingArrival := func(known *cltypes.SignedExecutionPayloadEnvelope) bool {
+		if !known.Equal(signedEnvelope) {
 			return false
 		}
 		payload := signedEnvelope.Message.Payload
@@ -1160,7 +1160,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			answerFromState := gossipWithContents && signedEnvelope.Message.BeaconBlockRoot != a.forkchoiceStore.AnchorRoot()
 			matched := false
 			if lookupRequired {
-				matched = recordStoredArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
+				matched = recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
 			}
 			if lookupRequired && !matched {
 				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
@@ -1180,7 +1180,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// Only read for timing if this request can improve the stored receipt.
 			if !matched && !retryClaimed &&
 				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
-				matched = recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+				matched = recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+				if !matched {
+					// A validated gossip copy counts for timing, but cannot prove persistence.
+					held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
+					recordMatchingArrival(held)
+				}
 			}
 			if !retrying {
 				if answerFromState {
@@ -1204,7 +1209,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 			defer a.finishExecutionPayloadEnvelopeRetry(gossipKey)
-			if !lookupRequired && !recordStoredArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
+			if !lookupRequired && !recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
@@ -1361,13 +1366,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadInvalidated).WriteTo(w)
 			return
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending):
-			if !envelopeFirst { // Contents-first gossip already recorded the receipt.
-				recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
-			}
-			if canonical && validation != BlockPublishingValidationGossip {
-				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-				return
-			}
+			recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
@@ -1390,7 +1389,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
 			// Preserve an earlier receipt even if the consensus claim is rejected.
-			sameEnvelope := recordStoredArrival(persisted)
+			sameEnvelope := recordMatchingArrival(persisted)
 			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return

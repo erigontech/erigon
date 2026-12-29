@@ -6334,6 +6334,43 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 	require.Equal(t, []common.Hash{oldRoot, root, oldRoot}, roots, "head_v2 must announce a return to the old head after payload integration announced another head")
 }
 
+func TestQueuePendingExecutionPayloadEnvelopeAfterStorage(t *testing.T) {
+	_, _, _, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	graph := &countingEnvelopeReadForkGraph{}
+	graph.completed, graph.completedEnvelope = root, envelope
+	f := &ForkChoiceStore{forkGraph: graph}
+	deadline := time.Unix(1_700_000_000, 0)
+	early := deadline.Add(-time.Millisecond)
+	f.RecordExecutionPayloadArrival(root, envelope.Message.Payload.SlotNumber, deadline)
+
+	f.QueuePendingExecutionPayloadEnvelope(envelope, time.Time{})
+	f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(time.Second))
+	require.Zero(t, graph.reads.Load())
+	other := *envelope
+	other.Signature[0] ^= 1
+	f.QueuePendingExecutionPayloadEnvelope(&other, early)
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+
+	f.QueuePendingExecutionPayloadEnvelope(envelope, early)
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, early))
+	require.False(t, f.HasPendingExecutionPayloadEnvelope(root))
+
+	// The import path parks while holding the write lock.
+	f.mu.Lock()
+	f.queuePendingEnvelopeWhileYieldingForkChoiceLock(envelope, queueMissingEnvelope, early.Add(-time.Millisecond))
+	f.mu.Unlock()
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, early))
+
+	var err error
+	f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](1)
+	require.NoError(t, err)
+	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+	f.QueuePendingExecutionPayloadEnvelope(envelope, early.Add(-2*time.Millisecond))
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, early.Add(-time.Millisecond)))
+}
+
 func TestParkedEnvelopeArrival(t *testing.T) {
 	for _, tc := range []struct {
 		name                                       string

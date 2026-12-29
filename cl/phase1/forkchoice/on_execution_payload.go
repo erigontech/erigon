@@ -1461,42 +1461,83 @@ func (f *ForkChoiceStore) verifyAndParkEnvelope(signedEnvelope *cltypes.SignedEx
 	}
 }
 
-func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) (settled bool) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.parkEnvelopeLocked(signedEnvelope, receivedAt, replace)
+type envelopeParkResult uint8
+
+const (
+	envelopeSettled envelopeParkResult = iota
+	envelopeAlreadyStored
+	envelopeNeedsVerification
+)
+
+func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) bool {
+	result := func() envelopeParkResult {
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+		return f.parkEnvelopeLocked(signedEnvelope, receivedAt, replace)
+	}()
+	if result == envelopeAlreadyStored {
+		f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
+	}
+	return result != envelopeNeedsVerification
 }
 
-func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) (settled bool) {
+// Sync may have stored the envelope since gossip checked the block state.
+// Read and compare the signed copy outside the fork-choice lock.
+func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	root := signed.Message.BeaconBlockRoot
+	if receivedAt.IsZero() || f.ExecutionPayloadReceivedBefore(root, receivedAt) {
+		return
+	}
+	stored, err := f.forkGraph.ReadEnvelopeFromDisk(root)
+	if err == nil && stored.Equal(signed) && !f.ExecutionPayloadInvalidated(root, signed.Message.Payload.BlockHash) {
+		f.recordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receivedAt)
+	}
+}
+
+func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) envelopeParkResult {
 	root := signedEnvelope.Message.BeaconBlockRoot
-	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
-		return true
+	if f.IsEnvelopeRejected(root) {
+		return envelopeSettled
+	}
+	if f.forkGraph.HasEnvelope(root) {
+		return envelopeAlreadyStored
 	}
 	if !replace {
 		if parked, ok := f.pendingEnvelopes.Peek(root); ok {
 			if !parked.Equal(signedEnvelope) {
-				return false
+				return envelopeNeedsVerification
 			}
 			// A second delivery of the parked copy can carry an earlier receipt.
 			f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt)
-			return true
+			return envelopeSettled
 		}
 	}
 	f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt)
 	if replace {
 		f.pendingEnvelopes.Add(root, signedEnvelope)
-		return true
+		return envelopeSettled
 	}
 	_, occupied, _ := f.pendingEnvelopes.PeekOrAdd(root, signedEnvelope)
-	return !occupied
+	if occupied {
+		return envelopeNeedsVerification
+	}
+	return envelopeSettled
 }
 
 func (f *ForkChoiceStore) queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, receivedAt time.Time) {
-	if missingMode != queueMissingEnvelope || f.parkEnvelopeLocked(signedEnvelope, receivedAt, false) {
+	if missingMode != queueMissingEnvelope {
+		return
+	}
+	result := f.parkEnvelopeLocked(signedEnvelope, receivedAt, false)
+	if result == envelopeSettled {
 		return
 	}
 	_ = f.withForkChoiceLockYielded(func() error {
-		f.verifyAndParkEnvelope(signedEnvelope, receivedAt)
+		if result == envelopeAlreadyStored {
+			f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
+		} else {
+			f.verifyAndParkEnvelope(signedEnvelope, receivedAt)
+		}
 		return nil
 	})
 }

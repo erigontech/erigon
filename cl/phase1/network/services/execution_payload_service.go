@@ -369,7 +369,7 @@ func (s *executionPayloadService) processMessage(
 	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
 	if preclaimedAdmission == nil && s.pending.count.Load() > 0 {
-		s.recordQueuedArrival(beaconBlockRoot, block.Block.Slot, signedEnvelope)
+		receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
 	}
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
@@ -431,18 +431,20 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 	if s.forkchoiceStore.ExecutionPayloadReceivedBefore(root, receivedAt) {
 		return nil
 	}
+	matched := stored.Equal(incoming)
 	if stored == nil && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
-		// A duplicate can enter the queue after gossip validation but before persistence.
-		stored, _ = s.forkchoiceStore.GetGossipEnvelope(root)
-		if s.forkchoiceStore.HasEnvelope(root) {
-			var err error
-			stored, err = s.forkchoiceStore.ReadEnvelopeFromDisk(root)
-			if err != nil {
+		held, _ := s.forkchoiceStore.GetGossipEnvelope(root)
+		matched = held.Equal(incoming)
+		if !matched {
+			// A suppressed or failed state replay must not turn every duplicate into a disk read.
+			if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); !ok || !s.forkchoiceStore.HasEnvelope(root) {
 				return nil
 			}
+			persisted, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
+			matched = err == nil && persisted.Equal(incoming)
 		}
 	}
-	if stored.Equal(incoming) && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
+	if matched && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
 		s.forkchoiceStore.RecordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
 	}
 	return nil
@@ -698,17 +700,18 @@ func (s *executionPayloadService) releasePendingEnvelopeAccounting(job *pendingE
 	}
 }
 
-// Marking a builder seen drops all queued copies. Only the matching signed
-// envelope can contribute its earlier receipt.
-func (s *executionPayloadService) recordQueuedArrival(root common.Hash, slot uint64, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+// An attestation can read the arrival before the next pending queue tick.
+func (s *executionPayloadService) earliestQueuedArrival(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) time.Time {
 	key, err := newPendingEnvelopeKey(root, envelope)
 	if err != nil {
-		return
+		return receivedAt
 	}
 	if queued, ok := s.pending.jobs.Load(key); ok {
-		receivedAt := queued.(*pendingJob[*pendingEnvelopeJob]).msg.receivedAt
-		s.forkchoiceStore.RecordExecutionPayloadArrival(root, slot, receivedAt)
+		if at := queued.(*pendingJob[*pendingEnvelopeJob]).msg.receivedAt; at.Before(receivedAt) {
+			return at
+		}
 	}
+	return receivedAt
 }
 
 // tryProcessPendingEnvelope retains queue ownership until validation finishes or forkchoice takes over.

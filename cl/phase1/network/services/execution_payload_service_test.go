@@ -2588,6 +2588,11 @@ func TestExecutionPayloadServiceConcurrentDuplicatesValidateOneAtATime(t *testin
 		blockRoot, blockHash := common.HexToHash("0x1234"), common.HexToHash("0xb10c")
 		fcu.Blocks[blockRoot] = newTestGloasBlockWithBidHash(100, 1, blockHash)
 		service.(*executionPayloadService).seenEnvelopesCache.Add(seenEnvelopeKey{blockRoot, 1}, struct{}{})
+		fcu.SetEnvelope(blockRoot, newTestSignedEnvelope(100, blockRoot, 1))
+		fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+			t.Error("duplicate validation is still in progress")
+			return nil, nil
+		}
 		var validations atomic.Int32
 		release := make(chan struct{})
 		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -2685,6 +2690,12 @@ func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlo
 				blockRoot, blockHash := common.HexToHash("0x1234"), common.HexToHash("0xb10c")
 				fcu.Blocks[blockRoot] = newTestGloasBlockWithBidHash(100, 1, blockHash)
 				service.(*executionPayloadService).seenEnvelopesCache.Add(seenEnvelopeKey{blockRoot, 1}, struct{}{})
+				fcu.SetEnvelope(blockRoot, newTestSignedEnvelope(100, blockRoot, 1))
+				var reads int
+				fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+					reads++
+					return nil, nil
+				}
 				var validations atomic.Int32
 				var validationFixed atomic.Bool
 				fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -2710,6 +2721,7 @@ func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlo
 				require.Equal(t, int32(1), validations.Load())
 				require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 				require.Empty(t, fcu.PendingEnvelopeRoots)
+				require.Zero(t, reads, "a suppressed replay must not trigger disk reads")
 
 				time.Sleep(2 * time.Second)
 				validationFixed.Store(true)
@@ -2800,6 +2812,7 @@ func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 				impl.now = func() time.Time { return deadline }
 				require.NoError(t, service.ProcessMessage(t.Context(), nil, &stored))
 				requireEnvelopeImportKeptSeen(t, fcu, root, 7)
+				require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline), "the attestation can precede the next queue tick")
 			} else {
 				fcu.SetEnvelope(root, &stored)
 				fcu.RecordExecutionPayloadArrival(root, 100, deadline)
@@ -2841,6 +2854,11 @@ func TestExecutionPayloadServiceDuplicateSkipsRead(t *testing.T) {
 	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = envelope.Message.Payload.BlockHash
 	impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
 	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now()))
+	impl.forkchoiceStore = fcu
+	fcu.RecordGossipEnvelope(envelope)
+	deadline := time.Now()
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, deadline.Add(-time.Millisecond)))
+	require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
 }
 
 func TestExecutionPayloadServiceQueuedDuringImport(t *testing.T) {
@@ -2875,7 +2893,7 @@ func TestExecutionPayloadServiceQueuedDuringImport(t *testing.T) {
 				synctest.Wait()
 				require.False(t, fcu.HasEnvelope(root))
 
-				// The earlier copy finishes queueing after gossip checked the queue.
+				// The earlier copy finishes queueing after gossip validation.
 				early := *envelope
 				if tc.mismatch {
 					early.Signature[0] ^= 1
