@@ -18,6 +18,7 @@ package etl
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -150,11 +151,14 @@ func (p *fileDataProvider) Next() ([]byte, []byte, error) {
 	}
 	key, err := readKeyField(p.mmapReader)
 	if err != nil {
-		return nil, nil, err
+		if errors.Is(err, io.EOF) {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%s: key truncated at offset %d: %w", p.file.Name(), len(p.mmapData), err)
 	}
 	val, err := readValField(p.mmapReader)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%s: value truncated at offset %d: %w", p.file.Name(), len(p.mmapData), err)
 	}
 	return key, val, nil
 }
@@ -177,11 +181,14 @@ func (p *fileDataProvider) initMmap() error {
 }
 
 func (m *mmapBytesReader) readKeyLen() (int, error) {
-	if m.pos+keyLenSize > len(m.data) {
+	if m.pos == len(m.data) {
 		return 0, io.EOF
 	}
-	n := binary.NativeEndian.Uint16(m.data[m.pos:])
-	m.pos += keyLenSize
+	header, err := m.readAt(keyLenSize)
+	if err != nil {
+		return 0, err
+	}
+	n := binary.NativeEndian.Uint16(header)
 	if n == nilKeyLen {
 		return -1, nil
 	}
@@ -189,11 +196,11 @@ func (m *mmapBytesReader) readKeyLen() (int, error) {
 }
 
 func (m *mmapBytesReader) readValLen() (int, error) {
-	if m.pos+valLenSize > len(m.data) {
-		return 0, io.EOF
+	header, err := m.readAt(valLenSize)
+	if err != nil {
+		return 0, err
 	}
-	n := int32(binary.NativeEndian.Uint32(m.data[m.pos:])) //nolint:gosec
-	m.pos += valLenSize
+	n := int32(binary.NativeEndian.Uint32(header)) //nolint:gosec
 	return int(n), nil
 }
 
