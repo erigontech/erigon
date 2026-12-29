@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -183,13 +184,37 @@ func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.
 				delete(counts, id)
 			}
 		}
-		onReplay := func() {
-			mu.Lock()
-			defer mu.Unlock()
+		withdraw := func() {
 			for id := range live {
 				drop(id)
 			}
 			reset(counts)
+		}
+		var current chan struct{}
+		onReplay := func(streamCtx context.Context) {
+			mu.Lock()
+			defer mu.Unlock()
+			if current != nil {
+				close(current)
+			}
+			withdraw()
+			replaced := make(chan struct{})
+			current = replaced
+			// The pump cancels streamCtx when it exits. Bridge the usual 3s
+			// reconnect delay but expire the snapshot if setup stays blocked.
+			wg.Go(func() {
+				<-streamCtx.Done()
+				select {
+				case <-ctx.Done():
+				case <-replaced:
+				case <-time.After(5 * time.Second):
+					mu.Lock()
+					defer mu.Unlock()
+					if current == replaced {
+						withdraw()
+					}
+				}
+			})
 		}
 		handle := func(msg *sentryproto.PeerEvent) error {
 			id := *PeerIdFromH512(msg.PeerId)
@@ -256,12 +281,12 @@ func (ml *MessageListener) listenPeerEventsBackground(ctx context.Context) {
 	ml.listenPeerEvents(ctx, ml.sentryClient, "Background", nil, ml.notifyPeerEventObservers)
 }
 
-func (ml *MessageListener) listenPeerEvents(ctx context.Context, source sentryproto.SentryClient, suffix string, onReplay func(), handler func(*sentryproto.PeerEvent) error) {
+func (ml *MessageListener) listenPeerEvents(ctx context.Context, source sentryproto.SentryClient, suffix string, onReplay func(context.Context), handler func(*sentryproto.PeerEvent) error) {
 	streamFactory := func(ctx context.Context, sentryClient sentryproto.SentryClient) (grpc.ClientStream, error) {
 		stream, err := sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
 		// Keep the previous snapshot during reconnect backoff.
 		if err == nil && onReplay != nil {
-			onReplay()
+			onReplay(ctx)
 		}
 		return stream, err
 	}
