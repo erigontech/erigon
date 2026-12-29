@@ -1381,3 +1381,29 @@ func TestGloasWeightTreeIgnoresValidatorIndexPastInt(t *testing.T) {
 		require.NotPanics(t, func() { tree.removeAppliedContribution(index) })
 	}
 }
+
+func TestPreGloasHeadChildOrder(t *testing.T) {
+	low, mid, high := common.Hash{}, common.Hash{1}, common.Hash{2}
+	for _, order := range [][]common.Hash{{mid, low, high}, {high, mid, low}, {low, high, mid}} {
+		f, graph, justified := newPreGloasHeadTestStore()
+		for _, root := range order {
+			graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+			f.updateChildren(320, justified.Root, root)
+			f.headSet[root] = struct{}{}
+		}
+		f.updateChildren(320, justified.Root, common.Hash{3})
+		for _, tc := range []struct {
+			votes map[common.Hash]uint64
+			want  common.Hash
+		}{
+			{map[common.Hash]uint64{}, high},
+			{map[common.Hash]uint64{low: 7, mid: 7, high: 6}, mid},
+			{map[common.Hash]uint64{low: 8, mid: 7}, low},
+		} {
+			head, slot, _, err := f.selectHeadLocked(justified, tc.votes, 321)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, head)
+			require.Equal(t, uint64(321), slot)
+		}
+	}
+}
