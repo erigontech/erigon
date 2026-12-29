@@ -82,6 +82,7 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 		ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
 		WriteTimeout:              cfg.BeaconApiWriteTimeout,
 		IdleTimeout:               cfg.BeaconApiWriteTimeout,
+		VirtualHosts:              cfg.BeaconVirtualHosts,
 		AllowedOrigins:            cfg.AllowedOrigins,
 		AllowedMethods:            cfg.AllowedMethods,
 		AllowCredentials:          cfg.AllowCredentials,

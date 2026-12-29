@@ -65,6 +65,9 @@ func readOptionalValidatorIDs(w http.ResponseWriter, r *http.Request) ([]string,
 }
 
 func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
+	if media, err := requestContentType(r); err != nil || media != "application/json" {
+		return nil, errors.New("expected application/json")
+	}
 	return decodeJSONList[T](w, r, limit, math.MaxUint64)
 }
 

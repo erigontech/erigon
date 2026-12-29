@@ -1,0 +1,109 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package beacon
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+)
+
+func TestBeaconHTTP(t *testing.T) {
+	const dashboard = "https://dashboard.example"
+	for _, tc := range []struct {
+		name, host, origin, site, media string
+		origins, methods                []string
+		status                          int
+	}{
+		{name: "native", status: 204},
+		{name: "IPv6 SSZ", host: "[::1]:5555", media: "application/octet-stream", status: 204},
+		{name: "bound name", host: "beacon:5555", media: "application/json", status: 204},
+		{name: "same origin", origin: "http://localhost:5555", media: "application/json; charset=utf-8", status: 204},
+		{name: "different port", origin: "http://localhost:3000", media: "application/json", status: 403},
+		{name: "opaque origin", origin: "null", media: "application/json", status: 403},
+		{name: "fetch metadata only", site: "cross-site", media: "application/json", status: 403},
+		{name: "proxy", host: "PROXY.local:443", status: 204},
+		{name: "IP", host: "192.0.2.1:5555", status: 204},
+		{name: "malformed media type", media: "application/json; charset", status: 415},
+		{name: "unknown host", host: "other.example:5555", media: "application/json", status: 403},
+		{name: "trusted", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "application/json", status: 204},
+		{name: "read only", origin: dashboard, origins: []string{dashboard}, methods: []string{"GET"}, media: "application/json", status: 403},
+		{name: "wildcard", origin: dashboard, origins: []string{"*"}, methods: []string{"POST"}, media: "application/json", status: 403},
+		{name: "unsupported", media: "text/plain", status: 415},
+		{name: "browser missing media type", site: "same-origin", status: 415},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := beacon_router_configuration.RouterConfiguration{Address: "beacon:5555", VirtualHosts: []string{"proxy.local"}, AllowedOrigins: tc.origins, AllowedMethods: tc.methods}
+			called := false
+			router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusNoContent)
+			}), cfg)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost:5555/", strings.NewReader("[]"))
+			if tc.host != "" {
+				r.Host = tc.host
+			}
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.site != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.site)
+			}
+			if tc.media != "" {
+				r.Header.Set("Content-Type", tc.media)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			require.Equal(t, tc.status, w.Code)
+			require.Equal(t, tc.status == http.StatusNoContent, called)
+			if tc.origin == dashboard && called {
+				require.Equal(t, dashboard, w.Header().Get("Access-Control-Allow-Origin"))
+			}
+		})
+	}
+}
+
+func TestBeaconHTTPPreflight(t *testing.T) {
+	const origin = "https://dashboard.example"
+	for _, tc := range []struct {
+		name, method string
+		origins      []string
+		want         string
+	}{
+		{"default", "POST", nil, ""},
+		{"explicit", "POST", []string{origin}, origin},
+		{"wildcard read", "GET", []string{"*"}, "*"},
+		{"wildcard write", "POST", []string{"*"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := beacon_router_configuration.RouterConfiguration{AllowedOrigins: tc.origins, AllowedMethods: []string{"GET", "POST"}}
+			router := beaconRouter(http.NotFoundHandler(), cfg)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "http://localhost:5555/", nil)
+			r.Header.Set("Origin", origin)
+			r.Header.Set("Access-Control-Request-Method", tc.method)
+			r.Header.Set("Access-Control-Request-Headers", "Content-Type")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			require.Equal(t, tc.want, w.Header().Get("Access-Control-Allow-Origin"))
+		})
+	}
+}

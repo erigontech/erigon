@@ -46,6 +46,13 @@ func (s *recordingCommitteeSub) AddAttestationSubscription(_ context.Context, p 
 
 func spaces(n int) io.Reader { return io.LimitReader(publishingPadding{}, int64(n)) }
 
+func TestValidatorObjectListMediaType(t *testing.T) {
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("[]"))
+	r.Header.Set("Content-Type", "application/octet-stream")
+	_, err := decodeValidatorObjectList[int](httptest.NewRecorder(), r, 16)
+	require.Error(t, err)
+}
+
 func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for name, endpoint := range map[string]struct {
