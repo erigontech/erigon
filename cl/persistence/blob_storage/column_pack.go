@@ -18,11 +18,13 @@ package blob_storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"slices"
@@ -279,7 +281,10 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 
 // EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
 // The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan.
-func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
+func (s *dataColumnStorageImpl) EarliestStoredSlot(ctx context.Context) (slot uint64, found bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	c := &s.earliest
 	if slot, found, ok, err := c.cached(); ok {
 		return slot, found, err
@@ -290,7 +295,7 @@ func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, e
 		return slot, found, err
 	}
 	c.beginScan()
-	slot, found, err = s.earliestStoredSlot(s.lowestColumnSlot)
+	slot, found, err = s.earliestStoredSlot(ctx, s.lowestColumnSlot)
 	return c.endScan(slot, found, err)
 }
 
@@ -347,6 +352,10 @@ func (c *earliestCache) endScan(slot uint64, found bool, err error) (uint64, boo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.scanning = false
+	// A canceled lookup says nothing about the next caller's stored columns.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, false, err
+	}
 	incomplete := c.scanIncomplete || err != nil
 	if c.scanMin != math.MaxUint64 && (!found || c.scanMin < slot) {
 		slot, found, err = c.scanMin, true, nil
@@ -406,7 +415,7 @@ func (c *earliestCache) removalFailed() {
 // between listing its loose file and opening it. I/O errors mark the scan
 // incomplete. Return the first only if no column was found. Missing files,
 // decode failures and corrupt packs are skipped.
-func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
+func (s *dataColumnStorageImpl) lowestColumnSlot(ctx context.Context, bucket string) (slot uint64, found bool, err error) {
 	lowest := uint64(math.MaxUint64)
 	var firstErr error
 	bucketNum, _ := strconv.ParseUint(bucket, 10, 64)
@@ -437,7 +446,7 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-	err = s.eachEntry(bucket, func(f os.FileInfo) {
+	err = s.eachEntry(ctx, bucket, func(f fs.DirEntry) {
 		if !isStoredSidecar(f) {
 			return
 		}
@@ -459,7 +468,7 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		noteOpenErr(err)
 	}
 	packs := bucket + "/packs"
-	err = s.eachEntry(packs, func(f os.FileInfo) {
+	err = s.eachEntry(ctx, packs, func(f fs.DirEntry) {
 		root, ok := packNameRoot(f.Name())
 		if !ok {
 			return
@@ -510,8 +519,8 @@ func isDecodeError(err error) bool {
 }
 
 // eachEntry calls fn on every entry of dir; a missing dir has none.
-func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) error {
-	f, err := s.fs.Open(dir)
+func (s *dataColumnStorageImpl) eachEntry(ctx context.Context, dir string, fn func(fs.DirEntry)) error {
+	f, err := afero.NewIOFS(s.fs).Open(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -520,7 +529,10 @@ func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) erro
 	}
 	defer f.Close()
 	for {
-		files, err := f.Readdir(listBatch)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		files, err := f.(fs.ReadDirFile).ReadDir(listBatch)
 		for _, file := range files {
 			fn(file)
 		}

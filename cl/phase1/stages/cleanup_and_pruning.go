@@ -2,6 +2,12 @@ package stages
 
 import (
 	"context"
+	"sync"
+	"time"
+
+	"github.com/erigontech/erigon/common/dbg"
+	commonerrors "github.com/erigontech/erigon/common/errors"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -39,7 +45,7 @@ func pruneBlobSidecars(ctx context.Context, logger log.Logger, cfg *Cfg, floor u
 				"toSlot", end-1, "floor", floor, "path", cfg.dirs.CaplinBlobs)
 		}
 	}
-	return cfg.blobStore.PruneBelow(floor)
+	return cfg.blobStore.PruneBelow(ctx, floor)
 }
 
 // cleanupAndPruning cleans up the database and prunes old data.
@@ -64,20 +70,69 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		return err
 	}
 
-	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
-	// stage does not retain data forever.
-	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
-	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil {
-		logger.Warn("failed to prune blob sidecars", "err", err)
-	}
-	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
-		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
-			logger.Warn("failed to retire blob snapshots", "err", err)
+	if cfg.sidecarWake == nil {
+		// Standalone calls have no service to own a worker.
+		cfg.pruneSidecars(ctx, logger, currentSlot)
+	} else {
+		select {
+		case cfg.sidecarWake <- struct{}{}:
+		default:
 		}
 	}
-	if err := cfg.peerDas.PruneBelow(cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)); err != nil {
-		logger.Warn("failed to prune data column sidecars", "err", err)
-	}
 	return nil
+}
+
+// StartSidecarMaintenance starts one worker before the stage loop. Requests
+// coalesce while a scan runs. The worker samples the clock when it catches up.
+func (cfg *Cfg) StartSidecarMaintenance(ctx context.Context, logger log.Logger) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	cfg.sidecarWake = make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cfg.sidecarWake:
+				cfg.pruneSidecars(ctx, logger, cfg.ethClock.GetCurrentSlot())
+			}
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+var maintenanceDuration = metrics.GetOrCreateSummary("caplin_sidecar_maintenance_seconds")
+
+func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlot uint64) {
+	defer maintenanceDuration.ObserveDuration(time.Now())
+	run := func(msg string, prune func() error) {
+		if ctx.Err() != nil {
+			return
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error(msg, "panic", r, "stack", dbg.Stack())
+			}
+		}()
+		if err := prune(); err != nil && ctx.Err() == nil && !commonerrors.IsOnlyCanceled(err) {
+			logger.Warn(msg, "err", err)
+		}
+	}
+
+	// Use the wall clock so retention still advances if the stage head stalls.
+	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
+	run("failed to prune blob sidecars", func() error {
+		return pruneBlobSidecars(ctx, logger, cfg, blobFloor)
+	})
+	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+		run("failed to retire blob snapshots", func() error {
+			return cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor)
+		})
+	}
+	run("failed to prune data column sidecars", func() error {
+		return cfg.peerDas.PruneBelow(ctx, cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot))
+	})
 }
