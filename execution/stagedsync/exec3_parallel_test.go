@@ -1230,10 +1230,16 @@ func BenchmarkTxWithLongTailReadWithMetadata(b *testing.B) {
 		b.Skip()
 	}
 	logger := logger(discardLogging)
-	totalTxs := shortSweep([]int{300})
-	numReads := shortSweep([]int{100, 200})
-	numWrites := shortSweep([]int{100, 200})
-	numNonIO := shortSweep([]int{100, 500})
+	totalTxs := []int{300}
+	numReads := []int{100, 200}
+	numWrites := []int{100, 200}
+	numNonIO := []int{100, 500}
+	if testing.Short() {
+		totalTxs = totalTxs[:1]
+		numReads = numReads[:1]
+		numWrites = numWrites[:1]
+		numNonIO = numNonIO[:1]
+	}
 
 	taskRunner := func(numTx int, numRead int, numWrite int, numNonIO int) (time.Duration, time.Duration, time.Duration) {
 		rng := rand.New(rand.NewSource(0))
@@ -1340,10 +1346,16 @@ func BenchmarkDexScenario(b *testing.B) {
 	}
 	logger := logger(discardLogging)
 
-	totalTxs := shortSweep([]int{10, 50, 100, 200, 300})
-	numReads := shortSweep([]int{20, 100, 200})
-	numWrites := shortSweep([]int{20, 100, 200})
-	numNonIO := shortSweep([]int{100, 500})
+	totalTxs := []int{10, 50, 100, 200, 300}
+	numReads := []int{20, 100, 200}
+	numWrites := []int{20, 100, 200}
+	numNonIO := []int{100, 500}
+	if testing.Short() {
+		totalTxs = totalTxs[:1]
+		numReads = numReads[:1]
+		numWrites = numWrites[:1]
+		numNonIO = numNonIO[:1]
+	}
 
 	checks := composeValidations([]propertyCheck{checkNoStatusOverlap, dexPostValidation, checkNoDroppedTx})
 
@@ -1392,10 +1404,16 @@ func BenchmarkDexScenarioWithMetadata(b *testing.B) {
 	}
 	logger := logger(discardLogging)
 
-	totalTxs := shortSweep([]int{300})
-	numReads := shortSweep([]int{100, 200})
-	numWrites := shortSweep([]int{100, 200})
-	numNonIO := shortSweep([]int{100, 500})
+	totalTxs := []int{300}
+	numReads := []int{100, 200}
+	numWrites := []int{100, 200}
+	numNonIO := []int{100, 500}
+	if testing.Short() {
+		totalTxs = totalTxs[:1]
+		numReads = numReads[:1]
+		numWrites = numWrites[:1]
+		numNonIO = numNonIO[:1]
+	}
 
 	checks := composeValidations([]propertyCheck{checkNoStatusOverlap, dexPostValidation, checkNoDroppedTx})
 
@@ -2211,13 +2229,4 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 			require.Equal(t, 99, be.dispatchLimit(4))
 		})
 	}
-}
-
-// shortSweep keeps one point of a benchmark parameter sweep under -short, where CI runs every
-// benchmark once.
-func shortSweep(values []int) []int {
-	if testing.Short() {
-		return values[:1]
-	}
-	return values
 }

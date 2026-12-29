@@ -86,10 +86,7 @@ func BenchmarkEngineGetBlobsV3(b *testing.B) {
 }
 
 func BenchmarkEngineGetBlobsV4(b *testing.B) {
-	maxBlobs := 128
-	if testing.Short() {
-		maxBlobs = 12
-	}
+	const maxBlobs = 128
 	ctx, eat, hashes := setupGetBlobsBenchmark(b, maxBlobs)
 	emptySelection := make(hexutil.Bytes, params.CellsPerExtBlob/8)
 	require.Eventually(b, func() bool {
