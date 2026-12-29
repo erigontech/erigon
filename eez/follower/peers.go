@@ -94,8 +94,8 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 
 		f.setPhase(PhaseSyncing)
 		if bound == nil {
-			if bound, err = f.lowerFinalized(ctx); err != nil {
-				return 0, refused(err)
+			if bound, err = f.finalizedParent(ctx); err != nil {
+				return 0, err
 			}
 		}
 		if _, err := f.cfg.Peers.Fetch(ctx, c.Root, FetchOptions{Inserted: f.extend(bound)}); err != nil {
@@ -116,10 +116,13 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 			}
 			continue
 		}
-		// A stored root needs no download, so the check on the first
-		// downloaded block may not have run.
+		// A stored root needs no download, so the check and the lowering on
+		// the first downloaded block may not have run.
 		if err := f.checkExtends(ctx, c.Root, bound); err != nil {
 			return 0, err
+		}
+		if err := f.lowerFinalized(ctx, bound); err != nil {
+			return 0, refused(err)
 		}
 		root, err := f.chain.HeaderByHash(ctx, c.Root)
 		if err != nil {
@@ -192,42 +195,51 @@ func (f *Follower) checkExtends(ctx context.Context, hash common.Hash, bound *ty
 	}
 }
 
-// lowerFinalized makes the parent of the local finalized block finalized,
-// so that a block L1 settled in that block's place may replace it, and
-// returns the block a sync from peers must keep: that parent, or genesis
-// before any finalized block. The head stays: the execution module cannot
-// unwind far below it. For the same reason a replacement forking more than
-// MAX_REORG_DEPTH blocks below a head executed in one batch is refused.
-func (f *Follower) lowerFinalized(ctx context.Context) (*types.Header, error) {
+// finalizedNumber returns the number of the local finalized block, zero
+// before any.
+func (f *Follower) finalizedNumber(ctx context.Context) (uint64, error) {
 	hash, err := f.chain.Finalized(ctx)
+	if err != nil || hash == (common.Hash{}) {
+		return 0, err
+	}
+	number, ok, err := f.chain.CanonicalNumber(ctx, hash)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("finalized block %x is not canonical", hash)
+	}
+	return number, nil
+}
+
+// finalizedParent returns the block a sync from peers must keep: the parent
+// of the local finalized block, or genesis before any finalized block.
+func (f *Follower) finalizedParent(ctx context.Context) (*types.Header, error) {
+	number, err := f.finalizedNumber(ctx)
 	if err != nil {
 		return nil, err
-	}
-	var number uint64
-	if hash != (common.Hash{}) {
-		var ok bool
-		if number, ok, err = f.chain.CanonicalNumber(ctx, hash); err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("finalized block %x is not canonical", hash)
-		}
-	}
-	p, err := f.chain.HeaderByNumber(ctx, max(number, 1)-1)
-	if err != nil {
-		return nil, err
-	}
-	if number > 0 {
-		head, err := f.chain.Head(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if err := f.chain.ForkChoice(ctx, head.Hash(), p.Hash(), p.Hash()); err != nil {
-			return nil, err
-		}
 	}
 	f.logger.Info("[eez] syncing L2 history from peers", "event", "eez.node.sync.from_peers", "finalized", number)
-	return p, nil
+	return f.chain.HeaderByNumber(ctx, max(number, 1)-1)
+}
+
+// lowerFinalized makes bound finalized while the local finalized block is
+// its child, so that a block L1 settled in that block's place may replace
+// it. A sync calls it once a peer served a chain that keeps bound, so that
+// restarts finding no peer leave the finalized block where it is. The head
+// stays: the execution module cannot unwind far below it. For the same
+// reason a replacement forking more than MAX_REORG_DEPTH blocks below a
+// head executed in one batch is refused.
+func (f *Follower) lowerFinalized(ctx context.Context, bound *types.Header) error {
+	number, err := f.finalizedNumber(ctx)
+	if err != nil || number != bound.Number.Uint64()+1 {
+		return err
+	}
+	head, err := f.chain.Head(ctx)
+	if err != nil {
+		return err
+	}
+	return f.chain.ForkChoice(ctx, head.Hash(), bound.Hash(), bound.Hash())
 }
 
 // extend returns the callback of a sync from peers that must keep bound: it
@@ -242,6 +254,9 @@ func (f *Follower) extend(bound *types.Header) func(context.Context, []*types.Bl
 		// a block it stores.
 		if !started {
 			if err := f.checkExtends(ctx, blocks[0].Hash(), bound); err != nil {
+				return err
+			}
+			if err := f.lowerFinalized(ctx, bound); err != nil {
 				return err
 			}
 			started = true

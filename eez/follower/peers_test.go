@@ -352,6 +352,40 @@ func TestBootFromPeersRestartForkAboveFinalized(t *testing.T) {
 	}
 }
 
+// TestBootFromPeersRestartsWithoutPeers: restarts that find no peer to sync
+// from leave the local finalized block where it was.
+func TestBootFromPeersRestartsWithoutPeers(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	first := composeBatches(t, c, 1, 11)
+	finalizeHead(t, c)
+	n, _, fcs := newPeersNode(t, c, c.L1, true)
+	require.NoError(t, n.follower.Boot(t.Context()))
+	composeBatches(t, c, 1, 3)
+	finalizeHead(t, c)
+	finalized := func() uint64 {
+		t.Helper()
+		h, err := fcs.Chain.Finalized(t.Context())
+		require.NoError(t, err)
+		number, ok, err := fcs.Chain.CanonicalNumber(t.Context(), h)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return number
+	}
+	want := first[0].Blocks[len(first[0].Blocks)-1].NumberU64() - 1
+	require.Equal(t, uint64(10), want)
+	require.Equal(t, want, finalized())
+	for i := range 4 {
+		again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, false), fcs.Chain)))
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- again.follower.Boot(ctx) }()
+		require.Eventually(t, func() bool { return again.logged("syncing L2 history from peers", "peers=0") }, 10*time.Second, 5*time.Millisecond)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Equal(t, want, finalized(), "restart %d", i)
+	}
+}
+
 // TestBootFromPeersUnresponsiveSentry: a sentry that never answers a peer
 // count holds neither a boot waiting for L2 peers nor its cancellation.
 func TestBootFromPeersUnresponsiveSentry(t *testing.T) {
