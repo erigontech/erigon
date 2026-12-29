@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -202,6 +203,39 @@ func TestSetUpBlockReaderRebuildsMissedAccessor(t *testing.T) {
 	t.Cleanup(blockSnapshots.Close)
 	t.Cleanup(temporalDB.Close)
 	require.FileExists(t, accessors[0])
+}
+
+type snapshotOnSchemaCheck struct {
+	kv.RwDB
+	publish func()
+}
+
+func (db snapshotOnSchemaCheck) AllTables() kv.TableCfg {
+	db.publish()
+	return db.RwDB.AllTables()
+}
+
+func TestSetUpBlockReaderRefusesLateCommitmentFile(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	name := "v3.0-commitment.0-1.kv"
+	if statecfg.ExperimentalCommitmentV3 {
+		name = "v2.0-commitment.0-1.kv"
+	}
+	db := snapshotOnSchemaCheck{mdbxtest.NewTestDB(t, dbcfg.ChainDB), func() {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
+	}))
+	cfg := ethconfig.Defaults
+	cfg.Snapshot.NoDownloader = true
+	_, _, blocks, temporalDB, err := SetUpBlockReader(t.Context(), db, dirs, &cfg, &chain.Config{ChainName: networkname.Test}, log.New(), nil)
+	if err == nil {
+		blocks.Close()
+		temporalDB.Close()
+	}
+	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+	require.ErrorContains(t, err, name)
 }
 
 func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
