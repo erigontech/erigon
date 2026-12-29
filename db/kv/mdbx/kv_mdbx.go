@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -97,6 +98,8 @@ type MdbxOpts struct {
 	roTxsLimiter *concurrent.Semaphore
 
 	metrics bool
+
+	readaheadIfFits bool // Open turns readahead on if readaheadFits
 }
 
 const (
@@ -137,9 +140,12 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 		opts = opts.SafeNoSync()
 	}
 	if label == dbcfg.ChainDB {
-		if dbg.EnvBool("CHAINDATA_READAHEAD", true) {
-			// enable readahead for chaindata by default. Erigon3 require fast updates and prune. Also it's chaindata is small (dosen GB)
+		switch strings.ToLower(dbg.EnvString("CHAINDATA_READAHEAD", "")) {
+		case "true":
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
+		case "false":
+		default:
+			opts.readaheadIfFits = true
 		}
 		if dbg.MdbxNoSync {
 			opts = opts.SafeNoSync()
@@ -150,6 +156,14 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 	}
 
 	return opts
+}
+
+// readaheadFits reports whether readahead pays off for a database of dbSize bytes. Readahead reads about 4 MB
+// around each page fault, so it helps only while the database stays in the page cache. Once the database takes
+// more than half of the memory, the database and the snapshot files evict each other's pages, and most of
+// what readahead reads is thrown away before it is used.
+func readaheadFits(dbSize, totalMemory uint64) bool {
+	return totalMemory == 0 || 2*dbSize <= totalMemory
 }
 
 func (opts MdbxOpts) GetLabel() kv.Label             { return opts.label }
@@ -406,6 +420,16 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		// which corresponds to the range from 8192 and to 32768 in units respectively
 		if err := env.SetOption(mdbx.OptMergeThreshold16dot16Percent, opts.mergeThreshold); err != nil {
 			return nil, err
+		}
+	}
+
+	if opts.readaheadIfFits {
+		var dbSize uint64
+		if st, err := os.Stat(filepath.Join(opts.path, "mdbx.dat")); err == nil {
+			dbSize = uint64(st.Size())
+		}
+		if readaheadFits(dbSize, estimate.TotalMemory()) {
+			opts = opts.RemoveFlags(mdbx.NoReadahead)
 		}
 	}
 

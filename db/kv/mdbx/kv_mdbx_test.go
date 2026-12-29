@@ -65,7 +65,7 @@ func TestChaindataReadahead(t *testing.T) {
 		value           string
 		wantNoReadahead bool
 	}{
-		{name: "default", wantNoReadahead: false},
+		{name: "default", wantNoReadahead: true},
 		{name: "disabled", value: "false", wantNoReadahead: true},
 		{name: "enabled", value: "true", wantNoReadahead: false},
 	}
@@ -81,6 +81,23 @@ func TestChaindataReadahead(t *testing.T) {
 	t.Setenv("CHAINDATA_READAHEAD", "true")
 	opts := mdbx.New(dbcfg.TxPoolDB, log.New())
 	require.True(t, opts.HasFlag(mdbxgo.NoReadahead))
+}
+
+func TestChaindataReadaheadDefaultOpensSmallDatabaseWithReadahead(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).MustOpen()
+	t.Cleanup(db.Close)
+	require.False(t, mdbx.OpenFlags(db).HasFlag(mdbxgo.NoReadahead))
+}
+
+func TestReadaheadFits(t *testing.T) {
+	const gb = uint64(datasize.GB)
+	require.True(t, mdbx.ReadaheadFits(0, 16*gb), "a new database")
+	require.True(t, mdbx.ReadaheadFits(24*gb, 62*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 48*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 32*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 16*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 0), "unknown memory keeps readahead")
 }
 
 func BaseCase(t *testing.T) (kv.RwDB, kv.RwTx, kv.RwCursorDupSort) {
