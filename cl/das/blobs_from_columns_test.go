@@ -921,6 +921,40 @@ func TestBlobRecoveryKeepsColumnsWhenEveryReadFailsAfterTheRetries(t *testing.T)
 	})
 }
 
+func TestBlobRecoveryWarnsOnceAboutColumnsThatItCannotRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var recovered atomic.Bool
+		fs := &faultyColumnFs{}
+		g := startRecoveryOnFaultyColumns(t, 64, fs)
+		fs.readErr = func(string) error {
+			if recovered.Load() {
+				return nil
+			}
+			return syscall.EIO
+		}
+
+		records := make(chan *log.Record, 256)
+		previous := log.Root().GetHandler()
+		defer log.Root().SetHandler(previous)
+		log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool { return r.Msg == "[blobsRecover] failed to read column sidecars" }, log.ChannelHandler(records)))
+
+		g.schedule(t)
+		time.Sleep(10 * unreadableColumnRetryCap)
+		synctest.Wait()
+
+		levels := make(map[log.Lvl]int)
+		for range len(records) {
+			levels[(<-records).Lvl]++
+		}
+		require.Equal(t, 1, levels[log.LvlWarn], "warnings")
+		require.Greater(t, levels[log.LvlDebug], 1, "debug records")
+		recovered.Store(true)
+		requireBlobRecoveryReleased(t, g.d, g.root)
+		g.requireAllColumnsStored(t)
+		require.NotContains(t, g.d.unreadableFailures, g.root)
+	})
+}
+
 func (r *recoveryRun) storeColumnsFrom(t *testing.T, first uint64) {
 	t.Helper()
 	for column := first; column < r.d.beaconConfig.NumberOfColumns; column++ {

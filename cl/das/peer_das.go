@@ -1005,6 +1005,17 @@ func (d *peerdas) retryUnreadableBlobRecovery(request recoverBlobsRequest, unrea
 	return d.delayBlobRecoveryBy(request, blobRecoveryValidationRetryInterval<<retries), nil
 }
 
+func (d *peerdas) firstUnreadableAttempt(blockRoot common.Hash) bool {
+	d.recoveringMutex.Lock()
+	defer d.recoveringMutex.Unlock()
+	d.initBlobRecoveryOwnershipLocked()
+	if _, seen := d.unreadableFailures[blockRoot]; seen {
+		return false
+	}
+	d.unreadableFailures[blockRoot] = make(map[int64]int)
+	return true
+}
+
 func (d *peerdas) markUnreadableColumn(blockRoot common.Hash) {
 	d.recoveringMutex.Lock()
 	defer d.recoveringMutex.Unlock()
@@ -1546,7 +1557,11 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				var unreadableErr error
 				warnUnreadable := func() {
 					if len(unreadableColumns) > 0 {
-						log.Warn("[blobsRecover] failed to read column sidecars", "slot", slot, "blockRoot", blockRoot,
+						logUnreadable := log.Debug
+						if d.firstUnreadableAttempt(blockRoot) {
+							logUnreadable = log.Warn
+						}
+						logUnreadable("[blobsRecover] failed to read column sidecars", "slot", slot, "blockRoot", blockRoot,
 							"unreadableColumns", len(unreadableColumns), "err", unreadableErr)
 					}
 				}
