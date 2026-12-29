@@ -25,7 +25,7 @@ func bsWith(b *BpsTree, seed bool, x []byte) bsResult {
 	if !seed {
 		b.prefixLo = nil
 	}
-	dl, dr, klo, khi := b.bs(x)
+	dl, dr, klo, khi := b.bs(x, nil)
 	return bsResult{dl: dl, dr: dr, klo: append([]byte(nil), klo...), khi: append([]byte(nil), khi...)}
 }
 
@@ -216,15 +216,17 @@ func TestBucketSeed(t *testing.T) {
 		{4099, 33, true},
 		{4099, 72, true},
 	} {
-		for _, m := range []uint64{1, 2, 64, 256} {
+		for _, m := range []uint64{1, 2, 31, 32, 64, 256} {
 			for _, legacy := range []bool{false, true} {
 				t.Run(fmt.Sprintf("n%d/skip%d/M%d/legacy%t", tc.n, tc.skip, m, legacy), func(t *testing.T) {
 					b := bucketTree(t, tc.n, tc.skip, tc.mixed, legacy, m)
+					wantSeeds := tc.n >= 1024 && tc.skip > 0 && m >= 32
+					require.Equal(t, wantSeeds, b.seeds != nil)
 					ref := *b
 					ref.seeds = nil
 					check := func(x []byte) {
-						l, r, lo, hi := b.bs(x)
-						wl, wr, wlo, whi := ref.bs(x)
+						l, r, lo, hi := b.bs(x, nil)
+						wl, wr, wlo, whi := ref.bs(x, nil)
 						if l != wl || r != wr || (lo == nil) != (wlo == nil) || (hi == nil) != (whi == nil) || !bytes.Equal(lo, wlo) || !bytes.Equal(hi, whi) {
 							t.Fatalf("%x: got [%d,%d) %x %x, want [%d,%d) %x %x", x, l, r, lo, hi, wl, wr, wlo, whi)
 						}
@@ -238,11 +240,11 @@ func TestBucketSeed(t *testing.T) {
 						check(k[:tc.skip+1])
 						check(append(bytes.Clone(k), 0))
 					}
-					if tc.n > 1 && tc.skip > 0 && tc.skip <= 63 && m >= 64 {
+					if wantSeeds && tc.skip <= 63 {
 						at := tc.n / 4
 						x := b.nodeKey(at)
 						clear(b.nodeKey(tc.n / 2))
-						l, r, _, _ := b.bs(x)
+						l, r, _, _ := b.bs(x, nil)
 						require.Equal(t, b.nodeDi(at), l, "lookup read the distant midpoint")
 						require.Equal(t, l, r)
 					}
@@ -258,7 +260,7 @@ func TestFixedPivotLength(t *testing.T) {
 		x := bytes.Clone(b.nodeKey(2))
 		off := b.nodeBase + 2*b.nodeWidth
 		clear(b.keysBlob[off : off+2])
-		l, r, lo, hi := b.bs(x)
+		l, r, lo, hi := b.bs(x, nil)
 		require.Equal(t, bsResult{512, 512, x, x}, bsResult{l, r, lo, hi})
 	}
 }

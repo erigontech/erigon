@@ -37,9 +37,9 @@ func BenchmarkLeafSelect(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				base = (base + 7919*m) % count
-				block := ef.Block(nil)
+				reader := ef.Reader(nil)
 				for _, delta := range [...]uint64{m / 2, m / 4, m * 3 / 8, m * 5 / 16, m * 9 / 32} {
-					block.Get(base + delta)
+					reader.Get(base + delta)
 				}
 			}
 		})

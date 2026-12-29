@@ -51,7 +51,7 @@ func BenchmarkBucketSeed(b *testing.B) {
 			b.Run("bs", func(b *testing.B) {
 				i := 0
 				for b.Loop() {
-					tree.bs(probes[i%len(probes)])
+					tree.bs(probes[i%len(probes)], nil)
 					i++
 				}
 			})
@@ -332,7 +332,7 @@ func BenchmarkBpsTree_bs(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				p := b.N % len(lookupKeys)
-				bt.bs(lookupKeys[p])
+				bt.bs(lookupKeys[p], nil)
 			}
 		})
 	}

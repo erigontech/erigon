@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"sort"
 	"unsafe"
 
@@ -258,10 +259,14 @@ func (ef *EliasFano) build() bool {
 	return true
 }
 
+func (ef *EliasFano) lowerPosition(i uint64) (uint64, uint64) {
+	pos := i * ef.l
+	return pos / 64, pos % 64
+}
+
 func (ef *EliasFano) lower(i uint64) (lower uint64) {
 	if ef.l != 0 {
-		lowerPos := i * ef.l
-		idx64, shift := lowerPos/64, lowerPos%64
+		idx64, shift := ef.lowerPosition(i)
 		lower = ef.lowerBits[idx64] >> shift
 		if shift > 0 {
 			lower |= ef.lowerBits[idx64+1] << (64 - shift)
@@ -273,11 +278,7 @@ func (ef *EliasFano) lower(i uint64) (lower uint64) {
 
 func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
 	lower = ef.lower(i)
-	jumpSuperQ := (i / superQ) * superQSize
-	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	jump := ef.jumpPosition(i)
 
 	currWord = jump / 64
 	window = ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
@@ -295,25 +296,36 @@ func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord
 	return
 }
 
-func (ef *EliasFano) touchLower(i uint64, pr *mmap.Probe) {
-	if ef.l != 0 {
-		lowerPos := i * ef.l
-		idx64, shift := lowerPos/64, lowerPos%64
-		pr.Touch(unsafe.Pointer(&ef.lowerBits[idx64]))
-		if shift > 0 {
-			pr.Touch(unsafe.Pointer(&ef.lowerBits[idx64+1]))
-		}
+func (ef *EliasFano) LoadJump(lo, hi uint64) {
+	if lo/superQ == hi/superQ {
+		runtime.KeepAlive(ef.jump[(lo/superQ)*superQSize])
 	}
 }
 
-func (ef *EliasFano) jumpProbe(i uint64, pr *mmap.Probe) uint64 {
+func jumpIndices(i uint64) (uint64, uint64, uint64) {
 	jumpSuperQ := (i / superQ) * superQSize
 	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	pr.Touch(unsafe.Pointer(&ef.jump[jumpSuperQ]))
-	pr.Touch(unsafe.Pointer(&ef.jump[idx64]))
-	return ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	return jumpSuperQ, jumpSuperQ + 1 + (jumpInsideSuperQ >> 1), 32 * (jumpInsideSuperQ % 2)
+}
+
+func (ef *EliasFano) jumpPosition(i uint64) uint64 {
+	base, slot, shift := jumpIndices(i)
+	return ef.jump[base] + uint64(uint32(ef.jump[slot]>>shift))
+}
+
+func (ef *EliasFano) probe(i uint64, jump bool, pr *mmap.Probe) {
+	if ef.l != 0 {
+		word, shift := ef.lowerPosition(i)
+		pr.Touch(unsafe.Pointer(&ef.lowerBits[word]))
+		if shift != 0 {
+			pr.Touch(unsafe.Pointer(&ef.lowerBits[word+1]))
+		}
+	}
+	if jump {
+		base, slot, _ := jumpIndices(i)
+		pr.Touch(unsafe.Pointer(&ef.jump[base]))
+		pr.Touch(unsafe.Pointer(&ef.jump[slot]))
+	}
 }
 
 func (ef *EliasFano) upperWord(w uint64, pr *mmap.Probe) uint64 {
@@ -321,29 +333,29 @@ func (ef *EliasFano) upperWord(w uint64, pr *mmap.Probe) uint64 {
 	return ef.upperBits[w]
 }
 
-type Block struct {
+type Reader struct {
 	ef                       *EliasFano
 	pr                       *mmap.Probe
 	base, word, rank, window uint64
 }
 
-func (ef *EliasFano) Block(pr *mmap.Probe) Block {
-	return Block{ef: ef, pr: pr, base: math.MaxUint64}
+func (ef *EliasFano) Reader(pr *mmap.Probe) Reader {
+	return Reader{ef: ef, pr: pr, base: math.MaxUint64}
 }
 
-func (b *Block) Get(i uint64) uint64 {
+func (b *Reader) Get(i uint64) uint64 {
 	ef, pr := b.ef, b.pr
+	base := i &^ qMask
 	if pr != nil {
-		ef.touchLower(i, pr)
+		ef.probe(i, base != b.base, pr)
 	}
 	lower := ef.lower(i)
 	word, rank, window := b.word, b.rank, b.window
-	base := i &^ qMask
 	if base != b.base {
-		jump := ef.jumpProbe(i, pr)
+		jump := ef.jumpPosition(i)
 		word = jump / 64
 		window = ef.upperWord(word, pr)
-		rank = base - uint64(bits.OnesCount64(window&((1<<(jump%64))-1)))
+		rank = base - min(base, uint64(bits.OnesCount64(window&((1<<(jump%64))-1))))
 	}
 	if i < rank {
 		for i < rank {
@@ -368,8 +380,8 @@ func (ef *EliasFano) GetProbe(i uint64, pr *mmap.Probe) uint64 {
 	if pr == nil {
 		return ef.Get(i)
 	}
-	block := ef.Block(pr)
-	return block.Get(i)
+	reader := ef.Reader(pr)
+	return reader.Get(i)
 }
 
 func (ef *EliasFano) Get(i uint64) uint64 {
@@ -395,11 +407,7 @@ func (ef *EliasFano) Get2(i uint64) (val uint64, valNext uint64) {
 }
 
 func (ef *EliasFano) upper(i uint64) uint64 {
-	jumpSuperQ := (i / superQ) * superQSize
-	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	jump := ef.jumpPosition(i)
 	currWord := jump / 64
 	window := ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
 	d := int(i & qMask)

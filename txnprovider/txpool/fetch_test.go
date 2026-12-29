@@ -462,7 +462,7 @@ func TestFetchDisconnectParksFrames(t *testing.T) {
 	mt := pool.byHash[string(frame.IDHash[:])]
 	require.Equal(t, PendingSubPool, mt.currentSubPool)
 	generation := pool.stateGeneration
-	reservation := pool.frameReservations[sender]
+	reservation := frameReservations(pool)[sender]
 
 	ctrl := gomock.NewController(t)
 	stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
@@ -475,7 +475,7 @@ func TestFetchDisconnectParksFrames(t *testing.T) {
 	require.True(t, pool.stateViewStale, "a disconnected stream cannot establish that the pool state is current")
 	require.Greater(t, pool.stateGeneration, generation)
 	require.Zero(t, mt.currentSubPool)
-	require.Equal(t, reservation, pool.frameReservations[sender])
+	require.Equal(t, reservation, frameReservations(pool)[sender])
 }
 
 func TestFetchConnectCoreStartsStale(t *testing.T) {
@@ -650,7 +650,7 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 		require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
 		require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
 		require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
-		require.Empty(t, pool.frameReservations)
+		require.Empty(t, frameReservations(pool))
 		require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
 	})
 }

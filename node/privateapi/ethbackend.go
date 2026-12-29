@@ -69,7 +69,8 @@ import (
 // 5.1.0 - add FrameValidationReply.signers
 // 5.2.0 - remove FrameValidationReply.proxy_dependencies
 // 5.2.1 - send txn hashes in place of txns to Block requests that set txn_hashes_only (opt-in, so a patch bump)
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 1}
+// 5.3.0 - remove FrameValidationReply.paymaster and FrameSignerDependency.paymaster
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 3, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -657,13 +658,12 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 			Address:     gointerfaces.ConvertAddressToH160(signer.Address),
 			CodeAllowed: signer.CodeAllowed,
 			Canonical:   signer.Canonical,
-			Paymaster:   signer.Paymaster,
 		}
 	}
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
-		Paymaster: result.Paymaster, Deadline: result.Deadline, CreationNonces: creationNonces,
+		Deadline: result.Deadline, CreationNonces: creationNonces,
 		Dependencies: common.SliceMap(result.Dependencies, toH160),
 		Signers:      signers,
 	}, nil
