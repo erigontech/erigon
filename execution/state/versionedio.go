@@ -3107,11 +3107,11 @@ func (account *accountState) finalize() {
 			account.changes.StorageReads[i] = slot.Value()
 		}
 	}
+	account.changes.Normalize()
 	account.applyFields(&account.changes)
 	for _, change := range account.changes.CodeChanges {
 		change.Bytecode = bytes.Clone(change.Bytecode)
 	}
-	account.changes.Normalize()
 }
 
 type fieldChanges struct {
