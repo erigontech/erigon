@@ -46,13 +46,6 @@ func (s *recordingCommitteeSub) AddAttestationSubscription(_ context.Context, p 
 
 func spaces(n int) io.Reader { return io.LimitReader(publishingPadding{}, int64(n)) }
 
-func TestValidatorObjectListMediaType(t *testing.T) {
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("[]"))
-	r.Header.Set("Content-Type", "application/octet-stream")
-	_, err := decodeValidatorObjectList[int](httptest.NewRecorder(), r, 16)
-	require.Error(t, err)
-}
-
 func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for name, endpoint := range map[string]struct {
@@ -65,6 +58,14 @@ func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 		"prepare_beacon_proposer":        {handler.PostEthV1ValidatorPrepareBeaconProposal, 8 << 20, http.StatusOK, ""},
 		"register_validator":             {beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator), 64 << 20, http.StatusBadRequest, "empty request"},
 	} {
+		t.Run(name+"/unsupported media", func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("[]"))
+			r.Header.Set("Content-Type", "application/octet-stream")
+			w := httptest.NewRecorder()
+			endpoint.serve(w, r)
+			require.Equal(t, http.StatusUnsupportedMediaType, w.Code)
+			require.JSONEq(t, `{"code":415,"message":"expected application/json"}`, w.Body.String())
+		})
 		for i, body := range []struct {
 			prefix string
 			spaces int

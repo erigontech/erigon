@@ -121,7 +121,7 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r, maxValidatorObjectListRequestSize)
 	if err != nil {
 		log.Error("failed to decode request", "err", err)
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		err.WriteTo(w)
 		return
 	}
 	if len(req) == 0 {

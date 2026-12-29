@@ -76,20 +76,8 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	if _, err := debug.SetupSimple(ctx, cliCtx, true /* root logger */); err != nil {
 		return err
 	}
-	rcfg := beacon_router_configuration.RouterConfiguration{
-		Protocol:                  cfg.BeaconProtocol,
-		Address:                   cfg.BeaconAddr,
-		ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
-		WriteTimeout:              cfg.BeaconApiWriteTimeout,
-		IdleTimeout:               cfg.BeaconApiWriteTimeout,
-		VirtualHosts:              cfg.BeaconVirtualHosts,
-		AllowedOrigins:            cfg.AllowedOrigins,
-		AllowedMethods:            cfg.AllowedMethods,
-		AllowCredentials:          cfg.AllowCredentials,
-		PreserveGraffiti:          cfg.PreserveGraffiti,
-		DisablePayloadPreparation: cfg.DisablePayloadPreparation,
-	}
-	if err := rcfg.UnwrapEndpointsList(cfg.AllowedEndpoints); err != nil {
+	config := newCaplinConfig(cliCtx, cfg)
+	if err := config.BeaconAPIRouter.UnwrapEndpointsList(cfg.AllowedEndpoints); err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cfg.LogLvl), log.StderrHandler))
@@ -116,15 +104,26 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	config := newCaplinConfig(cliCtx, cfg)
 	config.Devnet = devnet
-	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 
 func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
 	return clparams.CaplinConfig{
+		BeaconAPIRouter: beacon_router_configuration.RouterConfiguration{
+			Protocol:                  cfg.BeaconProtocol,
+			Address:                   cfg.BeaconAddr,
+			ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
+			WriteTimeout:              cfg.BeaconApiWriteTimeout,
+			IdleTimeout:               cfg.BeaconApiWriteTimeout,
+			VirtualHosts:              cfg.BeaconVirtualHosts,
+			AllowedOrigins:            cfg.AllowedOrigins,
+			AllowedMethods:            cfg.AllowedMethods,
+			AllowCredentials:          cfg.AllowCredentials,
+			PreserveGraffiti:          cfg.PreserveGraffiti,
+			DisablePayloadPreparation: cfg.DisablePayloadPreparation,
+		},
 		EnableFastConfirmation:    cfg.EnableFastConfirmation,
 		AcceptAttesterSlashings:   cfg.AcceptAttesterSlashings,
 		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),

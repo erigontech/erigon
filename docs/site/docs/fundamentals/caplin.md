@@ -103,15 +103,17 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 |------|---------|-------------|
 | `--beacon.api.addr` | `localhost` | Listening address for the Beacon API |
 | `--beacon.api.port` | `5555` | Listening port for the Beacon API |
-| `--beacon.api.vhosts` | (empty) | Additional hostnames without ports, such as a proxy or container service name. Caplin accepts localhost, IP addresses and the configured listen name by default. |
-| `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Cross-origin writes require an exact origin such as `https://dashboard.example` and an allowed method. Wildcards apply only to reads. |
+| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports, such as a proxy or container service name. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
+| `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Every cross-origin POST requires an exact origin such as `https://dashboard.example` and an allowed method, even for queries such as `validator_balances`. For credentialed requests, list exact origins only. |
 | `--beacon.api.cors.allow-methods` | `GET, POST, PUT, DELETE, OPTIONS` | CORS allowed methods |
 | `--beacon.api.cors.allow-credentials` | `false` | Allow credentials in CORS requests |
-| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp` or `tcp4` or `tcp6`) |
-| `--beacon.api.read.timeout` | `5` | HTTP server read timeout, in seconds |
+| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp`, `tcp4` or `tcp6`). Standalone Caplin always uses `tcp`. |
+| `--beacon.api.read.timeout` | `5` (embedded), `60` (standalone) | HTTP server read timeout, in seconds |
 | `--beacon.api.write.timeout` | `31536000` | HTTP server write timeout, in seconds (~1 year) |
-| `--beacon.api.idle.timeout` | `25` | HTTP server idle timeout, in seconds |
+| `--beacon.api.idle.timeout` | `25` | Idle timeout in seconds for embedded Caplin. Standalone Caplin uses the write timeout. |
 | `--beacon.api.preserve-graffiti` | `false` | Use validator-supplied graffiti exactly as given, without prefixing the EL+CL client identification segment |
+
+For JSON POST requests, set `Content-Type: application/json` (for example, `curl -H 'Content-Type: application/json' -d '[]'`). For SSZ, use `application/octet-stream` on endpoints that support it. The default form encoding from `curl -d` returns HTTP 415.
 
 The API is not served until you enable it with `--beacon.api=<namespaces>`; see [Caplin for staking](../staking/caplin) for the full namespace list.
 

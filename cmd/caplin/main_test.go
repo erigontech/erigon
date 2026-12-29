@@ -149,3 +149,14 @@ func TestCaplinNATFlag(t *testing.T) {
 	}
 	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--caplin.nat=extip:203.0.113.114"}))
 }
+
+func TestBeaconVirtualHosts(t *testing.T) {
+	verbosity := logging.LogVerbosityFlag
+	cmd := &cli.Command{Flags: append([]cli.Flag{&verbosity}, caplinflags.CliFlags...), Action: func(_ context.Context, cmd *cli.Command) error {
+		cfg, err := caplincli.SetupCaplinCli(cmd)
+		require.NoError(t, err)
+		require.Equal(t, []string{"proxy.local", "beacon"}, newCaplinConfig(cmd, cfg).BeaconAPIRouter.VirtualHosts)
+		return nil
+	}}
+	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + t.TempDir(), "--beacon.api.vhosts=proxy.local,beacon"}))
+}

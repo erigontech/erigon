@@ -250,3 +250,10 @@ func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
 		})
 	}
 }
+
+func TestDevBeaconURL(t *testing.T) {
+	require.Equal(t, "http://127.0.0.1:5555", devBeaconURL(""))
+	require.Equal(t, "http://127.0.0.1:5052", devBeaconURL(":5052"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL("[::1]:5052"))
+	require.Equal(t, "http://beacon:5052", devBeaconURL("beacon:5052"))
+}

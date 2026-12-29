@@ -1078,7 +1078,7 @@ var (
 	}
 	BeaconApiIdleTimeoutFlag = cli.Uint64Flag{
 		Name:  "beacon.api.idle.timeout",
-		Usage: "Sets the seconds for a write time out in the beacon api",
+		Usage: "Beacon API idle timeout in seconds",
 		Value: 25,
 	}
 	BeaconApiAddrFlag = cli.StringFlag{
@@ -1189,11 +1189,11 @@ var (
 	}
 	BeaconApiVirtualHostsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.vhosts",
-		Usage: "additional Beacon API hostnames without ports (localhost, IP addresses and the configured listen name are always accepted)",
+		Usage: "additional exact Beacon API hostnames without ports or wildcards (any is a literal hostname)",
 	}
 	BeaconApiAllowOriginsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.cors.allow-origins",
-		Usage: "allowed Beacon API origins (use exact origins for writes)",
+		Usage: "allowed Beacon API origins (cross-origin POST requires an exact origin)",
 		Value: []string{},
 	}
 	CaplinCustomConfigFlag = cli.StringFlag{

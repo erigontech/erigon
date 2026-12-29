@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"github.com/go-chi/cors"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/handler"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -54,8 +56,8 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	}
 
 	mux.HandleFunc("/*", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.ContentLength != 0 && !supportedBody(r) {
-			http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
+		if r.Method == http.MethodPost && !supportedBody(r) && !emptyBody(r) {
+			beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, errors.New("unsupported content type")).WriteTo(w)
 			return
 		}
 		r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, chi.NewRouteContext()))
@@ -69,12 +71,19 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	})
 
 	bind, _, _ := net.SplitHostPort(routerCfg.Address)
-	hosts := append([]string{"localhost", bind}, routerCfg.VirtualHosts...)
+	hosts := []string{"localhost", bind}
+	for _, name := range routerCfg.VirtualHosts {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.ContainsAny(name, "*/: \t") {
+			log.Warn("[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "host", name)
+			continue
+		}
+		hosts = append(hosts, name)
+	}
 	protection := http.NewCrossOriginProtection()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := (&url.URL{Host: r.Host}).Hostname()
-		if host == "" || (!containsFold(hosts, host) && net.ParseIP(host) == nil) {
-			http.Error(w, "invalid host", http.StatusForbidden)
+		if !allowedHost(r, hosts) {
+			http.Error(w, "host not allowed, check --beacon.api.vhosts", http.StatusForbidden)
 			return
 		}
 		if !allowOrigin(protection, routerCfg, r) {
@@ -83,6 +92,15 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func allowedHost(r *http.Request, hosts []string) bool {
+	if r.Host == "" {
+		// HTTP/1.0 health checks can omit Host.
+		return r.ProtoMajor == 1 && r.ProtoMinor == 0 && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+	}
+	host := (&url.URL{Host: r.Host}).Hostname()
+	return host != "" && (containsFold(hosts, host) || net.ParseIP(host) != nil)
 }
 
 func containsFold(values []string, value string) bool {
@@ -107,6 +125,16 @@ func allowOrigin(protection *http.CrossOriginProtection, cfg beacon_router_confi
 		return method == http.MethodPost
 	}
 	return containsFold(cfg.AllowedMethods, method)
+}
+
+// Only probe a body we would otherwise reject. A chunked request can be empty.
+func emptyBody(r *http.Request) bool {
+	if r.ContentLength >= 0 {
+		return r.ContentLength == 0
+	}
+	var first [1]byte
+	_, err := io.ReadFull(r.Body, first[:])
+	return err == io.EOF
 }
 
 func supportedBody(r *http.Request) bool {
