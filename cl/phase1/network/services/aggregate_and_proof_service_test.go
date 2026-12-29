@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -286,15 +287,23 @@ func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsOlder(t *t
 				}
 				message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 				fcu.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+					require.False(t, missingAggregator, "the aggregator is checked before the committee is built")
 					return []uint32{0, missing}, 1, nil
 				}
 
 				err := service.ProcessMessage(t.Context(), nil, agg)
-				require.Error(t, err)
+				require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
 				require.Equal(t, epochDelta > 0, errors.Is(err, ErrIgnore), "%v", err)
 			})
 		}
 	}
+}
+
+func TestInvalidSignerKeyIsNotIgnoredForOlderHeadState(t *testing.T) {
+	_, s := getAggregateAndProofAndState()
+	err := ignoreIfHeadStateIsOlder(s, state.Epoch(s)+1, bls.ErrInfinitePublicKey)
+	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
+	require.NotErrorIs(t, err, ErrIgnore)
 }
 
 func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {

@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -144,7 +145,7 @@ func claimTargetStateBuild(claims *lru.Cache[targetStateBuildClaim, struct{}], v
 // ignoreIfHeadStateIsOlder ignores a vote whose signer has no key in a head state older than the vote: the state of
 // the attested block can already have the signer.
 func ignoreIfHeadStateIsOlder(headState *state.CachingBeaconState, targetEpoch uint64, err error) error {
-	if err != nil && state.Epoch(headState) < targetEpoch {
+	if errors.Is(err, raw.ErrInvalidValidatorIndex) && state.Epoch(headState) < targetEpoch {
 		return fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	return err
