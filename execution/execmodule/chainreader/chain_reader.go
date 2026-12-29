@@ -41,6 +41,24 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
+type checkedBlockInserter interface {
+	InsertBlockWithCheck(context.Context, *types.Block, func() error) (execmodule.ExecutionStatus, error)
+}
+
+type badBlockPurger interface {
+	ScheduleBadBlockPurge(common.Hash, uint64)
+}
+
+type forkChoiceWithRejections interface {
+	UpdateForkChoiceWithRejections(context.Context, common.Hash, common.Hash, common.Hash, func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error)
+}
+
+var (
+	_ checkedBlockInserter     = (*execmodule.ExecModule)(nil)
+	_ badBlockPurger           = (*execmodule.ExecModule)(nil)
+	_ forkChoiceWithRejections = (*execmodule.ExecModule)(nil)
+)
+
 type ChainReaderWriterEth1 struct {
 	cfg             *chain.Config
 	executionModule execmodule.ExecutionModule
@@ -271,9 +289,7 @@ func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types
 }
 
 func (c ChainReaderWriterEth1) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) error {
-	if module, ok := c.executionModule.(interface {
-		InsertBlockWithCheck(context.Context, *types.Block, func() error) (execmodule.ExecutionStatus, error)
-	}); ok {
+	if module, ok := c.executionModule.(checkedBlockInserter); ok {
 		return checkInsertionResult(module.InsertBlockWithCheck(ctx, block, check))
 	}
 	if err := check(); err != nil {
@@ -304,7 +320,7 @@ func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Blo
 }
 
 func (c ChainReaderWriterEth1) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
-	if module, ok := c.executionModule.(interface{ ScheduleBadBlockPurge(common.Hash, uint64) }); ok {
+	if module, ok := c.executionModule.(badBlockPurger); ok {
 		module.ScheduleBadBlockPurge(hash, number)
 	}
 }
@@ -353,9 +369,7 @@ func (c ChainReaderWriterEth1) updateForkChoice(ctx context.Context, headHash, s
 		callCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	if module, ok := c.executionModule.(interface {
-		UpdateForkChoiceWithRejections(context.Context, common.Hash, common.Hash, common.Hash, func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error)
-	}); ok && report != nil {
+	if module, ok := c.executionModule.(forkChoiceWithRejections); ok && report != nil {
 		return module.UpdateForkChoiceWithRejections(callCtx, headHash, safeHash, finalizeHash, report)
 	}
 	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash)
