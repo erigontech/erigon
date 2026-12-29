@@ -258,6 +258,8 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 			config.BeaconAPIRouter.Protocol = "tcp"
 			config.BeaconAPIRouter.Address = apiAddress
 
+			retired := filepath.Join(dirs.CaplinColumnData, ".pruning-1")
+			require.NoError(t, os.MkdirAll(retired, 0o700))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			runErr := make(chan error, 1)
@@ -315,6 +317,10 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 				gotTime = body.Data.GenesisTime
 			}, 90*time.Second, 100*time.Millisecond)
 			require.False(t, serviceExited, "Caplin exited before the API answered: %v", exited)
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(retired)
+				return os.IsNotExist(err)
+			}, 5*time.Second, 10*time.Millisecond, "Caplin must resume pending bucket cleanup at startup")
 			cancel()
 			require.ErrorIs(t, <-runErr, context.Canceled)
 			require.Equal(t, storedTime, gotTime)

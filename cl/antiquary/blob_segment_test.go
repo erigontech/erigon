@@ -587,7 +587,7 @@ func TestAntiquateBlobsReportsBlobSnapshotsItCannotExtend(t *testing.T) {
 
 	b.boundArchive(t, start, func() uint64 { return currentSlot })
 	floor := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true, Slot: start}}}.BlobRetentionFloor(b.cfg, currentSlot)
-	require.NoError(t, b.storage.PruneBelow(floor))
+	require.NoError(t, b.storage.PruneBelow(t.Context(), floor))
 	require.NoError(t, b.a.RetireBlobSnapshotsBelow(floor))
 	require.False(t, b.hasHotBlob(t, missing, root))
 	require.Empty(t, b.backfillRequest(t, start, currentSlot))
