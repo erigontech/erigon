@@ -315,7 +315,7 @@ func TestShardedLookup(t *testing.T) {
 		keys[0] = uint64(shard) << 56
 		f, err := xorfilter.NewBinaryFuse[uint8](keys)
 		require.NoError(t, err)
-		require.Equal(t, firstSeed, f.Seed)
+		require.Equal(t, xorfilterFirstSeed, f.Seed)
 		for _, seed := range []uint64{f.Seed, 0, f.Seed + 1} {
 			r.shards[shard] = *f
 			r.shards[shard].Seed = seed

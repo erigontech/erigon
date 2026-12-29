@@ -62,12 +62,18 @@ const (
 func wideTag(start int32) int32  { return -start - 2 }
 func wideStart(edge int32) int32 { return -edge - 2 }
 
+type trieEdges struct {
+	many  map[byte]int32
+	child int32
+	label byte
+}
+
 // AhoCorasick is a byte-level multi-pattern automaton. Build it once from a
 // pattern dictionary, then share it read-only across any number of ACMatcher
 // instances (one per goroutine).
 type AhoCorasick struct {
 	// build-time trie, freed after Build compiles the packed nodes
-	children []map[byte]int32
+	children []trieEdges
 	depth    []int32
 	val      []any
 	hasVal   []bool
@@ -90,7 +96,7 @@ func NewAhoCorasick() *AhoCorasick {
 }
 
 func (ac *AhoCorasick) addNode(depth int32) int32 {
-	ac.children = append(ac.children, nil)
+	ac.children = append(ac.children, trieEdges{})
 	ac.depth = append(ac.depth, depth)
 	ac.val = append(ac.val, nil)
 	ac.hasVal = append(ac.hasVal, false)
@@ -107,16 +113,24 @@ func (ac *AhoCorasick) Insert(pattern []byte, v any) {
 	}
 	cur := int32(0)
 	for _, b := range pattern {
-		m := ac.children[cur]
-		if m == nil {
-			m = make(map[byte]int32, 1)
-			ac.children[cur] = m
+		edges := &ac.children[cur]
+		var nxt int32
+		if edges.many != nil {
+			nxt = edges.many[b]
+		} else if edges.label == b {
+			nxt = edges.child
 		}
-		nxt, ok := m[b]
-		if !ok {
+		if nxt == 0 {
 			nxt = ac.addNode(ac.depth[cur] + 1)
-			m = ac.children[cur] // addNode may have grown the slice backing array
-			m[b] = nxt
+			edges = &ac.children[cur] // addNode may have grown the slice backing array
+			switch {
+			case edges.many != nil:
+				edges.many[b] = nxt
+			case edges.child == 0:
+				edges.label, edges.child = b, nxt
+			default:
+				edges.many = map[byte]int32{edges.label: edges.child, b: nxt}
+			}
 		}
 		cur = nxt
 	}
@@ -142,19 +156,21 @@ func (ac *AhoCorasick) Build() {
 
 	// CSR edge arrays: prefix-sum offsets, then sorted labels + children
 	firstEdge := make([]int32, n+1)
-	totalEdges := 0
-	for _, m := range ac.children {
-		totalEdges += len(m)
-	}
+	totalEdges := n - 1
 	edgeByte := make([]byte, totalEdges)
 	edgeChild := make([]int32, totalEdges)
 	off := int32(0)
 	var bs []byte
-	for node, m := range ac.children {
+	for node, edges := range ac.children {
 		firstEdge[node] = off
-		if len(m) == 0 {
+		if edges.many == nil {
+			if edges.child != 0 {
+				edgeByte[off], edgeChild[off] = edges.label, edges.child
+				off++
+			}
 			continue
 		}
+		m := edges.many
 		bs = bs[:0]
 		for b := range m {
 			bs = append(bs, b)

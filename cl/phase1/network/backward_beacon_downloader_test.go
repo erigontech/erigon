@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
@@ -668,6 +669,53 @@ func TestSendBlockRequestDoesNotBanOnEmptyResponse(t *testing.T) {
 	}
 	assert.False(t, requestSent.Load(), "an empty response must release the in-flight flag so the request retries")
 	assert.Empty(t, received, "an empty response must not be delivered as a batch")
+}
+
+func TestSendBlockRequestWithoutBlocksInTheRange(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 105
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	unavailable := &httpreqresp.PeerResponseError{Code: httpreqresp.ResponseCodeResourceUnavailable}
+	for _, tc := range []struct {
+		name       string
+		rangeErr   error
+		byRoot     []*cltypes.SignedBeaconBlock
+		wantBlocks []*cltypes.SignedBeaconBlock
+		wantEmpty  uint32
+		wantBanned bool
+	}{
+		{name: "empty, block by root", byRoot: []*cltypes.SignedBeaconBlock{block}, wantBlocks: []*cltypes.SignedBeaconBlock{block}},
+		{name: "empty, no block by root", wantEmpty: 1},
+		{name: "unavailable, block by root", rangeErr: unavailable, byRoot: []*cltypes.SignedBeaconBlock{block}, wantBlocks: []*cltypes.SignedBeaconBlock{block}},
+		{name: "unavailable, no block by root", rangeErr: unavailable, wantEmpty: 1},
+		{name: "server error", rangeErr: &httpreqresp.PeerResponseError{Code: httpreqresp.ResponseCodeServerError}, byRoot: []*cltypes.SignedBeaconBlock{block}, wantBanned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &emptyResponseBanRecordingSentinel{banned: make(chan string, 1)}
+			rpcClient, cfg := newContextBlockingBeaconRPC(t.Context(), sentinel)
+			b := NewBackwardBeaconDownloader(t.Context(), rpcClient, nil, nil, nil, cfg)
+			b.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+				return nil, "peer", tc.rangeErr
+			}
+			b.requestBlocksByRoot = func(_ context.Context, roots [][32]byte) ([]*cltypes.SignedBeaconBlock, string, error) {
+				require.Equal(t, [][32]byte{root}, roots)
+				return tc.byRoot, "peer", nil
+			}
+			var requestSent atomic.Bool
+			requestSent.Store(true)
+			received := make(chan []*cltypes.SignedBeaconBlock, 1)
+			receivedByRoot := make(chan []*cltypes.SignedBeaconBlock, 1)
+			b.sendBlockRequest(t.Context(), 100, 10, root, received, receivedByRoot, &requestSent)
+
+			close(receivedByRoot)
+			require.Equal(t, tc.wantBlocks, <-receivedByRoot)
+			require.Empty(t, received)
+			require.Equal(t, tc.wantBlocks != nil, requestSent.Load())
+			require.Equal(t, tc.wantEmpty, b.emptyResponses.Load())
+			require.Equal(t, tc.wantBanned, len(sentinel.banned) == 1)
+		})
+	}
 }
 
 // An empty BeaconBlocksByRange response is legal, so it is not a ban, but it is
@@ -1974,6 +2022,57 @@ func TestBackwardBeaconDownloaderRejectsInvalidTrustedInitialSuccessor(t *testin
 	require.Equal(t, common.Hash(targetRoot), downloader.expectedRoot)
 }
 
+func TestBackwardBeaconDownloaderRechecksStoredFloorAfterInvalidGloasSuccessor(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 1, 1, 1
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 1, 1, 1
+	slot := cfg.BellatrixForkEpoch * cfg.SlotsPerEpoch
+	anchor := makeGloasBlock(slot, hash(0xaa), hash(0x42))
+	child := makeGloasBlock(slot+1, hash(0xbb), hash(0xaa))
+	linkBeaconBlocks(t, anchor, child)
+	root := child.Block.ParentRoot
+	encoded, err := child.EncodeSSZ(nil)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Eth-Consensus-Version", "gloas")
+		_, _ = w.Write(encoded)
+	}))
+	t.Cleanup(server.Close)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, anchor, true))
+		require.NoError(t, beacon_indicies.WriteExecutionBlockNumber(tx, root, 1))
+		return beacon_indicies.WriteExecutionBlockHash(tx, root, hash(0xaa))
+	}))
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(0)).AnyTimes()
+	engine.EXPECT().HasBlock(gomock.Any(), hash(0xaa)).Return(false, nil)
+	engine.EXPECT().HasBlock(gomock.Any(), hash(0xaa)).Return(true, nil)
+	d := NewBackwardBeaconDownloader(t.Context(), nil, nil, engine, db, cfg)
+	t.Cleanup(d.reqInterval.Stop)
+	d.SetExpectedRoot(root)
+	d.SetSlotToDownload(slot)
+	d.SetStoredBlockFloor(cfg.BlobSidecarServeRangeStartSlot(slot), common.Hash{})
+	d.SetNeverSkip(false)
+	d.SetCurrentSlotSampler(func() uint64 { return slot + 2 })
+	d.SetHTTPFallbackURL(server.URL)
+	d.SetOnInitialGloasBlock(root, func(*cltypes.SignedBeaconBlock) error {
+		return errors.New("unexpected anchor deferral")
+	})
+	d.SetBlockReader(beaconBlockBodyReaderFunc(func(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
+		return anchor, nil
+	}))
+	d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+		return []*cltypes.SignedBeaconBlock{anchor}, "peer", nil
+	}
+	d.SetGloasSuccessorValidator(func(*cltypes.SignedBeaconBlock) error {
+		return errors.New("invalid proposer signature")
+	})
+	require.NoError(t, d.RequestMore(t.Context()))
+	require.True(t, d.Finished())
+}
+
 func TestBackwardBeaconDownloaderRetriesOmittedSuccessorRange(t *testing.T) {
 	target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
 	successor := makeGloasBlock(12, hash(0xbb), hash(0xcc))
@@ -2345,7 +2444,9 @@ func TestBackwardBeaconDownloaderDoesNotSkipUnknownGloasPayload(t *testing.T) {
 			beaconCfg:    gloasFromGenesisConfig(),
 			expectedRoot: common.Hash{0xaa},
 		}
-		require.False(t, withoutEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withoutEngine.expectedRoot))
+		canSkip, finished := withoutEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withoutEngine.expectedRoot)
+		require.False(t, canSkip)
+		require.False(t, finished)
 
 		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 		withEngine := &BackwardBeaconDownloader{
@@ -2353,7 +2454,9 @@ func TestBackwardBeaconDownloaderDoesNotSkipUnknownGloasPayload(t *testing.T) {
 			beaconCfg:    gloasFromGenesisConfig(),
 			expectedRoot: common.Hash{0xaa},
 		}
-		require.False(t, withEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withEngine.expectedRoot))
+		canSkip, finished = withEngine.canSkipRoot(t.Context(), tx, 0, 0, 10, withEngine.expectedRoot)
+		require.False(t, canSkip)
+		require.False(t, finished)
 		return nil
 	}))
 }
@@ -2387,6 +2490,18 @@ func TestBackwardBeaconDownloaderSkipsGloasPayloadProvenEmptyBySuccessor(t *test
 	require.Equal(t, stored.Block.ParentRoot, downloader.expectedRoot)
 	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
 	require.Zero(t, downloader.Processed())
+
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(0))
+	downloader.engine = engine
+	downloader.SetExpectedRoot(storedRoot)
+	downloader.SetSlotToDownload(stored.Block.Slot)
+	downloader.SetStoredBlockFloor(stored.Block.Slot, common.Hash{})
+	downloader.prevBatchTopBlock = successor
+	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
+	require.False(t, downloader.Finished())
 }
 
 func TestBackwardBeaconDownloaderSkipRetainsDirectGloasSuccessor(t *testing.T) {
@@ -3682,6 +3797,11 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
+
+			downloader.SetStoredBlockFloor(segmentEnd-1, common.Hash{})
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.Equal(t, frozenRoot, downloader.expectedRoot)
+			require.False(t, downloader.Finished())
 		})
 	}
 }
@@ -3703,6 +3823,23 @@ func TestBackwardBeaconDownloaderProgressIsBelowTheChildWhenANewBlockArrives(t *
 
 	require.NoError(t, b.processResponses(t.Context(), blocks))
 	require.Equal(t, map[uint64]uint64{10: 11, 8: 10, 7: 8}, childSlots)
+}
+
+func TestBackwardBeaconDownloaderAdvancesPastTheGenesisChild(t *testing.T) {
+	child := makeDenebBlock(2)
+	child.Block.ParentRoot = hash(0x99)
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	b := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &clparams.MainnetBeaconConfig)
+	b.SetSlotToDownload(2)
+	b.SetExpectedRoot(root)
+	b.SetStoredBlockFloor(1, child.Block.ParentRoot)
+	b.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		return false, nil
+	})
+	require.NoError(t, b.processResponses(t.Context(), []*cltypes.SignedBeaconBlock{child}))
+	require.True(t, b.Finished())
+	require.Equal(t, uint64(1), b.Progress())
 }
 
 func TestBackwardBeaconDownloaderSkipClearsOldCanonicalRootsBelowEachChild(t *testing.T) {

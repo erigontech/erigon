@@ -140,17 +140,17 @@ func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 		return fmt.Errorf("header not found")
 	}
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, tx, header.Number.Uint64())
 	if err != nil {
 		return err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return err
 	}
 
-	result, release, err := transactions.DoCall(ctx, engine, args, tx, blockNrOrHash, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, engine, args, tx, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api.viewReader(), api.evmCallTimeout)
 	if err != nil {
 		return err
 	}
@@ -219,12 +219,12 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 
 	blockNum := header.Number
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNum.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, dbtx, blockNum.Uint64())
 	if err != nil {
 		return 0, err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return 0, err
 	}
@@ -262,7 +262,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		feeCap = uint256.Int(*args.MaxFeePerGas)
 	}
 
-	caller, err := transactions.NewReusableCaller(engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, *blockNrOrHash, dbtx, api._blockReader, chainConfig, api.evmCallTimeout)
+	caller, err := transactions.NewReusableCaller(ctx, engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, dbtx, api.viewReader(), chainConfig, api.evmCallTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -736,7 +736,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
@@ -767,7 +767,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if firstTxNumInBlock < commitmentStartingTxNum {
-		return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
+		return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
 	}
 
 	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
@@ -783,7 +783,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if err != nil {
 		return nil, fmt.Errorf("error loading chain config: %w", err)
 	}
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 	fullEngine, ok := engine.(rules.Engine)
 	if !ok {
 		return nil, errors.New("engine is not rules.Engine")
@@ -1043,12 +1043,12 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		stateReader = rpchelper.CreateLatestCachedStateReader(cacheView, tx)
 	} else {
 
-		err = api.BaseAPI.checkPruneTransactionHistory(ctx, tx, blockNumber+1)
+		err = api.BaseAPI.checkPruneState(ctx, tx, blockNumber)
 		if err != nil {
 			return nil, err
 		}
 
-		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, 0, api._txNumReader)
+		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, -1, api._txNumReader)
 		if err != nil {
 			return nil, err
 		}
@@ -1063,15 +1063,17 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	}
 
 	// Retrieve the precompiles since they don't need to be added to the access list
-	blockCtx := transactions.NewEVMBlockContext(engine, header, bNrOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api.viewReader(), chainConfig)
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	rules := blockCtx.Rules(chainConfig)
 	precompiles := vm.ActivePrecompiles(rules)
 	excl := make(map[common.Address]struct{})
-	// Exclude 'from' and precompiles — they are pre-warmed by EIP-2929.
-	// 'to' is intentionally not excluded: its storage slots must appear in the
-	// access list so they are warmed (EIP-2929 warms the address, not its slots).
+	// EIP-2929 pre-warms 'from', 'to' and the precompiles. The tracer leaves an excluded address
+	// out of the list but still records its storage slots, so it appears only with slots.
 	excl[*args.From] = struct{}{}
+	if args.To != nil {
+		excl[*args.To] = struct{}{}
+	}
 	for _, pc := range precompiles {
 		excl[pc.Value()] = struct{}{}
 	}
@@ -1085,12 +1087,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		if err := excludeAuthorities(msg, rules, excl); err != nil {
 			return nil, err
 		}
-	}
-
-	// Create an initial tracer
-	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
-	if args.AccessList != nil {
-		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
 	// State, code and balance overrides are read through the base view; only a
@@ -1111,6 +1107,22 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
 	ts := state.NewPooled(reader)
 	defer state.ReleasePooled(ts)
+
+	// EIP-2929 also pre-warms the created contract, whose address the EVM derives from the
+	// sender's nonce in the state, not from the request.
+	if args.To == nil {
+		nonce, err := ts.GetNonce(accounts.InternAddress(*args.From))
+		if err != nil {
+			return nil, err
+		}
+		excl[types.CreateAddress(*args.From, nonce)] = struct{}{}
+	}
+
+	// Create an initial tracer
+	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
+	if args.AccessList != nil {
+		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
+	}
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
@@ -1159,9 +1171,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			errString = res.Err.Error()
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
-		if args.To != nil {
-			optimizeWarmAddrAndAdjustGas(result, *args.To)
-		}
 		if optimizeGas != nil && *optimizeGas {
 			optimizeWarmAddrInAccessList(result, header.Coinbase)
 			for addr := range tracer.CreatedContracts() {
@@ -1220,23 +1229,4 @@ func optimizeWarmAddrInAccessList(accessList *accessListResult, addr common.Addr
 
 func removeIndex(s types.AccessList, index int) types.AccessList {
 	return append(s[:index], s[index+1:]...)
-}
-
-// optimizeWarmAddrAndAdjustGas removes a zero-slot entry for addr from the access list
-// and subtracts TxAccessListAddressGas from GasUsed. Use for the recipient address:
-// EIP-2929 pre-warms it for free, so an address-only entry is pure intrinsic-gas overhead
-// with no EVM benefit. Entries with storage keys are left untouched.
-func optimizeWarmAddrAndAdjustGas(accessList *accessListResult, addr common.Address) {
-	for i, entry := range *accessList.Accesslist {
-		if entry.Address != addr {
-			continue
-		}
-		if len(entry.StorageKeys) == 0 {
-			if uint64(accessList.GasUsed) >= params.TxAccessListAddressGas {
-				accessList.GasUsed -= hexutil.Uint64(params.TxAccessListAddressGas)
-			}
-			*accessList.Accesslist = removeIndex(*accessList.Accesslist, i)
-		}
-		return
-	}
 }

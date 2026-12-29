@@ -94,11 +94,6 @@ func (c *IISeekInFilesCache) LogStats(fileBaseName string) {
 }
 
 func newIIVisible(name string, files visibleFiles) *iiVisible {
-	for i := range files {
-		if idx := files[i].src.index; idx != nil {
-			files[i].reader = idx.Reader()
-		}
-	}
 	if iiGetFromFileCacheLimit == 0 {
 		iiGetFromFileCacheEnabled = false
 	}

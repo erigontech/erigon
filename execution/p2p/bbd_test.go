@@ -713,10 +713,12 @@ func TestBackwardBlockDownloader_DeliversWholeWindowWhenPeersRunShort(t *testing
 // A batch fetched page by page loses every page when one page fails, so the
 // last peer standing must get its per-page retries back.
 func TestBackwardBlockDownloader_LastPeerKeepsPerPageRetry(t *testing.T) {
-	headers := newTestHeaderChain(11, nil)
-	fetcher := newFlakyBodyPeerFetcher(headers, 1)
-	fetcher.pageSize = 5
-	requireBbdDeliversChain(t, fetcher, headers, 1)
+	synctest.Test(t, func(t *testing.T) {
+		headers := newTestHeaderChain(11, nil)
+		fetcher := newFlakyBodyPeerFetcher(headers, 1)
+		fetcher.pageSize = 5
+		requireBbdDeliversChain(t, fetcher, headers, 1)
+	})
 }
 
 type bodyTimeoutFetcher struct {
@@ -741,24 +743,26 @@ func (s *bodyTimeoutFetcher) FetchBodies(ctx context.Context, headers []*types.H
 // A single body timeout keeps a peer out of the windows that follow, so when
 // the remaining peers fail, the last-resort round must try every connected peer.
 func TestBackwardBlockDownloader_LastResortRoundTriesPeersMarkedByOldTimeout(t *testing.T) {
-	headers := newTestHeaderChain(31, nil)
-	timedOutOnce := make(map[PeerId]*atomic.Bool, 4)
-	for i := uint64(1); i <= 4; i++ {
-		timedOutOnce[*PeerIdFromUint64(i)] = &atomic.Bool{}
-	}
-	fetcher := &bodyTimeoutFetcher{
-		chainServingBbdFetcher: chainServingBbdFetcher{headers: headers},
-		timesOut: func(peerId PeerId, fromNum uint64) bool {
-			if peerId == *PeerIdFromUint64(5) {
-				return fromNum >= 21
-			}
-			return fromNum >= 11 && fromNum <= 20 && timedOutOnce[peerId].CompareAndSwap(false, true)
-		},
-	}
-	requireBbdDeliversChain(t, fetcher, headers, 5)
-	for peerId, timedOut := range timedOutOnce {
-		require.True(t, timedOut.Load(), peerId.String())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		headers := newTestHeaderChain(31, nil)
+		timedOutOnce := make(map[PeerId]*atomic.Bool, 4)
+		for i := uint64(1); i <= 4; i++ {
+			timedOutOnce[*PeerIdFromUint64(i)] = &atomic.Bool{}
+		}
+		fetcher := &bodyTimeoutFetcher{
+			chainServingBbdFetcher: chainServingBbdFetcher{headers: headers},
+			timesOut: func(peerId PeerId, fromNum uint64) bool {
+				if peerId == *PeerIdFromUint64(5) {
+					return fromNum >= 21
+				}
+				return fromNum >= 11 && fromNum <= 20 && timedOutOnce[peerId].CompareAndSwap(false, true)
+			},
+		}
+		requireBbdDeliversChain(t, fetcher, headers, 5)
+		for peerId, timedOut := range timedOutOnce {
+			require.True(t, timedOut.Load(), peerId.String())
+		}
+	})
 }
 
 type timeoutRecordingBbdFetcher struct {
