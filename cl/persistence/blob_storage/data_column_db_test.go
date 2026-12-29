@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -224,10 +225,15 @@ func TestColumnWritePanicReleasesLocks(t *testing.T) {
 	for name, write := range writes {
 		t.Run(name, func(t *testing.T) {
 			storage := NewDataColumnStore(panicCreateFs{afero.NewMemMapFs()}, globalBeaconConfig, beaconevents.NewEventEmitter())
-			require.Panics(t, func() { write(storage) })
 			impl := storage.(*dataColumnStorageImpl)
-			require.True(t, impl.forRoot(root).TryLock())
+			lock := impl.roots.retain(root)
+			require.Panics(t, func() { write(storage) })
+			require.True(t, lock.TryLock())
+			lock.Unlock()
+			lock.release()
+			require.Empty(t, impl.roots.active)
 			require.True(t, impl.pruneMutex.TryLock())
+			impl.pruneMutex.Unlock()
 		})
 	}
 }
@@ -415,6 +421,47 @@ func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
 			require.ErrorIs(t, err, ErrColumnUnreadable)
 			require.ErrorIs(t, err, os.ErrNotExist)
 			requireAllReadable(t, storage, slot, root, tc.columns...)
+		})
+	}
+}
+
+type openErrnoFs struct {
+	afero.Fs
+	errno  error
+	suffix string
+}
+
+func (f *openErrnoFs) Open(name string) (afero.File, error) {
+	if f.errno != nil && strings.HasSuffix(name, f.suffix) {
+		return nil, &os.PathError{Op: "open", Path: name, Err: f.errno}
+	}
+	return f.Fs.Open(name)
+}
+
+func TestReadColumnSidecarDoesNotCallAColumnUnreadableWhenItCannotBeOpened(t *testing.T) {
+	const slot = 100
+	root := common.HexToHash("0x1234567890abcdef")
+	for name, tc := range map[string]struct {
+		columns []int64
+		suffix  string
+	}{"loose": {[]int64{1}, "_1"}, "packed": {[]int64{0, 1}, ".pack"}} {
+		t.Run(name, func(t *testing.T) {
+			columns := tc.columns
+			fs := &openErrnoFs{Fs: afero.NewMemMapFs(), suffix: tc.suffix}
+			storage := newBatchHarness(t, fs).storage
+			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, columns...)))
+
+			for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.EACCES, syscall.ENOMEM, syscall.ESTALE, syscall.EIO} {
+				fs.errno = errno
+
+				_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)
+
+				require.ErrorIs(t, err, errno)
+				require.NotErrorIs(t, err, ErrColumnUnreadable)
+				require.NotErrorIs(t, err, os.ErrNotExist)
+			}
+			fs.errno = nil
+			requireAllReadable(t, storage, slot, root, columns...)
 		})
 	}
 }
@@ -888,4 +935,21 @@ func TestWriteColumnSidecarsWithoutEventNotifiesStoredButSendsNoEvent(t *testing
 	exists, err := storage.ColumnSidecarExists(t.Context(), 1000, root, 1)
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+func TestColumnRootLockLifetime(t *testing.T) {
+	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
+	root := common.Hash{1}
+	first := s.roots.retain(root)
+	first.Lock()
+	waiter := s.roots.retain(root)
+	require.Same(t, first.lockEntry, waiter.lockEntry)
+	first.Unlock()
+	first.release()
+	// An arriving writer must still use the waiter's lock.
+	writer := s.roots.retain(root)
+	require.Same(t, waiter.lockEntry, writer.lockEntry)
+	writer.release()
+	waiter.release()
+	require.Empty(t, s.roots.active)
 }

@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -50,24 +51,26 @@ func callEL(ctx context.Context, cc *ExecutionClientEngine) error {
 }
 
 func TestRemoteExecutionClientOffline(t *testing.T) {
-	cc := newTestRemoteClient(t, 0) // a dial to port 0 always fails
-	require.False(t, cc.IsOffline())
+	synctest.Test(t, func(t *testing.T) {
+		cc := newTestRemoteClient(t, 0) // a dial to port 0 always fails
+		require.False(t, cc.IsOffline())
 
-	require.Error(t, callEL(t.Context(), cc))
-	require.False(t, cc.IsOffline(), "one refused connection")
+		require.Error(t, callEL(t.Context(), cc))
+		require.False(t, cc.IsOffline(), "one refused connection")
 
-	time.Sleep(time.Second)
-	require.False(t, cc.IsOffline(), "time without a new failure")
+		time.Sleep(time.Second)
+		require.False(t, cc.IsOffline(), "time without a new failure")
 
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() {
-			_ = callEL(t.Context(), cc)
-			_ = cc.IsOffline()
-		})
-	}
-	wg.Wait()
-	require.True(t, cc.IsOffline(), "refused connections over a slot")
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				_ = callEL(t.Context(), cc)
+				_ = cc.IsOffline()
+			})
+		}
+		wg.Wait()
+		require.True(t, cc.IsOffline(), "refused connections over a slot")
+	})
 }
 
 func TestRemoteExecutionClientResponseClearsOffline(t *testing.T) {

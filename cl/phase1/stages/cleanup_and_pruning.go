@@ -89,14 +89,12 @@ func (cfg *Cfg) StartSidecarMaintenance(ctx context.Context, logger log.Logger) 
 	cfg.sidecarWake = make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for {
+		for ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
 				return
 			case <-cfg.sidecarWake:
-				if ctx.Err() == nil {
-					cfg.pruneSidecars(ctx, logger, cfg.ethClock.GetCurrentSlot())
-				}
+				cfg.pruneSidecars(ctx, logger, cfg.ethClock.GetCurrentSlot())
 			}
 		}
 	})
@@ -127,7 +125,10 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	}
 	warn("failed to prune blob sidecars", pruneBlobSidecars(ctx, logger, cfg, blobFloor))
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if ctx.Err() == nil && cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+	if ctx.Err() != nil {
+		return
+	}
+	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		warn("failed to retire blob snapshots", cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor))
 	}
 	if ctx.Err() == nil {

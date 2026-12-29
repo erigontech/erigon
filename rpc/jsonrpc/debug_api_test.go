@@ -1813,6 +1813,60 @@ func TestAccountAt(t *testing.T) {
 	})
 }
 
+func TestAccountInfoAt(t *testing.T) {
+	m, key, sender := fundedBankGenesis(t, chain.TestChainBerlinConfig)
+	miner := common.Address{0xaa}
+	contract := types.CreateAddress(sender, 1)
+	initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
+	blocks, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		if i != 0 {
+			return
+		}
+		block.SetCoinbase(miner)
+		for _, txn := range []types.Transaction{
+			types.NewTransaction(0, miner, uint256.NewInt(1), 21_000, nil, nil),
+			types.NewContractCreation(1, uint256.NewInt(7), 100_000, nil, initCode),
+		} {
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), key)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(block, index any, address common.Address) json.RawMessage {
+		t.Helper()
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_accountInfoAt", block, index, address))
+		return raw
+	}
+
+	hash := blocks.Blocks[0].Hash()
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(call(hash, 0, contract)))
+	require.JSONEq(t, `{"balance":"0x7","nonce":"0x1","code":"0x00"}`, string(call("0x1", "0x1", contract)))
+	var senderInfo AccountInfo
+	require.NoError(t, json.Unmarshal(call(hash, 0, sender), &senderInfo))
+	require.EqualValues(t, 1, senderInfo.Nonce)
+	require.JSONEq(t, `{"balance":"0x1","nonce":"0x0","code":"0x"}`, string(call(hash, 1, miner)), "the block reward comes after the last user transaction")
+
+	for _, tc := range []struct {
+		block any
+		index any
+	}{
+		{hash, 2}, {hash, "0xffffffffffffffff"}, {hash, -1}, {"latest", 0},
+	} {
+		var rpcErr rpc.Error
+		err := client.Call(new(AccountInfo), "debug_accountInfoAt", tc.block, tc.index, sender)
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, -32602, rpcErr.ErrorCode())
+	}
+}
+
 func TestAccountAtKeepsCodeAfterLaterWrites(t *testing.T) {
 	m, _, contractAddr, _ := chainWithDeployedContract(t)
 	api := NewPrivateDebugAPI(newBaseApiReadingCodeFromTx(m), m.DB, nil, &rpccfg.DebugApiConfig{})

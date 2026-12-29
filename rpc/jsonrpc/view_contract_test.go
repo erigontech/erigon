@@ -140,9 +140,9 @@ func TestPendingTagOnStateEndpoints(t *testing.T) {
 			require.NoError(t, err)
 
 			gql := NewGraphQLAPI(base, m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: 5000000})
-			_, _, _, err = gql.GetAccountInfo(ctx, addr, rpc.PendingBlockNumber)
+			_, _, _, err = gql.GetAccountInfo(ctx, addr, pending)
 			require.NoError(t, err)
-			_, err = gql.GetAccountStorage(ctx, addr, "0x0", rpc.PendingBlockNumber)
+			_, err = gql.GetAccountStorage(ctx, addr, "0x0", pending)
 			require.NoError(t, err)
 		})
 	}

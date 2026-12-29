@@ -66,7 +66,7 @@ type bucketStore struct {
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
 	pruneFloor  atomic.Uint64
-	bucketLocks []sync.RWMutex
+	bucketLocks keyedLocks[uint64]
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows    func(roots []common.Hash) error
 	wakeCleanup chan<- struct{}
@@ -79,11 +79,71 @@ type bucketStore struct {
 
 func (b *bucketStore) init(fs afero.Fs) {
 	b.fs = fs
-	b.bucketLocks = make([]sync.RWMutex, rwLocksCount)
 }
 
-func (b *bucketStore) forBucket(bucket uint64) *sync.RWMutex {
-	return &b.bucketLocks[bucket%rwLocksCount]
+// Waiters keep their key alive. Never hold the registry mutex while waiting
+// for a root or a bucket, since either can be busy with filesystem I/O.
+type keyedLocks[K comparable] struct {
+	mu     sync.Mutex
+	active map[K]*lockEntry
+}
+
+type lockEntry struct {
+	sync.RWMutex
+	refs int
+}
+
+type keyLock[K comparable] struct {
+	*lockEntry
+	owner *keyedLocks[K]
+	key   K
+}
+
+func (m *keyedLocks[K]) retain(key K) keyLock[K] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		m.active = make(map[K]*lockEntry)
+	}
+	l := m.active[key]
+	if l == nil {
+		l = new(lockEntry)
+		m.active[key] = l
+	}
+	l.refs++
+	return keyLock[K]{l, m, key}
+}
+
+func (l keyLock[K]) release() {
+	m := l.owner
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l.refs--
+	if l.refs == 0 {
+		delete(m.active, l.key)
+	}
+}
+
+func (m *keyedLocks[K]) lock(key K) keyLock[K] {
+	l := m.retain(key)
+	l.Lock()
+	return l
+}
+
+func (l keyLock[K]) unlock() {
+	l.Unlock()
+	l.release()
+}
+
+func (m *keyedLocks[K]) rlock(key K) keyLock[K] {
+	l := m.retain(key)
+	l.RLock()
+	return l
+}
+
+func (l keyLock[K]) runlock() {
+	l.RUnlock()
+	l.release()
 }
 
 func (b *bucketStore) path(slot uint64, root common.Hash, idx uint64) (dir, file string) {
@@ -113,9 +173,7 @@ func (b *bucketStore) finishWrite() {
 // (slot, root, idx) would share it and interleave into one file. Callers must
 // hold the stripe lock that serializes writes of that file.
 func (b *bucketStore) writeAdmitted(slot uint64, root common.Hash, idx uint64, v ssz.Marshaler) (bool, error) {
-	l := b.forBucket(slot / subdivisionSlot)
-	l.RLock()
-	defer l.RUnlock()
+	defer b.bucketLocks.rlock(slot / subdivisionSlot).runlock()
 	dir, file := b.path(slot, root, idx)
 	created := false
 	if _, err := b.fs.Stat(file); err != nil {
@@ -355,9 +413,7 @@ func (b *bucketStore) removeBucket(ctx context.Context, bucket uint64, name stri
 			return err
 		}
 	}
-	l := b.forBucket(bucket)
-	l.Lock()
-	defer l.Unlock()
+	defer b.bucketLocks.lock(bucket).unlock()
 	if b.wakeCleanup != nil {
 		return b.retireBucket(name)
 	}

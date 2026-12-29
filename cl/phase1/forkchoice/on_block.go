@@ -619,6 +619,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if updateValidatorsCustody {
 		f.peerDas.UpdateValidatorsCustody(custodyRequirement)
 	}
+	if isGloas && f.peerDas != nil && !f.syncedDataManager.Syncing() {
+		f.peerDas.SyncColumnDataBeforeEnvelope(block, blockRoot)
+	}
 
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool
@@ -1016,14 +1019,17 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	if f.retryPendingEnvelopeError(err, pending) {
 		return
 	}
-	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
-	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
 			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
+		return
+	}
+	f.dropInvalidGossipEnvelope(blockRoot, pending, err)
+	f.forgetPendingEnvelopeArrival(pending)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
 		f.pendingEnvelopes.Remove(blockRoot)
 	}
 }

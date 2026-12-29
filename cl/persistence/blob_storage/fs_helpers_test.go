@@ -213,6 +213,14 @@ func (f *failingFs) Create(name string) (afero.File, error) {
 	return f.wrap(name, fh), nil
 }
 
+func (f *failingFs) Open(name string) (afero.File, error) {
+	fh, err := f.Fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(name, fh), nil
+}
+
 func (f *failingFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
 	fh, err := f.Fs.OpenFile(name, flag, perm)
 	if err != nil {

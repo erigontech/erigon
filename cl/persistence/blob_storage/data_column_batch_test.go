@@ -627,9 +627,8 @@ func TestWriteColumnSidecarsBatchWaitsForTheBucketLock(t *testing.T) {
 	h := newBatchHarness(t, fs)
 	root := common.HexToHash("0x1234567890abcdef")
 	fs.createPath = testPackFile(batchTestSlot, root) + tmpSuffix
-	bucket := h.storage.(*dataColumnStorageImpl).forBucket(batchTestSlot / subdivisionSlot)
-	bucket.Lock()
-	unlock := sync.OnceFunc(bucket.Unlock)
+	bucket := h.storage.(*dataColumnStorageImpl).bucketLocks.lock(batchTestSlot / subdivisionSlot)
+	unlock := sync.OnceFunc(bucket.unlock)
 	t.Cleanup(unlock)
 
 	writeDone := make(chan error, 1)

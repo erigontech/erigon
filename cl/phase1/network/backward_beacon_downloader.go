@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
@@ -55,6 +56,7 @@ type OnNewBlock func(blk *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExe
 // BlockChecker is an interface for checking if a block exists
 type BlockChecker interface {
 	HasBlock(blockNumber uint64) bool
+	HasBlockHash(blockNumber uint64, hash common.Hash) bool
 }
 
 type BeaconBlockBodyReader interface {
@@ -64,6 +66,8 @@ type BeaconBlockBodyReader interface {
 type BackwardBeaconDownloader struct {
 	ctx                    context.Context
 	slotToDownload         atomic.Uint64
+	storedBlockFloor       *uint64
+	genesisBlockRoot       common.Hash
 	expectedRoot           common.Hash
 	rpc                    *rpc.BeaconRpcP2P
 	requestBlocksByRange   func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error)
@@ -146,10 +150,11 @@ func NewBackwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, sn 
 		b.requestBlocksByRoot = rpc.SendBeaconBlocksByRootReq
 		b.requestEnvelopes = func(ctx context.Context, roots [][32]byte, blocks ...*cltypes.SignedBeaconBlock) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
 			blockByRoot := blockLookup(blocks)
-			return RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			envelopes, _, err := RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 				block, _ := blockByRoot(envelope.Message.BeaconBlockRoot)
 				return b.validateGloasEnvelope(block, envelope)
 			}, rpc.BanPeerForInvalidData, blocks...)
+			return envelopes, err
 		}
 	}
 	return b
@@ -297,6 +302,15 @@ func (b *BackwardBeaconDownloader) SetSlotToDownload(slot uint64) {
 	b.slotToDownload.Store(slot)
 }
 
+func (b *BackwardBeaconDownloader) SetStoredBlockFloor(slot uint64, genesisRoot common.Hash) {
+	b.storedBlockFloor = &slot
+	b.genesisBlockRoot = genesisRoot
+}
+
+func (b *BackwardBeaconDownloader) IsGenesisChild(parentRoot common.Hash) bool {
+	return b.genesisBlockRoot != (common.Hash{}) && parentRoot == b.genesisBlockRoot
+}
+
 // SetCurrentSlotSampler limits successor searches to slots that can already exist.
 func (b *BackwardBeaconDownloader) SetCurrentSlotSampler(currentSlot func() uint64) {
 	b.currentSlot = currentSlot
@@ -418,6 +432,11 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 		}
 	}()
 
+	if b.storedBlockFloor != nil {
+		if err := b.trySkipToExistingBlock(ctx); err != nil || b.finished.Load() {
+			return err
+		}
+	}
 	responses, err := b.fetchBlockRange(ctx)
 	if err != nil {
 		return err
@@ -425,7 +444,7 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 
 	if err := b.processResponses(ctx, responses); err != nil {
 		canSkip := errors.Is(err, errCanonicalGloasSuccessorUnavailable) || errors.Is(err, errInvalidCanonicalGloasSuccessor)
-		if !canSkip || !b.neverSkip {
+		if !canSkip || (b.storedBlockFloor == nil && !b.neverSkip) {
 			return err
 		}
 		expectedRoot, slotToDownload := b.expectedRoot, b.slotToDownload.Load()
@@ -438,7 +457,7 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 		return nil
 	}
 
-	if !b.neverSkip {
+	if b.storedBlockFloor != nil || !b.neverSkip {
 		return nil
 	}
 
@@ -593,7 +612,7 @@ func (b *BackwardBeaconDownloader) banPeerOnError(peerId string, err error, star
 	if !errors.Is(err, context.Canceled) {
 		log.Debug("[Caplin] backward beacon block request failed", "err", err, "peer", peerId, "start", start, "count", count)
 	}
-	if peerId != "" && b.rpc != nil {
+	if peerId != "" && b.rpc != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.rpc.BanPeer(peerId)
 	}
 }
@@ -611,7 +630,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 		return
 	}
 	blocks, peerId, err := b.requestBlocksByRange(ctx, start, count)
-	if err != nil {
+	if err != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.banPeerOnError(peerId, err, start, count)
 		requestSent.Store(false)
 		return
@@ -619,7 +638,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 	deliver := received
 	if len(blocks) == 0 {
 		// An empty response is protocol-legal: the peer may have pruned the range.
-		log.Debug("[Caplin] empty backward beacon block response", "peer", peerId, "start", start, "count", count)
+		log.Debug("[Caplin] empty backward beacon block response", "err", err, "peer", peerId, "start", start, "count", count)
 		blocks = b.blockByRoot(ctx, root, start, count)
 		deliver = receivedByRoot
 	}
@@ -646,13 +665,7 @@ func (b *BackwardBeaconDownloader) blockByRoot(ctx context.Context, root common.
 		b.banPeerOnError(peerId, err, start, count)
 		return nil
 	}
-	if blk := blockWithRoot(blocks, root); blk != nil {
-		return []*cltypes.SignedBeaconBlock{blk}
-	}
-	if len(blocks) > 0 && peerId != "" && b.rpc != nil {
-		b.rpc.BanPeer(peerId)
-	}
-	return nil
+	return blocks
 }
 
 // processResponses processes downloaded blocks in reverse order.
@@ -727,14 +740,7 @@ func (b *BackwardBeaconDownloader) processResponses(ctx context.Context, respons
 			return nil
 		}
 		b.processed.Add(1)
-		b.setExpectedRoot(block.Block.ParentRoot)
-		b.prevBatchTopBlock = block
-		if block.Block.Slot == 0 {
-			b.finished.Store(true)
-			return nil
-		}
-		b.slotToDownload.Store(block.Block.Slot - 1)
-		b.finished.Store(finished)
+		b.advance(block, finished)
 	}
 
 	if !matched {
@@ -786,14 +792,7 @@ func (b *BackwardBeaconDownloader) processResponses(ctx context.Context, respons
 					return nil
 				}
 				b.processed.Add(1)
-				b.setExpectedRoot(block.Block.ParentRoot)
-				b.prevBatchTopBlock = block
-				if block.Block.Slot == 0 {
-					b.finished.Store(true)
-					return nil
-				}
-				b.slotToDownload.Store(block.Block.Slot - 1)
-				b.finished.Store(finished)
+				b.advance(block, finished)
 			}
 		}
 	}
@@ -838,14 +837,17 @@ func (b *BackwardBeaconDownloader) resolveGloasLookahead(ctx context.Context, bl
 		log.Warn("[BackwardBeaconDownloader] no valid GLOAS anchor successor from the checkpoint sync URL, persisting the anchor without payload classification",
 			"root", b.expectedRoot, "slot", block.Block.Slot)
 	}
+	b.advance(block, false)
+	return !b.Finished(), nil
+}
+
+func (b *BackwardBeaconDownloader) advance(block *cltypes.SignedBeaconBlock, finished bool) {
 	b.prevBatchTopBlock = block
 	b.setExpectedRoot(block.Block.ParentRoot)
-	if block.Block.Slot == 0 {
-		b.finished.Store(true)
-		return false, nil
+	if block.Block.Slot > 0 {
+		b.slotToDownload.Store(block.Block.Slot - 1)
 	}
-	b.slotToDownload.Store(block.Block.Slot - 1)
-	return true, nil
+	b.finished.Store(finished || block.Block.Slot == 0 || b.IsGenesisChild(block.Block.ParentRoot))
 }
 
 func blockWithRoot(blocks []*cltypes.SignedBeaconBlock, expectedRoot common.Hash) *cltypes.SignedBeaconBlock {
@@ -1189,6 +1191,7 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 	slotToDownload := b.slotToDownload.Load()
 	prevBatchTopBlock := b.prevBatchTopBlock
 	didSkip := false
+	finished := false
 	for {
 		// Periodically refresh frozen block counts
 		select {
@@ -1212,7 +1215,7 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
 			return err
 		}
-		if *slot == 0 {
+		if *slot == 0 && b.storedBlockFloor == nil {
 			break
 		}
 
@@ -1234,8 +1237,8 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 				break
 			}
 		}
-		canSkip := b.canSkipRoot(ctx, tx, elFrozenBlocks, clFrozenBlocks, *slot, expectedRoot)
-		if !canSkip && isGloas && *slot > clFrozenBlocks && prevBatchTopBlock != nil &&
+		canSkip, atFloor := b.canSkipRoot(ctx, tx, elFrozenBlocks, clFrozenBlocks, *slot, expectedRoot)
+		if !canSkip && isGloas && (*slot > clFrozenBlocks || b.storedBlockFloor != nil) && prevBatchTopBlock != nil &&
 			prevBatchTopBlock.Block != nil && prevBatchTopBlock.Block.Body != nil && prevBatchTopBlock.Block.ParentRoot == expectedRoot {
 			bid := skippedBlock.Block.Body.GetSignedExecutionPayloadBid()
 			successorBid := prevBatchTopBlock.Block.Body.GetSignedExecutionPayloadBid()
@@ -1250,16 +1253,22 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err != nil {
 			return err
 		}
+		finished = atFloor
+		if b.IsGenesisChild(parentRoot) {
+			if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, 0, *slot); err != nil {
+				return err
+			}
+			finished = true
+		}
 		if err := beacon_indicies.MarkRootCanonical(tx, *slot, expectedRoot); err != nil {
 			return err
 		}
-		slotToDownload = *slot - 1
+		slotToDownload = *slot - min(*slot, 1)
 		expectedRoot = parentRoot
 		didSkip = true
-		if skippedBlock != nil {
-			prevBatchTopBlock = skippedBlock
-		} else {
-			prevBatchTopBlock = nil
+		prevBatchTopBlock = skippedBlock
+		if finished {
+			break
 		}
 	}
 
@@ -1272,13 +1281,33 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		b.prevBatchTopBlock = prevBatchTopBlock
 		b.gloasSuccessorRoot = common.Hash{}
 		b.gloasSuccessorNext = 0
+		if finished {
+			b.finished.Store(true)
+		}
 	}
 	return nil
 }
 
-func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, elFrozenBlocks, clFrozenBlocks, slot uint64, blockRoot common.Hash) bool {
-	if slot <= clFrozenBlocks {
-		return false
+func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, elFrozenBlocks, clFrozenBlocks, slot uint64, blockRoot common.Hash) (canSkip, finished bool) {
+	atFloor := b.storedBlockFloor != nil && slot <= *b.storedBlockFloor
+	frozen := clFrozenBlocks > 0 && slot <= clFrozenBlocks
+	if frozen && b.storedBlockFloor != nil {
+		view := b.sn.View()
+		_, frozen = view.BeaconBlocksSegment(slot)
+		view.Close()
+	}
+	if frozen {
+		if b.storedBlockFloor == nil {
+			return false, false
+		}
+		header, _, _, err := b.sn.ReadHeader(slot, tx)
+		if err != nil || header == nil {
+			return false, false
+		}
+		root, err := header.Header.HashSSZ()
+		if err != nil || root != blockRoot {
+			return false, false
+		}
 	}
 
 	var blockHash common.Hash
@@ -1288,24 +1317,24 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 		blockHash, err = beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
 		if err != nil {
 			log.Warn("Failed to read execution block hash", "err", err)
-			return false
+			return false, false
 		}
 		if blockHash == (common.Hash{}) {
-			return false
+			return false, false
 		}
-	} else {
+	} else if !frozen {
 		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
 		if err != nil {
 			log.Warn("Failed to read beacon block body", "err", err)
-			return false
+			return false, false
 		}
 		if len(body) == 0 {
-			return false
+			return false, false
 		}
 	}
 
-	if b.engine == nil || !b.engine.SupportInsertion() {
-		return true
+	if b.engine == nil || !b.engine.SupportInsertion() || (b.storedBlockFloor != nil && slot/b.beaconCfg.SlotsPerEpoch < b.beaconCfg.BellatrixForkEpoch) {
+		return true, atFloor
 	}
 
 	if !isGloas {
@@ -1313,10 +1342,10 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 		blockHash, err = beacon_indicies.ReadExecutionBlockHash(tx, blockRoot)
 		if err != nil {
 			log.Warn("Failed to read execution block hash", "err", err)
-			return false
+			return false, false
 		}
 		if blockHash == (common.Hash{}) {
-			return false
+			return false, false
 		}
 	}
 
@@ -1325,20 +1354,21 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 		log.Warn("Failed to read execution block number", "err", err)
 	}
 	if err != nil || blockNumber == nil {
-		return false
+		return false, false
 	}
 
 	// Check if block is already in the collector
-	if b.blockChecker != nil && b.blockChecker.HasBlock(*blockNumber) {
-		return true
+	if b.storedBlockFloor == nil && b.blockChecker != nil && b.blockChecker.HasBlock(*blockNumber) {
+		return true, false
 	}
-
 	if *blockNumber < elFrozenBlocks {
-		return true
+		return true, atFloor
 	}
-
 	has, err := b.engine.HasBlock(ctx, blockHash)
-	return err == nil && has
+	if err == nil && has {
+		return true, atFloor
+	}
+	return b.storedBlockFloor != nil && b.blockChecker != nil && b.blockChecker.HasBlockHash(*blockNumber, blockHash), false
 }
 
 func (b *BackwardBeaconDownloader) isGloasSlot(slot uint64) bool {

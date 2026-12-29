@@ -83,7 +83,7 @@ func newGenesisStartCfg(t *testing.T) *Cfg {
 	cfg.state = fixture.headState
 	cfg.dirs = datadir.New(t.TempDir())
 	cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	cfg.antiquary = antiquary.NewAntiquary(t.Context(), nil, nil, nil, cfg.beaconCfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), false, false, false, false, nil)
+	cfg.antiquary = antiquary.NewAntiquary(t.Context(), nil, nil, nil, cfg.beaconCfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), false, false, false, false, 0, nil, nil)
 
 	require.Equal(t, clparams.Phase0Version, cfg.state.Version())
 	bodyRoot, err := cltypes.NewBeaconBody(cfg.beaconCfg, cfg.state.Version()).HashSSZ()

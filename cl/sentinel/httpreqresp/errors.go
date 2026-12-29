@@ -52,6 +52,11 @@ func (e *PeerResponseError) Error() string {
 	return fmt.Sprintf("peer error code: %d (%s). Error message: %s", e.Code, e.Code.String(), e.Message)
 }
 
+func IsResourceUnavailable(err error) bool {
+	peerErr, ok := errors.AsType[*PeerResponseError](err)
+	return ok && peerErr.Code == ResponseCodeResourceUnavailable
+}
+
 type ResponseCode int
 
 const (

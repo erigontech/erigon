@@ -78,6 +78,7 @@ type PrivateDebugAPI interface {
 	GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) ([]common.Address, error)
 	TraceCall(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, config *DebugTraceCallConfig, stream *jsonstream.Stream) error
 	AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, account common.Address) (*AccountResult, error)
+	AccountInfoAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex rpc.DecimalOrHex, address common.Address) (*AccountInfo, error)
 	GetRawHeader(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
 	GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
 	GetRawBlockAccessList(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
@@ -699,6 +700,45 @@ type AccountResult struct {
 	CodeHash common.Hash    `json:"codeHash"`
 }
 
+// AccountInfoAt returns the account after the indexed transaction. AccountAt reads its pre-state.
+func (api *DebugAPIImpl) AccountInfoAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex rpc.DecimalOrHex, address common.Address) (_ *AccountInfo, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if err := requireBlockSelector(blockNrOrHash); err != nil {
+		return nil, err
+	}
+	if err := rejectPendingState(blockNrOrHash); err != nil {
+		return nil, err
+	}
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	return readWithStableTxView(ctx, tx, func() (*AccountInfo, error) {
+		blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.viewReader())
+		if err != nil {
+			return nil, err
+		}
+		minTxNum, maxTxNum, ok, err := api.readBlockTxNumBounds(ctx, tx, blockNum)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: transaction bounds are unavailable for block %d", state.ErrPruned, blockNum)
+		}
+		// The bounds are the initial and final system transactions. Only user transactions have an index.
+		if uint64(txIndex) >= maxTxNum-minTxNum-1 {
+			return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, blockNum)}
+		}
+		nextIndex := uint64(txIndex) + 1
+		if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, nextIndex); err != nil {
+			return nil, err
+		}
+		return readAccountInfo(state.NewHistoryReaderV3(tx, minTxNum+1+nextIndex), address)
+	})
+}
+
 // GetRawHeader implements debug_getRawHeader and returns an RLP-encoded header for a block number or hash.
 func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	if blockNrOrHash.IsPending() {
@@ -865,7 +905,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	}
 
 	if !ok {
-		return api.poolRawTransaction(ctx, txnHash)
+		return poolRawTransaction(ctx, api.txPool, txnHash)
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -939,11 +979,11 @@ func (api *DebugAPIImpl) GetRawTransactions(ctx context.Context, blockNrOrHash r
 
 // poolRawTransaction returns the encoded pool transaction with this hash, or nil
 // when it is not in the pool. A disabled or unreachable pool holds no transactions.
-func (api *DebugAPIImpl) poolRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
-	if api.txPool == nil {
+func poolRawTransaction(ctx context.Context, txPool txpoolproto.TxpoolClient, txnHash common.Hash) (hexutil.Bytes, error) {
+	if txPool == nil {
 		return nil, nil
 	}
-	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
+	reply, err := txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
 	if err != nil {
 		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
 			return nil, nil

@@ -161,9 +161,6 @@ func cleanRetiredBuckets(ctx context.Context, stores ...*bucketStore) {
 	}
 	for i, store := range stores {
 		for _, bucket := range pending[i] {
-			if ctx.Err() != nil {
-				return
-			}
 			store.cleanRetiredBucket(ctx, bucket)
 		}
 	}

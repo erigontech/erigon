@@ -31,7 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 )
 
-const pmpRequestTimeout = 3 * time.Second
+var pmpRequestTimeout = 3 * time.Second
 
 // natPMPClient adapts the NAT-PMP protocol implementation so it conforms to
 // the common interface.
