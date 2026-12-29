@@ -16,6 +16,8 @@
 
 package antiquary
 
+import "cmp"
+
 // maxRetirementSkipTicks caps the gap at roughly an hour of retirementLoop ticks.
 const maxRetirementSkipTicks = 300
 
@@ -26,6 +28,7 @@ const maxRetirementSkipTicks = 300
 type retirementBackoff struct {
 	skipTicks int
 	remaining int
+	maxSkip   int
 }
 
 func (b *retirementBackoff) ready() bool {
@@ -37,7 +40,7 @@ func (b *retirementBackoff) ready() bool {
 }
 
 func (b *retirementBackoff) failed() {
-	b.skipTicks = min(max(b.skipTicks*2, 1), maxRetirementSkipTicks)
+	b.skipTicks = min(max(b.skipTicks*2, 1), cmp.Or(b.maxSkip, maxRetirementSkipTicks))
 	b.remaining = b.skipTicks
 }
 

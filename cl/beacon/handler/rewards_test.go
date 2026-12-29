@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -271,6 +272,40 @@ func TestGetBlockRewards(t *testing.T) {
 	}
 }
 
+func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, pre, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	readWithoutExecutionBodies(t, h, db, pre)
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	for _, blockID := range []string{common.Hash(canonicalRoot).Hex(), fmt.Sprint(post.Slot()), "finalized"} {
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+blockID)
+		require.Equal(t, http.StatusOK, status, "block %s: %s", blockID, body)
+		require.Contains(t, body, `"finalized":true`)
+	}
+
+	sideRoot, err := writeNoncanonicalHeader(t, db, post.Slot()).HashSSZ()
+	require.NoError(t, err)
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+	require.Equal(t, http.StatusNotFound, status, body)
+	require.Contains(t, body, "state not found")
+
+	// From LowestAvailableSlot on, fork choice has the rewards of the noncanonical block.
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{sideRoot: {Attestations: 7}}
+	for _, tc := range []struct {
+		lowestAvailableSlot uint64
+		status              int
+	}{
+		{post.Slot(), http.StatusOK},
+		{post.Slot() + 1, http.StatusNotFound},
+	} {
+		fcu.LowestAvailableSlotVal = &tc.lowestAvailableSlot
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+		require.Equal(t, tc.status, status, "lowest available slot %d: %s", tc.lowestAvailableSlot, body)
+	}
+}
+
 func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	block := blocks[len(blocks)-1].Block
@@ -411,6 +446,33 @@ func TestPostSyncCommitteeRewards(t *testing.T) {
 			}
 			// Compare the response with the expected result
 			require.Equal(t, c.expected, string(out))
+		})
+	}
+}
+
+func TestPostRewardsWhitespaceBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+
+	for _, path := range []string{
+		"/eth/v1/beacon/rewards/sync_committee/head",
+		"/eth/v1/beacon/rewards/attestations/3",
+	} {
+		t.Run(path, func(t *testing.T) {
+			post := func(body string) string {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body)))
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				return recorder.Body.String()
+			}
+			all := post("")
+			require.Contains(t, all, `"validator_index":"255"`)
+			require.Equal(t, all, post(" \n"))
 		})
 	}
 }

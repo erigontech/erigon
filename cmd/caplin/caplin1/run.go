@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"time"
 
@@ -344,10 +345,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	go func(ctx context.Context) {
-		<-ctx.Done()
-		closeDBs()
-	}(ctx)
+	// Join maintenance before closing the databases it uses.
+	defer closeDBs()
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -512,6 +511,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		EnableBlocks:                 true,
 		ActiveIndicies:               uint64(len(activeIndicies)),
 		EnvelopeRebuilder:            envelopeRebuilder,
+		BlobSegments:                 csn,
 	}, rcsn, blobStorage, indexDB, &service.ServerConfig{
 		Network: "tcp",
 		Addr:    fmt.Sprintf("%s:%d", config.SentinelAddr, config.SentinelPort),
@@ -552,7 +552,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	blobService := services.NewBlobSidecarService(ctx, beaconConfig, forkChoice, syncedDataManager, ethClock, emitters, false)
 	dataColumnSidecarService := services.NewDataColumnSidecarService(ctx, beaconConfig, ethClock, forkChoice, syncedDataManager, columnStorage, emitters, gossipManager)
 	peerDas.SetColumnPublisher(dataColumnSidecarService.PublishColumns)
-	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		return network.FetchEnvelopeByRoot(ctx, beaconRpc, beaconConfig, forkChoice.GetBlock, root, validate)
 	})
 	syncCommitteeMessagesService := services.NewSyncCommitteeMessagesService(beaconConfig, ethClock, syncedDataManager, syncContributionPool, batchSignatureVerifier, false)
@@ -641,7 +641,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, snBuildSema)
+	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
 	go func() {
 		keepGoing := true
@@ -720,6 +720,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}()
 		log.Info("Beacon API started", "addr", config.BeaconAPIRouter.Address)
 		apiHandler.LogGraffitiIdentification()
+	}
+
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
 	}
 
 	stageCfg := stages.ClStagesCfg(

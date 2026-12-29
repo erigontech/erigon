@@ -153,17 +153,19 @@ func TestHTTPGetQueryRequiresJSONContentType(t *testing.T) {
 	}
 }
 
-// This checks that MaxRequestContentLength is not applied to the response of a request.
+// This checks that the body limit is not applied to the response of a request.
 func TestHTTPRespBodyUnlimited(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
 
 	logger := log.New()
-	const respLength = MaxRequestContentLength + 1
+	const limit = 1 << 20
+	const respLength = limit + 1
 
 	s := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, logger, 100)
 	defer s.Stop()
+	s.SetBodyLimit(limit)
 	if err := s.RegisterName("test", largeRespService{respLength}); err != nil {
 		t.Fatal(err)
 	}

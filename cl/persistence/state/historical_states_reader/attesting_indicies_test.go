@@ -17,6 +17,7 @@
 package historical_states_reader
 
 import (
+	"math/big"
 	"slices"
 	"testing"
 
@@ -41,6 +42,42 @@ func TestReadHistoricalBlockRootAtGenesisSlot(t *testing.T) {
 	got, err := reader.readHistoricalBlockRoot(getter, 5, 0)
 	require.NoError(t, err)
 	require.Equal(t, expected, got)
+}
+
+func readerWithTwoEpochsOfBlockRoots(slots uint64) (*HistoricalStatesReader, map[uint64]common.Hash, map[string][]byte) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerHistoricalRoot = 2 * cfg.SlotsPerEpoch
+	roots, table := make(map[uint64]common.Hash), make(map[string][]byte)
+	for slot := range slots {
+		root := common.BigToHash(new(big.Int).SetUint64(slot + 1))
+		roots[slot], table[string(base_encoding.Encode64ToBytes4(slot))] = root, root[:]
+	}
+	return NewHistoricalStatesReader(&cfg, nil, nil, state.New(&cfg), nil, nil), roots, table
+}
+
+func TestReadHistoricalBlockRootOfTheWholeRing(t *testing.T) {
+	const slot = 351
+	reader, roots, table := readerWithTwoEpochsOfBlockRoots(slot + 1)
+	getter := mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: table})
+	for back := uint64(1); back <= reader.cfg.SlotsPerHistoricalRoot; back++ {
+		got, err := reader.readHistoricalBlockRoot(getter, slot, (slot-back)%reader.cfg.SlotsPerHistoricalRoot)
+		require.NoError(t, err)
+		require.Equal(t, roots[slot-back], got, "%d slots back", back)
+	}
+}
+
+func TestGloasVoteOfAnEmptyFirstSlotAtTheEndOfTheRing(t *testing.T) {
+	const stateSlot, voteSlot = 351, 288
+	reader, roots, table := readerWithTwoEpochsOfBlockRoots(stateSlot + 1)
+	empty := roots[voteSlot-1]
+	table[string(base_encoding.Encode64ToBytes4(voteSlot))] = empty[:]
+	data := solid.AttestationData{
+		Slot: voteSlot, CommitteeIndex: 1, BeaconBlockRoot: empty,
+		Target: solid.Checkpoint{Epoch: voteSlot / reader.cfg.SlotsPerEpoch, Root: empty},
+	}
+
+	_, err := reader.getAttestationParticipationFlagIndicies(mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: table}), clparams.GloasVersion, stateSlot, data, stateSlot-voteSlot, true, true)
+	require.NoError(t, err)
 }
 
 func TestGloasSameSlotAttestationRejectsNonzeroIndex(t *testing.T) {

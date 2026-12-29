@@ -121,8 +121,11 @@ func TestWebsocketLargeCall(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
+	const limit = 1 << 20
+	srv := newTestServer(logger)
+	require.EqualValues(t, MaxRequestContentLength, srv.bodyLimit)
+	srv.SetBodyLimit(limit)
 	var (
-		srv     = newTestServer(logger)
 		httpsrv = httptest.NewServer(srv.WebsocketHandler([]string{"*"}, nil, false, logger))
 		wsURL   = "ws:" + strings.TrimPrefix(httpsrv.URL, "http:")
 	)
@@ -138,7 +141,7 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	// This call sends slightly less than the limit and should work.
 	var result echoResult
-	tooLarge := strings.Repeat("x", MaxRequestContentLength)
+	tooLarge := strings.Repeat("x", limit)
 	arg := tooLarge[200:]
 	if err := client.Call(&result, "test_echo", arg, 1); err != nil {
 		t.Fatalf("valid call didn't work: %v", err)
@@ -260,15 +263,17 @@ func TestClientWebsocketLargeMessage(t *testing.T) {
 	defer srv.Stop()
 	defer httpsrv.Close()
 
-	respLength := wsMessageSizeLimit - 50
+	const limit = 1 << 20
+	respLength := limit - 50
 	if err := srv.RegisterName("test", largeRespService{respLength}); err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := DialWebsocket(context.Background(), wsURL, "", logger)
+	c, err := DialOptions(context.Background(), wsURL, logger, WithWebsocketMessageSizeLimit(limit))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 
 	var r string
 	if err := c.Call(&r, "test_largeResp"); err != nil {
@@ -374,23 +379,25 @@ func wsPingTestHandler(t *testing.T, conn *websocket.Conn, shutdown, sendPing <-
 }
 
 // dbOverloadSvc simulates a service whose method returns ErrReadTxLimitExceeded.
-// It also records whether the handler context had kv.NonBlockingAcquire set.
+// It also records whether the handler context had kv.WithRequestAcquire set and
+// kv.WithNonBlockingAcquire not.
 type dbOverloadSvc struct {
-	sawNonBlocking atomic.Bool
+	sawRequestAcquireOnly atomic.Bool
 }
 
 func (s *dbOverloadSvc) Overload(ctx context.Context) error {
-	s.sawNonBlocking.Store(kv.IsNonBlockingAcquire(ctx))
+	s.sawRequestAcquireOnly.Store(kv.IsRequestAcquire(ctx) && !kv.IsNonBlockingAcquire(ctx)) // a remote database refuses the latter
 	return kv.ErrReadTxLimitExceeded
 }
 
-// TestWebsocketNonBlockingAcquire verifies two things about the WS handler:
-//  1. The context passed to method handlers has kv.WithNonBlockingAcquire tagged,
-//     so a real BeginRo would use TryAcquire instead of blocking.
+// TestWebsocketRequestAcquire verifies two things about the WS handler:
+//  1. The context passed to method handlers has kv.WithRequestAcquire tagged and
+//     kv.WithNonBlockingAcquire not, so BeginRo would use TryAcquire on a local
+//     database and wait on a remote one.
 //  2. When a handler returns kv.ErrReadTxLimitExceeded, remapDBOverload converts it
 //     to JSON-RPC -32005 and the client receives that error code (no HTTP 503 is
 //     possible on an already-upgraded WebSocket connection).
-func TestWebsocketNonBlockingAcquire(t *testing.T) {
+func TestWebsocketRequestAcquire(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
@@ -413,9 +420,9 @@ func TestWebsocketNonBlockingAcquire(t *testing.T) {
 	var result any
 	callErr := client.Call(&result, "db_overload")
 
-	// The handler context must have NonBlockingAcquire set.
-	if !svc.sawNonBlocking.Load() {
-		t.Error("handler context did not have kv.NonBlockingAcquire tagged")
+	// The handler context must have RequestAcquire set, without NonBlockingAcquire.
+	if !svc.sawRequestAcquireOnly.Load() {
+		t.Error("handler context was not tagged with kv.WithRequestAcquire alone")
 	}
 
 	// The client must receive a JSON-RPC -32005 (not a nil error, not a generic error).
@@ -620,41 +627,42 @@ func TestWebsocketIdlePing(t *testing.T) {
 func TestWebsocketUnansweredPingClosesConn(t *testing.T) {
 	t.Parallel()
 
-	closed := make(chan struct{})
-	httpsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			OnPingReceived: func(context.Context, []byte) bool { return false },
-		})
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.CloseNow() }()
-		for {
-			if _, _, err := conn.Read(context.Background()); err != nil {
-				close(closed)
+	synctest.Test(t, func(t *testing.T) {
+		closed := make(chan struct{})
+		httpsrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				OnPingReceived: func(context.Context, []byte) bool { return false },
+			})
+			if err != nil {
 				return
 			}
-		}
-	}))
-	defer httpsrv.Close()
+			defer func() { _ = conn.CloseNow() }()
+			for {
+				if _, _, err := conn.Read(context.Background()); err != nil {
+					close(closed)
+					return
+				}
+			}
+		}))
 
-	conn, resp, err := websocket.Dial(t.Context(), "ws:"+strings.TrimPrefix(httpsrv.URL, "http:"), nil)
-	if err != nil {
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
+		conn, resp, err := websocket.Dial(t.Context(), "ws://example.com", &websocket.DialOptions{HTTPClient: httpsrv.Client()})
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			t.Fatalf("can't dial: %v", err)
 		}
-		t.Fatalf("can't dial: %v", err)
-	}
-	wc := NewWebsocketCodec(conn, "", nil, "").(*websocketCodec)
-	defer wc.Close()
-	go conn.Read(context.Background()) //nolint:errcheck
+		wc := NewWebsocketCodec(conn, "", nil, "").(*websocketCodec)
+		defer wc.Close()
+		go conn.Read(context.Background()) //nolint:errcheck
 
-	wc.pingTimer.Reset(time.Millisecond)
-	select {
-	case <-closed:
-	case <-time.After(wsPingWriteTimeout + 5*time.Second):
-		t.Fatal("the connection to a peer that does not answer pings was not closed")
-	}
+		wc.pingTimer.Reset(time.Millisecond)
+		select {
+		case <-closed:
+		case <-time.After(wsPingWriteTimeout + 5*time.Second):
+			t.Fatal("the connection to a peer that does not answer pings was not closed")
+		}
+	})
 }
 
 type slowWriteConn struct {

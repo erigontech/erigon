@@ -226,35 +226,27 @@ func TestFrameValidationSignerReply(t *testing.T) {
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
 	for _, tc := range []struct {
-		name                           string
-		canonical, paymaster, rejected bool
+		name                string
+		canonical, rejected bool
 	}{
 		{name: "other digest"},
 		{name: "canonical digest", canonical: true},
-		{name: "paymaster", paymaster: true},
 		{name: "rejected signer code", rejected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.TestChainOsakaConfig.Copy()
 			cfg.AmsterdamTime, cfg.BogotaTime = common.NewUint64(0), common.NewUint64(0)
-			sender := common.HexToAddress("0x1000")
-			target, flags := sender, uint8(types.FrameApproveBoth)
+			// The sender's VERIFY frame cannot call ECRECOVER, so the deployment frame does.
+			factory := common.HexToAddress("0x2000")
+			runtime := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+			initcode := program.New().ReturnData(runtime).Bytes()
+			sender := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initcode)))
 			frame := &types.FrameTransaction{
 				ChainID: *cfg.ChainID, SenderAddress: sender,
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: flags, Limits: mdgas.MdGas{Execution: 20_000}}},
-			}
-			alloc := types.GenesisAlloc{
-				sender: {
-					Balance: big.NewInt(1_000_000_000_000_000_000),
-					Code:    program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes(),
+				Frames: []types.Frame{
+					{Mode: types.FrameDefault, Target: &factory, Limits: mdgas.MdGas{Execution: 80_000, State: 400_000}},
+					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}},
 				},
-			}
-			if tc.paymaster {
-				target, flags = common.HexToAddress("0x2000"), types.FrameApprovePayment
-				frame.Frames[0].Flags = types.FrameApproveExecution
-				frame.Frames = append(frame.Frames, types.Frame{
-					Mode: types.FrameVerify, Flags: flags, Target: &target, Limits: mdgas.MdGas{Execution: 20_000},
-				})
 			}
 			frame.Fees.MaxFee.SetUint64(10 * common.GWei * frame.GetGasLimit())
 			digest := crypto.Keccak256Hash([]byte("other digest"))
@@ -267,11 +259,14 @@ func TestFrameValidationSignerReply(t *testing.T) {
 			copy(input, digest[:])
 			input[63] = signature[64] + 27
 			copy(input[64:], signature[:64])
-			alloc[target] = types.GenesisAccount{
-				Balance: big.NewInt(1_000_000_000_000_000_000),
-				Code: program.New().Mstore(input, 0).
-					StaticCall(uint256.NewInt(6_100), common.HexToAddress("0x01"), 0, 128, 128, 32).Op(vm.POP).
-					Push(flags).Push0().Push0().Op(vm.APPROVE).Bytes(),
+			alloc := types.GenesisAlloc{
+				sender: {Balance: big.NewInt(1_000_000_000_000_000_000)},
+				factory: {
+					Nonce: 1,
+					Code: program.New().Mstore(input, 0).
+						StaticCall(uint256.NewInt(6_100), common.HexToAddress("0x01"), 0, 128, 128, 32).Op(vm.POP).
+						Mstore(initcode, 0).Push0().Push(len(initcode)).Push0().Push0().Op(vm.CREATE2, vm.POP, vm.STOP).Bytes(),
+				},
 			}
 			if tc.rejected {
 				alloc[owner] = types.GenesisAccount{Code: []byte{byte(vm.STOP)}}
@@ -288,7 +283,6 @@ func TestFrameValidationSignerReply(t *testing.T) {
 				Address:     gointerfaces.ConvertAddressToH160(owner),
 				CodeAllowed: !tc.rejected,
 				Canonical:   tc.canonical,
-				Paymaster:   tc.paymaster,
 			}}, reply.Signers)
 		})
 	}
@@ -363,11 +357,10 @@ func TestFrameValidationAtBogotaActivation(t *testing.T) {
 	cfg := chain.TestChainOsakaConfig.Copy()
 	now := uint64(time.Now().Unix())
 	cfg.AmsterdamTime, cfg.BogotaTime = common.NewUint64(0), common.NewUint64(now-1)
-	sender, proxy := common.HexToAddress("0x1000"), common.HexToAddress("0x2000")
-	senderCode := program.New().Push(proxy).Op(vm.EXTCODESIZE, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	sender := common.HexToAddress("0x1000")
+	senderCode := program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
 	genesis := &types.Genesis{Config: cfg, Timestamp: now - 2*cfg.SecondsPerSlot(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
 		sender: {Balance: big.NewInt(common.Ether), Code: senderCode},
-		proxy:  {Code: program.New().Op(vm.STOP, vm.DELEGATECALL).Bytes()},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frame := &types.FrameTransaction{
@@ -381,7 +374,6 @@ func TestFrameValidationAtBogotaActivation(t *testing.T) {
 	result, err := server.FrameValidation(t.Context(), &remoteproto.FrameValidationRequest{Transaction: encoded.Bytes()})
 	require.NoError(t, err)
 	require.True(t, result.Valid, "admission must use active fork rules before the first post-fork block")
-	require.Contains(t, result.Dependencies, gointerfaces.ConvertAddressToH160(proxy))
 }
 
 func TestFrameValidationExpectedHead(t *testing.T) {
