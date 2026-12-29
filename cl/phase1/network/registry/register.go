@@ -143,18 +143,10 @@ func withProposerPreferencesRateLimiter(beaconCfg *clparams.BeaconChainConfig) g
 // withSyncCommitteeMessageRateLimiter lets one peer forward a whole slot of each sync subnet it serves in one burst,
 // refilled over the slot. Members sign at the same point in the slot.
 func withSyncCommitteeMessageRateLimiter(beaconCfg *clparams.BeaconChainConfig) gossip.ConditionFunc {
-	return syncCommitteeMessageCondition(newSyncCommitteeMessageRateLimiter(beaconCfg))
-}
-
-// newSyncCommitteeMessageRateLimiter lets a peer relay a slot's messages of each sync subnet in one burst.
-func newSyncCommitteeMessageRateLimiter(beaconCfg *clparams.BeaconChainConfig) *tokenBucketRateLimiter {
 	perSubnetSlot := beaconCfg.SyncCommitteeSize / beaconCfg.SyncCommitteeSubnetCount
-	return newTokenBucketRateLimiter(float64(perSubnetSlot)/float64(beaconCfg.SecondsPerSlot), int(perSubnetSlot))
-}
-
-func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.ConditionFunc {
+	limiter := clgossip.NewPeerLimiter(float64(perSubnetSlot)/float64(beaconCfg.SecondsPerSlot), int(perSubnetSlot), peerLimiterNow)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return limiter.acquire(pid.String() + msg.GetTopic())
+		return limiter.Allow(string(pid) + msg.GetTopic())
 	}
 }
 
@@ -165,8 +157,8 @@ func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.Condi
 // service's cheap IGNORE checks and the score penalty for a REJECT instead. Execution payload envelopes are
 // limited by the RPC inspector in cl/p2p.
 func withRateLimiterByPeer(ratePerSecond float64, burst int) gossip.ConditionFunc {
-	limiter := newTokenBucketRateLimiter(ratePerSecond, burst)
+	limiter := clgossip.NewPeerLimiter(ratePerSecond, burst, peerLimiterNow)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return limiter.acquire(pid.String())
+		return limiter.Allow(string(pid))
 	}
 }

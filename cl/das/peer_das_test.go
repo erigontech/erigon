@@ -486,15 +486,15 @@ func TestPeerDasPruneBelowUpdatesEarliestAvailableSlot(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-			columnStorage.EXPECT().PruneBelow(test.floor).Return(test.pruneErr)
-			columnStorage.EXPECT().EarliestStoredSlot().Return(test.stored, test.found, test.storedErr).AnyTimes()
+			columnStorage.EXPECT().PruneBelow(gomock.Any(), test.floor).Return(test.pruneErr)
+			columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(test.stored, test.found, test.storedErr).AnyTimes()
 			cfg := clparams.MainnetBeaconConfig
 			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 			state.SetEarliestAvailableSlot(test.initial)
 			state.SetLocalReadFloor(test.initial)
 			d := &peerdas{state: state, columnStorage: columnStorage}
 
-			err := d.PruneBelow(test.floor)
+			err := d.PruneBelow(t.Context(), test.floor)
 			require.ErrorIs(t, err, test.pruneErr)
 			require.Equal(t, test.want, state.GetEarliestAvailableSlot())
 			require.Equal(t, test.wantReadFloor, state.GetLocalReadFloor())
@@ -522,10 +522,10 @@ func TestPeerDasInitEarliestAvailableSlotAdvertisesOnlyStoredColumns(t *testing.
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-			columnStorage.EXPECT().EarliestStoredSlot().Return(test.stored, test.found, test.storedErr)
+			columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(test.stored, test.found, test.storedErr)
 			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 
-			InitEarliestAvailableSlot(state, columnStorage, &cfg, &clparams.CaplinConfig{}, currentSlot)
+			InitEarliestAvailableSlot(t.Context(), state, columnStorage, &cfg, &clparams.CaplinConfig{}, currentSlot)
 
 			require.Equal(t, test.want, state.GetEarliestAvailableSlot())
 		})
@@ -540,10 +540,10 @@ func TestPeerDasInitEarliestAvailableSlotHonoursColumnKeepSlots(t *testing.T) {
 	stored := specFloor - 500_000
 	ctrl := gomock.NewController(t)
 	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().EarliestStoredSlot().Return(stored, true, nil)
+	columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(stored, true, nil)
 	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 
-	InitEarliestAvailableSlot(state, columnStorage, &cfg, &caplinCfg, currentSlot)
+	InitEarliestAvailableSlot(t.Context(), state, columnStorage, &cfg, &caplinCfg, currentSlot)
 
 	require.Equal(t, stored, state.GetEarliestAvailableSlot())
 }
@@ -558,13 +558,28 @@ func TestPeerDasPruneBelowDoesNotAdvertiseColumnsPrunedUnderAShorterWindow(t *te
 		sidecar.SignedBlockHeader = &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}}
 		require.NoError(t, before.WriteColumnSidecars(t.Context(), common.Hash{byte(slot / 10_000)}, 0, sidecar))
 	}
-	require.NoError(t, before.PruneBelow(32_000))
+	require.NoError(t, before.PruneBelow(t.Context(), 32_000))
 
 	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 	d := &peerdas{state: state, columnStorage: blob_storage.NewDataColumnStore(fs, &cfg, beaconevents.NewEventEmitter())}
-	require.NoError(t, d.PruneBelow(5_000))
+	require.NoError(t, d.PruneBelow(t.Context(), 5_000))
 
 	require.Equal(t, uint64(35_000), state.GetEarliestAvailableSlot())
+}
+
+func TestPeerDasStoppedColumnScanDoesNotWarn(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
+	columnStorage.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+	columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(uint64(0), false, context.Canceled).Times(2)
+	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
+	d := &peerdas{state: state, columnStorage: columnStorage}
+
+	require.Empty(t, capturePeerDasLogs(func() {
+		InitEarliestAvailableSlot(t.Context(), state, columnStorage, &cfg, &clparams.CaplinConfig{}, 1_000)
+		require.ErrorIs(t, d.PruneBelow(t.Context(), 100), context.Canceled)
+	}))
+	require.Equal(t, uint64(1_001), state.GetEarliestAvailableSlot())
 }
 
 func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
@@ -580,13 +595,28 @@ func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
 	d := &peerdas{state: state, columnStorage: store}
 
 	write(35_000)
-	require.NoError(t, d.PruneBelow(5_000))
+	require.NoError(t, d.PruneBelow(t.Context(), 5_000))
 	require.Equal(t, uint64(35_000), state.GetEarliestAvailableSlot())
 
 	write(25_000)
 	write(15_000)
-	require.NoError(t, d.PruneBelow(5_000))
+	require.NoError(t, d.PruneBelow(t.Context(), 5_000))
 	require.Equal(t, uint64(15_000), state.GetEarliestAvailableSlot())
+
+	// After a clock rollback the retained column is readable again. Check both
+	// floors during the next prune, before the exact scan can correct them.
+	var advertised, local uint64
+	stop := blob_storage.StartBucketCleanup(t.Context(), nil, store, func(slot uint64) {
+		state.AdvancePruneFloor(slot)
+		advertised, local = state.GetEarliestAvailableSlot(), state.GetLocalReadFloor()
+	})
+	defer stop()
+	require.NoError(t, d.PruneBelow(t.Context(), 15_008))
+	require.NoError(t, d.PruneBelow(t.Context(), 14_976))
+	require.Equal(t, uint64(15_000), state.GetLocalReadFloor())
+	require.NoError(t, d.PruneBelow(t.Context(), 14_976))
+	require.Equal(t, uint64(15_000), advertised)
+	require.Equal(t, advertised, local)
 }
 
 func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
@@ -603,8 +633,8 @@ func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-			columnStorage.EXPECT().PruneBelow(uint64(10)).Return(test.err)
-			columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil).AnyTimes()
+			columnStorage.EXPECT().PruneBelow(gomock.Any(), uint64(10)).Return(test.err)
+			columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(uint64(0), false, nil).AnyTimes()
 			cfg := clparams.MainnetBeaconConfig
 			state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 			d := &peerdas{state: state, columnStorage: columnStorage, recoverBlobsQueue: make(chan recoverBlobsRequest, 8)}
@@ -616,7 +646,7 @@ func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
 			require.True(t, d.delayBlobRecovery(above))
 			require.True(t, d.cacheBlobRecoveryResult(below.blockRoot, &blobRecoveryResult{encodedBytes: 1}))
 
-			err := d.PruneBelow(10)
+			err := d.PruneBelow(t.Context(), 10)
 			require.ErrorIs(t, err, test.err)
 			if !test.wantPrune {
 				require.Contains(t, d.recoveryRetries, below.blockRoot)
@@ -644,8 +674,8 @@ func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
 func TestPeerDasPruneBelowHandlesQueuedAndActiveRecovery(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().PruneBelow(uint64(10)).Return(nil)
-	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil).AnyTimes()
+	columnStorage.EXPECT().PruneBelow(gomock.Any(), uint64(10)).Return(nil)
+	columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(uint64(0), false, nil).AnyTimes()
 	cfg := clparams.MainnetBeaconConfig
 	state := peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{})
 	d := &peerdas{state: state, columnStorage: columnStorage, recoverBlobsQueue: make(chan recoverBlobsRequest, 2)}
@@ -657,7 +687,7 @@ func TestPeerDasPruneBelowHandlesQueuedAndActiveRecovery(t *testing.T) {
 	activeToken, generation, ok := d.claimBlobRecovery(activeToken)
 	require.True(t, ok)
 
-	require.NoError(t, d.PruneBelow(10))
+	require.NoError(t, d.PruneBelow(t.Context(), 10))
 	require.True(t, d.isRecovering[active.blockRoot])
 	require.False(t, d.delayBlobRecovery(activeToken))
 	d.releaseBlobRecovery(active.blockRoot, generation)
@@ -746,7 +776,7 @@ func TestPeerDasPruneBelowPreventsActiveRecoveryFromRecreatingColumns(t *testing
 		t.Fatal("blob recovery did not reach the pre-write check")
 	}
 
-	require.NoError(t, d.PruneBelow(slot+1))
+	require.NoError(t, d.PruneBelow(t.Context(), slot+1))
 	columnStorage.pruned.Store(true)
 	close(gate.release)
 	select {
@@ -2405,7 +2435,7 @@ func (s *failingColumnBatch) WriteColumnSidecars(ctx context.Context, blockRoot 
 	return s.DataColumnStorage.WriteColumnSidecars(ctx, blockRoot, columnIndex, sidecar)
 }
 
-// recoveryTestSlot is the last slot of the first column bucket, so PruneBelow(recoveryTestSlot+1) drops the bucket.
+// recoveryTestSlot is in the first bucket, which expires at the next slot.
 const recoveryTestSlot = uint64(9_999)
 
 type recoveryOptions struct {
@@ -3471,7 +3501,7 @@ func TestBlobRecoveryPrunedDuringMatrixRecoveryRebuildsOnlyUnstoredColumns(t *te
 		t.Fatal("blob recovery did not reach the pre-write check")
 	}
 
-	require.NoError(t, r.d.PruneBelow(recoveryTestSlot+1))
+	require.NoError(t, r.d.PruneBelow(t.Context(), recoveryTestSlot+1))
 	close(gate.release)
 	call := receiveRecoveredColumnsPublish(t, r.published)
 
