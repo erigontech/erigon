@@ -2,6 +2,7 @@ package estimate
 
 import (
 	"runtime/debug"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,4 +37,14 @@ func TestMemoryBound(t *testing.T) {
 			require.Equal(t, tc.want, memoryBound(tc.bounds...))
 		})
 	}
+}
+
+func TestPageCacheMemoryIgnoresStartupGoMemLimit(t *testing.T) {
+	const tiny = int64(1 << 20)
+	saved := startupGoMemLimit
+	t.Cleanup(func() { startupGoMemLimit, totalMemoryOnce = saved, sync.Once{} })
+	startupGoMemLimit, totalMemoryOnce = tiny, sync.Once{}
+
+	require.Equal(t, uint64(tiny), TotalMemory())
+	require.Greater(t, PageCacheMemory(), uint64(tiny))
 }

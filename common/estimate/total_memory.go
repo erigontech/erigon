@@ -24,8 +24,9 @@ import (
 )
 
 var (
-	totalMemoryOnce   sync.Once
-	totalMemoryCached uint64
+	totalMemoryOnce       sync.Once
+	totalMemoryCached     uint64
+	pageCacheMemoryCached uint64
 )
 
 var startupGoMemLimit = debug.SetMemoryLimit(-1)
@@ -44,6 +45,18 @@ func memoryBound(bounds ...uint64) uint64 {
 }
 
 func TotalMemory() uint64 {
+	probeMemory()
+	return totalMemoryCached
+}
+
+// PageCacheMemory is TotalMemory without GOMEMLIMIT, which bounds only the Go heap: the memory that can keep
+// mmapped files in the page cache.
+func PageCacheMemory() uint64 {
+	probeMemory()
+	return pageCacheMemoryCached
+}
+
+func probeMemory() {
 	totalMemoryOnce.Do(func() {
 		var system uint64
 		if vm, err := mem.VirtualMemory(); err == nil {
@@ -61,6 +74,6 @@ func TotalMemory() uint64 {
 		}
 
 		totalMemoryCached = memoryBound(system, cgroup, goMemLimit)
+		pageCacheMemoryCached = memoryBound(system, cgroup)
 	})
-	return totalMemoryCached
 }

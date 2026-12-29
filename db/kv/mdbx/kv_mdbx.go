@@ -428,7 +428,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		if st, err := os.Stat(filepath.Join(opts.path, "mdbx.dat")); err == nil {
 			dbSize = uint64(st.Size())
 		}
-		if readaheadFits(dbSize, estimate.TotalMemory()) {
+		if readaheadFits(dbSize, estimate.PageCacheMemory()) {
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
 		}
 	}
