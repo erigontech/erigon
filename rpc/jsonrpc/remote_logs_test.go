@@ -219,6 +219,7 @@ func TestRemoteLogsRenewedView(t *testing.T) {
 			{"reorgPastHead", 3, 9, true, ""},
 			{"undoneReorg", 1, 2, true, "undo"},
 			{"reorgInLastBlock", 1, 2, true, "reorg"},
+			{"reorgAfterNewBlock", 4, 3, true, "longerReorg"},
 		} {
 			if method == "eth_getLogs" && tc.end > 3 {
 				continue // rejects a range past the head
@@ -239,7 +240,7 @@ func TestRemoteLogsRenewedView(t *testing.T) {
 					require.NoError(t, err)
 					return pack
 				}
-				before, after, longer := chain(3, 4), chain(4, tc.reorgFrom), chain(5, 6)
+				before, after, longer, longerReorg := chain(3, 4), chain(4, tc.reorgFrom), chain(5, 6), chain(5, 1)
 				require.NoError(t, m.InsertChain(before))
 				synctest.Test(t, func(t *testing.T) {
 					_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
@@ -255,6 +256,8 @@ func TestRemoteLogsRenewedView(t *testing.T) {
 					switch tc.second {
 					case "undo":
 						client.steps = append(client.steps, becomes(longer))
+					case "longerReorg":
+						client.steps = append(client.steps, becomes(longerReorg))
 					case "reorg":
 						client.steps = []func(){func() {}, becomes(after)}
 					}
