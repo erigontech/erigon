@@ -380,6 +380,24 @@ its supplier has dropped. The writing stops before the files go, so nothing
 refills above a cut nothing can fill below — a gap below and contiguous above is
 the shape the cut was undoing. Only then do the files go.
 
+**A cut disowns a range; it does not put it up for fetching.** Removing a file
+retracts the claim a local producer had on its name, which is what lets the set
+leave flux, and that retraction says nothing about where the range comes back
+from. Re-execution starts at the target and runs forward, so everything past it
+the node produces: asking a peer for that range fetches what the node is about
+to make, under a name whose bytes the rebuild will not reproduce. Only a range
+the rebuild cannot reach — below the target, where nothing replays — is owed to
+the network.
+
+Which side of the boundary a coordinate falls on is a **standing** question, not
+a disposition spent at the cut. Every offer arriving before the node's own
+replay has reached the target asks about the same coordinates again, and the
+narrowing a node applies to an offer is its retention policy — which a node
+keeping everything does not have. So the boundary has to be asked where the
+fetch is decided, and asked each time. It stops bounding once the node's own
+production reaches the target: the range is the node's again, and what it still
+needs is back to being the ordinary coverage question.
+
 **Storage is local plus archive.** A node's storage has two halves. The archive
 is the files: each carries a name, the name determines its bytes, and what one
 node holds another can verify and fetch. The local half is the database: it

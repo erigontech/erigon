@@ -3285,6 +3285,33 @@ var FlowOrchestratorCatalogueEntries = Translation{
 	},
 }
 
+// FlowOrchestratorDisownAbove is the recorded translation of 5 rules into
+// node/components/storage/flow/orchestrator.go, Orchestrator.DisownAbove.
+//
+// Rules carried:
+//   - Lookup.a_range_past_a_standing_cut_is_not_fetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cutStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.fetchesUnderACut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retention_does_not_lift_the_cut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_cut_stops_bounding_once_the_replay_reaches_it, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.DisownAbove].
+//
+// Code hash 7ec39f8a0e3f2f6c; a test runs it.
+var FlowOrchestratorDisownAbove = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.DisownAbove",
+	Hash:     "7ec39f8a0e3f2f6c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_range_past_a_standing_cut_is_not_fetched,
+		Lookup_cutStands,
+		Lookup_fetchesUnderACut,
+		Lookup_retention_does_not_lift_the_cut,
+		Lookup_the_cut_stops_bounding_once_the_replay_reaches_it,
+	},
+}
+
 // FlowOrchestratorIsPublished is the recorded translation of 4 rules into
 // node/components/storage/flow/orchestrator.go, Orchestrator.IsPublished.
 //
@@ -3344,11 +3371,11 @@ var FlowOrchestratorSetCatalogue = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.Unwanted].
 //
-// Code hash 2d8db882eef44e14; a test runs it.
+// Code hash 09518b4dcd2fa89e; a test runs it.
 var FlowOrchestratorUnwanted = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.Unwanted",
-	Hash:     "2d8db882eef44e14",
+	Hash:     "09518b4dcd2fa89e",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_retains,
@@ -3356,10 +3383,15 @@ var FlowOrchestratorUnwanted = Translation{
 	},
 }
 
-// FlowOrchestratorWants is the recorded translation of 4 rules into
+// FlowOrchestratorWants is the recorded translation of 9 rules into
 // node/components/storage/flow/orchestrator.go, Orchestrator.Wants.
 //
 // Rules carried:
+//   - Lookup.a_range_past_a_standing_cut_is_not_fetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cutStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.fetchesUnderACut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retention_does_not_lift_the_cut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_cut_stops_bounding_once_the_replay_reaches_it, in spec/lean/Archival/Lookup.lean
 //   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
 //   - Retention.an_offer_does_not_widen_read_retention, in spec/lean/Archival/Retention.lean
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
@@ -3367,17 +3399,47 @@ var FlowOrchestratorUnwanted = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.Wants].
 //
-// Code hash 381ee998ae9391f5; a test runs it.
+// Code hash a9699fd6d2ceb211; a test runs it.
 var FlowOrchestratorWants = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.Wants",
-	Hash:     "381ee998ae9391f5",
+	Hash:     "a9699fd6d2ceb211",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_a_range_past_a_standing_cut_is_not_fetched,
+		Lookup_cutStands,
+		Lookup_fetchesUnderACut,
+		Lookup_retention_does_not_lift_the_cut,
+		Lookup_the_cut_stops_bounding_once_the_replay_reaches_it,
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
 		Retention_fetchable,
 		Retention_narrowing_the_fetch_keeps_every_readable_member,
+	},
+}
+
+// FlowOrchestratorAboveTheCut is the recorded translation of 5 rules into
+// node/components/storage/flow/orchestrator.go, Orchestrator.aboveTheCut.
+//
+// Rules carried:
+//   - Lookup.a_range_past_a_standing_cut_is_not_fetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cutStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.fetchesUnderACut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retention_does_not_lift_the_cut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_cut_stops_bounding_once_the_replay_reaches_it, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 4e6e1bef8ae8f086; a test runs it.
+var FlowOrchestratorAboveTheCut = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.aboveTheCut",
+	Hash:     "4e6e1bef8ae8f086",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_range_past_a_standing_cut_is_not_fetched,
+		Lookup_cutStands,
+		Lookup_fetchesUnderACut,
+		Lookup_retention_does_not_lift_the_cut,
+		Lookup_the_cut_stops_bounding_once_the_replay_reaches_it,
 	},
 }
 
@@ -3839,11 +3901,11 @@ var StorageProviderWithdrawNamespaces = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage.Provider.FinalizeUnwind].
 //
-// Code hash 7e6ecb80a0d97f06; a test runs it.
+// Code hash abd75e1b61b66144; a test runs it.
 var StorageProviderFinalizeUnwind = Translation{
 	File:     "node/components/storage/provider_unwind_finalize.go",
 	Decl:     "Provider.FinalizeUnwind",
-	Hash:     "7e6ecb80a0d97f06",
+	Hash:     "abd75e1b61b66144",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,
@@ -4179,6 +4241,32 @@ var StorageOfferCoversHistory = Translation{
 		Lookup_obtainableFromOffer,
 		Lookup_obtainableNever,
 		Lookup_refusing_everything_requires_an_empty_offer,
+	},
+}
+
+// StorageNamesAPeerMaySupply is the recorded translation of 5 rules into
+// node/components/storage/provider_unwind_reacquire.go,
+// namesAPeerMaySupply.
+//
+// Rules carried:
+//   - Lookup.a_range_past_a_standing_cut_is_not_fetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cutStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.fetchesUnderACut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retention_does_not_lift_the_cut, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_cut_stops_bounding_once_the_replay_reaches_it, in spec/lean/Archival/Lookup.lean
+//
+// Code hash e596b6bdd9572ff2; a test runs it.
+var StorageNamesAPeerMaySupply = Translation{
+	File:     "node/components/storage/provider_unwind_reacquire.go",
+	Decl:     "namesAPeerMaySupply",
+	Hash:     "e596b6bdd9572ff2",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_range_past_a_standing_cut_is_not_fetched,
+		Lookup_cutStands,
+		Lookup_fetchesUnderACut,
+		Lookup_retention_does_not_lift_the_cut,
+		Lookup_the_cut_stops_bounding_once_the_replay_reaches_it,
 	},
 }
 

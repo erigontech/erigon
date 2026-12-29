@@ -1606,6 +1606,19 @@
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.DisownAbove",
+    "rules": [
+      "Lookup.a_range_past_a_standing_cut_is_not_fetched",
+      "Lookup.cutStands",
+      "Lookup.fetchesUnderACut",
+      "Lookup.retention_does_not_lift_the_cut",
+      "Lookup.the_cut_stops_bounding_once_the_replay_reaches_it"
+    ],
+    "hash": "7ec39f8a0e3f2f6c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
     "decl": "Orchestrator.IsPublished",
     "rules": [
       "Ownership.owner",
@@ -1635,19 +1648,37 @@
       "Lookup.retains",
       "Lookup.the_admitting_answer_does_not_keep_a_range"
     ],
-    "hash": "2d8db882eef44e14",
+    "hash": "09518b4dcd2fa89e",
     "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
     "decl": "Orchestrator.Wants",
     "rules": [
+      "Lookup.a_range_past_a_standing_cut_is_not_fetched",
+      "Lookup.cutStands",
+      "Lookup.fetchesUnderACut",
+      "Lookup.retention_does_not_lift_the_cut",
+      "Lookup.the_cut_stops_bounding_once_the_replay_reaches_it",
       "Retention.a_consumer_fetches_nothing_below_its_frontier",
       "Retention.an_offer_does_not_widen_read_retention",
       "Retention.fetchable",
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
-    "hash": "381ee998ae9391f5",
+    "hash": "a9699fd6d2ceb211",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.aboveTheCut",
+    "rules": [
+      "Lookup.a_range_past_a_standing_cut_is_not_fetched",
+      "Lookup.cutStands",
+      "Lookup.fetchesUnderACut",
+      "Lookup.retention_does_not_lift_the_cut",
+      "Lookup.the_cut_stops_bounding_once_the_replay_reaches_it"
+    ],
+    "hash": "4e6e1bef8ae8f086",
     "evidence": "exercised"
   },
   {
@@ -1886,7 +1917,7 @@
       "Lookup.writing_stops_before_the_files_go",
       "Ownership.a_stranded_claim_belongs_to_nobody"
     ],
-    "hash": "7e6ecb80a0d97f06",
+    "hash": "abd75e1b61b66144",
     "evidence": "exercised"
   },
   {
@@ -2050,6 +2081,19 @@
       "Lookup.refusing_everything_requires_an_empty_offer"
     ],
     "hash": "e21988e2021820a2",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_reacquire.go",
+    "decl": "namesAPeerMaySupply",
+    "rules": [
+      "Lookup.a_range_past_a_standing_cut_is_not_fetched",
+      "Lookup.cutStands",
+      "Lookup.fetchesUnderACut",
+      "Lookup.retention_does_not_lift_the_cut",
+      "Lookup.the_cut_stops_bounding_once_the_replay_reaches_it"
+    ],
+    "hash": "e596b6bdd9572ff2",
     "evidence": "exercised"
   },
   {

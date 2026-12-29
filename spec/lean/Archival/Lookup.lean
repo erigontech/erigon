@@ -1660,6 +1660,47 @@ theorem an_unwanted_range_is_withdrawn
     reacquire wanted boundary c = Reacquisition.withdrawn := by
   simp [reacquire, hwanted, Nat.not_le.mpr hbelow]
 
+/-- Whether the cut still bounds what the node fetches: it does until the
+    node's own replay has reached the target it cut to. -/
+def cutStands (boundary produced : Nat) : Bool := decide (produced < boundary)
+
+/-- What a node fetches from an offer, asking the cut before its own narrowing. -/
+def fetchesUnderACut (wanted : Nat -> Bool) (boundary produced c : Nat) : Bool :=
+  if cutStands boundary produced && decide (boundary ≤ c) then false else wanted c
+
+/-- **A range past a standing cut is not fetched.** `reacquire` assigns the
+    replayed span to the rebuild, and that disposition is not spent at the cut:
+    every offer arriving before the replay has reached the target asks about the
+    same coordinate again, and nothing in between has moved which side of the
+    boundary it falls on. -/
+theorem a_range_past_a_standing_cut_is_not_fetched
+    (wanted : Nat -> Bool) (boundary produced c : Nat)
+    (hstands : produced < boundary) (habove : boundary ≤ c) :
+    fetchesUnderACut wanted boundary produced c = false := by
+  simp [fetchesUnderACut, cutStands, hstands, habove]
+
+/-- **Retention does not lift the cut.** The narrowing is a policy, and a node
+    keeping everything has none: asking what the node wants without asking the
+    boundary fetches exactly the span the replay is about to produce. Stated
+    against its mistake, because the unnarrowed node is the one that has no
+    second question to fall back on. -/
+theorem retention_does_not_lift_the_cut
+    (boundary produced c : Nat) (hstands : produced < boundary) (habove : boundary ≤ c) :
+    fetchesUnderACut (fun _ => true) boundary produced c = false
+      ∧ (fun _ => true) c = true := by
+  refine ⟨?_, rfl⟩
+  simp [fetchesUnderACut, cutStands, hstands, habove]
+
+/-- **The cut stops bounding once the replay reaches it.** The ceiling is the
+    cut's, not a standing refusal: a node whose own production has reached the
+    target holds that range again, and what it still needs is back to being the
+    ordinary coverage question. Leaving the bound in place would stop the node
+    ever taking the fleet's later files. -/
+theorem the_cut_stops_bounding_once_the_replay_reaches_it
+    (wanted : Nat -> Bool) (boundary produced c : Nat) (hreached : boundary ≤ produced) :
+    fetchesUnderACut wanted boundary produced c = wanted c := by
+  simp [fetchesUnderACut, cutStands, Nat.not_lt.mpr hreached]
+
 /-- Retention measured from the tip. -/
 def retentionFloor (tip depth : Nat) : Nat := tip - depth
 

@@ -88,6 +88,13 @@ func (p *Provider) FinalizeUnwind() error {
 		p.stopProducing(regen.disables)
 	}
 
+	// Before a name leaves the inventory: a removal retracts the producer's
+	// claim, and nothing may read that retraction as an invitation to fetch
+	// the range from a peer. The cut is what knows its target on both axes.
+	if staged != nil && p.Orchestrator != nil {
+		p.Orchestrator.DisownAbove(staged.toBlock, staged.stepBoundary)
+	}
+
 	if staged != nil && len(staged.names) > 0 {
 		if p.Inventory != nil {
 			for _, name := range staged.names {
@@ -581,18 +588,22 @@ func (p *Provider) FinalizeUnwind() error {
 		}
 		claimed = append(claimed, regen.refetches...)
 	}
-	released := make([]string, 0, len(claimed))
+	retracted := make([]string, 0, len(claimed))
 	for _, name := range claimed {
 		if _, owed := owedToARefill[name]; owed {
 			continue
 		}
 		if p.Inventory != nil && p.Inventory.AbandonRebuild(name) {
-			released = append(released, name)
+			retracted = append(retracted, name)
 		}
 	}
-	if len(released) > 0 {
+	var refetchable []string
+	if regen != nil {
+		refetchable = regen.refetches
+	}
+	if released := namesAPeerMaySupply(retracted, refetchable); len(released) > 0 {
 		if p.logger != nil {
-			p.logger.Info("[storage] Provider.FinalizeUnwind: the cut owes these names no rebuild, so they may come from a peer",
+			p.logger.Info("[storage] Provider.FinalizeUnwind: the cut cannot rebuild these names, so they may come from a peer",
 				"files", len(released), "first", released[0])
 		}
 		p.Orchestrator.ReleasedForRefetch(released...)

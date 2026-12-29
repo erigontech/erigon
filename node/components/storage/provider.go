@@ -281,6 +281,10 @@ type pendingTrimState struct {
 	names   []string // inventory names (relative to snapDir)
 	paths   []string // absolute paths on disk
 	toBlock uint64   // unwind target; FinalizeUnwind sweeps orphan files with FromBlock > toBlock
+	// stepBoundary is the same target on the state axis, as
+	// computeStepBoundaryForBlock read it. The two travel together so the
+	// cut's reach can be stated on whichever axis a file's name carries.
+	stepBoundary uint64
 }
 
 // pendingRebuildState lists the absolute paths of every NEW file

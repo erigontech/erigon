@@ -62,3 +62,26 @@ func reacquisitionFor(wanted bool, fromStep, boundaryStep uint64) Reacquisition 
 	}
 	return ReacquireWithdrawn
 }
+
+// namesAPeerMaySupply narrows the names a cut retracted to those it owes to the
+// network. A retraction only says no producer will rebuild the name; the cut
+// removed most of them because their range starts past the target, and
+// re-execution produces that range under a name whose bytes a rebuild will not
+// reproduce. Only a range a rebuild cannot reach — refetchable, as the plan's
+// boundary read classified it — comes back from a peer.
+func namesAPeerMaySupply(retracted, refetchable []string) []string {
+	if len(retracted) == 0 || len(refetchable) == 0 {
+		return nil
+	}
+	owed := make(map[string]struct{}, len(refetchable))
+	for _, name := range refetchable {
+		owed[name] = struct{}{}
+	}
+	out := make([]string, 0, len(refetchable))
+	for _, name := range retracted {
+		if _, ok := owed[name]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}

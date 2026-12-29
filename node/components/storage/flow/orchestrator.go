@@ -125,6 +125,13 @@ type Orchestrator struct {
 	started          bool
 	lastFlushedBlock atomic.Uint64
 
+	// cutBlockBoundary and cutStepBoundary are where a cut's target sits on
+	// each axis. Everything at or above them this node produces by replaying
+	// forward, so no peer supplies it. Zero is no cut. Read while peerMu is
+	// held, hence atomics.
+	cutBlockBoundary atomic.Uint64
+	cutStepBoundary  atomic.Uint64
+
 	// peerFiles remembers peer-advertised entries by name so DownloadComplete
 	// can reconstruct the file shape (domain, step range) without requiring
 	// the download-side to echo it back. Keyed by file name.
@@ -950,6 +957,11 @@ func (o *Orchestrator) onBlocksFlushed(e BlocksFlushed) {
 		return
 	}
 	o.lastFlushedBlock.Store(e.LatestBlock)
+	if b := o.cutBlockBoundary.Load(); b > 0 && e.LatestBlock >= b {
+		o.cutBlockBoundary.Store(0)
+		o.cutStepBoundary.Store(0)
+		o.log.Info("[flow] the node has produced past the cut, so its range is fetchable again", "boundary", b, "latest", e.LatestBlock)
+	}
 }
 
 // onPeerManifestReceived computes the gap between local inventory and the
@@ -2359,9 +2371,50 @@ func (o *Orchestrator) SetWanted(wanted Wanted) error {
 	return nil
 }
 
-// Wants reports whether an offered file is one this node fetches.
+// Wants reports whether an offered file is one this node fetches. The cut's
+// boundary is asked before the node's own narrowing, which is a policy and
+// could be absent: a range the cut disowned is refused either way.
 func (o *Orchestrator) Wants(e *snapshot.FileEntry, offer Offer) bool {
+	if o.aboveTheCut(e) {
+		return false
+	}
 	return o.wanted == nil || o.wanted(e, offer)
+}
+
+// DisownAbove records the target a cut committed to. Re-execution starts there
+// and runs forward, so the range past it is this node's to produce; a peer's
+// copy of it is what the node is about to make, under a name whose bytes the
+// rebuild will not reproduce. Lifted once the node's own flushed blocks reach
+// the target.
+func (o *Orchestrator) DisownAbove(block, step uint64) {
+	if o == nil {
+		return
+	}
+	o.cutBlockBoundary.Store(block)
+	o.cutStepBoundary.Store(step)
+}
+
+// aboveTheCut reports a coordinate the cut disowned. The range comes off the
+// name: the two axes reach the orchestrator in whichever field pair the sender
+// filled, so reading a field would see zero for the other sender and place the
+// boundary nowhere.
+func (o *Orchestrator) aboveTheCut(e *snapshot.FileEntry) bool {
+	if e == nil || e.Name == "" {
+		return false
+	}
+	blockBoundary, stepBoundary := o.cutBlockBoundary.Load(), o.cutStepBoundary.Load()
+	if blockBoundary == 0 && stepBoundary == 0 {
+		return false
+	}
+	info, isStateFile, ok := snaptype.ParseFileName("", e.Name)
+	if !ok {
+		return false
+	}
+	boundary := blockBoundary
+	if isStateFile {
+		boundary = stepBoundary
+	}
+	return boundary > 0 && info.From >= boundary
 }
 
 // Unwanted re-asks the narrowing for names the node already declared, against
@@ -2375,7 +2428,7 @@ func (o *Orchestrator) Wants(e *snapshot.FileEntry, offer Offer) bool {
 // A name no peer claims is not reported: silence is not a refusal, and the
 // node declares names of its own that no offer carried.
 func (o *Orchestrator) Unwanted(names []string) []string {
-	if o == nil || o.wanted == nil || len(names) == 0 {
+	if o == nil || len(names) == 0 {
 		return nil
 	}
 	o.peerMu.RLock()
@@ -2394,7 +2447,7 @@ func (o *Orchestrator) Unwanted(names []string) []string {
 		if !ok || claim == nil || claim.entry == nil {
 			continue
 		}
-		if !o.wanted(claim.entry, offer) {
+		if !o.Wants(claim.entry, offer) {
 			unwanted = append(unwanted, name)
 		}
 	}

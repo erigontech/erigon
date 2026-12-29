@@ -80,3 +80,27 @@ func TestAFileCutFromBelowTheBoundaryComesBackFromAPeer(t *testing.T) {
 	require.Equal(t, ReacquireRebuild, recoveryOfCutFile(above, 397),
 		"a range inside the replayed span is rebuilt")
 }
+
+// Every name a cut retracts is one it will not rebuild, which is not the same
+// as one a peer may supply: the cut removed most of them because their range
+// lies past the target, and re-execution produces that range. Releasing the
+// whole retraction asks the network for what the node is about to make.
+func TestOnlyTheRangeARebuildCannotReachIsOwedToAPeer(t *testing.T) {
+	t.Parallel()
+	retracted := []string{
+		"v2.0-accounts.414-415.kv",
+		"v1.1-004310-004311-headers.seg",
+		"v3.1-rcache.256-384.kv",
+	}
+	require.Equal(t, []string{"v3.1-rcache.256-384.kv"},
+		namesAPeerMaySupply(retracted, []string{"v3.1-rcache.256-384.kv"}),
+		"only the range the rebuild cannot reach comes from the network")
+}
+
+// A cut that owes nothing to a peer releases nothing to one. Stated against
+// its mistake: the empty refetch set is exactly the common case, and reading it
+// as "no narrowing" releases the whole cut.
+func TestACutThatOwesNoRefetchReleasesNothing(t *testing.T) {
+	t.Parallel()
+	require.Empty(t, namesAPeerMaySupply([]string{"v2.0-accounts.414-415.kv"}, nil))
+}

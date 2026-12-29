@@ -204,3 +204,63 @@ func peerBlockEntry(t *testing.T, name string, fromStep, toStep uint64) *snapsho
 	require.NotZero(t, e.ToBlock, "a peer block entry carries the block axis")
 	return e
 }
+
+// Both ways a retracted name gets fetched again: the release queue the cut
+// fills, and the gap scan a later offer drives. A retraction only says no
+// producer will rebuild the name, and neither path may read it as an
+// invitation — re-execution produces the range past the target, and the copy a
+// peer still holds is the pre-cut one.
+func TestARangeAboveTheCutIsNotAskedForAgain(t *testing.T) {
+	bus := newBusForTest()
+	storage := &recordingStorage{inv: snapshot.NewInventory()}
+	o := NewWithStorage(bus, storage, logger())
+	o.postIndexedRecheck = 20 * time.Millisecond
+	require.NoError(t, o.Start(context.Background()))
+	t.Cleanup(func() { _ = o.Close() })
+
+	var (
+		mu        sync.Mutex
+		requested []string
+	)
+	require.NoError(t, bus.Subscribe(func(e DownloadRequested) {
+		mu.Lock()
+		requested = append(requested, e.FileName)
+		mu.Unlock()
+	}))
+	asked := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), requested...)
+	}
+
+	above := &snapshot.FileEntry{Domain: testDomain, FromStep: 414, ToStep: 415, Name: "v2.0-accounts.414-415.kv"}
+	bus.Publish(PeerManifestReceived{
+		PeerID:  "peer-1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{testDomain: {above}},
+	})
+	waitUntil(t, func() bool { return len(asked()) == 1 }, 2*time.Second, "initial DownloadRequested")
+
+	require.NoError(t, storage.RecordFile(&snapshot.FileEntry{
+		Domain: testDomain, FromStep: 414, ToStep: 415, Name: above.Name, Local: true,
+	}))
+	bus.Publish(DownloadComplete{FileName: above.Name})
+
+	// The cut takes the range, retracts the claim so the set can leave flux,
+	// and releases the name — every step the run that wedged took.
+	o.DisownAbove(4_305_803, 414)
+	storage.inv.RemoveFile(above.Name)
+	require.True(t, storage.inv.AbandonRebuild(above.Name))
+	o.ReleasedForRefetch(above.Name)
+
+	// And the peer says so again, which is the other way in: a retracted claim
+	// no longer stops the gap scan, so the offer alone would fetch it.
+	bus.Publish(PeerManifestReceived{
+		PeerID:  "peer-1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{testDomain: {above}},
+	})
+	bus.WaitAsync()
+	time.Sleep(200 * time.Millisecond)
+
+	require.Equal(t, []string{above.Name}, asked(),
+		"the range past the cut is produced by replaying forward, not fetched")
+}
