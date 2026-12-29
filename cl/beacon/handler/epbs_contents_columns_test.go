@@ -167,11 +167,11 @@ func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, exec
 	return d.f.payloadInvalidated
 }
 
-func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForPost(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForGossip(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 	if d.f.onClaim != nil {
 		d.f.onClaim()
 	}
-	return d.ForkChoiceStorageMock.ClaimExecutionPayloadEnvelopeForPost(ctx, root, builderIndex)
+	return d.ForkChoiceStorageMock.ClaimExecutionPayloadEnvelopeForGossip(ctx, root, builderIndex)
 }
 
 var wallClockForkDigest = common.Bytes4{0xff, 0xff, 0xff, 0xff}

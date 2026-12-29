@@ -164,7 +164,7 @@ func ClStagesCfg(
 		forkChoice,
 		caplinConfig.Retention.Sidecars.Archive,
 		caplinConfig.Retention.Sidecars.Slot,
-		caplinConfig.ImmediateBlobsBackfilling,
+		caplinConfig.ImmediateBlobsBackfilling || caplinConfig.Retention.Sidecars.Distance > 0,
 		log.Root(),
 	)
 	if len(caplinConfig.BlobsBackfillEndpoints) > 0 {

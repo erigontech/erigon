@@ -74,12 +74,12 @@ func TestBlobsByRangeRequestCost(t *testing.T) {
 			_, db := setupStore(t)
 			cfg := clparams.MainnetBeaconConfig
 			cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: 0, MaxBlobsPerBlock: 9}}
-			c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, rateLimiter: newPeerRateLimiter()}
+			c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter()}
 			proto := communication.BlobSidecarByRangeProtocolV1
 			stream := newHandlerTestStream(t, proto, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: tc.count})
 			bucket := admitHandlerTestRequest(t, c, stream)
 
-			require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 			require.Empty(t, stream.response.Bytes())
 			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
 		})
@@ -101,7 +101,7 @@ func TestBlobsByIdentifiersRequestCost(t *testing.T) {
 			}
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
 			bucket := admitHandlerTestRequest(t, c, stream)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			require.Empty(t, stream.response.Bytes())
 			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
 		})
@@ -114,7 +114,7 @@ func TestBlobsByRangeRejectsOverflow(t *testing.T) {
 	c := &ConsensusHandlers{ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg, rateLimiter: newPeerRateLimiter()}
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1,
 		&cltypes.BlobsByRangeRequest{StartSlot: math.MaxUint64 - 1, Count: 2})
-	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 	code, err := stream.response.ReadByte()
 	require.NoError(t, err)
 	require.Equal(t, byte(InvalidRequestPrefix), code)
@@ -157,7 +157,7 @@ func TestBlobsByIdentifiersSkipsDuplicatesAndUnavailable(t *testing.T) {
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 1})
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			var indices []uint64
 			for stream.response.Len() > 0 {
 				code, err := stream.response.ReadByte()
@@ -199,7 +199,7 @@ func TestBlobsByIdentifiersRequestLimit(t *testing.T) {
 						req.Append(&cltypes.BlobIdentifier{BlockRoot: common.Hash{0xff}})
 					}
 					stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-					require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+					require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 					if count > tc.limit {
 						code, err := stream.response.ReadByte()
 						require.NoError(t, err)
@@ -578,7 +578,7 @@ func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 
 	t.Run("by range", func(t *testing.T) {
 		stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 3})
-		require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+		require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 		require.Equal(t, [][2]uint64{
 			{100, 0},
 			{100, 1},
@@ -603,7 +603,7 @@ func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[0], Index: 1})
 		req.Append(&cltypes.BlobIdentifier{BlockRoot: forkRoot, Index: 0})
 		stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-		require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+		require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 		require.Equal(t, [][2]uint64{{100, 3}, {101, 0}, {102, 2}, {100, 1}}, readBlobSlotsAndIndices(t, c, stream))
 	})
 }
@@ -628,13 +628,13 @@ func TestBlobHandlersServeHotBlobsBelowTheFirstSegment(t *testing.T) {
 	c := newBlobHandlers(t, db, storage, segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 2})
-	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 	require.Len(t, readBlobSlotsAndIndices(t, c, stream), 8)
 
 	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
 	req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[1], Index: 2})
 	stream = newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	require.Equal(t, [][2]uint64{{101, 2}}, readBlobSlotsAndIndices(t, c, stream))
 }
 
@@ -694,7 +694,7 @@ func TestBlobsByRangeStopsBeforeABlockThatDoesNotFit(t *testing.T) {
 			c := newBlobHandlers(t, db, storage, segments)
 
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 32})
-			require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 			require.Equal(t, served, readBlobSlotsAndIndices(t, c, stream))
 		})
 	}
@@ -740,7 +740,7 @@ func TestBlobsByIdentifiersReadCapCountsDecodedEntries(t *testing.T) {
 			c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			require.Equal(t, served, readBlobSlotsAndIndices(t, c, stream))
 			require.Equal(t, tc.reads, segments.reads)
 		})
@@ -772,7 +772,7 @@ func TestBlobsByIdentifiersRootsAtEmptySlotsDoNotUseTheReadCap(t *testing.T) {
 	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	require.Equal(t, [][2]uint64{{100, 0}}, readBlobSlotsAndIndices(t, c, stream))
 	require.Equal(t, maxBlobsThroughputPerRequest+1, segments.reads)
 }
@@ -805,7 +805,7 @@ func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
 	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	lastRead := uint64(100 + maxBlobsThroughputPerRequest - 1)
 	require.Equal(t, [][2]uint64{{lastRead, 0}, {lastRead, 1}}, readBlobSlotsAndIndices(t, c, stream))
 	require.Equal(t, maxBlobsThroughputPerRequest, segments.reads)
@@ -851,7 +851,7 @@ func TestBlobsByIdentifiersBoundsReadsForMismatchedRoots(t *testing.T) {
 			c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 			require.Empty(t, readBlobSlotsAndIndices(t, c, stream))
 			require.Equal(t, tc.reads, segments.reads)
 		})
@@ -877,7 +877,7 @@ func TestBlobsByIdentifiersImpossibleIndexReadsNoSegment(t *testing.T) {
 	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	require.Empty(t, readBlobSlotsAndIndices(t, c, stream))
 	require.Zero(t, segments.reads)
 }
@@ -903,7 +903,7 @@ func TestBlobsByIdentifiersServesAFullRequestOfFrozenSidecars(t *testing.T) {
 	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
-	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	require.Equal(t, served, readBlobSlotsAndIndices(t, c, stream))
 	require.Equal(t, maxBlobsThroughputPerRequest, segments.reads)
 }
@@ -924,7 +924,7 @@ func TestBlobsByRangeStopsReadingAtTheResponseLimit(t *testing.T) {
 	c := newBlobHandlers(t, db, nil, segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 32})
-	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
 	require.Len(t, readBlobSlotsAndIndices(t, c, stream), maxBlobsThroughputPerRequest)
 	require.Equal(t, maxBlobsThroughputPerRequest/len(getTestBlobSidecars(blocks[0].SignedBeaconBlockHeader())), segments.reads)
 }

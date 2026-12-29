@@ -106,6 +106,7 @@ type ForkChoiceStorageReader interface {
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
 	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
@@ -176,6 +177,7 @@ type ForkChoiceStorageWriter interface {
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
 	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
@@ -209,8 +211,6 @@ type ForkChoiceStorageWriter interface {
 	// is due, or zero when nothing is queued.
 	RetryPendingExecutionPayloadEnvelope(ctx context.Context, blockRoot common.Hash) time.Time
 	ValidateExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
-	// The POST handler checks storage while holding the claim and must finish it even on a duplicate.
-	ClaimExecutionPayloadEnvelopeForPost(context.Context, common.Hash, uint64) (ExecutionPayloadEnvelopeAdmissionToken, error)
 	ClaimExecutionPayloadEnvelopeForGossip(context.Context, common.Hash, uint64) (ExecutionPayloadEnvelopeAdmissionToken, error)
 	TryClaimExecutionPayloadEnvelopeForGossip(common.Hash, uint64) (ExecutionPayloadEnvelopeAdmissionToken, error)
 	FinishExecutionPayloadEnvelopeForGossip(ExecutionPayloadEnvelopeAdmissionToken, bool)
@@ -220,6 +220,7 @@ type ForkChoiceStorageWriter interface {
 	RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error
+	OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error
 	// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes produced by this
 	// node and calls NewPayload when an EL is configured. Received envelopes, including
 	// self-builds, go through OnExecutionPayload.

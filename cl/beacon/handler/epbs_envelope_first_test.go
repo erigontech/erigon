@@ -705,6 +705,22 @@ func (r eofRecorder) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func TestPostEnvelopeReceiptBeforeValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		deadline := time.Now().Add(100 * time.Millisecond)
+		f.duringConsensusValidation = func() { time.Sleep(300 * time.Millisecond) }
+		f.forkchoice.OnExecutionPayloadAtFn = func(ctx context.Context, e *cltypes.SignedExecutionPayloadEnvelope, check, validate bool, at time.Time) error {
+			f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, at)
+			return f.forkchoice.OnExecutionPayload(ctx, e, check, validate)
+		}
+		response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.True(t, time.Now().After(deadline))
+		require.True(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+	})
+}
+
 func TestPostEnvelopeStoredArrival(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -1333,6 +1349,13 @@ func TestPostEnvelopeConsensusModeRetryPublishesFailedEnvelope(t *testing.T) {
 				require.Equal(t, tc.failColumn, retry.ContentsRequired)
 
 				f.failEnvelope, f.failPublish = nil, nil
+				f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+					return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen
+				}
+				f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+					require.True(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Second)), "the stored retry must credit receipt before another validation")
+					return nil
+				}
 				second := f.postContents(t.Context(), body, query)
 
 				require.Equal(t, http.StatusOK, second.Code, second.Body.String())

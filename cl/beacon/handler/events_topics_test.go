@@ -99,3 +99,21 @@ func TestEventStreamRejectsMissingOrInvalidTopics(t *testing.T) {
 		})
 	}
 }
+
+func TestEventStreamSendsHeadersBeforeTheFirstEvent(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	handler := &ApiHandler{emitters: beaconevents.NewEventEmitter(), beaconChainCfg: &cfg}
+	server := httptest.NewServer(http.HandlerFunc(handler.EventSourceGetV1Events))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/eth/v1/events?topics=finalized_checkpoint", nil)
+	require.NoError(t, err)
+
+	response, err := http.DefaultClient.Do(request)
+
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, "text/event-stream", response.Header.Get("Content-Type"))
+}

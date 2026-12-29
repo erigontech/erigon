@@ -1130,7 +1130,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	gossipWithContents := canonical && validation == BlockPublishingValidationGossip && contents != nil
-	admissionToken, err := a.forkchoiceStore.ClaimExecutionPayloadEnvelopeForPost(
+	admissionToken, err := a.forkchoiceStore.ClaimExecutionPayloadEnvelopeForGossip(
 		r.Context(),
 		signedEnvelope.Message.BeaconBlockRoot,
 		signedEnvelope.Message.BuilderIndex,
@@ -1149,14 +1149,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		return true
 	}
-	// Do not wake the waiter until the matching receipt is visible. Otherwise
-	// both requests can read the same stored envelope before either records it.
-	if err == nil && a.forkchoiceStore.HasEnvelope(gossipKey.BeaconBlockRoot) {
-		err = forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
-	} else if err == nil && r.Context().Err() != nil {
-		a.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(admissionToken, false)
-		err = r.Context().Err()
-	}
 	claimed := err == nil
 	retry := executionPayloadEnvelopeRetry{}
 	retrying := false
@@ -1168,9 +1160,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			answerFromState := gossipWithContents && signedEnvelope.Message.BeaconBlockRoot != a.forkchoiceStore.AnchorRoot()
 			matched := false
 			if lookupRequired {
-				persisted := a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot)
-				matched = recordStoredArrival(persisted)
-				a.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(admissionToken, persisted != nil)
+				matched = recordStoredArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
 			}
 			if lookupRequired && !matched {
 				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
@@ -1189,7 +1179,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// A plain AlreadySeen can also race a store. Do not clear admission on a miss.
 			// Only read for timing if this request can improve the stored receipt.
 			if !matched && !retryClaimed &&
-				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt.Add(time.Nanosecond))) {
+				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
 				matched = recordStoredArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 			}
 			if !retrying {
@@ -1362,7 +1352,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	// Set when the EL verdict is pending, or when fork choice ignored an envelope that this request already
 	// published. The claim is then not marked as seen.
 	integrationPending := false
-	if err := a.processExecutionPayloadEnvelope(workCtx, signedEnvelope); err != nil {
+	if err := a.processExecutionPayloadEnvelope(workCtx, signedEnvelope, receivedAt); err != nil {
 		switch {
 		case validation != BlockPublishingValidationGossip &&
 			a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash):
@@ -1798,10 +1788,10 @@ func (a *ApiHandler) publishEnvelopeColumns(ctx context.Context, forkDigest comm
 	return fmt.Errorf("%w: %v: %w", errExecutionPayloadColumnPublish, failed, firstErr)
 }
 
-func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
+func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
 	finishBlockWork := a.payloadPreparationGate.beginBlockWork()
 	defer finishBlockWork()
-	return a.forkchoiceStore.OnExecutionPayload(ctx, signedEnvelope, true, true)
+	return a.forkchoiceStore.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
 }
 
 // ---- Execution Payload Bid ----

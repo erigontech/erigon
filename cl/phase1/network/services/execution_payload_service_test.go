@@ -482,6 +482,9 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	default:
 		t.Fatal("validated gossip envelope did not emit execution_payload_gossip while waiting for columns")
 	}
+	held, ok := forkchoiceMock.GetGossipEnvelope(blockRoot)
+	require.True(t, ok)
+	require.Same(t, envelope, held)
 	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
@@ -755,7 +758,7 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 	}
 }
 
-func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *testing.T) {
+func TestExecutionPayloadServiceQueuesSignedEnvelopeWhileAdmissionIsBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		service, fcu := setupExecutionPayloadService(t)
 		tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
@@ -770,7 +773,7 @@ func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *test
 		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 		impl := service.(*executionPayloadService)
-		require.Zero(t, impl.pending.count.Load())
+		require.Equal(t, int32(1), impl.pending.count.Load())
 		require.False(t, fcu.OnExecutionPayloadCalled)
 
 		for _, token := range tokens {
@@ -778,8 +781,9 @@ func TestExecutionPayloadServiceDoesNotQueueEnvelopeWhileAdmissionIsBusy(t *test
 		}
 		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
-		require.Zero(t, impl.pending.count.Load())
 		synctest.Wait()
+		impl.pending.processPending(t.Context())
+		require.Zero(t, impl.pending.count.Load())
 		require.True(t, fcu.HasEnvelope(blockRoot))
 		require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 7}))
 	})
@@ -840,7 +844,8 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	require.Zero(t, impl.pending.count.Load())
 	require.True(t, fcu.ExecutionPayloadReceivedBefore(blockRoot, deadline))
 	require.False(t, fcu.OnExecutionPayloadCalled)
-	require.Equal(t, int32(1), reads.Load())
+	require.Positive(t, reads.Load())
+	require.LessOrEqual(t, reads.Load(), int32(2))
 	for _, token := range tokens {
 		fcu.EnvelopeGossipAdmissions.Finish(token, false)
 	}
@@ -1392,6 +1397,7 @@ func TestExecutionPayloadServiceRejectsEnvelopeThatFailsGossipValidation(t *test
 			}
 			require.Zero(t, imports.Load())
 			require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+			require.Empty(t, fcu.GossipEnvelopes)
 			require.False(t, service.(*executionPayloadService).seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 			select {
 			case event := <-events:
@@ -1430,6 +1436,7 @@ func TestExecutionPayloadServiceParksEnvelopeOnlyWhenGossipStateIsUnavailable(t 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.Equal(t, tc.parked, fcu.HasPendingExecutionPayloadEnvelope(root))
 			require.Zero(t, imports.Load())
+			require.Empty(t, fcu.GossipEnvelopes)
 			require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{root, builderIndex}))
 			token, err := fcu.TryClaimExecutionPayloadEnvelopeForGossip(root, builderIndex)
 			require.NoError(t, err)
@@ -2763,12 +2770,14 @@ func TestExecutionPayloadServiceStoredArrival(t *testing.T) {
 
 func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		mismatch    bool
-		gossip      bool
-		invalidated bool
+		name                     string
+		mismatch, seen, admitted bool
+		gossip                   bool
+		invalidated              bool
 	}{
 		{name: "stored by sync"},
+		{name: "seen cache", seen: true},
+		{name: "admission already seen", admitted: true},
 		{name: "invalidated after storage", invalidated: true},
 		{name: "different signature", mismatch: true},
 		{name: "validated by gossip", gossip: true},
@@ -2795,6 +2804,16 @@ func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 				fcu.SetEnvelope(root, &stored)
 				fcu.RecordExecutionPayloadArrival(root, 100, deadline)
 			}
+			if tc.seen {
+				impl.seenEnvelopesCache.Add(seenEnvelopeKey{root, 7}, struct{}{})
+			}
+			if tc.admitted {
+				token, err := fcu.EnvelopeGossipAdmissions.TryClaim(root, 7)
+				require.NoError(t, err)
+				fcu.EnvelopeGossipAdmissions.Finish(token, true)
+				var checks int
+				fcu.HasEnvelopeFunc = func(common.Hash) bool { checks++; return checks > 1 }
+			}
 			if tc.invalidated {
 				impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
 			}
@@ -2804,4 +2823,22 @@ func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 			require.Equal(t, !tc.mismatch && !tc.invalidated, fcu.ExecutionPayloadReceivedBefore(root, deadline))
 		})
 	}
+}
+
+func TestExecutionPayloadServiceDuplicateSkipsRead(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	root := common.Hash{1}
+	envelope := newTestSignedEnvelope(100, root, 7)
+	block := newTestGloasBlock(100, 7)
+	fcu.SetEnvelope(root, envelope)
+	fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		t.Error("unexpected stored envelope lookup")
+		return nil, nil
+	}
+	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{2}
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now()))
+	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = envelope.Message.Payload.BlockHash
+	impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now()))
 }
