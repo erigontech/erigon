@@ -1352,18 +1352,15 @@ func (e *EngineServer) HandleForkChoice(
 		return nil, err
 	}
 
-	// We do not have header, download.
-	if headerNumber == nil {
-		e.logger.Debug(fmt.Sprintf("[%s] Fork choice: need to download header with hash %x", logPrefix, headerHash))
-		if !e.test {
-			e.blockDownloader.StartDownloading(headerHash, nil, engine_block_downloader.FcuTrigger)
-		}
-		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
-	}
-
 	// Header itself may already be in the snapshots, if CL starts off at much earlier state than Erigon
-	header := e.chainRW.GetHeader(ctx, headerHash, *headerNumber)
+	var header *types.Header
+	if headerNumber != nil {
+		header = e.chainRW.GetHeader(ctx, headerHash, *headerNumber)
+	}
 	if header == nil {
+		if err := e.checkCachedRejection(logPrefix, headerHash, common.Hash{}, false); err != nil {
+			return e.payloadStatusFromError(ctx, headerHash, common.Hash{}, err)
+		}
 		e.logger.Debug(fmt.Sprintf("[%s] Fork choice: need to download header with hash %x", logPrefix, headerHash))
 		if !e.test {
 			e.blockDownloader.StartDownloading(headerHash, nil, engine_block_downloader.FcuTrigger)

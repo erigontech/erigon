@@ -250,6 +250,39 @@ func newForkchoiceResultServer(t *testing.T, parent *types.Header, result execmo
 	return srv, downloader, fetcher, head
 }
 
+func TestForkchoiceRechecksRejectionBeforeDownload(t *testing.T) {
+	for _, missing := range []string{"number", "header"} {
+		t.Run(missing, func(t *testing.T) {
+			srv, downloader, fetcher, head := newForkchoiceResultServer(t, makeParentHeader(999), execmodule.ForkChoiceResult{})
+			stub := srv.executionService.(*stubExecutionModule)
+			const reason = "forkchoice rejected header"
+			if missing == "number" {
+				stub.headerNumberFunc = func(_ context.Context, hash common.Hash) (*uint64, error) {
+					downloader.ReportBadHeaderResult(hash, &head.ParentHash, reason)
+					return nil, nil
+				}
+			} else {
+				getHeader := stub.getHeaderFunc
+				stub.getHeaderFunc = func(ctx context.Context, hash *common.Hash, number *uint64) (*types.Header, error) {
+					if number == nil {
+						return getHeader(ctx, hash, number)
+					}
+					downloader.ReportBadHeaderResult(*hash, &head.ParentHash, reason)
+					return nil, nil
+				}
+			}
+
+			resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: head.Hash()}, nil)
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+			require.Equal(t, &head.ParentHash, resp.PayloadStatus.LatestValidHash)
+			require.EqualError(t, resp.PayloadStatus.ValidationError.Error(), reason)
+			require.Equal(t, engine_block_downloader.Idle, downloader.Status())
+			require.Empty(t, fetcher.requested)
+		})
+	}
+}
+
 func TestForkchoiceMissingSegmentDownloadsMissingHash(t *testing.T) {
 	t.Parallel()
 
