@@ -108,31 +108,31 @@ var maintenanceDuration = metrics.GetOrCreateSummary("caplin_sidecar_maintenance
 
 func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlot uint64) {
 	defer maintenanceDuration.ObserveDuration(time.Now())
-	// Keep the stage runner's panic isolation when executing off the loop.
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Error("[Caplin] panic pruning sidecars", "err", r, "stack", dbg.Stack())
+	run := func(msg string, prune func() error) {
+		if ctx.Err() != nil {
+			return
 		}
-	}()
-	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
-	// stage does not retain data forever.
-	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
-	// Storage and snapshot retirement can be canceled before this worker.
-	warn := func(msg string, err error) {
-		if err != nil && ctx.Err() == nil && !commonerrors.IsOnlyCanceled(err) {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error(msg, "panic", r, "stack", dbg.Stack())
+			}
+		}()
+		if err := prune(); err != nil && ctx.Err() == nil && !commonerrors.IsOnlyCanceled(err) {
 			logger.Warn(msg, "err", err)
 		}
 	}
-	warn("failed to prune blob sidecars", pruneBlobSidecars(ctx, logger, cfg, blobFloor))
-	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if ctx.Err() != nil {
-		return
-	}
+
+	// Use the wall clock so retention still advances if the stage head stalls.
+	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
+	run("failed to prune blob sidecars", func() error {
+		return pruneBlobSidecars(ctx, logger, cfg, blobFloor)
+	})
 	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
-		warn("failed to retire blob snapshots", cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor))
+		run("failed to retire blob snapshots", func() error {
+			return cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor)
+		})
 	}
-	if ctx.Err() == nil {
-		columnFloor := cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)
-		warn("failed to prune data column sidecars", cfg.peerDas.PruneBelow(ctx, columnFloor))
-	}
+	run("failed to prune data column sidecars", func() error {
+		return cfg.peerDas.PruneBelow(ctx, cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot))
+	})
 }

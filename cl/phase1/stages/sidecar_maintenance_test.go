@@ -220,7 +220,7 @@ func TestSidecarMaintenanceSurvivesAPanic(t *testing.T) {
 			return nil
 		})
 		defer stop()
-		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
+		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil).Times(2)
 		for range 2 {
 			cfg.sidecarWake <- struct{}{}
 			synctest.Wait()

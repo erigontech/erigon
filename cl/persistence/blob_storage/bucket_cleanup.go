@@ -101,9 +101,9 @@ func (b *bucketStore) retireBucket(name string) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // another prune already detached it
 		}
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || isWindowsDiskFull(err) {
-			// A rename can need space on a full disk where a deletion does not.
-			log.Warn("[blob_storage] Disk full, removing bucket in place", "store", b.kind, "bucket", name, "err", err)
+		if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || isWindowsDiskFull(err) {
+			// Overlay filesystems can reject directory renames even within one mount.
+			log.Warn("[blob_storage] Cannot rename expired bucket, removing it in place", "store", b.kind, "bucket", name, "err", err)
 			if err := b.fs.RemoveAll(name); err != nil {
 				return err
 			}
@@ -213,30 +213,28 @@ func (b *bucketStore) cleanRetiredBucket(ctx context.Context, bucket string) {
 }
 
 func (b *bucketStore) deleteRetiredBucket(ctx context.Context, dir string) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f, err := afero.NewIOFS(b.fs).Open(dir)
-		if errors.Is(err, fs.ErrInvalid) { // IOFS refuses a name that is not valid UTF-8
-			return b.fs.RemoveAll(dir)
-		}
-		if err != nil {
-			return err
-		}
-		reopen, err := b.unlinkEntries(ctx, dir, f)
-		if err != nil {
-			return err
-		}
-		if !reopen {
-			return b.fs.Remove(dir)
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	f, err := afero.NewIOFS(b.fs).Open(dir)
+	if errors.Is(err, fs.ErrInvalid) { // IOFS refuses a name that is not valid UTF-8
+		return b.fs.RemoveAll(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if err := b.unlinkEntries(ctx, dir, f); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// If unlink reordered the listing, a nonempty directory is retried on the next scan.
+	return b.fs.Remove(dir)
 }
 
-// Keep the directory open after a failed batch to get past persistent errors.
-// Otherwise reopen after each full batch, since unlink can reorder entries.
-func (b *bucketStore) unlinkEntries(ctx context.Context, dir string, f fs.File) (reopen bool, err error) {
+// Read all batches from one handle so large buckets are scanned only once.
+func (b *bucketStore) unlinkEntries(ctx context.Context, dir string, f fs.File) error {
 	defer f.Close()
 	const batch = 256
 	var firstErr error
@@ -245,9 +243,10 @@ func (b *bucketStore) unlinkEntries(ctx context.Context, dir string, f fs.File) 
 		files, readErr := f.(fs.ReadDirFile).ReadDir(batch)
 		for _, file := range files {
 			if err := ctx.Err(); err != nil {
-				return false, err
+				return err
 			}
 			child := path.Join(dir, file.Name())
+			var err error
 			if file.IsDir() {
 				childStart := time.Now()
 				err = b.deleteRetiredBucket(ctx, child)
@@ -263,18 +262,15 @@ func (b *bucketStore) unlinkEntries(ctx context.Context, dir string, f fs.File) 
 			}
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return false, readErr
+			return readErr
 		}
 		if readErr != nil || len(files) == 0 {
-			return false, firstErr
+			return firstErr
 		}
 		// Aim for a quarter of wall time spent unlinking, including on slow disks.
 		if len(files) == batch {
 			if err := common.Sleep(ctx, max(time.Millisecond, 3*time.Since(start))); err != nil {
-				return false, err
-			}
-			if firstErr == nil {
-				return true, nil
+				return err
 			}
 		}
 	}

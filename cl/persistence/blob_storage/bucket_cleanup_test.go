@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -167,12 +168,12 @@ func TestBucketCleanupRenameFailure(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestFullDiskDeletesBucketInPlace(t *testing.T) {
-	for _, full := range []error{syscall.ENOSPC, syscall.EDQUOT} {
-		t.Run(full.Error(), func(t *testing.T) {
+func TestBucketCleanupFallsBackToDeletionInPlace(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT, syscall.EXDEV} {
+		t.Run(cause.Error(), func(t *testing.T) {
 			removals := newRemoveAllFailingFs(afero.NewMemMapFs())
 			removals.failOn["1"] = syscall.EIO
-			fs := newRenameFailingFs(removals, &os.LinkError{Op: "rename", Err: full})
+			fs := newRenameFailingFs(removals, &os.LinkError{Op: "rename", Err: cause})
 			makeBuckets(t, fs, "1/packs", "2")
 			store := newBucketStore(t, fs)
 			store.kind = "fallback-test"
@@ -211,12 +212,13 @@ func TestPendingBucketsIncludeRetirementsDuringADeletion(t *testing.T) {
 
 type pendingLockFS struct {
 	afero.Fs
+	dir  string
 	hook func()
 }
 
 func (fs *pendingLockFS) Open(name string) (afero.File, error) {
 	f, err := fs.Fs.Open(name)
-	if err != nil || name != "." || fs.hook == nil {
+	if err != nil || name != fs.dir || fs.hook == nil {
 		return f, err
 	}
 	return &afterListingFile{File: f, hook: fs.hook}, nil
@@ -239,7 +241,7 @@ func (fs *pendingLockFS) Rename(oldName, newName string) error {
 }
 
 func TestPendingBucketsSerializeListingAndRename(t *testing.T) {
-	fs := &pendingLockFS{Fs: afero.NewMemMapFs()}
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs(), dir: "."}
 	makeBuckets(t, fs, "1")
 	store := newBucketStore(t, fs)
 	store.kind = "listing-test"
@@ -346,6 +348,63 @@ func TestBucketCleanupKeepsBlobHistoryAndDropsExpiredRows(t *testing.T) {
 	})
 }
 
+func TestBucketCleanupKeepsOneHandleAcrossBatches(t *testing.T) {
+	fs := newCountingFs(afero.NewMemMapFs())
+	makeBuckets(t, fs, ".pruning-1")
+	for i := range 513 {
+		require.NoError(t, afero.WriteFile(fs, ".pruning-1/"+strconv.Itoa(i), nil, 0o600))
+	}
+	fs.reset()
+	require.NoError(t, newBucketStore(t, fs).deleteRetiredBucket(t.Context(), ".pruning-1"))
+	require.Equal(t, []string{".pruning-1"}, fs.paths(opOpen))
+	require.Empty(t, rootEntryNames(t, fs))
+}
+
+func TestBucketCleanupReportsReadFailure(t *testing.T) {
+	fs := &readdirFailingFs{Fs: afero.NewMemMapFs(), dir: ".pruning-1"}
+	makeBuckets(t, fs, fs.dir)
+	require.NoError(t, afero.WriteFile(fs, fs.dir+"/file", nil, 0o600))
+	store := newBucketStore(t, fs)
+	require.ErrorIs(t, store.deleteRetiredBucket(t.Context(), fs.dir), syscall.EIO)
+	require.Equal(t, []string{fs.dir}, rootEntryNames(t, fs))
+	require.NoError(t, store.deleteRetiredBucket(t.Context(), fs.dir))
+}
+
+func TestBucketCleanupMissingPaths(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	store := newBucketStore(t, afero.NewBasePathFs(fs, "absent"))
+	before := bucketCleanupErrors.GetValue()
+	require.Empty(t, store.retiredBuckets())
+	require.Equal(t, before, bucketCleanupErrors.GetValue())
+	require.NoError(t, store.retireBucket("1"))
+}
+
+func TestBucketCleanupFileGoneAfterListing(t *testing.T) {
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs(), dir: ".pruning-1"}
+	makeBuckets(t, fs, fs.dir)
+	file := fs.dir + "/file"
+	require.NoError(t, afero.WriteFile(fs, file, nil, 0o600))
+	fs.hook = sync.OnceFunc(func() { require.NoError(t, fs.Remove(file)) })
+	require.NoError(t, newBucketStore(t, fs).deleteRetiredBucket(t.Context(), fs.dir))
+}
+
+func TestBucketCleanupCanceledDuringListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs(), dir: ".pruning-1", hook: cancel}
+	makeBuckets(t, fs, fs.dir)
+	require.ErrorIs(t, newBucketStore(t, fs).deleteRetiredBucket(ctx, fs.dir), context.Canceled)
+	require.Equal(t, []string{fs.dir}, rootEntryNames(t, fs))
+}
+
+func TestBucketCleanupCanceledBeforeOpen(t *testing.T) {
+	fs := newCountingFs(afero.NewMemMapFs())
+	makeBuckets(t, fs, ".pruning-1")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, newBucketStore(t, fs).deleteRetiredBucket(ctx, ".pruning-1"), context.Canceled)
+	require.Zero(t, fs.count(opOpen))
+}
+
 func TestBucketCleanupContinuesPastPersistentErrors(t *testing.T) {
 	fs := newRemoveFailingFs(afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
 	fs.failOn[".pruning-1/bad"] = os.ErrPermission
@@ -406,6 +465,27 @@ func TestCanceledPrunePreservesFloor(t *testing.T) {
 	require.Empty(t, rootEntryNames(t, fs))
 }
 
+func TestBucketCleanupListingPanicReleasesPruneLock(t *testing.T) {
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs(), dir: ".", hook: func() { panic("listing failed") }}
+	store := newBucketStore(t, fs)
+	require.Panics(t, func() { _ = store.pruneBetween(t.Context(), 0, subdivisionSlot) })
+	require.True(t, store.pruneMutex.TryLock(), "later writes and prunes must still be able to run")
+	store.pruneMutex.Unlock()
+}
+
+func TestCanceledPruneDuringListingPreservesFloor(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	fs := &pendingLockFS{Fs: afero.NewMemMapFs(), dir: ".", hook: cancel}
+	makeBuckets(t, fs, "1")
+	store := newBucketStore(t, fs)
+	store.onPrune = func(uint64) { t.Error("published a floor after cancellation") }
+	err := store.pruneBetween(ctx, 0, 2*subdivisionSlot)
+	require.ErrorIs(t, err, ErrPruneNotStarted)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, store.pruneFloor.Load())
+	require.Equal(t, []string{"1"}, rootEntryNames(t, fs))
+}
+
 func TestShutdownStopsPruneBeforeTheNextBucket(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	makeBuckets(t, fs, "1", "2")
@@ -462,6 +542,8 @@ func TestShutdownStopsEarliestSlotScanWithoutWarning(t *testing.T) {
 	require.NoError(t, err, "cancellation must not leak into a later scan")
 	require.True(t, found)
 	require.EqualValues(t, subdivisionSlot, slot)
+	_, _, err = s.EarliestStoredSlot(ctx)
+	require.ErrorIs(t, err, context.Canceled, "a cache hit must respect cancellation")
 }
 
 func TestBucketCleanupNetworks(t *testing.T) {

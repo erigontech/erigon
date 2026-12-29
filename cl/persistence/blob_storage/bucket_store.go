@@ -355,21 +355,15 @@ func isStoredSidecar(f fs.DirEntry) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
 
-func (b *bucketStore) pruneBetween(ctx context.Context, keepBelow, slot uint64) error {
-	if slot == 0 {
-		return nil
+func (b *bucketStore) advancePruneFloor(ctx context.Context, slot uint64) ([]uint64, uint64, error) {
+	b.pruneMutex.Lock()
+	defer b.pruneMutex.Unlock()
+	buckets, err := b.buckets()
+	if err != nil {
+		return nil, 0, err
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
-	}
-	b.pruneMutex.Lock()
-	buckets, err := b.buckets()
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		b.pruneMutex.Unlock()
-		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+		return nil, 0, err
 	}
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
@@ -380,7 +374,20 @@ func (b *bucketStore) pruneBetween(ctx context.Context, keepBelow, slot uint64) 
 	if b.onPrune != nil {
 		b.onPrune(max(slot, cutoff*subdivisionSlot))
 	}
-	b.pruneMutex.Unlock()
+	return buckets, cutoff, nil
+}
+
+func (b *bucketStore) pruneBetween(ctx context.Context, keepBelow, slot uint64) error {
+	if slot == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+	}
+	buckets, cutoff, err := b.advancePruneFloor(ctx, slot)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+	}
 
 	if cutoff == 0 {
 		return nil
