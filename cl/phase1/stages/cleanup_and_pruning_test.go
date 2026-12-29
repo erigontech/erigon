@@ -414,18 +414,19 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		published []uint64
 		wantFloor uint64
 		wantFirst uint64
-		wantKept  int
+		wantLog   bool
 	}{
-		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantKept: 2},
-		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantKept: 2},
-		{name: "minimal with no published segments", head: 166_080, stored: true, wantFloor: 35_008, wantKept: 3},
-		{name: "minimal with two published segments", head: 166_080, stored: true, published: []uint64{0, limit}, wantFloor: 35_008, wantFirst: 2 * limit, wantKept: 1},
-		{name: "minimal with only the second segment published", head: 166_080, stored: true, published: []uint64{limit}, wantFloor: 35_008, wantKept: 3},
-		{name: "minimal on restart with published segments", head: 160_000, stored: true, unopened: true, published: []uint64{0, limit}, wantFloor: 28_928, wantFirst: 2 * limit},
+		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantLog: true},
+		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantLog: true},
+		{name: "minimal with no published segments", head: 166_080, stored: true, wantFloor: 35_008, wantLog: true},
+		{name: "minimal with two published segments", head: 166_080, stored: true, published: []uint64{0, limit}, wantFloor: 35_008, wantFirst: 2 * limit, wantLog: true},
+		{name: "minimal with only the second segment published", head: 166_080, stored: true, published: []uint64{limit}, wantFloor: 35_008, wantLog: true},
+		{name: "minimal on restart with published segments", head: 160_000, stored: true, unopened: true, published: []uint64{0, limit}, wantFloor: 28_928, wantFirst: 2 * limit, wantLog: true},
 		{name: "minimal without a stored regime", head: 160_000, wantFloor: 28_928},
-		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantKept: 1},
-		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantKept: 3},
+		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantLog: true},
+		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantLog: true},
 		{name: "distance at a published segment end", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, published: []uint64{0}, wantFloor: 10_000, wantFirst: limit},
+		{name: "publication hole above the floor", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, published: []uint64{0, limit, 3 * limit}, wantFloor: 10_000, wantFirst: limit},
 		{name: "distance past published tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, published: []uint64{0, limit, 2 * limit, 3 * limit}, wantFloor: 700_000, wantFirst: 3 * limit},
 		{name: "distance without a stored regime", head: 1_000_000, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000},
 		{name: "keep-all", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true}},
@@ -493,11 +494,11 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 				if record.Msg == "Keeping snapshots from the first unpublished segment" {
 					require.False(t, logged)
 					require.Equal(t, log.LvlDebug, record.Lvl)
-					require.Equal(t, []any{"kept", tc.wantKept, "type", snaptype.BlobSidecars.Name()}, record.Ctx)
+					require.Equal(t, []any{"from", tc.wantFirst, "type", snaptype.BlobSidecars.Name()}, record.Ctx)
 					logged = true
 				}
 			}
-			require.Equal(t, tc.wantKept > 0, logged)
+			require.Equal(t, tc.wantLog, logged)
 			require.Equal(t, end, sn.FrozenBlobs())
 			sn.Close()
 

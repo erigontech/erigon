@@ -682,15 +682,23 @@ func (s *CaplinSnapshots) RetireBlobsBelow(floor uint64, publishedOnly bool, onD
 	})
 	view := s.View()
 	defer view.Close()
-	visible := len(view.BlobSidecars())
-	if dirty != visible {
-		s.logger.Debug("Skipping blob retirement while dirty and visible segment counts differ", "dirty", dirty, "visible", visible)
+	blobs := view.BlobSidecars()
+	if dirty != len(blobs) {
+		s.logger.Debug("Skipping blob retirement while dirty and visible segment counts differ", "dirty", dirty, "visible", len(blobs))
 		return false, nil
 	}
-	var published *snapcfg.Preverified
+	blockTo := min(floor+1, s.FrozenBlobs())
 	if publishedOnly {
 		cfg, _ := snapcfg.KnownCfg(s.Cfg().ChainName)
-		published = &cfg.Preverified
+		for _, seg := range blobs {
+			if !cfg.Preverified.Items.Contains(seg.Src().FileName()) {
+				if seg.From()+1 < blockTo {
+					s.logger.Debug("Keeping snapshots from the first unpublished segment", "from", seg.From(), "type", snaptype.BlobSidecars.Name())
+				}
+				blockTo = min(blockTo, seg.From()+1)
+				break
+			}
+		}
 	}
-	return view.base.RetireFilesBelow(snaptype.BlobSidecars, min(floor+1, s.FrozenBlobs()), published, onDelete)
+	return view.base.RetireFilesBelow(snaptype.BlobSidecars, blockTo, onDelete)
 }

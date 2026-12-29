@@ -159,25 +159,11 @@ func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
 	require.True(t, isBlobBacklog(from, backlogTo), "two pending segments are a catch-up")
 }
 
-func writeEmptyBlobSegment(t *testing.T, dirs datadir.Dirs, from uint64) string {
-	t.Helper()
-	f := snaptype.BlobSidecars.FileInfo(dirs.Snap, from, from+snaptype.CaplinMergeLimit)
-	c, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
-	require.NoError(t, err)
-	defer c.Close()
-	for range snaptype.CaplinMergeLimit {
-		require.NoError(t, c.AddWord(nil))
-	}
-	require.NoError(t, c.Compress())
-	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
-	return f.Path
-}
-
 func TestRetireBlobSnapshotsBelowNotifiesDownloaderWithoutBlockRetention(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
-	first := writeEmptyBlobSegment(t, dirs, 0)
-	second := writeEmptyBlobSegment(t, dirs, limit)
+	first := writeCaplinSegment(t, dirs, snaptype.BlobSidecars, 0, log.New())
+	second := writeCaplinSegment(t, dirs, snaptype.BlobSidecars, limit, log.New())
 	name := filepath.Base(first)
 
 	freeze := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
@@ -195,18 +181,29 @@ func TestRetireBlobSnapshotsBelowNotifiesDownloaderWithoutBlockRetention(t *test
 
 	require.NoError(t, a.RetireBlobSnapshotsBelow(limit-1, true))
 	require.Empty(t, d.deletedNames())
+	d.deleteErr = context.Canceled
+	require.ErrorIs(t, a.RetireBlobSnapshotsBelow(limit, true), d.deleteErr)
+	require.FileExists(t, first)
+	require.FileExists(t, second)
+
+	d.deleteErr = nil
+	reader := sn.View()
+	defer reader.Close()
 	require.NoError(t, a.RetireBlobSnapshotsBelow(limit, true))
+	require.Len(t, d.deleted, 2)
+	require.Contains(t, d.deleted[1], name)
+	require.FileExists(t, first)
+	reader.Close()
 	require.NoFileExists(t, first)
 	require.FileExists(t, second)
-	require.Contains(t, d.deletedNames(), name)
 }
 
 func TestRetireBlobSnapshotsBelowBacksOffAfterAFailedOpen(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
-	first := writeEmptyBlobSegment(t, dirs, 0)
-	writeEmptyBlobSegment(t, dirs, snaptype.CaplinMergeLimit)
+	first := writeCaplinSegment(t, dirs, snaptype.BlobSidecars, 0, log.New())
+	writeCaplinSegment(t, dirs, snaptype.BlobSidecars, snaptype.CaplinMergeLimit, log.New())
 	valid, err := os.ReadFile(first)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(first, []byte("corrupt"), 0o644))
@@ -442,7 +439,7 @@ func (b *blobStep) hasHotBlob(t *testing.T, slot uint64, root common.Hash) bool 
 }
 
 // writeCaplinSegment writes one indexed segment of empty words.
-func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, segmentType snaptype.Type, from uint64, logger log.Logger) {
+func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, segmentType snaptype.Type, from uint64, logger log.Logger) string {
 	t.Helper()
 	f, _, ok := snaptype.ParseFileName(dirs.Snap, segmentType.FileName(version.ZeroVersion, from, from+snaptype.CaplinMergeLimit))
 	require.True(t, ok)
@@ -455,6 +452,7 @@ func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, segmentType snaptype.Ty
 	}
 	require.NoError(t, c.Compress())
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, logger))
+	return f.Path
 }
 
 func blobSegmentStarts(sn *freezeblocks.CaplinSnapshots) []uint64 {
