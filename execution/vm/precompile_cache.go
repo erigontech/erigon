@@ -115,7 +115,7 @@ func newCachedPrecompile(p PrecompiledContract, normalize func([]byte) ([]byte, 
 
 func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
 	in, ok := c.normalize(input)
-	if !ok || len(in) > maxCachedPrecompileInput {
+	if !ok || len(in) > maxCachedPrecompileInput || c.rejectsCheaply(in) {
 		return c.PrecompiledContract.Run(input)
 	}
 	gas := c.RequiredGas(input)
@@ -128,7 +128,7 @@ func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
 		return bytes.Clone(output), nil
 	}
 	output, err := c.PrecompiledContract.Run(input)
-	if err == nil && len(output) <= 1024 && (len(output) != 0 || !c.rejectsCheaply(in)) && admit(key, gas) {
+	if err == nil && len(output) <= 1024 && admit(key, gas) {
 		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
 	}
 	return output, err
