@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/afero"
@@ -282,7 +283,7 @@ func TestRemoteCheckpointSyncTriesEndpointsFreshestFirst(t *testing.T) {
 		}
 	}
 	setCheckpointURLs(t,
-		newCheckpointEndpoint(t, "", failState("unprobed")),
+		newCheckpointEndpoint(t, "", failState("failed")),
 		newCheckpointEndpoint(t, finalizedAt(10), failState("stale")),
 		newCheckpointEndpoint(t, finalizedAt(20), failState("fresh")),
 	)
@@ -292,16 +293,33 @@ func TestRemoteCheckpointSyncTriesEndpointsFreshestFirst(t *testing.T) {
 		tried = nil
 		_, err := syncer.GetLatestBeaconState(t.Context())
 		require.ErrorContains(t, err, "bad status code 500")
-		require.Equal(t, []string{"fresh", "stale", "unprobed"}, tried)
+		require.Equal(t, []string{"fresh", "stale", "failed"}, tried)
 	}
 }
 
-func TestFreshestFirstRanksEpochZeroBeforeFailedProbe(t *testing.T) {
-	failed := newCheckpointEndpoint(t, "", http.NotFound)
-	zero := newCheckpointEndpoint(t, finalizedAt(0), http.NotFound)
-	syncer := &RemoteCheckpointSync{timeout: time.Second}
-	got := syncer.freshestFirst(t.Context(), []string{failed, zero})
-	require.Equal(t, []checkpointEndpoint{{uri: zero, probed: true}, {uri: failed}}, got)
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCheckpointProbeTimeout(t *testing.T) {
+	transport := http.DefaultClient.Transport
+	t.Cleanup(func() { http.DefaultClient.Transport = transport })
+	http.DefaultClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	for _, tc := range []struct{ timeout, want time.Duration }{
+		{CheckpointHttpTimeout, 10 * time.Second},
+		{time.Second, time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, timeout: tc.timeout}
+			start := time.Now()
+			_, err := syncer.fetchFinalizedEpoch(t.Context(), "http://checkpoint.example")
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, tc.want, time.Since(start))
+		})
+	}
 }
 
 func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
@@ -324,6 +342,7 @@ func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
 		{"both stale", 5, finalizedAt(10), 8, 8, 2},
 		{"first stale but newer", 15, finalizedAt(10), 10, 15, 2},
 		{"both stale and first newer", 15, finalizedAt(10), 8, 15, 2},
+		{"first in the future", 1 << 40, finalizedAt(10), 10, 10, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -334,6 +353,7 @@ func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
 				return newCheckpointEndpoint(t, probe, func(w http.ResponseWriter, _ *http.Request) {
 					requests.Add(1)
 					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Eth-Consensus-Version", st.Version().String())
 					_, _ = w.Write(body)
 				})
 			}
@@ -348,9 +368,9 @@ func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
 }
 
 func TestRemoteCheckpointSyncProbeKeepsURLQuery(t *testing.T) {
-	for _, prefix := range []string{"", "/eth/hoodi"} {
+	for _, tc := range []struct{ prefix, suffix string }{{"", ""}, {"/eth/hoodi", ""}, {"", "/"}} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != prefix+"/eth/v1/beacon/states/finalized/finality_checkpoints" || r.URL.Query().Get("key") != "x" {
+			if r.URL.Path != tc.prefix+"/eth/v1/beacon/states/finalized/finality_checkpoints" || r.URL.Query().Get("key") != "x" {
 				http.NotFound(w, r)
 				return
 			}
@@ -359,7 +379,7 @@ func TestRemoteCheckpointSyncProbeKeepsURLQuery(t *testing.T) {
 		t.Cleanup(server.Close)
 
 		syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, timeout: time.Second}
-		epoch, err := syncer.fetchFinalizedEpoch(t.Context(), server.URL+prefix+beaconStatePath+"?key=x")
+		epoch, err := syncer.fetchFinalizedEpoch(t.Context(), server.URL+tc.prefix+beaconStatePath+tc.suffix+"?key=x")
 		require.NoError(t, err)
 		require.Equal(t, uint64(7), epoch)
 	}

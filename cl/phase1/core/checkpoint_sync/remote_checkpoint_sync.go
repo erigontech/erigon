@@ -19,6 +19,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -125,6 +126,10 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync decode failed %w", err)
 		}
+		clock := eth_clock.NewEthereumClock(beaconState.GenesisTime(), beaconState.GenesisValidatorsRoot(), r.beaconConfig)
+		if currentSlot := clock.GetCurrentSlot(); slot > currentSlot {
+			return nil, fmt.Errorf("checkpoint sync state is from future slot %d, current slot %d", slot, currentSlot)
+		}
 		log.Info("[Checkpoint Sync] Beacon state retrieved", "slot", slot)
 		return beaconState, nil
 	}
@@ -138,7 +143,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 				best = candidate
 			}
 			epoch := candidate.Slot() / r.beaconConfig.SlotsPerEpoch
-			if !endpoint.probed || epoch >= endpoint.finalizedEpoch {
+			if epoch >= endpoint.finalizedEpoch {
 				return best, nil
 			}
 			log.Warn("[Checkpoint Sync] Beacon state is older than reported", "uri", endpoint.uri,
@@ -166,7 +171,6 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 type checkpointEndpoint struct {
 	uri            string
 	finalizedEpoch uint64
-	probed         bool
 }
 
 func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string) []checkpointEndpoint {
@@ -184,18 +188,12 @@ func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string)
 				return
 			}
 			log.Debug("[Checkpoint Sync] Endpoint finalized checkpoint", "uri", uri, "finalizedEpoch", epoch)
-			endpoints[i].finalizedEpoch, endpoints[i].probed = epoch, true
+			endpoints[i].finalizedEpoch = epoch
 		})
 	}
 	wg.Wait()
 
 	slices.SortStableFunc(endpoints, func(a, b checkpointEndpoint) int {
-		if a.probed != b.probed {
-			if a.probed {
-				return -1
-			}
-			return 1
-		}
 		return cmp.Compare(b.finalizedEpoch, a.finalizedEpoch)
 	})
 	return endpoints
@@ -328,6 +326,7 @@ func splitCheckpointURL(stateURI string) (base, stateId, query string) {
 	if hasQuery {
 		query = "?" + rawQuery
 	}
+	stateURI = strings.TrimRight(stateURI, "/")
 	base, _, _ = strings.CutLast(stateURI, "/eth/")
 	return base, stateURI[strings.LastIndex(stateURI, "/")+1:], query
 }
