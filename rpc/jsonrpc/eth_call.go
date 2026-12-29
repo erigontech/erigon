@@ -129,12 +129,12 @@ func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 		return nil, fmt.Errorf("header not found")
 	}
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, tx, header.Number.Uint64())
 	if err != nil {
 		return nil, err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
@@ -202,12 +202,12 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 
 	blockNum := header.Number
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNum.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, dbtx, blockNum.Uint64())
 	if err != nil {
 		return 0, err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return 0, err
 	}
@@ -1011,12 +1011,12 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		stateReader = rpchelper.CreateLatestCachedStateReader(cacheView, tx)
 	} else {
 
-		err = api.BaseAPI.checkPruneTransactionHistory(ctx, tx, blockNumber+1)
+		err = api.BaseAPI.checkPruneState(ctx, tx, blockNumber)
 		if err != nil {
 			return nil, err
 		}
 
-		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, 0, api._txNumReader)
+		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, -1, api._txNumReader)
 		if err != nil {
 			return nil, err
 		}

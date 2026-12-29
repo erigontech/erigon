@@ -3146,3 +3146,134 @@ func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
 		})
 	}
 }
+
+// historyReaderCode returns what the EIP-2935 contract holds in the slot named by the call data,
+// and also reads its own slot 1 when that is not zero, so gas and access lists depend on it too.
+func historyReaderCode() []byte {
+	code := []byte{0x5f, 0x35, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0x60, 0x20, 0x5f, 0x73} // MSTORE(0, CALLDATALOAD(0)), then STATICCALL
+	history := params.HistoryStorageAddress.Value()
+	code = append(code, history[:]...)
+	return append(code, 0x5a, 0xfa, 0x50,
+		0x5f, 0x51, 0x15, 0x60, 0x2c, 0x57, // skip the next line when the result is zero
+		0x60, 0x01, 0x54, 0x50,
+		0x5b, 0x60, 0x20, 0x5f, 0xf3)
+}
+
+func TestCallsExcludeNextBlockSystemCall(t *testing.T) {
+	t.Parallel()
+	const (
+		bn        = 2
+		written   = bn - 1 // its hash is stored by block bn
+		next      = bn     // its hash is stored by block bn+1
+		neverUsed = 200
+	)
+	reader := common.HexToAddress("0xc0de")
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig.Copy(),
+		Alloc: types.GenesisAlloc{
+			params.HistoryStorageAddress.Value(): {Balance: big.NewInt(0), Code: sloadStub, Nonce: 1},
+			reader:                               {Balance: big.NewInt(0), Code: historyReaderCode(), Nonce: 1},
+			testAddr:                             {Balance: big.NewInt(common.Ether)},
+		},
+	}))
+	callData := func(slot uint64) hexutil.Bytes {
+		word := common.BigToHash(new(big.Int).SetUint64(slot))
+		return word[:]
+	}
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	bundle := map[uint64]common.Hash{}
+	ch, err := m.GenerateChain(bn+2, func(i int, b *blockgen.BlockGen) {
+		if i != bn+1 {
+			return
+		}
+		for nonce, slot := range []uint64{written, next} {
+			txn, err := types.SignTx(types.NewTransaction(uint64(nonce), reader, new(uint256.Int), 100_000, uint256.NewInt(100*common.GWei), callData(slot)), *signer, testKey)
+			require.NoError(t, err)
+			b.AddTx(txn)
+			bundle[slot] = txn.Hash()
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(ch))
+
+	ctx := m.Ctx
+	at := rpc.BlockNumberOrHashWithNumber(bn)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	args := func(slot uint64) ethapi.CallArgs {
+		data := callData(slot)
+		return ethapi.CallArgs{From: &testAddr, To: &reader, Data: &data}
+	}
+	hashOfWritten := ch.Blocks[written-1].Hash()
+
+	t.Run("eth_call", func(t *testing.T) {
+		read := func(slot uint64) common.Hash {
+			res, err := api.Call(ctx, args(slot), &at, nil, nil)
+			require.NoError(t, err)
+			return common.BytesToHash(res)
+		}
+		require.Equal(t, hashOfWritten, read(written))
+		require.Equal(t, common.Hash{}, read(next))
+	})
+	t.Run("graphql call", func(t *testing.T) {
+		gql := NewGraphQLAPI(newBaseApiForTest(m), m.DB, api, nil, &rpccfg.GraphQLApiConfig{})
+		read := func(slot uint64) common.Hash {
+			res, err := gql.Call(ctx, bn, args(slot))
+			require.NoError(t, err)
+			return common.BytesToHash(res.Data)
+		}
+		require.Equal(t, hashOfWritten, read(written))
+		require.Equal(t, common.Hash{}, read(next))
+	})
+	t.Run("eth_callBundle", func(t *testing.T) {
+		read := func(slot uint64) common.Hash {
+			res, err := api.CallBundle(ctx, []common.Hash{bundle[slot]}, at, nil)
+			require.NoError(t, err)
+			return res["results"].([]map[string]any)[0]["value"].(common.Hash)
+		}
+		require.Equal(t, hashOfWritten, read(written))
+		require.Equal(t, common.Hash{}, read(next))
+	})
+	t.Run("eth_estimateGas", func(t *testing.T) {
+		estimate := func(slot uint64) hexutil.Uint64 {
+			callArgs := args(slot)
+			gas, err := api.EstimateGas(ctx, &callArgs, &at, nil, nil)
+			require.NoError(t, err)
+			return gas
+		}
+		require.Greater(t, estimate(written), estimate(neverUsed))
+		require.Equal(t, estimate(neverUsed), estimate(next))
+	})
+	t.Run("eth_createAccessList", func(t *testing.T) {
+		readsOwnSlot := func(slot uint64) bool {
+			res, err := api.CreateAccessList(ctx, args(slot), &at, nil, nil)
+			require.NoError(t, err)
+			require.Empty(t, res.Error)
+			for _, entry := range *res.Accesslist {
+				if entry.Address == reader {
+					return len(entry.StorageKeys) > 0
+				}
+			}
+			return false
+		}
+		require.True(t, readsOwnSlot(written))
+		require.False(t, readsOwnSlot(next))
+	})
+	t.Run("trace_rawTransaction", func(t *testing.T) {
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			rawdb.WriteForkchoiceHead(tx, ch.Blocks[bn-1].Hash()) // execution stays ahead of latest
+			return nil
+		}))
+		traceAPI := newTraceApiForTest(m)
+		read := func(slot uint64) common.Hash {
+			txn, err := types.SignTx(types.NewTransaction(0, reader, new(uint256.Int), 100_000, uint256.NewInt(100*common.GWei), callData(slot)), *signer, testKey)
+			require.NoError(t, err)
+			var encoded bytes.Buffer
+			require.NoError(t, txn.MarshalBinary(&encoded))
+			res, err := traceAPI.RawTransaction(ctx, encoded.Bytes(), []string{TraceTypeTrace})
+			require.NoError(t, err)
+			return common.BytesToHash(res.Output)
+		}
+		require.Equal(t, hashOfWritten, read(written))
+		require.Equal(t, common.Hash{}, read(next))
+	})
+}
