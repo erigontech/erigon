@@ -39,10 +39,10 @@ import (
 type word []byte // plain text word associated with code from dictionary
 
 type codeword struct {
-	pattern word          // Pattern corresponding to entries
-	ptr     *patternTable // pointer to deeper level tables
-	code    uint16        // code associated with that word
-	len     byte          // Number of bits in the codes
+	pattern word // Pattern corresponding to entries
+	child   uint32
+	code    uint16 // code associated with that word
+	len     byte   // Number of bits in the codes
 }
 
 // noCodeword marks a table slot no code reaches. Reading one indexes out of
@@ -92,11 +92,11 @@ type patternArena struct {
 	tableIdx  int
 }
 
-func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, ptr *patternTable) (uint32, *codeword) {
+func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, child uint32) (uint32, *codeword) {
 	idx := a.cwIdx
 	cw := &a.codewords[idx]
 	a.cwIdx++
-	cw.code, cw.pattern, cw.len, cw.ptr = code, pattern, codeLen, ptr
+	cw.code, cw.pattern, cw.len, cw.child = code, pattern, codeLen, child
 	return uint32(idx), cw
 }
 
@@ -444,14 +444,14 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
-		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), nil)
+		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), 0)
 		table.insertWord(idx, cw)
 		return 1, nil
 	}
 	if bits == 9 {
 		arena.tableIdx++
 		subTable := &arena.tables[arena.tableIdx]
-		idx, cw := arena.allocCW(code, nil, 0, subTable)
+		idx, cw := arena.allocCW(code, nil, 0, uint32(arena.tableIdx))
 		table.insertWord(idx, cw)
 		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, arena)
 	}
@@ -874,7 +874,7 @@ func (g *Getter) nextPattern() []byte {
 
 		cw := &cws[table.patterns[code]]
 		if cw.len == 0 {
-			table = cw.ptr
+			table = &g.d.patArena.tables[cw.child]
 			dataBit += 9
 		} else {
 			dataBit += uint(cw.len)
