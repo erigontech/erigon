@@ -125,7 +125,7 @@ func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
 // returns its own output, as it does without the cache.
 func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]byte, error) {
 	in, ok := c.normalize(input)
-	if !ok || len(in) > maxCachedPrecompileInput {
+	if !ok || len(in) > maxCachedPrecompileInput || c.rejectsCheaply(in) {
 		return c.run(dst, input, appendOutput)
 	}
 	gas := c.RequiredGas(input)
@@ -141,7 +141,7 @@ func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]by
 	if err != nil {
 		return out, err
 	}
-	if output := out[len(dst):]; len(output) <= 1024 && (len(output) != 0 || !c.rejectsCheaply(in)) && admit(key, gas) {
+	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
 		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
 	}
 	return out, nil
