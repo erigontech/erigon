@@ -1844,12 +1844,7 @@ func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signed
 	if consensus {
 		return a.forkchoiceStore.ImportConsensusEnvelope(ctx, signedEnvelope, receivedAt)
 	}
-	if store, ok := a.forkchoiceStore.(interface {
-		OnExecutionPayloadAt(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error
-	}); ok {
-		return store.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
-	}
-	return a.forkchoiceStore.OnExecutionPayload(ctx, signedEnvelope, true, true)
+	return a.forkchoiceStore.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
 }
 
 // ---- Execution Payload Bid ----

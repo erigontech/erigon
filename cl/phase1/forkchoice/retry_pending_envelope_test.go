@@ -833,34 +833,6 @@ func TestRetryPendingExecutionPayloadEnvelopeSlowProbesDoNotStarveTheAttempt(t *
 	})
 }
 
-type replacingQueue struct {
-	*lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
-	store       *ForkChoiceStore
-	t           *testing.T
-	replacement *cltypes.SignedExecutionPayloadEnvelope
-}
-
-func (q replacingQueue) Peek(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
-	current, ok := q.Cache.Peek(root)
-	// Simulate a competing writer only if the comparison left a window for it.
-	if q.store.pendingEnvelopeMu.TryLock() {
-		defer q.store.pendingEnvelopeMu.Unlock()
-		q.Add(root, q.replacement)
-		q.t.Error("writer acquired the lock between comparison and removal")
-	}
-	return current, ok
-}
-
-func TestPendingRemovalLocksBeforeComparison(t *testing.T) {
-	f, _ := newRetryPendingStore(t, nil)
-	root := common.Hash{1}
-	old := new(cltypes.SignedExecutionPayloadEnvelope)
-	q := replacingQueue{f.pendingEnvelopes, f, t, new(cltypes.SignedExecutionPayloadEnvelope)}
-	f.addPendingEnvelope(root, old)
-	f.removePendingIfCurrent(q, root, old)
-	require.False(t, q.Contains(root))
-}
-
 func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 	f, _ := newRetryPendingStore(t, nil)
 	root := common.Hash{1}

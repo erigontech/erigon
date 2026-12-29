@@ -218,6 +218,7 @@ type ForkChoiceStorageWriter interface {
 	RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error
+	OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error
 	ImportConsensusEnvelope(ctx context.Context, signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error
 	// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes produced by this
 	// node and calls NewPayload when an EL is configured. Received envelopes, including

@@ -463,14 +463,7 @@ func (s *executionPayloadService) importEnvelope(
 	}()
 	ctx, cancel := context.WithTimeout(s.ctx, executionPayloadImportTimeout)
 	defer cancel()
-	var err error
-	if store, ok := s.forkchoiceStore.(interface {
-		OnExecutionPayloadAt(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error
-	}); ok {
-		err = store.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
-	} else {
-		err = s.forkchoiceStore.OnExecutionPayload(ctx, signedEnvelope, true, true)
-	}
+	err := s.forkchoiceStore.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
 	keepSeen = err == nil ||
 		errors.Is(err, forkchoice.ErrInvalidExecutionPayloadEnvelope) ||
 		errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) ||

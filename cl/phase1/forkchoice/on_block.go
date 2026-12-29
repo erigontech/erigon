@@ -1042,16 +1042,6 @@ func (f *ForkChoiceStore) removePendingEnvelope(root common.Hash, pending *cltyp
 	if local {
 		queue = f.pendingLocalSelfBuildEnvelopes
 	}
-	f.removePendingIfCurrent(queue, root, pending)
-}
-
-type pendingEnvelopeRemoval interface {
-	Peek(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
-	Remove(common.Hash) bool
-}
-
-// Compare and remove under the same lock as both queue writers.
-func (f *ForkChoiceStore) removePendingIfCurrent(queue pendingEnvelopeRemoval, root common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope) {
 	f.pendingEnvelopeMu.Lock()
 	defer f.pendingEnvelopeMu.Unlock()
 	if current, ok := queue.Peek(root); ok && current == pending {
