@@ -36,17 +36,22 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
-	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
-func TestStepRebaseIncreaseKeepsDualCommitment(t *testing.T) {
-	commitmentflags.Restore(t)
-	const stepSize, stepsInFrozenFile, factor = uint64(1), uint64(64), uint64(10)
-	const newStepSize = stepSize * factor
-	logger := log.New()
-	fixture, err := execmoduletester.NewPBTAcceptanceChainWithStepSizeAndFrozenBlocks(t, false, true, stepSize, stepsInFrozenFile, 54)
+func newDualRebaseChain(t *testing.T, stepSize uint64) *execmoduletester.PBTAcceptanceChain {
+	t.Helper()
+	t.Setenv("COMMITMENT_V3", "")
+	fixture, err := execmoduletester.NewPBTAcceptanceChainWithStepSizeAndFrozenBlocks(t, false, true, stepSize, 64, 54)
 	require.NoError(t, err)
 	require.NoError(t, fixture.Tester.InsertChain(fixture.Chain))
+	return fixture
+}
+
+func TestStepRebaseIncreaseKeepsDualCommitment(t *testing.T) {
+	const stepSize, factor = uint64(1), uint64(10)
+	const newStepSize = stepSize * factor
+	logger := log.New()
+	fixture := newDualRebaseChain(t, stepSize)
 	dirs := fixture.Tester.Dirs
 	top := fixture.Chain.TopBlock.NumberU64()
 	want := make(map[uint64][]byte, top)
@@ -176,13 +181,10 @@ func TestStepRebaseIncreaseKeepsDualCommitment(t *testing.T) {
 }
 
 func TestStepRebaseIncreaseKeepsStoppedShadowBehind(t *testing.T) {
-	commitmentflags.Restore(t)
-	const stepSize, stepsInFrozenFile, factor = uint64(1), uint64(64), uint64(32)
+	const stepSize, factor = uint64(1), uint64(32)
 	const newStepSize = stepSize * factor
 	logger := log.New()
-	fixture, err := execmoduletester.NewPBTAcceptanceChainWithStepSizeAndFrozenBlocks(t, false, true, stepSize, stepsInFrozenFile, 54)
-	require.NoError(t, err)
-	require.NoError(t, fixture.Tester.InsertChain(fixture.Chain))
+	fixture := newDualRebaseChain(t, stepSize)
 	dirs := fixture.Tester.Dirs
 	top := fixture.Chain.TopBlock.NumberU64()
 	var lastTxNum uint64
@@ -291,13 +293,10 @@ func TestStepRebaseIncreaseKeepsStoppedShadowBehind(t *testing.T) {
 }
 
 func TestStepRebaseIncreaseKeepsStoppedShadowWithoutFiles(t *testing.T) {
-	commitmentflags.Restore(t)
-	const stepSize, stepsInFrozenFile, factor = uint64(1), uint64(64), uint64(32)
+	const stepSize, factor = uint64(1), uint64(32)
 	const newStepSize = stepSize * factor
 	logger := log.New()
-	fixture, err := execmoduletester.NewPBTAcceptanceChainWithStepSizeAndFrozenBlocks(t, false, true, stepSize, stepsInFrozenFile, 54)
-	require.NoError(t, err)
-	require.NoError(t, fixture.Tester.InsertChain(fixture.Chain))
+	fixture := newDualRebaseChain(t, stepSize)
 	dirs := fixture.Tester.Dirs
 	buildMergedStateFiles(t, fixture)
 
