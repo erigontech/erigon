@@ -41,7 +41,7 @@ func gasSetSelfDelegate(evm *EVM, scope *CallContext, _ mdgas.MdGas, _ uint64) (
 	ts := evm.TransactionState()
 	code, err := ts.GetCode(scope.Address())
 	if err != nil {
-		return mdgas.MdGasCost{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return mdgas.MdGasCost{}, stateFailed(err)
 	}
 	current, delegated := types.ParseDelegationForExecution(code, true)
 	// Let the opcode report a missing delegation. Returning that error here
@@ -495,7 +495,7 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
 	} else {
 		nonce, err := evm.intraBlockState.GetNonce(caller)
 		if err != nil {
-			prepared.err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			prepared.err = stateFailed(err)
 			return gas, nil
 		}
 		prepared.address = accounts.InternAddress(types.CreateAddress(caller.Value(), nonce))

@@ -182,6 +182,18 @@ func TestHezeExecutionRequestsList(t *testing.T) {
 	}
 }
 
+func TestExecutionRequestsJSONRejectsPQRegistrationsBeforeHeze(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		for _, field := range []string{"validator_pq_registrations", "builder_pq_registrations"} {
+			for _, value := range []string{"[]", "null"} {
+				err := json.Unmarshal([]byte(`{"`+field+`":`+value+`}`), cltypes.NewExecutionRequestsWithVersion(cfg, version))
+				require.ErrorContains(t, err, "before heze", "%s %s=%s", version, field, value)
+			}
+		}
+	}
+}
+
 func TestHezeExecutionRequestsJSONRejectsNullPQRegistration(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	filled, err := json.Marshal(newFilledRequests(t, clparams.HezeVersion))

@@ -811,27 +811,14 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	return nil
 }
 
-// compressNoWordPatterns is a fast path for Compress when no words were submitted to the
-// pattern-dictionary pipeline (superstringCount == 0). This happens for history .v files
-// that use CompressNone. Instead of building a dictionary and writing/reading an intermediate
-// file, it makes two sequential passes over the raw words file and writes directly to cf.
 func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, lvl log.Lvl, logger log.Logger) error {
 	var numBuf [binary.MaxVarintLen64]byte
 
-	// Pass 1: collect word counts and position-length frequencies for the Huffman tree.
-	var inCount, emptyWordsCount uint64
-	posMap := make(map[uint64]uint64)
-	if err := uncompressedFile.ForEach(func(v []byte, _ bool) error {
-		inCount++
-		l := uint64(len(v))
-		posMap[l+1]++
-		posMap[0]++
-		if l == 0 {
-			emptyWordsCount++
-		}
-		return nil
-	}); err != nil {
-		return err
+	inCount := uncompressedFile.count
+	posMap := uncompressedFile.posMap
+	emptyWordsCount := posMap[1]
+	if inCount != 0 {
+		posMap[0] = inCount
 	}
 
 	cw := bufiopool.Writer(cf)
@@ -858,7 +845,6 @@ func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *Raw
 		logger.Log(lvl, fmt.Sprintf("[%s] Positional dictionary (no-pattern fast path)", logPrefix), "posSize", common.ByteCount(posSize))
 	}
 
-	// Pass 2: Huffman-encode position codes and copy raw word bytes to output.
 	var hc BitWriter
 	hc.w = cw
 	if err := uncompressedFile.ForEach(func(v []byte, _ bool) error {
@@ -984,34 +970,33 @@ func copyN(r io.Reader, w io.Writer, uncoveredCount int, buf []byte) error {
 var saisBufPool = sync.Pool{New: func() any { return new([]int32) }}
 
 func countRepeats(positions, scratch []int32, length int) int {
-	if len(positions) < (len(scratch)+31)/32 {
-		sorted := scratch[:len(positions)]
-		copy(sorted, positions)
-		slices.Sort(sorted)
-		repeats := 1
-		lastK := 0
-		for k := 1; k < len(sorted); k++ {
-			if sorted[k] >= sorted[lastK]+int32(length) {
-				repeats++
-				lastK = k
+	words := scratch[:(len(scratch)+31)/32]
+	if len(positions) < len(words)/16 {
+		positions = append(scratch[:0], positions...)
+		slices.Sort(positions)
+	} else if !slices.IsSorted(positions) {
+		clear(words)
+		for _, p := range positions {
+			words[p>>5] |= 1 << (p & 31)
+		}
+		repeats, next := 0, 0
+		for i, w := range words {
+			for mask := uint32(w); mask != 0; mask &= mask - 1 {
+				pos := i*32 + bits.TrailingZeros32(mask)
+				if pos >= next {
+					repeats++
+					next = pos + length
+				}
 			}
 		}
 		return repeats
 	}
 
-	words := scratch[:(len(scratch)+31)/32]
-	clear(words)
-	for _, p := range positions {
-		words[p>>5] |= 1 << (p & 31)
-	}
 	repeats, next := 0, 0
-	for i, w := range words {
-		for mask := uint32(w); mask != 0; mask &= mask - 1 {
-			pos := i*32 + bits.TrailingZeros32(mask)
-			if pos >= next {
-				repeats++
-				next = pos + length
-			}
+	for _, pos := range positions {
+		if int(pos) >= next {
+			repeats++
+			next = int(pos) + length
 		}
 	}
 	return repeats
@@ -1134,10 +1119,9 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 				j = i
 				continue
 			}
-			prevSkipped := false
-			for l := int(lcp[i]); l > int(lcp[i+1]) && l >= minPatternLen; l-- {
-				if l > maxPatternLen ||
-					l > 20 && (l&(l-1)) != 0 { // is power of 2
+			prevSkipped := int(lcp[i]) > maxPatternLen
+			for l := min(int(lcp[i]), maxPatternLen); l > int(lcp[i+1]) && l >= minPatternLen; l-- {
+				if l > 20 && (l&(l-1)) != 0 { // is power of 2
 					prevSkipped = true
 					continue
 				}
