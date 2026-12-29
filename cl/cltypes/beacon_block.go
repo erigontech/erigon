@@ -934,7 +934,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
-	if b.beaconCfg != nil && b.beaconCfg.PtcSize > 0 {
+	if b.beaconCfg.PtcSize > 0 {
 		ptcSize = b.beaconCfg.PtcSize
 	}
 
