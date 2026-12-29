@@ -28,12 +28,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
 	jsoniter "github.com/json-iterator/go"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -629,7 +629,7 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return true, nil
 		}
 		page = objs
-		if (r.target > 0 && uint64(len(page)) >= r.target) || time.Now().After(deadline) {
+		if (r.target > 0 && uint64(len(page)) >= r.target) || !time.Now().Before(deadline) {
 			cursor, done = block, true
 		}
 		return done, nil
@@ -1592,64 +1592,96 @@ type traceJob struct {
 	txn      types.Transaction
 }
 
+type jobBlock struct {
+	blockNum   uint64
+	start, end int
+}
+
+func groupJobBlocks(jobs []traceJob) []jobBlock {
+	var blocks []jobBlock
+	for i := 0; i < len(jobs); {
+		j := i + 1
+		for j < len(jobs) && jobs[j].blockNum == jobs[i].blockNum {
+			j++
+		}
+		blocks = append(blocks, jobBlock{blockNum: jobs[i].blockNum, start: i, end: j})
+		i = j
+	}
+	return blocks
+}
+
+type traceWorkerState struct {
+	api        *QueryAPIImpl
+	engine     protocolrules.EngineReader
+	cfg        *chain.Config
+	lastNum    uint64
+	lastHeader *types.Header
+	lastBlock  *types.Block
+	lastHash   common.Hash
+	blockCtx   evmtypes.BlockContext
+	signer     *types.Signer
+	rules      *chain.Rules
+	desc       bool
+	includeRev bool
+	fromOK     func(common.Address) bool
+	toOK       func(*common.Address) bool
+	selectorOK func([]byte) bool
+	keep       func(*queryFrame) bool
+}
+
+func (w *traceWorkerState) traceOne(wctx context.Context, wtx kv.TemporalTx, j traceJob) ([]queryFrame, error) {
+	if w.lastHeader == nil || w.lastNum != j.blockNum {
+		h := j.header
+		var b *types.Block
+		if h == nil {
+			var err error
+			h, b, err = w.api.queryHeaderAndBlock(wctx, wtx, j.blockNum)
+			if err != nil {
+				return nil, err
+			}
+		}
+		w.lastNum, w.lastHeader, w.lastBlock, w.lastHash = j.blockNum, h, b, h.Hash()
+		w.blockCtx = transactions.NewEVMBlockContext(wctx, w.engine, h, wtx, w.api.viewReader(), w.cfg)
+		w.signer = types.MakeSigner(w.cfg, w.blockCtx.BlockNumber, w.blockCtx.Time)
+		w.rules = w.blockCtx.Rules(w.cfg)
+	}
+	txn := j.txn
+	if txn == nil {
+		var err error
+		txn, err = w.api.queryTxn(wctx, wtx, j.blockNum, j.index, w.lastBlock)
+		if err != nil {
+			return nil, err
+		}
+	}
+	msg, err := txn.AsMessage(*w.signer, &w.blockCtx.BaseFee, w.rules)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := w.api.traceTxAt(wctx, wtx, w.engine, w.blockCtx, w.cfg, j.txNum, j.index, txn, msg)
+	if err != nil {
+		return nil, err
+	}
+	var frameTx *types.FrameTransaction
+	if txn.Type() == types.FrameTxType {
+		frameTx, _ = txn.Unwrap().(*types.FrameTransaction)
+	}
+	return filterTraceFrames(w.lastHash, j.blockNum, txn.Hash(), j.index, tr.Trace, frameTx, w.desc, w.includeRev, w.fromOK, w.toOK, w.selectorOK, w.keep), nil
+}
+
 func (api *QueryAPIImpl) traceBatch(
-	ctx context.Context, callerTx kv.TemporalTx, cfg *chain.Config, jobs []traceJob,
+	ctx context.Context, callerTx kv.TemporalTx, cfg *chain.Config, jobs []traceJob, deadline time.Time,
 	desc, includeReverted bool,
 	fromOK func(common.Address) bool, toOK func(*common.Address) bool, selectorOK func([]byte) bool, keep func(*queryFrame) bool,
-) ([][]queryFrame, error) {
+	onBlock func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error),
+) (bool, error) {
+	blocks := groupJobBlocks(jobs)
 	out := make([][]queryFrame, len(jobs))
 	engine := api.engine()
-	runWorker := func(wctx context.Context, wtx kv.TemporalTx, next *atomic.Int64) error {
-		var lastNum uint64
-		var lastHeader *types.Header
-		var lastBlock *types.Block
-		var lastHash common.Hash
-		var blockCtx evmtypes.BlockContext
-		var signer *types.Signer
-		var rules *chain.Rules
-		for idx := int(next.Add(1)) - 1; idx < len(jobs); idx = int(next.Add(1)) - 1 {
-			if err := wctx.Err(); err != nil {
-				return err
-			}
-			j := jobs[idx]
-			if lastHeader == nil || lastNum != j.blockNum {
-				h := j.header
-				var b *types.Block
-				if h == nil {
-					var err error
-					h, b, err = api.queryHeaderAndBlock(wctx, wtx, j.blockNum)
-					if err != nil {
-						return err
-					}
-				}
-				lastNum, lastHeader, lastBlock, lastHash = j.blockNum, h, b, h.Hash()
-				blockCtx = transactions.NewEVMBlockContext(wctx, engine, h, wtx, api.viewReader(), cfg)
-				signer = types.MakeSigner(cfg, blockCtx.BlockNumber, blockCtx.Time)
-				rules = blockCtx.Rules(cfg)
-			}
-			txn := j.txn
-			if txn == nil {
-				var err error
-				txn, err = api.queryTxn(wctx, wtx, j.blockNum, j.index, lastBlock)
-				if err != nil {
-					return err
-				}
-			}
-			msg, err := txn.AsMessage(*signer, &blockCtx.BaseFee, rules)
-			if err != nil {
-				return err
-			}
-			tr, err := api.traceTxAt(wctx, wtx, engine, blockCtx, cfg, j.txNum, j.index, txn, msg)
-			if err != nil {
-				return err
-			}
-			var frameTx *types.FrameTransaction
-			if txn.Type() == types.FrameTxType {
-				frameTx, _ = txn.Unwrap().(*types.FrameTransaction)
-			}
-			out[idx] = filterTraceFrames(lastHash, j.blockNum, txn.Hash(), j.index, tr.Trace, frameTx, desc, includeReverted, fromOK, toOK, selectorOK, keep)
+	newWorker := func() *traceWorkerState {
+		return &traceWorkerState{
+			api: api, engine: engine, cfg: cfg, desc: desc, includeRev: includeReverted,
+			fromOK: fromOK, toOK: toOK, selectorOK: selectorOK, keep: keep,
 		}
-		return nil
 	}
 
 	procs := runtime.GOMAXPROCS(0)
@@ -1658,6 +1690,7 @@ func (api *QueryAPIImpl) traceBatch(
 		claimed = acquireQueryTraceWorkers(min(maxQueryTraceWorkers, procs/4, len(jobs)), procs/2)
 	}
 	defer func() { releaseQueryTraceWorkers(claimed) }()
+	var wtxs []kv.TemporalTx
 	if claimed > 1 {
 		minJob := jobs[0]
 		if last := jobs[len(jobs)-1]; last.txNum < minJob.txNum {
@@ -1666,48 +1699,187 @@ func (api *QueryAPIImpl) traceBatch(
 		anchorNum := max(jobs[0].blockNum, jobs[len(jobs)-1].blockNum)
 		anchorHash, err := canonicalHashAt(callerTx, anchorNum)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		wtxs, err := beginReplayReadTxs(ctx, api.db, claimed)
+		opened, err := beginReplayReadTxs(ctx, api.db, claimed)
 		if err == nil {
-			var next atomic.Int64
-			g, gctx := errgroup.WithContext(ctx)
-			for _, wtx := range wtxs {
-				g.Go(func() error {
-					defer wtx.Rollback()
-					if _, herr := rpchelper.CreateHistoryStateReaderAtTxNum(gctx, wtx, minJob.blockNum, minJob.txNum, api._txNumReader); herr != nil {
-						return herr
+			canonical := true
+			for _, wtx := range opened {
+				if _, herr := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, wtx, minJob.blockNum, minJob.txNum, api._txNumReader); herr != nil {
+					for _, o := range opened {
+						o.Rollback()
 					}
-					canonical, cerr := stillCanonical(wtx, anchorNum, anchorHash)
-					if cerr != nil {
-						return cerr
+					return false, herr
+				}
+				ok, cerr := stillCanonical(wtx, anchorNum, anchorHash)
+				if cerr != nil {
+					for _, o := range opened {
+						o.Rollback()
 					}
-					if !canonical {
-						return errBlockNotCanonical
-					}
-					return runWorker(gctx, wtx, &next)
-				})
+					return false, cerr
+				}
+				if !ok {
+					canonical = false
+					break
+				}
 			}
-			err = g.Wait()
-			if err == nil {
-				return out, nil
-			}
-			if !errors.Is(err, errBlockNotCanonical) {
-				return nil, err
+			if canonical {
+				wtxs = opened
+			} else {
+				for _, o := range opened {
+					o.Rollback()
+				}
 			}
 		} else if !errors.Is(err, errNoReplayReadTx) {
-			return nil, err
+			return false, err
 		}
-		releaseQueryTraceWorkers(claimed)
-		claimed = 0
+		if len(wtxs) == 0 {
+			releaseQueryTraceWorkers(claimed)
+			claimed = 0
+		}
 	}
 
-	clear(out)
-	var next atomic.Int64
-	if err := runWorker(ctx, callerTx, &next); err != nil {
-		return nil, err
+	if len(wtxs) > 0 {
+		jobErr := make([]error, len(jobs))
+		completed := make([]atomic.Bool, len(jobs))
+		progress := make(chan struct{}, 1)
+		var next atomic.Int64
+		var stop atomic.Bool
+		var firstErrIdx atomic.Int64
+		firstErrIdx.Store(int64(len(jobs)))
+		batchCtx, cancelBatch := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		for _, wtx := range wtxs {
+			wg.Add(1)
+			go func(wtx kv.TemporalTx) {
+				defer wg.Done()
+				defer wtx.Rollback()
+				w := newWorker()
+				for {
+					if stop.Load() || batchCtx.Err() != nil {
+						return
+					}
+					idx := int(next.Add(1)) - 1
+					if idx >= len(jobs) || int64(idx) >= firstErrIdx.Load() {
+						return
+					}
+					frames, err := w.traceOne(batchCtx, wtx, jobs[idx])
+					if err != nil {
+						jobErr[idx] = err
+						for cur := firstErrIdx.Load(); int64(idx) < cur; cur = firstErrIdx.Load() {
+							if firstErrIdx.CompareAndSwap(cur, int64(idx)) {
+								break
+							}
+						}
+					} else {
+						out[idx] = frames
+					}
+					completed[idx].Store(true)
+					select {
+					case progress <- struct{}{}:
+					default:
+					}
+				}
+			}(wtx)
+		}
+		workersDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(workersDone)
+		}()
+		defer func() {
+			stop.Store(true)
+			cancelBatch()
+			<-workersDone
+		}()
+
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		for consumed := 0; consumed < len(blocks); {
+			blk := blocks[consumed]
+			ready := true
+			for idx := blk.start; idx < blk.end; idx++ {
+				if !completed[idx].Load() {
+					ready = false
+					break
+				}
+			}
+			if !ready {
+				if consumed > 0 && timer == nil {
+					timer = time.NewTimer(time.Until(deadline))
+					timerC = timer.C
+				}
+				select {
+				case <-progress:
+					continue
+				case <-timerC:
+					stop.Store(true)
+					cancelBatch()
+					return onBlock(blocks[consumed-1].blockNum, nil, nil)
+				case <-workersDone:
+					for idx := blk.start; idx < blk.end; idx++ {
+						if !completed[idx].Load() {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+							return true, errors.New("trace worker stopped unexpectedly")
+						}
+					}
+				}
+			}
+			for idx := blk.start; idx < blk.end; idx++ {
+				if jobErr[idx] != nil {
+					return true, jobErr[idx]
+				}
+			}
+			done, err := onBlock(blk.blockNum, jobs[blk.start:blk.end], out[blk.start:blk.end])
+			consumed++
+			if err != nil || done {
+				return done, err
+			}
+		}
+		return false, nil
 	}
-	return out, nil
+
+	w := newWorker()
+	for bIdx, blk := range blocks {
+		blkCtx := ctx
+		var blkCancel context.CancelFunc
+		if bIdx > 0 {
+			blkCtx, blkCancel = context.WithDeadline(ctx, deadline)
+		}
+		var blkErr error
+		for idx := blk.start; idx < blk.end; idx++ {
+			if err := blkCtx.Err(); err != nil {
+				blkErr = err
+				break
+			}
+			frames, err := w.traceOne(blkCtx, callerTx, jobs[idx])
+			if err != nil {
+				blkErr = err
+				break
+			}
+			out[idx] = frames
+		}
+		if blkCancel != nil {
+			blkCancel()
+		}
+		if blkErr != nil {
+			if bIdx > 0 && ctx.Err() == nil && errors.Is(blkErr, context.DeadlineExceeded) {
+				return onBlock(blocks[bIdx-1].blockNum, nil, nil)
+			}
+			return true, blkErr
+		}
+		if done, err := onBlock(blk.blockNum, jobs[blk.start:blk.end], out[blk.start:blk.end]); err != nil || done {
+			return done, err
+		}
+	}
+	return false, nil
 }
 
 func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, primary string, keep func(*queryFrame) bool) (*QueryResponse, error) {
@@ -1758,16 +1930,14 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 					}
 					jobs = append(jobs, traceJob{blockNum: n, index: i, txNum: first + 1 + uint64(i), header: header, txn: txns[i]})
 				}
-				results, err := api.traceBatch(ctx, tx, cfg, jobs, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
-				if err != nil {
-					return true, err
-				}
-				for idx, job := range jobs {
-					for j := range results[idx] {
-						page = append(page, queryObject{block: n, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&results[idx][j]}})
+				return api.traceBatch(ctx, tx, cfg, jobs, deadline, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+					for idx, job := range blockJobs {
+						for j := range blockResults[idx] {
+							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
+						}
 					}
-				}
-				return visit(n, page)
+					return visit(blockNum, page)
+				})
 			})
 		}
 		txCap := 128
@@ -1793,22 +1963,18 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				if len(jobs) == 0 {
 					return false, nil
 				}
-				results, err := api.traceBatch(ctx, tx, cfg, jobs, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
-				if err != nil {
+				done, err := api.traceBatch(ctx, tx, cfg, jobs, deadline, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+					for idx, job := range blockJobs {
+						for j := range blockResults[idx] {
+							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
+						}
+					}
+					return visitBlock(blockNum)
+				})
+				jobs = jobs[:0]
+				if err != nil || done {
 					return true, err
 				}
-				for i, job := range jobs {
-					for j := range results[i] {
-						page = append(page, queryObject{block: job.blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&results[i][j]}})
-					}
-					if i+1 < len(jobs) && jobs[i+1].blockNum == job.blockNum {
-						continue
-					}
-					if done, err := visitBlock(job.blockNum); err != nil || done {
-						return true, err
-					}
-				}
-				jobs = jobs[:0]
 				txCap = min(txCap*2, 256)
 				return false, nil
 			}
@@ -1823,7 +1989,7 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 					return true, err
 				}
 				if blockChanged && hasBlock {
-					if len(jobs) >= txCap || (len(jobs) > 0 && time.Now().After(deadline)) {
+					if len(jobs) >= txCap || (len(jobs) > 0 && !time.Now().Before(deadline)) {
 						if done, err := flush(); err != nil || done {
 							return true, err
 						}

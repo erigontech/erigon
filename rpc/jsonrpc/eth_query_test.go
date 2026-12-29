@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -1374,4 +1375,76 @@ func TestQueryTracesSystemTxOnlyRespectsScanBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+type hookTxnReader struct {
+	dbservices.TxnReader
+	reads    atomic.Int64
+	onLookup func(ctx context.Context, blockNum uint64, i int) error
+}
+
+func (r *hookTxnReader) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, i int) (types.Transaction, bool, error) {
+	r.reads.Add(1)
+	if r.onLookup != nil {
+		if err := r.onLookup(ctx, blockNum, i); err != nil {
+			return nil, false, err
+		}
+	}
+	return r.TxnReader.TxnByIdxInBlock(ctx, tx, blockNum, i)
+}
+
+func TestQueryTracesStopsBatchEarlyOnTarget(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4) // procs/4 == 1: deterministic sequential execution
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	c := newQueryChain(t)
+	hook := &hookTxnReader{TxnReader: c.query._txnReader}
+	c.query._txnReader = hook
+
+	raw, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x14", "target": "0x1",
+		"filter": map[string]any{"from": common.Address(c.m.Address)},
+	})
+	require.NoError(t, err)
+	res, err := c.query.QueryTraces(c.m.Ctx, raw)
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
+	require.Len(t, w.Data["traces"], 3)
+	// Block 1 has 3 transactions; must not replay subsequent blocks queued in the same batch.
+	require.Equal(t, int64(3), hook.reads.Load())
+}
+
+func TestQueryTracesDeadlinePreservesCompletedBlocksInBatch(t *testing.T) {
+	prev := runtime.GOMAXPROCS(16)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	queryTraceWorkersInUse.Store(0)
+	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
+
+	c := newQueryChain(t)
+	hook := &hookTxnReader{
+		TxnReader: c.query._txnReader,
+		onLookup: func(ctx context.Context, blockNum uint64, _ int) error {
+			if blockNum >= 2 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	c.query._txnReader = hook
+	c.query.scanBudget = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(c.m.Ctx, 2*time.Second)
+	defer cancel()
+	raw, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x5", "target": "0x100",
+		"filter": map[string]any{"from": common.Address(c.m.Address)},
+	})
+	require.NoError(t, err)
+	res, err := c.query.QueryTraces(ctx, raw)
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
+	require.Len(t, w.Data["traces"], 3)
 }
