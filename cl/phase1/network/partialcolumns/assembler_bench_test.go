@@ -55,7 +55,7 @@ func BenchmarkAssembler(b *testing.B) {
 	a := newAssembler(b.Context(), func(_ context.Context, sidecars []*cltypes.DataColumnSidecar) error {
 		stored <- len(sidecars)
 		return nil
-	}, nil)
+	}, nil, ignoreProgress)
 	a.verify = func([]das.PartialCell, *solid.ListSSZ[*cltypes.KZGCommitment]) error { return nil }
 	b.ReportAllocs()
 	for b.Loop() {

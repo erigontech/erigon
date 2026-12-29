@@ -21,9 +21,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -220,6 +223,55 @@ func TestLivenessEndpointReadsConsensusBodyWithoutExecutionData(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), `"is_live":true`)
 }
 
+func TestLivenessOfFirstHistoryEpoch(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
+	head := blocks[len(blocks)-1].Block
+	headRoot, err := head.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal, fcu.HeadSlotVal, fcu.FinalizedSlotVal = headRoot, head.Slot, math.MaxUint64
+	epoch := blocks[0].Block.Slot / handler.beaconChainCfg.SlotsPerEpoch
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), strings.NewReader(`["0","1","2"]`)))
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.New(), true)
+	head := blocks[len(blocks)-1].Block
+	epoch := head.Slot / handler.beaconChainCfg.SlotsPerEpoch
+	participation := func() (current *solid.ParticipationBitList, err error) {
+		viewErr := db.View(t.Context(), func(tx kv.Tx) error {
+			current, err = handler.obtainCurrentEpochParticipationFromEpoch(tx, epoch, head.Slot)
+			return nil
+		})
+		require.NoError(t, viewErr)
+		return current, err
+	}
+	deleteActiveIndicies := func(epoch uint64) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(epoch*handler.beaconChainCfg.SlotsPerEpoch))
+		}))
+	}
+	want, err := participation()
+	require.NoError(t, err)
+	require.NotEmpty(t, bytes.Trim(want.Bytes(), "\x00"))
+
+	head.Body.Attestations.Append(&solid.Attestation{Data: &solid.AttestationData{
+		Slot:   head.Slot - handler.beaconChainCfg.SlotsPerEpoch,
+		Target: solid.Checkpoint{Epoch: epoch - 1},
+	}})
+	deleteActiveIndicies(epoch - 1)
+	got, err := participation()
+	require.NoError(t, err)
+	require.Equal(t, want.Bytes(), got.Bytes())
+
+	deleteActiveIndicies(epoch)
+	status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), `["0"]`)
+	require.Equal(t, http.StatusInternalServerError, status, body)
+}
+
 func TestLivenessEndpoint_NoParticipationNotLive(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
@@ -305,4 +357,28 @@ func TestLivenessEndpoint_FutureEpochReturnsError(t *testing.T) {
 
 func epochStr(v uint64) string {
 	return strconv.FormatUint(v, 10)
+}
+
+func TestMissingParticipationRandaoMix(t *testing.T) {
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 159
+	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.ClearTable(kv.IntraRandaoMixes)
+	}))
+	for _, test := range []struct {
+		path   string
+		method string
+		want   int
+	}{
+		{"/eth/v1/validator/liveness/3", http.MethodPost, http.StatusInternalServerError},
+		{"/lighthouse/validator_inclusion/3/global", http.MethodGet, http.StatusNotFound},
+		{"/lighthouse/validator_inclusion/3/0", http.MethodGet, http.StatusNotFound},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, test.method, test.path, `["0"]`)
+			require.Equal(t, test.want, status, "%.200s", body)
+			require.Contains(t, body, "randao mix unavailable")
+		})
+	}
 }

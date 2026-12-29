@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 )
 
@@ -31,6 +32,7 @@ type BlockCollector interface {
 	AddGloasBlock(block *cltypes.BeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) error
 	Flush(ctx context.Context) error
 	HasBlock(blockNumber uint64) bool
+	HasBlockHash(blockNumber uint64, hash common.Hash) bool
 	Close() error
 }
 
