@@ -55,7 +55,7 @@ func (it *InvertedIdxStreamFiles) Close() {
 }
 
 func (it *InvertedIdxStreamFiles) advance() {
-	if it.hasNext {
+	if it.hasNext && it.limit != 0 {
 		it.advanceInFiles()
 	}
 }
