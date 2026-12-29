@@ -124,7 +124,7 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 		if previousEpochParticipation == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 		}
-		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
 	}
 
 	// read the epoch datas first
@@ -165,10 +165,13 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 	if previousEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 	}
-	return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, epochData.TotalActiveBalance, prevEpochData.TotalActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+	inclusion := a.computeLighthouseValidatorInclusionGlobal(epochData.TotalActiveBalance, prevEpochData.TotalActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)
+	// Only historical states are final. Fork choice data of an epoch can still change.
+	a.lighthouseInclusionCache.Store(epoch, inclusion)
+	return newBeaconResponse(inclusion), nil
 }
 
-func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(epoch, currentActiveGwei, previousActiveGwei uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusionGlobal {
+func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(currentActiveGwei, previousActiveGwei uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusionGlobal {
 	var currentEpochTargetAttestingGwei, previousEpochTargetAttestingGwei, previousEpochHeadAttestingGwei uint64
 	for i, validator := range validatorSet.All(0, validatorSet.Length()) {
 		if validator.Slashed() {
@@ -187,16 +190,13 @@ func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(epoch, currentAct
 			previousEpochTargetAttestingGwei += validatorBalance
 		}
 	}
-	ret := &LighthouseValidatorInclusionGlobal{
+	return &LighthouseValidatorInclusionGlobal{
 		CurrentEpochActiveGwei:           currentActiveGwei,
 		PreviousEpochActiveGwei:          previousActiveGwei,
 		CurrentEpochTargetAttestingGwei:  currentEpochTargetAttestingGwei,
 		PreviousEpochTargetAttestingGwei: previousEpochTargetAttestingGwei,
 		PreviousEpochHeadAttestingGwei:   previousEpochHeadAttestingGwei,
 	}
-	a.lighthouseInclusionCache.Store(epoch, ret)
-
-	return ret
 }
 
 // {
