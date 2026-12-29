@@ -365,12 +365,13 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
 		slot, readErr := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 		if readErr != nil {
 			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
 			return true
 		}
+		// Get the held copy after the slot lookup, so that an invalid verdict in that time still hides it.
+		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
 		if slot == nil {
 			if !held {
 				return true
@@ -387,7 +388,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		if c.forkChoiceReader.HasEnvelope(blockRoot) {
+		if !held && c.forkChoiceReader.HasEnvelope(blockRoot) {
 			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
 			if readErr != nil {
 				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
@@ -426,16 +427,19 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
 			break
 		}
-		if prepared == nil {
+		var envelope *cltypes.SignedExecutionPayloadEnvelope
+		if prepared != nil {
+			envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
+			if err != nil {
+				log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
+				break
+			}
+		}
+		if envelope == nil {
 			log.Debug("[Sentinel] execution payload envelope not served", "blockRoot", candidate.blockRoot, "peer", peerID)
 			continue
 		}
-		envelope, err := c.tryRebuildEnvelope(requestCtx, peerID, prepared)
-		if err != nil {
-			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
-			break
-		}
-		if envelope != nil && !writeEnvelope(envelope, candidate.epoch) {
+		if !writeEnvelope(envelope, candidate.epoch) {
 			break
 		}
 	}

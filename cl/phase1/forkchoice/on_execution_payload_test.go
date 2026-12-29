@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -901,8 +900,7 @@ func TestExecutionPayloadFirstArrivalSurvivesUnrelatedRoots(t *testing.T) {
 }
 
 func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
-	_, anchor, _ := tests.GetBellatrixRandom()
-	f := newBlockTestStore(t, anchor)
+	f := newGloasPayloadTestStore(t)
 	record := func(i int) {
 		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}, Payload: &cltypes.Eth1Block{}}})
 	}
@@ -946,14 +944,16 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestRejectEnvelopeDropsGossipEnvelope(t *testing.T) {
-	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
-	f.RecordGossipEnvelope(envelope)
+func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
+	f := newGloasPayloadTestStore(t)
+	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
+	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
 
-	f.RejectEnvelope(envelope.Message.BeaconBlockRoot)
+	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
 
-	_, ok := f.GetGossipEnvelope(envelope.Message.BeaconBlockRoot)
+	_, ok = f.GetGossipEnvelope(common.Hash{})
 	require.False(t, ok)
 }
 
