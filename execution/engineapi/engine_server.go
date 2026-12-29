@@ -1204,9 +1204,9 @@ func (e *EngineServer) HandleNewPayload(
 		return &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}, nil
 	}
 
-	e.logger.Trace(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
+	e.logger.Debug(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
 	result, err := e.validateChain(ctx, block, witness)
-	e.logger.Trace(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", result.ValidationStatus.String(), "err", err)
+	e.logger.Debug(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", result.ValidationStatus.String(), "err", err)
 	if err != nil {
 		missingBlkHash, isMissingChainErr := execmodule.GetBlockHashFromMissingSegmentError(err)
 		if isMissingChainErr {
