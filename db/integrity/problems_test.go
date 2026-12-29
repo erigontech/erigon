@@ -23,6 +23,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -224,18 +225,20 @@ func TestRunChecksReturnsTheParentErrorWhenTheLastCheckSwallowsIt(t *testing.T) 
 }
 
 func TestRunChecksLetsAHeavyCheckUseTheWholeBudget(t *testing.T) {
-	run := func(ctx context.Context, chk Check) error {
-		if chk == HeaderNoGaps {
-			select {
-			case <-time.After(500 * time.Millisecond):
-			case <-ctx.Done():
-				return ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		run := func(ctx context.Context, chk Check) error {
+			if chk == HeaderNoGaps {
+				select {
+				case <-time.After(500 * time.Millisecond):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+			return nil
 		}
-		return nil
-	}
 
-	require.NoError(t, RunChecks(t.Context(), []Check{HeaderNoGaps, Blocks, CommitmentRoot}, time.Second, run, log.New()))
+		require.NoError(t, RunChecks(t.Context(), []Check{HeaderNoGaps, Blocks, CommitmentRoot}, time.Second, run, log.New()))
+	})
 }
 
 func TestRunChecksReportsASkippedCheckApartFromADoneOne(t *testing.T) {

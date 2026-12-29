@@ -157,6 +157,7 @@ runs:
         #   cl/utils/eth2shuffle/spec/** - shuffle spec CSV (read at runtime)
         #   execution/state/genesiswrite/*.json - genesis JSON (read at runtime)
         #   execution/vm/vmgen/*.go - generator sources TestRunIsGenerated reads
+        #   execution/vm/vm_run_gen.go - generated loop the execution/vm tests read
         #   cmd/tools/jsongen/internal/shared/*.go - fixture and golden TestGenerateShared reads
         #   Extensions: .json .js .txt .ssz .ssz_snappy .yaml .csv
         time git restore-mtime --no-directories -- \
@@ -167,6 +168,7 @@ runs:
           'cl/utils/eth2shuffle/spec/**' \
           'execution/state/genesiswrite/*.json' \
           'execution/vm/vmgen/*.go' \
+          'execution/vm/vm_run_gen.go' \
           'cmd/tools/jsongen/internal/shared/*.go'
 
         # Normalize directory mtimes to a fixed epoch.

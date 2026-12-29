@@ -41,6 +41,16 @@ func TestShuffling(t *testing.T) {
 	require.Equal(t, uint64(2), idx)
 }
 
+func TestComputeProposerIndexEmptyIndices(t *testing.T) {
+	s := raw.GetTestState()
+	for _, v := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
+		s.SetVersion(v)
+		_, err := shuffling.ComputeProposerIndex(s, []uint64{}, [32]byte{1})
+		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+		require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
+	}
+}
+
 func TestComputeProposerIndexFuluAllowsSlashedValidators(t *testing.T) {
 	s := raw.GetTestState()
 	s.SetVersion(clparams.FuluVersion)
@@ -69,6 +79,17 @@ func TestComputeUnslashedBalanceWeightedSelectionFiltersSlashedValidators(t *tes
 	indices, err := shuffling.ComputeUnslashedBalanceWeightedSelection(s, []uint64{1, 2}, [32]byte{1}, 4, true)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{2, 2, 2, 2}, indices)
+}
+
+func TestBalanceWeightedSelectionWithoutValidators(t *testing.T) {
+	s := raw.GetTestState()
+	s.SetVersion(clparams.GloasVersion)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+
+	_, err := shuffling.ComputeUnslashedBalanceWeightedSelection(s, []uint64{1}, [32]byte{1}, 1, true)
+	require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
+	_, err = shuffling.ComputeBalanceWeightedSelection(s, []uint64{}, [32]byte{1}, 1, true)
+	require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
 }
 
 func TestComputeProposerIndicesSlotOrder(t *testing.T) {

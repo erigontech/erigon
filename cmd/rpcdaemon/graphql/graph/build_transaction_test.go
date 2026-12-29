@@ -30,15 +30,19 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
 
+func testHeaderAndBlock() (*types.Header, *model.Block) {
+	excessBlobGas := uint64(0)
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+	return header, &model.Block{Number: 7}
+}
+
 func TestBuildTransactionReadsMarshalledReceipt(t *testing.T) {
 	t.Parallel()
 
 	sender := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf03")
 	to := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf04")
 	contract := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf05")
-	excessBlobGas := uint64(0)
-	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
-	block := &model.Block{Number: 7}
+	header, block := testHeaderAndBlock()
 
 	t.Run("blob", func(t *testing.T) {
 		t.Parallel()
@@ -121,7 +125,73 @@ func TestBuildTransactionReadsMarshalledReceipt(t *testing.T) {
 		require.Nil(t, got.MaxFeePerBlobGas)
 		require.Nil(t, got.BlobGasUsed)
 		require.Nil(t, got.BlobGasPrice)
-		require.Empty(t, got.AccessList)
+		require.Nil(t, got.AccessList)
 		require.Empty(t, got.Logs)
 	})
+}
+
+func TestBuildTransactionSignature(t *testing.T) {
+	t.Parallel()
+
+	commonTx := func(v uint64) types.CommonTx {
+		return types.CommonTx{GasLimit: 21000, To: &common.Address{0x01}, V: *uint256.NewInt(v), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}
+	}
+	dynamicFeeTx := func(v uint64) *types.DynamicFeeTransaction {
+		return &types.DynamicFeeTransaction{CommonTx: commonTx(v), ChainID: *uint256.NewInt(1337)}
+	}
+	header, block := testHeaderAndBlock()
+
+	for _, tt := range []struct {
+		name    string
+		txn     types.Transaction
+		v, r, s string
+	}{
+		{"legacyUnprotected", &types.LegacyTx{CommonTx: commonTx(27)}, "0x1b", "0xa", "0xb"},
+		{"legacyProtected", &types.LegacyTx{CommonTx: commonTx(1337*2 + 35)}, "0xa95", "0xa", "0xb"},
+		{"accessList", &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx(1)}, ChainID: *uint256.NewInt(1337)}, "0x1", "0xa", "0xb"},
+		{"dynamicFee", dynamicFeeTx(0), "0x0", "0xa", "0xb"},
+		{"blob", &types.BlobTx{DynamicFeeTransaction: *dynamicFeeTx(1), BlobVersionedHashes: []common.Hash{{0x01}}}, "0x1", "0xa", "0xb"},
+		{"setCode", &types.SetCodeTransaction{DynamicFeeTransaction: *dynamicFeeTx(1)}, "0x1", "0xa", "0xb"},
+		{"frameHasNoSignature", &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}, "0x0", "0x0", "0x0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.txn.SetSender(accounts.InternAddress(common.Address{0x02}))
+			receipt := &types.Receipt{Type: tt.txn.Type(), BlockNumber: uint256.NewInt(7), TxHash: tt.txn.Hash()}
+
+			got := (&queryResolver{}).buildTransaction(block, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
+
+			require.Equal(t, tt.v, got.V)
+			require.Equal(t, tt.r, got.R)
+			require.Equal(t, tt.s, got.S)
+		})
+	}
+}
+
+func TestBuildTransactionWithoutAccessListEntries(t *testing.T) {
+	t.Parallel()
+
+	excessBlobGas := uint64(0)
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+	commonTx := func() types.CommonTx { return types.CommonTx{GasLimit: 21_000, To: &common.Address{0x04}} }
+	for _, tt := range []struct {
+		name string
+		txn  types.Transaction
+		want []*model.AccessTuple
+	}{
+		{"legacy", &types.LegacyTx{CommonTx: commonTx()}, nil},
+		{"accessList", &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx()}, ChainID: *uint256.NewInt(1337)}, []*model.AccessTuple{}},
+		{"dynamicFee", &types.DynamicFeeTransaction{CommonTx: commonTx(), ChainID: *uint256.NewInt(1337)}, []*model.AccessTuple{}},
+		{"frame", &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.txn.SetSender(accounts.InternAddress(common.Address{0x02}))
+			receipt := &types.Receipt{Type: tt.txn.Type(), BlockNumber: uint256.NewInt(7), TxHash: tt.txn.Hash()}
+
+			got := (&queryResolver{}).buildTransaction(&model.Block{Number: 7}, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
+
+			require.Equal(t, tt.want, got.AccessList)
+		})
+	}
 }

@@ -302,10 +302,22 @@ const (
 	Erigon2OldMergeLimit  = 500_000
 	Erigon2MergeLimit     = 100_000
 	CaplinMergeLimit      = 10_000
+	CaplinStateMergeLimit = 1_000_000
 	Erigon2MinSegmentSize = 1_000
 )
 
 var MergeSteps = []uint64{100_000, 10_000}
+
+func RoundUpToCaplinMergeLimit(slot uint64) uint64 {
+	return (slot + CaplinMergeLimit - 1) / CaplinMergeLimit * CaplinMergeLimit
+}
+
+func FirstBlobSegmentStart(denebSlot, archiveFromSlot uint64) uint64 {
+	if archiveFromSlot > denebSlot {
+		return RoundUpToCaplinMergeLimit(archiveFromSlot)
+	}
+	return denebSlot / CaplinMergeLimit * CaplinMergeLimit
+}
 
 // FileInfo - parsed file metadata
 type FileInfo struct {

@@ -644,50 +644,52 @@ func TestPreparePayloadLoopWaitsForCurrentSlotHead(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-			config := *handler.beaconChainCfg
-			config.SecondsPerSlot = 12
-			config.IntervalsPerSlot = 3
-			handler.beaconChainCfg = &config
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+				config := *handler.beaconChainCfg
+				config.SecondsPerSlot = 12
+				config.IntervalsPerSlot = 3
+				handler.beaconChainCfg = &config
 
-			currentSlot := postState.Slot() + 1
-			targetSlot := currentSlot + 1
-			if test.producedBlock {
-				completedAt := time.Now()
-				handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
-			}
-			if test.highestSeenCurrent {
-				forkchoiceStore.HighestSeenVal = currentSlot
-			}
-			forkchoiceStore.BlockProcessingVal = test.blockProcessing
-			if test.blockWork {
-				finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
-				defer finishBlockWork()
-			}
-			advancedState, err := postState.Copy()
-			require.NoError(t, err)
-			require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
-			proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
-			require.NoError(t, err)
-			validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
+				currentSlot := postState.Slot() + 1
+				targetSlot := currentSlot + 1
+				if test.producedBlock {
+					completedAt := time.Now()
+					handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
+				}
+				if test.highestSeenCurrent {
+					forkchoiceStore.HighestSeenVal = currentSlot
+				}
+				forkchoiceStore.BlockProcessingVal = test.blockProcessing
+				if test.blockWork {
+					finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
+					defer finishBlockWork()
+				}
+				advancedState, err := postState.Copy()
+				require.NoError(t, err)
+				require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
+				proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
+				require.NoError(t, err)
+				validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
 
-			baseBlockRoot := common.Hash{0x41}
-			selectedSlot := postState.Slot()
-			if test.selectedCurrent {
-				selectedSlot = currentSlot
-			}
-			currentSlotStart := time.Now().Add(-test.elapsed)
-			runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
-				handler:         handler,
-				syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
-				headState:       postState,
-				baseBlockRoot:   baseBlockRoot,
-				selectedSlot:    selectedSlot,
-				currentSlot:     currentSlot,
-				targetSlot:      targetSlot,
-				targetSlotStart: currentSlotStart.Add(12 * time.Second),
-				shouldPrepare:   test.shouldPrepare,
+				baseBlockRoot := common.Hash{0x41}
+				selectedSlot := postState.Slot()
+				if test.selectedCurrent {
+					selectedSlot = currentSlot
+				}
+				currentSlotStart := time.Now().Add(-test.elapsed)
+				runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
+					handler:         handler,
+					syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
+					headState:       postState,
+					baseBlockRoot:   baseBlockRoot,
+					selectedSlot:    selectedSlot,
+					currentSlot:     currentSlot,
+					targetSlot:      targetSlot,
+					targetSlotStart: currentSlotStart.Add(12 * time.Second),
+					shouldPrepare:   test.shouldPrepare,
+				})
 			})
 		})
 	}
@@ -1977,40 +1979,42 @@ func TestPreparePayloadLoopSkipsStateWorkWithoutItsLead(t *testing.T) {
 // A deterministic rejection cannot change while the slot, selected head, and validator
 // registrations stay fixed. Retrying it on every tick would repeat the expensive state work.
 func TestPreparePayloadLoopMemoizesStableFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	_, _, _, _, postState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-	targetSlot := postState.Slot() + 1
-	proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
-	require.NoError(t, err)
-	// A registration for another validator starts the loop but leaves this proposal unregistered.
-	validatorParams.SetFeeRecipient(proposerIndex+1, common.Address{0x11})
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		_, _, _, _, postState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+		targetSlot := postState.Slot() + 1
+		proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
+		require.NoError(t, err)
+		// A registration for another validator starts the loop but leaves this proposal unregistered.
+		validatorParams.SetFeeRecipient(proposerIndex+1, common.Address{0x11})
 
-	config := *handler.beaconChainCfg
-	config.SecondsPerSlot = 1
-	config.IntervalsPerSlot = 3
-	handler.beaconChainCfg = &config
-	baseBlockRoot := common.Hash{0x41}
-	syncedDataMock := syncedData.(*sync_mock_services.MockSyncedData)
-	syncedDataMock.EXPECT().SelectedHead().Return(baseBlockRoot, postState.Slot(), true).AnyTimes()
-	syncedDataMock.EXPECT().HeadRoot().Return(baseBlockRoot).AnyTimes()
-	syncedDataMock.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).
-		DoAndReturn(func(view synced_data.ViewHeadStateWithIdentityFn) error {
-			return view(postState, baseBlockRoot, postState.Slot())
-		}).Times(1)
+		config := *handler.beaconChainCfg
+		config.SecondsPerSlot = 1
+		config.IntervalsPerSlot = 3
+		handler.beaconChainCfg = &config
+		baseBlockRoot := common.Hash{0x41}
+		syncedDataMock := syncedData.(*sync_mock_services.MockSyncedData)
+		syncedDataMock.EXPECT().SelectedHead().Return(baseBlockRoot, postState.Slot(), true).AnyTimes()
+		syncedDataMock.EXPECT().HeadRoot().Return(baseBlockRoot).AnyTimes()
+		syncedDataMock.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).
+			DoAndReturn(func(view synced_data.ViewHeadStateWithIdentityFn) error {
+				return view(postState, baseBlockRoot, postState.Slot())
+			}).Times(1)
 
-	engine := newPayloadBuildEngine(t, ctrl)
-	handler.engine = engine
+		engine := newPayloadBuildEngine(t, ctrl)
+		handler.engine = engine
 
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().Return(targetSlot - 1).AnyTimes()
-	clock.EXPECT().GetSlotTime(targetSlot).DoAndReturn(func(uint64) time.Time {
-		return time.Now().Add(800 * time.Millisecond)
-	}).AnyTimes()
-	handler.ethClock = clock
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().Return(targetSlot - 1).AnyTimes()
+		clock.EXPECT().GetSlotTime(targetSlot).DoAndReturn(func(uint64) time.Time {
+			return time.Now().Add(800 * time.Millisecond)
+		}).AnyTimes()
+		handler.ethClock = clock
 
-	ctx, cancel := context.WithTimeout(t.Context(), 650*time.Millisecond)
-	defer cancel()
-	handler.preparePayloadLoop(ctx)
+		ctx, cancel := context.WithTimeout(t.Context(), 650*time.Millisecond)
+		defer cancel()
+		handler.preparePayloadLoop(ctx)
+	})
 }
 
 func TestPreparePayloadLoopRetriesExecutionFailures(t *testing.T) {
@@ -3278,36 +3282,38 @@ func TestPreparePayloadLoopRecoversAfterExecutionRetryCutoff(t *testing.T) {
 }
 
 func TestPreparePayloadBuildBacksOffWhileExecutionHeadDiffers(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	handler := &ApiHandler{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
-	baseBlockRoot := common.Hash{0x41}
-	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
-	syncedData.EXPECT().SelectedHead().Return(baseBlockRoot, uint64(10), true).AnyTimes()
-	handler.syncedData = syncedData
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		handler := &ApiHandler{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		baseBlockRoot := common.Hash{0x41}
+		syncedData := sync_mock_services.NewMockSyncedData(ctrl)
+		syncedData.EXPECT().SelectedHead().Return(baseBlockRoot, uint64(10), true).AnyTimes()
+		handler.syncedData = syncedData
 
-	buildAttempts := 0
-	engine := newPayloadBuildEngine(t, ctrl)
-	engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
-		buildAttempts++
-		if buildAttempts == 1 {
-			return nil, execution_client.ErrPayloadBuildHeadMismatch
+		buildAttempts := 0
+		engine := newPayloadBuildEngine(t, ctrl)
+		engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
+			buildAttempts++
+			if buildAttempts == 1 {
+				return nil, execution_client.ErrPayloadBuildHeadMismatch
+			}
+			return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
 		}
-		return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
-	}
-	handler.engine = engine
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	minimumObservedBackoff := 400 * time.Millisecond
-	startedAt := time.Now()
+		handler.engine = engine
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		minimumObservedBackoff := 400 * time.Millisecond
+		startedAt := time.Now()
 
-	payloadID, err := handler.startPayloadBuildForPreparation(
-		ctx, 11, baseBlockRoot, common.Hash{0x42}, gloasPayloadPathPreFork, new(engine_types.PayloadAttributes),
-	)
+		payloadID, err := handler.startPayloadBuildForPreparation(
+			ctx, 11, baseBlockRoot, common.Hash{0x42}, gloasPayloadPathPreFork, new(engine_types.PayloadAttributes),
+		)
 
-	require.NoError(t, err)
-	require.Len(t, payloadID, 8)
-	require.Equal(t, 2, buildAttempts)
-	require.GreaterOrEqual(t, time.Since(startedAt), minimumObservedBackoff)
+		require.NoError(t, err)
+		require.Len(t, payloadID, 8)
+		require.Equal(t, 2, buildAttempts)
+		require.GreaterOrEqual(t, time.Since(startedAt), minimumObservedBackoff)
+	})
 }
 
 func TestPreparePayloadForStopsRetryWhenTheHeadChanges(t *testing.T) {

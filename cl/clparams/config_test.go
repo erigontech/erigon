@@ -108,6 +108,21 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigHasNoMainnetBootNodes(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+
+	_, networkCfg, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Empty(t, networkCfg.BootNodes)
+
+	CaplinConfig{BootstrapNodes: []string{"boot"}}.ApplyNetworkOverrides(&networkCfg)
+	require.Equal(t, []string{"boot"}, networkCfg.BootNodes)
+
+	mainnetCfg, _ := GetConfigsByNetwork(chainspec.MainnetChainID)
+	require.Equal(t, MainnetBootstrapNodes, mainnetCfg.BootNodes)
+}
+
 func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
 	root := t.TempDir()
 	cfg := CaplinConfig{
@@ -162,6 +177,65 @@ func TestCustomConfigRejectsZeroSlotsPerEpoch(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: "+preset+"\nSLOTS_PER_EPOCH: 0\n"), 0o600))
 			_, _, err := CustomConfig(path)
 			require.ErrorContains(t, err, "SLOTS_PER_EPOCH must be positive")
+		})
+	}
+}
+
+func TestCustomConfigReadsSlotDuration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		name, yaml string
+		want       uint64
+		wantErr    string
+	}{
+		{name: "mainnet default", yaml: "PRESET_BASE: mainnet\n", want: 12},
+		{name: "minimal default", yaml: "PRESET_BASE: minimal\n", want: 6},
+		{name: "mainnet milliseconds", yaml: "PRESET_BASE: mainnet\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "minimal milliseconds", yaml: "PRESET_BASE: minimal\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "seconds", yaml: "SECONDS_PER_SLOT: 4\n", want: 4},
+		{name: "equal keys", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "different keys", yaml: "SECONDS_PER_SLOT: 12\nSLOT_DURATION_MS: 4000\n", wantErr: "SLOT_DURATION_MS is 4000, but SECONDS_PER_SLOT is 12"},
+		{name: "part of a second", yaml: "SLOT_DURATION_MS: 4500\n", wantErr: "SLOT_DURATION_MS is 4500, want a multiple of 1000"},
+		{name: "less than a second", yaml: "SLOT_DURATION_MS: 500\n", wantErr: "SLOT_DURATION_MS is 500, want a multiple of 1000"},
+		{name: "zero milliseconds", yaml: "SLOT_DURATION_MS: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "fraction of a millisecond", yaml: "SLOT_DURATION_MS: 4000.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction and part of a second", yaml: "SLOT_DURATION_MS: 4500.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below one second", yaml: "SECONDS_PER_SLOT: 0.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below the float precision", yaml: "SLOT_DURATION_MS: 4000.0000000000001\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second", yaml: "SECONDS_PER_SLOT: 4.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "whole float seconds", yaml: "SECONDS_PER_SLOT: 12.0\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "seconds above the uint64 range", yaml: "SECONDS_PER_SLOT: 18446744073709551616\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second with equal milliseconds", yaml: "SECONDS_PER_SLOT: 4.5\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank milliseconds", yaml: "SLOT_DURATION_MS:\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "null milliseconds", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: null\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "blank seconds", yaml: "SECONDS_PER_SLOT:\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "longest slot", yaml: "SLOT_DURATION_MS: 3600000\n", want: 3600},
+		{name: "too many milliseconds", yaml: "SLOT_DURATION_MS: 3601000\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "too many seconds", yaml: "SECONDS_PER_SLOT: 3601\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSLOTS_PER_HISTORICAL_ROOT: 65536\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "longest epoch", yaml: "SLOTS_PER_EPOCH: 92233720\nSLOTS_PER_HISTORICAL_ROOT: 184467440\nSECONDS_PER_SLOT: 1\n", want: 1},
+		{name: "fraction of a slot in an epoch", yaml: "SLOTS_PER_EPOCH: 92233720.5\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
+		{name: "blank slots", yaml: "SLOTS_PER_EPOCH:\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
+		{name: "too many slots in an epoch", yaml: "SLOTS_PER_EPOCH: 92233721\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH is 92233721, want at most 92233720"},
+		{name: "epoch longer than the historical root", yaml: "PRESET_BASE: minimal\nSLOTS_PER_EPOCH: 65\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 64, want 2 or more whole epochs of 65 slots"},
+		{name: "historical root with a part of an epoch", yaml: "SLOTS_PER_EPOCH: 24\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 8192, want 2 or more whole epochs of 24 slots"},
+		{name: "zero slots in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 0\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 0, want 2 or more whole epochs of 32 slots"},
+		{name: "one epoch in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 32\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 32, want 2 or more whole epochs of 32 slots"},
+		{name: "two epochs in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 64\n", want: 12},
+		{name: "fraction of a slot in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 8192.5\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT:\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
+		{name: "seconds that wrap to the milliseconds", yaml: "SECONDS_PER_SLOT: 2305843009213693956\nSLOT_DURATION_MS: 4000\n", wantErr: "a slot has 2305843009213693956 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, _, err := CustomConfig(path)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, cfg.SecondsPerSlot)
 		})
 	}
 }
@@ -819,10 +893,42 @@ func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 }
 
 func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
-	require.Equal(t, uint64(9_000_000), CaplinConfig{BlobsArchiveFromSlot: 9_000_000}.SnapshotBlobsFromSlot())
-	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
+	retention := CaplinRetention{Sidecars: CaplinFloor{Archive: true, Slot: 9_000_000}}
+	require.Equal(t, uint64(9_000_000), CaplinConfig{Retention: retention}.SnapshotBlobsFromSlot())
+	require.Zero(t, CaplinConfig{Retention: retention, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
 		"a custom beacon config may widen the serving window the download filter cannot see")
-	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
+	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
+}
+
+func TestSidecarDistanceFloors(t *testing.T) {
+	const head = uint64(1_000_017)
+	forked := MainnetBeaconConfig
+	forked.DenebForkEpoch, forked.FuluForkEpoch = 0, 0
+	beforeDeneb := MainnetBeaconConfig
+	beforeDeneb.DenebForkEpoch, beforeDeneb.FuluForkEpoch = math.MaxUint64, math.MaxUint64
+	beforeFulu := MainnetBeaconConfig
+	beforeFulu.DenebForkEpoch, beforeFulu.FuluForkEpoch = 0, math.MaxUint64
+	window := forked.BlobSidecarServeRangeStartSlot(head)
+
+	for _, tc := range []struct {
+		name                 string
+		beacon               *BeaconChainConfig
+		distance             uint64
+		wantBlob, wantColumn uint64
+	}{
+		{"zero distance uses the serving window", &forked, 0, window, window},
+		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
+		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
+		{"longer than the chain", &forked, 2_000_000, 0, 0},
+		{"before Deneb", &beforeDeneb, 300_000, 0, 0},
+		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Distance: tc.distance}}}
+			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
+			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
+		})
+	}
 }
 
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
@@ -919,6 +1025,7 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
@@ -955,6 +1062,53 @@ func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAttesterSlashingsDisabledEpochOfBuiltInNetworks(t *testing.T) {
+	for name, want := range map[string]uint64{
+		networkname.Mainnet:  501248,
+		networkname.Sepolia:  373880,
+		networkname.Hoodi:    148672,
+		networkname.Gnosis:   math.MaxUint64,
+		networkname.Chiado:   math.MaxUint64,
+		networkname.Bloatnet: math.MaxUint64,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, cfg, _, err := GetConfigsByNetworkName(name)
+			require.NoError(t, err)
+			require.Equal(t, want, cfg.AttesterSlashingsDisabledEpoch)
+			if want == math.MaxUint64 {
+				require.False(t, cfg.AttesterSlashingsDisabled(math.MaxUint64))
+				return
+			}
+			first := want * cfg.SlotsPerEpoch
+			require.False(t, cfg.AttesterSlashingsDisabled(first-1))
+			require.True(t, cfg.AttesterSlashingsDisabled(first))
+		})
+	}
+}
+
+func TestCustomConfigAttesterSlashingsDisabledEpoch(t *testing.T) {
+	gloas := forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n"
+	for name, tc := range map[string]struct {
+		yaml string
+		want uint64
+	}{
+		"key":                       {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 20\n", want: 20},
+		"key before Gloas":          {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 5\n", want: 5},
+		"no key":                    {yaml: gloas, want: 10},
+		"no key, Gloas unscheduled": {yaml: forksThroughFulu, want: math.MaxUint64},
+		"null":                      {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: null\n", want: 10},
+		"explicit never":            {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nATTESTER_SLASHINGS_DISABLED_EPOCH: 18446744073709551615\n", want: math.MaxUint64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			cfg, _, err := CustomConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.AttesterSlashingsDisabledEpoch)
 		})
 	}
 }

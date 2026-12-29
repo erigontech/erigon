@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -70,22 +69,16 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
+	req, err := readOptionalValidatorIDs(w, r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
-	req := []string{}
-	if len(jsonBytes) > 0 {
-		if err := json.Unmarshal(jsonBytes, &req); err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
 	}
 
 	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)
 	if err != nil {
 		return nil, err
 	}
-	_, headSlot, statusCode, err := a.getSelectedHead()
+	headRoot, headSlot, statusCode, err := a.getSelectedHead()
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
@@ -94,6 +87,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch is in the future"))
 	}
 	epoch++
+	endSlot := (epoch+1)*a.beaconChainCfg.SlotsPerEpoch - 1
 	// Few cases to handle:
 	// 1) finalized data
 	// 2) not finalized data
@@ -130,23 +124,20 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 			if err != nil {
 				return nil, err
 			}
-			return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+			finalized := a.forkchoiceStore.FinalizedCheckpoint()
+			isFinalized := endSlot <= finalized.Epoch*a.beaconChainCfg.SlotsPerEpoch &&
+				a.forkchoiceStore.Ancestor(finalized.Root, endSlot).Root == blockRoot
+			return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
 		}
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no block found for this epoch"))
 	}
 
-	root, err := a.findEpochRoot(tx, epoch)
+	isFinalized := endSlot <= a.forkchoiceStore.FinalizedSlot() &&
+		(endSlot <= headSlot || headRoot == a.forkchoiceStore.FinalizedCheckpoint().Root)
+	root, lastSlot, err := a.lastBlockOfEpoch(tx, epoch)
 	if err != nil {
 		return nil, err
 	}
-	lastSlotPtr, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
-	if err != nil {
-		return nil, err
-	}
-	if lastSlotPtr == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no block found for this epoch"))
-	}
-	lastSlot := *lastSlotPtr
 
 	stateProgress, err := state_accessors.GetStateProcessingProgress(tx)
 	if err != nil {
@@ -186,14 +177,17 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		}
 		previousAttesters, minInclusionDelays, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
 		if err != nil {
-			return nil, err
+			return nil, missingHistoryError(err)
 		}
 		resp := a.computeAttestationsRewardsForPhase0(validatorSet, epoch-1-finalizedCheckpoint.Epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, filterIndicies, epoch)
-		return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
+		return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 	}
 	_, previousIdx, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
 	if err != nil {
-		return nil, err
+		return nil, missingHistoryError(err)
+	}
+	if previousIdx == nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no previous participation found for this epoch"))
 	}
 
 	inactivityScores := solid.NewUint64ListSSZ(int(a.beaconChainCfg.ValidatorRegistryLimit))
@@ -211,7 +205,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	if err != nil {
 		return nil, err
 	}
-	return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
+	return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 }
 
 func (a *ApiHandler) isInactivityLeaking(epoch uint64, finalityCheckpoint solid.Checkpoint) bool {
@@ -423,7 +417,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 			idealReward.Target = int64(baseReward * unslashedMatchingTargetBalanceIncrements / rewardDenominator)
 			idealReward.Head = int64(baseReward * unslashedMatchingHeadBalanceIncrements / rewardDenominator)
 		}
-		maxAttesterReward := baseReward - baseReward/beaconConfig.ProposerRewardQuotient
+		proposerReward := baseReward / beaconConfig.ProposerRewardQuotient
+		maxAttesterReward := baseReward - proposerReward
 		*idealReward.InclusionDelay = int64(maxAttesterReward / beaconConfig.MinAttestationInclusionDelay)
 		totalReward.Source = -int64(baseReward)
 		totalReward.Target = -int64(baseReward)
@@ -442,7 +437,6 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		}
 		// process inactivities
 		if inactivityLeak {
-			proposerReward := baseReward / beaconConfig.ProposerRewardQuotient
 			idealReward.Inactivity = -int64(beaconConfig.BaseRewardsPerEpoch*baseReward - proposerReward)
 			totalReward.Inactivity = idealReward.Inactivity
 			if currentValidator.Slashed() || !previousMatchingTargetAttester {

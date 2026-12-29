@@ -340,7 +340,7 @@ func TestRequestBlobBundlesRejectsInvalidProof(t *testing.T) {
 }
 
 // TestRequestBlobBundlesLeavesMissingBlockToValidation proves a request without a block, such as
-// JSON with "signed_block": null, is left to block validation instead of dereferencing nil.
+// JSON with "message": null, is left to block validation instead of dereferencing nil.
 func TestRequestBlobBundlesLeavesMissingBlockToValidation(t *testing.T) {
 	h := newRequestBlobsHandler(t, clparams.ElectraVersion)
 	b := newTestBlob(t, 1, clparams.ElectraVersion)

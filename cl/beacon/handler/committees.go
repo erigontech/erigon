@@ -214,6 +214,9 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if canonicalRoot != blockRoot {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
 	}
+	if stateEpoch := slot / a.beaconChainCfg.SlotsPerEpoch; !committeeSeedAvailable(a.beaconChainCfg, stateEpoch, epoch) {
+		return nil, committeeSeedUnavailable(stateEpoch, epoch)
+	}
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
@@ -225,13 +228,16 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if err != nil {
 		return nil, err
 	}
+	if len(activeIdxs) == 0 {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("active validator indices not found for epoch %d", epoch))
+	}
 
 	committeesPerSlot := max(min(a.beaconChainCfg.MaxCommitteesPerSlot, uint64(len(activeIdxs))/a.beaconChainCfg.SlotsPerEpoch/a.beaconChainCfg.TargetCommitteeSize), 1)
 
 	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) % a.beaconChainCfg.EpochsPerHistoricalVector
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, epoch*a.beaconChainCfg.SlotsPerEpoch, mixPosition)
 	if err != nil {
-		return nil, randaoReadError(err)
+		return nil, missingHistoryError(fmt.Errorf("could not read randao mix: %w", err))
 	}
 
 	resp := make([]*committeeResponse, 0, a.beaconChainCfg.SlotsPerEpoch*a.beaconChainCfg.MaxCommitteesPerSlot)

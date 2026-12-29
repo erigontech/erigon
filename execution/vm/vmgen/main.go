@@ -104,7 +104,7 @@ func fastOps() []fastOp {
 
 // coldOps are cheap constant-gas ops that run inline in a second switch after
 // the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
-// as it was; DUP9-16 share one case, or Go compiles it to a jump table.
+// as it was.
 func coldOps() []fastOp {
 	op := func(name, execute string) fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasQuickStep", push: 1}
@@ -251,9 +251,12 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 	astutil.Apply(body, nil, func(c *astutil.Cursor) bool {
 		switch n := c.Node().(type) {
 		case *ast.SelectorExpr:
-			// run keeps the gas in gasLeft.
+			// run keeps the gas in gasLeft and the stack in stack.
 			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "gas" {
 				c.Replace(ast.NewIdent("gasLeft"))
+			}
+			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "Stack" {
+				c.Replace(&ast.Ident{NamePos: n.Pos(), Name: "stack"})
 			}
 		case *ast.BasicLit:
 			// A shared SWAP case swaps by the op's distance from SWAP1, not by its own constant.
@@ -268,7 +271,7 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 }
 
 // outOfLine are the funcs run's inlined bodies call that Go does not inline.
-var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData", "ExtendSign"}
+var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
 
 // saveAroundCalls stores gasLeft and pc in callContext before each statement of body
 // that calls an outOfLine func, and loads them back after it. Neither is then live
@@ -276,13 +279,9 @@ var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Cop
 func saveAroundCalls(body *ast.BlockStmt) {
 	save := mustStmt("callContext.gas, callContext.savedPC = gasLeft, pc")
 	load := mustStmt("gasLeft, pc = callContext.gas, callContext.savedPC")
-	ast.Inspect(body, func(n ast.Node) bool {
-		block, ok := n.(*ast.BlockStmt)
-		if !ok {
-			return true
-		}
+	withSaves := func(body []ast.Stmt) []ast.Stmt {
 		var list []ast.Stmt
-		for _, s := range block.List {
+		for _, s := range body {
 			switch st := s.(type) {
 			case *ast.ExprStmt, *ast.AssignStmt:
 				if callsOutOfLine(s) {
@@ -298,7 +297,15 @@ func saveAroundCalls(body *ast.BlockStmt) {
 			}
 			list = append(list, s)
 		}
-		block.List = list
+		return list
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch b := n.(type) {
+		case *ast.BlockStmt:
+			b.List = withSaves(b.List)
+		case *ast.CaseClause:
+			b.Body = withSaves(b.Body)
+		}
 		return true
 	})
 }
@@ -389,6 +396,8 @@ func inlineReturns(body string, o fastOp) string {
 			step = "res, err = " + res + ", " + err + "\nbreak run"
 		case res != "nil":
 			log.Fatalf("%s: a successful return with data cannot stay in the loop", o.name)
+		case next == "pc" && o.name == "JUMPDEST":
+			step = "pc++\nn := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.jump:
@@ -411,8 +420,7 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
-	var names, codes []string
+func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string, caseOf []int) {
 	for i := range ops {
 		o := &ops[i]
 		var cond []string
@@ -451,13 +459,20 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 			stackCond = append(stackCond, "gasLeft >= "+gas)
 			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
 		}
-		// Ops with the same code share a case: each case deepens run's compare tree.
+		// Ops with the same code share a case: each case deepens the hot switch's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
 			names[n-1] += ", " + o.name
+			caseOf = append(caseOf, n-1)
 			continue
 		}
+		caseOf = append(caseOf, len(names))
 		names, codes = append(names, o.name), append(codes, code)
 	}
+	return names, codes, caseOf
+}
+
+func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
+	names, codes, _ := fastCases(srcs, ops)
 	var b strings.Builder
 	b.WriteString("switch op {\n")
 	for i := range names {
@@ -467,10 +482,23 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 	return b.String()
 }
 
-// coldSwitch is fastSwitch behind a lookup in isColdOp, so a generic op skips
-// its compare tree with one branch.
-func coldSwitch(srcs map[string][]byte, ops []fastOp) string {
-	return "if isColdOp[op] {\n" + fastSwitch(srcs, ops) + "}\n"
+// coldSwitch switches on the dense case number coldCase gives op, so on targets
+// with jump tables Go compiles it to one, and a generic op needs one lookup and
+// one branch to skip it.
+func coldSwitch(srcs map[string][]byte, ops []fastOp) (switches, table string) {
+	names, codes, caseOf := fastCases(srcs, ops)
+	var b, t strings.Builder
+	b.WriteString("switch coldCase[op] {\n")
+	for i := range names {
+		fmt.Fprintf(&b, "case %d: // %s\n%s", i+1, names[i], codes[i])
+	}
+	b.WriteString("}\n")
+	t.WriteString("\n// coldCase numbers the cases of run's second fast-path switch from 1; 0 is no case.\nvar coldCase = [256]uint8{\n")
+	for i := range ops {
+		fmt.Fprintf(&t, "%s: %d,\n", ops[i].name, caseOf[i]+1)
+	}
+	t.WriteString("}\n")
+	return b.String(), t.String()
 }
 
 // fastPathMaskDecl declares fastPathMask, which holds the ops of ops and STOP.
@@ -483,17 +511,6 @@ func fastPathMaskDecl(ops []fastOp) string {
 	return "\n// fastPathMask holds the ops runHooked runs without the opcode hook: the fast-path\n" +
 		"// ops and the STOP past the end of the code.\n" +
 		"var fastPathMask = tracing.NewOpcodeMask(" + strings.Join(names, ", ") + ")\n"
-}
-
-// coldTable declares isColdOp, which is true for the ops of coldSwitch.
-func coldTable(ops []fastOp) string {
-	var b strings.Builder
-	b.WriteString("\n// isColdOp marks the ops of run's second fast-path switch.\nvar isColdOp = [256]bool{\n")
-	for i := range ops {
-		b.WriteString(ops[i].name + ": true,\n")
-	}
-	b.WriteString("}\n")
-	return b.String()
 }
 
 // fastLoop returns runTraced in a file of its own, with fastPath set to true, fast
@@ -694,13 +711,14 @@ func read(name string) []byte {
 func main() {
 	check := len(os.Args) > 1 && os.Args[1] == "-check"
 	srcs := map[string][]byte{"instructions.go": read("instructions.go"), "eips.go": read("eips.go")}
-	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps()) + coldSwitch(srcs, coldOps())
+	cold, coldTable := coldSwitch(srcs, coldOps())
+	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps()) + cold
 	ops := append(fastOps(), coldOps()...)
 	files := []struct {
 		name string
 		data []byte
 	}{
-		{"vm_run_gen.go", fastLoop(read("interpreter.go"), switches, coldTable(coldOps()), false)},
+		{"vm_run_gen.go", fastLoop(read("interpreter.go"), switches, coldTable, false)},
 		{"vm_run_hooked_gen.go", fastLoop(read("interpreter.go"), switches, fastPathMaskDecl(ops), true)},
 		{"fast_path_gen_test.go", testTable(ops)},
 	}
