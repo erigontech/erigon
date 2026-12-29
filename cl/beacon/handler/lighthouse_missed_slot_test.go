@@ -31,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -65,6 +67,9 @@ func TestLighthouseValidatorInclusionOfEpochWithMissedSlots(t *testing.T) {
 		if validator.Active(259) {
 			want.CurrentEpochActiveGwei += balance
 		}
+		if validator.Slashed() {
+			continue
+		}
 		if voted(current, i, target) {
 			want.CurrentEpochTargetAttestingGwei += balance
 		}
@@ -94,7 +99,6 @@ func TestLighthouseValidatorInclusionOfEpochWithMissedSlots(t *testing.T) {
 
 func TestLighthouseValidatorInclusionOfEpochWithoutBlocks(t *testing.T) {
 	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
-	fcu.LowestAvailableSlotVal = new(uint64(math.MaxUint64))
 	// Remove the only block of epoch 259.
 	key := base_encoding.Encode64ToBytes4(blocks[len(blocks)-1].Block.Slot)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -103,11 +107,34 @@ func TestLighthouseValidatorInclusionOfEpochWithoutBlocks(t *testing.T) {
 		}
 		return tx.Delete(kv.CanonicalBlockRoots, key)
 	}))
+	for source, lowestAvailableSlot := range map[string]uint64{"historical states": math.MaxUint64, "fork choice": 0} {
+		fcu.LowestAvailableSlotVal = &lowestAvailableSlot
+		for _, path := range []string{"global", "3"} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/259/"+path, nil))
+			require.Equal(t, http.StatusNotFound, rec.Code, "%s: %s", source, path)
+			require.Contains(t, rec.Body.String(), "no block found for epoch 259", "%s: %s", source, path)
+		}
+	}
+}
+
+// The fork choice branch also reads the end of the previous epoch, so the error has to name the epoch that is empty.
+func TestLighthouseValidatorInclusionNamesEmptyPreviousEpoch(t *testing.T) {
+	db, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+	fcu.LowestAvailableSlotVal = new(uint64(0))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := uint64(96); slot < 128; slot++ {
+			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 	for _, path := range []string{"global", "3"} {
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/259/"+path, nil))
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
 		require.Equal(t, http.StatusNotFound, rec.Code, path)
-		require.Contains(t, rec.Body.String(), "no block found for this epoch", path)
+		require.Contains(t, rec.Body.String(), "no block found for epoch 3", path)
 	}
 }
 
@@ -130,6 +157,19 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 					return tx.Delete(kv.CanonicalBlockRoots, key)
 				}))
 			}
+			getGlobal := func() LighthouseValidatorInclusionGlobal {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/global", nil))
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body)
+				var response struct {
+					Data LighthouseValidatorInclusionGlobal `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				return response.Data
+			}
+			want := getGlobal()
+			handler.lighthouseInclusionCache.Clear()
+
 			table := loadHistoricalDutiesTable(t, db, true, false)
 			table.ForEach(func(idx uint64, validator *state_accessors.StaticValidator) bool {
 				if idx == slashed {
@@ -150,9 +190,56 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 				require.Equal(t, wantSlashed, response.Data.IsSlashed)
 				require.Equal(t, !wantSlashed, response.Data.IsActiveUnslashedInCurrentEpoch)
 			}
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/global", nil))
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body)
+			// The slashed validator voted for the previous target. In this chain no vote has another flag.
+			want.PreviousEpochTargetAttestingGwei -= preState.ValidatorSet().Get(slashed).EffectiveBalance()
+			require.Equal(t, want, getGlobal())
 		})
 	}
+}
+
+type votedForkChoice struct {
+	*mock_services.ForkChoiceStorageMock
+	validators *solid.ValidatorSet
+	votes      *solid.ParticipationBitList
+}
+
+func (f *votedForkChoice) TotalActiveBalance(common.Hash) (uint64, bool) {
+	return 96, true
+}
+
+func (f *votedForkChoice) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
+	return f.validators, nil
+}
+
+func (f *votedForkChoice) GetCurrentParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
+	return f.votes, nil
+}
+
+func (f *votedForkChoice) GetPreviousParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
+	return f.votes, nil
+}
+
+func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), false)
+	fcu.LowestAvailableSlotVal = new(uint64)
+	store := &votedForkChoice{fcu, solid.NewValidatorSet(2), solid.NewParticipationBitList(2, 2)}
+	for i, balance := range []uint64{32, 64} {
+		validator := solid.NewValidator()
+		validator.SetEffectiveBalance(balance)
+		validator.SetSlashed(balance == 64)
+		store.validators.Append(validator)
+		store.votes.Set(i, 1<<handler.beaconChainCfg.TimelyTargetFlagIndex|1<<handler.beaconChainCfg.TimelyHeadFlagIndex)
+	}
+	handler.forkchoiceStore = store
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/global", nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body)
+	require.JSONEq(t, `{"data":{
+		"current_epoch_active_gwei":96,
+		"previous_epoch_active_gwei":96,
+		"current_epoch_target_attesting_gwei":32,
+		"previous_epoch_target_attesting_gwei":32,
+		"previous_epoch_head_attesting_gwei":32
+	}}`, rec.Body.String())
 }

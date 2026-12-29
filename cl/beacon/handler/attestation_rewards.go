@@ -134,7 +134,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	isFinalized := endSlot <= a.forkchoiceStore.FinalizedSlot() &&
 		(endSlot <= headSlot || headRoot == a.forkchoiceStore.FinalizedCheckpoint().Root)
-	root, lastSlot, err := a.lastBlockOfEpoch(tx, epoch)
+	root, lastSlot, err := a.findEpochRoot(tx, epoch)
 	if err != nil {
 		return nil, err
 	}
