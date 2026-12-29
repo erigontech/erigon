@@ -223,6 +223,20 @@ func (ci *CursorItem) advanceDB(h *CursorHeap, inRange func(k []byte) bool) erro
 	return err
 }
 
+func (ci *CursorItem) advanceBTree(h *CursorHeap, inRange func(k []byte) bool) error {
+	if ci.btCursor.Next() {
+		ci.key = ci.btCursor.Key()
+		if ci.key != nil && inRange(ci.key) {
+			ci.val = ci.btCursor.Value()
+			heap.Push(h, ci)
+			return nil
+		}
+	}
+	err := ci.btCursor.Err()
+	ci.btCursor.Close()
+	return err
+}
+
 func (hi *DomainLatestIterFile) Trace(prefix string) *stream.TracedDuo[[]byte, []byte] {
 	return stream.TraceDuo(hi, hi.logger, "[dbg] DomainLatestIterFile.Next "+prefix)
 }
@@ -313,17 +327,8 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 			switch ci1.t {
 			case FILE_CURSOR:
 				if ci1.btCursor != nil {
-					// BTree cursor iteration
-					if ci1.btCursor.Next() {
-						ci1.key = ci1.btCursor.Key()
-						ci1.val = ci1.btCursor.Value()
-						if ci1.key != nil && (hi.to == nil || bytes.Compare(ci1.key, hi.to) < 0) {
-							heap.Push(hi.h, ci1)
-						} else {
-							hi.closeCursorItem(ci1)
-						}
-					} else {
-						hi.closeCursorItem(ci1)
+					if err := ci1.advanceBTree(hi.h, hi.beforeTo); err != nil {
+						return err
 					}
 				} else { // Direct .kv file iteration
 					if ci1.kvReader.HasNext() {
@@ -462,16 +467,8 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 			case FILE_CURSOR:
 				indexList := dt.d.Accessors
 				if indexList.Has(statecfg.AccessorBTree) {
-					if ci1.btCursor.Next() {
-						ci1.key = ci1.btCursor.Key()
-						if ci1.key != nil && bytes.HasPrefix(ci1.key, prefix) {
-							ci1.val = ci1.btCursor.Value()
-							heap.Push(cpPtr, ci1)
-						} else {
-							ci1.btCursor.Close()
-						}
-					} else {
-						ci1.btCursor.Close()
+					if err := ci1.advanceBTree(cpPtr, hasPrefix); err != nil {
+						return err
 					}
 				}
 				if indexList.Has(statecfg.AccessorHashMap) {
