@@ -424,7 +424,7 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
 		return
 	}
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false); errors.Is(err, forkchoice.ErrIgnore) {
+	if err := a.forkchoiceStore.OnAttesterSlashingFromAPI(req); errors.Is(err, forkchoice.ErrIgnore) {
 		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
 		if !ok {
 			w.WriteHeader(http.StatusOK)

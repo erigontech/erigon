@@ -501,7 +501,7 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	return nil
 }
 
-func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+func (f *ForkChoiceStorageMock) OnAttesterSlashingFromAPI(attesterSlashing *cltypes.AttesterSlashing) error {
 	return f.OnAttesterSlashing(attesterSlashing, false)
 }
 

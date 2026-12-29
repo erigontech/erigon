@@ -69,8 +69,8 @@ func (s *attesterSlashingStore) RejectsAttesterSlashings(slot uint64) bool {
 	return s.rejectsFromSlot != 0 && slot >= s.rejectsFromSlot
 }
 
-func (s *attesterSlashingStore) OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test bool) error {
-	return s.onAttesterSlashing(slashing, test)
+func (s *attesterSlashingStore) OnAttesterSlashingFromAPI(slashing *cltypes.AttesterSlashing) error {
+	return s.onAttesterSlashing(slashing, false)
 }
 
 func TestPoolAttesterSlashingPublication(t *testing.T) {

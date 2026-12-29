@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -36,32 +37,51 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+func newTestAttesterSlashingService(t *testing.T, head *state.CachingBeaconState) (AttesterSlashingService, pool.OperationsPool) {
+	t.Helper()
+	synced := synced_data.NewSyncedDataManager(head.BeaconConfig(), true)
+	opPool := pool.NewOperationsPool(head.BeaconConfig())
+	store, err := forkchoice.NewForkChoiceStore(nil, head, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	root, err := head.BlockRoot()
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, root))
+	return NewAttesterSlashingService(store), opPool
+}
+
 func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			anchor := state.New(&cfg)
 			anchor.SetVersion(version)
-			synced := synced_data.NewSyncedDataManager(&cfg, true)
-			opPool := pool.NewOperationsPool(&cfg)
-			store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-			require.NoError(t, err)
-			root, err := anchor.BlockRoot()
-			require.NoError(t, err)
-			require.NoError(t, synced.OnHeadStateWithBlockRoot(anchor, root))
+			service, opPool := newTestAttesterSlashingService(t, anchor)
 			slashing := cltypes.NewAttesterSlashing(version)
 			slashing.Attestation_1.AttestingIndices.Append(1)
 			slashing.Attestation_2.AttestingIndices.Append(2)
 			slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
 			slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
 
-			service := NewAttesterSlashingService(store)
-			err = service.ProcessMessage(t.Context(), nil, slashing)
+			err := service.ProcessMessage(t.Context(), nil, slashing)
 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 		})
 	}
+}
+
+func TestAttesterSlashingServiceRejectsSlashingOfSlashedValidators(t *testing.T) {
+	blocks, _, post := tests.GetPhase0Random()
+	service, opPool := newTestAttesterSlashingService(t, post)
+	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
+
+	for range 2 {
+		err := service.ProcessMessage(t.Context(), nil, slashing)
+
+		require.EqualError(t, err, "no slashable validators in intersection")
+		require.NotErrorIs(t, err, ErrIgnore)
+	}
+	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }
 
 func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
@@ -99,5 +119,22 @@ func TestAttesterSlashingServiceIgnoresSlashingFromDisabledEpoch(t *testing.T) {
 	err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
 
 	require.ErrorIs(t, err, ErrIgnore)
+	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+}
+
+func TestAttesterSlashingServiceRejectsSlashingOfWithdrawnValidators(t *testing.T) {
+	blocks, pre, _ := tests.GetPhase0Random()
+	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
+	for i := range slashing.Attestation_1.AttestingIndices.Length() {
+		require.NoError(t, pre.SetWithdrawableEpochForValidatorAtIndex(int(slashing.Attestation_1.AttestingIndices.Get(i)), 0))
+	}
+	service, opPool := newTestAttesterSlashingService(t, pre)
+
+	for range 2 {
+		err := service.ProcessMessage(t.Context(), nil, slashing)
+
+		require.EqualError(t, err, "no slashable validators in intersection")
+		require.NotErrorIs(t, err, ErrIgnore)
+	}
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }

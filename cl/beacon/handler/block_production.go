@@ -2363,6 +2363,9 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	}
 AttLoop:
 	for _, slashing := range candidates {
+		if !forkchoice.HasAttesterSlashingSigners(s, slashing) {
+			continue
+		}
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
