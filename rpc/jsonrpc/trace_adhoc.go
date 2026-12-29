@@ -2042,7 +2042,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, err
 	}
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNumber)
+	err = api.BaseAPI.checkPruneState(ctx, dbtx, blockNumber)
 	if err != nil {
 		return nil, err
 	}
@@ -2055,7 +2055,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, fmt.Errorf("block %d(%x) not found", blockNumber, hash)
 	}
 
-	stateReader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, dbtx, blockNumber, latest, 0, api._txNumReader)
+	stateReader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, dbtx, blockNumber, latest, -1, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}

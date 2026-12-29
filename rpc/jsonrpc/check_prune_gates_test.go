@@ -100,7 +100,6 @@ func TestPruneGateBoundary(t *testing.T) {
 		{"blocks", func(b uint64) error { return apis.eth.checkPruneBlocks(ctx, tx, b) }, "blocks are available"},
 		{"history", func(b uint64) error { return apis.eth.checkPruneHistory(ctx, tx, b) }, "history is available"},
 		{"state", func(b uint64) error { return apis.eth.checkPruneState(ctx, tx, b) }, "history is available"},
-		{"state_after_system_tx", func(b uint64) error { return apis.eth.checkPruneStateAfterSystemTx(ctx, tx, b) }, "history is available"},
 		{"replay", func(b uint64) error { return apis.eth.checkPruneTransactionHistory(ctx, tx, b) }, "history is available"},
 		{"indexed_history", func(b uint64) error { return apis.eth.checkPruneTransactionHistoryAtIndex(ctx, tx, b, 1) }, "history is available"},
 	} {
@@ -215,7 +214,6 @@ func TestPruneGateArchive(t *testing.T) {
 	require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkPruneHistory(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkPruneState(ctx, tx, 0))
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkReceiptsAvailable(ctx, tx, 0))
 }
 
@@ -934,40 +932,49 @@ func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
 	}
 }
 
-func TestCallGateMatchesReaderAfterSystemTransaction(t *testing.T) {
+func TestCallsAreGatedAtTheEndOfTheBlock(t *testing.T) {
 	t.Parallel()
 
 	wide := prune.Distance(pruneGatingChainLen * 3)
-	apis, _ := setupPruneGating(t, pruneGatingConfig{
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
 		mode: prune.Mode{Initialised: true, History: wide, Blocks: wide},
 	})
 	ctx := t.Context()
-	tx, err := apis.eth.db.BeginTemporalRo(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db := apis.eth.db
 	const blockNumber = uint64(7)
-	startTxNum, err := apis.eth._txNumReader.Min(ctx, tx, blockNumber+1)
-	require.NoError(t, err)
-	view := historyFloorTx{TemporalTx: tx, startTxNum: startTxNum + 1}
+	var endOfBlock uint64
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		endOfBlock, err = apis.eth._txNumReader.Min(ctx, tx, blockNumber+1)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
+	args := pruneGatingCallArgs()
+	calls := map[string]func() error{
+		"eth_call":             func() error { _, err := ethCall(apis.eth, ctx, args, &at, nil, nil); return err },
+		"eth_estimateGas":      func() error { _, err := apis.eth.EstimateGas(ctx, &args, &at, nil, nil); return err },
+		"eth_createAccessList": func() error { _, err := apis.eth.CreateAccessList(ctx, args, &at, nil, nil); return err },
+		"eth_callBundle": func() error {
+			_, err := apis.eth.CallBundle(ctx, []common.Hash{chainInfo.recent.txHash}, at, nil)
+			return err
+		},
+		"graphql_call":   func() error { _, err := apis.graphql.Call(ctx, at, args); return err },
+		"eth_getBalance": func() error { _, err := apis.eth.GetBalance(ctx, testAddr, &at); return err },
+	}
 
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, blockNumber))
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, blockNumber-1), state.ErrPruned)
-	reader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, view, blockNumber, false, 0, apis.eth._txNumReader)
-	require.NoError(t, err)
-	account, err := reader.ReadAccountData(accounts.InternAddress(testAddr))
-	require.NoError(t, err)
-	require.NotNil(t, account)
-
-	apis.eth.db = historyFloorDB{TemporalRoDB: apis.eth.db, startTxNum: startTxNum + 1}
-	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
-	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.NoError(t, err, "the call reader starts after the initial system transaction")
-	_, err = apis.eth.GetBalance(ctx, testAddr, &block)
-	require.ErrorIs(t, err, state.ErrPruned, "account queries read before the initial system transaction")
-	block = rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber - 1))
-	_, err = ethCall(apis.eth, ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.ErrorIs(t, err, state.ErrPruned, "the preceding call position is below retained history")
-	require.Contains(t, err.Error(), fmt.Sprintf("requested block %d, history is available from block %d", blockNumber-1, blockNumber))
+	setHistoryStart := func(txNum uint64) {
+		apis.eth.db = historyFloorDB{TemporalRoDB: db, startTxNum: txNum}
+		apis.graphql.db = apis.eth.db
+	}
+	setHistoryStart(endOfBlock)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setHistoryStart(endOfBlock + 1)
+	for name, call := range calls {
+		err := call()
+		require.ErrorIs(t, err, state.ErrPruned, name)
+		require.ErrorContains(t, err, fmt.Sprintf("requested block %d, history is available from block %d", blockNumber, blockNumber+1), name)
+	}
 }
 
 func TestExecutionWitnessNeedsInitialSystemHistory(t *testing.T) {
@@ -1238,8 +1245,6 @@ func TestHistoryGateKeepsLatestWithoutHistoricalState(t *testing.T) {
 	require.ErrorIs(t, apis.eth.checkPruneHistory(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.NoError(t, apis.eth.checkPruneState(ctx, view, chainInfo.head))
 	require.ErrorIs(t, apis.eth.checkPruneState(ctx, view, chainInfo.head-1), state.ErrPruned)
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, chainInfo.head))
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, view, chainInfo.head))
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistory(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, view, chainInfo.head-1, 1), state.ErrPruned)
@@ -1582,7 +1587,6 @@ func TestPruneGatesSkipPhysicalFloorsAtHead(t *testing.T) {
 
 	require.NoError(t, apis.eth.checkPruneHistory(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneState(ctx, historyTx, chainInfo.head))
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, chainInfo.head, 1))
 	require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, chainInfo.head))
@@ -1609,7 +1613,6 @@ func TestPruneGatesSkipPhysicalFloorsBelowConfiguredCutoff(t *testing.T) {
 
 	require.ErrorIs(t, apis.eth.checkPruneHistory(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneState(ctx, historyTx, configuredFloor-1), state.ErrPruned)
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, configuredFloor-1, 1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneBlocks(ctx, tx, configuredFloor-1), state.ErrPruned)
@@ -1639,7 +1642,6 @@ func TestPruneGatesReusePhysicalFloorsAtSameHead(t *testing.T) {
 	for range 2 {
 		require.NoError(t, apis.eth.checkPruneHistory(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneState(ctx, historyTx, chainInfo.head-1))
-		require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, chainInfo.head-1, 1))
 		require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, chainInfo.head-1))
