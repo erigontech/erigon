@@ -117,6 +117,14 @@ func runParallelBenchWith(b *testing.B, pk [][]byte, updates []commitment.Update
 	}
 }
 
+// benchSize shrinks a benchmark corpus under -short, where CI runs every benchmark once.
+func benchSize(n int) int {
+	if testing.Short() {
+		return max(n/100, 1)
+	}
+	return n
+}
+
 func benchWorkerCounts() []int {
 	w := []int{1, 4, 8, runtime.NumCPU()}
 	slices.Sort(w)
@@ -234,7 +242,7 @@ func Benchmark_Commitment_Clustered(b *testing.B) {
 		{"4acct-500K", 4, 125_000},
 		{"8acct-500K", 8, 62_500},
 	} {
-		pk, updates := buildClusteredStorageCorpus(b, c.accounts, c.slots)
+		pk, updates := buildClusteredStorageCorpus(b, c.accounts, benchSize(c.slots))
 		b.Run(c.name+"/ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
 		for _, w := range []int{1, 4, 8, 18} {
 			b.Run(fmt.Sprintf("%s/ModeParallel-w%d", c.name, w), func(b *testing.B) {
@@ -306,7 +314,7 @@ func closeGroups(rs []groupRun) {
 }
 
 func Benchmark_StorageConcurrency(b *testing.B) {
-	for _, slots := range []int{750_000} {
+	for _, slots := range []int{benchSize(750_000)} {
 		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
 			single := buildWhaleStorageGroups(slots, 1)
 			b.Run("Single", func(b *testing.B) {
@@ -357,7 +365,7 @@ func Benchmark_StorageConcurrency(b *testing.B) {
 }
 
 func Benchmark_DeepStorageWhale(b *testing.B) {
-	for _, slots := range []int{750_000} {
+	for _, slots := range []int{benchSize(750_000)} {
 		addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(slots)
 		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
 			b.Run("Sequential", func(b *testing.B) {
@@ -508,7 +516,7 @@ func Benchmark_Commitment_GrainSweep(b *testing.B) {
 		}
 	})
 	b.Run("Clustered-8acct-500K", func(b *testing.B) {
-		pk, upds := buildClusteredStorageCorpus(b, 8, 62_500)
+		pk, upds := buildClusteredStorageCorpus(b, 8, benchSize(62_500))
 		for _, g := range grains {
 			b.Run(g.name, func(b *testing.B) { runParallelBenchGrain(b, pk, upds, w, g.grain) })
 		}

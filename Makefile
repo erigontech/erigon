@@ -371,6 +371,7 @@ check-eest-shards:
 
 ## test-bench:                         check the benchmarks compile and run
 test-bench: override GO_FLAGS += -run=^$$ -bench=. -benchtime=1x -short -timeout=5m
+test-bench: GOTEST_PACKAGES = $(sort $(dir $(addprefix ./,$(shell git grep -l '^func Benchmark' -- '*_test.go'))))
 test-bench:
 	$(GOTEST)
 

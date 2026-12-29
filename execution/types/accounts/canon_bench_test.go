@@ -29,7 +29,10 @@ import (
 )
 
 func BenchmarkCanonMigrationOrder(b *testing.B) {
-	const keys = 1 << 20
+	keys := int64(1 << 20)
+	if testing.Short() {
+		keys = 1 << 16
+	}
 	byAddress := func(a, b *common.Hash) int {
 		return cmp.Compare(uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)))
 	}
