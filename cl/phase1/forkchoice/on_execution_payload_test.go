@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -332,8 +333,8 @@ func (dataAvailabilityForkGraph) IsBlockInvalid(common.Hash) bool { return false
 
 func (dataAvailabilityForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
 
-func (g dataAvailabilityForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g dataAvailabilityForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (g dataAvailabilityForkGraph) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) {
@@ -526,8 +527,8 @@ func (g *persistingEnvelopeForkGraph) MarkHeaderAsInvalid(common.Hash) {
 	g.ClearPayloadAccepted(common.Hash{})
 }
 
-func (g blockRefreshForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return g.block, g.block != nil
+func (g blockRefreshForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, g.block != nil && root != g.block.Block.ParentRoot
 }
 
 func (blockRefreshForkGraph) CurrentStateLocked(common.Hash) *state2.CachingBeaconState {
@@ -900,6 +901,63 @@ func TestExecutionPayloadFirstArrivalSurvivesUnrelatedRoots(t *testing.T) {
 	}
 
 	require.True(t, f.ExecutionPayloadReceivedBefore(timelyRoot, timelyArrival.Add(time.Nanosecond)))
+}
+
+func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	f := newBlockTestStore(t, anchor)
+	record := func(i int) {
+		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}, Payload: &cltypes.Eth1Block{}}})
+	}
+	for i := range gossipEnvelopeCacheSize {
+		record(i)
+	}
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
+	record(gossipEnvelopeCacheSize)
+
+	_, ok = f.GetGossipEnvelope(common.Hash{})
+	require.False(t, ok, "a read must not keep an old root")
+	for i := 1; i <= gossipEnvelopeCacheSize; i++ {
+		envelope, ok := f.GetGossipEnvelope(common.Hash{byte(i)})
+		require.True(t, ok)
+		require.Equal(t, common.Hash{byte(i)}, envelope.Message.BeaconBlockRoot)
+	}
+}
+
+func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0x99}})
+	f.engine = engine
+	f.RecordGossipEnvelope(envelope)
+
+	badSignature := *envelope
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, &badSignature, otherSigningKey)
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &badSignature, false, true), ErrInvalidExecutionPayloadEnvelope)
+	held, ok := f.GetGossipEnvelope(root)
+	require.True(t, ok, "a bad signature on another copy says nothing about the payload")
+	require.Same(t, envelope, held)
+
+	otherCopy := *envelope
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &otherCopy, false, true), ErrInvalidExecutionPayloadEnvelope)
+	require.False(t, f.IsEnvelopeRejected(root))
+	_, ok = f.GetGossipEnvelope(root)
+	require.False(t, ok)
+}
+
+func TestRejectEnvelopeDropsGossipEnvelope(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	f.RecordGossipEnvelope(envelope)
+
+	f.RejectEnvelope(envelope.Message.BeaconBlockRoot)
+
+	_, ok := f.GetGossipEnvelope(envelope.Message.BeaconBlockRoot)
+	require.False(t, ok)
 }
 
 func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
@@ -5585,6 +5643,11 @@ func TestExecutionPayloadEnvelopeCurrentStateCopiesAreCoherent(t *testing.T) {
 	validator := blockState.ValidatorSet().Get(0).Clone()
 	for range 1_000 {
 		require.NoError(t, blockState.AddValidator(validator, cfg.MaxEffectiveBalance))
+	}
+	for blockState.PreviousEpochParticipation().Length() < blockState.ValidatorLength() {
+		blockState.AddPreviousEpochParticipationFlags(0)
+		blockState.AddCurrentEpochParticipationFlags(0)
+		blockState.AddInactivityScore(0)
 	}
 	root := envelope.Message.BeaconBlockRoot
 	beforeRoot, err := blockState.HashSSZ()

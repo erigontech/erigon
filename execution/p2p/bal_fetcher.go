@@ -47,6 +47,7 @@ type BALRequest struct {
 	Hash         common.Hash
 	Number       uint64
 	GasLimit     uint64
+	Bogota       bool
 	ExpectedHash common.Hash
 }
 
@@ -252,11 +253,11 @@ func validateBALResponse(reqs []BALRequest, response []rlp.RawValue) (map[common
 		}
 		// The peer supplied the bytes committed by the header. If their contents
 		// are invalid, discard this BAL and continue checking the other entries.
-		bal, err := types.DecodeBlockAccessListSidecarForHeader(entry, reqs[i].GasLimit)
+		bal, err := types.DecodeBlockAccessListSidecarForHeader(entry, reqs[i].GasLimit, reqs[i].Bogota)
 		if err != nil {
 			continue
 		}
-		if err = bal.ValidateForHeader(reqs[i].GasLimit); err != nil {
+		if err = bal.ValidateForHeader(reqs[i].GasLimit, reqs[i].Bogota); err != nil {
 			continue
 		}
 		out[reqs[i].Hash] = bal

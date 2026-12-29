@@ -262,6 +262,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.CaplinValidatorMonitorFlag,
 	&utils.EnableFastConfirmationFlag,
 	&utils.CaplinPayloadPreparationDisableFlag,
+	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.CaplinCustomConfigFlag,
 	&utils.CaplinCustomGenesisFlag,
 	&utils.CaplinUseEngineApiFlag,

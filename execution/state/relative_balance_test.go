@@ -23,6 +23,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -48,13 +49,16 @@ func TestAccountValues_BalanceType(t *testing.T) {
 	t.Parallel()
 	acc := accounts.NewAccount()
 	acc.Balance = *uint256.NewInt(5)
-	absolute := avRecord(&acc, BalanceAbsolute)
-	credit := avRecord(&acc, BalanceCredit)
-	debit := avRecord(&acc, BalanceDebit)
 
-	require.Equal(t, BalanceAbsolute, absolute.balanceType, "absolute is the zero-value default")
-	require.Equal(t, BalanceCredit, credit.balanceType)
-	require.Equal(t, BalanceDebit, debit.balanceType)
+	// setAccount alone must leave balanceType at its zero value — this is what the apply path
+	// and wroteAccountLifecycle rely on to tell a real record from a relative delta. avRecord
+	// overwrites the field, so the default has to be checked without it.
+	var def accountValues
+	def.setAccount(accounts.ZeroAddress, &acc)
+	require.Equal(t, BalanceAbsolute, def.balanceType, "absolute is the zero-value default")
+
+	require.Equal(t, BalanceCredit, avRecord(&acc, BalanceCredit).balanceType)
+	require.Equal(t, BalanceDebit, avRecord(&acc, BalanceDebit).balanceType)
 }
 
 // ResolveRelativeBalance is the production resolver: floor ± delta -> absolute cell value.
@@ -81,6 +85,58 @@ func TestResolveRelativeBalance_DebitUnderflowSignalsReexec(t *testing.T) {
 	exact, ok := ResolveRelativeBalance(floor, *uint256.NewInt(3), false)
 	require.True(t, ok, "a debit to exactly zero is sufficient")
 	require.True(t, exact.IsZero())
+}
+
+// A blind credit that would wrap the base past 2^256 must stay on the absolute path: a relative
+// delta hides the wrap from the hasRelativeCredit emptiness check, so the account would wrongly
+// escape EIP-161 removal (serial reads, adds and wraps, then removes). Reachable only with a
+// near-2^256 custom-genesis balance.
+func TestTryRelativeCredit_OverflowStaysAbsolute(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xc0, 0xde})
+	sender := accounts.InternAddress([20]byte{0x5e, 0x11})
+
+	newTS := func(balance uint256.Int) *TransactionState {
+		acc := accounts.NewAccount()
+		acc.Balance = balance
+		ts := revertTS(&fieldReader{addr: addr, account: &acc})
+		ts.EnableRelativeCredits(sender, accounts.NilAddress, accounts.NilAddress)
+		return ts
+	}
+
+	// base near the top of the range: base + 20 wraps, so the credit must not be recorded relative.
+	wrapBase := new(uint256.Int).Not(uint256.NewInt(9)) // 2^256 - 10
+	tsWrap := newTS(*wrapBase)
+	require.NoError(t, tsWrap.AddBalance(addr, *uint256.NewInt(20), tracing.BalanceChangeTransfer))
+	require.False(t, hasRelativeCredit(&tsWrap.writes, addr), "an overflowing credit must stay absolute")
+
+	// control: a credit that does not overflow is recorded relative.
+	tsOK := newTS(*uint256.NewInt(100))
+	require.NoError(t, tsOK.AddBalance(addr, *uint256.NewInt(20), tracing.BalanceChangeTransfer))
+	require.True(t, hasRelativeCredit(&tsOK.writes, addr), "a non-overflowing credit is relative")
+}
+
+// A pending relative-balance delta writes an AccountValues record, but it is not a lifecycle
+// change: it must not trip wroteAccountLifecycle, else the committed-read read-once shortcut is
+// disabled for every value-receiving contract and a re-resolved committed storage read can mask a
+// lower-tx divergence. A create, destruct or absolute record still counts.
+func TestWroteAccountLifecycle_RelativeDeltaIsNotLifecycle(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xab, 0xcd})
+	sender := accounts.InternAddress([20]byte{0x5e, 0x11})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(100)
+
+	ts := revertTS(&fieldReader{addr: addr, account: &acc})
+	ts.EnableRelativeCredits(sender, accounts.NilAddress, accounts.NilAddress)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	require.True(t, hasRelativeCredit(&ts.writes, addr), "precondition: the credit is relative")
+	require.False(t, ts.wroteAccountLifecycle(addr), "a relative delta is not a lifecycle write")
+
+	// An absolute record (the zero-value balanceType) does count.
+	absTS := revertTS(&fieldReader{addr: addr, account: &acc})
+	absTS.writes.SetAccountValues(addr, NewAccountValuesWrite(addr, absTS.Version(), &acc))
+	require.True(t, absTS.wroteAccountLifecycle(addr), "an absolute account record is a lifecycle write")
 }
 
 // combineBalanceDelta nets signed relative deltas on one write-set entry (the sidecar-map

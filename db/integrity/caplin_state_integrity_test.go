@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -446,6 +447,128 @@ func TestCheckCaplinStateRejectsMissingPtcWindowEpochAfterGloas(t *testing.T) {
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table PtcWindowEpoch is missing; expected it to end at slot 8 after Gloas slot 4")
+}
+
+func TestCheckCaplinStateRandaoMixesEpochStartRows(t *testing.T) {
+	for _, slotsPerEpoch := range []uint64{8, 16} {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch = slotsPerEpoch
+		to := 2 * slotsPerEpoch
+		checkWith := func(t *testing.T, cfg *clparams.BeaconChainConfig, mixes [][]byte) error {
+			t.Helper()
+			dirs := datadir.New(t.TempDir())
+			writeRootSeg(t, dirs, kv.BlockRoot, 0, to, stateWords(int(to), length.Hash))
+			writeRootSeg(t, dirs, kv.RandaoMixes, 0, to, mixes)
+			snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.RandaoMixes}, true)
+			return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+		}
+		check := func(t *testing.T, mixes [][]byte) error {
+			t.Helper()
+			return checkWith(t, &cfg, mixes)
+		}
+		sparse := func() [][]byte {
+			mixes := make([][]byte, to)
+			for slot := uint64(0); slot < to; slot += slotsPerEpoch {
+				mixes[slot] = make([]byte, length.Hash)
+			}
+			return mixes
+		}
+
+		t.Run("empty words at other slots pass", func(t *testing.T) {
+			require.NoError(t, check(t, sparse()))
+		})
+
+		t.Run("empty epoch start word is reported", func(t *testing.T) {
+			mixes := sparse()
+			mixes[slotsPerEpoch] = nil
+			err := check(t, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
+
+		t.Run("empty epoch start words before the genesis epoch pass", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch
+			mixes := sparse()
+			mixes[0] = nil
+			require.NoError(t, checkWith(t, &genesisCfg, mixes))
+		})
+
+		for _, genesisSlot := range []uint64{slotsPerEpoch, slotsPerEpoch + 1} {
+			t.Run(fmt.Sprintf("genesis slot %d requires its epoch's word", genesisSlot), func(t *testing.T) {
+				genesisCfg := cfg
+				genesisCfg.GenesisSlot = genesisSlot
+				mixes := sparse()
+				mixes[slotsPerEpoch] = nil
+				err := checkWith(t, &genesisCfg, mixes)
+				require.ErrorContains(t, err, kv.RandaoMixes)
+				require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+			})
+		}
+	}
+}
+
+func serializedSlotData(t *testing.T, validators uint64) []byte {
+	t.Helper()
+	row := &state_accessors.SlotData{Version: clparams.Phase0Version, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}, ValidatorLength: validators}
+	var buf bytes.Buffer
+	require.NoError(t, row.Serialize(&buf))
+	return buf.Bytes()
+}
+
+func TestCheckCaplinStateEffectiveBalanceRequiredRows(t *testing.T) {
+	// blocks maps a slot to the validator count of its block; rows lists the slots with a ValidatorEffectiveBalance row.
+	check := func(t *testing.T, slotsPerEpoch uint64, files [][2]uint64, blocks map[uint64]uint64, rows []uint64, names ...string) error {
+		t.Helper()
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch = slotsPerEpoch
+		dirs := datadir.New(t.TempDir())
+		for _, file := range files {
+			slotData := make([][]byte, file[1]-file[0])
+			effectiveBalances := make([][]byte, file[1]-file[0])
+			for slot, validators := range blocks {
+				if slot >= file[0] && slot < file[1] {
+					slotData[slot-file[0]] = serializedSlotData(t, validators)
+				}
+			}
+			for _, slot := range rows {
+				if slot >= file[0] && slot < file[1] {
+					effectiveBalances[slot-file[0]] = []byte{1}
+				}
+			}
+			writeRootSeg(t, dirs, kv.SlotData, file[0], file[1], slotData)
+			writeRootSeg(t, dirs, kv.ValidatorEffectiveBalance, file[0], file[1], effectiveBalances)
+		}
+		snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, names, true)
+		return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
+	}
+	both := []string{kv.SlotData, kv.ValidatorEffectiveBalance}
+	one := [][2]uint64{{0, 8}}
+	two := [][2]uint64{{0, 8}, {8, 16}}
+
+	t.Run("missing row at an epoch crossing is reported", func(t *testing.T) {
+		err := check(t, 4, one, map[uint64]uint64{3: 10, 4: 10}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "000000000-000000008")
+		require.ErrorContains(t, err, "slot 4")
+	})
+	t.Run("missing row at a validator count change is reported", func(t *testing.T) {
+		err := check(t, 16, one, map[uint64]uint64{0: 10, 3: 10, 5: 11}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "slot 5")
+	})
+	t.Run("missing row after a file boundary is reported", func(t *testing.T) {
+		err := check(t, 16, two, map[uint64]uint64{0: 10, 7: 10, 8: 11}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "000000008-000000016")
+		require.ErrorContains(t, err, "slot 8")
+	})
+	t.Run("complete sparse rows pass", func(t *testing.T) {
+		require.NoError(t, check(t, 16, two, map[uint64]uint64{0: 10, 3: 10, 5: 11, 7: 11, 8: 12}, []uint64{5, 8}, both...))
+	})
+	t.Run("absent SlotData gives no report", func(t *testing.T) {
+		require.NoError(t, check(t, 4, one, map[uint64]uint64{3: 10, 4: 10}, nil, kv.ValidatorEffectiveBalance))
+	})
 }
 
 func TestCheckCaplinStateRejectsMissingRequiredTable(t *testing.T) {

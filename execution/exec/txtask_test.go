@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -658,4 +659,40 @@ func TestResetBlockStartHashReader(t *testing.T) {
 	got, err := evm.Context.GetHash(1)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
+	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
+	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	rules := make([]*chain.Rules, len(tasks))
+	var wg sync.WaitGroup
+	for i, task := range tasks {
+		wg.Go(func() { rules[i] = task.Rules() })
+	}
+	wg.Wait()
+	for _, r := range rules {
+		require.True(t, r.IsBerlin)
+	}
+}
+
+func TestHistoricalTraceFailsOnReadError(t *testing.T) {
+	logger := log.New()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: ethash.NewFaker()}
+	header := &types.Header{Number: *uint256.NewInt(3), GasLimit: 10_000_000}
+	for _, want := range []error{nil, errors.New("header read failed")} {
+		txn := types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)})
+		txn.SetSender(accounts.InternAddress(common.HexToAddress("0xaa")))
+		getHash := func(uint64) (common.Hash, error) { return common.Hash{}, want }
+		task := &TxTask{BlockContext: &BlockContext{
+			Header: header, Config: cfg.ChainConfig, Engine: cfg.Engine, Txs: types.Transactions{txn},
+			EvmBlockContext: protocol.NewEVMBlockContext(header, getHash, cfg.Engine, accounts.NilAddress, cfg.ChainConfig),
+		}, TxNum: 1, TxIndex: 0}
+		worker := NewHistoricalTraceWorker(t.Context(), nil, nil, nil, false, cfg, logger)
+		worker.ResetTx(tx)
+		require.ErrorIs(t, worker.RunTxTask(task).Err, want)
+	}
 }

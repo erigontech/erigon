@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -424,20 +425,46 @@ func TestTraceTimeoutCannotExceedTheServerTimeout(t *testing.T) {
 	require.Equal(t, 5*time.Second, got)
 	bad := "soon"
 	_, err = traceTimeout(5*time.Second, &bad)
-	require.Error(t, err)
+	var invalidParams *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &invalidParams)
 }
 
 func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
-	t.Parallel()
-	code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
-	config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
+	synctest.Test(t, func(t *testing.T) {
+		code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
+		config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
 
-	tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
+		tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
+		require.NoError(t, err)
+		defer cancel()
+
+		synctest.Sleep(time.Second - time.Nanosecond)
+		_, err = tracer.GetResult()
+		require.NoError(t, err, "the tracer must run until the server timeout")
+
+		synctest.Sleep(time.Nanosecond)
+		_, err = tracer.GetResult()
+		require.ErrorIs(t, err, ErrTraceTimeout, "the server timeout must stop the tracer")
+	})
+}
+
+func TestAssembleTracerStructLoggerHonoursTheClientTimeout(t *testing.T) {
+	t.Parallel()
+	timeout := "10s"
+	_, streaming, ctx, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Timeout: &timeout}, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Hour)
 	require.NoError(t, err)
 	defer cancel()
+	require.True(t, streaming)
+	deadline, ok := ctx.Deadline()
+	require.True(t, ok)
+	require.LessOrEqual(t, time.Until(deadline), 10*time.Second)
 
-	require.Eventually(t, func() bool {
-		_, err := tracer.GetResult()
-		return err != nil
-	}, 5*time.Second, 10*time.Millisecond, "the server timeout must stop the tracer")
+	bad := "soon"
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	_, _, _, cancel, err = AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Timeout: &bad}, common.Hash{}, nil, common.Hash{}, 0, stream, time.Hour)
+	defer cancel()
+	require.Error(t, err)
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.Bytes())
 }

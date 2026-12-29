@@ -31,7 +31,7 @@ const (
 // but it stays revertible until the in-order seal promotes it to Done.
 const FlagValidated statusFlag = 2
 
-// flagSeeded asks noOpBind for the Done cell WriteChanges seeded, untouched since.
+// flagSeeded asks flushCheck for the Done cell WriteChanges seeded, untouched since.
 const flagSeeded statusFlag = 4
 
 // valueStatus is the cell's value transition relative to what the writing tx read:
@@ -106,7 +106,7 @@ const (
 // whole-account lifecycle (create / self-destruct / revival), which re-derives every
 // field. A reader of ANY field at the address therefore depends on such a write, not
 // only a reader of the exact cell — the cross-path dependency the revalidation index
-// (HasReadDep, markReadersDirty, revalCandidates) must honour.
+// (HasReadDep, revalCandidates) must honour.
 func (p AccountPath) AffectsAccountLifecycle() bool {
 	switch p {
 	case ValuesPath, SelfDestructPath, CreateContractPath:
@@ -990,10 +990,9 @@ func (vm *VersionMap) markSeedViolation(addr accounts.Address, path AccountPath,
 }
 
 // recordSeedDivergence marks a seed violation (spec:R16/P2b) when an authoritative write's value
-// diverges from the BAL seed cell it bound to. A seed-bound write reaches its authoritative state
-// by two routes: a finalize Done flushCell, or — when an estimate flush bound it to the seed and
-// dropped its value — the Done seal in markCell. Both call here so the divergence is caught on the
-// route the write actually takes, not only the one the flush happens to use.
+// diverges from the BAL seed cell it bound to. It is the Done-seal route in markCell, for a write an
+// estimate flush bound to the seed and dropped the value of; flushCell catches the same divergence
+// inline on its own Done path (markSeedViolation).
 func recordSeedDivergence[T any](vm *VersionMap, addr accounts.Address, path AccountPath, txIdx int, cell *WriteCell[T], writeVal T, eq func(a, b T) bool) {
 	if cell != nil && cell.seeded() && !eq(cell.Value, writeVal) {
 		vm.markSeedViolation(addr, path, txIdx)
@@ -1951,9 +1950,6 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 	return true
 }
 
-// flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
-// the same txIndex, so readers bound to it stay valid. A reincarnated account always
-// re-versions: across a removal an equal value does not mean an unchanged state.
 // ResolveRelativeBalance resolves a relative balance write to its absolute version-map value: the
 // floor balance (resolved just below the write) plus the delta on a credit, minus it on a debit.
 // The version-map cell is always absolute (R9); this is the single fold the apply path records.
@@ -1968,6 +1964,9 @@ func ResolveRelativeBalance(floor, delta uint256.Int, increase bool) (out uint25
 	return out, !underflow
 }
 
+// flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
+// the same txIndex, so readers bound to it stay valid. A reincarnated account always
+// re-versions: across a removal an equal value does not mean an unchanged state.
 func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
 	if !destructed {
 		// spec:dependency_validation_sound (spec/cellstore/CellStore.lean) — a balance flush that
@@ -2018,11 +2017,12 @@ func doneDestruct(cells *cellStore[accountValues], txIdx int) bool {
 	return ok && c.Value.selfDestruct && c.loadFlag() == FlagDone
 }
 
-// noOpBind reports whether flushing vw would leave its cell unchanged — flushCell would take
-// its no-bump branch and the in-place flag/valStatus update would itself be a no-op — and binds
-// vw to that cell. Caller holds the entry's read lock. Mirrors flushCell so skipping the flush
-// is behavior-identical to performing it.
-func noOpBind[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
+// flushCheck audits whether the present cell already satisfies vw — the value, status, source and
+// flag flushCell would produce are all present — and, when they are, binds vw to that cell so the
+// flush can be skipped. It is the positive check that a flush is unnecessary, not a no-op itself.
+// Caller holds the entry's read lock. Mirrors flushCell so skipping the flush is behavior-identical
+// to performing it.
+func flushCheck[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
 	if cells == nil {
 		return false
 	}
@@ -2041,33 +2041,33 @@ func noOpBind[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T]
 	return true
 }
 
-// flushAllNoOp reports whether every write this tx made to addr is already present, so the
+// flushCheckAll reports whether every write this tx made to addr is already present, so the
 // per-tx flush can be skipped without taking the write lock (and thus without parking the
 // concurrent readers on a hot pre-seeded account). A net-zero storage write (ValueUnchanged)
 // is omitted from the BAL and folded away by StorageChanges, so it is never materialized and
 // counts as already-present, unless an earlier run of the tx left a cell the flush resets or removes.
 // Only createContract and selfDestruct force the slow path.
 // Caller holds e's read lock; only used on the BAL fast path.
-func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
+func flushCheckAll(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
 	if vw, ok := writes.accountValues[addr]; ok && (vw.Val.selfDestruct || vw.Val.createContract) {
 		return false
 	}
-	if vw, ok := writes.code[addr]; ok && !noOpBind(e, &e.Code, vw, flag, eqCode) {
+	if vw, ok := writes.code[addr]; ok && !flushCheck(e, &e.Code, vw, flag, eqCode) {
 		return false
 	}
-	if vw, ok := writes.codeSize[addr]; ok && !noOpBind(e, &e.CodeSize, vw, flag, eqInt) {
+	if vw, ok := writes.codeSize[addr]; ok && !flushCheck(e, &e.CodeSize, vw, flag, eqInt) {
 		return false
 	}
-	if vw, ok := writes.accountValues[addr]; ok && !noOpBind(e, &e.AccountValues, vw, flag, eqAccountValues) {
+	if vw, ok := writes.accountValues[addr]; ok && !flushCheck(e, &e.AccountValues, vw, flag, eqAccountValues) {
 		return false
 	}
-	if vw, ok := writes.balance[addr]; ok && !noOpBind(e, &e.Balance, vw, flag, eqUint256) {
+	if vw, ok := writes.balance[addr]; ok && !flushCheck(e, &e.Balance, vw, flag, eqUint256) {
 		return false
 	}
-	if vw, ok := writes.nonce[addr]; ok && !noOpBind(e, &e.Nonce, vw, flag, eqUint64) {
+	if vw, ok := writes.nonce[addr]; ok && !flushCheck(e, &e.Nonce, vw, flag, eqUint64) {
 		return false
 	}
-	if vw, ok := writes.codeHash[addr]; ok && !noOpBind(e, &e.CodeHash, vw, flag, eqCodeHash) {
+	if vw, ok := writes.codeHash[addr]; ok && !flushCheck(e, &e.CodeHash, vw, flag, eqCodeHash) {
 		return false
 	}
 	if inner, ok := writes.storage[addr]; ok {
@@ -2081,7 +2081,7 @@ func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag
 				}
 				continue
 			}
-			if !noOpBind(e, cells, vw, flag, eqUint256) {
+			if !flushCheck(e, cells, vw, flag, eqUint256) {
 				return false
 			}
 		}
@@ -2111,7 +2111,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 		// entirely when nothing changes, so a flush never parks the concurrent readers on a
 		// hot account. Promotes to the write lock below only when a cell actually changes.
 		if vm.HasBAL && !complete {
-			if e := vm.load(addr); e != nil && flushAllNoOpUnderRLock(e, writes, addr, flag) {
+			if e := vm.load(addr); e != nil && flushCheckAllUnderRLock(e, writes, addr, flag) {
 				return
 			}
 		}
@@ -2143,7 +2143,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			}
 			// A createContract record must re-version on an equal-value re-run (do not keep its
 			// incarnation): a field cell at the creation's own tx that the re-run abandoned must not
-			// stay version-matched to a reader, or a stale read passes validation (P1).
+			// stay version-matched to a reader, or a stale read passes validation.
 			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed || vw.Val.createContract)
 		}
 		if vw, ok := writes.balance[addr]; ok {
@@ -2177,11 +2177,11 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 	})
 }
 
-// flushAllNoOpUnderRLock is flushAllNoOp under the account's read lock, released before the flush takes the write lock.
-func flushAllNoOpUnderRLock(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
+// flushCheckAllUnderRLock is flushCheckAll under the account's read lock, released before the flush takes the write lock.
+func flushCheckAllUnderRLock(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return flushAllNoOp(e, writes, addr, flag)
+	return flushCheckAll(e, writes, addr, flag)
 }
 
 // WritesAlreadySeeded reports whether ws's writes to addr match BAL seed cells no value store
@@ -2197,7 +2197,7 @@ func (vm *VersionMap) WritesAlreadySeeded(addr accounts.Address, ws *WriteSet) b
 		}
 	}
 	e := vm.load(addr)
-	return e != nil && flushAllNoOpUnderRLock(e, ws, addr, flagSeeded)
+	return e != nil && flushCheckAllUnderRLock(e, ws, addr, flagSeeded)
 }
 
 // MarkWritesComplete advances every cell named by writes from Estimate to Done, writing
@@ -2367,7 +2367,7 @@ const (
 )
 
 func wipedByDestruct(path AccountPath) bool {
-	return path == ValuesPath || path == BalancePath || path == NoncePath || path == CodeSizePath || path == StoragePath
+	return path == ValuesPath || path == BalancePath || path == StoragePath
 }
 
 // recordOverride reports whether a field read can be served by the account record
@@ -2381,7 +2381,7 @@ func recordOverride(path AccountPath) bool {
 // liveStorageValue is the validator's storage reader. Storage is the one path that needs a
 // dedicated live reader: a slot's wipe after a destruct or a creation is a lifecycle verdict
 // ReadStorage alone does not carry. wipe reports whether a destruct or a creation below the
-// read replaced the slot's value. Every other path validates on the plain ReadStatus result.
+// read replaced the slot's value.
 func liveStorageValue(vm *VersionMap, a accounts.Address, k accounts.StorageKey, tx int) (val uint256.Int, res ReadResult, ok bool, wipe slotWipe) {
 	val, res, ok, life := vm.ReadStorageLife(a, k, tx)
 	// Wipe-aware: a slot of a destructed account reads zero unless a post-destruct write
@@ -2458,16 +2458,6 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		// stays valid while that destruct holds and no later write revives the field.
 		if destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex); ok && sdRR.resolved() && destructed &&
 			version.TxIndex == sdRR.DepIdx() && version.Incarnation == sdRR.Incarnation() {
-			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
-				return VersionInvalid
-			}
-			return VersionValid
-		}
-	}
-	if !recursive && source == MapRead && (path == CodePath || path == CodeSizePath) {
-		// A wiped code read is recorded at an in-block destruct, which a later revival
-		// may hide from the latest SelfDestruct cell; only a code write above it ends it.
-		if sdVer, ok := vm.selfDestructInRange(addr, version.TxIndex, version.TxIndex+1, true); ok && sdVer == version {
 			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
 				return VersionInvalid
 			}
@@ -2726,11 +2716,25 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 		return v == VersionValid || v == VersionStale
 	}
-	// validatePath validates any non-storage path on the plain ReadStatus result:
-	// validation never compares the recorded value, so version + status is the
-	// authoritative basis for every path except storage, which needs the wipe-aware
-	// liveStorageValue reader.
+	// A cleared field depends on the original wipe even if a revival replaced the marker.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		if hdr.wiped {
+			state, _, at, inc := vm.AccountLifecycleAt(addr, txIdx)
+			if state == LifecycleLive {
+				return VersionInvalid
+			}
+			if v := checkVersion(hdr.Version, Version{TxIndex: at, Incarnation: inc}); v != VersionValid {
+				return v
+			}
+			// A balance-only revival changes the hash from nil to empty without a hash write.
+			if path == CodeHashPath && (state == LifecycleRevived) != (rs.codeHash[addr].Val == accounts.EmptyCodeHash) {
+				return VersionInvalid
+			}
+			if hi, ok := vm.LatestTxIndex(addr, path, accounts.NilKey, txIdx-1); ok && hi > at {
+				return VersionInvalid
+			}
+			return VersionValid
+		}
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}

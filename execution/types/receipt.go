@@ -115,6 +115,28 @@ type receiptRLP struct {
 	Logs              []*Log
 }
 
+// encode writes the same bytes as rlp.Encode, without reflection and without buffering the whole receipt.
+func (d *receiptRLP) encode(w io.Writer) error {
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	logs := Logs(d.Logs)
+	logsLen := logs.payloadSize()
+	payloadLen := rlp.StringLen(d.PostStateOrStatus) + rlp.U64Len(d.CumulativeGasUsed) + rlp.StringLen(d.Bloom[:]) + rlp.ListLen(logsLen)
+	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(d.PostStateOrStatus, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(d.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(d.Bloom[:], w, b[:]); err != nil {
+		return err
+	}
+	return logs.encodeRLP(logsLen, w, b[:])
+}
+
 // receiptRLP69 is the eth/69 wire encoding for legacy and standard typed receipts.
 // It includes the type in the list and omits the bloom filter. Frame receipts
 // use a different payload with the payer and per-frame results.
@@ -143,7 +165,7 @@ func (r *Receipt) SetLogs(logs Logs) {
 func (r *Receipt) EncodeRLP(w io.Writer) error {
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
-		return rlp.Encode(w, data)
+		return data.encode(w)
 	}
 	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return ErrTxTypeNotSupported
@@ -176,7 +198,7 @@ func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
 	if r.Type == FrameTxType {
 		return rlp.Encode(w, &frameReceiptRLP{r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
 	}
-	return rlp.Encode(w, data)
+	return data.encode(w)
 }
 
 // MarshalBinary returns the consensus encoding of the receipt.
@@ -685,7 +707,7 @@ func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
-		if err := rlp.Encode(w, data); err != nil {
+		if err := data.encode(w); err != nil {
 			panic(err)
 		}
 		return

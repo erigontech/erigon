@@ -53,6 +53,7 @@ func Assemble(
 
 	chainConfig, _, err := SaveChainConfigIfNeed(ctx, chainDB, poolDB, logger)
 	if err != nil {
+		poolDB.Close()
 		return nil, nil, err
 	}
 

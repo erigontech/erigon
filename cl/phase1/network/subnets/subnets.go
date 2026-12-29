@@ -17,6 +17,7 @@
 package subnets
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 
@@ -91,7 +92,8 @@ func ComputeSubnetsForSyncCommittee(s *state.CachingBeaconState, slot, validator
 		if _, ok := alreadySeenSubnetIndex[subnetIdx]; ok {
 			continue
 		}
-		if targetPublicKey == syncCommittee.PublicKeyAt(int(index)) {
+		committeeKey := syncCommittee.PublicKeyAt(int(index))
+		if bytes.Equal(targetPublicKey, committeeKey[:]) {
 			subnets = append(subnets, subnetIdx)
 			alreadySeenSubnetIndex[subnetIdx] = struct{}{}
 		}

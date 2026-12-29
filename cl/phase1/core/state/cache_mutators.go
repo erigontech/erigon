@@ -152,11 +152,7 @@ func (b *CachingBeaconState) InitiateValidatorExit(index uint64) error {
 	if err := b.SetExitEpochForValidatorAtIndex(int(index), exitQueueEpoch); err != nil {
 		return err
 	}
-	if err := b.SetWithdrawableEpochForValidatorAtIndex(int(index), newWithdrawableEpoch); err != nil {
-		return err
-	}
-	b.RemoveValidatorPQRegistration(index)
-	return nil
+	return b.SetWithdrawableEpochForValidatorAtIndex(int(index), newWithdrawableEpoch)
 }
 
 // def compute_exit_epoch_and_update_churn(state: BeaconState, exit_balance: Gwei) -> Epoch
@@ -215,5 +211,4 @@ func (b *CachingBeaconState) InitiateBuilderExit(builderIndex uint64) {
 	newBuilder.WithdrawableEpoch = Epoch(b) + b.BeaconConfig().MinBuilderWithdrawabilityDelay
 	builders.Set(int(builderIndex), &newBuilder)
 	b.SetBuilders(builders)
-	b.RemoveBuilderPQRegistration(builder.Pubkey)
 }

@@ -134,7 +134,7 @@ const (
 	FrameStateChanged          // Revalidation or payer reservation failed after admission; the transaction may be retried
 	NonceTooDistant            // Gap exceeds MaxNonceGap; the transaction can be retried after the gap shrinks
 	QueuedDormant              // The sender's queued transactions exceeded the dormancy threshold.
-	ErrGetSenderInfo           // Error getting sender nonce/balance from state during validation
+	ErrGetSenderInfo           // Error getting sender or authority state during validation
 	TipAboveFeeCap             // EIP-1559: max priority fee per gas cannot exceed max fee per gas
 	DelegatedNonceGap          // Delegated account transaction nonce is not currently executable
 	DelegatedTxnLimit          // Delegated account already has an executable transaction
@@ -235,7 +235,7 @@ func (r DiscardReason) String() string {
 	case QueuedDormant:
 		return "queued sender dormant: no on-chain state change for too long"
 	case ErrGetSenderInfo:
-		return "error getting sender state during tx validation"
+		return "error getting account state during tx validation"
 	case TipAboveFeeCap:
 		return "max priority fee per gas higher than max fee per gas"
 	case DelegatedNonceGap:

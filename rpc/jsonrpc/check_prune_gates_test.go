@@ -151,12 +151,12 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []hexutil.Bytes{make([]byte, 32)}, values[testAddr])
 
-			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, blockNumber)
+			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 			require.NoError(t, err)
 			require.Equal(t, wantBalance.String(), graphqlBalance)
 			require.Equal(t, uint64(pruneGatingChainLen-1), graphqlNonce)
 
-			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", blockNumber)
+			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 			require.NoError(t, err)
 		})
 	}
@@ -172,10 +172,10 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 		_, err = apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, belowFloor)
+		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 
-		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", belowFloor)
+		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
 		require.ErrorIs(t, err, state.ErrPruned)
 	})
 }
@@ -406,6 +406,9 @@ func TestIndexedStateReadRequiresTransactionBounds(t *testing.T) {
 				{"debug_accountAt", func() (any, error) {
 					return api.AccountAt(ctx, ref.hash, 0, testAddr)
 				}},
+				{"debug_accountInfoAt", func() (any, error) {
+					return api.AccountInfoAt(ctx, block, 0, testAddr)
+				}},
 				{"debug_storageRangeAt", func() (any, error) {
 					return api.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 1)
 				}},
@@ -498,6 +501,15 @@ func TestIndexedHistoryGateMatchesReader(t *testing.T) {
 	require.ErrorIs(t, err, state.ErrPruned)
 	require.Contains(t, err.Error(), fmt.Sprintf("history is available from txNum %d", view.startTxNum))
 	api.db = historyFloorDB{TemporalRoDB: api.db, startTxNum: view.startTxNum}
+
+	t.Run("accountInfoAt", func(t *testing.T) {
+		ref := rpc.BlockNumberOrHashWithHash(block.Hash(), true)
+		_, err := api.AccountInfoAt(ctx, ref, 0, testAddr)
+		require.ErrorIs(t, err, state.ErrPruned)
+		info, err := api.AccountInfoAt(ctx, ref, 1, testAddr)
+		require.NoError(t, err, "the second transaction's post-state is the first retained position")
+		require.EqualValues(t, account.Nonce, info.Nonce)
+	})
 
 	t.Run("gate_index_bounds", func(t *testing.T) {
 		lastPosition := uint64(len(block.Transactions()))
@@ -854,6 +866,10 @@ func TestSearchTransactionsSkipsCoinbaseWithoutBlockData(t *testing.T) {
 	require.Len(t, page.Receipts, 1)
 	require.True(t, page.FirstPage)
 	require.True(t, page.LastPage)
+
+	before, err := api.SearchTransactionsBefore(ctx, addr, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, page, before)
 }
 
 func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
@@ -1480,7 +1496,7 @@ func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	require.Equal(t, 1, slots.maxOpen, "erigon_blockNumber(\"earliest\") holds one read slot")
 	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(fees.OldestBlock))
 
 	var crit filters.FilterCriteria
 	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
@@ -3594,7 +3610,7 @@ func TestFeeHistoryTruncationTakesTheOldestBlockOfTheRange(t *testing.T) {
 
 	res, err = apis.eth.FeeHistory(ctx, retained, rpc.BlockNumber(head), []float64{50})
 	require.NoError(t, err)
-	require.Equal(t, oldest, res.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(res.OldestBlock))
 }
 
 // TestReceiptCacheServesBlocksWhoseHistoryIsRetired pins that a keep-all receipt retention

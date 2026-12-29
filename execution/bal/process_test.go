@@ -453,7 +453,7 @@ func TestProcessChecksBALSidecarAndComputedBAL(t *testing.T) {
 
 	process := func(headerHash common.Hash, stored *types.BlockAccessListSidecar) error {
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
-		_, err := balpkg.Process(stored, h, state.NewBlockAccessListBuilder(), nil, true, "", log.New())
+		_, err := balpkg.Process(stored, h, state.NewBlockAccessListBuilder(), nil, true, false, "", log.New())
 		return err
 	}
 	require.NoError(t, process(computed.Hash(), sidecar(computedBytes)))
@@ -486,19 +486,40 @@ func executedBALSidecar(t *testing.T) (func() *state.BlockAccessListBuilder, typ
 func TestProcessReturnsTheSidecarListWhenItMatches(t *testing.T) {
 	newBuilder, computed, sidecar := executedBALSidecar(t)
 	headerHash := computed.Hash()
-	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: 60_000_000, BlockAccessListHash: &headerHash}
+	for _, test := range []struct {
+		name     string
+		gasLimit uint64
+		bogota   bool
+	}{
+		{"within the pre-Bogota limit", 60_000_000, false},
+		{"within the Bogota allowance", types.BalItemCost, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := &types.Header{Number: *uint256.NewInt(1), GasLimit: test.gasLimit, BlockAccessListHash: &headerHash}
+			got, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, test.bogota, "", log.New())
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
+		})
+	}
+}
 
-	got, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, "", log.New())
+func TestProcessAppliesTheBogotaAllowanceToTheComputedList(t *testing.T) {
+	newBuilder, computed, _ := executedBALSidecar(t)
+	headerHash := computed.Hash()
+	h := &types.Header{Number: *uint256.NewInt(1), GasLimit: types.BalItemCost, BlockAccessListHash: &headerHash}
+
+	_, err := balpkg.Process(nil, h, newBuilder(), nil, true, false, "", log.New())
+	require.ErrorIs(t, err, rules.ErrInvalidBlock)
+	_, err = balpkg.Process(nil, h, newBuilder(), nil, true, true, "", log.New())
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Same(t, &sidecar.BlockAccessList()[0], &got[0])
 }
 
 func TestProcessRejectsAMatchingSidecarTheHeaderDoesNotAllow(t *testing.T) {
 	process := func(headerHash *common.Hash, gasLimit uint64) error {
 		newBuilder, _, sidecar := executedBALSidecar(t)
 		h := &types.Header{Number: *uint256.NewInt(1), GasLimit: gasLimit, BlockAccessListHash: headerHash}
-		_, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, "", log.New())
+		_, err := balpkg.Process(sidecar, h, newBuilder(), nil, true, false, "", log.New())
 		return err
 	}
 	_, computed, _ := executedBALSidecar(t)

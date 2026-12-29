@@ -436,10 +436,10 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 
 func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
 	parse := func(args ...string) ethconfig.Config {
-		blocks, blobs, fromSlot := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag
+		blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
 		cfg := ethconfig.Config{}
 		app := &cli.Command{
-			Flags: []cli.Flag{&blocks, &blobs, &fromSlot},
+			Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
 			Action: func(_ context.Context, cmd *cli.Command) error {
 				setCaplin(cmd, &cfg)
 				return nil
@@ -449,14 +449,9 @@ func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
 		return cfg
 	}
 
-	cfg := parse("--caplin.blobs-archive-from-slot=0")
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Zero(t, cfg.CaplinConfig.BlobsArchiveFromSlot)
-
-	cfg = parse("--caplin.blobs-archive-from-slot=12345")
-	require.True(t, cfg.CaplinConfig.ArchiveBlocks)
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
+	cfg := parse("--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
+	require.True(t, cfg.CaplinConfig.SnapshotGenerationEnabled)
+	require.Equal(t, uint64(12345), cfg.CaplinConfig.Retention.Sidecars.Slot)
 }
 
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {

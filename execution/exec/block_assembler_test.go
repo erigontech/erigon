@@ -18,6 +18,7 @@ package exec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -164,8 +165,57 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 }
 
 func leaveBALItems(ba *BlockAssembler, items uint64) {
-	reserve := ba.Header.GasLimit/types.BalItemCost - items
+	reserve := types.BalMaxItems(ba.Header.GasLimit, ba.cfg.ChainConfig.IsBogota(ba.Header.Time)) - items
 	ba.balBuilder.Reserve(ba.cfg.ChainConfig.GetWithdrawalRequestContract(), uint256.Int{}, reserve-1)
+}
+
+func TestBlockAssemblerBALLimitFromBogota(t *testing.T) {
+	const gasLimit = 1_000_000
+	// One address and reservedSlots slots exceed gasLimit/BalItemCost but fit the Bogota allowance.
+	const reservedSlots = gasLimit/types.BalItemCost + 100
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	senderAcc := accounts.InternAddress(sender)
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	for _, tc := range []struct {
+		name     string
+		bogota   bool
+		wantTxns int
+	}{
+		{"pre-Bogota", false, 0},
+		{"Bogota", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := chain.AllProtocolChanges.Copy()
+			cfg.BogotaTime = nil
+			if tc.bogota {
+				cfg.BogotaTime = common.NewUint64(0)
+			}
+			signer := types.LatestSignerForChainID(cfg.ChainID)
+			tx, err := types.SignNewTx(key, *signer, &types.LegacyTx{
+				CommonTx: types.CommonTx{To: &sender, GasLimit: params.TxBaseEIP2780},
+			})
+			require.NoError(t, err)
+			header := &types.Header{Number: *uint256.NewInt(1), Coinbase: sender, GasLimit: gasLimit}
+			ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header})
+			ts := state.New(state.NewNoopReader()).WithTxContext(1, -1)
+			defer ts.Close()
+			require.NoError(t, ts.AddBalance(senderAcc, *uint256.NewInt(common.Ether), tracing.BalanceChangeUnspecified))
+			writes, err := ts.FinalizedWrites(ba.blockRules)
+			require.NoError(t, err)
+			ba.balBuilder = state.NewBlockAccessListBuilder()
+			ba.recordPhase(ts, writes)
+			ba.balBuilder.Reserve(accounts.InternAddress(common.Address{1}), uint256.Int{}, reservedSlots)
+
+			_, stopped, err := ba.AddTransactions(t.Context(), nil, types.Transactions{tx},
+				senderAcc, &vm.Config{NoBaseFee: true}, ts, nil, "test", log.Root())
+			require.NoError(t, err)
+			require.Equal(t, !tc.bogota, stopped)
+			require.Len(t, ba.Txns, tc.wantTxns)
+		})
+	}
 }
 
 func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
@@ -284,6 +334,33 @@ func TestBlockAssemblerExplicitListLimits(t *testing.T) {
 			require.EqualError(t, err, fmt.Sprintf("transaction 1 (%s): %s", txns[1].Hash(), tc.wantErr))
 			require.True(t, done)
 			require.Equal(t, txns[:1], ba.Txns)
+		})
+	}
+}
+
+func TestBlockAssemblerStopsOnReadError(t *testing.T) {
+	config := chain.TestChainOsakaConfig
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	header := &types.Header{Number: *uint256.NewInt(3), Time: 1000, GasLimit: 1_000_000}
+	code := []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)}
+	txn, err := types.SignTx(types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), code), *types.MakeSigner(config, 3, 1000), key)
+	require.NoError(t, err)
+	readErr := errors.New("header read failed")
+	for _, requireAll := range []bool{false, true} {
+		t.Run(fmt.Sprintf("RequireAllTransactions=%t", requireAll), func(t *testing.T) {
+			ba := NewBlockAssembler(AssemblerCfg{ChainConfig: config, Engine: engine, RequireAllTransactions: requireAll}, &AssembledBlock{Header: header})
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			getHeader := func(common.Hash, uint64) (*types.Header, error) { return nil, readErr }
+			_, done, err := ba.AddTransactions(t.Context(), getHeader, types.Transactions{txn}, accounts.NilAddress,
+				&vm.Config{NoBaseFee: true}, ts, nil, "test", log.Root())
+			require.ErrorIs(t, err, readErr)
+			require.NotContains(t, err.Error(), txn.Hash().String())
+			require.True(t, done)
+			require.Empty(t, ba.Txns)
 		})
 	}
 }

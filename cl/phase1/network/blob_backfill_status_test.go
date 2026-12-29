@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -77,6 +78,10 @@ func TestStartWithoutBlobBackfillLeavesTheGaugeAlone(t *testing.T) {
 type snapshotEnds struct{ blobsTo, blocksTo uint64 }
 
 func (s snapshotEnds) FrozenBlobs() uint64 { return s.blobsTo }
+
+func (s snapshotEnds) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
+	return nil, slot < s.blobsTo, func() {}
+}
 
 func (s snapshotEnds) VisibleSegmentsMaxTo(t snaptype.Enum) uint64 {
 	if t == snaptype.BeaconBlocks.Enum() {

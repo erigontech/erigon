@@ -926,38 +926,6 @@ func TestApplyLoopFlush_InvalidTxWritesAreEstimate(t *testing.T) {
 			"OCC must still see it as a dependency")
 }
 
-// A trie root mismatch can stop execution before all block results arrive.
-// The mismatch takes precedence over any missing results caused by that stop.
-// closeBranch models this ordering. Keep it in sync with the apply loop.
-func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
-	closeBranch := func(deferredRootErr error, txResultBlocks, appliedBlocks map[uint64]struct{}) error {
-		if deferredRootErr != nil {
-			return deferredRootErr
-		}
-		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-			return fmt.Errorf("missing blockResult for %v", missing)
-		}
-		return nil
-	}
-
-	t.Run("deferred root + missing block — root error wins", func(t *testing.T) {
-		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, blockNumberSet(5, 6), blockNumberSet(5))
-		require.ErrorIs(t, err, ErrWrongTrieRoot, "deferred root error must surface ahead of missing-block noise")
-		require.Equal(t, rootErr.Error(), err.Error(), "exact rootErr message must be returned — not the missing-block wrapper")
-	})
-
-	t.Run("deferred root + no missing block — root error surfaces", func(t *testing.T) {
-		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, blockNumberSet(5), blockNumberSet(5))
-		require.ErrorIs(t, err, ErrWrongTrieRoot)
-	})
-
-	t.Run("clean exit — nil", func(t *testing.T) {
-		require.NoError(t, closeBranch(nil, blockNumberSet(5), blockNumberSet(5)))
-	})
-}
-
 // A deliberate stop or cancellation can leave pending blocks. Only an
 // unexplained early exit should report an incomplete batch.
 func TestExecLoopExitCheckDeliberateStop(t *testing.T) {

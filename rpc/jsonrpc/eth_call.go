@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 
 	"github.com/holiman/uint256"
 
@@ -102,7 +101,7 @@ const (
 
 // Call implements eth_call. Executes a new message call immediately without creating a transaction on the block chain.
 func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, stream *jsonstream.Stream) error {
-	return api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex)
+	return wrapPrunedHistory(api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex))
 }
 
 // CallBytes is eth_call for Go callers: it returns a copy of the return data.
@@ -173,7 +172,8 @@ func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 }
 
 // EstimateGas implements eth_estimateGas. Returns an estimate of how much gas is necessary to allow the transaction to complete. The transaction will not be added to the blockchain.
-func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (hexutil.Uint64, error) {
+func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (_ hexutil.Uint64, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	var args ethapi2.CallArgs
 	// if we actually get CallArgs here, we use them
 	if argsOrNil != nil {
@@ -252,16 +252,14 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		hi = params.MaxTxnGasLimit
 	}
 
-	var feeCap *big.Int
+	var feeCap uint256.Int
 	switch {
 	case args.GasPrice != nil && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil):
 		return 0, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	case args.GasPrice != nil:
-		feeCap = args.GasPrice.ToInt()
+		feeCap = uint256.Int(*args.GasPrice)
 	case args.MaxFeePerGas != nil:
-		feeCap = args.MaxFeePerGas.ToInt()
-	default:
-		feeCap = common.Big0
+		feeCap = uint256.Int(*args.MaxFeePerGas)
 	}
 
 	caller, err := transactions.NewReusableCaller(engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, *blockNrOrHash, dbtx, api._blockReader, chainConfig, api.evmCallTimeout)
@@ -274,7 +272,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
 	var initialState *state.TransactionState
-	if feeCap.Sign() != 0 || plainTransfer {
+	if !feeCap.IsZero() || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {
 			return 0, err
@@ -282,27 +280,26 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	}
 
 	// Recap the highest gas limit with account's available balance.
-	if feeCap.Sign() != 0 {
+	if !feeCap.IsZero() {
 		balance, err := initialState.GetBalance(accounts.InternAddress(*args.From)) // from can't be nil
 		if err != nil {
 			return 0, err
 		}
-		available := balance.ToBig()
-		value := msg.Value().ToBig()
-		if value.Cmp(available) >= 0 {
+		available := balance
+		if !msg.Value().Lt(&available) {
 			return 0, errors.New("insufficient funds for transfer")
 		}
-		available.Sub(available, value)
+		available.Sub(&available, msg.Value())
 
 		if blobGas := msg.BlobGas(); blobGas > 0 && chainConfig.IsCancun(effectiveHeader.Time) {
-			blobFee := new(big.Int).Mul(msg.MaxFeePerBlobGas().ToBig(), new(big.Int).SetUint64(blobGas))
-			if blobFee.Cmp(available) >= 0 {
+			blobFee, overflow := new(uint256.Int).MulOverflow(msg.MaxFeePerBlobGas(), uint256.NewInt(blobGas))
+			if overflow || !blobFee.Lt(&available) {
 				return 0, protocol.ErrInsufficientFunds
 			}
-			available.Sub(available, blobFee)
+			available.Sub(&available, blobFee)
 		}
 
-		allowance := new(big.Int).Div(available, feeCap)
+		allowance := new(uint256.Int).Div(&available, &feeCap)
 
 		// If the allowance is larger than maximum uint64, skip checking
 		if allowance.IsUint64() && hi > allowance.Uint64() {
@@ -310,8 +307,8 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 			if transfer == nil {
 				transfer = new(hexutil.U256)
 			}
-			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", balance,
-				"sent", transfer.ToInt(), "maxFeePerGas", feeCap, "fundable", allowance)
+			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", &balance,
+				"sent", (*uint256.Int)(transfer), "maxFeePerGas", &feeCap, "fundable", allowance)
 			hi = allowance.Uint64()
 		}
 	}
@@ -321,11 +318,6 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		log.Warn("Caller gas above allowance, capping", "requested", hi, "cap", api.GasCap)
 		hi = api.GasCap
 	}
-
-	// If the transaction is a plain value transfer, short circuit estimation and
-	// directly try 21000. Returning 21000 without any execution is dangerous as
-	// some tx field combos might bump the price up even for plain transfers (e.g.
-	// unused access list items). Ever so slightly wasteful, but safer overall.
 
 	if plainTransfer {
 		codeSize, err := initialState.GetCodeSize(accounts.InternAddress(*args.To))
@@ -690,11 +682,13 @@ func toHexBytes(in [][]byte) []hexutil.Bytes {
 }
 
 func (api *APIImpl) GetWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *APIImpl) GetTxWitness(ctx context.Context, blockNr rpc.BlockNumberOrHash, txIndex hexutil.Uint) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash, txIndex hexutil.Uint, fullBlock bool, logger log.Logger) (hexutil.Bytes, error) {
@@ -742,7 +736,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
@@ -773,7 +767,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if firstTxNumInBlock < commitmentStartingTxNum {
-		return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
+		return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
 	}
 
 	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
@@ -1004,7 +998,8 @@ func checkIntrinsicGas(msg *types.Message, chainRules *chain.Rules) error {
 // CreateAccessList implements eth_createAccessList. It creates an access list for the given transaction.
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
-func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (*accessListResult, error) {
+func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (_ *accessListResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	bNrOrHash := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	if blockNrOrHash != nil {
 		bNrOrHash = *blockNrOrHash
@@ -1073,10 +1068,12 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	rules := blockCtx.Rules(chainConfig)
 	precompiles := vm.ActivePrecompiles(rules)
 	excl := make(map[common.Address]struct{})
-	// Exclude 'from' and precompiles — they are pre-warmed by EIP-2929.
-	// 'to' is intentionally not excluded: its storage slots must appear in the
-	// access list so they are warmed (EIP-2929 warms the address, not its slots).
+	// EIP-2929 pre-warms 'from', 'to' and the precompiles. The tracer leaves an excluded address
+	// out of the list but still records its storage slots, so it appears only with slots.
 	excl[*args.From] = struct{}{}
+	if args.To != nil {
+		excl[*args.To] = struct{}{}
+	}
 	for _, pc := range precompiles {
 		excl[pc.Value()] = struct{}{}
 	}
@@ -1090,12 +1087,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		if err := excludeAuthorities(msg, rules, excl); err != nil {
 			return nil, err
 		}
-	}
-
-	// Create an initial tracer
-	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
-	if args.AccessList != nil {
-		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
 	// State, code and balance overrides are read through the base view; only a
@@ -1116,6 +1107,22 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
 	ts := state.NewPooled(reader)
 	defer state.ReleasePooled(ts)
+
+	// EIP-2929 also pre-warms the created contract, whose address the EVM derives from the
+	// sender's nonce in the state, not from the request.
+	if args.To == nil {
+		nonce, err := ts.GetNonce(accounts.InternAddress(*args.From))
+		if err != nil {
+			return nil, err
+		}
+		excl[types.CreateAddress(*args.From, nonce)] = struct{}{}
+	}
+
+	// Create an initial tracer
+	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
+	if args.AccessList != nil {
+		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
+	}
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
@@ -1164,9 +1171,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			errString = res.Err.Error()
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
-		if args.To != nil {
-			optimizeWarmAddrAndAdjustGas(result, *args.To)
-		}
 		if optimizeGas != nil && *optimizeGas {
 			optimizeWarmAddrInAccessList(result, header.Coinbase)
 			for addr := range tracer.CreatedContracts() {
@@ -1225,23 +1229,4 @@ func optimizeWarmAddrInAccessList(accessList *accessListResult, addr common.Addr
 
 func removeIndex(s types.AccessList, index int) types.AccessList {
 	return append(s[:index], s[index+1:]...)
-}
-
-// optimizeWarmAddrAndAdjustGas removes a zero-slot entry for addr from the access list
-// and subtracts TxAccessListAddressGas from GasUsed. Use for the recipient address:
-// EIP-2929 pre-warms it for free, so an address-only entry is pure intrinsic-gas overhead
-// with no EVM benefit. Entries with storage keys are left untouched.
-func optimizeWarmAddrAndAdjustGas(accessList *accessListResult, addr common.Address) {
-	for i, entry := range *accessList.Accesslist {
-		if entry.Address != addr {
-			continue
-		}
-		if len(entry.StorageKeys) == 0 {
-			if uint64(accessList.GasUsed) >= params.TxAccessListAddressGas {
-				accessList.GasUsed -= hexutil.Uint64(params.TxAccessListAddressGas)
-			}
-			*accessList.Accesslist = removeIndex(*accessList.Accesslist, i)
-		}
-		return
-	}
 }

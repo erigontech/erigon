@@ -83,6 +83,14 @@ func (r *revisions) returnSnapshot(id int) {
 	}
 }
 
+// openJournalIndex is the journal index of the newest open snapshot, 0 for none.
+func (r *revisions) openJournalIndex() int {
+	if n := len(r.valid); n > 0 {
+		return r.valid[n-1].journalIndex
+	}
+	return 0
+}
+
 func (r *revisions) reset() {
 	if cap(r.valid) > maxRetainedRevisionsCap {
 		r.valid = r.buf[:0]
@@ -146,6 +154,14 @@ type TransactionState struct {
 	blockNum uint64
 	logs     logArena
 
+	// ripemdEmptiness memoizes the EIP-161 emptiness verdict for the ripemd160
+	// precompile (0x3), which — unlike other addresses — re-touches on every CALL
+	// (see TouchAccount). A repeat touch does not change ripemd's state, so the
+	// verdict is reused instead of re-reading the account. Invalidated by any
+	// balance write to ripemd; nonce/code writes to a precompile cannot occur.
+	// TODO(PR3): drop once the account read path is zero-alloc and the recompute is free.
+	ripemdEmptiness int8
+
 	txOutput     []byte
 	txOutputFree bool
 
@@ -178,7 +194,7 @@ type TransactionState struct {
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
 	// Block-STM invariant holds (versionMap mutated only at pre-exec seed and flush).
-	origins WriteSet
+	origins originSet
 	// committedBase memoizes the per-tx committed (pre-block) account fallback for
 	// accountBase. The base reader can serve the published writes of lower txs,
 	// so the memo keeps the attempt's view consistent; its read-only callers share the
@@ -352,6 +368,7 @@ func (ts *TransactionState) resetFields() {
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
 	ts.txIndex = 0
+	ts.ripemdEmptiness = ripemdEmptinessUnknown
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
 	clear(ts.transientStorage)
@@ -367,7 +384,7 @@ func (ts *TransactionState) resetFields() {
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
 	ts.writes.recycle()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	ts.recordAccess = false
 	ts.noOrigins = false
 	ts.accountReadDuration = 0
@@ -538,7 +555,7 @@ func (ts *TransactionState) Close() {
 	// Safe to pool: Writes/FinalizedWrites hand out deep clones, and the
 	// set is unexported, so nothing outside holds a raw VersionedWrite.
 	ts.writes.ReleaseAndReset()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	journal.release()
 }
 
@@ -741,10 +758,9 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 }
 
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
-// repeat Empty looks each one up once. One recorded non-empty field decides. ok is false
-// when the full path must decide: addr has an own write, a read is missing and no recorded
-// field is non-empty, or the account read found no account (a field cell can exist with no
-// account record, so a recorded balance does not prove existence).
+// repeat Empty looks each one up once. ok is false when the full path must decide: addr
+// has an own write, a read is missing, or the account read found no account (a field cell
+// can exist with no account record, so a recorded balance does not prove existence).
 func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ts.warmReadable(addr) {
 		return false, false
@@ -753,13 +769,36 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	var codeHash VersionedRead[accounts.CodeHash]
-	var hasCodeHash bool
 	if ts.relativeCreditsOn {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
+		return ts.emptyFromWarmReadsCodeFirst(addr)
+	}
+	balance, ok := ts.reads.GetBalance(addr)
+	if !ok || !warmSource(balance.Source) {
+		return false, false
+	}
+	if !balance.Val.IsZero() {
+		return false, true
+	}
+	nonce, ok := ts.reads.GetNonce(addr)
+	if !ok || !warmSource(nonce.Source) {
+		return false, false
+	}
+	if nonce.Val != 0 {
+		return false, true
+	}
+	codeHash, ok := ts.warmCodeHash(addr)
+	if !ok {
+		return false, false
+	}
+	return codeHash.Val == accounts.EmptyCodeHash, true
+}
+
+// emptyFromWarmReadsCodeFirst lets one recorded non-empty field decide, because Empty with
+// relative credits records no balance read for an account with code.
+func (ts *TransactionState) emptyFromWarmReadsCodeFirst(addr accounts.Address) (empty, ok bool) {
+	codeHash, hasCodeHash := ts.warmCodeHash(addr)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
 	}
 	balance, hasBalance := ts.reads.GetBalance(addr)
 	hasBalance = hasBalance && warmSource(balance.Source)
@@ -770,12 +809,6 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	hasNonce = hasNonce && warmSource(nonce.Source)
 	if hasNonce && nonce.Val != 0 {
 		return false, true
-	}
-	if !ts.relativeCreditsOn {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
 	}
 	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
@@ -855,10 +888,10 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 	if err != nil {
 		return uint256.Int{}, false, err
 	}
-	// The flip (Mark's latch): a value read resolves this tx's own pending relative credit and
-	// writes it absolute, so the account is absolute for the rest of the tx. readBalance already
-	// summed other txs' deltas below; fold the own record (excluded from that sum at txIndex) and
-	// collapse it via an absolute balance write. The balance is now this tx's own write.
+	// The flip: a value read resolves this tx's own pending relative credit and writes it
+	// absolute, so the account is absolute for the rest of the tx (relative XOR absolute).
+	// readBalance already summed other txs' deltas below; fold the own record (excluded from
+	// that sum at txIndex) and collapse it via an absolute balance write.
 	if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute {
 		resolved, _ := ResolveRelativeBalance(balance, vw.Val.balance, vw.Val.balanceType == BalanceCredit)
 		if err := ts.writeBalance(addr, &resolved, resolved, !ts.hasWrite(addr, BalancePath, accounts.NilKey), tracing.BalanceChangeTransfer); err != nil {
@@ -1195,11 +1228,20 @@ func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint
 	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
 		return false, nil
 	}
-	// An absent account cannot be credited blind (it must be created, which reads), so it stays on the
-	// absolute path; emptiness of an existing account is handled by hasRelativeCredit at the sweep.
-	base, _, _, err := ts.accountBase(addr, true)
+	// spec:relative_read_sound (spec/cellstore/CellStore.lean) — a relative credit is a unilateral,
+	// value-free write, so its existence probe is the spec's value-free existsRead (readAccount !=
+	// nil, no base read). Unlike accountBase, readAccountInternal performs no EIP-8246 reconstruction
+	// (which reads balance/nonce/codeHash), so a destruct-preserved or absent account reads nil here
+	// and falls to the absolute path, where crediting its reconstructed value is a genuine dependency.
+	base, _, _, err := readAccountInternal(ts, addr)
 	if err != nil || base == nil {
 		return false, err
+	}
+	// A credit that would overflow the base wraps modulo 2^256; a relative delta hides that from
+	// the hasRelativeCredit emptiness check, so stay absolute (serial reads, adds and wraps too)
+	// to keep the EIP-161 verdict exact. Reachable only with a near-2^256 custom-genesis balance.
+	if _, overflow := new(uint256.Int).AddOverflow(&base.Balance, &amount); overflow {
+		return false, nil
 	}
 	ts.recordWriteBalanceDelta(addr, amount, true)
 	return true, nil
@@ -1218,6 +1260,12 @@ func (ts *TransactionState) EnableRelativeCredits(sender, coinbase, burnt accoun
 
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
+const (
+	ripemdEmptinessUnknown int8 = iota
+	ripemdEmptinessEmpty
+	ripemdEmptinessNotEmpty
+)
+
 func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
@@ -1225,24 +1273,35 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 			return nil
 		}
 	}
-	// The touch only depends on emptiness. For an existing account compute it
-	// from field reads without reconstructing the account.
-	account, _, _, err := ts.accountBase(addr, true)
-	if err != nil {
-		return err
-	}
-	if account != nil {
-		empty, err := ts.emptyFromFields(addr, account)
-		if err != nil {
-			return err
-		}
-		if !empty {
+	// ripemd re-touches on every CALL (above exclusion), so a memoized verdict lets a
+	// repeat touch skip the account read; TODO(PR3) remove once that read is zero-alloc.
+	if addr == ripemd && ts.ripemdEmptiness != ripemdEmptinessUnknown {
+		if ts.ripemdEmptiness == ripemdEmptinessNotEmpty {
 			return nil
 		}
 	} else {
-		// Absent or destroyed-no-revival: (re)create as empty and touch, recording
-		// the ValuesPath write for OCC create detection. A fresh account is empty.
-		ts.create(addr, false)
+		// The touch only depends on emptiness. For an existing account compute it
+		// from field reads without reconstructing the account.
+		account, _, _, err := ts.accountBase(addr, true)
+		if err != nil {
+			return err
+		}
+		if account != nil {
+			empty, err := ts.emptyFromFields(addr, account)
+			if err != nil {
+				return err
+			}
+			if !empty {
+				if addr == ripemd {
+					ts.ripemdEmptiness = ripemdEmptinessNotEmpty
+				}
+				return nil
+			}
+		} else {
+			// Absent or destroyed-no-revival: (re)create as empty and touch, recording
+			// the ValuesPath write for OCC create detection. A fresh account is empty.
+			ts.create(addr, false)
+		}
 	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) Touch %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
@@ -1256,6 +1315,11 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	}
 	ts.recordWriteBalance(addr, uint256.Int{})
 	ts.journal.touchAccount(addr, !had, prev)
+	if addr == ripemd {
+		// recordWriteBalance above invalidated the memo; this touch left ripemd empty,
+		// so re-cache that verdict for the next touch.
+		ts.ripemdEmptiness = ripemdEmptinessEmpty
+	}
 	return nil
 }
 
@@ -1988,37 +2052,11 @@ func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	return created
 }
 
-// Used for EIP-6780
-func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
-	if !ts.createdThisTx(addr) {
-		return false, nil
-	}
-	code, err := ts.GetCode(addr)
-	if err != nil {
-		return false, err
-	}
-	_, delegated := types.ParseDelegationForExecution(code, false)
-	return !delegated, nil
-}
-
-// createdThisTx reports whether this transaction created a contract at the account — the EIP-6780
-// signal IsNewContract needs. The create-contract fact is carried on the ValuesPath write; a
-// relative balance credit also writes a ValuesPath record (and may collapse it to absolute on a
-// read) but never sets createContract, so keying on the fact rather than the write's presence keeps
-// a credited pre-existing contract from reading as freshly created.
-func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
-	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
-		return false
-	}
-	vw, ok := ts.writes.GetAccountValues(addr)
-	return ok && vw.Val.createContract
-}
-
 // SetTransientState sets transient storage for a given account. It
 // adds the change to the journal so that it can be rolled back
 // to its previous value if there is a revert.
 func (ts *TransactionState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
-	ts.transientStorage.Set(ts.journal, addr, key, value)
+	ts.transientStorage.Set(ts.journal, ts.revisions.openJournalIndex(), addr, key, value)
 }
 
 // HasTransientSlots reports whether addr has any allocated transient slots.
@@ -2184,6 +2222,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		if err != nil {
 			return err
 		}
+		// Carry a credit above a pinned wipe without replacing the read that must invalidate.
+		if b.IsZero() && !preTxBalance.IsZero() && !ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+			if prior, ok := ts.reads.GetBalance(addr); ok && prior.wiped && balVersion.TxIndex > prior.Version.TxIndex {
+				b = preTxBalance
+			}
+		}
 		if carryBalanceValid || !b.IsZero() {
 			carryBalance = b
 			carryBalanceValid = true
@@ -2296,9 +2340,6 @@ func (ts *TransactionState) GetRefund() uint64 {
 	return ts.refund
 }
 
-// EIP161EmptyRemoval reports whether an empty account at addr is removed under
-// EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
-// match the reference implementation.
 // hasRelativeCredit reports whether writes hold a pending relative credit for addr — a positive
 // credit that makes the balance strictly positive (so the account is not EIP-161 empty) even
 // though the delta is not yet resolved to an absolute balance cell.
@@ -2307,6 +2348,9 @@ func hasRelativeCredit(writes *WriteSet, addr accounts.Address) bool {
 	return ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceCredit && !vw.Val.balance.IsZero()
 }
 
+// EIP161EmptyRemoval reports whether an empty account at addr is removed under
+// EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
+// match the reference implementation.
 func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool {
 	return eip161Enabled && (!isAura || addr != params.SystemAddress)
 }
@@ -2812,6 +2856,9 @@ func (ts *TransactionState) AccessedAddr(addr accounts.Address) bool {
 
 func (ts *TransactionState) recordWriteBalance(addr accounts.Address, val uint256.Int) {
 	ts.MarkAddressAccess(addr, true)
+	if addr == ripemd {
+		ts.ripemdEmptiness = ripemdEmptinessUnknown
+	}
 	if vw, ok := ts.writes.GetBalance(addr); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
@@ -3237,10 +3284,11 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWStorage()
-	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
-	vw.Val = val
-	ts.origins.SetStorage(addr, key, vw)
+	k := originStorageKey{addr, key}
+	ts.origins.slots = append(ts.origins.slots, originSlot{k, val})
+	if ts.origins.index != nil {
+		ts.origins.index[k] = struct{}{}
+	}
 }
 
 // recordAddressOrigin seeds the committed base account into the shared origin layer at resolve time,
@@ -3259,14 +3307,40 @@ func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acco
 // lock-free origin layer (write-once), so later reads resolve the pre-block base without taking
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
 func (ts *TransactionState) PublishOrigins() {
-	ws := &ts.origins
-	for addr, vw := range ws.accountValues {
-		ts.blockState.StoreOriginAccount(addr, vw.Val.toAccount())
+	for _, o := range slices.Backward(ts.origins.slots) {
+		ts.blockState.StoreOriginStorage(o.addr, o.key, o.val)
 	}
-	for addr, inner := range ws.storage {
-		for key, vw := range inner {
-			ts.blockState.StoreOriginStorage(addr, key, vw.Val)
+	ts.origins.reset()
+}
+
+type originSlot struct {
+	originStorageKey
+	val uint256.Int
+}
+
+// originSet may hold one slot twice. Publishing is write-once, so PublishOrigins
+// walks it newest first and the last record of a slot wins.
+type originSet struct {
+	slots []originSlot
+	index map[originStorageKey]struct{} // slots' keys, built on the first hasSlot
+}
+
+func (o *originSet) hasSlot(addr accounts.Address, key accounts.StorageKey) bool {
+	if o.index == nil {
+		o.index = make(map[originStorageKey]struct{}, len(o.slots))
+		for _, s := range o.slots {
+			o.index[s.originStorageKey] = struct{}{}
 		}
 	}
-	ws.ReleaseAndReset()
+	_, ok := o.index[originStorageKey{addr, key}]
+	return ok
+}
+
+func (o *originSet) reset() {
+	clear(o.slots)
+	o.slots = o.slots[:0]
+	o.index = nil
+	if cap(o.slots) > maxPooledEntries {
+		o.slots = nil
+	}
 }

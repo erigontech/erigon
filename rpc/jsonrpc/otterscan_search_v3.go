@@ -57,7 +57,7 @@ func (api *OtterscanAPIImpl) buildSearchResults(ctx context.Context, tx kv.Tempo
 	var blobFee *uint256.Int
 
 	for txNumsIter.HasNext() {
-		txNum, blockNum, txIndex, isFinalTxn, _, blockNumChanged, err := txNumsIter.Next()
+		txNum, blockNum, txIndex, _, isSystemTxn, blockNumChanged, err := txNumsIter.Next()
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -84,7 +84,7 @@ func (api *OtterscanAPIImpl) buildSearchResults(ctx context.Context, tx kv.Tempo
 		// it is necessary to track dirty/lazy-must-read block headers
 		// because we skip system txs like rewards (which are not "real" txs
 		// for this rpc purposes)
-		if isFinalTxn || txIndex < 0 {
+		if isSystemTxn {
 			continue
 		}
 

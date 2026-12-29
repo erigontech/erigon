@@ -55,6 +55,8 @@ type Server struct {
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
 	bodyLimit           int64
+	trustContentLength  bool
+	bodyBuf             *bodyBuffer
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -94,6 +96,48 @@ func (s *Server) SetBodyLimit(limit int64) {
 	s.bodyLimit = limit
 }
 
+// SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
+// the bytes arrive. Use it only where the peer is authenticated before ServeHTTP.
+func (s *Server) SetTrustContentLength(trust bool) {
+	s.trustContentLength = trust
+}
+
+// SetReuseBodyBuffer keeps the largest HTTP request body buffer for later requests, for as long
+// as the Server is reachable. Use it only where no method keeps a slice of its params after it
+// returns.
+func (s *Server) SetReuseBodyBuffer() {
+	s.bodyBuf = &bodyBuffer{}
+}
+
+// bodyBuffer holds the largest request body buffer given back between requests, so a small
+// request served alongside a large one does not displace it. A nil bodyBuffer holds nothing.
+type bodyBuffer struct{ p atomic.Pointer[[]byte] }
+
+func (b *bodyBuffer) take() []byte {
+	if b == nil {
+		return nil
+	}
+	if p := b.p.Swap(nil); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (b *bodyBuffer) put(buf []byte) {
+	if b == nil {
+		return
+	}
+	for {
+		old := b.p.Load()
+		if old != nil && cap(*old) >= cap(buf) {
+			return
+		}
+		if b.p.CompareAndSwap(old, &buf) {
+			return
+		}
+	}
+}
+
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
 func (s *Server) SetSubscriptionLimit(limit int) {
 	s.subscriptionLimit = limit
@@ -123,7 +167,7 @@ func (s *Server) ServeCodec(codec ServerCodec) {
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
-// kv.WithNonBlockingAcquire) propagate to every method call on the connection.
+// kv.WithRequestAcquire) propagate to every method call on the connection.
 func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
@@ -179,7 +223,7 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 
 	reqs, batch, err := codec.ReadBatch(s.batchLimit)
 	if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
-		h.handleBatchTooLarge(tooLarge, nil)
+		h.handleBatchTooLarge(tooLarge, codec.takeRelease())
 		return nil
 	}
 	if err != nil {
@@ -192,10 +236,11 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 		}
 		return errorMessage(&invalidMessageError{"parse error"})
 	}
+	release := codec.takeRelease()
 	if batch {
-		h.handleBatch(reqs, nil)
+		h.handleBatch(reqs, release)
 	} else {
-		h.handleMsg(reqs[0], stream, nil)
+		h.handleMsg(reqs[0], stream, release)
 	}
 	return nil
 }

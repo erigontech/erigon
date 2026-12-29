@@ -114,7 +114,8 @@ func setupEVMTimeout(ctx context.Context, timeout time.Duration) (context.Contex
 	}
 }
 
-func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateContext StateContext, stateOverride *ethapi.StateOverrides, timeoutMilliSecondsPtr *int64) ([][]map[string]any, error) {
+func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateContext StateContext, stateOverride *ethapi.StateOverrides, timeoutMilliSecondsPtr *int64) (_ [][]map[string]any, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := requireBlockSelector(simulateContext.BlockNumber); err != nil {
 		return nil, err
 	}

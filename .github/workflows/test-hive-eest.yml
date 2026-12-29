@@ -103,7 +103,8 @@ jobs:
               shard: prague-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 0
+              max-failures: 272 # An EIP-7702 delegation to a precompile with code runs that code (#26983).
+              wirex-max-failures: 272 # An EIP-7702 delegation to a precompile with code runs that code (#26983).
             # BPO2ToAmsterdam includes BAL validation and belongs with Amsterdam.
             - sim: consume-enginex
               runner: ubuntu-latest
@@ -111,7 +112,8 @@ jobs:
               shard: osaka-devnet
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 0
+              max-failures: 288 # An EIP-7702 delegation to a precompile with code runs that code (#26983).
+              wirex-max-failures: 288 # An EIP-7702 delegation to a precompile with code runs that code (#26983).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -119,7 +121,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 0
+              max-failures: 288 # An EIP-7702 delegation to a precompile with code runs that code (#26983).
+              wirex-max-failures: 576 # An EIP-7702 delegation to a precompile with code runs that code (#26983). WireX runs each fixture with the BAL served and withheld.
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -136,8 +139,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 3 # Hive does not recognize the frame nonce key error (#25241).
-              wirex-max-failures: 8 # Four gas or fee overflow cases in each BAL mode (#26421, #25241).
+              max-failures: 7777 # hegota-devnet-1 EIP-8141, EIP-8151, EIP-8565, EIP-7851 and EIP-4758 are not implemented yet (#28281), plus #26983.
+              wirex-max-failures: 15474 # The same failures, with the BAL served and withheld.
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
@@ -145,7 +148,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 0
+              max-failures: 5327 # hegota-devnet-1 EIP-8141, EIP-8151 and EIP-4758 are not implemented yet (#28281).
+              wirex-max-failures: 10654 # The same failures, with the BAL served and withheld.
         shell: bash
         run: |
           skip_devnet=$(yq '.env.SKIP_DEVNET_SHARDS' .github/workflows/test-eest-spec.yml)

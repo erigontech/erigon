@@ -76,7 +76,7 @@ func TestValidateChainReportsBALCodeDivergence(t *testing.T) {
 	wrong := []byte{0x60, 0x99}
 	bal[idx].CodeChanges[0].Bytecode = wrong
 	require.NoError(t, bal.Validate())
-	require.NoError(t, bal.ValidateMaxItems(block.GasLimit()))
+	require.NoError(t, bal.ValidateMaxItems(block.GasLimit(), false))
 	header := block.Header()
 	h := bal.Hash()
 	header.BlockAccessListHash = &h
