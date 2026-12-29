@@ -319,6 +319,19 @@ inputs, so reproducibility is assumed by the modelling and stated nowhere. That
 belongs to execution, which has no formal spec; `spec/METADATA.md` requirement 7
 carries it.
 
+**One answer to a reader, two to whoever must act.** `unreadable` tells a
+reader the same thing however it arose — stop, do not compute from this. It
+does not tell the component deciding what to do next, and that component has
+two answers to choose between. A member still arriving ends its own
+unreadable: the archive finishes the work and the coverage returns, with
+nothing asked of anyone. A hole in the members does not end: it survives every
+arrival, so a component told to wait on one waits forever. The two look
+identical in the arithmetic — coverage falls short of where the DB was pruned
+to — so the cause has to be carried, not re-derived from the shortfall. Who
+decides also matters: the cause is a property of the whole file set, because
+one list short of a member lowers the shared cap for every other, and a list
+asked on its own reports a shortfall whose cause sits elsewhere.
+
 **The remnant is the evidence.** That second shape is a hole only where a member
 sits below the frontier, because a remnant is the one sign a listing carries that
 a retire pass ever reached down there. Without one the range between was never

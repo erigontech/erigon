@@ -31,22 +31,31 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
+// A gap has two causes and they do not share an answer. While an accessor is
+// still to be built the data is on disk and the node makes it readable without
+// an operator, so waiting is correct. With every accessor in place the only
+// thing that can shorten coverage is a data file the datadir does not hold,
+// and no work of the node's brings it back.
 func TestCheckFilesDBGapChecksHistory(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	for _, path := range []string{
-		"history/v1.0-accounts.2-3.v",
-		"idx/v1.0-accounts.2-3.ef",
-		"accessor/v2.0-accounts.2-3.vi",
-		"history/v1.0-accounts.1-2.v",
-		"idx/v1.0-accounts.1-2.ef",
-		"accessor/v2.0-accounts.1-2.vi",
+	for _, tc := range []struct {
+		path string
+		want error
+		hint string
+	}{
+		{"accessor/v2.0-accounts.2-3.vi", ErrFilesUnreadable, "snapshots index"},
+		{"accessor/v2.0-accounts.1-2.vi", ErrFilesUnreadable, "snapshots index"},
+		{"history/v1.0-accounts.2-3.v", ErrFilesDBGap, "snapshots reset"},
+		{"history/v1.0-accounts.1-2.v", ErrFilesDBGap, "snapshots reset"},
+		{"idx/v1.0-accounts.2-3.ef", ErrFilesDBGap, "snapshots reset"},
+		{"idx/v1.0-accounts.1-2.ef", ErrFilesDBGap, "snapshots reset"},
 	} {
-		t.Run(path, func(t *testing.T) {
+		t.Run(tc.path, func(t *testing.T) {
 			db, agg := testDbAndAggregatorv3(t, 10)
 			ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
 			generateStateFiles(t, agg.Dirs(), ranges)
 			generateCommitmentFile(t, agg.Dirs(), ranges)
-			require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().Snap, filepath.FromSlash(path))))
+			require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().Snap, filepath.FromSlash(tc.path))))
 			require.NoError(t, agg.OpenFolder(db))
 			tx, err := db.BeginRw(t.Context())
 			require.NoError(t, err)
@@ -56,9 +65,18 @@ func TestCheckFilesDBGapChecksHistory(t *testing.T) {
 			defer at.Close()
 			err = at.CheckFilesDBGap(tx)
 			require.ErrorContains(t, err, "history accounts")
-			require.ErrorContains(t, err, "snapshots index", "a lost accessor is rebuilt, not a reason to reset the datadir")
+			require.ErrorIs(t, err, tc.want)
+			require.ErrorContains(t, err, tc.hint)
 		})
 	}
+}
+
+// The two sentinels must stay disjoint: every handler branches on one of them,
+// and an error matching both would take the repairable path at the index
+// builder and the fatal path at execution for the same datadir.
+func TestFilesDBGapSentinelsAreDisjoint(t *testing.T) {
+	require.NotErrorIs(t, ErrFilesUnreadable, ErrFilesDBGap)
+	require.NotErrorIs(t, ErrFilesDBGap, ErrFilesUnreadable)
 }
 
 // TestDomain_RmStateLatestHole reproduces the silent files<->DB gap that

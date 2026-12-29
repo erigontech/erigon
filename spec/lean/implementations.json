@@ -956,6 +956,17 @@
   },
   {
     "file": "db/state/aggregator.go",
+    "decl": "AggregatorRoTx.CheckFilesDBGap",
+    "rules": [
+      "Availability.settle",
+      "Availability.waiting_does_not_resolve_a_hole",
+      "Availability.waiting_resolves_an_arriving_member"
+    ],
+    "hash": "93c76933b6603993",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
     "decl": "firstTxNumOfStep",
     "rules": [
       "Coordinates.firstTxNum",
@@ -1290,6 +1301,17 @@
       "Coordinates.modes_c_and_d_cut_coverage_into_a_step"
     ],
     "hash": "ccbbd728ca39350c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "execution/execmodule/exec_module.go",
+    "decl": "isSelfRepairingDatadir",
+    "rules": [
+      "Availability.settle",
+      "Availability.waiting_does_not_resolve_a_hole",
+      "Availability.waiting_resolves_an_arriving_member"
+    ],
+    "hash": "3427da2c5aee187d",
     "evidence": "exercised"
   },
   {
@@ -1649,6 +1671,17 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "7bbcf9b46d5e5bf3",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/index_builder.go",
+    "decl": "asPause",
+    "rules": [
+      "Availability.settle",
+      "Availability.waiting_does_not_resolve_a_hole",
+      "Availability.waiting_resolves_an_arriving_member"
+    ],
+    "hash": "7d57f0068645ee01",
     "evidence": "exercised"
   },
   {

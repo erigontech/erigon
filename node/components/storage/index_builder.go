@@ -131,15 +131,20 @@ func (b *productionIndexBuilder) BuildMissedIndices(ctx context.Context, primary
 // toward quarantine. Two reasons qualify. A bootstrap scan runs before the
 // inputs it needs have all arrived — each salt lands as a file of its own, and
 // the segments are still downloading — and it fails for every file at once, so
-// treating those as final strands the whole set. A files-DB gap is a fact about
-// the datadir's coverage rather than about the file being built, so it must not
-// be charged to whichever file happened to trigger the sweep.
+// treating those as final strands the whole set. Files present but unindexed
+// are a fact about the datadir's coverage rather than about the file being
+// built, so they must not be charged to whichever file happened to trigger the
+// sweep.
+//
+// state.ErrFilesDBGap is deliberately absent: the range it names is in neither
+// files nor DB, so no build discharges the retry a pause asks for. It travels
+// on to the gate that stops the node.
 func asPause(err error) error {
 	switch {
 	case errors.Is(err, snaptype.ErrSaltNotFound),
 		errors.Is(err, state.ErrStateSaltNotFound),
 		errors.Is(err, snapshotsync.ErrSegmentsNotReady),
-		errors.Is(err, state.ErrFilesDBGap):
+		errors.Is(err, state.ErrFilesUnreadable):
 		return fmt.Errorf("%w: %w", validation.ErrPause, err)
 	}
 	return err

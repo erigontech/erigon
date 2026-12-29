@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/rawdb"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/bal"
@@ -1236,9 +1237,19 @@ func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, latestValidH
 }
 
 // haltOnInitialSyncFailure reports whether a non-routine initial-sync failure
-// must stop the process. Post-sync publication errors do not halt.
+// must stop the process. Post-sync publication errors do not halt, and neither
+// does a datadir the node repairs itself.
 func haltOnInitialSyncFailure(err error) bool {
-	return err != nil && !isRoutineInitialSyncStop(err) && !isInitialSyncPublicationError(err)
+	return err != nil && !isRoutineInitialSyncStop(err) &&
+		!isInitialSyncPublicationError(err) && !isSelfRepairingDatadir(err)
+}
+
+// isSelfRepairingDatadir reports a refusal the node lifts without an operator:
+// the files are in the datadir and the index build makes them readable, so
+// execution resumes on a later pass. Its sibling, a range in neither files nor
+// DB, has no such pass and must halt.
+func isSelfRepairingDatadir(err error) bool {
+	return errors.Is(err, dbstate.ErrFilesUnreadable)
 }
 
 // gRPC client cancellation does not unwrap to context.Canceled, but errors.Is

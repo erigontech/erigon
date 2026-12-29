@@ -131,14 +131,24 @@ func TestProductionIndexBuilder_E2FailureStillBuildsE3(t *testing.T) {
 	require.ErrorIs(t, err, e2Err, "the E2 failure must still be reported")
 }
 
-// A files-DB gap is a property of the datadir's coverage, not of whichever
-// file happened to trigger the sweep. Charged as a per-file failure it would
-// quarantine good files on the fifth sweep, and a quarantined file stays
-// skipped until a ChangeSet arrives for it.
-func TestAsPause_AFilesDBGapDoesNotBlameTheTriggeringFile(t *testing.T) {
-	err := asPause(fmt.Errorf("can't build missed indices: %w", state.ErrFilesDBGap))
+// Files present but unindexed are a property of the datadir's coverage, not of
+// whichever file happened to trigger the sweep. Charged as a per-file failure
+// it would quarantine good files on the fifth sweep, and a quarantined file
+// stays skipped until a ChangeSet arrives for it. The build this sweep runs is
+// what lifts it, so the pause is discharged by the retry it asks for.
+func TestAsPause_UnreadableFilesDoNotBlameTheTriggeringFile(t *testing.T) {
+	err := asPause(fmt.Errorf("can't build missed indices: %w", state.ErrFilesUnreadable))
 	require.ErrorIs(t, err, validation.ErrPause)
-	require.ErrorIs(t, err, state.ErrFilesDBGap, "the cause must survive the pause wrap")
+	require.ErrorIs(t, err, state.ErrFilesUnreadable, "the cause must survive the pause wrap")
+}
+
+// A files-DB gap is the datadir fault no build repairs, so pausing on it asks
+// for a retry that can never discharge it. The node stops instead, and the
+// decision belongs to the one gate that halts.
+func TestAsPause_AFilesDBGapIsNotAPause(t *testing.T) {
+	err := asPause(fmt.Errorf("can't build missed indices: %w", state.ErrFilesDBGap))
+	require.NotErrorIs(t, err, validation.ErrPause)
+	require.ErrorIs(t, err, state.ErrFilesDBGap)
 }
 
 func TestAsPause_AnUnrelatedBuildFailureStillCountsAgainstTheFile(t *testing.T) {

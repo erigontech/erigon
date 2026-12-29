@@ -311,6 +311,40 @@ theorem an_unreadable_level_faults_rather_than_rejects (st : Staged)
     outcome (verdict st) = Outcome.faulted ∧ outcome (verdict st) ≠ Outcome.rejected := by
   simp [h, outcome]
 
+/-- Waiting, as the archive does it: every member that was arriving has landed.
+    Nothing joins the listing and nothing leaves it — only the archive's own
+    work finishes. -/
+def settle (st : Staged) : Staged := st.map (fun m => (m.1, Presence.present))
+
+/-- Settling leaves exactly the spans that were staged, in the order they were
+    staged in. -/
+theorem settle_settles_every_span (st : Staged) :
+    settled (settle st) = st.map Prod.fst := by
+  induction st with
+  | nil => rfl
+  | cons _ t ih => simpa [settle, settled] using ih
+
+/-- **A wait resolves an arriving member.** A level whose spans tile is
+    unreadable only for as long as some member is still arriving, so waiting is
+    an answer: the archive's own work ends it, with nothing asked of whoever is
+    waiting. -/
+theorem waiting_resolves_an_arriving_member (st : Staged)
+    (hne : (st.map Prod.fst).isEmpty = false)
+    (hh : holed (st.map Prod.fst) = false) :
+    verdict (settle st) = Answer.value := by
+  simp [verdict, settle_settles_every_span, hne, hh]
+
+/-- **A wait never resolves a hole.** The hole is in the spans themselves, so
+    it survives every member landing: a level short of a member answers
+    unreadable however long it is left, and a reader told to wait is told to
+    wait forever. The two unreadables are one answer to a reader and two to
+    whoever must decide what to do about it. -/
+theorem waiting_does_not_resolve_a_hole (st : Staged)
+    (hne : (st.map Prod.fst).isEmpty = false)
+    (hh : holed (st.map Prod.fst) = true) :
+    verdict (settle st) = Answer.unreadable := by
+  simp [verdict, settle_settles_every_span, hne, hh]
+
 /-- What a node has to go on about supply: whether it has read a catalogue at
     all, and what that catalogue names. The two are separate because an empty
     listing is ambiguous on its own -- nothing read and nothing to find are the

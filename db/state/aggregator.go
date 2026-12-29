@@ -3516,7 +3516,29 @@ func (at *AggregatorRoTx) AssertRetired(tx kv.Tx) error {
 // snapshot/DB management operations — e.g. `seg rm-state --latest` and then starting
 // erigon without `integration stage_exec --reset`. Each entity is measured against its
 // own files and its own prune mark, so the answer does not depend on when it is asked.
+//
+// The shortfall is one fact and gets one verdict here, because the cause is
+// not visible per entity: one list short of a file lowers the readable ceiling
+// for every other, so an entity asked on its own blames itself for a file
+// missing elsewhere.
 func (at *AggregatorRoTx) CheckFilesDBGap(tx kv.Tx) error {
+	err := at.measureFilesDBGap(tx)
+	if err == nil {
+		return nil
+	}
+	// An accessor still to be built is enough to explain any shortfall, and the
+	// node builds it unprompted. A datadir that is also short of a data file
+	// reports the gap once the build drains, so the verdict is deferred rather
+	// than lost. Reached only once a gap is measured: the question walks the
+	// directory and takes dirtyFilesLock, which no caller here holds.
+	if at.a != nil && at.a.hasAccessorsToBuild() {
+		return fmt.Errorf("%w: %s — run `erigon snapshots index --datadir <datadir>` to rebuild the accessors",
+			ErrFilesUnreadable, err.Error())
+	}
+	return fmt.Errorf("%w — run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", err)
+}
+
+func (at *AggregatorRoTx) measureFilesDBGap(tx kv.Tx) error {
 	for _, dt := range at.d {
 		if dt == nil || !dt.d.Enabled {
 			continue

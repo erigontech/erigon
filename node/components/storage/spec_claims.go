@@ -35,7 +35,10 @@ import (
 var _ = traced.Availability_Supply
 var _ = traced.Availability_an_unread_catalogue_faults_rather_than_rejects
 var _ = traced.Availability_an_unread_catalogue_is_not_an_empty_one
+var _ = traced.Availability_settle
 var _ = traced.Availability_supplyAnswer
+var _ = traced.Availability_waiting_does_not_resolve_a_hole
+var _ = traced.Availability_waiting_resolves_an_arriving_member
 var _ = traced.Coordinates_a_head_bound_falls_under_a_later_survivor
 var _ = traced.Coordinates_freeAbove
 var _ = traced.Coordinates_presence_does_not_bound_a_range
@@ -175,6 +178,9 @@ var _ = (*Provider).stopProducing
 
 // Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
 var _ = (*Provider).withdrawNamespaces
+
+// Availability.settle, Availability.waiting_does_not_resolve_a_hole, Availability.waiting_resolves_an_arriving_member
+var _ = asPause
 
 // Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
 var _ = coalesceRefills

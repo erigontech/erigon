@@ -46,7 +46,10 @@ var _ = traced.Availability_coverageFrom
 var _ = traced.Availability_gapAfter
 var _ = traced.Availability_readable
 var _ = traced.Availability_remnants
+var _ = traced.Availability_settle
 var _ = traced.Availability_the_cause_is_the_level_that_lowers_the_starting_cap
+var _ = traced.Availability_waiting_does_not_resolve_a_hole
+var _ = traced.Availability_waiting_resolves_an_arriving_member
 var _ = traced.Coordinates_Constituent
 var _ = traced.Coordinates_Declared
 var _ = traced.Coordinates_Held
@@ -137,6 +140,9 @@ var _ = (*Aggregator).ownedByDownloader
 
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_level_answers_below_the_span_it_cannot_show, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap, Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = (*Aggregator).recalcVisibleFiles
+
+// Availability.settle, Availability.waiting_does_not_resolve_a_hole, Availability.waiting_resolves_an_arriving_member
+var _ = (*AggregatorRoTx).CheckFilesDBGap
 
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
 var _ = (*CursorItem).advanceDB

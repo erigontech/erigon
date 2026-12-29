@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -71,6 +72,10 @@ func TestHaltOnInitialSyncFailure(t *testing.T) {
 	publicationErr := &initialSyncPublicationError{err: errors.New("notification dispatch failed")}
 	require.False(t, haltOnInitialSyncFailure(publicationErr),
 		"an error after initial sync completed must not halt the node")
+	require.False(t, haltOnInitialSyncFailure(fmt.Errorf("[Execution] %w", dbstate.ErrFilesUnreadable)),
+		"files the node indexes itself must not halt it — the build is what lifts this")
+	require.True(t, haltOnInitialSyncFailure(fmt.Errorf("[Execution] %w", dbstate.ErrFilesDBGap)),
+		"a range in neither files nor DB is a datadir fault no build repairs")
 }
 
 type startupBlockReader struct {

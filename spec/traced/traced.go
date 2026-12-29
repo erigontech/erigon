@@ -1986,6 +1986,29 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 	},
 }
 
+// StateAggregatorRoTxCheckFilesDBGap is the recorded translation of 3 rules
+// into db/state/aggregator.go, AggregatorRoTx.CheckFilesDBGap.
+//
+// Rules carried:
+//   - Availability.settle, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_does_not_resolve_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_resolves_an_arriving_member, in spec/lean/Archival/Availability.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.AggregatorRoTx.CheckFilesDBGap].
+//
+// Code hash 93c76933b6603993; a test runs it.
+var StateAggregatorRoTxCheckFilesDBGap = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "AggregatorRoTx.CheckFilesDBGap",
+	Hash:     "93c76933b6603993",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Availability_settle,
+		Availability_waiting_does_not_resolve_a_hole,
+		Availability_waiting_resolves_an_arriving_member,
+	},
+}
+
 // StateFirstTxNumOfStep is the recorded translation of 5 rules into
 // db/state/aggregator.go, firstTxNumOfStep.
 //
@@ -2647,6 +2670,27 @@ var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 	Rules: []Rule{
 		Coordinates_coverageAfterUnwind,
 		Coordinates_modes_c_and_d_cut_coverage_into_a_step,
+	},
+}
+
+// ExecmoduleIsSelfRepairingDatadir is the recorded translation of 3 rules
+// into execution/execmodule/exec_module.go, isSelfRepairingDatadir.
+//
+// Rules carried:
+//   - Availability.settle, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_does_not_resolve_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_resolves_an_arriving_member, in spec/lean/Archival/Availability.lean
+//
+// Code hash 3427da2c5aee187d; a test runs it.
+var ExecmoduleIsSelfRepairingDatadir = Translation{
+	File:     "execution/execmodule/exec_module.go",
+	Decl:     "isSelfRepairingDatadir",
+	Hash:     "3427da2c5aee187d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Availability_settle,
+		Availability_waiting_does_not_resolve_a_hole,
+		Availability_waiting_resolves_an_arriving_member,
 	},
 }
 
@@ -3379,6 +3423,27 @@ var FlowOfferedFrom = Translation{
 		Retention_an_offer_does_not_widen_read_retention,
 		Retention_fetchable,
 		Retention_narrowing_the_fetch_keeps_every_readable_member,
+	},
+}
+
+// StorageAsPause is the recorded translation of 3 rules into
+// node/components/storage/index_builder.go, asPause.
+//
+// Rules carried:
+//   - Availability.settle, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_does_not_resolve_a_hole, in spec/lean/Archival/Availability.lean
+//   - Availability.waiting_resolves_an_arriving_member, in spec/lean/Archival/Availability.lean
+//
+// Code hash 7d57f0068645ee01; a test runs it.
+var StorageAsPause = Translation{
+	File:     "node/components/storage/index_builder.go",
+	Decl:     "asPause",
+	Hash:     "7d57f0068645ee01",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Availability_settle,
+		Availability_waiting_does_not_resolve_a_hole,
+		Availability_waiting_resolves_an_arriving_member,
 	},
 }
 

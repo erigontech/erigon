@@ -2317,7 +2317,15 @@ func (dt *DomainRoTx) CanPruneUntil(tx kv.Tx, untilTx uint64) bool {
 // ErrFilesDBGap marks the datadir having been pruned past what its files
 // cover. It is a property of the file set, so a caller sweeping one file at a
 // time must not charge it to whichever file happened to trigger the check.
+// Nothing the node does closes it: the range is in neither files nor DB.
 var ErrFilesDBGap = errors.New("gap between snapshot files and DB")
+
+// ErrFilesUnreadable marks the same shortfall with a different cause: an
+// accessor the node has yet to build, which it does without an operator, so
+// the coverage returns on a later pass. Disjoint from ErrFilesDBGap on
+// purpose — one is waited out and the other is fatal, and an error matching
+// both would be taken each way by a different handler.
+var ErrFilesUnreadable = errors.New("snapshot files not readable yet")
 
 func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
 	prg, err := GetPruneValProgress(tx, []byte(dt.d.ValuesTable))
