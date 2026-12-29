@@ -1238,7 +1238,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	// The envelope goes out before its columns and the EL, but only after the contents validation, so that
 	// a 400 still means the envelope was not broadcast.
-	envelopeFirst := gossipWithContents && (!retrying || retry.GossipRequired)
+	gossipRequired := !retrying || retry.GossipRequired
+	envelopeFirst := gossipWithContents && gossipRequired
 	workCtx := r.Context()
 	if envelopeFirst {
 		var cancel context.CancelFunc
@@ -1440,7 +1441,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				// A stored duplicate will fail normal admission on the retry. Allow
 				// only the matching signed envelope to resume its missing publication.
 				if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
-					a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{EnvelopeRoot: envelopeRoot, GossipRequired: true})
+					a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{
+						EnvelopeRoot: envelopeRoot, GossipRequired: gossipRequired,
+					})
 				}
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("custody columns unavailable")).WriteTo(w)
 				return
@@ -1487,7 +1490,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	published := envelopeFirst
-	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && (!retrying || retry.GossipRequired) {
+	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && gossipRequired {
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)

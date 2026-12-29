@@ -127,7 +127,7 @@ func TestDeferredColumnSyncQueueCapsTheBackoffAtAnEpoch(t *testing.T) {
 	require.False(t, isDue(queue, root, now.Add(time.Hour)), "a root in a round is not picked again")
 
 	for attempt := 1; attempt <= slotsPerEpoch+2; attempt++ {
-		require.Equal(t, attempt >= slotsPerEpoch, queue.failed(root, now, slot, slotsPerEpoch), "attempt %d", attempt)
+		require.Equal(t, attempt >= slotsPerEpoch, queue.failed(root, queue.entries[root].block, now, slot, slotsPerEpoch), "attempt %d", attempt)
 		wait := slot * time.Duration(min(attempt, slotsPerEpoch))
 		require.False(t, isDue(queue, root, now.Add(wait-time.Millisecond)), "attempt %d", attempt)
 		require.True(t, isDue(queue, root, now.Add(wait)), "attempt %d", attempt)
@@ -146,7 +146,7 @@ func TestDeferredColumnSyncQueueRetriesAStorageErrorWithoutAnAttempt(t *testing.
 		require.False(t, isDue(queue, root, now.Add(slot-time.Millisecond)))
 		require.True(t, isDue(queue, root, now.Add(slot)))
 	}
-	require.False(t, queue.failed(root, now, slot, 2), "storage errors did not count as attempts")
+	require.False(t, queue.failed(root, queue.entries[root].block, now, slot, 2), "storage errors did not count as attempts")
 }
 
 // The canonical index covers the head chain only, so a slot above its head is undecided and the
@@ -189,9 +189,10 @@ func TestDeferredColumnSyncQueueFailedAfterForgetLeavesNoEntry(t *testing.T) {
 	queue, root := queuedRoot(t)
 	now := time.Unix(1000, 0)
 	queue.start([]common.Hash{root})
-	require.True(t, queue.forgetIfCurrent(root, queue.entries[root].block))
+	block := queue.entries[root].block
+	require.True(t, queue.forgetIfCurrent(root, block))
 
-	queue.failed(root, now, 12*time.Second, 32)
+	queue.failed(root, block, now, 12*time.Second, 32)
 
 	require.False(t, isDue(queue, root, now))
 	require.Empty(t, queue.entries)
@@ -756,7 +757,7 @@ func TestDeferredColumnSyncPrioritiseFirstAttemptLeavesABackoffAlone(t *testing.
 		}},
 		{"failed attempt", func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.start([]common.Hash{root})
-			queue.failed(root, now, slot, 32)
+			queue.failed(root, queue.entries[root].block, now, slot, 32)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -818,7 +819,7 @@ func TestDeferredColumnSyncHoldableMatchesPrioritiseFirstAttemptAndChangesNothin
 		}, false},
 		{"failed attempt", 9, func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.start([]common.Hash{root})
-			queue.failed(root, now, slot, 32)
+			queue.failed(root, queue.entries[root].block, now, slot, 32)
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1057,9 +1058,9 @@ func TestBackfillKeepsLiveRound(t *testing.T) {
 	d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
 	q := &d.blocksToCheckSync
 	now := time.Now()
-	q.failed(root, now, time.Second, 1)
-	q.start([]common.Hash{root})
 	block := q.entries[root].block
+	q.failed(root, block, now, time.Second, 1)
+	q.start([]common.Hash{root})
 	q.add(root, &backfillColumnBlock{*block.(*columnSyncBlock)}, now)
 	entry := q.entries[root]
 	require.True(t, entry.inFlight)

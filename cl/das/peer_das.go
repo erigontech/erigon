@@ -2610,8 +2610,8 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 	if !expires.IsZero() {
 		return
 	}
-	if !e.expires.IsZero() {
-		// The payload arrived. Reset the retry budget without losing the live request.
+	if !e.expires.IsZero() || e.backfillOnly && !backfill {
+		// A live request gets its own retry budget, even if a backfill round is still running.
 		if e.nextAttempt.Before(firstAttempt) {
 			firstAttempt = e.nextAttempt
 		}
@@ -2685,9 +2685,8 @@ func (q *deferredColumnSyncs) start(roots []common.Hash) {
 }
 
 // failed records a round that left columns missing and grows the backoff, capped at
-// maxBackoffSlots. It reports whether the backoff has reached the cap. A root dropped meanwhile
-// stays dropped.
-func (q *deferredColumnSyncs) failed(root common.Hash, now time.Time, slot time.Duration, maxBackoffSlots uint64) bool {
+// maxBackoffSlots. A superseded round releases the download without delaying its replacement.
+func (q *deferredColumnSyncs) failed(root common.Hash, block cltypes.ColumnSyncableSignedBlock, now time.Time, slot time.Duration, maxBackoffSlots uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
@@ -2695,6 +2694,9 @@ func (q *deferredColumnSyncs) failed(root common.Hash, now time.Time, slot time.
 		return false
 	}
 	e.inFlight = false
+	if e.block != block {
+		return false
+	}
 	e.attempts++
 	backoffSlots := min(uint64(e.attempts), maxBackoffSlots)
 	e.nextAttempt = now.Add(slot * time.Duration(backoffSlots))
@@ -2878,7 +2880,7 @@ func (d *peerdas) stillCanonical(ctx context.Context, slot uint64, root common.H
 // SyncColumnDataLater can, for example for a parked Gloas envelope. A root that is not canonical,
 // such as an orphaned block nobody serves, is given up. Backfill-only roots also stop at the cap.
 func (d *peerdas) columnSyncRoundFailed(ctx context.Context, root common.Hash, block cltypes.ColumnSyncableSignedBlock, now time.Time) {
-	if !d.blocksToCheckSync.failed(root, now, d.slotDuration(), d.beaconConfig.SlotsPerEpoch) {
+	if !d.blocksToCheckSync.failed(root, block, now, d.slotDuration(), d.beaconConfig.SlotsPerEpoch) {
 		return
 	}
 	slot := block.GetSlot()

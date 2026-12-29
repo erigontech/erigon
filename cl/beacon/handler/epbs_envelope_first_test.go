@@ -924,6 +924,27 @@ func TestPostEnvelopeFreshClaimWithoutContentsKeepsContentsRequired(t *testing.T
 	f.requireContentsRequiredRecord(false)
 }
 
+func TestBusyImportAfterContentsOnlyRepair(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 2)
+	const query = "?broadcast_validation=consensus"
+	body := f.contents(f.blobs...)
+	f.failFirstCustodyWrite()
+	require.Equal(t, http.StatusAccepted, f.postContents(t.Context(), body, query).Code)
+	f.requireContentsRequiredRecord(true)
+	f.failWrite = nil
+	f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+	f.markSeenThroughGossip()
+	f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
+	repair := f.postContents(t.Context(), body, query)
+	require.Equal(t, http.StatusAccepted, repair.Code, repair.Body.String())
+
+	f.expirePendingLocal()
+	f.failImport(forkchoice.ErrIgnore)
+	resp := f.postAllBlobs(true, query)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
+}
+
 func TestPostEnvelopeContentsRepairWithPendingImportClearsContentsRequired(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -2086,6 +2107,10 @@ func TestBusyPostCompletesGossipRetry(t *testing.T) {
 	f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
 	f.markSeenThroughGossip()
 	f.failImport(forkchoice.ErrIgnore)
+	available := f.forkchoice.IsBlobDataAvailableFn
+	f.forkchoice.IsBlobDataAvailableFn = func(common.Hash) bool { return false }
+	require.Equal(t, http.StatusServiceUnavailable, post().Code)
+	f.forkchoice.IsBlobDataAvailableFn = available
 	resp := post()
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
@@ -2143,6 +2168,7 @@ func TestConsensusPostEarlierThanStoredDuplicate(t *testing.T) {
 
 func TestConsensusPostFinalizedDuringImport(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
+	events := f.subscribeOperations()
 	f.wrapImport(func(_ context.Context, next func() error) error {
 		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
 		return next()
@@ -2150,4 +2176,5 @@ func TestConsensusPostFinalizedDuringImport(t *testing.T) {
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
 	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
 	require.Empty(t, f.eventsOf(eventEnvelopePublish))
+	require.Empty(t, drainEventCounts(events))
 }

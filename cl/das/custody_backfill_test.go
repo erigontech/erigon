@@ -393,10 +393,19 @@ func TestColumnSyncSideBranchReplacementAtCap(t *testing.T) {
 	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
 		f.d.columnSyncRoundFailed(t.Context(), root, old, now)
 	}
+	q.start([]common.Hash{root})
 	q.add(root, side, now)
+	require.False(t, isDue(q, root, now.Add(time.Hour)), "the old round still owns the download")
+	require.Zero(t, q.entries[root].attempts)
+	require.Equal(t, now, q.entries[root].nextAttempt)
 	f.d.columnSyncRoundFailed(t.Context(), root, old, now)
+	require.True(t, isDue(q, root, now), "the old failure must release the live request without backoff")
+	live := q.entries[root].block
+	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
+		f.d.columnSyncRoundFailed(t.Context(), root, live, now)
+	}
 	require.True(t, queued(q, root))
-	f.d.columnSyncRoundFailed(t.Context(), root, q.entries[root].block, now)
+	f.d.columnSyncRoundFailed(t.Context(), root, live, now)
 	require.False(t, queued(q, root))
 }
 
@@ -641,7 +650,7 @@ func TestBackfillCustodyColumnsIsNotStalledByRootsAtTheMaximumBackoff(t *testing
 		stuck, root := fuluColumnBlock(t, &cfg, uint64(200+i))
 		f.d.blocksToCheckSync.add(root, stuck, time.Time{})
 		for range cfg.SlotsPerEpoch {
-			f.d.blocksToCheckSync.failed(root, time.Now(), time.Second, cfg.SlotsPerEpoch)
+			f.d.blocksToCheckSync.failed(root, stuck, time.Now(), time.Second, cfg.SlotsPerEpoch)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)

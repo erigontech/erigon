@@ -929,6 +929,7 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 		f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
 		f.envelopeApplyAdmissions.Finish(holder, false)
 		require.ErrorContains(t, <-done, "before finalized slot")
+		require.Zero(t, state.PeekPreviousStateRoot(), "finalized envelope must not enter the state transition")
 	})
 }
 
