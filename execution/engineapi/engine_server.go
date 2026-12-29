@@ -300,11 +300,7 @@ var errTypedTxnAsRlpString = errors.New("typed txn marshalled as RLP string")
 
 const payloadDecodeChunk = 64
 
-func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit uint64, amsterdam bool) ([][]byte, []types.Transaction, *engine_types.PayloadStatus) {
-	txs := make([][]byte, len(raw))
-	for i, transaction := range raw {
-		txs[i] = transaction
-	}
+func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit uint64, amsterdam bool) ([]types.Transaction, *engine_types.PayloadStatus) {
 	transactions := make([]types.Transaction, len(raw))
 	decodeErrs := make([]error, len(raw))
 	gasErrs := make([]error, len(raw))
@@ -341,13 +337,13 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 			} else {
 				e.logger.Warn("[NewPayload] failed to decode transactions", "err", err)
 			}
-			return txs, transactions, invalidPayloadStatus(err)
+			return transactions, invalidPayloadStatus(err)
 		}
 		if gasErrs[i] != nil {
-			return txs, transactions, invalidPayloadStatus(gasErrs[i])
+			return transactions, invalidPayloadStatus(gasErrs[i])
 		}
 	}
-	return txs, transactions, nil
+	return transactions, nil
 }
 
 // rejectOverGasLimitPayload answers a well-formed payload with more transactions than its gas limit allows. Like a
@@ -379,21 +375,25 @@ func (e *EngineServer) rejectBadBlock(ctx context.Context, blockHash, parentHash
 
 // checkOverGasLimitTransactions returns an error for a transaction that decoding would reject, and
 // misc.ErrMismatchBlobHashes as hashErr when their blob versioned hashes differ from a non-nil expected list. The
-// transactions are decoded one at a time by CheckTransactionBinary, so memory in use stays bounded.
+// transactions are decoded one at a time, so memory in use stays bounded.
 func checkOverGasLimitTransactions(raw []hexutil.Bytes, expected []common.Hash) (hashErr, err error) {
 	var count int
-	blobHash := func(h common.Hash) {
-		if count < len(expected) && h != expected[count] {
-			hashErr = misc.ErrMismatchBlobHashes
-		}
-		count++
-	}
 	for _, transaction := range raw {
 		if types.TypedTransactionMarshalledAsRlpString(transaction) {
 			return nil, errTypedTxnAsRlpString
 		}
-		if err := types.CheckTransactionBinary(transaction, blobHash); err != nil {
+		txn, err := types.UnmarshalTransactionFromBinary(transaction, false /* blobTxnsAreWrappedWithBlobs */)
+		if err != nil {
 			return nil, err
+		}
+		if _, err := protocol.TransactionGasLimits(txn, false); err != nil {
+			return nil, err
+		}
+		for _, h := range txn.GetBlobHashes() {
+			if count < len(expected) && h != expected[count] {
+				hashErr = misc.ErrMismatchBlobHashes
+			}
+			count++
 		}
 	}
 	if expected != nil && count != len(expected) {
@@ -568,7 +568,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 
 	// A payload with more transactions than its gas limit allows is INVALID. Its transactions are decoded one at a
-	// time (CheckTransactionBinary), so memory in use stays bounded. The block hash and blob hash checks below still
+	// time (checkOverGasLimitTransactions), so memory in use stays bounded. The block hash and blob hash checks below still
 	// run before the latest valid ancestor is reported.
 	var gasLimitErr error
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
@@ -590,16 +590,14 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
-	var txs [][]byte
+	txs := make([][]byte, len(req.Transactions))
+	for i, transaction := range req.Transactions {
+		txs[i] = transaction
+	}
 	var transactions []types.Transaction
 	var invalidTransactionStatus *engine_types.PayloadStatus
 	if gasLimitErr == nil {
-		txs, transactions, invalidTransactionStatus = e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
-	} else {
-		txs = make([][]byte, len(req.Transactions))
-		for i, transaction := range req.Transactions {
-			txs[i] = transaction
-		}
+		transactions, invalidTransactionStatus = e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
 	}
 
 	var sendersRecovery *exec.SendersRecovery

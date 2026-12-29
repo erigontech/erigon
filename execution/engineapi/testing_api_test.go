@@ -1874,7 +1874,7 @@ func TestDecodePayloadTransactionsReportsTheFirstInvalidTx(t *testing.T) {
 		{"Amsterdam state gas over block limit", []hexutil.Bytes{signed(30_000_001)}, true, protocol.ErrGasLimitReached.Error()},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam)
+			_, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
@@ -1909,7 +1909,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 	srv := NewEngineServer(log.New(), config, &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	t.Run("every tx decoded in order", func(t *testing.T) {
-		_, transactions, status := srv.decodePayloadTransactions(payload(), 30_000_000, false)
+		transactions, status := srv.decodePayloadTransactions(payload(), 30_000_000, false)
 		require.Nil(t, status)
 		require.Len(t, transactions, n)
 		for i, txn := range transactions {
@@ -1938,7 +1938,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			raw := payload()
 			test.mark(raw)
-			_, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false)
+			_, status := srv.decodePayloadTransactions(raw, 30_000_000, false)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)

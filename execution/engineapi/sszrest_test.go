@@ -1390,8 +1390,8 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 }
 
 // A payload with more transactions than its gas limit allows is rejected before its transactions are decoded as a
-// list; CheckTransactionBinary decodes them one at a time. It reports its parent as the latest valid ancestor when the
-// parent is valid. An invalid entry still gets a null latestValidHash.
+// list; checkOverGasLimitTransactions decodes them one at a time. It reports its parent as the latest valid ancestor
+// when the parent is valid. An invalid entry still gets a null latestValidHash.
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
 	to := common.Address{0x1}
