@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
@@ -91,8 +92,10 @@ type ForkChoiceStorageMock struct {
 	ParticipationVal map[uint64]*solid.ParticipationBitList
 
 	IsRootOptimisticVal bool
+	IsRootOptimisticFn  func(common.Hash) bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
+	BlockRewardsVal                                    map[common.Hash]*eth2.BlockRewardsCollector
 	StateAtSlotVal                                     map[uint64]*state.CachingBeaconState
 	GetSyncCommitteesVal                               map[uint64][2]*solid.SyncCommittee
 	GetFinalityCheckpointsVal                          map[common.Hash][3]solid.Checkpoint
@@ -163,6 +166,7 @@ type ForkChoiceStorageMock struct {
 	ExecutionPayloadGasLimitMap map[common.Hash]uint64
 	// GossipExecutionPayloadGasLimitMap holds payloads whose envelope passed gossip validation.
 	GossipExecutionPayloadGasLimitMap map[common.Hash]uint64
+	GossipEnvelopes                   map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 }
 
 func (f *ForkChoiceStorageMock) BeginPayloadImport(slot uint64) func() {
@@ -323,6 +327,7 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
 		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
 		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
+		GossipEnvelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 	}
 }
 
@@ -748,7 +753,8 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 }
 
 func (f *ForkChoiceStorageMock) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {
-	panic("implement me")
+	rewards, ok := f.BlockRewardsVal[root]
+	return rewards, ok
 }
 
 func (f *ForkChoiceStorageMock) TotalActiveBalance(root common.Hash) (uint64, bool) {
@@ -890,6 +896,22 @@ func (f *ForkChoiceStorageMock) HasEnvelope(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	f.envelopesMu.Lock()
+	defer f.envelopesMu.Unlock()
+	if f.GossipEnvelopes == nil {
+		f.GossipEnvelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	}
+	f.GossipEnvelopes[signedEnvelope.Message.BeaconBlockRoot] = signedEnvelope
+}
+
+func (f *ForkChoiceStorageMock) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
+	f.envelopesMu.RLock()
+	defer f.envelopesMu.RUnlock()
+	signedEnvelope, ok := f.GossipEnvelopes[blockRoot]
+	return signedEnvelope, ok
+}
+
 func (f *ForkChoiceStorageMock) IsEnvelopeRejected(blockRoot common.Hash) bool {
 	return f.IsEnvelopeRejectedFunc != nil && f.IsEnvelopeRejectedFunc(blockRoot)
 }
@@ -989,7 +1011,11 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 }
 
 func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.Balances(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
@@ -1001,7 +1027,11 @@ func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
 func (f *ForkChoiceStorageMock) GetValidatorSet(
 	blockRoot common.Hash,
 ) (*solid.ValidatorSet, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.ValidatorSet(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(
@@ -1030,6 +1060,9 @@ func (f *ForkChoiceStorageMock) ProcessAttestingIndicies(
 }
 
 func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
+	if f.IsRootOptimisticFn != nil {
+		return f.IsRootOptimisticFn(root)
+	}
 	return f.IsRootOptimisticVal
 }
 

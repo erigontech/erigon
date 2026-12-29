@@ -44,7 +44,7 @@ var TxPoolAPIVersion = &typesproto.VersionReply{Major: 1, Minor: 0, Patch: 0}
 
 type txPool interface {
 	PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64) (bool, error)
-	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
+	GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error)
 	AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error)
 	deprecatedForEach(f func(rlp []byte, sender common.Address, t SubPoolType), tx kv.Tx)
 	CountContent() (int, int, int)
@@ -310,7 +310,7 @@ func (s *GrpcServer) Transactions(ctx context.Context, in *txpoolproto.Transacti
 	reply := &txpoolproto.TransactionsReply{RlpTxs: make([][]byte, len(in.Hashes))}
 	for i := range in.Hashes {
 		h := gointerfaces.ConvertH256ToHash(in.Hashes[i])
-		txnRlp, err := s.txPool.GetRlp(tx, h[:])
+		txnRlp, err := s.txPool.GetRlpByTxnHash(tx, h)
 		if err != nil {
 			return nil, err
 		}

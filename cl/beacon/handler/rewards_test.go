@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -268,6 +269,40 @@ func TestGetBlockRewards(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, c.expectedResp, string(out))
 		})
+	}
+}
+
+func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, pre, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	readWithoutExecutionBodies(t, h, db, pre)
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	for _, blockID := range []string{common.Hash(canonicalRoot).Hex(), fmt.Sprint(post.Slot()), "finalized"} {
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+blockID)
+		require.Equal(t, http.StatusOK, status, "block %s: %s", blockID, body)
+		require.Contains(t, body, `"finalized":true`)
+	}
+
+	sideRoot, err := writeNoncanonicalHeader(t, db, post.Slot()).HashSSZ()
+	require.NoError(t, err)
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+	require.Equal(t, http.StatusNotFound, status, body)
+	require.Contains(t, body, "state not found")
+
+	// From LowestAvailableSlot on, fork choice has the rewards of the noncanonical block.
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{sideRoot: {Attestations: 7}}
+	for _, tc := range []struct {
+		lowestAvailableSlot uint64
+		status              int
+	}{
+		{post.Slot(), http.StatusOK},
+		{post.Slot() + 1, http.StatusNotFound},
+	} {
+		fcu.LowestAvailableSlotVal = &tc.lowestAvailableSlot
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+		require.Equal(t, tc.status, status, "lowest available slot %d: %s", tc.lowestAvailableSlot, body)
 	}
 }
 

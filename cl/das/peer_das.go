@@ -94,6 +94,8 @@ var numOfBlobRecoveryWorkers = 8
 
 const (
 	blobRecoveryValidationRetryInterval = 500 * time.Millisecond
+	maxUnreadableColumnRetries          = 4
+	unreadableColumnRetryCap            = blobRecoveryValidationRetryInterval << (maxUnreadableColumnRetries - 1)
 	maxBlobRecoveryResultBytes          = 16 << 20
 
 	// A recovery scheduled by a stored column starts once the quiet period has passed since the first call that found
@@ -135,6 +137,8 @@ type peerdas struct {
 	isRecovering        map[common.Hash]bool
 	recoveryRequests    map[common.Hash]recoverBlobsRequest
 	recoveryGenerations map[common.Hash]uint64
+	unreadableRetries   map[common.Hash]int
+	unreadableFailures  map[common.Hash]map[int64]int
 	recoveryResults     map[common.Hash]*blobRecoveryResult
 	recoveryResultOrder []common.Hash
 	recoveryResultBytes int
@@ -679,6 +683,8 @@ func (d *peerdas) pruneBlobRecoveriesBelow(slot uint64) {
 			delete(d.isRecovering, root)
 			delete(d.recoveryRequests, root)
 			delete(d.recoveryGenerations, root)
+			delete(d.unreadableRetries, root)
+			delete(d.unreadableFailures, root)
 		}
 	}
 	d.recoveringMutex.Unlock()
@@ -699,6 +705,8 @@ type recoverBlobsRequest struct {
 	// holdable marks a request for a root that can hold for the by-root sync; it replaces an earlier owned request
 	// without metadata, which restarts the wait.
 	holdable bool
+
+	unreadableColumn bool
 }
 
 type delayedRecoverBlobsRequest struct {
@@ -847,6 +855,12 @@ func (d *peerdas) initBlobRecoveryOwnershipLocked() {
 	if d.recoveryResults == nil {
 		d.recoveryResults = make(map[common.Hash]*blobRecoveryResult)
 	}
+	if d.unreadableRetries == nil {
+		d.unreadableRetries = make(map[common.Hash]int)
+	}
+	if d.unreadableFailures == nil {
+		d.unreadableFailures = make(map[common.Hash]map[int64]int)
+	}
 	if d.recoverySlots == nil {
 		d.recoverySlots = make(map[uint64]*blobRecoverySlot)
 	}
@@ -884,6 +898,8 @@ func (d *peerdas) removeBlobRecoveryOwnershipLocked(blockRoot common.Hash) {
 	delete(d.isRecovering, blockRoot)
 	delete(d.recoveryRequests, blockRoot)
 	delete(d.recoveryGenerations, blockRoot)
+	delete(d.unreadableRetries, blockRoot)
+	delete(d.unreadableFailures, blockRoot)
 	d.removeBlobRecoveryResultLocked(blockRoot)
 	if exists {
 		d.removeBlobRecoverySlotLocked(request)
@@ -958,6 +974,93 @@ func (d *peerdas) removeBlobRecoveryResult(blockRoot common.Hash) {
 }
 
 func (d *peerdas) delayBlobRecovery(request recoverBlobsRequest) bool {
+	return d.delayBlobRecoveryBy(request, blobRecoveryValidationRetryInterval)
+}
+
+func (d *peerdas) retryUnreadableBlobRecovery(request recoverBlobsRequest, unreadableColumns []int64) (retryScheduled bool, persistentColumns []int64) {
+	d.recoveringMutex.Lock()
+	d.initBlobRecoveryOwnershipLocked()
+	retries := d.unreadableRetries[request.blockRoot]
+	failures := d.unreadableFailures[request.blockRoot]
+	if failures == nil {
+		failures = make(map[int64]int)
+		d.unreadableFailures[request.blockRoot] = failures
+	}
+	for _, column := range unreadableColumns {
+		failures[column]++
+	}
+	d.unreadableRetries[request.blockRoot] = retries + 1
+	if retries >= maxUnreadableColumnRetries {
+		persistentColumns = unreadableColumns
+		for _, failed := range failures {
+			if failed <= retries {
+				persistentColumns = nil
+			}
+		}
+		d.recoveringMutex.Unlock()
+		return false, persistentColumns
+	}
+	d.recoveringMutex.Unlock()
+	return d.delayBlobRecoveryBy(request, blobRecoveryValidationRetryInterval<<retries), nil
+}
+
+func (d *peerdas) firstUnreadableAttempt(blockRoot common.Hash) bool {
+	d.recoveringMutex.Lock()
+	defer d.recoveringMutex.Unlock()
+	d.initBlobRecoveryOwnershipLocked()
+	if _, seen := d.unreadableFailures[blockRoot]; seen {
+		return false
+	}
+	d.unreadableFailures[blockRoot] = make(map[int64]int)
+	return true
+}
+
+func (d *peerdas) markUnreadableColumn(blockRoot common.Hash) {
+	d.recoveringMutex.Lock()
+	defer d.recoveringMutex.Unlock()
+	d.initBlobRecoveryOwnershipLocked()
+	d.markUnreadableColumnLocked(blockRoot)
+}
+
+func (d *peerdas) markUnreadableColumnLocked(blockRoot common.Hash) {
+	d.unreadableRetries[blockRoot] += 0
+}
+
+func (d *peerdas) hasUnreadableColumn(blockRoot common.Hash) bool {
+	d.recoveringMutex.Lock()
+	defer d.recoveringMutex.Unlock()
+	_, marked := d.unreadableRetries[blockRoot]
+	return marked
+}
+
+func (d *peerdas) removeUnreadableColumns(ctx context.Context, slot uint64, blockRoot common.Hash, columns []int64) {
+	if len(columns) == 0 {
+		return
+	}
+	log.Warn("[blobsRecover] removing unreadable column sidecars", "slot", slot, "blockRoot", blockRoot, "columnIndices", columns)
+	if err := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, columns...); err != nil {
+		log.Warn("[blobsRecover] failed to remove column sidecars", "slot", slot, "blockRoot", blockRoot, "columnIndices", columns, "err", err)
+	}
+}
+
+func (d *peerdas) removeColumnsOneByOne(ctx context.Context, slot uint64, blockRoot common.Hash, columns []int64) {
+	if len(columns) == 0 {
+		return
+	}
+	log.Warn("[blobsRecover] removing unreadable column sidecars", "slot", slot, "blockRoot", blockRoot, "columnIndices", columns)
+	var failed []int64
+	var removeErr error
+	for _, column := range columns {
+		if err := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, column); err != nil {
+			failed, removeErr = append(failed, column), err
+		}
+	}
+	if len(failed) > 0 {
+		log.Warn("[blobsRecover] failed to remove column sidecars", "slot", slot, "blockRoot", blockRoot, "columnIndices", failed, "err", removeErr)
+	}
+}
+
+func (d *peerdas) delayBlobRecoveryBy(request recoverBlobsRequest, delay time.Duration) bool {
 	d.initBlobRecoveryRetries()
 	d.recoveryRetryMutex.Lock()
 	d.recoveringMutex.Lock()
@@ -979,7 +1082,7 @@ func (d *peerdas) delayBlobRecovery(request recoverBlobsRequest) bool {
 	d.isRecovering[request.blockRoot] = false
 	d.recoveringMutex.Unlock()
 
-	notBefore := time.Now().Add(blobRecoveryValidationRetryInterval)
+	notBefore := time.Now().Add(delay)
 	if existing := d.recoveryRetries[request.blockRoot]; existing != nil {
 		existing.request = request
 		existing.notBefore = notBefore
@@ -1169,6 +1272,9 @@ func (d *peerdas) enqueueBlobRecovery(request recoverBlobsRequest) error {
 	if request.slot < d.recoveryPruneFloor {
 		d.recoveringMutex.Unlock()
 		return nil
+	}
+	if request.unreadableColumn {
+		d.markUnreadableColumnLocked(request.blockRoot)
 	}
 	if _, ok := d.isRecovering[request.blockRoot]; ok {
 		owned, exists := d.recoveryRequests[request.blockRoot]
@@ -1415,7 +1521,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				if len(existingColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 {
+				if len(existingColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 && !d.hasUnreadableColumn(blockRoot) {
 					log.Debug("[blobsRecover] not enough columns to recover", "slot", slot, "blockRoot", blockRoot, "existingColumns", len(existingColumns))
 					return
 				}
@@ -1446,6 +1552,18 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				matrixEntries := []cltypes.MatrixEntry{}
 				var anyColumnSidecar *cltypes.DataColumnSidecar
 				acceptedColumns := make([]uint64, 0, len(existingColumns))
+				var unreadableColumns, unremovedColumns []int64
+				var unreadableErr error
+				warnUnreadable := func() {
+					if len(unreadableColumns) > 0 {
+						logUnreadable := log.Debug
+						if d.firstUnreadableAttempt(blockRoot) {
+							logUnreadable = log.Warn
+						}
+						logUnreadable("[blobsRecover] failed to read column sidecars", "slot", slot, "blockRoot", blockRoot,
+							"unreadableColumns", len(unreadableColumns), "err", unreadableErr)
+					}
+				}
 				for _, columnIndex := range existingColumns {
 					if ctx.Err() != nil {
 						return
@@ -1457,11 +1575,23 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 							return
 						}
 						if !errors.Is(err, os.ErrNotExist) {
-							retryScheduled = d.delayBlobRecovery(toRecover)
+							delay := blobRecoveryValidationRetryInterval
+							if len(unreadableColumns) > 0 {
+								delay = unreadableColumnRetryCap
+							}
+							warnUnreadable()
+							retryScheduled = d.delayBlobRecoveryBy(toRecover, delay)
 							return
+						}
+						if errors.Is(err, blob_storage.ErrColumnUnreadable) {
+							unreadableColumns = append(unreadableColumns, int64(columnIndex))
+							unreadableErr = err
+							d.markUnreadableColumn(blockRoot)
+							continue
 						}
 						if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
 							log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
+							unremovedColumns = append(unremovedColumns, int64(columnIndex))
 						}
 						continue
 					}
@@ -1470,6 +1600,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 							"cells", sidecar.Column.Len(), "kzgProofs", sidecar.KzgProofs.Len())
 						if removeErr := d.columnStorage.RemoveColumnSidecars(ctx, slot, blockRoot, int64(columnIndex)); removeErr != nil {
 							log.Debug("[blobsRecover] failed to remove column sidecar", "err", removeErr)
+							unremovedColumns = append(unremovedColumns, int64(columnIndex))
 						}
 						continue
 					}
@@ -1486,8 +1617,20 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 					}
 					acceptedColumns = append(acceptedColumns, columnIndex)
 				}
+				warnUnreadable()
 				if len(acceptedColumns) < int(d.beaconConfig.NumberOfColumns+1)/2 {
 					log.Debug("[blobsRecover] not enough well-formed columns to recover", "slot", slot, "blockRoot", blockRoot, "acceptedColumns", len(acceptedColumns), "existingColumns", len(existingColumns))
+					if len(unreadableColumns) > 0 && ctx.Err() == nil {
+						if len(acceptedColumns) == 0 {
+							retryScheduled = d.delayBlobRecoveryBy(toRecover, unreadableColumnRetryCap)
+						} else {
+							var persistentColumns []int64
+							retryScheduled, persistentColumns = d.retryUnreadableBlobRecovery(toRecover, unreadableColumns)
+							if !retryScheduled {
+								d.removeColumnsOneByOne(ctx, slot, blockRoot, append(persistentColumns, unremovedColumns...))
+							}
+						}
+					}
 					return
 				}
 				// recover matrix
@@ -1505,6 +1648,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
+				d.removeUnreadableColumns(ctx, slot, blockRoot, append(unreadableColumns, unremovedColumns...))
 				log.Trace("[blobsRecover] recovered matrix", "slot", slot, "blockRoot", blockRoot, "numberOfBlobs", numberOfBlobs)
 
 				return newBlobRecoveryResult(acceptedColumns, isGloas, kzgCommitmentsFromBlock, signedBlockHeaderFromBlock, anyColumnSidecar, blobMatrix, numberOfBlobs, timeRecoverMatrix)
@@ -1605,7 +1749,7 @@ func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
 				if ctx.Err() == nil {
 					retryScheduled = d.delayBlobRecovery(toRecover)
 				}
-			} else if !done && ctx.Err() == nil {
+			} else if (!done || d.lazyBlobSidecars(toRecover.slot) && d.hasUnreadableColumn(toRecover.blockRoot)) && ctx.Err() == nil {
 				retryScheduled = recover(toRecover)
 			}
 		}
@@ -1664,16 +1808,16 @@ func (d *peerdas) TryScheduleRecover(slot uint64, blockRoot common.Hash) error {
 }
 
 func (d *peerdas) tryScheduleRecover(slot uint64, blockRoot common.Hash, metadata *blobRecoveryMetadata) error {
-	return d.scheduleRecover(slot, blockRoot, metadata, true)
+	return d.scheduleRecover(slot, blockRoot, metadata, true, false)
 }
 
 // scheduleRepair asks for the rebuild of a column that a blob request needs. It never restarts the quiet period of an
 // owned recovery, because a failed request brings no column.
-func (d *peerdas) scheduleRepair(slot uint64, blockRoot common.Hash) error {
-	return d.scheduleRecover(slot, blockRoot, nil, false)
+func (d *peerdas) scheduleRepair(slot uint64, blockRoot common.Hash, unreadableColumn bool) error {
+	return d.scheduleRecover(slot, blockRoot, nil, false, unreadableColumn)
 }
 
-func (d *peerdas) scheduleRecover(slot uint64, blockRoot common.Hash, metadata *blobRecoveryMetadata, mayRestartWait bool) error {
+func (d *peerdas) scheduleRecover(slot uint64, blockRoot common.Hash, metadata *blobRecoveryMetadata, mayRestartWait, unreadableColumn bool) error {
 	if !d.blobRecoveryEnabled() {
 		return nil
 	}
@@ -1690,9 +1834,10 @@ func (d *peerdas) scheduleRecover(slot uint64, blockRoot common.Hash, metadata *
 	}
 
 	request := recoverBlobsRequest{
-		slot:      slot,
-		blockRoot: blockRoot,
-		metadata:  metadata,
+		slot:             slot,
+		blockRoot:        blockRoot,
+		metadata:         metadata,
+		unreadableColumn: unreadableColumn,
 	}
 	if metadata == nil {
 		request.waitFrom = time.Now()
@@ -1907,7 +2052,7 @@ mainloop:
 			}
 		case result := <-resultChan:
 			if result.err != nil {
-				if isExpectedColumnDownloadMiss(result.err) {
+				if httpreqresp.IsResourceUnavailable(result.err) {
 					log.Trace("column sidecars unavailable from peer", "pid", result.pid, "err", result.err)
 					continue
 				}
@@ -2135,16 +2280,6 @@ func (d *peerdas) resolveColumnSidecarSlotAndRoot(sidecar *cltypes.DataColumnSid
 		return 0, common.Hash{}, false
 	}
 	return header.Header.Slot, root, true
-}
-
-func isExpectedColumnDownloadMiss(err error) bool {
-	if err == nil {
-		return false
-	}
-	if peerErr, ok := errors.AsType[*httpreqresp.PeerResponseError](err); ok {
-		return peerErr.Code == httpreqresp.ResponseCodeResourceUnavailable
-	}
-	return false
 }
 
 type downloadTableEntry struct {

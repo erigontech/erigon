@@ -73,6 +73,19 @@ func TestEdgeLookup(t *testing.T) {
 	}
 }
 
+func TestInsertAfterBranch(t *testing.T) {
+	ac := NewAhoCorasick()
+	ac.Insert([]byte{'a', 0}, 1)
+	ac.Insert([]byte{'a', 1}, 2)
+	ac.Insert([]byte{'a', 0}, 3)
+
+	got := NewACMatcher(ac).FindLongestMatches([]byte{'a', 0, 'a', 1})
+	want := []Match{{Val: 3, Start: 0, End: 2}, {Val: 2, Start: 2, End: 4}}
+	if len(ac.nodes) != 4 || !slices.Equal(got, want) {
+		t.Fatalf("nodes=%d matches=%v", len(ac.nodes), got)
+	}
+}
+
 // TestWideFanout drives the automaton itself across the wideBsearchMin
 // threshold, so both edge-lookup strategies are reached through the scan loop.
 func TestWideFanout(t *testing.T) {

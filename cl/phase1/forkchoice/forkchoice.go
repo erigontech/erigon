@@ -178,6 +178,7 @@ type ForkChoiceStore struct {
 	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
 	// from their block, Gloas payloads whose envelope passed gossip validation.
 	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
+	gossipEnvelopes                *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	// childrens
 	childrens sync.Map
 
@@ -481,6 +482,10 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
+	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
+	if err != nil {
+		return nil, err
+	}
 	payloadAttestationContexts, err := newPayloadAttestationValidationContexts()
 	if err != nil {
 		return nil, err
@@ -558,6 +563,7 @@ func NewForkChoiceStore(
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
 		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
+		gossipEnvelopes:                gossipEnvelopes,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 		anchorFinality: finalityCheckpoints{
@@ -668,6 +674,25 @@ func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.
 
 func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
 	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+}
+
+func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	finalizedSlot := f.FinalizedSlot()
+	for _, blockRoot := range f.gossipEnvelopes.Keys() {
+		held, ok := f.gossipEnvelopes.Peek(blockRoot)
+		if ok && (held.Message.Payload.SlotNumber < finalizedSlot || f.forkGraph.HasEnvelope(blockRoot)) {
+			f.gossipEnvelopes.Remove(blockRoot)
+		}
+	}
+	f.gossipEnvelopes.Add(signedEnvelope.Message.BeaconBlockRoot, signedEnvelope)
+}
+
+func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
+	signedEnvelope, ok := f.gossipEnvelopes.Peek(blockRoot)
+	if !ok || f.executionHashMarkedInvalid(signedEnvelope.Message.Payload.BlockHash) {
+		return nil, false
+	}
+	return signedEnvelope, true
 }
 
 func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
@@ -1247,6 +1272,9 @@ func (f *ForkChoiceStore) rejectEnvelopeLocked(blockRoot common.Hash) {
 	}
 	if f.pendingLocalSelfBuildEnvelopes != nil {
 		f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
+	}
+	if f.gossipEnvelopes != nil {
+		f.gossipEnvelopes.Remove(blockRoot)
 	}
 	f.dataAvailableEnvelopeRetryMu.Lock()
 	if f.dataAvailableEnvelopeRetryAt != nil {
