@@ -1566,6 +1566,13 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 }
 
 func TestRemoveOverlapsKeepsIndexWhenNewerIndexDisappears(t *testing.T) {
+	t.Run("removed", func(t *testing.T) { testRemoveOverlapsKeepsIndex(t, -1) })
+	t.Run("truncated", func(t *testing.T) { testRemoveOverlapsKeepsIndex(t, 0) })
+	t.Run("partial", func(t *testing.T) { testRemoveOverlapsKeepsIndex(t, 1) })
+}
+
+func testRemoveOverlapsKeepsIndex(t *testing.T, truncateTo int64) {
+	t.Helper()
 	logger := log.New()
 	dir := t.TempDir()
 	headers := snaptype2.Enums.Headers
@@ -1581,16 +1588,26 @@ func TestRemoveOverlapsKeepsIndexWhenNewerIndexDisappears(t *testing.T) {
 	var reported []string
 	require.NoError(t, s.RemoveOverlaps(func(paths []string) error {
 		reported = paths
+		if truncateTo >= 0 {
+			return os.Truncate(newer, truncateTo)
+		}
 		return dir2.RemoveFile(newer)
 	}))
 	require.Equal(t, []string{older}, reported)
 	require.FileExists(t, filepath.Join(dir, older))
+	if truncateTo >= 0 {
+		require.NoError(t, dir2.RemoveFile(newer))
+	}
 	require.NoError(t, s.OpenFolder())
 	view := s.View()
 	defer view.Close()
 	survivor, ok := view.Segment(snaptype2.Headers, 0)
 	require.True(t, ok)
-	require.Equal(t, filepath.Join(dir, older), survivor.Src().Index().FilePath())
+	idx := survivor.Src().Index()
+	require.Equal(t, filepath.Join(dir, older), idx.FilePath())
+	offset, ok := idx.Reader().Lookup([]byte{1})
+	require.True(t, ok)
+	require.Zero(t, offset)
 }
 
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {

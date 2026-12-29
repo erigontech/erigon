@@ -1277,6 +1277,15 @@ func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held ma
 			if err != nil || !ok || best == path {
 				continue
 			}
+			info, err := os.Lstat(best)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			idx, err := recsplit.OpenIndex(best)
+			if err != nil {
+				continue
+			}
+			idx.Close()
 		}
 		removeOldFiles([]string{path})
 	}
