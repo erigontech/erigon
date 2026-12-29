@@ -278,13 +278,11 @@ jobs:
           fi
           set -e # Re-enable exit on error after test run
 
-          echo "test_executed=true" >> $GITHUB_OUTPUT
-
           if [ $test_exit_status -eq 0 ]; then
             echo "RPC tests completed successfully"
             echo "TEST_RESULT=success" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::Error detected during RPC tests: some tests failed, check the logs or the artifacts for more details"
+            echo "::error::RPC integration failed. Check the step log for details."
             echo "TEST_RESULT=failure" >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -331,7 +329,7 @@ jobs:
             ${{ env.ERIGON_TESTBED_DATA_DIR }}/logs/
 
       - name: Save test results
-        if: always() && steps.test_step.outputs.test_executed == 'true'
+        if: always() && steps.test_step.outputs.report_ready == 'true'
         working-directory: ${{ github.workspace }}
         env:
           TEST_RESULT: ${{ steps.test_step.outputs.TEST_RESULT }}
