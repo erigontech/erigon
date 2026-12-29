@@ -456,4 +456,15 @@ func TestTouchedUnionOrder(t *testing.T) {
 	after := emitTouchedUpdates(t, vm, 2, nil, second, first)
 	require.Equal(t, balance, after[acctPlainKey(a)].Balance)
 	require.Equal(t, storVal(7), after[storPlainKey(a, k)])
+
+	v2 := state.Version{TxIndex: 2}
+	reset := newWS().createContract(a, v2, true).stor(a, k, v2, uint256.Int{11}).build()
+	vm.FlushWrites(reset, true)
+	third := state.NewVersionMapWriteView(reset, vm, 2)
+	wiped := emitTouchedUpdates(t, vm, 3, nil, first, second, third)
+	require.True(t, wiped[acctPlainKey(a)].DeleteStorageSubtree)
+	require.Equal(t, storVal(11), wiped[storPlainKey(a, k)])
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, left)])
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, right)])
+	require.Equal(t, wiped, emitTouchedUpdates(t, vm, 3, nil, third, second, first, third))
 }
