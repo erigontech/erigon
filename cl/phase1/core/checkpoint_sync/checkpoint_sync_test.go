@@ -368,6 +368,18 @@ func TestRemoteCheckpointSyncChecksServedEpoch(t *testing.T) {
 	}
 }
 
+func TestRemoteCheckpointSyncAcceptsStateAtCurrentSlot(t *testing.T) {
+	_, st, _ := tests.GetPhase0Random()
+	st.SetGenesisTime(uint64(time.Now().Unix()) - st.Slot()*st.BeaconConfig().SecondsPerSlot)
+	var sent bool
+	server := newMockHttpServer(st, &sent)
+	defer server.Close()
+	setCheckpointURLs(t, server.URL)
+	got, err := NewRemoteCheckpointSync(st.BeaconConfig(), chainspec.MainnetChainID, st.GenesisValidatorsRoot()).GetLatestBeaconState(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, st.Slot(), got.Slot())
+}
+
 func TestRemoteCheckpointSyncProbeKeepsURLQuery(t *testing.T) {
 	for _, tc := range []struct{ prefix, suffix string }{{"", ""}, {"/eth/hoodi", ""}, {"", "/"}} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

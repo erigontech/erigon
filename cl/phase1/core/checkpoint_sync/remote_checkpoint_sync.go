@@ -128,7 +128,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		}
 		clock := eth_clock.NewEthereumClock(beaconState.GenesisTime(), beaconState.GenesisValidatorsRoot(), r.beaconConfig)
 		if currentSlot := clock.GetCurrentSlot(); slot > currentSlot {
-			return nil, fmt.Errorf("checkpoint sync state is from future slot %d, current slot %d", slot, currentSlot)
+			return nil, fmt.Errorf("checkpoint sync state is from future slot %d, current slot %d: check the local clock", slot, currentSlot)
 		}
 		log.Info("[Checkpoint Sync] Beacon state retrieved", "slot", slot)
 		return beaconState, nil
@@ -142,7 +142,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			if best == nil || candidate.Slot() > best.Slot() {
 				best = candidate
 			}
-			epoch := candidate.Slot() / r.beaconConfig.SlotsPerEpoch
+			epoch := state.Epoch(candidate)
 			if epoch >= endpoint.finalizedEpoch {
 				return best, nil
 			}
@@ -184,7 +184,7 @@ func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string)
 		wg.Go(func() {
 			epoch, err := r.fetchFinalizedEpoch(ctx, uri)
 			if err != nil {
-				log.Debug("[Checkpoint Sync] Failed to read finality checkpoints", "uri", uri, "err", err)
+				log.Warn("[Checkpoint Sync] Failed to read finality checkpoints", "uri", uri, "err", err)
 				return
 			}
 			log.Debug("[Checkpoint Sync] Endpoint finalized checkpoint", "uri", uri, "finalizedEpoch", epoch)
