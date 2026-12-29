@@ -49,32 +49,6 @@ var (
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
 
-// maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
-// the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
-func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallApplies bool) uint64 {
-	headEpoch := state.Epoch(headState)
-	currEpoch := headEpoch
-	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
-	if clockEpoch > headEpoch {
-		currEpoch = headEpoch + 1
-	}
-	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
-	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
-	if clockEpoch > headEpoch+1 && (stallApplies || highestSeenSlot <= headState.Slot()) {
-		currEpoch = headEpoch + 2
-		if stallApplies {
-			currEpoch = forkchoice.StallHorizonEpoch(headEpoch)
-		}
-	}
-	return currEpoch
-}
-
-func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
-	selectedRoot, _, ok := syncedData.SelectedHead()
-	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
-	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
-}
-
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
 // share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. eth_clock.AttestationGossipWindowEnded decides the
 // end, which the aggregation pool also uses to prune.
@@ -126,6 +100,10 @@ func beaconCommittee(
 	target.Root = fc.Ancestor(blockRoot, target.Epoch*slotsPerEpoch).Root
 	if target.Root == (common.Hash{}) {
 		return nil, 0, fmt.Errorf("%w: target block ancestor is unknown", ErrIgnore)
+	}
+	// Checked before the signature, because no vote past the horizon can get its committee.
+	if header, ok := fc.GetHeader(target.Root); ok && target.Epoch > forkchoice.StallHorizonEpoch(header.Slot/slotsPerEpoch) {
+		return nil, 0, fmt.Errorf("%w: target epoch %d is too far from its block at slot %d", ErrIgnore, target.Epoch, header.Slot)
 	}
 	if verifyBeforeBuild != nil {
 		if err := verifyBeforeBuild(); err != nil {
@@ -341,30 +319,16 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
+	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	// [REJECT] The block being voted for passes validation.
-	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
+	if !ok && s.forkchoiceStore.FailedStateTransition(root) {
 		return fmt.Errorf("block %v failed validation", root)
 	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 
-	// The head state is needed only for the committee, which a vote with a wrong target never reaches.
 	targetMatches := targetEpoch == attEpoch
-	if targetMatches {
-		if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-			// If our head state is too far from the attestation epoch, committee
-			// computations will use a stale RANDAO mix and produce wrong results.
-			currentSlot := s.ethClock.GetCurrentSlot()
-			if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
-				return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
-					state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
 	if clVersion >= clparams.ElectraVersion {
 		if clVersion >= clparams.GloasVersion {
 			// [New in Gloas] [REJECT] attestation.data.index < 2
@@ -381,11 +345,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 
 	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
 	// (a client MAY queue attestations for processing once block is retrieved).
-	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
-	// [REJECT] The block being voted for passes validation.
-	if !ok && s.forkchoiceStore.FailedStateTransition(root) {
-		return fmt.Errorf("block %v failed validation", root)
-	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
 	// A reject penalizes the peer, so gossip for an unseen block is left to the block-seen IGNORE.
 	// The pool API rejects at once: it would wait for the block, and no block can fix a wrong target.

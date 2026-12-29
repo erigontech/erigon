@@ -59,54 +59,6 @@ type stallValidationFixture struct {
 	committee   []uint32
 }
 
-func TestMaxValidationEpochStallGates(t *testing.T) {
-	_, head, _ := tests.GetElectraRandom()
-	headEpoch := state.Epoch(head)
-	slotsPerEpoch := head.BeaconConfig().SlotsPerEpoch
-	horizon := forkchoice.StallHorizonEpoch(headEpoch)
-	cases := []struct {
-		name        string
-		highestSeen uint64
-		currentSlot uint64
-		stall       bool
-		wantCurrent uint64
-	}{
-		{
-			name:        "no stall signal",
-			highestSeen: head.Slot(),
-			currentSlot: (headEpoch + 3) * slotsPerEpoch,
-			wantCurrent: headEpoch + 2,
-		},
-		{
-			// A block that lost fork choice keeps HighestSeen above the head slot for the whole stall.
-			name:        "newer block seen",
-			highestSeen: head.Slot() + 1,
-			currentSlot: (headEpoch + 3) * slotsPerEpoch,
-			stall:       true,
-			wantCurrent: horizon,
-		},
-		{
-			name:        "stall signal below horizon",
-			highestSeen: head.Slot(),
-			currentSlot: (headEpoch + 3) * slotsPerEpoch,
-			stall:       true,
-			wantCurrent: horizon,
-		},
-		{
-			name:        "past horizon",
-			highestSeen: head.Slot(),
-			currentSlot: (horizon + 1) * slotsPerEpoch,
-			stall:       true,
-			wantCurrent: horizon,
-		},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.wantCurrent, maxValidationEpoch(head, test.highestSeen, test.currentSlot, test.stall))
-		})
-	}
-}
-
 func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *stallValidationFixture {
 	t.Helper()
 	_, anchor, _ := tests.GetElectraRandom()
@@ -286,7 +238,6 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 			require.NoError(t, err)
 			slot := target.Epoch*width + width - 1
 			store.MarkStallObserved(slot, store.HighestSeen())
-			require.Equal(t, target.Epoch, maxValidationEpoch(head, store.HighestSeen(), slot, store.StallObserved(slot)))
 			_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
 			require.NoError(t, err)
 		})
@@ -592,47 +543,46 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	require.Zero(t, verifyCalls, "past-horizon stall attestation must not verify its signature")
 }
 
-// A submission that skips the gossip gate must not widen the validation range for a published state that the fork
-// choice has not selected.
-func TestStallValidationRequiresTheSelectedHead(t *testing.T) {
+// The committees come from the state of the attested block, so neither the stall signal nor the selected head decides
+// how far a vote may be past the head state.
+func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
 		return true, nil
 	})
 	for _, test := range []struct {
-		name         string
-		selectedHead bool
-		wantIgnore   bool
+		name  string
+		setup func(f *stallValidationFixture)
 	}{
-		{name: "selected head", selectedHead: true},
-		{name: "published state off the selected head", wantIgnore: true},
+		{name: "no stall signal", setup: func(f *stallValidationFixture) { f.store.ClearStallObserved() }},
+		{name: "published state off the selected head", setup: func(f *stallValidationFixture) {
+			f.synced.OnSelectedHead(common.Hash{0xde, 0xad}, f.anchor.Slot())
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newStallValidationFixture(t, clparams.ElectraVersion)
-			width := f.config.SlotsPerEpoch
+			test.setup(f)
 			target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
-			slot := target.Epoch * width
-			f.store.MarkStallObserved(slot, f.store.HighestSeen())
-			if !test.selectedHead {
-				f.synced.OnSelectedHead(common.Hash{0xde, 0xad}, f.anchor.Slot())
-			}
+			slot := target.Epoch * f.config.SlotsPerEpoch
 			s := newStallAttestationSetup(t, f, slot, target)
-			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
-			service := NewAggregateAndProofService(
-				t.Context(), f.synced, f.store, f.clock, &f.config, aggregateTestNetworkConfig,
-				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
-				false,
-			)
-			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
-			require.NoError(t, err)
-			decoded.ImmediateProcess = true
-			err = service.ProcessMessage(t.Context(), nil, decoded)
-			if test.wantIgnore {
-				require.ErrorIs(t, err, ErrIgnore)
-				require.ErrorContains(t, err, "epoch outside validation range")
-				return
-			}
-			require.NoError(t, err)
+			verifier := NewBatchSignatureVerifier(t.Context(), nil)
+
+			t.Run("attestation", func(t *testing.T) {
+				attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
+				attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
+					s.netCfg, beaconevents.NewEventEmitter(), verifier, false)
+				s.att.Signature = common.Bytes96{1}
+				require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true}))
+			})
+			t.Run("aggregate", func(t *testing.T) {
+				service := NewAggregateAndProofService(t.Context(), f.synced, f.store, f.clock, &f.config,
+					aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true, verifier, false)
+				decoded, err := service.DecodeGossipMessage("peer", encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion), clparams.ElectraVersion)
+				require.NoError(t, err)
+				decoded.ImmediateProcess = true
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, decoded))
+			})
 		})
 	}
 }
