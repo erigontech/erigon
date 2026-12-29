@@ -153,6 +153,12 @@ func TestRealistic_ThreeNode_MergeDivergence(t *testing.T) {
 	require.Equal(t, 0, leecher.Bus.CountOfType(reflect.TypeFor[flow.DownloadFailed]()),
 		"no downloads should fail")
 
+	// The download count is published before the orchestrator records the file,
+	// so the inventory is what the wait has to reach.
+	waitForRealistic(t, func() bool {
+		return len(leecher.Inventory.LocalFiles(snapshot.DomainAccounts)) == 2
+	}, 3*time.Second, "the merged peer's accounts files to be recorded")
+
 	accountsCov := leecher.Inventory.CoverageAtTrust(snapshot.DomainAccounts, snapshot.TrustVerified)
 	require.Equal(t, snapshot.StepRanges{{From: 0, To: 500}}, accountsCov,
 		"accounts coverage should match the merged peer's single range")
