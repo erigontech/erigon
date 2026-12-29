@@ -27,12 +27,17 @@
 	lookupAccount: function(addr, db) {
 		var acc = toHex(addr);
 		if (this.prestate[acc] === undefined) {
+			var code = db.getCode(addr);
 			this.prestate[acc] = {
 				balance: '0x' + db.getBalance(addr).toString(16),
 				nonce: db.getNonce(addr),
-				code: toHex(db.getCode(addr)),
+				code: toHex(code),
 				storage: {}
 			};
+			// A call to an EIP-7702 delegation runs the delegate's code.
+			if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] <= 0x01) {
+				this.lookupAccount(code.slice(3), db);
+			}
 		}
 	},
 
@@ -57,9 +62,9 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		if (ctx.type == 'CREATE') {
-			// We can blindly delete the contract prestate, as any existing state would
-			// have caused the transaction to be rejected as invalid in the first place.
+		// A creation is valid at an address that holds only a balance, so keep that one.
+		var created = this.prestate[toHex(ctx.to)];
+		if (ctx.type == 'CREATE' && created !== undefined && created.balance == '0x0') {
 			delete this.prestate[toHex(ctx.to)];
 		}
 		// Return the assembled allocations (prestate)

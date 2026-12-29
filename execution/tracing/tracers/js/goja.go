@@ -170,8 +170,8 @@ type jsTracer struct {
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
 // SSTORE, after the access is paid and before a write changes the slot.
 // txStart(addrs, db) runs before a transaction changes any state. addrs holds byte-buffer
-// addresses of the accounts the transaction names: the sender, the recipient or the frame
-// targets, and the signers of its EIP-7702 authorizations.
+// addresses of the accounts the transaction names: the sender, the recipient, the address a
+// creation deploys to or the frame targets, and the signers of its EIP-7702 authorizations.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -329,6 +329,13 @@ func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from 
 		}
 	} else if to := tx.GetTo(); to != nil {
 		named = append(named, *to)
+	} else {
+		nonce, err := env.TransactionState.GetNonce(from)
+		if err != nil {
+			t.onError("txStart", err)
+			return
+		}
+		named = append(named, types.CreateAddress(from.Value(), nonce))
 	}
 	auths := tx.GetAuthorizations()
 	for i := 0; i < len(auths) && !t.stopped.Load(); i++ {

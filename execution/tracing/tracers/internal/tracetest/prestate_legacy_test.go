@@ -77,6 +77,12 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	}
 
+	delegateRecipient := func(t *testing.T, ts *state.TransactionState) {
+		require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+	}
+	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 5))
+
 	for _, tt := range []struct {
 		name  string
 		code  []byte // the code of contract
@@ -123,6 +129,29 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			setup: approveCode,
 			tx:    frameTx(recipient),
 			read:  []accounts.Address{sender, recipient},
+		},
+		{
+			name:  "a call to a delegated account",
+			setup: delegateRecipient,
+			tx:    func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
+			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+		},
+		{
+			name:  "a contract calls a delegated account",
+			code:  program.New().Call(nil, recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: delegateRecipient,
+			tx:    func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read:  []accounts.Address{sender, contract, recipient, accounts.InternAddress(delegate)},
+		},
+		{
+			name: "a creation at an address that holds a balance",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetBalance(created, *uint256.NewInt(9), tracing.BalanceChangeUnspecified))
+			},
+			tx: func(t *testing.T) types.Transaction {
+				return types.NewContractCreation(5, uint256.NewInt(0), 1_000_000, uint256.NewInt(10), []byte{byte(vm.SELFBALANCE), byte(vm.POP), byte(vm.STOP)})
+			},
+			read: []accounts.Address{sender, created},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

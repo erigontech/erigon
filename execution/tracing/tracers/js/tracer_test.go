@@ -851,7 +851,7 @@ func TestTxStartReceivesTheAccountsTheTxNames(t *testing.T) {
 		require.Equal(t, sender, from.Value(), "a buffer must not alias the sender")
 	})
 	t.Run("create", func(t *testing.T) {
-		require.Equal(t, []string{hex(sender)}, run(t, types.NewContractCreation(0, nil, 100_000, nil, nil), from))
+		require.Equal(t, []string{hex(sender), hex(types.CreateAddress(sender, 0))}, run(t, types.NewContractCreation(0, nil, 100_000, nil, nil), from))
 	})
 	t.Run("authorizations skip an invalid signature", func(t *testing.T) {
 		tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}}, Authorizations: []types.Authorization{badAuth, auth}}
