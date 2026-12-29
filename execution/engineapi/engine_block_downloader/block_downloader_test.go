@@ -381,3 +381,35 @@ func TestDownloadUsesConfiguredBlocksBatchSize(t *testing.T) {
 	require.Positive(t, maxBodies)
 	require.LessOrEqual(t, maxBodies, 2)
 }
+
+type missingSegmentExecutionModule struct{ sizeCheckingExecutionModule }
+
+func (*missingSegmentExecutionModule) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
+	return execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusMissingSegment}, nil
+}
+
+type messageCaptureHandler struct{ messages []string }
+
+func (h *messageCaptureHandler) Log(r *log.Record) error {
+	h.messages = append(h.messages, r.Msg)
+	return nil
+}
+func (h *messageCaptureHandler) Enabled(context.Context, log.Lvl) bool { return true }
+
+func TestDownloadedChainTipNotValidatedIsNotReportedValid(t *testing.T) {
+	config := &chain.Config{}
+	blocks := downloadTestChain(nil, nil)
+	parent, tip := blocks[1], blocks[2]
+	e := newSizeCheckingDownloader(t, config, blocks, nil)
+	exec := &missingSegmentExecutionModule{sizeCheckingExecutionModule{config: config, genesis: blocks[0].HeaderNoCopy()}}
+	e.chainRW = chainreader.NewChainReaderEth1(config, exec, 0)
+	handler := &messageCaptureHandler{}
+	e.logger = log.New()
+	e.logger.SetHandler(handler)
+	err := e.processReq(t.Context(), BackwardDownloadRequest{
+		MissingHash: parent.Hash(), Trigger: NewPayloadTrigger, ValidateChainTip: tip,
+	})
+	require.NoError(t, err)
+	require.Contains(t, handler.messages, "[EngineBlockDownloader] block verification skipped")
+	require.NotContains(t, handler.messages, "[EngineBlockDownloader] blocks verification successful")
+}
