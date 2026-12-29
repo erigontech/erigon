@@ -5835,6 +5835,8 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299, because Erigon rebuilds the validator sets from them.
+
 `eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block. `commitment trie for block ... is at block ...` means the commitment history does not reach the parent block. These errors, except the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth_fillTransaction
@@ -6931,7 +6933,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 
 ### debug_executionWitness
 
-Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon).
+Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon). On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 
