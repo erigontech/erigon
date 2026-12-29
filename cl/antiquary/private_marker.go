@@ -47,13 +47,6 @@ func privateResyncSteps(dirs datadir.Dirs) string {
 		filepath.Join(dirs.DataDir, "caplin"), dirs.Snap, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 }
 
-func removePrivateMarker(dirs datadir.Dirs) error {
-	if err := dir.RemoveFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)); err != nil {
-		return err
-	}
-	return dir.FsyncDir(dirs.Snap)
-}
-
 func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
 	entries, err := os.ReadDir(dirs.Snap)
 	if err != nil {
@@ -85,5 +78,8 @@ func removeUnusedPrivateMarker(dirs datadir.Dirs, unpublished []string) (kept bo
 	if past && !slices.Equal(segments, unpublished) {
 		return true, nil
 	}
-	return false, removePrivateMarker(dirs)
+	if err := dir.RemoveFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)); err != nil {
+		return false, err
+	}
+	return false, dir.FsyncDir(dirs.Snap)
 }

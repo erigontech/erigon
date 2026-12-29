@@ -307,6 +307,33 @@ func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	require.Empty(t, d.seededNames())
 }
 
+func TestPrivateMergeKeepsInputsWhenFolderSyncFails(t *testing.T) {
+	const tier = snaptype.Erigon2MergeLimit
+	a, _ := antiquaryWithBlockSegments(t, 0, tier)
+	a.blocks = false
+	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
+	missing := filepath.Join(a.dirs.Snap, "missing")
+	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "[snapshots:merge] Stat" {
+			a.dirs.Snap = missing
+		}
+		return false
+	}, log.DiscardHandler()))
+
+	err := a.mergeBlocks()
+	require.Equal(t, missing, a.dirs.Snap)
+	require.Equal(t, dir.FsyncDir(missing), err)
+	merged := snaptype.BeaconBlocks.FileInfo(a.sn.Dir(), 0, tier).Path
+	if err == nil {
+		require.FileExists(t, merged)
+		return
+	}
+	require.NoFileExists(t, merged)
+	for _, name := range blockSegmentFiles(0, tier) {
+		require.FileExists(t, filepath.Join(a.sn.Dir(), name))
+	}
+}
+
 func TestMergeBlocksNeedsSnapgen(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a, d := antiquaryWithBlockSegments(t, 0, tier)
@@ -1076,7 +1103,7 @@ func TestAntiquateSkipsRangeWithInvalidGenesis(t *testing.T) {
 
 func TestDumpRejectsZeroParentAtNonGenesisSlotZeroRange(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(17, 10_500, 487), common.Hash{}, 70_000)
-	err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(t.Context(), a.mainDB, 0, snaptype.CaplinMergeLimit, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger, nil)
+	err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(t.Context(), a.mainDB, 0, snaptype.CaplinMergeLimit, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger, a.dropBlockDownloads)
 	require.ErrorContains(t, err, "first canonical block at slot 17 is not genesis")
 	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, snaptype.CaplinMergeLimit).Path)
 }

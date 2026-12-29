@@ -347,10 +347,8 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		return fmt.Errorf("compress: %w", err)
 	}
 	if private {
-		if dropDownloads != nil {
-			if err := dropDownloads(fromSlot, toSlot); err != nil {
-				return errors.Join(err, dir.RemoveFile(output))
-			}
+		if err := dropDownloads(fromSlot, toSlot); err != nil {
+			return errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BeaconBlocks); err != nil {
 			return errors.Join(err, dir.RemoveFile(output))
