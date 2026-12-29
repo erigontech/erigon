@@ -77,9 +77,7 @@ func TestLogCopyNormalizesNilTopics(t *testing.T) {
 	src := &Log{Address: common.HexToAddress("0x1"), Data: []byte{1}}
 	require.Nil(t, src.Topics)
 
-	pooled, buf := Logs{src}.CopyPooled()
-	defer RecycleLogs(buf)
-	for name, cp := range map[string]*Log{"Log.Copy": src.Copy(), "Logs.Copy": Logs{src}.Copy()[0], "Logs.CopyPooled": pooled[0]} {
+	for name, cp := range map[string]*Log{"Log.Copy": src.Copy(), "Logs.Copy": Logs{src}.Copy()[0]} {
 		t.Run(name, func(t *testing.T) {
 			require.NotNil(t, cp.Topics)
 			require.Empty(t, cp.Topics)
@@ -121,6 +119,10 @@ func TestLogsCopyPooledReusedBackingIsIsolated(t *testing.T) {
 	require.Equal(t, []common.Hash{h(6), h(7)}, smallCp[1].Topics)
 	require.EqualValues(t, []byte{3}, smallCp[1].Data)
 	require.Equal(t, big, bigCp)
+
+	reused := &LogsBuf{}
+	reused.fill(small)
+	require.Equal(t, big, reused.fill(big), "a nil log must stay nil on backing that held a log in its slot")
 }
 
 var unmarshalLogTests = map[string]struct {

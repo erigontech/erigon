@@ -141,31 +141,7 @@ func (logs Logs) Copy() Logs {
 	if logs == nil {
 		return nil
 	}
-	var totalTopics, totalData int
-	for _, l := range logs {
-		if l == nil {
-			continue
-		}
-		totalTopics += len(l.Topics)
-		totalData += len(l.Data)
-	}
-	topics := make([]common.Hash, totalTopics)
-	data := make([]byte, totalData)
-	backing := make([]Log, len(logs))
-	out := make(Logs, len(logs))
-	for i, l := range logs {
-		if l == nil {
-			continue
-		}
-		dst := &backing[i]
-		nt, nd := len(l.Topics), len(l.Data)
-		// Capped so a later append to one copied log cannot bleed into the next.
-		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
-		topics, data = topics[nt:], data[nd:]
-		l.CopyTo(dst)
-		out[i] = dst
-	}
-	return out
+	return (&LogsBuf{}).fill(logs)
 }
 
 // LogsBuf holds the shared backing a pooled logs copy writes into, so the copy
@@ -186,6 +162,12 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 	if logs == nil {
 		return nil, nil
 	}
+	b := logsBufPool.Get().(*LogsBuf)
+	out := b.fill(logs)
+	return out, b
+}
+
+func (b *LogsBuf) fill(logs Logs) Logs {
 	var totalTopics, totalData int
 	for _, l := range logs {
 		if l == nil {
@@ -194,14 +176,16 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 		totalTopics += len(l.Topics)
 		totalData += len(l.Data)
 	}
-	b := logsBufPool.Get().(*LogsBuf)
 	b.topics = slices.Grow(b.topics[:0], totalTopics)[:totalTopics]
 	if b.topics == nil {
-		b.topics = []common.Hash{} // a log without topics serializes them as [], as Copy does
+		b.topics = []common.Hash{} // a log without topics serializes them as []
 	}
 	b.data = slices.Grow(b.data[:0], totalData)[:totalData]
 	b.backing = slices.Grow(b.backing[:0], len(logs))[:len(logs)]
 	b.out = slices.Grow(b.out[:0], len(logs))[:len(logs)]
+	if b.out == nil {
+		b.out = Logs{} // an empty non-nil input stays non-nil
+	}
 	topics, data := b.topics, b.data
 	for i, l := range logs {
 		if l == nil {
@@ -210,12 +194,13 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 		}
 		dst := &b.backing[i]
 		nt, nd := len(l.Topics), len(l.Data)
+		// Capped so a later append to one copied log cannot bleed into the next.
 		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
 		topics, data = topics[nt:], data[nd:]
 		l.CopyTo(dst)
 		b.out[i] = dst
 	}
-	return b.out, b
+	return b.out
 }
 
 // RecycleLogs returns a pooled logs copy's backing to the pool.
