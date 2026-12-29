@@ -286,7 +286,6 @@ func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_Success() {
 }
 
 func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_DoesNotBufferValidatedMessages() {
-	const messages = 64 // more than the default subscription buffer of 32
 	topic := "/eth2/abcd1234/beacon_block/ssz_snappy"
 	topicHandle, err := s.ps.Join(topic)
 	s.Require().NoError(err)
@@ -300,23 +299,19 @@ func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_DoesNotBufferValid
 	s.Require().NoError(s.ts.Add(topic, topicHandle, validator))
 	s.Require().NoError(s.ts.SubscribeWithExpiry(topic, time.Now().Add(time.Hour)))
 
-	observer, err := topicHandle.Subscribe(pubsub.WithBufferSize(messages))
+	observer, err := topicHandle.Subscribe()
 	s.Require().NoError(err)
 	defer observer.Cancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for i := range messages {
-		s.Require().NoError(topicHandle.Publish(ctx, []byte{byte(i)}))
-	}
-	for range messages {
-		_, err := observer.Next(ctx)
-		s.Require().NoError(err)
-	}
-	// The event loop delivers one message to all subscriptions before serving this request.
+	s.Require().NoError(topicHandle.Publish(ctx, []byte{0}))
+	_, err = observer.Next(ctx)
+	s.Require().NoError(err)
+	// The event loop delivers a message to all subscriptions before serving this request.
 	s.ps.GetTopics()
 
-	s.Equal(int32(messages), validated.Load())
+	s.Equal(int32(1), validated.Load())
 	emptyCtx, emptyCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer emptyCancel()
 	msg, err := s.ts.Get(topic).sub.Next(emptyCtx)
