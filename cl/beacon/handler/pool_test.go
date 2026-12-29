@@ -34,12 +34,14 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -51,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -73,6 +76,21 @@ func (s *attesterSlashingStore) OnAttesterSlashingFromAPI(slashing *cltypes.Atte
 	return s.onAttesterSlashing(slashing, false)
 }
 
+func postAttesterSlashing(t *testing.T, handler *ApiHandler, route string, slashing *cltypes.AttesterSlashing) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(slashing)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/"+route+"/beacon/pool/attester_slashings", bytes.NewReader(body))
+	if route == "v2" {
+		request.Header.Set("Eth-Consensus-Version", clparams.Phase0Version.String())
+		handler.PostEthV2BeaconPoolAttesterSlashings(recorder, request)
+	} else {
+		handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
+	}
+	return recorder
+}
+
 func TestPoolAttesterSlashingPublication(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -80,70 +98,127 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		status       int
 		publishCalls int
 		pooled       bool
-		tampered     bool
 		disabledFrom uint64
 	}{
 		{name: "validated", status: http.StatusOK, publishCalls: 1},
-		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK},
-		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK},
+		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1},
+		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1},
+		{name: "missing state", err: fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced), status: http.StatusServiceUnavailable},
 		{name: "invalid", err: errors.New("invalid attester slashing"), status: http.StatusBadRequest},
 		{name: "pooled ignore", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "pooled wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1, pooled: true},
-		{name: "tampered pooled request", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true, tampered: true},
+		{name: "invalid pooled request", err: errors.New("invalid aggregate signature"), status: http.StatusBadRequest, pooled: true},
+		{name: "disabled during validation", err: forkchoice.ErrAttesterSlashingsDisabled, status: http.StatusBadRequest},
 		{name: "disabled at the store slot", status: http.StatusBadRequest, disabledFrom: 100},
 		{name: "disabled after the store slot", status: http.StatusOK, publishCalls: 1, disabledFrom: 101},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			clock := eth_clock.NewMockEthereumClock(ctrl)
-			clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).Times(1)
-			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
-			opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
-			if tc.pooled {
-				opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
-			}
-			encoded, err := slashing.EncodeSSZ(nil)
-			require.NoError(t, err)
-			if tc.tampered {
-				slashing = cltypes.NewAttesterSlashing(clparams.Phase0Version)
-				slashing.Attestation_1.Data.Slot = 123
-				tamperedSSZ, err := slashing.EncodeSSZ(nil)
+		for _, route := range []string{"v1", "v2"} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				clock := eth_clock.NewMockEthereumClock(ctrl)
+				if route == "v1" {
+					clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).Times(1)
+				}
+				slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+				opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
+				if tc.pooled {
+					pooled := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+					pooled.Attestation_1.Data.Slot = 123
+					opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(pooled), pooled)
+				}
+				encoded, err := slashing.EncodeSSZ(nil)
 				require.NoError(t, err)
-				require.NotEqual(t, encoded, tamperedSSZ)
-			}
-			body, err := json.Marshal(slashing)
+				publisher := gossip_mock.NewMockGossip(ctrl)
+				publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil).Times(tc.publishCalls)
+				calls := 0
+				store := &attesterSlashingStore{rejectsFromSlot: tc.disabledFrom, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
+					calls++
+					require.Equal(t, slashing, req)
+					require.False(t, test)
+					return tc.err
+				}}
+				handler := &ApiHandler{
+					logger:          log.Root(),
+					beaconChainCfg:  &clparams.MainnetBeaconConfig,
+					ethClock:        clock,
+					forkchoiceStore: store,
+					operationsPool:  opPool,
+					sentinel:        &nonNilSentinelClient{},
+					gossipManager:   publisher,
+				}
+				recorder := postAttesterSlashing(t, handler, route, slashing)
+				require.Equal(t, tc.status, recorder.Code)
+				if !tc.pooled {
+					require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+				}
+				if tc.status == http.StatusBadRequest && tc.err == nil {
+					require.Zero(t, calls)
+					require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
+					return
+				}
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+func TestPoolAttesterSlashingPublishesSeenDoubleVote(t *testing.T) {
+	for _, route := range []string{"v1", "v2"} {
+		t.Run(route, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cfg := clparams.MainnetBeaconConfig
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+			clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
+			key, err := bls.GenerateKey()
 			require.NoError(t, err)
+			anchor := state.New(&cfg)
+			validator := solid.NewValidatorFromParameters([48]byte(bls.CompressPublicKey(key.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			require.NoError(t, anchor.AddValidator(validator, cfg.MaxEffectiveBalance))
+			synced := synced_data.NewSyncedDataManager(&cfg, true)
+			opPool := pool.NewOperationsPool(&cfg)
+			store, err := forkchoice.NewForkChoiceStore(clock, anchor, nil, opPool, nil, beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+			require.NoError(t, err)
+			require.NoError(t, synced.OnHeadState(anchor))
 			publisher := gossip_mock.NewMockGossip(ctrl)
-			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil).Times(tc.publishCalls)
-			calls := 0
-			store := &attesterSlashingStore{rejectsFromSlot: tc.disabledFrom, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
-				calls++
-				require.Equal(t, slashing, req)
-				require.False(t, test)
-				return tc.err
-			}}
 			handler := &ApiHandler{
 				logger:          log.Root(),
-				beaconChainCfg:  &clparams.MainnetBeaconConfig,
+				beaconChainCfg:  &cfg,
 				ethClock:        clock,
 				forkchoiceStore: store,
 				operationsPool:  opPool,
 				sentinel:        &nonNilSentinelClient{},
 				gossipManager:   publisher,
 			}
-			recorder := httptest.NewRecorder()
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
-			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
-			require.Equal(t, tc.status, recorder.Code)
-			if !tc.pooled {
-				require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+			for i, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+				att.AttestingIndices.Append(0)
+				att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+				domain, err := anchor.GetDomain(cfg.DomainBeaconAttester, att.Data.Target.Epoch)
+				require.NoError(t, err)
+				root, err := fork.ComputeSigningRoot(att.Data, domain)
+				require.NoError(t, err)
+				copy(att.Signature[:], key.Sign(root[:]).Bytes())
 			}
-			if tc.status == http.StatusBadRequest && tc.err == nil {
-				require.Zero(t, calls)
-				require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
-				return
-			}
-			require.Equal(t, 1, calls)
+			require.NoError(t, store.OnAttesterSlashingFromAPI(slashing))
+			bad := *slashing.Attestation_1
+			invalid := &cltypes.AttesterSlashing{Attestation_1: &bad, Attestation_2: slashing.Attestation_2}
+			bad.Data = nil
+			require.Equal(t, http.StatusBadRequest, postAttesterSlashing(t, handler, route, invalid).Code)
+			data := *slashing.Attestation_1.Data
+			data.Slot++
+			bad.Data = &data
+			require.Equal(t, http.StatusBadRequest, postAttesterSlashing(t, handler, route, invalid).Code)
+			swapped := &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_2, Attestation_2: slashing.Attestation_1}
+			require.False(t, opPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(swapped)))
+			encoded, err := swapped.EncodeSSZ(nil)
+			require.NoError(t, err)
+			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil)
+			require.Equal(t, http.StatusOK, postAttesterSlashing(t, handler, route, swapped).Code)
+			require.False(t, opPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(swapped)))
+			require.NoError(t, anchor.SetValidatorSlashed(0, true))
+			require.NoError(t, synced.OnHeadState(anchor))
+			require.Equal(t, http.StatusBadRequest, postAttesterSlashing(t, handler, route, swapped).Code)
 		})
 	}
 }
