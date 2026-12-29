@@ -146,16 +146,21 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		parentValidated bool
-	}{{"validated parent", true}, {"parent awaiting validation", false}} {
+		blocks          int
+	}{
+		{"validated parent", true, 4},
+		{"parent awaiting validation", false, 4},
+		{"failed header evicted before parent validation", false, execmodule.BadHeaderCacheSize + 2},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			engine := &execmoduletester.RejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
 			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}))
 			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
-			chain, err := m.GenerateChain(4, nil)
+			chain, err := m.GenerateChain(tc.blocks, nil)
 			require.NoError(t, err)
-			parent, rejected, child, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+			parent, rejected, child, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.TopBlock
 			_, err = m.InsertBlocks(ctx, chain.Blocks[:1])
 			require.NoError(t, err)
 			var wantAncestor *common.Hash
@@ -180,10 +185,17 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 				return err
 			}))
 
+			if tc.blocks-1 > execmodule.BadHeaderCacheSize {
+				_, cached := srv.blockDownloader.BadHeader(rejected.Hash())
+				require.False(t, cached)
+				status = forkchoiceV2AndWait(t, srv, head.Hash())
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Nil(t, status.LatestValidHash)
+			}
 			if !tc.parentValidated {
 				require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
 			}
-			for _, block := range chain.Blocks[1:] {
+			for _, block := range chain.Blocks[max(1, tc.blocks-execmodule.BadHeaderCacheSize):] {
 				status := forkchoiceV2AndWait(t, srv, block.Hash())
 				require.Equal(t, engine_types.InvalidStatus, status.Status)
 				require.Equal(t, new(parent.Hash()), status.LatestValidHash)

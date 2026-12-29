@@ -57,8 +57,9 @@ type BadHeaderEntry struct {
 }
 
 type ValidAncestor struct {
-	hash    common.Hash
-	encoded bool
+	hash         common.Hash
+	encoded      bool
+	failedParent common.Hash
 
 	BadAncestorHash common.Hash
 }
@@ -142,6 +143,7 @@ func (e *EngineBlockDownloader) reportBadHeaderLocked(badHeader, parent common.H
 	entry, _ := e.badHeaders.Peek(badHeader)
 	entry.ValidationErr = validationErr
 	entry.parentHash = cmp.Or(parent, entry.parentHash)
+	entry.ancestor.failedParent = cmp.Or(ancestor.failedParent, entry.ancestor.failedParent)
 	entry.ancestor.BadAncestorHash = cmp.Or(ancestor.BadAncestorHash, entry.ancestor.BadAncestorHash)
 	if ancestor.encoded || (!entry.ancestor.encoded && ancestor.hash != (common.Hash{})) {
 		entry.ancestor.hash = ancestor.hash
@@ -172,14 +174,15 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 		if entry.ancestor.hash != (common.Hash{}) {
 			confirmed = entry.ancestor.hash
 		}
-		for _, hash := range [...]common.Hash{entry.parentHash, entry.ancestor.BadAncestorHash} {
+		parentHash := cmp.Or(entry.ancestor.failedParent, entry.parentHash)
+		for _, hash := range [...]common.Hash{parentHash, entry.ancestor.BadAncestorHash} {
 			if hash == (common.Hash{}) || seen[hash] {
 				continue
 			}
 			seen[hash] = true
 			if next, bad := e.BadHeader(hash); bad {
 				pending = append(pending, next)
-			} else if entry.ancestor.BadAncestorHash == (common.Hash{}) {
+			} else if hash == entry.ancestor.failedParent || entry.ancestor.BadAncestorHash == (common.Hash{}) {
 				parentsToCheck = append(parentsToCheck, hash)
 			}
 		}
@@ -250,6 +253,7 @@ func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, r
 func (e *EngineBlockDownloader) recordRejectedBranch(hashes []common.Hash, parent common.Hash, ancestor ValidAncestor, reason string, descendants ...common.Hash) ValidAncestor {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	ancestor.failedParent = parent
 	tip := parent
 	for _, hash := range slices.Backward(hashes) {
 		ancestor = e.reportBadHeaderLocked(hash, tip, ancestor, reason)
