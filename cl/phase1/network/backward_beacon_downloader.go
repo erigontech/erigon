@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -588,7 +589,7 @@ func (b *BackwardBeaconDownloader) banPeerOnError(peerId string, err error, star
 	if !errors.Is(err, context.Canceled) {
 		log.Debug("[Caplin] backward beacon block request failed", "err", err, "peer", peerId, "start", start, "count", count)
 	}
-	if peerId != "" && b.rpc != nil {
+	if peerId != "" && b.rpc != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.rpc.BanPeer(peerId)
 	}
 }
@@ -606,7 +607,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 		return
 	}
 	blocks, peerId, err := b.requestBlocksByRange(ctx, start, count)
-	if err != nil {
+	if err != nil && !httpreqresp.IsResourceUnavailable(err) {
 		b.banPeerOnError(peerId, err, start, count)
 		requestSent.Store(false)
 		return
@@ -614,7 +615,7 @@ func (b *BackwardBeaconDownloader) sendBlockRequest(
 	deliver := received
 	if len(blocks) == 0 {
 		// An empty response is protocol-legal: the peer may have pruned the range.
-		log.Debug("[Caplin] empty backward beacon block response", "peer", peerId, "start", start, "count", count)
+		log.Debug("[Caplin] empty backward beacon block response", "err", err, "peer", peerId, "start", start, "count", count)
 		blocks = b.blockByRoot(ctx, root, start, count)
 		deliver = receivedByRoot
 	}
