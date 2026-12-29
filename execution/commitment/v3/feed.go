@@ -55,14 +55,14 @@ const hashBatch = 64
 // keccak.SumMany256 call.
 func hashFeedBatch(items []feedEntry) {
 	var (
-		hashes         [2 * hashBatch]common.Hash
-		misses         [2 * hashBatch][]byte
-		missAt         [2 * hashBatch]int
-		missHashes     [2 * hashBatch][32]byte
-		addrAt, slotAt [hashBatch]int
-		n, m           int
+		hashes     [2 * hashBatch]common.Hash
+		misses     [2 * hashBatch][]byte
+		missAt     [2 * hashBatch]int
+		missHashes [2 * hashBatch][32]byte
+		offsets    [hashBatch + 1]int
+		n, m       int
 	)
-	hash := func(d []byte) int {
+	hash := func(d []byte) {
 		if h, ok := crypto.Keccak256Cached(d); ok {
 			hashes[n] = h
 		} else {
@@ -70,14 +70,14 @@ func hashFeedBatch(items []feedEntry) {
 			m++
 		}
 		n++
-		return n - 1
 	}
 	for i := range items {
 		key := common.ToBytesZeroCopy(items[i].plainKey)
-		addrAt[i] = hash(key[:min(len(key), length.Addr)])
+		hash(key[:min(len(key), length.Addr)])
 		if len(key) > length.Addr {
-			slotAt[i] = hash(key[length.Addr:])
+			hash(key[length.Addr:])
 		}
+		offsets[i+1] = 64 * n
 	}
 	keccak.SumMany256(misses[:m], missHashes[:m])
 	for j := range m {
@@ -85,15 +85,11 @@ func hashFeedBatch(items []feedEntry) {
 		crypto.Keccak256CachePut(misses[j], missHashes[j])
 	}
 	paths := make([]byte, 64*n)
+	for j := range n {
+		nibbles.Expand(hashes[j][:], paths[64*j:])
+	}
 	for i := range items {
-		size := 64
-		if len(items[i].plainKey) > length.Addr {
-			size = 128
-			nibbles.Expand(hashes[slotAt[i]][:], paths[64:128])
-		}
-		nibbles.Expand(hashes[addrAt[i]][:], paths[:64])
-		items[i].hashedKey = paths[:size:size]
-		paths = paths[size:]
+		items[i].hashedKey = paths[offsets[i]:offsets[i+1]:offsets[i+1]]
 	}
 }
 

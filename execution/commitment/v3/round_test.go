@@ -646,6 +646,7 @@ func TestScheduling(t *testing.T) {
 		groupNext = append(groupNext, parityAccount(key, i+4000))
 	}
 	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}), 6000))
+	buckets := [][]commitmenttest.Op{benchEntries("storage", 4096)}
 
 	for _, tc := range []struct {
 		name   string
@@ -654,6 +655,8 @@ func TestScheduling(t *testing.T) {
 		a, b   v3Config
 	}{
 		{"deferred_matches_inline", nil, [][]commitmenttest.Op{storage}, v3Config{}, v3Config{deferred: true}},
+		{"feed_serial", nil, buckets, v3Config{workers: 1}, v3Config{workers: 1, feed: true}},
+		{"feed_parallel", nil, buckets, v3Config{workers: 1}, v3Config{workers: 4, feed: true}},
 		{"account_fold_parallel_matches_serial", nil, [][]commitmenttest.Op{benchEntries("storage", 512)}, v3Config{workers: 1}, v3Config{workers: 8}},
 		{"storage_fan_out_matches_serial", nil, [][]commitmenttest.Op{whaleSeed, whaleNext}, v3Config{workers: 1}, v3Config{workers: 8}},
 		{"pipelined_account_groups_match_serial", groupSeed, [][]commitmenttest.Op{groupNext}, v3Config{workers: 1}, v3Config{workers: 4}},
@@ -1287,12 +1290,5 @@ func TestBatchPathNodeKeysSkipsSharedPrefixes(t *testing.T) {
 		shared := min(depth+1, 64)
 		want := slices.Concat(single, next[shared:])
 		require.Equal(t, want, BatchPathNodeKeys([][]byte{slot, other}, depth))
-	}
-}
-
-func TestStructuredFeedBuckets(t *testing.T) {
-	ops := benchEntries("storage", 4096)
-	for _, workers := range []int{1, 4} {
-		requireSameRuns(t, nil, v3Config{workers: 1}, v3Config{workers: workers, feed: true}, ops)
 	}
 }
