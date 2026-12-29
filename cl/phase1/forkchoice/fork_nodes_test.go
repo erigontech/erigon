@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"fmt"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -151,6 +152,71 @@ func TestForkNodesPreGloasValidity(t *testing.T) {
 	}, f.ForkNodes())
 }
 
+func TestForkNodesPreGloasOptimisticChildOfInvalidBlock(t *testing.T) {
+	for _, pruned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent pruned %t", pruned), func(t *testing.T) {
+			f, graph := newPreGloasForkNodesTestStore(t)
+			graph.payloadsUndecided = true
+			invalidRoot, childRoot := common.Hash{1}, common.Hash{2}
+			addPreGloasForkNodesTestBlock(f, graph, 11, invalidRoot, common.Hash{}, common.Hash{0xe1})
+			addPreGloasForkNodesTestBlock(f, graph, 12, childRoot, invalidRoot, common.Hash{0xe2})
+			graph.blocks[childRoot].Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe1}
+			f.weights[childRoot] = 32
+			require.True(t, f.IsRootOptimistic(childRoot))
+			f.invalidatedExecutionPayloads.Store(common.Hash{0xe1}, &optimisticPayload{})
+			if pruned {
+				delete(graph.headers, invalidRoot)
+				delete(graph.blocks, invalidRoot)
+			}
+
+			require.Equal(t, []ForkNode{
+				{Slot: 12, BlockRoot: childRoot, ParentRoot: invalidRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{0xe2}},
+			}, f.ForkNodes())
+		})
+	}
+}
+
+// OnBlock publishes an INVALID verdict without f.mu, first for the root and then for the hash. This publishes each
+// of the two at every block read of ForkNodes.
+func TestForkNodesPreGloasInvalidVerdictDuringRead(t *testing.T) {
+	root, hash := common.Hash{1}, common.Hash{0xe1}
+	validity := func(rootRead, hashRead int) (string, int) {
+		f, graph := newPreGloasForkNodesTestStore(t)
+		graph.payloadsUndecided = true
+		addPreGloasForkNodesTestBlock(f, graph, 11, root, common.Hash{}, hash)
+		f.weights[root] = 32
+		var err error
+		f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](4)
+		require.NoError(t, err)
+		f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](4)
+		require.NoError(t, err)
+		reads := 0
+		graph.onGetBlock = func() {
+			reads++
+			if reads == rootRead {
+				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+			}
+			if reads == hashRead {
+				f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
+			}
+		}
+		nodes := f.ForkNodes()
+		require.Len(t, nodes, 1)
+		return nodes[0].Validity, reads
+	}
+
+	undecided, reads := validity(0, 0)
+	require.Equal(t, "optimistic", undecided)
+	for rootRead := 1; rootRead <= reads; rootRead++ {
+		for hashRead := rootRead; hashRead <= reads+1; hashRead++ {
+			got, _ := validity(rootRead, hashRead)
+			require.Contains(t, []string{"optimistic", "invalid"}, got, "root verdict at read %d, hash verdict at read %d", rootRead, hashRead)
+		}
+	}
+	decided, _ := validity(1, 1)
+	require.Equal(t, "invalid", decided)
+}
+
 func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
 	ancestorRoot, justifiedRoot, childRoot, siblingRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
 	for _, test := range []struct {
@@ -248,15 +314,16 @@ func TestForkNodesPreGloasInvalidAnchorIsNotExported(t *testing.T) {
 
 func TestForkNodesGloasValidity(t *testing.T) {
 	for _, test := range []struct {
-		name            string
-		status          execution_client.PayloadStatus
-		err             error
-		wantDescendants string
+		name   string
+		status execution_client.PayloadStatus
+		err    error
+		want   string // for the block and the chain on its FULL variant
 	}{
-		{name: "validated", status: execution_client.PayloadStatusValidated, wantDescendants: "valid"},
-		{name: "not validated", status: execution_client.PayloadStatusNotValidated, wantDescendants: "optimistic"},
-		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, wantDescendants: "invalid"},
-		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, wantDescendants: "invalid"},
+		{name: "no envelope", status: execution_client.PayloadStatusNone, want: "valid"},
+		{name: "validated", status: execution_client.PayloadStatusValidated, want: "valid"},
+		{name: "not validated", status: execution_client.PayloadStatusNotValidated, want: "optimistic"},
+		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, want: "invalid"},
+		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, want: "invalid"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, graph, root := newForkNodesTestStore(t)
@@ -278,13 +345,16 @@ func TestForkNodesGloasValidity(t *testing.T) {
 				bid := graph.blocks[blockRoot].Block.Body.GetSignedExecutionPayloadBid().Message
 				bid.ParentBlockHash, bid.BlockHash = hashes[0], hashes[1]
 			}
-			f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rootHash}, test.status, test.err)
+			if test.status != execution_client.PayloadStatusNone {
+				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rootHash}, test.status, test.err)
+			}
 
+			// The other blocks have no envelope, so they have the validity of the chain they build on.
 			require.Equal(t, []ForkNode{
-				{Slot: 11, BlockRoot: root, Weight: 32, Validity: "valid", ExecutionBlock: anchorHash},
-				{Slot: 12, BlockRoot: childRoot, ParentRoot: root, Validity: test.wantDescendants, ExecutionBlock: rootHash},
-				{Slot: 13, BlockRoot: grandchildRoot, ParentRoot: childRoot, Validity: test.wantDescendants, ExecutionBlock: rootHash},
-				{Slot: 14, BlockRoot: emptyChildRoot, ParentRoot: root, Validity: "valid", ExecutionBlock: anchorHash},
+				{Slot: 11, BlockRoot: root, Weight: 32, Validity: test.want, ExecutionBlock: rootHash},
+				{Slot: 12, BlockRoot: childRoot, ParentRoot: root, Validity: test.want, ExecutionBlock: common.Hash{3}},
+				{Slot: 13, BlockRoot: grandchildRoot, ParentRoot: childRoot, Validity: test.want, ExecutionBlock: common.Hash{4}},
+				{Slot: 14, BlockRoot: emptyChildRoot, ParentRoot: root, Validity: "valid", ExecutionBlock: common.Hash{5}},
 			}, f.ForkNodes())
 		})
 	}
@@ -311,8 +381,8 @@ func TestForkNodesGloasInvalidJustifiedChain(t *testing.T) {
 	f.RecordGloasPayloadResult(grandparentRoot, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rejectedHash}, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
 
 	require.Equal(t, []ForkNode{
-		{Slot: 11, BlockRoot: justifiedRoot, ParentRoot: parentRoot, Weight: 32, Validity: "invalid", ExecutionBlock: rejectedHash},
-		{Slot: 12, BlockRoot: childRoot, ParentRoot: justifiedRoot, Validity: "invalid", ExecutionBlock: rejectedHash},
+		{Slot: 11, BlockRoot: justifiedRoot, ParentRoot: parentRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{4}},
+		{Slot: 12, BlockRoot: childRoot, ParentRoot: justifiedRoot, Validity: "invalid", ExecutionBlock: common.Hash{5}},
 	}, f.ForkNodes())
 }
 
@@ -331,6 +401,25 @@ func TestForkNodesGloasInvalidAnchor(t *testing.T) {
 		validity[node.BlockRoot] = node.Validity
 	}
 	require.Equal(t, map[common.Hash]string{anchorRoot: "invalid", childRoot: "invalid"}, validity)
+}
+
+// Without a stored block or a bid, the root verdict can be about the anchor's own Gloas payload.
+func TestForkNodesGloasAnchorRootVerdictDoesNotReachChildren(t *testing.T) {
+	f, graph, anchorRoot := newForkNodesTestStore(t)
+	childRoot := common.Hash{0xbb}
+	addForkNodesTestBlock(f, graph, childRoot, anchorRoot, 12)
+	f.updateChildren(11, anchorRoot, childRoot)
+	graph.anchorRoot = anchorRoot
+	delete(graph.blocks, anchorRoot)
+	var err error
+	f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](4)
+	require.NoError(t, err)
+	f.payloadStatusByRoot.Add(anchorRoot, execution_client.PayloadStatusInvalidated)
+
+	nodes := f.ForkNodes()
+	require.Len(t, nodes, 2)
+	require.Equal(t, childRoot, nodes[1].BlockRoot)
+	require.Equal(t, "valid", nodes[1].Validity)
 }
 
 func TestForkNodesUsesStoreCheckpointsForAnchor(t *testing.T) {
@@ -404,7 +493,8 @@ func TestForkNodesGloasExportsPreparedWeight(t *testing.T) {
 	f.setLatestMessage(1, LatestMessage{Slot: 12, Root: root, PayloadPresent: true})
 	f.setLatestMessage(2, LatestMessage{Slot: 11, Root: root})
 	executionHash := common.Hash{0xee}
-	graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = executionHash
+	bid := graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message
+	bid.ParentBlockHash, bid.BlockHash = common.Hash{0xff}, executionHash
 	f.eth2Roots.Add(root, common.Hash{0xff})
 	_, _, err := f.GetHeadNode()
 	require.NoError(t, err)
@@ -556,7 +646,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	graph.onGetBlock = func() { blockReads++ }
 
 	require.Equal(t, withoutBoost, f.ForkNodes())
-	require.LessOrEqual(t, blockReads, 9)
+	require.LessOrEqual(t, blockReads, 12)
 }
 
 func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {

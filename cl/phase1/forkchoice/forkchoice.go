@@ -1144,6 +1144,10 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			}
 			justifiedCheckpoint, finalizedCheckpoint = f.JustifiedCheckpoint(), f.FinalizedCheckpoint()
 		}
+		blockHash, isGloas := f.executionHead(ForkChoiceNode{Root: blockRoot, PayloadStatus: cltypes.PayloadStatusFull})
+		if !isGloas {
+			blockHash, _ = f.eth2Roots.Get(blockRoot)
+		}
 
 		forkNodes = append(forkNodes, ForkNode{
 			Weight:         weight,
@@ -1152,7 +1156,7 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			JustifiedEpoch: justifiedCheckpoint.Epoch,
 			FinalizedEpoch: finalizedCheckpoint.Epoch,
 			Slot:           header.Slot,
-			ExecutionBlock: f.finalizedExecutionHashLocked(blockRoot),
+			ExecutionBlock: blockHash,
 		})
 	}
 	slices.SortFunc(forkNodes, func(a, b ForkNode) int {
@@ -1162,8 +1166,8 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 	return forkNodes
 }
 
-// setValidity sets the validity of PENDING nodes as the Beacon API names it. In Gloas that is the validity
-// of the parent payload: a block whose own payload is rejected still has its EMPTY variant.
+// setValidity sets the validity of each node's own payload, as the Beacon API names it. A Gloas block without
+// an envelope has no payload to check yet, so it has the validity of the chain it builds on.
 func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	// A block that builds on an invalid block is invalid too. Not every ancestor is exported, so this walks
 	// the whole chain of each node and checks each block once.
@@ -1171,6 +1175,11 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	var unchecked []common.Hash
 	for i := range forkNodes {
 		node := &forkNodes[i]
+		full := ForkChoiceNode{Root: node.BlockRoot, PayloadStatus: cltypes.PayloadStatusFull}
+		_, isGloas := f.executionHead(full)
+		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
+		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
+		optimistic := f.IsRootOptimistic(node.BlockRoot) || (isGloas && f.IsNodeOptimistic(full))
 		root := node.BlockRoot
 		for {
 			if _, checked := invalid[root]; checked {
@@ -1191,9 +1200,10 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 		unchecked = unchecked[:0]
 
 		switch {
-		case chainInvalid:
+		case chainInvalid, isGloas && f.fullPayloadInvalid(node.BlockRoot):
+			// The block's own rejected payload is not recorded for its children: they can build on EMPTY.
 			node.Validity = "invalid"
-		case f.IsRootOptimistic(node.BlockRoot):
+		case optimistic:
 			node.Validity = "optimistic"
 		default:
 			node.Validity = "valid"
@@ -1201,7 +1211,8 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	}
 }
 
-// nodeInvalid reports whether a PENDING node is invalid itself. It does not look at the ancestors.
+// nodeInvalid reports whether a block and all its children are invalid. It does not look at the older ancestors,
+// or at the block's own payload in Gloas.
 func (f *ForkChoiceStore) nodeInvalid(root common.Hash) bool {
 	if f.cutOffByInvalidation(root) {
 		return true
@@ -1209,7 +1220,21 @@ func (f *ForkChoiceStore) nodeInvalid(root common.Hash) bool {
 	if bid := f.executionPayloadBid(root); bid != nil {
 		return f.executionHashMarkedInvalid(bid.ParentBlockHash)
 	}
-	return f.payloadExecutionHashInvalidated(root)
+	if f.payloadExecutionHashInvalidated(root) {
+		return true
+	}
+	// Without a stored block this can be a Gloas anchor, where the root verdict is about its own payload.
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block == nil || !hasInlinePayload(block) {
+		return false
+	}
+	// OnBlock publishes the verdict of the root before the one of the hash.
+	if f.rootMarkedInvalid(root) {
+		return true
+	}
+	// The parent block can be pruned, so its header does not lead to its verdict anymore.
+	parentHash := block.Block.Body.ExecutionPayload.ParentHash
+	return parentHash != (common.Hash{}) && f.executionHashMarkedInvalid(parentHash)
 }
 
 func (f *ForkChoiceStore) Synced() bool {
