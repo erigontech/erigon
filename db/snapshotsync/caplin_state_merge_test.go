@@ -31,11 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain"
@@ -284,13 +287,29 @@ func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 	}
 
 	direct := newMergeTestDirs(t)
-	for table := range mergeTestGetters {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	for table, getter := range mergeTestGetters {
 		require.Equal(t, []Range{{from: 0, to: 1_000_000}}, s.visibleRangesForType(table), table)
 		require.EqualValues(t, 1_000_000, s.ContiguousCoverageEnd(table), table)
 		require.Len(t, stateFiles(t, dirs, table), 2, table)
 		requireStateRows(t, s, table, 0, 1_000_000, 1)
 
-		writeStateRanges(t, direct, table, 1_000_000, 0, 1_000_000)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			for slot := range uint64(1_000_000) {
+				_, word, err := getter(slot)
+				if err != nil {
+					return err
+				}
+				if len(word) != 0 {
+					if err := tx.Append(table, base_encoding.Encode64ToBytes4(slot), word); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}))
+		writer := openTestCaplinStateSnapshotsWithTypes(t, direct, dumpTableTypes(db, table), log.New())
+		require.NoError(t, writer.DumpCaplinState(t.Context(), 1_000_000, 1_000_000, 0, direct, 1, log.LvlDebug, log.New()))
 		name := "v1.1-000000-001000-" + table + ".seg"
 		want, err := os.ReadFile(filepath.Join(direct.SnapCaplin, name))
 		require.NoError(t, err)
