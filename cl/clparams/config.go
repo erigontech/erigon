@@ -57,8 +57,6 @@ type CaplinConfig struct {
 	BlobsBackfillEndpointWorkers int
 	SnapshotGenerationEnabled    bool
 	// ColumnKeepSlots is the number of slots to keep PeerDAS data column sidecars.
-	// Zero resolves to the active chain's spec window, MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS *
-	// SLOTS_PER_EPOCH, which differs per chain because SLOTS_PER_EPOCH does.
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
@@ -122,7 +120,7 @@ func (c CaplinConfig) IsDevnet() bool {
 }
 
 func (c CaplinConfig) IsArchivedMode() bool {
-	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+	return c.Retention.Sidecars != (CaplinFloor{}) || c.ImmediateBlobsBackfilling
 }
 
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
@@ -204,13 +202,13 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	if c.Retention.Sidecars.Archive {
 		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
-	return serveFloor
+	return c.Retention.Sidecars.DistanceFloor(currentSlot, serveFloor)
 }
 
 // ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
 func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
 	if c.ColumnKeepSlots == 0 {
-		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+		return c.Retention.Sidecars.DistanceFloor(currentSlot, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0
@@ -1401,13 +1399,14 @@ func (b *BeaconChainConfig) CheckForkSupport() error {
 }
 
 const (
-	maxSecondsPerSlot  = 3600
-	maxEpochsPerTimer  = 100
-	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / maxEpochsPerTimer
+	MaxSecondsPerSlot  = 3600
+	MaxEpochsPerTimer  = 100
+	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / MaxEpochsPerTimer
 )
 
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
+	networkConfig.BootNodes = nil
 	b, err := os.ReadFile(configFile) // just pass the file name
 	if err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
@@ -1417,10 +1416,10 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
-	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS", "SLOTS_PER_EPOCH"} {
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS", "SLOTS_PER_EPOCH", "SLOTS_PER_HISTORICAL_ROOT"} {
 		value, ok := rawCfg[key]
 		if _, isFloat := value.(float64); isFloat || ok && value == nil {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be an integer", key)
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be a non-null YAML integer in the uint64 range", key)
 		}
 	}
 
@@ -1454,7 +1453,10 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.SlotsPerEpoch > maxSecondsPerEpoch {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_EPOCH is %d, want at most %d", beaconCfg.SlotsPerEpoch, maxSecondsPerEpoch)
 	}
-	if maxSeconds := min(maxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
+	if beaconCfg.SlotsPerHistoricalRoot/beaconCfg.SlotsPerEpoch < 2 || beaconCfg.SlotsPerHistoricalRoot%beaconCfg.SlotsPerEpoch != 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_HISTORICAL_ROOT is %d, want 2 or more whole epochs of %d slots", beaconCfg.SlotsPerHistoricalRoot, beaconCfg.SlotsPerEpoch)
+	}
+	if maxSeconds := min(MaxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("a slot has %d seconds, want 1 to %d: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH", beaconCfg.SecondsPerSlot, maxSeconds)
 	}
 	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {

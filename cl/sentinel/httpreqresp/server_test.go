@@ -19,6 +19,8 @@ package httpreqresp
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -498,4 +500,23 @@ func TestMultiChunkResponseRejectedOverByteBudget(t *testing.T) {
 		"a multi-chunk response over the byte budget must be rejected")
 	require.LessOrEqual(t, len(body), budget,
 		"a multi-chunk flood must be bounded by the caller's byte budget")
+}
+
+func TestIsResourceUnavailable(t *testing.T) {
+	require.False(t, IsResourceUnavailable(nil))
+	require.True(t, IsResourceUnavailable(&PeerResponseError{
+		Code: ResponseCodeResourceUnavailable,
+	}))
+	require.True(t, IsResourceUnavailable(fmt.Errorf("wrapped: %w", &PeerResponseError{
+		Code: ResponseCodeResourceUnavailable,
+	})))
+	require.False(t, IsResourceUnavailable(&PeerResponseError{
+		Code:    ResponseCodeServerError,
+		Message: "broken",
+	}))
+	require.False(t, IsResourceUnavailable(&HTTPError{
+		StatusCode: 400,
+		Body:       "Read Code: EOF",
+	}))
+	require.False(t, IsResourceUnavailable(errors.New("peer error code: 2 (server error). Error message: broken")))
 }
