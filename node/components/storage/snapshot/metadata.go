@@ -242,11 +242,14 @@ func ResolveExistingPath(snapDir, name string) string {
 //
 // Bare basename (top-level) is returned for file kinds with no subdir.
 func RelPathForName(name string) string {
-	sub := SubdirForName(name)
-	if sub == "" {
+	// A name that already carries a directory states its own location, even
+	// when that is not the canonical one: prefixing it would name a path that
+	// does not exist.
+	if strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) {
 		return name
 	}
-	if strings.HasPrefix(name, sub+"/") || strings.HasPrefix(name, sub+string(filepath.Separator)) {
+	sub := SubdirForName(name)
+	if sub == "" {
 		return name
 	}
 	return filepath.Join(sub, name)
