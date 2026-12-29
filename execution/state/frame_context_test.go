@@ -32,7 +32,7 @@ func TestFrameContextLazySigningHash(t *testing.T) {
 		Frames: []types.Frame{{Data: []byte{3}}},
 	}
 	ctx := ts.NewFrameContext(tx, uint256.Int{})
-	require.Zero(t, ctx.signingHash, "construction must not compute the signing hash")
+	require.False(t, ctx.wideSigHashSet, "construction must not compute the signing hash")
 
 	wantSigningHash := tx.SigningHash(nil)
 	signingHash := ctx.SigningHash()

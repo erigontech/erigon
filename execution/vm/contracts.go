@@ -25,10 +25,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"maps"
 	"math/big"
 	"math/bits"
+	"runtime"
 	"slices"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -386,7 +386,7 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output 
 	recordCodeAccess(ts, signer, tracer)
 	allowed, err := ecrecoverCodeAllowed(ts, signer)
 	if err != nil {
-		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return nil, remaining, stateFailed(err)
 	}
 	if !allowed && !hasEcrecoverVouch(ts, signer, input) {
 		return nil, remaining, nil
@@ -775,10 +775,9 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192), largeModExpPrefersBigInt(exp, mod):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
-		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
-		// which pay the least gas; larger exponents pay enough gas for math/big too.
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
@@ -800,6 +799,14 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 		}
 	}
 	return dst, nil
+}
+
+// math/big is faster than evmone on amd64 for large odd moduli with exponents of 16 bytes and more,
+// where its 4-bit window pays off. On arm64 evmone stays faster. It is also faster for a power-of-two
+// modulus, so even moduli keep evmone.
+func largeModExpPrefersBigInt(exp, mod []byte) bool {
+	return runtime.GOARCH == "amd64" && len(mod) >= 512 && len(exp) >= 16 && mod[len(mod)-1]&1 == 1 &&
+		len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16
 }
 
 func (c *bigModExp) Name() string {

@@ -57,8 +57,6 @@ type CaplinConfig struct {
 	BlobsBackfillEndpointWorkers int
 	SnapshotGenerationEnabled    bool
 	// ColumnKeepSlots is the number of slots to keep PeerDAS data column sidecars.
-	// Zero resolves to the active chain's spec window, MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS *
-	// SLOTS_PER_EPOCH, which differs per chain because SLOTS_PER_EPOCH does.
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
@@ -122,7 +120,7 @@ func (c CaplinConfig) IsDevnet() bool {
 }
 
 func (c CaplinConfig) IsArchivedMode() bool {
-	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+	return c.Retention.Sidecars != (CaplinFloor{}) || c.ImmediateBlobsBackfilling
 }
 
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
@@ -204,13 +202,13 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	if c.Retention.Sidecars.Archive {
 		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
-	return serveFloor
+	return c.Retention.Sidecars.DistanceFloor(currentSlot, serveFloor)
 }
 
 // ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
 func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
 	if c.ColumnKeepSlots == 0 {
-		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+		return c.Retention.Sidecars.DistanceFloor(currentSlot, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0
@@ -766,6 +764,8 @@ type BeaconChainConfig struct {
 	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
 	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
 
+	AttesterSlashingsDisabledEpoch uint64 `yaml:"ATTESTER_SLASHINGS_DISABLED_EPOCH" spec:"true" json:"ATTESTER_SLASHINGS_DISABLED_EPOCH,string"` // EIP-8560
+
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
 	// New values introduced in Altair hard fork 1.
@@ -908,7 +908,7 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 
 // AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
 func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
-	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+	return slot/b.SlotsPerEpoch >= b.AttesterSlashingsDisabledEpoch
 }
 
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
@@ -1259,6 +1259,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	PQForkVersion:        0xe0000000,
 	PQForkEpoch:          math.MaxUint64,
 
+	AttesterSlashingsDisabledEpoch: math.MaxUint64,
+
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
 	TimelySourceFlagIndex: 0,
@@ -1380,6 +1382,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 501248
 	cfg.GloasForkEpoch = 505600
 	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
 		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
@@ -1395,23 +1398,48 @@ func (b *BeaconChainConfig) CheckForkSupport() error {
 	return nil
 }
 
+const (
+	MaxSecondsPerSlot  = 3600
+	MaxEpochsPerTimer  = 100
+	maxSecondsPerEpoch = uint64(math.MaxInt64/time.Second) / MaxEpochsPerTimer
+)
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
+	networkConfig.BootNodes = nil
 	b, err := os.ReadFile(configFile) // just pass the file name
 	if err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 
+	var rawCfg map[string]any
+	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	for _, key := range []string{"SECONDS_PER_SLOT", "SLOT_DURATION_MS", "SLOTS_PER_EPOCH", "SLOTS_PER_HISTORICAL_ROOT"} {
+		value, ok := rawCfg[key]
+		if _, isFloat := value.(float64); isFloat || ok && value == nil {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s must be a non-null YAML integer in the uint64 range", key)
+		}
+	}
+
 	// Detect PRESET_BASE to use the correct base config.
 	// The minimal preset has different SSZ vector sizes, committee sizes, etc.
 	var presetProbe struct {
-		PresetBase string `yaml:"PRESET_BASE"`
+		PresetBase     string  `yaml:"PRESET_BASE"`
+		SlotDurationMs *uint64 `yaml:"SLOT_DURATION_MS"`
 	}
 	if err := yaml.Unmarshal(b, &presetProbe); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	if presetProbe.PresetBase == "minimal" {
 		ApplyMinimalPreset(beaconCfg)
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil {
+		if *ms%1000 != 0 {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, want a multiple of 1000", *ms)
+		}
+		beaconCfg.SecondsPerSlot = *ms / 1000
 	}
 
 	// setup beacon chain config
@@ -1422,16 +1450,24 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.SlotsPerEpoch == 0 {
 		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
 	}
+	if beaconCfg.SlotsPerEpoch > maxSecondsPerEpoch {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_EPOCH is %d, want at most %d", beaconCfg.SlotsPerEpoch, maxSecondsPerEpoch)
+	}
+	if beaconCfg.SlotsPerHistoricalRoot/beaconCfg.SlotsPerEpoch < 2 || beaconCfg.SlotsPerHistoricalRoot%beaconCfg.SlotsPerEpoch != 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOTS_PER_HISTORICAL_ROOT is %d, want 2 or more whole epochs of %d slots", beaconCfg.SlotsPerHistoricalRoot, beaconCfg.SlotsPerEpoch)
+	}
+	if maxSeconds := min(MaxSecondsPerSlot, maxSecondsPerEpoch/beaconCfg.SlotsPerEpoch); beaconCfg.SecondsPerSlot == 0 || beaconCfg.SecondsPerSlot > maxSeconds {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("a slot has %d seconds, want 1 to %d: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH", beaconCfg.SecondsPerSlot, maxSeconds)
+	}
+	if ms := presetProbe.SlotDurationMs; ms != nil && *ms != beaconCfg.SecondsPerSlot*1000 {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("SLOT_DURATION_MS is %d, but SECONDS_PER_SLOT is %d", *ms, beaconCfg.SecondsPerSlot)
+	}
 	if beaconCfg.GasLimitSchedule == nil {
 		beaconCfg.GasLimitSchedule = []GasLimitScheduleEntry{}
 	}
 
 	// Forks absent from a custom config are unscheduled (far-future), as in other
 	// clients, rather than inheriting the mainnet base config's finite epochs.
-	var rawCfg map[string]any
-	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
-		return BeaconChainConfig{}, NetworkConfig{}, err
-	}
 	forkEpochs := []struct {
 		key     string
 		epoch   *uint64
@@ -1474,6 +1510,11 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s and %s use the same fork version %#08x at different epochs", other.key, fork.key, uint32(fork.version))
 		}
 		versionUses[fork.version] = versionUse{fork.key, *fork.epoch}
+	}
+
+	// A network without the key disables attester slashings from Gloas, not from mainnet's epoch.
+	if rawCfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"] == nil {
+		beaconCfg.AttesterSlashingsDisabledEpoch = beaconCfg.GloasForkEpoch
 	}
 
 	beaconCfg.InitializeForkSchedule()
@@ -1545,6 +1586,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 func sepoliaConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 373880
 	cfg.MinGenesisTime = 1655647200
 	cfg.GenesisDelay = 86400
 	cfg.MinGenesisActiveValidatorCount = 1300
@@ -1585,6 +1627,7 @@ func sepoliaConfig() BeaconChainConfig {
 
 func hoodiConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 148672
 	cfg.ConfigName = "hoodi"
 	cfg.MinGenesisActiveValidatorCount = 16384
 	cfg.MinGenesisTime = 1742212800

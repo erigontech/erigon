@@ -878,11 +878,22 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
 - **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
 - **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
-- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
+- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches. JSON blocks sent to the publish endpoints are also checked more strictly. Body fields of another fork or block type, and a Deneb to Fulu request to `/eth/v*/beacon/blocks` without `signed_block`, now get a `400` response. From Gloas on, an unknown field directly in the block body or in `signed_execution_payload_bid` gets a `400` response. In Gloas, this also applies to `eth1_data`. Before Heze, execution requests with `validator_pq_registrations` or `builder_pq_registrations`, even if empty or null, also get a `400` response.
 - **Light client API**: in Caplin light client responses and events from Capella until Gloas, the execution payload header is now `execution`, not `execution_payload_header`. Clients that read the old key must read `execution`.
 - **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 - **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 - **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
+- **Seven old Caplin retention flags** are deprecated and will be removed in the next release. Use the following forms for embedded Caplin without `--caplin.use-engine-api`. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention) for what a slot count downloads and keeps.
+  - Replace `--caplin.blocks-archive` with `--caplin.prune.distance=keep-all`.
+  - Replace `--caplin.states-archive` with `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all`.
+  - Replace `--caplin.blobs-archive` with `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`. For both states and blobs, use `--caplin.prune.mode=archive`.
+  - Replace `--caplin.blobs-archive-from-slot=N` with `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`. For `N=0`, use the full blob archive above.
+  - Omit `--caplin.columns-keep-slots=K` at or below the column serving window. Above it, set `--caplin.prune.sidecars` to the larger of `K` and the sidecar window. Add `--caplin.prune.distance=keep-all` above the block window. The new flags cannot combine a blob archive with a longer column window.
+  - Omit `--caplin.blobs-immediate-backfill` with a blob archive. Otherwise, replace it with `--caplin.prune.sidecars=131072` on mainnet, Sepolia and Hoodi, or `--caplin.prune.sidecars=262144` on Gnosis and Chiado. Use the larger count if you also keep columns longer.
+  - `--caplin.blobs-no-pruning` has no replacement.
+
+- **Caplin blob history**: a node with blob pruning on and no blob archive no longer deletes every expired blob folder. At its first start, Caplin keeps the folders in `<datadir>/caplin/blobs` that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. These folders can remain after a run with pruning off, a blob archive or a stop of more than one window. Caplin stores where this history ends. Later starts keep the same history. Caplin does not free their disk space. To free it, stop the node and delete the folders with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or any blob archive clears the stored end. This includes `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.prune.sidecars=keep-all`, `--caplin.prune.sidecars=from:<slot>` and `--caplin.prune.mode=archive`. With `--caplin.use-engine-api`, Caplin ignores these flags. With blob pruning on and a non-zero start slot (`--caplin.blobs-archive-from-slot` or `--caplin.prune.sidecars=from:<slot>`), Caplin deletes whole folders older than both the start slot and the serving window.
+- **Caplin network check at start**: Caplin compares the genesis validators root of its stored genesis state, its local finalized state and each checkpoint state with the network it runs. A `<datadir>/caplin` folder of another beacon network stops the start. First check `--chain`, `--datadir` or the custom genesis. Remove `<datadir>/caplin` (not `<datadir>/snapshots/caplin`) and resync only if they are correct. A checkpoint endpoint that serves a state of another network counts as a failed endpoint; if no endpoint serves a valid state, Caplin starts from a usable local finalized state of this network. With checkpoint sync off, a local finalized state file that exists but cannot be read now stops the start; before, Caplin started from genesis. `erigon` now exits when the embedded Caplin stops with an error; before, it logged the error and kept running.
 
 ## Upgrading from 3.6 to 3.7
 
@@ -1854,7 +1865,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 - **Storage filter memory.** To copy only recent storage filters to the Go heap, set `ERIGON_DOMAIN_EXISTENCE_MEM=storage` and `ERIGON_DOMAIN_EXISTENCE_MEM_FROM_STEP=8192`. The second variable sets a fixed start step for the domains in the first variable. It defaults to zero. Erigon keeps standalone `.kvei` fuse filters mapped if the file starts before that step, even if a merge extends the file past it. Filters inside `.kvi` indexes and commitment hashes keep their existing memory policy. Heap use can grow as new files arrive.
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
-- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon uses it as given. Lower `--exec.workers` instead.
+- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon with `--datadir` uses it as given. Lower `--exec.workers` instead.
 - **Symlinks for tiered storage.** Place `chaindata/` and `snapshots/domain/` on fast NVMe, leave `snapshots/idx/` and `snapshots/history/` on cheaper SATA. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for the recipe.
 
 ## Safe-to-delete subdirectories
@@ -2240,24 +2251,55 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 ./build/bin/erigon
 ```
 
-Caplin also has an archive mode for historical states, blocks, and blobs. These can be enabled with the following flags:
+## Retention
+
+Four flags set what Caplin keeps. Without them Caplin keeps the serving windows of the chain (`minimal`).
+
+| Flag | Values | Meaning |
+| --- | --- | --- |
+| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
+| `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
+| `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
+
+- One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
+- `--caplin.prune.sidecars=<slots>` must be at least the sidecar window of the chain: 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
+- `--caplin.prune.states=keep-all` needs `--caplin.prune.distance=keep-all`.
+- Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
+- `minimal` does not prune inside the serving windows. A new node does not download the block window: it starts with the blocks of its first sync and reaches the window as the head advances.
+- With `--caplin.prune.sidecars=<slots>`, forward sync waits for missing beacon blocks back to the start of the blob serving window at the checkpoint, or further back if the execution layer needs older blocks. On networks that support backfill, adding `--caplin.prune.distance=keep-all` makes forward sync wait back to Bellatrix or existing snapshots. In that case Caplin downloads blocks before Bellatrix in the background. On restart, Caplin can use blocks already on disk without asking peers. Caplin backfills one window of blobs and neither downloads nor builds blob snapshots. A larger slot count keeps sidecars longer as the current slot advances. It does not fetch older sidecars on startup.
+- You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags. In this mode, `--caplin.columns-keep-slots` and `--caplin.blobs-immediate-backfill` still work and have no replacement.
+
+The older retention flags still work, print a deprecation warning and will be removed in the next release:
+
+| Old flag | New form |
+| --- | --- |
+| `--caplin.blocks-archive` | `--caplin.prune.distance=keep-all` |
+| `--caplin.states-archive` | `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all` |
+| `--caplin.blobs-archive` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`; together with `--caplin.states-archive`: `--caplin.prune.mode=archive` |
+| `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
+| `--caplin.columns-keep-slots=K` | If `K` is at or below the column serving window, omit the flag. Caplin keeps columns for the full window (131072 slots on mainnet). This can turn lazy blob storage back on for supernodes. For `K` above the window, use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. Caplin takes all data columns, keeps whole blobs for `N` slots and backfills one blob serving window. The new flags cannot combine a blob archive with a longer column window. |
+| `--caplin.blobs-immediate-backfill` | With a blob archive, omit the flag. Otherwise, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado). With `--caplin.columns-keep-slots` above this window, use the larger count for both blobs and columns. |
+| `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history. A bounded archive keeps no expired folders as history. |
+
+The older flags:
 
 - `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 - `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 - `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
-- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable.
+- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint.
 
 If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
 
 To get the repaired files on other nodes, stop each node. By default, [`erigon seg reset`](https://docs.erigon.tech/fundamentals/snapshots-management#path-1--re-download-the-snapshot-set-erigon-seg-reset) deletes `chaindata/`, the snapshot lock `snapshots/preverified.toml` and local snapshots outside the published list. Run `erigon seg reset --datadir=<datadir> --chain=<chain> --dry-run` first and review the files it would delete. Then run the same command without `--dry-run`. Restart with the downloader enabled to fetch the repaired files and resync.
 
-In addition, Caplin can backfill recent blobs for an op-node or other uses with the new flag:
+In addition, Caplin can backfill recent blobs for an op-node or other uses:
 
-- `--caplin.blobs-immediate-backfill`: Backfills the last 18 days' worth of blobs to quickly populate historical blob data for operational needs or analytics.
+- `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado): Backfills the blobs of the sidecar window, about 18 days on mainnet, and keeps them. It replaces the deprecated `--caplin.blobs-immediate-backfill`.
 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
-- `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
+- `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. A numeric `--caplin.prune.sidecars` value limits requests to one serving window (4096 epochs, about 18 days on mainnet), even with an endpoint. For a blob archive that extends beyond this window, use an endpoint that serves older slots. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
 - `--caplin.blobs-backfill-endpoint-workers <n>`: KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
 
 With state archival enabled, Caplin's indexing database (`<datadir>/caplin/indexing`) is pruned automatically: state rows already frozen into snapshots are deleted on the antiquary cadence, so the database holds only the un-frozen tail. The `mdbx.dat` file does not shrink when rows are pruned — freed pages are reused, bounding future growth. Set `CAPLIN_STATE_PRUNE_DISABLE=true` to turn pruning off.
@@ -2268,17 +2310,21 @@ For nodes participating in PeerDAS (EIP-7594), Caplin retains data column sideca
 
 - `--caplin.columns-keep-slots` (default: `0`): Number of slots to retain PeerDAS data column sidecars. `0` uses the chain's own spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`, so the retained slot count and the wall-clock duration it covers both follow the chain (on Ethereum mainnet, 131072 slots, ~18 days). Increase this value for data availability (DA) oracle or rollup nodes that require a longer column history. On a supernode, a non-zero value also turns off [lazy blob mode](https://docs.erigon.tech/fundamentals/caplin#lazy-blob-mode).
 
+Caplin combines finalized columns into pack files in the background. Late arrivals and slots skipped during a restart can remain in individual files. Both formats are readable. On Windows, background compaction is disabled, but batch writes can still create packs.
+
+**Before downgrading** to Erigon 3.8 or earlier, make sure your backup contains the columns you need as individual files. A recent backup may already contain packs, even on Windows. Older versions without pack support cannot serve columns stored only in packs. To serve them again, restore the individual files or run Erigon 3.9 or later.
+
 ### Lazy Blob Mode
 
 From Fulu on, a supernode (a node that has every data column in custody) can rebuild the blobs of a block from its columns, so it does not need to store the blob sidecars as well. In lazy mode Caplin stores the columns of a block but no blob sidecars, and the blob endpoints build the blobs from the columns when they are requested: `/eth/v1/beacon/blobs` for every block from Fulu on, and `/eth/v1/beacon/blob_sidecars` for Fulu blocks only.
 
 A supernode uses lazy mode for the blocks from the slot at which it became a supernode, when all of these hold:
 
-- none of `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
+- none of `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
 - `--caplin.columns-keep-slots` is `0`,
 - the retention windows of the data columns and of the blocks cover the blob retention window (they do on Ethereum mainnet).
 
-Setting `--caplin.columns-keep-slots` to a non-zero value, `--caplin.blobs-no-pruning`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot` or `--caplin.blobs-immediate-backfill` turns lazy mode off, and Caplin stores blob sidecars again. The blobs of the period in which the node ran in lazy mode have no sidecars: the node serves them from their columns, until those columns are pruned. An Erigon binary without lazy mode finds no blob sidecars for that period.
+Setting `--caplin.columns-keep-slots` to a non-zero value, `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-no-pruning`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot` or `--caplin.blobs-immediate-backfill` turns lazy mode off, and Caplin stores blob sidecars again. The blobs of the period in which the node ran in lazy mode have no sidecars: the node serves them from their columns, until those columns are pruned. An Erigon binary without lazy mode finds no blob sidecars for that period.
 
 Caplin can also be used for [block production](https://docs.erigon.tech/staking/caplin), aka **staking**.
 
@@ -2390,7 +2436,7 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--dev-validator-count value`: Number of validators for PoS dev mode (`--chain dev`).
   - Default: `64`
 
-- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`.
+- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). `0` and `1` are raised to `2`. The maximum is `3600`.
   - Default: `6`
 
 - `--miner.gaslimit value`: Target gas limit for mined blocks.
@@ -2422,7 +2468,7 @@ These flags control database performance and memory usage. See [Database](https:
   - Default: `true`
   - When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
 
-- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon with `--datadir` uses the value as given; without `--datadir` its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   - Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 
 - `--database.verbosity value`: Enables internal database logs.
@@ -3115,29 +3161,37 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.adaptable-maximum-traffic-requirements`: Makes the node adaptable to traffic based on the number of validators.
   - Default: `true`
 
-- `--caplin.blocks-archive`: Enables backfilling for blocks.
+- `--caplin.prune.mode value`: `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `minimal` (default) keeps the chain's serving windows. `pruned` applies the other `--caplin.prune.*` flags to `minimal`. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+  - Default: `minimal`
+
+- `--caplin.prune.distance value`: Beacon blocks to keep beyond the block serving window: `keep-all`. A number is not available yet.
+- `--caplin.prune.sidecars value`: A slot count keeps blobs and data column sidecars for that many slots behind the current slot. The minimum is one serving window (131072 slots on mainnet, 262144 on Gnosis and Chiado). Caplin backfills only one window for a slot count. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both need `--caplin.prune.distance=keep-all` and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.
+- `--caplin.prune.states value`: Historical beacon states to keep: `0` or `keep-all` (needs `--caplin.prune.distance=keep-all`).
+  - Default: `0`
+
+- `--caplin.blocks-archive`: Deprecated, use `--caplin.prune.distance=keep-all`. Download and keep all beacon blocks.
   - Default: `false`
 
-- `--caplin.blobs-archive`: Enables backfilling for blobs.
+- `--caplin.blobs-archive`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`. Archive blobs and beacon blocks. Removing the flag later does not delete old blob history: Caplin keeps it as described for `--caplin.blobs-no-pruning`. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`.
   - Default: `false`
 
-- `--caplin.blobs-archive-from-slot value`: Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable. Cannot be combined with `--caplin.snapgen`.
+- `--caplin.blobs-archive-from-slot value`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>`. Keeps blob sidecars from this beacon slot onward and implies `--caplin.blobs-archive`. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The first sync downloads only the blob snapshots that reach this slot or the spec retention window; with `--caplin.custom-config` or `--caplin.custom-genesis` all blob snapshots are downloaded, then pruned. Older sidecars and blob snapshots are dropped once they leave that window, but the newest blob snapshot is always kept. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint. While the node has no blob snapshot yet, the first one that it builds starts at the first 10,000-slot boundary at or above this slot; the slots from this slot to that boundary stay in the hot store and are served from there. If the node's blob snapshots end before the range it keeps and the blobs after them are gone, it builds no new ones and logs an error that says how to fix it.
   - Default: `0` — keeps all history since Deneb
 
-- `--caplin.states-archive`: Enables the archival node for historical states.
+- `--caplin.states-archive`: Deprecated. Use `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all`. Keep all beacon states and blocks.
   - Default: `false`
 
-- `--caplin.blobs-immediate-backfill`: Tells Caplin to immediately backfill blobs.
+- `--caplin.blobs-immediate-backfill`: Deprecated. Use `--caplin.prune.sidecars` with the sidecar window. Backfill one blob serving window. You cannot combine the old flag with any `--caplin.prune.*` flag.
   - Default: `false`
 
-- `--caplin.blobs-backfill-endpoint value`: Beacon API endpoint that the blob backfill asks for a block's blobs before peers. Repeat it for fallback endpoints. The blobs are verified against the block before they are stored. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, older slots need an archive-capable endpoint.
+- `--caplin.blobs-backfill-endpoint value`: Beacon API endpoint that the blob backfill asks for a block's blobs before peers. Repeat it for fallback endpoints. The blobs are verified against the block before they are stored. Without a blob archive, Caplin backfills only the blob serving window. For a blob archive that extends beyond the serving window, use an endpoint that serves older slots.
 - `--caplin.blobs-backfill-endpoint-workers value`: Number of KZG proofs the blob backfill computes at a time, one CPU each, for blobs from `--caplin.blobs-backfill-endpoint` whose proof the endpoint left out; up to twice as many blocks are fetched at a time, and verifying them, about 2% of the proof cost, is not limited. Set it to the number of CPUs the node can spare: fewer on a validator node, more on a dedicated archive node. The node logs the setting and the CPU core count once at startup.
   - Default: `0` — a quarter of the CPUs the process may use (`GOMAXPROCS`, which follows a container's CPU limit), at least 1
 
-- `--caplin.blobs-no-pruning`: Disables blob pruning.
+- `--caplin.blobs-no-pruning`: Deprecated, without a new form. Disables blob pruning. You can still combine it with `--caplin.prune.*` flags. On the first start with pruning on and no blob archive, Caplin keeps the blob folders that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. Caplin stores where this history ends, and later starts keep the same history. Folders that a stop of more than about one window left behind before that first start are kept too. To free the space, stop the node and delete the folders in `<datadir>/caplin/blobs` (folder name = slot / 10000) with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or any blob archive clears the stored end. This includes `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.prune.sidecars=keep-all`, `--caplin.prune.sidecars=from:<slot>` and `--caplin.prune.mode=archive`. With `--caplin.use-engine-api`, Caplin ignores these flags. An older Erigon version, `capcli blob-archive-store-fill` and `capcli dump-blobs-snapshots-to-store` do not clear it: blob folders that they add above it are deleted when they expire. With blob pruning on and a non-zero start slot (`--caplin.blobs-archive-from-slot` or `--caplin.prune.sidecars=from:<slot>`), Caplin deletes whole folders older than both the start slot and the serving window.
   - Default: `false`
 
-- `--caplin.columns-keep-slots value`: Number of slots to retain PeerDAS data column sidecars. Increase for data availability (DA) oracle or rollup nodes that need longer column history.
+- `--caplin.columns-keep-slots value`: Deprecated. Omit the flag for the column serving window or less. Above it, set `--caplin.prune.sidecars` to the larger of this count and the sidecar window. Add `--caplin.prune.distance=keep-all` above the block window. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention). Number of slots to retain PeerDAS data column sidecars. Increase for data availability (DA) oracle or rollup nodes that need longer column history.
   - Default: `0` — uses the chain's spec window, `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS × SLOTS_PER_EPOCH`
 
 - `--caplin.checkpoint-sync.disable`: Disables checkpoint sync.
@@ -3159,10 +3213,10 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.payload-preparation.disable`: Disables speculative payload preparation.
   - Default: `false`
 
-- `--caplin.accept-attester-slashings`: Accepts attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
+- `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
-- `--caplin.custom-config value`: Sets a custom config for Caplin.
+- `--caplin.custom-config value`: Sets a custom config for Caplin. It has no default bootnodes: set them with `--sentinel.bootnodes`. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a multiple of `1000` from `1000` to `3600000`, and it must agree with `SECONDS_PER_SLOT` if both are set. `SLOTS_PER_HISTORICAL_ROOT` must be 2 or more whole epochs.
 - `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
@@ -3400,10 +3454,10 @@ URL: https://docs.erigon.tech/fundamentals/layer-2-networks
 
 To run an op-node alongside Erigon, follow these steps:
 
-1. **Start Erigon with Caplin Enabled**: If Caplin is running as the consensus layer (CL), use the `--caplin.blobs-immediate-backfill` flag to ensure the last 18 days of blobs are backfilled, which is critical for proper synchronization with the op-node, assuming you start from a snapshot.
+1. **Start Erigon with Caplin enabled**. If you start from a snapshot, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep one serving window of blobs for the op-node (about 18 days on mainnet). A larger number keeps blobs longer but does not backfill older blobs. Remove `--caplin.blobs-immediate-backfill` before you use any `--caplin.prune.*` flag.
 
    ```bash
-   ./build/bin/erigon --caplin.blobs-immediate-backfill
+   ./build/bin/erigon --caplin.prune.sidecars=131072
    ```
 
 2. **Run the Op-Node**: Configure the op-node with the `--l1.trustrpc` flag to trust the Erigon RPC layer as the L1 node. This setup ensures smooth communication and synchronization.
@@ -3598,9 +3652,9 @@ Useful when:
 
 ## Caplin (consensus layer) NAT
 
-If you are running Erigon with the embedded Caplin consensus layer, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
+If you are running Caplin, embedded in Erigon or as the standalone `caplin` command, configure NAT for the Consensus Layer (CL) P2P separately using `--caplin.nat`.
 
-This flag sets the external address advertised in the **discv5 Ethereum Node Record (ENR)** and **libp2p multiaddrs**; the socket itself still binds to `--caplin.discovery.addr`. It accepts the same values as `--nat`:
+This flag sets the external address advertised in the **discv5 Ethereum Node Record (ENR)** and **libp2p multiaddrs**; the socket itself still binds to `--caplin.discovery.addr`. In the standalone command, it binds to `--discovery.addr`, which is `127.0.0.1` by default. `--caplin.nat` accepts the same values as `--nat`:
 
 | Value | Behavior |
 | --- | --- |
@@ -3617,6 +3671,12 @@ UPnP and NAT-PMP gateway discovery do not cross Docker's default bridge network,
 
 ```bash
 --nat extip:203.0.113.114 --caplin.nat extip:203.0.113.114
+```
+
+The standalone `caplin` command does not have `--nat`. Give it the bind address and the external IP:
+
+```bash
+--discovery.addr 0.0.0.0 --caplin.nat extip:203.0.113.114
 ```
 :::
 
@@ -4906,7 +4966,7 @@ Usage:
 
 Flags:
       --datadir string                              path to Erigon working directory
-      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon uses the value as given. To actually reduce read concurrency, lower --exec.workers instead
+      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead
       --graphql                                     enables graphql endpoint (disabled by default)
       --grpc                                        Enable GRPC server
       --grpc.addr string                            GRPC server listening interface (default "localhost")
@@ -5599,7 +5659,7 @@ For API usage refer to the below official resources:
 - [https://ethereum.org/en/developers/docs/apis/json-rpc/](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 - [https://ethereum.github.io/execution-apis/](https://ethereum.github.io/execution-apis/)
 
-The sections below cover only the places where Erigon adds a method that is not in that standard set, or where its behaviour differs from it. They are not an exhaustive compliance statement: anything not listed here is expected to follow the spec, but a deviation that has not yet been documented may still exist.
+The sections below cover only the places where Erigon adds a method that is not in that standard set, or where its behaviour differs from it. They are not an exhaustive compliance statement: anything not listed here is expected to follow the spec, but a deviation that has not yet been documented may still exist. `eth_sendRawTransactionSync` ([EIP-7966](https://eips.ethereum.org/EIPS/eip-7966)) is not in the standard set either.
 
 :::info
 `execution-apis` is a living specification rather than a frozen standard — methods are still being added, and some long-standing `eth` behaviour was never specified at all — so parts of what follows are differences from a moving target rather than defects. Erigon runs the specification's own conformance vectors in continuous integration (CI), using Hive's `rpc-compat` suite against a pinned `execution-apis` revision, and works with the other client teams on closing these gaps, so this page will change as the two converge.
@@ -5637,16 +5697,32 @@ A call object whose `chainId` is not the node's is rejected with `-32602` (`chai
 
 ### Call overrides and eth_callMany
 
-Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. They use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`.
+Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. The overrides use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`. The standard defines only the call object and the block for these three methods; the overrides are an extension that geth also has.
 
-`eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. Its parameters are:
+`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which only Erigon has. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are normally already warm. Before Shanghai the fee recipient is not warm, but it is left out in the same way, so an access to it costs more gas.
+
+`eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. The block number and timestamp grow by one after each bundle. Its parameters are:
 
 1. bundles: `[{"transactions": [call objects], "blockOverride": block overrides}]`;
-2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state at the end of the block;
+2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state after the last transaction of the block, before the withdrawals and the other end-of-block changes;
 3. state overrides (optional), applied before the first bundle;
-4. timeout in milliseconds (optional).
+4. timeout in milliseconds (optional). It can only lower the server limit `--rpc.evmtimeout`.
 
-It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert, or a string for any other failure.
+It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert that returns data, or a string for any other failure, including a revert without data. Some failures have no entry and fail the whole request: return data over `--rpc.returndata.limit`, a request that uses all of `--rpc.gascap`, a timeout, or a transaction that cannot start, such as one whose sender has too little balance.
+
+### eth_callBundle
+
+`eth_callBundle` is not in the standard set. It runs transactions that are already in the chain again, one after the other, in a simulated block on top of the selected one. Its parameters are:
+
+1. an array of transaction hashes;
+2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block;
+3. timeout in milliseconds (optional, default `5000`). It cannot raise the server limit `--rpc.evmtimeout`.
+
+It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. `value` always has 32 bytes: shorter data is padded with zeros on the left, so empty data looks like a zero word. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
+
+### eth_exist
+
+`eth_exist` is not in the standard set. It takes an address and a block number, tag, hash or EIP-1898 object, which is required, and returns whether the account exists in the state at the end of that block. `pending` means the latest executed block.
 
 ### eth_simulateV1 limits
 
@@ -5673,6 +5749,8 @@ Without commitment history, `eth_getProof` serves only the latest executed block
 :::warning
 **RAM requirement:** Historical `eth_getProof` requires at least **+32 GB RAM** to operate efficiently. Running without sufficient memory will severely degrade node performance.
 :::
+
+A request can ask for at most 1024 storage keys; a larger one returns `-32602`.
 
 Proofs are then available for the blocks whose commitment history the node keeps, which `--prune.commitment-history.distance` can limit. For any other block, `eth_getProof` returns an error with code `4444`.
 
@@ -5721,7 +5799,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 ### eth_getAccountInfo and eth_getAccount
 
-Both methods return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
+Neither method is in the standard set. Both return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
 
 `eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
@@ -5747,13 +5825,9 @@ Neither method exists in the standard set. They return a state witness for the *
 | `eth_getTxWitness` | blockNumberOrHash | STRING, NUMBER or OBJECT | Block containing the transaction |
 | `eth_getTxWitness` | txIndex | QUANTITY | Index of a transaction within that block |
 
-:::info
-`eth_getTxWitness` currently only bounds-checks `txIndex` — an index past the end of the block is an error, but the witness it returns is the same whole-block witness `eth_getWitness` produces. Two cases are not rejected: the check narrows the index with `int(txIndex)`, so on a 64-bit build a value from `0x8000000000000000` upward wraps negative and passes; and at the genesis block the check never runs at all, because both methods share one implementation that returns the empty witness as soon as the block number resolves to `0`.
-:::
-
 **Returns**
 
-`DATA` — the serialized witness. On the normal path Erigon decodes the bytes it is about to return and checks that they rebuild the parent state root, so the witness is self-verified. Two early returns skip that check because they produce no witness to verify: the genesis block, and any block whose access set turns out to be empty. Both return the empty witness.
+`DATA` — the serialized witness. Erigon checks that the root of the trie nodes it collected is the parent state root before it encodes them. Only with assertions on (`ERIGON_ASSERT=true`) does it also decode the bytes it is about to return and check their root. Two early returns skip these checks because they produce no witness to verify: the genesis block, and any block whose access set turns out to be empty. Both return the empty witness.
 
 **Requirements**
 
@@ -5763,7 +5837,7 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
-`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block.
+`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block. `commitment trie for block ... is at block ...` means the commitment history does not reach the parent block. These errors, except the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth_fillTransaction
 
@@ -5791,16 +5865,24 @@ comes back as a type `0x2` transaction rather than the legacy type requested, be
 - `nonce` — from the pending nonce of `from`, or `0` when `from` is absent
 - `value` — `0` when absent
 - `gas` — from `eth_estimateGas` against `latest`
-- `chainId` — the node's chain ID; a mismatching supplied value is an error. It is used for validation and carried by every typed transaction, but it does not appear in the returned `tx` when the fill infers legacy type `0x0`: `CallArgs.ToTransaction` builds a `LegacyTx` with no chain-ID field, and the response encoder skips chain-ID derivation while `v` is zero. That is the `default` arm of the type switch — reached only when none of `authorizationList`, `blobVersionedHashes`, `maxFeePerGas` or `accessList` is present. An `accessList` fill before London and a blob fill after it are typed and carry `chainId`, even when `gasPrice` is supplied. An authorization-list fill is typed and carries `chainId` too, but never alongside `gasPrice` — that pair is rejected outright, as the fee-field rules below explain
-- fee fields — an explicitly supplied `gasPrice` is preserved, before or after London, though after London it must be non-zero (`gasPrice must be non-zero after london fork`); before London a zero is accepted. It cannot be combined with `maxFeePerGas` or `maxPriorityFeePerGas`, and a supplied pair must satisfy `maxFeePerGas` non-zero and `>= maxPriorityFeePerGas`. It also cannot be combined with an `authorizationList` (`both gasPrice and authorizationList specified`) — a set-code transaction has no `gasPrice` field, so honouring both would silently reinterpret it as the dynamic pair. When `gasPrice` is absent: before London `gasPrice` comes from the gas oracle; after London the dynamic fields are filled independently, `maxPriorityFeePerGas` from the oracle and `maxFeePerGas` as twice the base fee plus the tip. The dynamic fields are rejected before London
+- `chainId` — the node's chain ID; a mismatching supplied value is an error. It is used for validation and carried by every typed transaction, but it does not appear in the returned `tx` when the fill infers legacy type `0x0`: `CallArgs.ToTransaction` builds a `LegacyTx` with no chain-ID field, and the response encoder skips chain-ID derivation while `v` is zero. That is the `default` arm of the type switch — reached only when none of `authorizationList`, `blobVersionedHashes`, `maxFeePerGas` or `accessList` is present. An access-list fill and a blob fill are typed and carry `chainId`. An authorization-list fill is typed and carries `chainId` too, but never alongside `gasPrice` — that pair is rejected outright, as the fee-field rules below explain
+- fee fields — an explicitly supplied `gasPrice` is preserved, before or after London, though after London it must be non-zero (`gasPrice must be non-zero after london fork`); before London a zero is accepted. It cannot be combined with `maxFeePerGas` or `maxPriorityFeePerGas`, and a supplied pair must satisfy `maxFeePerGas` non-zero and `>= maxPriorityFeePerGas`. It also cannot be combined with an `authorizationList` (`both gasPrice and authorizationList specified`) — a set-code transaction has no `gasPrice` field, so honouring both would silently reinterpret it as the dynamic pair. A blob transaction has no `gasPrice` field either, so `gasPrice` together with `blobVersionedHashes` or `blobs` is rejected too (`both gasPrice and blobVersionedHashes specified`). When `gasPrice` is absent: before London `gasPrice` comes from the gas oracle; after London the dynamic fields are filled independently, `maxPriorityFeePerGas` from the oracle and `maxFeePerGas` as twice the base fee plus the tip. The dynamic fields are rejected before London
 - `maxFeePerBlobGas` — for blob transactions, twice the current blob gas price
 
 **Rejected**
 
 Besides the fee-field rules above, a fill fails outright when:
 
+- `data` and `input` are both present and differ. This error has the code `-32602`
+- `to` is absent and there is no contract-creation data, as described above, or the transaction carries `blobVersionedHashes` or `blobs` (`missing "to" in blob transaction`) or an `authorizationList` (`authorizationList provided for contract creation, but "to" field is missing`)
 - `authorizationList` is present but empty — `need at least one authorization for a set-code transaction`
-- a derived fee field would not fit 256 bits. `maxFeePerGas` is computed as twice the base fee, plus the tip when one was supplied, and `maxFeePerBlobGas` as twice the blob gas price; each overflow is reported separately (`maxFeePerGas overflow: 2*baseFee ...`, `maxFeePerGas overflow: maxPriorityFeePerGas ... + 2*baseFee ...`, `maxFeePerBlobGas overflow: 2*blobGasPrice ...`)
+- an authorization has a `yParity` above 255 — `y parity in authorization does not fit in 8 bits`
+- `blobVersionedHashes` or `blobs` is present but empty (`need at least 1 blob for a blob transaction`), or has more than 6 entries (`too many blobs in transaction`)
+- a blob transaction is filled before Cancun — `blob transactions not supported before Cancun`
+- `maxFeePerBlobGas` is zero — `maxFeePerBlobGas, if specified, must be non-zero`. When both `blobs` and `blobVersionedHashes` are absent, a non-zero value is dropped
+- `maxFeePerGas` is supplied without `maxPriorityFeePerGas` and is lower than the tip from the gas oracle — `suggested maxPriorityFeePerGas ... exceeds provided maxFeePerGas ...`
+- `gas` is absent and the gas estimate fails, for example because the call reverts
+- a derived fee field would not fit 256 bits. `maxFeePerGas` is computed as twice the base fee, plus the tip, and `maxFeePerBlobGas` as twice the blob gas price; each overflow is reported separately (`maxFeePerGas overflow: 2*baseFee ...`, `maxFeePerGas overflow: maxPriorityFeePerGas ... + 2*baseFee ...`, `maxFeePerBlobGas overflow: 2*blobGasPrice ...`)
 
 **Returns**
 
@@ -5814,7 +5896,7 @@ The `hash` field is computed before signing and **changes once the transaction i
 
 A dynamic-fee result — types `0x2`, `0x3` and `0x4` — also carries `gasPrice: null`. `FillTransaction` passes no base fee to the response encoder, so `computeGasPrice` returns nothing and the missing key is filled with `null` — deliberate geth parity, pinned by `rpc/ethapi/api_test.go`. The standardized type-2 unsigned schema requires `gasPrice` to be a hex quantity, so a schema-validating client will reject the result; read `maxFeePerGas` and `maxPriorityFeePerGas` instead.
 
-Legacy (`0x0`) and access-list (`0x1`) results are not affected: `NewRPCTransaction` takes their `gasPrice` from the tip cap, so it is a real hex quantity. Those two carry `maxFeePerGas: null` and `maxPriorityFeePerGas: null` instead, filled in by the same rule. A type `0x1` fill is reached by supplying `gasPrice` together with an `accessList` — Erigon keeps the list where geth drops it to a legacy transaction.
+Legacy (`0x0`) and access-list (`0x1`) results are not affected: `NewRPCTransaction` takes their `gasPrice` from the tip cap, so it is a real hex quantity. Those two carry `maxFeePerGas: null` and `maxPriorityFeePerGas: null` instead, filled in by the same rule. A type `0x1` fill is reached by supplying `gasPrice` together with an `accessList`.
 
 :::info
 A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When `blobs` is present, the fill builds the sidecar:
@@ -5822,6 +5904,7 @@ A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When
 - `commitments` and `proofs` are either both supplied or both absent; one without the other is rejected. Absent ones are computed from the blobs; supplied ones are verified with KZG (`failed to verify blob proof`).
 - Once Osaka is active on the head, the proofs are EIP-7594 cell proofs — 128 per blob — and the sidecar has wrapper version 1. One blob proof per blob, as pre-Osaka tooling sends, is not rejected: the commitments and proofs are recomputed as cell proofs.
 - `blobVersionedHashes` are derived from the commitments, or checked against them when supplied (`blob hash verification failed`).
+- The numbers of blobs, commitments and supplied hashes must match. The number of proofs must be one per blob or, once Osaka is active, 128 per blob. Each item must have its exact length: 131072 bytes for a blob, 48 for a commitment or a proof.
 - Blobs together with `authorizationList` are rejected (`both blobs and authorizationList specified`); geth instead builds a set-code transaction and drops the sidecar.
 
 `raw` is then the network form of the transaction with the sidecar attached, and `tx` also carries `blobs`, `commitments` and `proofs`. Without `blobs`, a blob transaction must already carry its `blobVersionedHashes` and is returned without a sidecar.
@@ -5885,7 +5968,7 @@ Eviction applies only to these polling filters. WebSocket subscriptions live as 
 
 ### Subscriptions
 
-Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above), `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as `"newPendingTransactions"` does with `true` as its second parameter, and `"transactionReceipts"`, which pushes the receipts of new blocks, optionally only those listed in `{"transactionHashes": [...]}`.
+Besides the standard kinds `"newHeads"`, `"logs"`, `"newPendingTransactions"` and `"transactionReceipts"`, `eth_subscribe` accepts `"syncing"` (see above) and `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as `"newPendingTransactions"` does with `true` as its second parameter.
 
 Each subscription buffers its notifications. Except for `syncing`, a client that does not read them fast enough loses the notifications that arrive while its buffer is full; for example, `newPendingTransactions` buffers 256.
 
@@ -6508,7 +6591,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountRange","params":["0xaaaa
 
 | Type | Description |
 | --- | --- |
-| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage}`, where `balance` is a decimal string, `nonce` a JSON number, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
+| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: the address where the next page starts, in hex, to pass as `start`; omitted on the last page |
 
 ### debug_accountAt
 
@@ -6533,6 +6616,30 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountAt","params":["0x123456.
 | Type | Description |
 | --- | --- |
 | Object | `balance`, `nonce`, `code` and `codeHash` of the account; zero values for an account that does not exist. `null` if the block hash is not known; an error if the block is not canonical |
+
+### debug_accountInfoAt
+
+Returns the balance, nonce and code of an account immediately after a transaction, before any end-of-block rewards. `debug_accountAt` reads the state before the transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
+| txIndex | Integer or QUANTITY | Zero-based index of a transaction in the block. An out-of-range index returns `-32602`. |
+| address | DATA, 20 Bytes | Account address |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_accountInfoAt","params":["0x123456","0x0","0x0000000000000000000000000000000000000001"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Object | `balance` and `nonce` as hex quantities and `code` as hex bytes. A missing account returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. Pruned history returns error `4444`. |
 
 ### debug_getModifiedAccountsByNumber
 
@@ -6654,14 +6761,27 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
 | `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
-| `4byteTracer`, `noopTracer` | none |
+| `4byteTracer`, `keccak256PreimageTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
-`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+`callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. Each log also has a `position`: the number of entries in the frame's `calls` before the log, which gives the order of logs and `calls` within the frame. Calls that are not in the output, because of `onlyTopCall` or `includePrecompiles: false`, are not counted. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+From Amsterdam, `callTracer` frames also have these fields:
+
+| Field | Frames | Description |
+| --- | --- | --- |
+| `stateGasReservoir` | all | State gas reservoir when the frame starts |
+| `regularGasUsed` | all | Root frame: execution gas of the transaction, after the gas floor and before refunds. Other frames: execution gas of the frame and its descendants, without state gas |
+| `stateGasUsed` | all | Root frame: state gas the transaction adds to the block. Other frames: net state gas of the frame and its descendants, which can be negative (`-0x…`) and is `0x0` after a revert or halt |
+| `gasRefund` | root | Gas refund after its cap and before the gas floor |
+
+In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only the root and the transaction's own frames have `stateGasUsed`; calls nested in those frames have neither.
 
 `erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
+
+`keccak256PreimageTracer` returns an object that maps the hash of each `KECCAK256` operation of the transaction to its input. An operation whose input ends more than 1 MiB past the end of memory is left out. The same 64 MiB limit applies.
 
 #### Errors
 
@@ -6835,6 +6955,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+Without `--witness.cache.head-capture`, the call fails with `4444` (`Pruned history unavailable`) when the commitment history of the block is not kept and its witness is not in the cache.
 
 ### debug_intermediateRoots
 
@@ -7076,7 +7198,7 @@ The trace settings object accepts the following members. Member names are matche
 | --- | --- | --- | --- |
 | `stateOverrides` | Object | `trace_call`, `trace_callMany` | State overrides in the `eth_call` format (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`), applied before execution; in `trace_callMany` once, before the first call. The `stateDiff` output is relative to the overridden state. Setting both `state` and `stateDiff` for an account returns an error. |
 | `blockOverrides` | Object | all methods with trace settings | Replaces fields of the block environment the transactions run with (for example `number`, `time`, `baseFeePerGas`, `feeRecipient`, `prevRandao`, `gasLimit`). `beaconRoot`, `withdrawals` and `blockHash` are rejected. In `trace_call` and `trace_callMany` a call with a zero effective gas price sees `BASEFEE` 0 even when the base fee is overridden. |
-| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](https://docs.erigon.tech/interacting-with-erigon/trace#precompile-frames)). |
+| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](https://docs.erigon.tech/interacting-with-erigon/trace#precompile-frames)). An unknown member returns `-32602`, except when there is nothing to trace: for the genesis block in `trace_block` and for an unknown transaction the settings are not checked. |
 | `IncludeWithdrawals` | Boolean | `trace_block`, `trace_replayBlockTransactions` | Reports beacon-chain withdrawals; see [Beacon-chain withdrawals](https://docs.erigon.tech/interacting-with-erigon/trace#beacon-chain-withdrawals). |
 | `tracer` | String | — | Not supported: a non-empty value returns an error. Use the `debug_trace*` methods for named or JavaScript tracers. |
 
@@ -7135,14 +7257,14 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38013` | `trace_call`, `trace_callMany`: the gas limit is below the intrinsic gas. |
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
-| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at the base cost of an authorization. With `--rpc.gascap=0` neither check applies. |
+| `-38026` | `trace_rawTransaction`: the gas limit exceeds `--rpc.gascap`, or the authorization list has more entries than `--rpc.gascap` can pay for at 7,816 gas each, at every fork. For a frame transaction, the execution gas and the state gas are each compared with the cap, not their sum. `trace_callMany`: the earlier calls of the request used all of `--rpc.gascap`. With `--rpc.gascap=0` none of these checks applies. |
 | `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout; a known block that is not executed yet (`block N is not executed (last executed: M)`), except in `trace_filter`. |
 
 ## Configuration flags
 
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
-| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
+| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. All calls of a `trace_callMany` request share it (see [trace_callMany](https://docs.erigon.tech/interacting-with-erigon/trace#trace_callmany)). A `trace_rawTransaction` transaction above it is rejected (`-38026`). `0` means no cap: a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. |
 | `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
 | `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
@@ -7309,7 +7431,7 @@ For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame w
 
 `storage` maps 32-byte slot keys to changes of 32-byte words. A slot of an existing account uses `*`, also when the new value is zero; a slot written with its original value is not listed. A created account lists its nonzero slots with `+`. Slots never use `=`. A deleted account has empty `storage`. An existing empty account (zero balance and nonce, no code) that the execution touches is removed under EIP-161, so it appears as deleted.
 
-Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no fee at all. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
+Writes reverted inside the EVM do not appear. The changes made at transaction level survive a revert: the sender's nonce and fee payment, the fee recipient's tip, and the code and nonce changes of accepted EIP-7702 authorizations, which are reported as their net effect. On Ethereum the base fee is burned, so it appears only as part of the sender's balance change; a `trace_call` with a zero gas price pays no gas fee, but a blob call with a positive `maxFeePerBlobGas` still pays the blob fee. In `trace_callMany`, each `stateDiff` is relative to the state left by the previous call.
 
 System operations of a block (the EIP-4788 and EIP-2935 calls before the transactions, the EIP-7002 and EIP-7251 calls after them), withdrawals and rewards belong to no transaction's `stateDiff`, so concatenating the diffs of a block does not reproduce its post-state.
 
@@ -7355,9 +7477,9 @@ The call runs on the state at the end of the selected block, with the block envi
 Fees and gas follow `eth_call`:
 
 - With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
-- The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is validated against the block blob base fee and charged, and a call without blob fields sees the `BLOBBASEFEE` of the block.
+- The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is only a limit: it must not be below the blob base fee of the block, which is the price the sender pays, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 - A priced call is validated against the block base fee and charged for its gas.
-- Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
+- Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With `--rpc.gascap=0` a supplied `gas` is not reduced, and a call without `gas` gets 2^63-1. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
 #### Returns
 
@@ -7411,7 +7533,9 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 
 Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
 
-All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes remain. An empty array returns `[]`.
+All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
+
+All calls of a request share one `--rpc.gascap` budget: each call spends the gas it used. A call that starts keeps its whole gas limit, even above the gas left in the budget, so the last call can overrun it. If the budget is used up before a call starts, the request fails with `-38026`. With `--rpc.gascap=0` there is no budget.
 
 If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
@@ -7472,7 +7596,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -7494,7 +7618,7 @@ Response
         "action": {
           "callType": "call",
           "from": "0x28c6c06298d514db089934071355e5743bf21d60",
-          "gas": "0x2fa9e78",
+          "gas": "0xbeb6ff8",
           "input": "0x",
           "to": "0x000000000000000000000000000000000000dead",
           "value": "0x186a0"
@@ -7780,7 +7904,6 @@ params: [{
   "fromBlock": "0x2ed0c4", // 3068100
   "toBlock": "0x2ed128", // 3068200
   "toAddress": ["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],
-  "after": 1000,
   "count": 100
 }]
 ```
@@ -7794,7 +7917,7 @@ params: [{
 Request
 
 ```bash
-curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"after":1000,"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
+curl --data '{"method":"trace_filter","params":[{"fromBlock":"0x2ed0c4","toBlock":"0x2ed128","toAddress":["0x8bbB73BCB5d553B5A556358d27625323Fd781D37"],"count":100}],"id":1,"jsonrpc":"2.0"}' -H "Content-Type: application/json" -X POST localhost:8545
 ```
 
 Response
@@ -7923,6 +8046,27 @@ Response
   "id": 1,
   "jsonrpc": "2.0",
   "result": [
+    {
+      "action": {
+        "callType": "call",
+        "from": "0x83806d539d4ea1c140489a06660319c9a303f874",
+        "gas": "0x1a1f8",
+        "input": "0x",
+        "to": "0x1c39ba39e4735cb65978d4db400ddd70a72dc750",
+        "value": "0x7a16c911b4d00000"
+      },
+      "blockHash": "0x7eb25504e4c202cf3d62fd585d3e238f592c780cca82dacb2ed3cb5b38883add",
+      "blockNumber": 3068185,
+      "result": {
+        "gasUsed": "0x2982",
+        "output": "0x"
+      },
+      "subtraces": 2,
+      "traceAddress": [],
+      "transactionHash": "0x17104ac9d3312d8c136b7f44d4b8b47852618065ebfa534bd2d3b5ef218ca1f3",
+      "transactionPosition": 2,
+      "type": "call"
+    },
     {
       "action": {
         "callType": "call",

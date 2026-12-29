@@ -109,11 +109,17 @@ func processDownloadedBlockBatches(
 					if storeErr == nil {
 						storeErr = errors.New("anchor envelope not stored")
 					}
+					if errors.Is(storeErr, eth2.ErrInvalidEnvelopeSignature) {
+						storeErr = &network2.InvalidEnvelopeError{Root: blockRoot, Err: storeErr}
+					}
 					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, storeErr)
 				}
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
+					if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+						err = &network2.InvalidEnvelopeError{Root: blockRoot, Err: err}
+					}
 					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
@@ -362,21 +368,21 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	lastProgressTime := time.Now()
 	lastProgressSlot := currentSlot.Load()
 	endedAtTip := false
-	importTip := func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) bool {
+	importTip := func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 		if _, known := cfg.forkChoice.GetHeader(root); !known {
-			return false
+			return false, nil
 		}
 		if envelope == nil {
-			return true
+			return true, nil
 		}
-		// The apply checks data availability before the signature, and may not check the signature at all.
+		// Validate before the apply, so that only a valid envelope counts as arrived.
 		err := cfg.forkChoice.ValidateExecutionPayloadEnvelopeForGossip(envelope)
 		if err == nil {
 			err = cltypes.ValidateExecutionPayloadEnvelopeBidCommitments(cfg.beaconCfg, tip, envelope)
 		}
 		if err != nil {
 			logger.Debug("[Caplin] forward sync: tip envelope failed validation", "slot", tip.Block.Slot, "root", root, "err", err)
-			return false
+			return false, err
 		}
 		cfg.forkChoice.RecordExecutionPayloadArrival(root, tip.Block.Slot, receivedAt)
 		err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, tip.Block, root, envelope, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), true)
@@ -388,9 +394,9 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 					logger.Warn("[Caplin] forward sync: failed to schedule the tip's column download", "slot", tip.Block.Slot, "root", root, "err", err)
 				}
 			}
-			return true
+			return true, nil
 		}
-		return err == nil
+		return err == nil, err
 	}
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
@@ -481,8 +487,6 @@ func setHeadStateFromForkChoice(cfg *Cfg, logger log.Logger) {
 }
 
 // anchorEnvelopeMatches reports whether env is the execution payload envelope for anchorRoot.
-// The checkpoint endpoint serves the server's current finalized envelope, which may be for a
-// newer block than a local resume anchor; a non-matching envelope must not be accepted.
 func anchorEnvelopeMatches(env *cltypes.SignedExecutionPayloadEnvelope, anchorRoot common.Hash) bool {
 	return env != nil && env.Message != nil && env.Message.BeaconBlockRoot == anchorRoot
 }
@@ -598,7 +602,7 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 		log.Debug("[ensureAnchorEnvelopeOnce] anchor state not available, skipping", "err", err)
 		return nil
 	}
-	if anchorBlockPredatesGloas(anchorState) {
+	if anchorHasNoEnvelope(anchorState) {
 		return nil
 	}
 	bid := anchorState.GetLatestExecutionPayloadBid()
@@ -623,6 +627,9 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 	fromDisk := env != nil
 	if fromDisk {
 		cfg.gloasHeldAnchor = heldAnchorEnvelope{}
+		if err := validate(env); err != nil {
+			return fmt.Errorf("invalid anchor envelope: %w", err)
+		}
 	} else {
 		if child != nil {
 			checked, err := childProposerSignature(cfg.beaconCfg, anchorState, child)()
@@ -642,14 +649,13 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 			httpCtx, cancel = context.WithTimeout(fetchCtx, time.Until(deadline)/2)
 			defer cancel()
 		}
-		httpEnv := checkpoint_sync.FetchFinalizedEnvelope(httpCtx, cfg.beaconCfg, cfg.caplinConfig)
-		if anchorEnvelopeMatches(httpEnv, anchorRoot) {
+		env = checkpoint_sync.FetchAnchorEnvelope(httpCtx, cfg.beaconCfg, cfg.caplinConfig, anchorRoot, validate)
+		if env != nil {
 			log.Info("[Caplin] Anchor envelope fetched via HTTP checkpoint sync", "anchorSlot", anchorSlot)
-			env = httpEnv
 		} else {
 			// Fall back to P2P (root-specific request)
-			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
-			envMap, err := network2.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
+			log.Info("[Caplin] HTTP anchor envelope unavailable, trying P2P...", "anchorSlot", anchorSlot)
+			envMap, _, err := network2.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
 				if cause := context.Cause(fetchCtx); cause != nil {
 					err = cause
@@ -660,11 +666,8 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 		}
 	}
 	if env == nil {
-		log.Info("[Caplin] Anchor envelope not received (block may be EMPTY)", "anchorSlot", anchorSlot)
+		log.Info("[Caplin] Anchor envelope unavailable", "anchorSlot", anchorSlot, "anchorRoot", anchorRoot)
 		return nil // Not fatal — if EMPTY, envelope doesn't exist
-	}
-	if err := validate(env); err != nil {
-		return fmt.Errorf("invalid anchor envelope: %w", err)
 	}
 
 	// Ordinary envelope import needs the block body. Checking the envelope against the
@@ -770,27 +773,9 @@ func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconS
 }
 
 func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchorState *state.CachingBeaconState, env *cltypes.SignedExecutionPayloadEnvelope, slot uint64) error {
-	var pk [48]byte
-	if env.Message.BuilderIndex == clparams.BuilderIndexSelfBuild {
-		proposerIndex := anchorState.LatestBlockHeader().ProposerIndex
-		validator, err := anchorState.ValidatorForValidatorIndex(int(proposerIndex))
-		if err != nil {
-			return fmt.Errorf("proposer validator: %w", err)
-		}
-		pk = validator.PublicKey()
-	} else {
-		builders := anchorState.GetBuilders()
-		if builders == nil {
-			return errors.New("builders not found")
-		}
-		if env.Message.BuilderIndex >= uint64(builders.Len()) {
-			return fmt.Errorf("builder index %d out of range", env.Message.BuilderIndex)
-		}
-		builder := builders.Get(int(env.Message.BuilderIndex))
-		if builder == nil {
-			return errors.New("builder not found")
-		}
-		pk = builder.Pubkey
+	pk, err := forkchoice.EnvelopeSignerPubkey(anchorState, env.Message.BuilderIndex, anchorState.LatestBlockHeader().ProposerIndex)
+	if err != nil {
+		return err
 	}
 	epoch := state.GetEpochAtSlot(beaconCfg, slot)
 	domain, err := anchorState.GetDomain(beaconCfg.DomainBeaconBuilder, epoch)
