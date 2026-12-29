@@ -194,7 +194,7 @@ type columnHandlerFixture struct {
 
 // newColumnHandlerFixture requests columns 0..columns-1 for every block; the fake store reports all of them as stored.
 // The fake clock moves by step for each streamed sidecar and by whatever a test sets in the stream's beforeFirstRead hook.
-func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *columnHandlerFixture {
+func newColumnHandlerFixture(t testing.TB, step time.Duration, columns int) *columnHandlerFixture {
 	t.Helper()
 	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
 	initDataColumnSidecarTestConfig.Do(func() {

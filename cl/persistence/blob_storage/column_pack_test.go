@@ -1373,6 +1373,49 @@ func TestAnOpenPackedColumnKeepsReadingAcrossARewrite(t *testing.T) {
 	require.Equal(t, []uint64{0, 2, 3}, packedColumns(t, fs, slot, root, 128))
 }
 
+func TestColumnResponseDuringPackReplacement(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.Hash{1}
+	s := implOf(newBatchHarness(t, compactionFS(t)))
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1, 2)))
+	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 3, createTestDataColumnSidecar(slot, 3)))
+	var want bytes.Buffer
+	for _, i := range []uint64{0, 3, 2} {
+		require.NoError(t, s.WriteStream(&want, slot, root, i))
+	}
+	response := NewColumnResponse(s)
+	defer response.Close()
+	var got bytes.Buffer
+	whileStreaming := func(column uint64, change func() error) {
+		t.Helper()
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		done := make(chan error, 1)
+		go func() {
+			err := response.WriteStream(writer, slot, root, column)
+			done <- writer.CloseWithError(err)
+		}()
+		_, err := io.CopyN(&got, reader, 1)
+		require.NoError(t, err)
+		changed := make(chan error, 1)
+		go func() { changed <- change() }()
+		require.NoError(t, waitForResult(t, changed))
+		_, err = io.Copy(&got, reader)
+		require.NoError(t, err)
+		require.NoError(t, waitForResult(t, done))
+	}
+	whileStreaming(0, func() error { return s.compactColumns(t.Context(), slot, root) })
+	whileStreaming(3, func() error { return s.RemoveColumnSidecars(t.Context(), slot, root, 1) })
+	exists, err := response.Exists(t.Context(), slot, root, 1)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 1), os.ErrNotExist)
+	require.NoError(t, response.WriteStream(&got, slot, root, 2))
+	require.Equal(t, want.Bytes(), got.Bytes())
+	require.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 2), os.ErrNotExist)
+}
+
 func TestReadersSeeACompletePackDuringARewrite(t *testing.T) {
 	const slot, roots, columns = batchTestSlot, 4, 8
 	mem := afero.NewMemMapFs()

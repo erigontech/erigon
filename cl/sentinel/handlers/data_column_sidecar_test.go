@@ -62,6 +62,98 @@ import (
 
 var initDataColumnSidecarTestConfig sync.Once
 
+func TestPackedColumnResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		serve func(*columnHandlerFixture, *testing.T) error
+		roots []common.Hash
+	}{
+		{"range", (*columnHandlerFixture).serveByRange, []common.Hash{{1}, {2}}},
+		{"root", (*columnHandlerFixture).serveByRoot, []common.Hash{{0x42}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serve := func(packed bool) ([]byte, *columnPackFS) {
+				f := newColumnHandlerFixture(t, 0, 4)
+				fs := &columnPackFS{Fs: afero.NewMemMapFs()}
+				store := blob_storage.NewDataColumnStore(fs, f.handlers.beaconConfig, beaconevents.NewEventEmitter())
+				f.handlers.dataColumnStorage = store
+				for slot, root := range tc.roots {
+					var columns []*cltypes.DataColumnSidecar
+					for i := range 3 {
+						sidecar := cltypes.NewDataColumnSidecar()
+						sidecar.Index = uint64(i)
+						sidecar.SignedBlockHeader.Header.Slot = uint64(slot)
+						if packed && i == 1 {
+							sidecar.KzgCommitmentsInclusionProof = solid.NewHashVector(cltypes.CommitmentBranchSize)
+						}
+						if !packed && i == 2 {
+							sidecar.SignedBlockHeader.Signature[0] = 1
+						}
+						columns = append(columns, sidecar)
+					}
+					if packed {
+						require.NoError(t, store.WriteColumnSidecarsBatch(t.Context(), root, columns))
+						columns[2].SignedBlockHeader.Signature[0] = 1
+						var override bytes.Buffer
+						require.NoError(t, ssz_snappy.EncodeAndWrite(&override, columns[2]))
+						require.NoError(t, afero.WriteFile(fs, "0/"+root.String()+"_2", override.Bytes(), 0o600))
+					} else {
+						for i, sidecar := range columns {
+							require.NoError(t, store.WriteColumnSidecars(t.Context(), root, int64(i), sidecar))
+						}
+					}
+				}
+				require.NoError(t, tc.serve(f, t))
+				return f.stream.response.Bytes(), fs
+			}
+			loose, _ := serve(false)
+			packed, fs := serve(true)
+			columns, _ := decodeColumnChunks(t, loose)
+			require.Len(t, columns, 3*len(tc.roots))
+			require.Equal(t, loose, packed)
+			require.Zero(t, fs.live)
+			require.Equal(t, 1, fs.peak)
+			require.Equal(t, len(tc.roots), fs.opens)
+		})
+	}
+}
+
+func TestPackedColumnResponseClosesOnEarlyReturn(t *testing.T) {
+	for _, mode := range []string{"refuse", "range write error", "root write error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newColumnHandlerFixture(t, 0, 3)
+			fs := &columnPackFS{Fs: afero.NewMemMapFs()}
+			cfg := f.handlers.beaconConfig
+			store := blob_storage.NewDataColumnStore(fs, cfg, beaconevents.NewEventEmitter())
+			f.handlers.dataColumnStorage = store
+			root := common.Hash{1}
+			if mode == "root write error" {
+				root = common.Hash{0x42}
+			}
+			columns := []*cltypes.DataColumnSidecar{cltypes.NewDataColumnSidecar(), cltypes.NewDataColumnSidecar()}
+			columns[1].Index = 1
+			require.NoError(t, store.WriteColumnSidecarsBatch(t.Context(), root, columns))
+			f.stream.failWriteDeadlineAt = 2
+			switch mode {
+			case "refuse":
+				state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
+				state.RaiseAdvertisedCgc(cfg.NumberOfCustodyGroups)
+				state.SetEarliestAvailableSlot(1)
+				f.handlers.peerdasStateReader = state
+				f.handlers.me = new(enode.LocalNode)
+				require.NoError(t, f.serveByRange(t))
+				requireColumnResourceUnavailable(t, f.stream.response.Bytes())
+			case "range write error":
+				require.ErrorIs(t, f.serveByRange(t), errTestWriteDeadline)
+			case "root write error":
+				require.ErrorIs(t, f.serveByRoot(t), errTestWriteDeadline)
+			}
+			require.Equal(t, 1, fs.opens)
+			require.Zero(t, fs.live)
+		})
+	}
+}
+
 func TestRequestCost(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
