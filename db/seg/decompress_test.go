@@ -1457,7 +1457,6 @@ func TestGetterNextRejectsUnderflowedWordLen(t *testing.T) {
 }
 
 func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
-	// A 0x80 byte starts a varint that never terminates; 0x01 is a complete one-byte varint.
 	patternDict := func(dict ...byte) []byte {
 		aux := make([]byte, 24+len(dict)+8)                       // trailing bytes hold the position dict size
 		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict))) // pattern dict size in bytes
