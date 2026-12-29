@@ -536,6 +536,17 @@ func runStartupPrune(t *testing.T, a *Antiquary, cursor uint64) {
 
 func TestIndexBeaconSnapshotsRejectsStaleOffset(t *testing.T) {
 	const last = snaptype.CaplinMergeLimit - 1
+	checkShortBeaconSegment(t, last+1, fmt.Sprintf("cannot read ID %d at offset", last))
+}
+
+func TestIndexBeaconSnapshotsRejectsShortIndex(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	checkShortBeaconSegment(t, last, fmt.Sprintf("slot %d is at or after the index end %d", last, last))
+}
+
+func checkShortBeaconSegment(t *testing.T, indexedWords int, wantErr string) {
+	t.Helper()
+	const last = snaptype.CaplinMergeLimit - 1
 	a, _ := antiquaryWithBlockSegments(t, 0, 0)
 	f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, last+1)
 	writeSegment := func(words int) {
@@ -547,16 +558,18 @@ func TestIndexBeaconSnapshotsRejectsStaleOffset(t *testing.T) {
 		}
 		require.NoError(t, c.Compress())
 	}
-	writeSegment(last + 1)
+	writeSegment(indexedWords)
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, a.dirs.Tmp, &background.Progress{}, log.LvlDebug, a.logger))
-	writeSegment(last)
+	if indexedWords > last {
+		writeSegment(last)
+	}
 	seedPruneBlocks(t, a, last-1, last)
 	require.NoError(t, a.sn.OpenFolder())
 	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteLastBeaconSnapshot(tx, last-1)
 	}))
 	_, err := rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, a.sn.ReadHeaderWithCoverage, antiquaryIndexBatchSlots, nil, a.logger)
-	assert.ErrorContains(t, err, fmt.Sprintf("cannot read ID %d at offset", last))
+	assert.ErrorContains(t, err, wantErr)
 	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
 		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
 		require.NoError(t, err)

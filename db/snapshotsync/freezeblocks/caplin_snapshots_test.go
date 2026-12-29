@@ -1710,6 +1710,28 @@ func checkMDBXBeaconReads(t *testing.T, method string, from uint64, slots ...uin
 	}
 }
 
+func TestVisibleSegmentGetSlotBounds(t *testing.T) {
+	const from, to = 10_000, 20_000
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, from, to, true, func(uint64) []byte { return nil })
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	view := sn.View()
+	defer view.Close()
+	segment, ok := view.BeaconBlocksSegment(from)
+	require.True(t, ok)
+	for _, slot := range []uint64{from, to - 1} {
+		word, err := segment.Get(slot)
+		require.NoError(t, err)
+		require.Nil(t, word)
+	}
+	_, err := segment.Get(from - 1)
+	require.ErrorContains(t, err, "slot 9999 is before the base data id 10000")
+	_, err = segment.Get(to)
+	require.ErrorContains(t, err, "slot 20000 is at or after the index end 20000")
+}
+
 func TestBeaconReadersBelowFirstSegment(t *testing.T) {
 	for _, method := range beaconReadMethods {
 		t.Run(method, func(t *testing.T) {
