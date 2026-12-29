@@ -1532,13 +1532,29 @@ func (f *ForkChoiceStore) reconcileStoredEnvelopeArrival(signed, stored *cltypes
 		return stored
 	}
 	if !receipt.validated && stored == nil {
-		var err error
-		if stored, err = f.forkGraph.ReadEnvelopeFromDisk(root); err != nil {
+		stored = f.readEnvelopeForReceipt(root)
+		if stored == nil {
 			return nil
 		}
 	}
 	if receipt.validated || stored.Equal(signed) {
 		f.RecordKnownEnvelopeArrival(signed, receipt.receivedAt)
+	}
+	return stored
+}
+
+// Index repair can finish from cached values before we verify the signed copy.
+func (f *ForkChoiceStore) retryEnvelopeReceipt(root common.Hash) {
+	if f.forkGraph.HasEnvelope(root) {
+		f.pendingEnvelopeReads.Add(root, struct{}{})
+	}
+}
+
+func (f *ForkChoiceStore) readEnvelopeForReceipt(root common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
+	stored, err := f.forkGraph.ReadEnvelopeFromDisk(root)
+	if err != nil || stored == nil || stored.Message == nil || stored.Message.Payload == nil {
+		f.retryEnvelopeReceipt(root)
+		return nil
 	}
 	return stored
 }
@@ -2082,6 +2098,10 @@ func (f *ForkChoiceStore) initPendingEnvelopeArrival() {
 		if err != nil {
 			panic(err)
 		}
+		f.pendingEnvelopeReads, err = lru.New[common.Hash, struct{}]("pending_execution_payload_reads", queueCacheSize)
+		if err != nil {
+			panic(err)
+		}
 	})
 }
 
@@ -2218,8 +2238,19 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 		receipt = f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
 	}
 	token, tracked, err := f.claimEnvelopeIndexRepair(common.Hash(beaconBlockRoot), signedEnvelope, applied)
-	if !receipt.receivedAt.IsZero() && (err == nil || receipt.validated) {
-		token.persisted = f.reconcileStoredEnvelopeArrival(signedEnvelope, token.persisted, receipt)
+	if !receipt.receivedAt.IsZero() {
+		if err == nil || receipt.validated {
+			token.persisted = f.reconcileStoredEnvelopeArrival(signedEnvelope, token.persisted, receipt)
+		} else if !f.pendingEnvelopeReceivedAt(signedEnvelope, time.Time{}).IsZero() {
+			f.retryEnvelopeReceipt(beaconBlockRoot)
+		}
+	}
+	// A sync delivery can finish the repair before the background retry runs.
+	if token.persisted != nil {
+		f.initPendingEnvelopeArrival()
+		if f.pendingEnvelopeReads.Remove(beaconBlockRoot) {
+			f.recordPendingEnvelopeArrival(token.persisted)
+		}
 	}
 	if err != nil {
 		if tracked {

@@ -959,6 +959,16 @@ func (f *ForkChoiceStore) recordPendingEnvelopeArrival(signed *cltypes.SignedExe
 }
 
 func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx context.Context, limit int) {
+	f.initPendingEnvelopeArrival()
+	reads := f.pendingEnvelopeReads.Keys()
+	readForRepair := func(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		// The index path already reconciles this copy. Try each root at most once per cycle.
+		if i := slices.Index(reads, root); i >= 0 {
+			reads = slices.Delete(reads, i, i+1)
+		}
+		return f.forkGraph.ReadEnvelopeFromDisk(root)
+	}
+
 	repairs := f.envelopeIndexRepairs.repairs()
 	for i := range repairs {
 		repair := repairs[i]
@@ -968,7 +978,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 		var persisted *cltypes.SignedExecutionPayloadEnvelope
 		var readErr error
 		if !repair.valuesKnown {
-			persisted, readErr = f.forkGraph.ReadEnvelopeFromDisk(repair.root)
+			persisted, readErr = readForRepair(repair.root)
 			if readErr != nil || persisted == nil || persisted.Message == nil || persisted.Message.Payload == nil {
 				if readErr == nil {
 					readErr = errors.New("persisted execution payload envelope is incomplete")
@@ -987,6 +997,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 				limit--
 				continue
 			}
+			f.pendingEnvelopeReads.Remove(repair.root)
 			f.recordPendingEnvelopeArrival(persisted)
 		}
 		_, indexed, err := f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, repair.root, envelopeForIndexRepair(repair), true)
@@ -998,7 +1009,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 			log.Warn("Failed to repair execution payload envelope indices", "blockRoot", repair.root, "err", err)
 		} else {
 			if repair.notify && persisted == nil {
-				persisted, readErr = f.forkGraph.ReadEnvelopeFromDisk(repair.root)
+				persisted, readErr = readForRepair(repair.root)
 				if readErr != nil || persisted == nil || persisted.Message == nil || persisted.Message.Payload == nil {
 					if f.forkGraph.HasEnvelope(repair.root) {
 						f.envelopeIndexRepairs.retryFailed(repair)
@@ -1008,6 +1019,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 					limit--
 					continue
 				}
+				f.pendingEnvelopeReads.Remove(repair.root)
 				f.recordPendingEnvelopeArrival(persisted)
 			}
 			f.envelopeIndexRepairs.complete(repair)
@@ -1016,6 +1028,19 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 			}
 		}
 		limit--
+	}
+
+	for _, root := range reads {
+		if limit <= 0 || ctx.Err() != nil {
+			return
+		}
+		if !f.pendingEnvelopeReads.Remove(root) {
+			continue
+		}
+		limit--
+		if stored := f.readEnvelopeForReceipt(root); stored != nil {
+			f.recordPendingEnvelopeArrival(stored)
+		}
 	}
 }
 

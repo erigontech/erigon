@@ -312,6 +312,7 @@ type ForkChoiceStore struct {
 	pendingEnvelopeArrivalOnce  sync.Once
 	pendingEnvelopeArrivalMu    sync.Mutex
 	pendingEnvelopeArrival      *statelru.Cache[pendingEnvelopeArrivalKey, pendingEnvelopeReceipt]
+	pendingEnvelopeReads        *statelru.Cache[common.Hash, struct{}]
 
 	// db is used to persist execution payload indices (block number/hash) when an envelope
 	// is accepted in OnExecutionPayload. May be nil (e.g. in tests), in which case the

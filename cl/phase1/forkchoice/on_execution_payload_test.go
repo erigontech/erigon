@@ -6673,11 +6673,12 @@ func TestImportKeepsReceiptOfStoredEnvelopeWithOneRead(t *testing.T) {
 
 func TestStoredReceiptAfterReadFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name                                             string
-		redeliver, overlap, mismatch, invalidate, credit bool
+		name                                                        string
+		redeliver, syncFirst, overlap, mismatch, invalidate, credit bool
 	}{
 		{name: "redelivery", redeliver: true, credit: true},
 		{name: "background repair", credit: true},
+		{name: "sync completes repair first", syncFirst: true, credit: true},
 		{name: "overlapping repair", overlap: true, credit: true},
 		{name: "different signature", mismatch: true},
 		{name: "invalidated before repair", invalidate: true},
@@ -6711,16 +6712,65 @@ func TestStoredReceiptAfterReadFailure(t *testing.T) {
 			if !tc.overlap {
 				require.Equal(t, int32(1), graph.reads.Load())
 				require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+				if tc.syncFirst {
+					require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), stored, false, false, deadline), ErrIgnore)
+				}
 				if tc.redeliver {
 					require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), stored, false, true, deadline), ErrIgnore)
 				} else {
 					f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 1)
 				}
 			}
+			f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 1)
 			require.Empty(t, f.envelopeIndexRepairs.repairs())
 			require.Equal(t, int32(2), graph.reads.Load())
 			require.Equal(t, tc.credit, f.ExecutionPayloadReceivedBefore(root, deadline))
 		})
+	}
+}
+
+func TestKnownIndexRepairRetriesStoredReceipt(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		cfg := &clparams.MainnetBeaconConfig
+		root := common.HexToHash("0x1234")
+		stored := validIngressEnvelope(cfg, root)
+		early := validIngressEnvelope(cfg, root)
+		if mismatch {
+			early.Signature[0] = 1
+		}
+		graph := &transientEnvelopeReadForkGraph{pendingRetryForkGraph: pendingRetryForkGraph{completed: root, completedEnvelope: stored}}
+		db := &transientViewDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+		f := &ForkChoiceStore{forkGraph: graph, beaconCfg: cfg, db: db}
+		deadline := time.Now()
+
+		// A failed index check leaves the values cached without a notification.
+		require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), stored, false, false, deadline), ErrIgnore)
+		db.fail.Store(true)
+		require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), stored, false, false, deadline), ErrExecutionPayloadEnvelopeIndicesPending)
+		repairs := f.envelopeIndexRepairs.repairs()
+		require.Len(t, repairs, 1)
+		require.True(t, repairs[0].valuesKnown)
+		require.False(t, repairs[0].notify)
+
+		db.fail.Store(false)
+		graph.fail.Store(true)
+		f.emitters = beaconevents.NewEventEmitter()
+		events := make(chan *beaconevents.EventStream, 4)
+		sub := f.emitters.Operation().Subscribe(events)
+		require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), early, false, true, deadline.Add(-time.Millisecond)), ErrIgnore)
+		require.Empty(t, f.envelopeIndexRepairs.repairs())
+		f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 1)
+		graph.fail.Store(false)
+		f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		f.RetryPendingExecutionPayloadEnvelopeIndices(ctx, 1)
+		require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+
+		f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 1)
+		require.Equal(t, !mismatch, f.ExecutionPayloadReceivedBefore(root, deadline))
+		require.Empty(t, events)
+		sub.Unsubscribe()
 	}
 }
 
