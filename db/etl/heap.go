@@ -63,8 +63,6 @@ func (h *Heap) Pop() *HeapElem {
 	return x
 }
 
-// ------ Copy-Paste of `container/heap/heap.go` without interface conversion
-
 // Init establishes the heap invariants required by the other routines in this package.
 // Init is idempotent with respect to the heap invariants
 // and may be called whenever the heap invariants may have been invalidated.
