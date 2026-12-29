@@ -311,6 +311,13 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 		return nil, fmt.Errorf("%s: %d", errExceedBlockRange, api.blockRangeLimit)
 	}
 
+	// A block keeps its hash only while the blocks below it keep theirs, so the hash of the last block
+	// tells a worker whether its own view has the whole range.
+	_, endHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(end)), tx, api.viewReader())
+	if err != nil {
+		return nil, err
+	}
+
 	numBlocks := end - begin + 1
 	var (
 		results = make([]*blockReplayResult, numBlocks)
@@ -328,9 +335,10 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	for _, tx := range workerTxs {
 		pend.Go(func() {
 			defer tx.Rollback()
+			viewErr := stillCanonical(tx, end, endHash)
 			for task := range jobs {
 				blockNumber := task.BlockNumber
-				if err := ctx.Err(); err != nil {
+				if err := cmp.Or(ctx.Err(), viewErr); err != nil {
 					results[task.idx] = &blockReplayResult{BlockNumber: task.BlockNumber, Error: err.Error()}
 					continue
 				}
@@ -446,24 +454,23 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	overrideBlockHash = make(map[uint64]common.Hash)
 
 	blockNumber := rpc.BlockNumber(blockNum)
-	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api._blockReader)
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
-	if err != nil || block == nil {
+	if err != nil {
 		return nil, err
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
 	}
 
 	replayTransactions = block.Transactions()
 	log.Debug("[replayBlock] replayTx", "length", len(replayTransactions))
 
 	header := block.HeaderNoCopy()
-
-	if header == nil {
-		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
-	}
 
 	timeout := api.OverlayReplayBlockTimeout
 	ctx, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
