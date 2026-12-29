@@ -148,7 +148,13 @@ func ComputeCompressedSerializedUint64ListDiff(w io.Writer, oldVal, newVal []byt
 	// Run-length encode the deltas in a single pass
 	prevVal := delta(0)
 	count := uint32(1)
+	const blockSize = 256
 	for i := 8; i < len(newVal); i += 8 {
+		if i%blockSize == 0 && prevVal == 0 && i <= len(oldVal)-blockSize && bytes.Equal(oldVal[i:i+blockSize], newVal[i:i+blockSize]) {
+			count += blockSize / 8
+			i += blockSize - 8
+			continue
+		}
 		if d := delta(i); d == prevVal {
 			count++
 		} else {

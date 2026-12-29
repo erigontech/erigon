@@ -62,6 +62,47 @@ func TestDiff64(t *testing.T) {
 	require.Equal(t, old, new3[:len(old)])
 }
 
+func TestDiff64Runs(t *testing.T) {
+	const max = ^uint64(0)
+	for _, tc := range []struct {
+		name   string
+		oldLen int
+		runs   []repeatedPatternEntry
+	}{
+		{"sparse", 259, []repeatedPatternEntry{{0, 63}, {max, 1}, {0, 129}, {1, 1}, {0, 65}}},
+		{"epoch", 257, []repeatedPatternEntry{{max, 128}, {1, 129}}},
+		{"growth", 129, []repeatedPatternEntry{{0, 130}, {32_000_000_000, 65}}},
+		{"initial", 0, []repeatedPatternEntry{{32_000_000_000, 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := bytes.Repeat([]byte{0xff}, 1+tc.oldLen*8)[1:]
+			var next, want []byte
+			for _, run := range tc.runs {
+				want = binary.BigEndian.AppendUint32(want, run.count)
+				want = binary.BigEndian.AppendUint64(want, run.val)
+				for range run.count {
+					var v uint64
+					if len(next) < len(old) {
+						v = max
+					}
+					next = binary.LittleEndian.AppendUint64(next, v+run.val)
+				}
+			}
+			var buf bytes.Buffer
+			require.NoError(t, ComputeCompressedSerializedUint64ListDiff(&buf, old, next))
+			diff := buf.Bytes()
+			require.Equal(t, uint32(len(tc.runs)), binary.BigEndian.Uint32(diff))
+			require.Equal(t, want, zstdDecompress(t, diff[4:]))
+			got, err := ApplyCompressedSerializedUint64ListDiff(old, nil, diff, false)
+			require.NoError(t, err)
+			require.Equal(t, next, got)
+			back, err := ApplyCompressedSerializedUint64ListDiff(next, nil, diff, true)
+			require.NoError(t, err)
+			require.Equal(t, old, back[:len(old)])
+		})
+	}
+}
+
 func validatorSetWithEffectiveBalances(t *testing.T, balances []uint64) *solid.ValidatorSet {
 	t.Helper()
 	set := solid.NewValidatorSet(len(balances))
