@@ -431,12 +431,8 @@ func (api *BaseAPI) guardLogRange(tx kv.TemporalTx, end uint64) (check func() er
 		if view == viewID {
 			return nil
 		}
-		canonical, err := stillCanonical(tx, last.number, last.hash)
-		if err == nil && !canonical {
-			err = fmt.Errorf("%w: block %d", errBlockNotCanonical, last.number)
-		}
 		viewID = view
-		return err
+		return stillCanonical(tx, last.number, last.hash)
 	}, nil
 }
 
