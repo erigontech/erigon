@@ -17,24 +17,11 @@
 package p2p
 
 import (
-	"bytes"
 	"strconv"
 	"testing"
 )
 
 var benchSizes = []int{512, 128 * 1024}
-
-func BenchmarkReadMsgCopyFresh(b *testing.B) {
-	for _, n := range benchSizes {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			data := make([]byte, n)
-			b.ReportAllocs()
-			for b.Loop() {
-				_ = bytes.Clone(data)
-			}
-		})
-	}
-}
 
 func BenchmarkReadMsgCopyPooled(b *testing.B) {
 	for _, n := range benchSizes {

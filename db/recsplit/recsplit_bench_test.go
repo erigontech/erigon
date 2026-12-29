@@ -81,55 +81,12 @@ func BenchmarkFindBijection(b *testing.B) {
 	}
 }
 
-func BenchmarkBuild(b *testing.B) {
-	b.ReportAllocs()
-	logger := log.New()
-	tmpDir := b.TempDir()
-	salt := uint32(1)
-	const KeysN = 1_000_000
-
-	// Pre-allocate all keys outside the benchmark loop
-	keys := make([][]byte, KeysN)
-	for j := range KeysN {
-		keys[j] = fmt.Appendf(nil, "key %d", j)
-	}
-	b.ResetTimer()
-	for i := 0; b.Loop(); i++ {
-		b.StopTimer()
-		indexFile := filepath.Join(tmpDir, fmt.Sprintf("index_%d", i))
-		rs, err := NewRecSplit(RecSplitArgs{
-			KeyCount:   KeysN,
-			BucketSize: 2000,
-			Salt:       &salt,
-			TmpDir:     tmpDir,
-			IndexFile:  indexFile,
-			LeafSize:   8,
-			NoFsync:    true,
-		}, logger)
-		if err != nil {
-			b.Fatal(err)
-		}
-		for j := range KeysN {
-			if err = rs.AddKey(keys[j], uint64(j*17)); err != nil {
-				b.Fatal(err)
-			}
-		}
-		b.StartTimer()
-		if err := rs.Build(b.Context()); err != nil {
-			b.Fatal(err)
-		}
-		b.StopTimer()
-		rs.Close()
-		b.StartTimer()
-	}
-}
-
 func BenchmarkAddKeyAndBuild(b *testing.B) {
 	b.ReportAllocs()
 	logger := log.New()
 	tmpDir := b.TempDir()
 	salt := uint32(1)
-	const KeysN = 1_000_000
+	KeysN := benchKeyCount()
 
 	keys := make([][]byte, KeysN)
 	for j := range KeysN {
@@ -180,7 +137,7 @@ func BenchmarkBuildParallel(b *testing.B) {
 	logger := log.New()
 	tmpDir := b.TempDir()
 	salt := uint32(1)
-	const KeysN = 1_000_000
+	KeysN := benchKeyCount()
 
 	keys := make([][]byte, KeysN)
 	for j := range KeysN {
@@ -221,4 +178,12 @@ func BenchmarkBuildParallel(b *testing.B) {
 			}
 		})
 	}
+}
+
+// benchKeyCount keeps -short runs, where CI runs every benchmark once, small.
+func benchKeyCount() int {
+	if testing.Short() {
+		return 100_000
+	}
+	return 1_000_000
 }

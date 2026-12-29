@@ -90,16 +90,3 @@ func BenchmarkLatestMessagesStoreScan(b *testing.B) {
 		}
 	}
 }
-
-func BenchmarkLatestMessagesStoreRLockedScan(b *testing.B) {
-	l := newPopulatedLatestMessagesStore(benchMainnetValidators)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		l.mu.RLock()
-		for j := range l.lenRLocked() {
-			_, _ = l.getRLocked(j)
-		}
-		l.mu.RUnlock()
-	}
-}
