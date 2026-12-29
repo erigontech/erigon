@@ -93,6 +93,11 @@ type TrustConfig struct {
 	// Nil leaves carried logs unguarded.
 	Ratchet *snapshotauth.LogRatchet
 
+	// Transition admits a peer whose credentials do not verify as a supplier
+	// of canonical files, never as a voter. Bytes are checked against the
+	// canonical info-hash, so where they come from needs no trust.
+	Transition bool
+
 	// ReverifyOnReconnect, when true, evicts a peer's cached trust on
 	// every disconnect so the next reconnect re-verifies the UCAN.
 	// Off by default (cheaper) but operators in adversarial

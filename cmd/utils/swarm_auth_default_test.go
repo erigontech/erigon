@@ -21,6 +21,8 @@ import (
 
 	g "github.com/anacrolix/generics"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/snapcfg"
 )
 
 func TestSwarmAuthFor_AForkIsPrivateUnlessTheOperatorSaysOtherwise(t *testing.T) {
@@ -31,4 +33,23 @@ func TestSwarmAuthFor_AForkIsPrivateUnlessTheOperatorSaysOtherwise(t *testing.T)
 func TestSwarmAuthFor_ARootChainIsPublicUnlessTheOperatorClosesIt(t *testing.T) {
 	require.False(t, swarmAuthFor(g.None[bool](), false))
 	require.True(t, swarmAuthFor(g.Some(true), false))
+}
+
+func TestTheTrustPostureIsStrictUnlessAskedForAuto(t *testing.T) {
+	p, err := trustPostureFor(SnapshotTrust.Value, false)
+	require.NoError(t, err)
+	require.Equal(t, snapcfg.TrustPostureStrict, p)
+}
+
+func TestSwarmAuthForcesTheStrictTrustPosture(t *testing.T) {
+	p, err := trustPostureFor("auto", false)
+	require.NoError(t, err)
+	require.Equal(t, snapcfg.TrustPostureAuto, p)
+
+	p, err = trustPostureFor("auto", true)
+	require.NoError(t, err)
+	require.Equal(t, snapcfg.TrustPostureStrict, p, "a closed swarm admits nobody unproven")
+
+	_, err = trustPostureFor("loose", false)
+	require.Error(t, err)
 }

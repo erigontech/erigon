@@ -54,3 +54,53 @@ func TestResolveTrustRoots_AnyIsGone(t *testing.T) {
 		require.Contains(t, err.Error(), "no longer")
 	}
 }
+
+func TestTransitionIsAShippedChainWithNoRootYet(t *testing.T) {
+	require.True(t, InTransition(networkname.Mainnet, TrustPostureAuto))
+	require.False(t, InTransition(networkname.Mainnet, TrustPostureStrict), "the safety valve turns it off")
+	require.False(t, InTransition("some-fork", TrustPostureAuto), "a chain no release ships a set for stays strict")
+
+	EmbeddedTrustRoots["unit-test-rooted-chain"] = "did:scid:vh:1:Root"
+	t.Cleanup(func() { delete(EmbeddedTrustRoots, "unit-test-rooted-chain") })
+	require.False(t, InTransition("unit-test-rooted-chain", TrustPostureAuto), "a chain leaves it when its root ships")
+}
+
+func TestParseTrustPosture(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want TrustPosture
+	}{{"", TrustPostureStrict}, {"auto", TrustPostureAuto}, {" Strict ", TrustPostureStrict}} {
+		got, err := ParseTrustPosture(c.in)
+		require.NoError(t, err, c.in)
+		require.Equal(t, c.want, got, c.in)
+	}
+	_, err := ParseTrustPosture("loose")
+	require.Error(t, err)
+}
+
+func TestPublicTrackersFollowTheTrustPosture(t *testing.T) {
+	const fork = "unit-test-fork"
+	for _, c := range []struct {
+		mode, chain string
+		posture     TrustPosture
+		swarmAuth   bool
+		withhold    bool
+	}{
+		{"auto", networkname.Mainnet, TrustPostureAuto, false, false},
+		{"", networkname.Mainnet, TrustPostureAuto, false, false},
+		{"auto", networkname.Mainnet, TrustPostureStrict, false, true},
+		{"auto", fork, TrustPostureAuto, false, true},
+		{"auto", networkname.Mainnet, TrustPostureStrict, true, true},
+		{"trust", fork, TrustPostureAuto, false, false},
+		{"off", networkname.Mainnet, TrustPostureAuto, false, true},
+	} {
+		withhold, err := WithholdPublicTrackers(c.mode, c.chain, c.posture, c.swarmAuth)
+		require.NoError(t, err, "%+v", c)
+		require.Equal(t, c.withhold, withhold, "%+v", c)
+	}
+
+	_, err := WithholdPublicTrackers("trust", networkname.Mainnet, TrustPostureStrict, true)
+	require.Error(t, err, "trusting public trackers contradicts a closed swarm")
+	_, err = WithholdPublicTrackers("maybe", networkname.Mainnet, TrustPostureAuto, false)
+	require.Error(t, err)
+}

@@ -982,3 +982,30 @@ func TestMayTrackExpiresWithTheVerdict(t *testing.T) {
 	s.markVerified("peer", now.Add(-time.Second), []byte("did:scid:y"), true)
 	require.False(t, s.mayTrack("peer", now))
 }
+
+func inTransition(c *TrustConfig, _ *trustHarness) { c.Transition = true }
+
+// In transition the shipped preverified set is canonical without votes, so a
+// peer that cannot prove a grant is still worth downloading from.
+func TestTrustGate_InTransitionAnUnprovenPeerSuppliesWithoutAVote(t *testing.T) {
+	te := newTrustEnv(t, inTransition)
+	issuers := recordIssuers(te)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "anon", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	node := makeSignedPeer(t, peer.key, enr.Manifest{InfoHash: v2Hash})
+	te.sentry.PublishPeerConnected(node)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "an unproven peer's manifest is used")
+	require.Equal(t, [][]byte{nil}, issuers(), "and it votes under no identity")
+}
+
+func TestTrustGate_InTransitionAProvenPeerStillVotes(t *testing.T) {
+	te := newTrustEnv(t, inTransition)
+	issuers := recordIssuers(te)
+	peer := newPeerIdentity(t)
+	v2Hash := te.seed(t, peer, "voter", te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot))
+
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 }, 2*time.Second, "a proven peer's manifest is used")
+	require.Equal(t, [][]byte{[]byte(peer.genesis.DID)}, issuers())
+}

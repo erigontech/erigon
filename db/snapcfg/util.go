@@ -1032,3 +1032,93 @@ func WebseedToUrl(s string) (_ string, err error) {
 	}
 	return after, nil
 }
+
+// TrustPosture selects how a node trusts snapshot publishers while chains
+// ship no root of their own.
+type TrustPosture string
+
+const (
+	// TrustPostureAuto runs a chain in transition until its embedded root ships.
+	TrustPostureAuto TrustPosture = "auto"
+	// TrustPostureStrict always demands a root, as every chain will once roots ship.
+	TrustPostureStrict TrustPosture = "strict"
+)
+
+// ParseTrustPosture reads --snapshot.trust; empty is strict.
+func ParseTrustPosture(s string) (TrustPosture, error) {
+	switch p := TrustPosture(strings.ToLower(strings.TrimSpace(s))); p {
+	case "", TrustPostureStrict:
+		return TrustPostureStrict, nil
+	case TrustPostureAuto:
+		return p, nil
+	default:
+		return "", fmt.Errorf("unknown snapshot trust posture %q: want %q or %q", s, TrustPostureAuto, TrustPostureStrict)
+	}
+}
+
+// InTransition reports whether chain runs in the transition posture: a release
+// ships its preverified set, which stands in for the root no release ships yet.
+func InTransition(chain string, posture TrustPosture) bool {
+	root, shipped := EmbeddedTrustRoots[chain]
+	return posture == TrustPostureAuto && shipped && strings.TrimSpace(root) == ""
+}
+
+// WithholdPublicTrackers reads --torrent.trackers.public. A public tracker
+// holds no grant and learns every info-hash we hold, so auto trusts one only
+// in transition, where the swarm is the public one.
+func WithholdPublicTrackers(mode, chain string, posture TrustPosture, swarmAuth bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto":
+		return swarmAuth || !InTransition(chain, posture), nil
+	case "trust":
+		if swarmAuth {
+			return true, fmt.Errorf("--torrent.trackers.public=trust contradicts --snapshot.swarm-auth: a closed swarm tells no outside tracker what it holds")
+		}
+		return false, nil
+	case "off":
+		return true, nil
+	default:
+		return true, fmt.Errorf("unknown --torrent.trackers.public %q: want auto, trust or off", mode)
+	}
+}
+
+// PinnedGenesisFor is EnsurePinnedGenesis, except that in transition the pin
+// follows the preverified set the running release ships: that set is the root
+// the chain does not have yet.
+func PinnedGenesisFor(snapDir, chain string, posture TrustPosture) (PreverifiedItems, error) {
+	if !InTransition(chain, posture) {
+		return EnsurePinnedGenesis(snapDir, chain)
+	}
+	cfg, known := KnownCfg(chain)
+	if !known || cfg == nil || len(cfg.Preverified.Items) == 0 {
+		return EnsurePinnedGenesis(snapDir, chain)
+	}
+	shipped := cfg.Preverified.Items
+	pinned, present, err := LoadPinnedGenesis(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	if present && sameItems(pinned, shipped) {
+		return pinned, nil
+	}
+	if err := WritePinnedGenesis(snapDir, shipped); err != nil {
+		return nil, err
+	}
+	return shipped, nil
+}
+
+func sameItems(a, b PreverifiedItems) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byName := make(map[string]string, len(a))
+	for _, it := range a {
+		byName[it.Name] = it.Hash
+	}
+	for _, it := range b {
+		if h, ok := byName[it.Name]; !ok || h != it.Hash {
+			return false
+		}
+	}
+	return true
+}
