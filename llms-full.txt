@@ -6968,6 +6968,8 @@ Returns the state root after each transaction of a canonical block. Every root i
 
 The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
 
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
+
 #### Parameters
 
 | Parameter | Type | Description |

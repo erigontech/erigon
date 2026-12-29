@@ -1106,7 +1106,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	if err != nil {
 		return nil, err
 	}
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 	fullEngine, ok := engine.(rules.Engine)
 	if !ok {
 		return nil, errors.New("engine does not support full rules.Engine interface")
