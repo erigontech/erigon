@@ -2295,6 +2295,43 @@ func TestGetPayloadBodiesServeBinaryTransactions(t *testing.T) {
 	}
 }
 
+// Unavailable bodies below the latest known block are served as null, also at the end of the
+// range; only the part of the range past the latest known block is left out.
+func TestGetBodiesByRangeUnavailableBodies(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	chainPack, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack))
+	err = m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chainPack.Blocks[:2] {
+			rawdb.DeleteBody(tx, block.Hash(), block.NumberU64())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		start, count uint64
+		want         []bool // whether each served entry holds a body
+	}{
+		{start: 1, count: 2, want: []bool{false, false}},
+		{start: 1, count: 5, want: []bool{false, false, true}},
+		{start: 4, count: 2, want: []bool{}},
+	} {
+		raw, err := m.ExecModule.GetBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		payload, err := m.ExecModule.GetPayloadBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		require.Len(t, raw, len(tc.want), "raw bodies %d+%d", tc.start, tc.count)
+		require.Len(t, payload, len(tc.want), "payload bodies %d+%d", tc.start, tc.count)
+		for i, present := range tc.want {
+			require.Equal(t, present, raw[i] != nil, "raw body %d", tc.start+uint64(i))
+			require.Equal(t, present, payload[i] != nil, "payload body %d", tc.start+uint64(i))
+		}
+	}
+}
+
 func TestGetPayloadBodiesEmptyBlockAccessList(t *testing.T) {
 	t.Parallel()
 	m, chainPack := newPayloadBodiesBALTestChain(t, chain.AllProtocolChanges)
