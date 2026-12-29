@@ -1483,6 +1483,8 @@ func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
 		"patternLength":       {patternDict(0x01, 0x80), "invalid pattern length varint"},
 		"positionDepth":       {positionDict(0x80), "invalid position depth varint"},
 		"positionValue":       {positionDict(0x01, 0x80), "invalid position varint"},
+		"widePattern":         {withWord(patternDict(0x80, 0x02, 1, 'a')), "depth=256"},
+		"widePosition":        {withWord(positionDict(0x80, 0x02, 1)), "posMaxDepth=256"},
 		"trailingPatterns":    {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
 		"missingPattern":      {withWord(patternDict(1, 1, 'a')), "missing pattern leaf"},
 		"missingPosition":     {withWord(positionDict(1, 1)), "missing position leaf"},
