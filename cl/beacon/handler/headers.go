@@ -165,9 +165,12 @@ func (a *ApiHandler) getHeader(w http.ResponseWriter, r *http.Request) (*beaconh
 	if signedHeader == nil || (slot != nil && signedHeader.Header.Slot != *slot) {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %s", chi.URLParam(r, "block_id")))
 	}
-	canonicalRoot, err := a.canonicalRootAt(tx, selectedRoot, selectedSlot, signedHeader.Header.Slot)
-	if err != nil {
-		return nil, err
+	canonicalRoot := root
+	if slot == nil {
+		canonicalRoot, err = a.canonicalRootAt(tx, selectedRoot, selectedSlot, signedHeader.Header.Slot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	canonical := blockId.Head() || canonicalRoot == root
 
@@ -188,8 +191,12 @@ func (a *ApiHandler) memoizedSelectedHead() (common.Hash, uint64) {
 }
 
 func (a *ApiHandler) canonicalRootAt(tx kv.Tx, selectedRoot common.Hash, selectedSlot, slot uint64) (common.Hash, error) {
+	finalizedSlot := a.forkchoiceStore.FinalizedSlot()
+	if selectedSlot < finalizedSlot {
+		selectedRoot = common.Hash{}
+	}
 	descendant := selectedRoot
-	if slot <= a.forkchoiceStore.FinalizedSlot() {
+	if slot <= finalizedSlot {
 		descendant = a.forkchoiceStore.FinalizedCheckpoint().Root
 	} else if slot >= selectedSlot && selectedRoot != (common.Hash{}) {
 		return selectedRoot, nil

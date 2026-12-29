@@ -341,6 +341,12 @@ func TestGetHeadersFinalizedBlockIsCanonical(t *testing.T) {
 		}
 	}
 	t.Run("selected head before the finalized block", func(t *testing.T) { check(t, blocks[0]) })
+	t.Run("slot id looks up the canonical root once", func(t *testing.T) {
+		calls := fcu.AncestorCalls.Load()
+		recorder := get(t, handler, "/eth/v1/beacon/headers/"+strconv.FormatUint(finalizedSlot, 10))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.EqualValues(t, 1, fcu.AncestorCalls.Load()-calls)
+	})
 	t.Run("no database row", func(t *testing.T) {
 		fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 			if root == finalizedRoot && slot >= finalizedSlot {
@@ -354,6 +360,29 @@ func TestGetHeadersFinalizedBlockIsCanonical(t *testing.T) {
 		check(t, blocks[0])
 		check(t, blocks[len(blocks)-1])
 	})
+}
+
+func TestGetHeadersSelectedHeadBeforeFinalizedSlot(t *testing.T) {
+	_, blocks, _, _, _, handler, _, syncData, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.enableMemoizedHeadState = true
+	selected, canonical := blocks[0], blocks[len(blocks)-1]
+	selectedRoot, err := selected.Block.HashSSZ()
+	require.NoError(t, err)
+	canonicalRoot, err := canonical.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal.Root = selectedRoot
+	fcu.FinalizedSlotVal = selected.Block.Slot + 1
+	require.Greater(t, canonical.Block.Slot, fcu.FinalizedSlotVal)
+	syncData.(*synced_data.SyncedDataManager).OnSelectedHead(selectedRoot, selected.Block.Slot)
+
+	slot := strconv.FormatUint(canonical.Block.Slot, 10)
+	for _, query := range []string{"/" + slot, "/0x" + common.Bytes2Hex(canonicalRoot[:]), "?slot=" + slot} {
+		recorder := get(t, handler, "/eth/v1/beacon/headers"+query)
+		require.Equal(t, http.StatusOK, recorder.Code, "query %q: %s", query, recorder.Body)
+		require.Contains(t, recorder.Body.String(), `"root":"0x`+common.Bytes2Hex(canonicalRoot[:]), "query %q", query)
+		require.Contains(t, recorder.Body.String(), `"canonical":true`, "query %q", query)
+		require.Contains(t, recorder.Body.String(), `"finalized":false`, "query %q", query)
+	}
 }
 
 func TestGetHeadHeaderIsCanonicalBeforeDatabasePromotion(t *testing.T) {
