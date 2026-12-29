@@ -1943,15 +1943,18 @@ func (f *ForkChoiceStore) pendingEnvelopeReceivedAt(envelope *cltypes.SignedExec
 	return receivedAt
 }
 
-func (f *ForkChoiceStore) forgetPendingEnvelopeArrival(envelope *cltypes.SignedExecutionPayloadEnvelope) {
+// forgetPendingEnvelopeArrival removes and returns the earliest parked receipt, or zero if absent.
+func (f *ForkChoiceStore) forgetPendingEnvelopeArrival(envelope *cltypes.SignedExecutionPayloadEnvelope) time.Time {
 	key, ok := pendingEnvelopeArrivalIdentity(envelope)
 	if !ok {
-		return
+		return time.Time{}
 	}
 	f.initPendingEnvelopeArrival()
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
+	receivedAt, _ := f.pendingEnvelopeArrival.Peek(key)
 	f.pendingEnvelopeArrival.Remove(key)
+	return receivedAt
 }
 
 func (f *ForkChoiceStore) initPendingEnvelopeArrival() {

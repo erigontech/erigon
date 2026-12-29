@@ -2842,3 +2842,51 @@ func TestExecutionPayloadServiceDuplicateSkipsRead(t *testing.T) {
 	impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
 	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now()))
 }
+
+func TestExecutionPayloadServiceQueuedDuringImport(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		mismatch, invalidated bool
+	}{
+		{name: "matching copy"},
+		{name: "different signature", mismatch: true},
+		{name: "invalidated", invalidated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				service, fcu := setupExecutionPayloadService(t)
+				impl := service.(*executionPayloadService)
+				if tc.invalidated {
+					impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
+				}
+				root := common.Hash{1}
+				envelope := newTestSignedEnvelope(100, root, 7)
+				fcu.Blocks[root] = newTestGloasBlock(100, 7)
+				deadline := time.Now()
+				impl.now = func() time.Time { return deadline }
+				release := make(chan struct{})
+				fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+					<-release
+					fcu.SetEnvelope(root, envelope)
+					return nil
+				}
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+				defer close(release)
+				synctest.Wait()
+				require.False(t, fcu.HasEnvelope(root))
+
+				// The earlier copy finishes queueing after gossip checked the queue.
+				early := *envelope
+				if tc.mismatch {
+					early.Signature[0] ^= 1
+				}
+				queued, err := impl.queuePendingEnvelope(root, &early, deadline.Add(-time.Millisecond))
+				require.NoError(t, err)
+				require.True(t, queued)
+				impl.pending.processPending(t.Context())
+				require.Zero(t, impl.pending.count.Load())
+				require.Equal(t, !tc.mismatch && !tc.invalidated, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+			})
+		})
+	}
+}

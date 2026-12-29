@@ -431,11 +431,15 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 	if s.forkchoiceStore.ExecutionPayloadReceivedBefore(root, receivedAt) {
 		return nil
 	}
-	if stored == nil && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) && s.forkchoiceStore.HasEnvelope(root) {
-		var err error
-		stored, err = s.forkchoiceStore.ReadEnvelopeFromDisk(root)
-		if err != nil {
-			return nil
+	if stored == nil && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
+		// A duplicate can enter the queue after gossip validation but before persistence.
+		stored, _ = s.forkchoiceStore.GetGossipEnvelope(root)
+		if s.forkchoiceStore.HasEnvelope(root) {
+			var err error
+			stored, err = s.forkchoiceStore.ReadEnvelopeFromDisk(root)
+			if err != nil {
+				return nil
+			}
 		}
 	}
 	if stored.Equal(incoming) && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {

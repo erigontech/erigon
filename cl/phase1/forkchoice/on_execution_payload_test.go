@@ -6387,3 +6387,34 @@ func TestParkedEnvelopeArrival(t *testing.T) {
 		})
 	}
 }
+
+func TestParkedEnvelopeEarlierReceiptDuringApply(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f := newPayloadVoteTestStore(t, root, false, false)
+	f.beaconCfg = cfg
+	f.forkGraph = &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: state, block: block}}
+	var err error
+	f.pendingEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	f.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+	deadline := time.Unix(1_700_000_000, 0)
+	f.QueuePendingExecutionPayloadEnvelope(envelope, deadline)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	f.engine = engine
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+			// Fork choice released the lock while waiting for the engine.
+			earlier := *envelope
+			f.QueuePendingExecutionPayloadEnvelope(&earlier, deadline.Add(-time.Millisecond))
+			return execution_client.PayloadStatusValidated, nil
+		})
+
+	f.applyPendingEnvelope(t.Context(), root, false)
+	stored, err := f.forkGraph.ReadEnvelopeFromDisk(root)
+	require.NoError(t, err)
+	require.True(t, stored.Equal(envelope))
+	require.False(t, f.pendingEnvelopes.Contains(root))
+	require.True(t, f.pendingEnvelopeReceivedAt(envelope, time.Time{}).IsZero())
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}

@@ -1147,7 +1147,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 	if !applied && !completedByAnother {
 		return nil, false, false
 	}
-	completedSameEnvelope := applied
+	completedSameEnvelope, sameSignature := applied, applied
 	if completedByAnother {
 		persisted, err := f.forkGraph.ReadEnvelopeFromDisk(blockRoot)
 		if err != nil {
@@ -1155,12 +1155,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 		}
 		// Matching the message completes the retry. Only the exact signed copy earns arrival credit.
 		completedSameEnvelope = persisted != nil && persisted.Message.Equal(pending.Message)
-		if !local && completedSameEnvelope && persisted.Signature == pending.Signature {
-			receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{})
-			if !receivedAt.IsZero() && !f.ExecutionPayloadInvalidated(blockRoot, pending.Message.Payload.BlockHash) {
-				f.recordExecutionPayloadArrival(blockRoot, pending.Message.Payload.SlotNumber, receivedAt)
-			}
-		}
+		sameSignature = completedSameEnvelope && persisted.Signature == pending.Signature
 	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
@@ -1173,7 +1168,11 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 		return nil, false, false
 	}
 	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
+		// An identical copy may have lowered the receipt time while NewPayload ran.
+		receivedAt := f.forgetPendingEnvelopeArrival(pending)
+		if sameSignature && !receivedAt.IsZero() && !f.ExecutionPayloadInvalidated(blockRoot, pending.Message.Payload.BlockHash) {
+			f.recordExecutionPayloadArrival(blockRoot, pending.Message.Payload.SlotNumber, receivedAt)
+		}
 	}
 	return pending, local, applied
 }
