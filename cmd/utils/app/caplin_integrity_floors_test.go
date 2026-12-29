@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -163,6 +164,27 @@ func TestCaplinBlobCheckWithArchiveStartInsideServingWindow(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestCaplinBlobCheckAfterReducingArchiveToWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 1_250
+	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	genesisTime := uint64(time.Now().Unix()) - 44_000*cfg.SecondsPerSlot
+	const start = 15_000
+	for _, retention := range []clparams.CaplinRetention{
+		{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: start}},
+		{Blocks: true},
+	} {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteCaplinRetention(tx, retention)
+		}))
+		floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, start, log.New())
+		require.NoError(t, err)
+		err = integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
+		require.NoError(t, err, retention.Flags())
+	}
+}
+
 func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
@@ -192,6 +214,22 @@ func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCaplinArchiveDoesNotNeedGenesisTime(t *testing.T) {
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+	retention := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteCaplinRetention(tx, retention)
+	}))
+
+	floors, err := readCaplinIntegrityFloors(t.Context(), db, &clparams.MainnetBeaconConfig, func() (*uint64, error) {
+		return nil, errors.New("unreadable genesis")
+	}, 0, log.New())
+	require.NoError(t, err)
+	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobArchive: true}, floors)
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
@@ -238,4 +276,14 @@ func TestCaplinIntegrityUsesPendingRetention(t *testing.T) {
 	floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobs: 9_000_000, blobArchive: true}, floors)
+}
+
+func TestCaplinBlobCheckRequiresTheDenebSegmentAfterReducingArchive(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 412
+	cfg.MinEpochsForBlobSidecarsRequests = 1_250
+	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	floors := caplinFloorsAt(clparams.CaplinRetention{Blocks: true}, &cfg, 44_000, 10_005)
+	err := integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
+	require.ErrorContains(t, err, "missing blob snapshot coverage 13184-20000")
 }

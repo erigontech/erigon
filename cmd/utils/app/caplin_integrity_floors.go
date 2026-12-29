@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 type caplinIntegrityFloors struct {
@@ -39,6 +40,9 @@ func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.Beac
 	blobFloor := retention.Sidecars.Slot
 	if !retention.Sidecars.Archive {
 		blobFloor = beaconCfg.BlobBackfillFloor(currentSlot, retention.Sidecars)
+		if blobsFromSlot > 0 {
+			blobsFromSlot = snaptype.FirstBlobSegmentStart(beaconCfg.DenebForkEpoch*beaconCfg.SlotsPerEpoch, blobsFromSlot)
+		}
 	}
 	return caplinIntegrityFloors{
 		blocksFromZero: retention.Blocks,
@@ -63,16 +67,20 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 		}
 	}
 	if retention == nil {
-		return caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobs: blobsFromSlot, blobArchive: true}, nil
+		keepAll := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+		return caplinFloorsAt(keepAll, beaconCfg, 0, blobsFromSlot), nil
 	}
-	genesisTime, err := loadGenesisTime()
-	if err != nil {
-		return caplinIntegrityFloors{}, err
+	var currentSlot uint64
+	if !retention.Sidecars.Archive {
+		genesisTime, err := loadGenesisTime()
+		if err != nil {
+			return caplinIntegrityFloors{}, err
+		}
+		if genesisTime == nil {
+			genesisTime = &beaconCfg.MinGenesisTime
+		}
+		currentSlot = eth_clock.NewEthereumClock(*genesisTime, common.Hash{}, beaconCfg).GetCurrentSlot()
 	}
-	if genesisTime == nil {
-		genesisTime = &beaconCfg.MinGenesisTime
-	}
-	currentSlot := eth_clock.NewEthereumClock(*genesisTime, common.Hash{}, beaconCfg).GetCurrentSlot()
 	floors := caplinFloorsAt(*retention, beaconCfg, currentSlot, blobsFromSlot)
 	logger.Info("[integrity] using Caplin retention", "flags", retention.Flags(), "blobsFrom", floors.blobs)
 	return floors, nil
