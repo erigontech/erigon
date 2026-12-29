@@ -564,6 +564,42 @@ func TestSeekExactAfterClearBucket(t *testing.T) {
 	assert.Nil(t, val)
 }
 
+func TestDeleteCurrentAfterClearTable(t *testing.T) {
+	for _, tc := range []struct{ table, nextKey string }{
+		{kv.HeaderNumber, "C"},
+		{kv.TblAccountHistoryVals, "B"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			require.NoError(t, tx.Put(tc.table, []byte("A"), []byte("1")))
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			c, err := batch.RwCursor(tc.table)
+			require.NoError(t, err)
+			defer c.Close()
+			k, _, err := c.SeekExact([]byte("A"))
+			require.NoError(t, err)
+			require.Equal(t, "A", string(k))
+
+			require.NoError(t, batch.ClearTable(tc.table))
+			require.NoError(t, batch.Put(tc.table, []byte("A"), []byte("1")))
+			require.NoError(t, batch.Put(tc.table, []byte("B"), []byte("2")))
+			require.NoError(t, batch.Put(tc.table, []byte(tc.nextKey), []byte("3")))
+			k, v, err := c.SeekExact([]byte("B"))
+			require.NoError(t, err)
+			require.Equal(t, "B", string(k))
+			require.Equal(t, "2", string(v))
+			require.NoError(t, c.DeleteCurrent())
+
+			want := []string{"A=1", tc.nextKey + "=3"}
+			require.Equal(t, want, tableRows(t, batch, tc.table))
+			require.NoError(t, batch.Flush(t.Context(), tx))
+			require.Equal(t, want, tableRows(t, tx, tc.table))
+		})
+	}
+}
+
 func TestFirstAfterClearBucket(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
