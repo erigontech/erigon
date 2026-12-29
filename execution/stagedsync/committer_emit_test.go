@@ -173,9 +173,9 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	const T = txIdx + 1
 	ver := state.Version{TxIndex: txIdx}
 	addr := accounts.InternAddress([20]byte{0xd5})
-	av := addr.Value()
+	slot := accounts.InternKey([32]byte{0x7})
 
-	wsA := newWS().selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
+	wsA := newWS().stor(addr, slot, ver, *uint256.NewInt(42)).selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
 	vmA := state.NewVersionMap(nil)
 	vmA.FlushWrites(wsA, true)
 
@@ -183,8 +183,10 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	vmB := state.NewVersionMap(nil)
 	vmB.FlushWrites(wsB, true)
 
-	got := emitTouchedUpdates(t, vmB, T, newMapStateReader(),
-		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))[string(av[:])]
+	updates := emitTouchedUpdates(t, vmB, T, newMapStateReader(),
+		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, updates[storPlainKey(addr, slot)])
+	got := updates[acctPlainKey(addr)]
 	require.Equal(t, *uint256.NewInt(7), got.Balance)
 	require.True(t, got.DeleteStorageSubtree, "a destruct in an earlier batch block must reset the storage subtree")
 }
