@@ -45,15 +45,15 @@ var errNotFound = errors.New("notfound")
 func (e *ExecModule) beginOverlayOrRo(ctx context.Context) (kv.TemporalTx, func(), error) {
 	for {
 		overlay := e.readOverlay()
+		tx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
+		if err != nil {
+			return nil, nil, err
+		}
 		if overlay == nil {
-			tx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
-			if err != nil {
-				return nil, nil, err
-			}
 			return tx, tx.Rollback, nil
 		}
-		if view, cleanup, err := e.beginOverlayView(ctx, overlay); view != nil || err != nil {
-			return view, cleanup, err
+		if view, stable := e.pinOverlay(tx, overlay); stable {
+			return view, tx.Rollback, nil
 		}
 	}
 }
@@ -76,21 +76,17 @@ func (e *ExecModule) overlayLocked() *membatchwithdb.MemoryMutation {
 	return sd.BlockOverlay()
 }
 
-func (e *ExecModule) beginOverlayView(ctx context.Context, overlay *membatchwithdb.MemoryMutation) (kv.TemporalTx, func(), error) {
-	roTx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
-	if err != nil {
-		return nil, nil, err
-	}
+func (e *ExecModule) pinOverlay(tx kv.TemporalTx, overlay *membatchwithdb.MemoryMutation) (kv.TemporalTx, bool) {
 	ok := false
-	defer kv.RollbackUnless(&ok, roTx)
+	defer kv.RollbackUnless(&ok, tx)
 	e.lock.RLock()
 	defer e.lock.RUnlock()
 	if e.overlayLocked() != overlay {
-		return nil, nil, nil
+		return nil, false
 	}
-	view := overlay.NewReadView(roTx)
+	view := overlay.NewReadView(tx)
 	ok = true
-	return view, roTx.Rollback, nil
+	return view, true
 }
 
 // resolveSegment converts optional (blockHash, blockNumber) to a concrete
