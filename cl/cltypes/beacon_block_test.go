@@ -711,8 +711,10 @@ func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
 }
 
 func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
-	const deneb = `{"aggregation_bits":"0x03","data":{}}`
-	const electra = `{"aggregation_bits":"0x03","data":{},"committee_bits":"0x0100000000000000"}`
+	data, err := json.Marshal(solid.AttestationData{})
+	require.NoError(t, err)
+	deneb := `{"aggregation_bits":"0x03","data":` + string(data) + `}`
+	electra := `{"aggregation_bits":"0x03","data":` + string(data) + `,"committee_bits":"0x0100000000000000"}`
 	denebJSON := []byte(`{"attestations":[` + deneb + `]}`)
 	electraJSON := []byte(`{"attestations":[` + electra + `]}`)
 	mixedJSON := []byte(`{"attestations":[` + deneb + `,` + electra + `]}`)
