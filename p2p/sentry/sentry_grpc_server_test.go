@@ -653,8 +653,12 @@ func TestSentryServerImpl_SetStatusInitPanic(t *testing.T) {
 // newTestPeerInfoWithEth returns a peer with a completed ETH handshake.
 func newTestPeerInfoWithEth(t *testing.T) (*PeerInfo, [64]byte) {
 	t.Helper()
-	var pubkey [64]byte
-	pubkey[0] = 0x01
+	return testPeerWithInfo(t, 1, nil)
+}
+
+func testPeerWithInfo(t *testing.T, key byte, info func([64]byte) any) (*PeerInfo, [64]byte) {
+	t.Helper()
+	pubkey := [64]byte{key}
 	id := enode.ID{}
 	copy(id[:], pubkey[:])
 
@@ -662,7 +666,7 @@ func newTestPeerInfoWithEth(t *testing.T) (*PeerInfo, [64]byte) {
 		{Name: eth.ProtocolName, Version: direct.ETH68},
 	}
 	protocols := []p2p.Protocol{
-		{Name: eth.ProtocolName, Version: direct.ETH68, Length: eth.ProtocolLengths[direct.ETH68]},
+		{Name: eth.ProtocolName, Version: direct.ETH68, Length: eth.ProtocolLengths[direct.ETH68], PeerInfo: info},
 	}
 	peer := p2p.NewPeerWithProtocols(id, pubkey, "test-peer", caps, protocols, false)
 
@@ -1509,7 +1513,7 @@ func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 
 	// Owned-by-another-sentry: eth Run for a different version populated
 	// this PeerInfo (shared PeerStore in shared-Server mode).
-	otherVersion, _ := newTestPeerInfoWithEth(t)
+	otherVersion, _ := testPeerWithInfo(t, 2, nil)
 	otherVersion.protocol = direct.ETH69
 	var otherKey [64]byte
 	otherKey[0] = 0x44
@@ -1518,6 +1522,7 @@ func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	reply, err := ss.Peers(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, reply.Peers, 1, "only the entry matching this sentry's eth version should be reported")
+	require.Equal(t, owned.peer.Info().ID, reply.Peers[0].Id)
 }
 
 // TestGrpcServer_CloseDoesNotStopExternalServer verifies that GrpcServer.Close
@@ -1752,6 +1757,7 @@ func TestGrpcServer_FindBestPeersWithPermit_FiltersVersion(t *testing.T) {
 
 	got := ss.findBestPeersWithPermit(10)
 	require.Len(t, got, 1, "findBestPeersWithPermit must only return peers matching this sentry's eth version")
+	require.Same(t, pi68, got[0])
 }
 
 // TestGrpcServer_FindPeerByMinBlock_FiltersVersion verifies that
@@ -2285,4 +2291,22 @@ func TestRun_LateExitKeepsReconnectedPeer(t *testing.T) {
 
 		require.Same(t, reconnected, ss.getPeer(id))
 	})
+}
+
+func TestGrpcServer_DelayedPenalty(t *testing.T) {
+	ss := &GrpcServer{ethVersion: direct.ETH68, statusData: &sentryproto.StatusData{NetworkId: 1}}
+	store := NewPeerStore()
+	ss.SetSharedPeerStore(store)
+	next, id := newTestPeerInfoWithEth(t)
+	// Peer.Info queries the protocol after PenalizePeer has selected the old session.
+	old, _ := testPeerWithInfo(t, id[0], func([64]byte) any {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.peers[id] = next
+		return nil
+	})
+	store.peers[id] = old
+	_, err := ss.PenalizePeer(t.Context(), &sentryproto.PenalizePeerRequest{PeerId: gointerfaces.ConvertHashToH512(id)})
+	require.NoError(t, err)
+	require.Same(t, next, ss.getPeer(id))
 }

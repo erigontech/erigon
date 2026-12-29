@@ -462,3 +462,30 @@ func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
 	require.False(t, pt.PeerMayHaveBALNum(id, 100))
 	require.Equal(t, []*PeerId{id}, pt.ListPeersMayMissBlockHash(hash))
 }
+
+func TestPeerTrackerReplayHistoryBound(t *testing.T) {
+	pt := newPeerTrackerTest(t).peerTracker
+	report := func(i uint64, missing bool) {
+		id := PeerIdFromUint64(i)
+		pt.PeerConnected(id)
+		if missing {
+			pt.BlockNumMissing(id, 100)
+		}
+		pt.resetPeers(nil)
+	}
+	report(1, true)
+	for i := uint64(2); i <= 1025; i++ {
+		report(i, false)
+	}
+	require.Equal(t, 1, pt.previousProgress.Len())
+	require.Equal(t, 1024, pt.withdrawnIdle.Len())
+	require.NotNil(t, pt.progress(*PeerIdFromUint64(1)))
+	for i := uint64(2); i <= 1025; i++ {
+		report(i, true)
+	}
+	require.Equal(t, 1024, pt.previousProgress.Len())
+	require.Nil(t, pt.progress(*PeerIdFromUint64(1)))
+	require.False(t, pt.progress(*PeerIdFromUint64(2)).peerMayHaveBlockNum(100))
+	pt.BlockNumPresent(PeerIdFromUint64(2), 100)
+	require.Equal(t, 1023, pt.previousProgress.Len())
+}

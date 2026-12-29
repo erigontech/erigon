@@ -56,15 +56,21 @@ type UnregisterFunc = event.UnregisterFunc
 type RegisterOpt func(*registerOptions)
 
 func WithReplayConnected(ctx context.Context, onReplay func(map[PeerId]int)) RegisterOpt {
+	return replayConnected(ctx, onReplay, false)
+}
+
+func replayConnected(ctx context.Context, onReplay func(map[PeerId]int), wait bool) RegisterOpt {
 	return func(opts *registerOptions) {
+		opts.waitForReplayShutdown = wait
 		opts.replayConnectedCtx = ctx
 		opts.onReplay = onReplay
 	}
 }
 
 type registerOptions struct {
-	replayConnectedCtx context.Context
-	onReplay           func(map[PeerId]int)
+	waitForReplayShutdown bool
+	replayConnectedCtx    context.Context
+	onReplay              func(map[PeerId]int)
 }
 
 func applyRegisterOptions(opts []RegisterOpt) *registerOptions {
@@ -161,6 +167,11 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 	if options.onReplay != nil {
 		ctx, cancel := context.WithCancel(options.replayConnectedCtx)
 		wait := ml.trackPeerSources(ctx, observer, options.onReplay)
+		// Only the tracker owner joins these goroutines. Public callbacks
+		// may unregister themselves while running on a source goroutine.
+		if !options.waitForReplayShutdown {
+			return UnregisterFunc(cancel)
+		}
 		return func() {
 			cancel()
 			wait()
@@ -282,16 +293,23 @@ func (ml *MessageListener) listenPeerEventsBackground(ctx context.Context) {
 }
 
 func (ml *MessageListener) listenPeerEvents(ctx context.Context, source sentryproto.SentryClient, suffix string, onReplay func(context.Context), handler func(*sentryproto.PeerEvent) error) {
+	// Opening a remote stream does not confirm that the server subscribed.
+	// The pump serializes opens and receives. An empty or failed replay leaves
+	// the old snapshot to expire under its original ten-second timer.
+	var pending func()
 	streamFactory := func(ctx context.Context, sentryClient sentryproto.SentryClient) (grpc.ClientStream, error) {
-		stream, err := sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
-		// Keep the previous snapshot during reconnect backoff.
-		if err == nil && onReplay != nil {
-			onReplay(ctx)
+		if onReplay != nil {
+			pending = func() { onReplay(ctx) }
 		}
-		return stream, err
+		return sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
 	}
-
-	streamMessages(ctx, ml, source, fmt.Sprintf("PeerEvents-%s", suffix), streamFactory, handler)
+	streamMessages(ctx, ml, source, fmt.Sprintf("PeerEvents-%s", suffix), streamFactory, func(msg *sentryproto.PeerEvent) error {
+		if pending != nil {
+			pending()
+			pending = nil
+		}
+		return handler(msg)
+	})
 }
 
 func (ml *MessageListener) notifyPeerEventObservers(peerEvent *sentryproto.PeerEvent) error {

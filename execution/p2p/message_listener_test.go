@@ -58,7 +58,7 @@ func expectPeerStream(t *testing.T, client *direct.MockSentryClient) *libsentry.
 }
 
 func TestPeerTrackerFailedReconnect(t *testing.T) {
-	for _, failure := range []string{"SetStatus", "PeerEvents"} {
+	for _, failure := range []string{"SetStatus", "PeerEvents", "Recv"} {
 		t.Run(failure, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newMessageListenerTest(t)
@@ -68,10 +68,13 @@ func TestPeerTrackerFailedReconnect(t *testing.T) {
 				client.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil)
 				first := expectPeerStream(t, client)
 				unavailable := status.Error(codes.Unavailable, "offline")
-				if failure == "SetStatus" {
+				switch failure {
+				case "SetStatus":
 					client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil)
 					client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
-				} else {
+				case "Recv":
+					expectPeerStream(t, client).Err(unavailable)
+				default:
 					client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
 				}
 				client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
@@ -91,9 +94,12 @@ func TestPeerTrackerFailedReconnect(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
-				time.Sleep(time.Second)
+				time.Sleep(4499 * time.Millisecond)
 				synctest.Wait()
-				require.Empty(t, tracker.ListPeers(), "the replacement stream has an empty replay")
+				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				require.Empty(t, tracker.ListPeers(), "a silent stream cannot extend the grace period")
 				test.ctxCancel()
 				require.ErrorIs(t, <-done, context.Canceled)
 			})
@@ -147,7 +153,10 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		synctest.Wait()
 		first.Close()
 		synctest.Wait()
-		time.Sleep(11 * time.Second)
+		time.Sleep(10*time.Second - time.Millisecond)
+		synctest.Wait()
+		require.ElementsMatch(t, []*PeerId{gone, shared, keep}, pt.ListPeers())
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		require.ElementsMatch(t, []*PeerId{shared, keep}, pt.ListPeers())
 		require.Equal(t, []*PeerId{shared}, pt.ListPeersMayHaveBlockNum(100))
@@ -201,10 +210,29 @@ func TestPeerTrackerStreamOverflowReplay(t *testing.T) {
 }
 
 func TestPeerTrackerStreamObserverPanic(t *testing.T) {
-	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
-		// A malformed event reaches the observer without a peer ID.
-		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect}))
-	}, false)
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		first := expectPeerStream(t, test.sentryClient)
+		second := expectPeerStream(t, test.sentryClient)
+		test.mockSentryStreams()
+		calls := 0
+		var unregister UnregisterFunc
+		unregister = test.messageListener.RegisterPeerEventObserver(func(*sentryproto.PeerEvent) {
+			calls++
+			if calls == 1 {
+				panic("observer failed")
+			}
+			unregister()
+			calls++
+		}, WithReplayConnected(test.ctx, func(map[PeerId]int) {}))
+		synctest.Wait()
+		for _, stream := range []*libsentry.SentryStreamS[*sentryproto.PeerEvent]{first, second} {
+			require.NoError(t, stream.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: PeerIdFromUint64(1).H512()}))
+			synctest.Wait()
+		}
+		require.Equal(t, 3, calls, "replacement callback must be able to unregister itself")
+	})
 }
 
 func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS[*sentryproto.PeerEvent]), checkDelay bool) {
@@ -232,7 +260,7 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 		}
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		require.Empty(t, tracker.ListPeers())
+		require.ElementsMatch(t, []*PeerId{keep, gone}, tracker.ListPeers())
 		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))
 		synctest.Wait()
 		time.Sleep(11 * time.Second) // An old expiry must not clear the new stream.
