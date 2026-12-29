@@ -284,7 +284,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, v
 		if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
 			return err
 		}
-		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides, rules); err != nil {
 			return err
 		}
 	}
@@ -468,7 +468,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
 				return err
 			}
-			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides, rules); err != nil {
 				return err
 			}
 		}
@@ -651,7 +651,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
 				return err
 			}
-			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides, rules); err != nil {
 				return err
 			}
 		}
@@ -710,14 +710,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	header := prepared.header
-	// State overrides are the request's pre-block base state, read through a reader every
-	// bundle call sees; each call runs in a fresh per-transaction state over one shared store.
-	reader := prepared.reader
-	if config.StateOverrides != nil {
-		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
-			return err
-		}
-	}
 	bs := state.NewBlockState(nil)
 
 	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
@@ -730,6 +722,14 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	rules := blockCtx.Rules(chainConfig)
+	// State overrides are the request's pre-block base state, read through a reader every
+	// bundle call sees; each call runs in a fresh per-transaction state over one shared store.
+	reader := prepared.reader
+	if config.StateOverrides != nil {
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides, rules); err != nil {
+			return err
+		}
+	}
 	if _, err := config.StateOverrides.ActivePrecompiles(rules); err != nil {
 		return err
 	}
