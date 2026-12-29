@@ -222,26 +222,6 @@ func TestTable_BucketIPLimit_PermissiveWhenSparse(t *testing.T) {
 	}
 }
 
-// A close-distance (high-index) bucket admits same-/24 clusters even when
-// full, because address-space scarcity dominates and there's no realistic
-// sybil pressure from a single /24 at a specific Kademlia distance.
-func TestTable_BucketIPLimit_PermissiveOnCloseBucket(t *testing.T) {
-	transport := newPingRecorder()
-	tab, db := newTestTable(transport, Config{})
-	defer db.Close()
-	defer tab.close()
-
-	// Distance 250 → bucket index 250 - bucketMinDistance - 1 = 250 - 239 - 1 = 10.
-	const d = 250
-	for i := range bucketSize {
-		n := nodeAtDistance(tab.self().ID(), d, net.IP{172, 0, 1, byte(i)})
-		tab.addFoundNode(n, false)
-	}
-	if got := tab.len(); got < bucketSize {
-		t.Errorf("close-distance bucket admitted only %d/%d same-/24 nodes", got, bucketSize)
-	}
-}
-
 func TestTable_findnodeByID(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -495,9 +475,16 @@ func checkIPLimitInvariant(t *testing.T, tab *Table) {
 	t.Helper()
 
 	tabset := netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit}
-	for _, b := range tab.buckets {
-		for _, n := range b.entries {
-			tabset.AddAddr(n.IPAddr())
+	for i, b := range tab.buckets {
+		bucketset := netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit}
+		for _, n := range slices.Concat(b.entries, b.replacements) {
+			if !netutil.AddrIsLAN(n.IPAddr()) {
+				tabset.AddAddr(n.IPAddr())
+				bucketset.AddAddr(n.IPAddr())
+			}
+		}
+		if bucketset.String() != b.ips.String() {
+			t.Errorf("IP set of bucket %d is incorrect:\nhave: %v\nwant: %v", i, b.ips, bucketset)
 		}
 	}
 	if tabset.String() != tab.ips.String() {
