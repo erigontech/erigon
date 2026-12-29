@@ -301,6 +301,33 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	require.False(r.ContainsHashProbe(1<<56, nil))
 }
 
+func TestShardedLookup(t *testing.T) {
+	var r ReaderSharded
+	rng := rand.New(rand.NewPCG(11, 17))
+	for _, shard := range []int{0, 127, 255} {
+		keys := make([]uint64, 8192)
+		for i := range keys {
+			keys[i] = uint64(shard)<<56 | rng.Uint64()>>8
+		}
+		keys[0] = uint64(shard) << 56
+		f, err := xorfilter.NewBinaryFuse[uint8](keys)
+		require.NoError(t, err)
+		require.Equal(t, xorfilterFirstSeed, f.Seed)
+		for _, seed := range []uint64{f.Seed, 0, f.Seed + 1} {
+			r.shards[shard] = *f
+			r.shards[shard].Seed = seed
+			require.Equal(t, r.ContainsHash(0), r.ContainsLookup(Lookup{}))
+			for _, key := range keys {
+				for _, v := range []uint64{key, key ^ 1, key ^ (1 << 56)} {
+					if got, want := r.ContainsLookup(NewLookup(v)), r.ContainsHash(v); got != want {
+						t.Fatalf("shard=%d seed=%d key=%x: got %t want %t", shard, seed, v, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestWriterShardedSingleShard(t *testing.T) {
 	require := require.New(t)
 	dir := t.TempDir()

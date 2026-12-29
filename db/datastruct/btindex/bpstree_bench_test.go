@@ -17,6 +17,53 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 )
 
+func BenchmarkBucketSeed(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		n, skip int
+		m       uint64
+	}{
+		{"storage", 492240, 20, 256},
+		{"commitment", 17129, 2, 64},
+		{"uniform", 1323705, 0, 256},
+		{"small", 249445, 0, 256},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			blob := bucketBlob(tc.n, tc.skip, tc.skip == 2, false, tc.m)
+			count := uint64(tc.n) * tc.m
+			ef := eliasfano32.NewEliasFano(count, count)
+			open := func() *BpsTree {
+				nd, _, err := decodeNodes(blob, uint64(tc.n))
+				if err != nil {
+					b.Fatal(err)
+				}
+				nd.stride = tc.m
+				tree := &BpsTree{M: tc.m, offt: ef, keysBlob: blob}
+				tree.setPivots(nd)
+				return tree
+			}
+			tree := open()
+			rng := newRnd(7)
+			probes := make([][]byte, 16384)
+			for i := range probes {
+				probes[i] = append(bytes.Clone(tree.nodeKey(rng.IntN(tc.n))), 0)
+			}
+			b.Run("bs", func(b *testing.B) {
+				i := 0
+				for b.Loop() {
+					tree.bs(probes[i%len(probes)])
+					i++
+				}
+			})
+			b.Run("open", func(b *testing.B) {
+				for b.Loop() {
+					open()
+				}
+			})
+		})
+	}
+}
+
 func BenchmarkBpsTreeSeek(t *testing.B) {
 	tmp := t.TempDir()
 	logger := log.New()
