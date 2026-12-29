@@ -18,6 +18,7 @@ package etl
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -384,7 +385,43 @@ func (b *sortableBuffer) Sort() {
 	if slices.IsSortedFunc(b.entries, cmp) {
 		return
 	}
-	slices.SortFunc(b.entries, cmp)
+	if !b.sortFixedWidth() {
+		slices.SortFunc(b.entries, cmp)
+	}
+}
+
+func (b *sortableBuffer) sortFixedWidth() bool {
+	keyLen, valLen := b.entries[0].keyLen, b.entries[0].valLen
+	if keyLen < 8 {
+		return false
+	}
+	for _, e := range b.entries {
+		if e.keyLen != keyLen || e.valLen != valLen {
+			return false
+		}
+	}
+	for i := range b.entries {
+		e := &b.entries[i]
+		k := b.entryData(e)
+		e.keyLen = int32(binary.BigEndian.Uint32(k))
+		e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
+	}
+	slices.SortFunc(b.entries, func(x, y entryLoc) int {
+		if c := cmp.Compare(uint32(x.keyLen), uint32(y.keyLen)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(uint32(x.valLen), uint32(y.valLen)); c != 0 {
+			return c
+		}
+		if c := bytes.Compare(b.entryData(&x)[8:keyLen], b.entryData(&y)[8:keyLen]); c != 0 {
+			return c
+		}
+		return int(x.offset - y.offset)
+	})
+	for i := range b.entries {
+		b.entries[i].keyLen, b.entries[i].valLen = keyLen, valLen
+	}
+	return true
 }
 
 func (b *sortableBuffer) CheckFlushSize() bool {
