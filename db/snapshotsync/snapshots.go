@@ -377,7 +377,11 @@ func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []s
 	return nil
 }
 
-func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
+func isCaplinStateType(t snaptype.Enum) bool {
+	return t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum
+}
+
+func (s *DirtySegment) openIdx(snapDir string, dirEntries []string) (err error) {
 	if s.Decompressor == nil {
 		return nil
 	}
@@ -396,11 +400,12 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		}
 
 		var fPath string
+		var idxVersion version.Version
 		var ok bool
 		if dirEntries != nil {
-			fPath, _, ok, err = version.MatchVersionedFile(fPathMask, dirEntries, dir)
+			fPath, idxVersion, ok, err = version.MatchVersionedFile(fPathMask, dirEntries, snapDir)
 		} else {
-			fPath, _, ok, err = version.FindFilesWithVersionsByPattern(filepath.Join(dir, fPathMask))
+			fPath, idxVersion, ok, err = version.FindFilesWithVersionsByPattern(filepath.Join(snapDir, fPathMask))
 		}
 		if err != nil {
 			return fmt.Errorf("%w, fileName: %s", err, fileName)
@@ -408,6 +413,15 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		if !ok {
 			_, fName := filepath.Split(fPath)
 			return fmt.Errorf("[open index] find files by pattern err %w fname %s", os.ErrNotExist, fName)
+		}
+		if idxVersion != s.version && isCaplinStateType(s.Type().Enum()) {
+			other, err := dir.FileExist(filepath.Join(snapDir, s.Type().FileName(idxVersion, s.from, s.to)))
+			if err != nil {
+				return err
+			}
+			if other || hasWrongWordCount(s) {
+				fPath = filepath.Join(snapDir, s.Type().IdxFileName(s.version, s.from, s.to))
+			}
 		}
 		index, err := recsplit.OpenIndex(fPath)
 		if err != nil {
@@ -1604,7 +1618,8 @@ func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
 	if f.Type == nil {
 		return false
 	}
-	for _, name := range f.Type.IdxFileNames(f.From, f.To) {
+	for _, index := range f.Type.Indexes() {
+		name := f.Type.IdxFileName(f.Version, f.From, f.To, index)
 		ok, err := dir.FileExist(filepath.Join(dirPath, name))
 		if err != nil || !ok {
 			return false
@@ -1670,9 +1685,9 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	// cleanAfterMerge: recalc's reclaim skips the generation it holds, and v.Close drops
 	// the pin so the actual unlink (of each segment's .seg + indexes) happens off-lock —
 	// or defers to the true watermark if another reader still holds the generation.
-	v := s.View()
-	defer v.Close()
 	func() {
+		v := s.View()
+		defer v.Close()
 		s.dirtyLock.Lock()
 		defer s.dirtyLock.Unlock()
 		retired := s.retireSegmentsNotInList(mvcc.RetireReasonMerged, keepNames)
@@ -1958,8 +1973,19 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 
 	var jobs []indexJob
 	for _, t := range s.enums {
+		var stateVersions map[Range]int
+		if isCaplinStateType(t) {
+			stateVersions = make(map[Range]int, s.dirty[t].Len())
+			s.dirty[t].Scan(func(segment *DirtySegment) bool {
+				stateVersions[segment.Range]++
+				return true
+			})
+		}
 		s.dirty[t].Reverse(func(segment *DirtySegment) bool {
 			if segment.IsIndexed() {
+				return true
+			}
+			if stateVersions[segment.Range] > 1 && hasWrongWordCount(segment) {
 				return true
 			}
 			// Skip if a merge/dump/another recovery is already building this

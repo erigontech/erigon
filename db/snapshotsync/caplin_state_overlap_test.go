@@ -288,6 +288,72 @@ func TestCaplinStateBuildMissingIndicesIndexesNewestEqualRangeVersion(t *testing
 	got, err := s.Get(table, 1)
 	require.NoError(t, err)
 	require.Equal(t, "NEW", string(got))
+	newest := snaptype.PendingDepositsDump.FileName(version.V1_1, 0, 2)
+	require.Equal(t, []string{filepath.Join(dirs.SnapCaplin, newest)}, s.SegFileNames(0, 2))
+}
+
+func TestCaplinStateOpensSeparateIndexVersion(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	typ := snaptype.BalancesDump
+	path := filepath.Join(dirs.SnapCaplin, typ.FileName(version.V1_0, 0, 1000))
+	writeCaplinStateSegment(t, path, 1000)
+	s := openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New())
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
+	s.Close()
+	oldIdx := filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_0, 0, 1000))
+	newIdx := filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_1, 0, 1000))
+	require.NoError(t, os.Rename(oldIdx, newIdx))
+
+	s = openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New())
+	got, err := s.Get(typ.Name(), 700)
+	require.NoError(t, err)
+	require.Equal(t, "old700", string(got))
+}
+
+func TestCaplinStateBuildMissingIndicesSkipsShortVersion(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	typ := snaptype.BalancesDump
+	fullPath := filepath.Join(dirs.SnapCaplin, typ.FileName(version.V1_0, 0, 1000))
+	writeCaplinStateSegment(t, fullPath, 1000)
+	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, typ.FileName(version.V1_1, 0, 1000)), 500)
+	s := openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New())
+	for range 2 {
+		require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
+		require.NoFileExists(t, filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_1, 0, 1000)))
+		require.Equal(t, []string{fullPath}, s.SegFileNames(0, 1000))
+	}
+}
+
+func TestDumpCaplinStateKeepsIndexWithCompleteVersion(t *testing.T) {
+	for _, complete := range []version.Version{version.V1_0, version.V1_1} {
+		t.Run(complete.String(), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			typ := snaptype.BalancesDump
+			short := complete.BumpMinor()
+			fullPath := filepath.Join(dirs.SnapCaplin, typ.FileName(complete, 0, 1000))
+			writeCaplinStateSegment(t, fullPath, 1000)
+			writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, typ.FileName(short, 0, 1000)), 500)
+
+			s := openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New())
+			dumpAndReopen(t, s, dirs, 1000, 1000)
+			require.FileExists(t, filepath.Join(dirs.SnapCaplin, typ.IdxFileName(complete, 0, 1000)))
+			require.NoFileExists(t, filepath.Join(dirs.SnapCaplin, typ.IdxFileName(short, 0, 1000)))
+			check := func(s *CaplinStateSnapshots) {
+				t.Helper()
+				got, err := s.Get(typ.Name(), 700)
+				require.NoError(t, err)
+				require.Equal(t, "old700", string(got))
+				require.Equal(t, []string{fullPath}, s.SegFileNames(0, 1000))
+			}
+			check(s)
+			require.NoError(t, s.OpenFolder())
+			check(s)
+			require.NoError(t, s.RemoveOverlaps(nil))
+			require.FileExists(t, fullPath)
+			s.Close()
+			check(openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New()))
+		})
+	}
 }
 
 func TestCaplinStateRemoveOverlapsIgnoresUnknownType(t *testing.T) {
@@ -455,7 +521,7 @@ func TestCaplinStateRemoveOverlapsReportsOlderEqualRangeIndex(t *testing.T) {
 	require.NotContains(t, reported, "caplin/"+filepath.Base(newIdx),
 		"unregistering the kept segment's index leaves it unusable after restart")
 	require.FileExists(t, newSeg)
-	require.FileExists(t, newIdx, "openIdx resolves the highest version for both segments")
+	require.FileExists(t, newIdx)
 	require.NoFileExists(t, oldSeg)
 	require.NoFileExists(t, oldIdx, "the same-range index of the removed segment must go with it")
 }
