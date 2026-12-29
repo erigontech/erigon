@@ -98,7 +98,8 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 				return 0, err
 			}
 		}
-		if _, err := f.cfg.Peers.Fetch(ctx, c.Root, FetchOptions{Inserted: f.extend(bound)}); err != nil {
+		root, err := f.cfg.Peers.Fetch(ctx, c.Root, FetchOptions{Inserted: f.extend(bound)})
+		if err != nil {
 			if errors.Is(err, ErrNotOnL1Chain) || errors.Is(err, deriver.ErrForkChoiceRefused) || ctx.Err() != nil {
 				return 0, refused(err)
 			}
@@ -123,10 +124,6 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 		}
 		if err := f.lowerFinalized(ctx, bound); err != nil {
 			return 0, refused(err)
-		}
-		root, err := f.chain.HeaderByHash(ctx, c.Root)
-		if err != nil {
-			return 0, err
 		}
 		// A later batch resuming the root's settlement may rewrite the root's
 		// block, which the execution module can no longer do once it
