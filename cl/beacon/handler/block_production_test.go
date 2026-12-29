@@ -4149,6 +4149,41 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 	}
 }
 
+func TestPublishBlocksRejectsObjectAfterNull(t *testing.T) {
+	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	wrapped := []string{
+		`{"signed_block":{"message":{"body":null,"body":{}}}}`,
+		`{"signed_block":{"message":null,"message":{"body":{}}}}`,
+		`{"signed_block":null,"signed_block":{"message":{"body":{}}}}`,
+	}
+	plain := []string{
+		`{"message":{"body":null,"body":{}}}`,
+		`{"message":null,"message":{"body":{}}}`,
+	}
+	for version, bodies := range map[clparams.StateVersion][]string{
+		clparams.DenebVersion:   wrapped,
+		clparams.ElectraVersion: wrapped,
+		clparams.FuluVersion:    wrapped,
+		clparams.GloasVersion:   plain,
+		clparams.HezeVersion:    plain,
+	} {
+		for _, body := range bodies {
+			t.Run(version.String()+"/"+body, func(t *testing.T) {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Eth-Consensus-Version", version.String())
+
+				var err error
+				require.NotPanics(t, func() { _, err = h.postBeaconBlocks(req, 2) })
+				require.ErrorContains(t, err, "beacon body has no beacon config")
+				var endpointErr *beaconhttp.EndpointError
+				require.ErrorAs(t, err, &endpointErr)
+				require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+			})
+		}
+	}
+}
+
 func TestValidateBuilderPayload(t *testing.T) {
 	validPayload := func(version clparams.StateVersion) *cltypes.Eth1Block {
 		payload := cltypes.NewEth1Block(version, &clparams.MainnetBeaconConfig)

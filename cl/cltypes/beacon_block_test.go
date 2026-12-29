@@ -699,6 +699,22 @@ func TestBeaconBodyJSONRejectsNullRequiredFields(t *testing.T) {
 	}
 }
 
+func TestSignedBeaconBlockJSONRejectsObjectAfterNull(t *testing.T) {
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		for _, input := range []string{
+			`{"message":{"body":null,"body":{}}}`,
+			`{"message":null,"message":{"body":{}}}`,
+		} {
+			t.Run(version.String()+"/"+input, func(t *testing.T) {
+				block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, version)
+				var err error
+				require.NotPanics(t, func() { err = json.Unmarshal([]byte(input), block) })
+				require.ErrorContains(t, err, "beacon body has no beacon config")
+			})
+		}
+	}
+}
+
 func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion, clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion, clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {

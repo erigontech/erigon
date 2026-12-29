@@ -925,6 +925,10 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
+	// A JSON null clears the prepared body, so a duplicate key after it decodes into a new body without a config.
+	if b.beaconCfg == nil {
+		return errors.New("beacon body has no beacon config")
+	}
 	if err := rejectFieldsOfOtherBodies(buf, b.Version, false); err != nil {
 		return err
 	}
