@@ -78,3 +78,19 @@ func TestHashFeedMatchesKeyToHexNibbleHash(t *testing.T) {
 		}
 	}
 }
+
+func TestHashFeedBatchOwnership(t *testing.T) {
+	items := make([]feedEntry, hashBatch+1)
+	for i := range items {
+		key := make([]byte, length.Addr+32*(i%2))
+		key[0] = byte(i)
+		items[i].plainKey = string(key)
+	}
+	hashFeed(items, 1)
+	for i := range items {
+		path := items[i].hashedKey
+		require.Equal(t, len(path), cap(path))
+		require.Equal(t, uncachedHashedKey([]byte(items[i].plainKey)), path)
+		clear(path)
+	}
+}

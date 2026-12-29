@@ -1289,3 +1289,10 @@ func TestBatchPathNodeKeysSkipsSharedPrefixes(t *testing.T) {
 		require.Equal(t, want, BatchPathNodeKeys([][]byte{slot, other}, depth))
 	}
 }
+
+func TestStructuredFeedBuckets(t *testing.T) {
+	ops := benchEntries("storage", 4096)
+	for _, workers := range []int{1, 4} {
+		requireSameRuns(t, nil, v3Config{workers: 1}, v3Config{workers: workers, feed: true}, ops)
+	}
+}

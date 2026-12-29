@@ -370,3 +370,35 @@ func BenchmarkHashFeed(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkStructuredFeed(b *testing.B) {
+	for _, shape := range []string{"accounts", "storage"} {
+		feed := feedOf(benchEntries(shape, 4096))
+		b.Run(shape, func(b *testing.B) {
+			input := slices.Clone(feed.Accounts)
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(input, feed.Accounts)
+				_, accounts := partitionAccounts(input, 4)
+				if len(accounts) != len(input) {
+					b.Fatal("missing accounts")
+				}
+			}
+		})
+	}
+	feed := feedOf(benchEntries("storage", 4096))
+	b.Run("round", func(b *testing.B) {
+		input := slices.Clone(feed.Accounts)
+		b.ReportAllocs()
+		for b.Loop() {
+			copy(input, feed.Accounts)
+			c := newShardedContext()
+			tr := newFactoryTrie(4, c, c.factory)
+			_, err := tr.ProcessFeed(b.Context(), &commitment.Feed{Accounts: input, Keys: feed.Keys}, nil)
+			tr.Release()
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
