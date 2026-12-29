@@ -36,8 +36,8 @@
         "method": "seg-du"
       },
       "minimal": {
-        "bytes": 183578466919,
-        "display": "183.58 GB",
+        "bytes": 183766361374,
+        "display": "183.77 GB",
         "measured_at": "2026-12-29",
         "source": "ci",
         "method": "seg-du"
@@ -78,8 +78,8 @@
         "method": "seg-du"
       },
       "minimal": {
-        "bytes": 487686378385,
-        "display": "487.69 GB",
+        "bytes": 484510330207,
+        "display": "484.51 GB",
         "measured_at": "2026-12-29",
         "source": "ci",
         "method": "seg-du"
