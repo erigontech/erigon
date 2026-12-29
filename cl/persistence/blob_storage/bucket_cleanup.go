@@ -59,14 +59,12 @@ func StartBucketCleanup(ctx context.Context, blobs BlobStorage, columns DataColu
 	var stores []*bucketStore
 	if b, ok := blobs.(*BlobStore); ok {
 		b.wakeCleanup = wake
-		b.stopped = ctx.Err
 		b.kind = "blob"
 		stores = append(stores, &b.bucketStore)
 	}
 	if c, ok := columns.(*dataColumnStorageImpl); ok {
 		c.wakeCleanup = wake
 		c.onPrune = onColumnPrune
-		c.stopped = ctx.Err
 		c.kind = "column"
 		stores = append(stores, &c.bucketStore)
 	}

@@ -571,7 +571,7 @@ func TestWriteColumnSidecarsBatchVisibleAllOrNothing(t *testing.T) {
 func TestWriteColumnSidecarsBatchBelowPruneFloor(t *testing.T) {
 	fs := newCountingFs(afero.NewMemMapFs())
 	h := newBatchHarness(t, fs)
-	require.NoError(t, h.storage.PruneBelow(3*subdivisionSlot))
+	require.NoError(t, h.storage.PruneBelow(t.Context(), 3*subdivisionSlot))
 
 	err := h.storage.WriteColumnSidecarsBatch(t.Context(), common.Hash{1}, batchTestSidecars(batchTestSlot, 0, 1, 2))
 

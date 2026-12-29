@@ -45,7 +45,7 @@ func pruneBlobSidecars(ctx context.Context, logger log.Logger, cfg *Cfg, floor u
 				"toSlot", end-1, "floor", floor, "path", cfg.dirs.CaplinBlobs)
 		}
 	}
-	return cfg.blobStore.PruneBelow(floor)
+	return cfg.blobStore.PruneBelow(ctx, floor)
 }
 
 // cleanupAndPruning cleans up the database and prunes old data.
@@ -132,6 +132,6 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	}
 	if ctx.Err() == nil {
 		columnFloor := cfg.caplinConfig.ColumnRetentionFloor(cfg.beaconCfg, currentSlot)
-		warn("failed to prune data column sidecars", cfg.peerDas.PruneBelow(columnFloor))
+		warn("failed to prune data column sidecars", cfg.peerDas.PruneBelow(ctx, columnFloor))
 	}
 }

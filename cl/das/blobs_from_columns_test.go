@@ -245,7 +245,7 @@ func TestBlobsFromColumnsRefusesASlotBelowTheEarliestAvailableSlotWithoutWaiting
 	h := holdReconstructions(t, 1)
 	h.start(t.Context(), h.root)
 	h.awaitAdmission(t, 1, 0)
-	require.NoError(t, h.d.PruneBelow(recoveryTestSlot+1))
+	require.NoError(t, h.d.PruneBelow(t.Context(), recoveryTestSlot+1))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -1532,7 +1532,7 @@ func TestBlobsFromColumnsAnswersAPrunedSlotWithColumnsNotKeptEvenWhenCached(t *t
 	s := startSharedBuilds(t, 2, 2)
 	_, _, err := s.blobsFromColumns(nil, true)
 	require.NoError(t, err)
-	require.NoError(t, s.d.PruneBelow(recoveryTestSlot+1))
+	require.NoError(t, s.d.PruneBelow(t.Context(), recoveryTestSlot+1))
 
 	_, _, err = s.blobsFromColumns(nil, true)
 
@@ -1594,8 +1594,8 @@ func TestBlobsFromColumnsAcceptsExactlyTheMaximumBlobCount(t *testing.T) {
 func TestBlobsFromColumnsIgnoresTheAdvertisedSlotInitializedAtStartup(t *testing.T) {
 	g := startGossipRecovery(t, false, atFuluFromGenesis)
 	emptyStore := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
-	emptyStore.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil)
-	InitEarliestAvailableSlot(g.d.state, emptyStore, g.d.beaconConfig, &clparams.CaplinConfig{}, recoveryTestSlot)
+	emptyStore.EXPECT().EarliestStoredSlot(gomock.Any()).Return(uint64(0), false, nil)
+	InitEarliestAvailableSlot(t.Context(), g.d.state, emptyStore, g.d.beaconConfig, &clparams.CaplinConfig{}, recoveryTestSlot)
 	require.Equal(t, uint64(recoveryTestSlot+1), g.d.state.GetEarliestAvailableSlot())
 
 	g.requireBlobsRebuilt(t)

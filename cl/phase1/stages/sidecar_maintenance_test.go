@@ -94,7 +94,7 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 		clparams.InitGlobalStaticConfig(&b)
 	}
 	blobs := blob_mock_services.NewMockBlobStorage(ctrl)
-	blobs.EXPECT().PruneBelow(gomock.Any()).Return(nil).AnyTimes()
+	blobs.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	blobs.EXPECT().KeepHistory(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
 	fs := &slowPruneFS{Fs: afero.NewBasePathFs(afero.NewOsFs(), t.TempDir())}
 	clock := eth_clock.NewMockEthereumClock(ctrl)
@@ -104,7 +104,7 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 		side.SignedBlockHeader = &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}}
 		require.NoError(t, columns.WriteColumnSidecars(t.Context(), common.Hash{byte(i + 1)}, 0, side))
 	}
-	first, found, err := columns.EarliestStoredSlot()
+	first, found, err := columns.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(15829990), first)
@@ -144,7 +144,7 @@ func TestSidecarMaintenanceRollover(t *testing.T) {
 	})
 }
 
-func startTestMaintenance(t *testing.T, prune func(floor uint64) error) (cfg *Cfg, peerDas *das_mock.MockPeerDas, logs *bytes.Buffer, stop func()) {
+func startTestMaintenance(t *testing.T, prune func(context.Context, uint64) error) (cfg *Cfg, peerDas *das_mock.MockPeerDas, logs *bytes.Buffer, stop func()) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	b := clparams.MainnetBeaconConfig
@@ -152,7 +152,7 @@ func startTestMaintenance(t *testing.T, prune func(floor uint64) error) (cfg *Cf
 	clock.EXPECT().GetCurrentSlot().Return(uint64(15961088)).AnyTimes()
 	blobs := blob_mock_services.NewMockBlobStorage(ctrl)
 	blobs.EXPECT().KeepHistory(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
-	blobs.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(prune).AnyTimes()
+	blobs.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).DoAndReturn(prune).AnyTimes()
 	peerDas = das_mock.NewMockPeerDas(ctrl)
 	cfg = &Cfg{ethClock: clock, beaconCfg: &b, blobStore: blobs, peerDas: peerDas}
 	logs = &bytes.Buffer{}
@@ -165,7 +165,7 @@ func startTestMaintenance(t *testing.T, prune func(floor uint64) error) (cfg *Cf
 func TestSidecarMaintenanceStopWaitsForThePrune(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The column prune has no expected call: it must not start after the stop.
-		cfg, _, logs, stop := startTestMaintenance(t, func(uint64) error {
+		cfg, _, logs, stop := startTestMaintenance(t, func(context.Context, uint64) error {
 			time.Sleep(4 * time.Second)
 			return os.ErrClosed
 		})
@@ -180,8 +180,8 @@ func TestSidecarMaintenanceStopWaitsForThePrune(t *testing.T) {
 
 func TestSidecarMaintenanceStopDuringTheColumnPruneDoesNotWarn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error { return nil })
-		peerDas.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(func(uint64) error {
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(context.Context, uint64) error { return nil })
+		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, uint64) error {
 			time.Sleep(4 * time.Second)
 			return os.ErrClosed
 		})
@@ -194,16 +194,16 @@ func TestSidecarMaintenanceStopDuringTheColumnPruneDoesNotWarn(t *testing.T) {
 
 func TestSidecarMaintenanceStorageCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error {
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(context.Context, uint64) error {
 			return fmt.Errorf("storage stopped: %w", context.Canceled)
 		})
 		defer stop()
-		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(context.Canceled)
+		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(context.Canceled)
 		cfg.sidecarWake <- struct{}{}
 		synctest.Wait()
 		require.Empty(t, logs.String())
 
-		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(errors.Join(context.Canceled, os.ErrPermission))
+		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(errors.Join(context.Canceled, os.ErrPermission))
 		cfg.sidecarWake <- struct{}{}
 		synctest.Wait()
 		require.Contains(t, logs.String(), "failed to prune data column sidecars")
@@ -213,14 +213,14 @@ func TestSidecarMaintenanceStorageCancellation(t *testing.T) {
 func TestSidecarMaintenanceSurvivesAPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		cfg, peerDas, logs, stop := startTestMaintenance(t, func(uint64) error {
+		cfg, peerDas, logs, stop := startTestMaintenance(t, func(context.Context, uint64) error {
 			if calls++; calls == 1 {
 				panic("broken sidecar")
 			}
 			return nil
 		})
 		defer stop()
-		peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+		peerDas.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil)
 		for range 2 {
 			cfg.sidecarWake <- struct{}{}
 			synctest.Wait()

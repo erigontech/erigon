@@ -655,7 +655,7 @@ func TestDataColumnStorePruneBelowRemovesBucketsUnderTheFloor(t *testing.T) {
 		require.NoError(t, fs.MkdirAll(bucket, 0o755))
 	}
 
-	require.NoError(t, storage.PruneBelow(40000))
+	require.NoError(t, storage.PruneBelow(t.Context(), 40000))
 
 	for _, gone := range []string{"0", "1", "2", "3"} {
 		exists, err := afero.DirExists(fs, gone)
@@ -672,7 +672,7 @@ func TestDataColumnStorePruneBelowZeroRemovesNothing(t *testing.T) {
 	require.NoError(t, fs.MkdirAll("0", 0o755))
 	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 
-	require.NoError(t, storage.PruneBelow(0))
+	require.NoError(t, storage.PruneBelow(t.Context(), 0))
 	_, err := fs.Stat("0")
 	require.NoError(t, err)
 }
@@ -683,7 +683,7 @@ func TestDataColumnStorePruneBelowFloorAboveEveryBucketEmptiesTheStore(t *testin
 		require.NoError(t, fs.MkdirAll(bucket, 0o755))
 	}
 
-	require.NoError(t, storage.PruneBelow(50000))
+	require.NoError(t, storage.PruneBelow(t.Context(), 50000))
 
 	for _, gone := range []string{"0", "1"} {
 		exists, err := afero.DirExists(fs, gone)
@@ -702,7 +702,7 @@ func TestDataColumnStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), oldRoot, 0, createTestDataColumnSidecar(100, 0)))
 	<-events
 
-	require.NoError(t, storage.PruneBelow(500))
+	require.NoError(t, storage.PruneBelow(t.Context(), 500))
 	require.NoError(t, storage.RemoveColumnSidecars(t.Context(), 100, oldRoot, 0))
 	exists, err := storage.ColumnSidecarExists(t.Context(), 100, oldRoot, 0)
 	require.NoError(t, err)
@@ -722,7 +722,7 @@ func TestDataColumnStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T
 	require.True(t, exists, "the floor itself remains writable")
 	require.Equal(t, beaconevents.OpDataColumnSidecar, (<-events).Event)
 
-	require.NoError(t, storage.PruneBelow(250))
+	require.NoError(t, storage.PruneBelow(t.Context(), 250))
 	lowerRoot := common.Hash{4}
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), lowerRoot, 0, createTestDataColumnSidecar(499, 0)))
 	exists, err = storage.ColumnSidecarExists(t.Context(), 499, lowerRoot, 0)
@@ -737,7 +737,7 @@ func TestDataColumnStorePartialPruneStillRejectsLateWrites(t *testing.T) {
 	require.NoError(t, fs.MkdirAll("0", 0o755))
 	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 
-	require.ErrorIs(t, storage.PruneBelow(subdivisionSlot), errInducedFailure)
+	require.ErrorIs(t, storage.PruneBelow(t.Context(), subdivisionSlot), errInducedFailure)
 	root := common.Hash{1}
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(subdivisionSlot-1, 0)))
 	exists, err := storage.ColumnSidecarExists(t.Context(), subdivisionSlot-1, root, 0)
@@ -752,7 +752,7 @@ func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {
 	for _, floor := range []uint64{500, 1_000} {
 		go func() {
 			<-start
-			errs <- storage.PruneBelow(floor)
+			errs <- storage.PruneBelow(t.Context(), floor)
 		}()
 	}
 	close(start)
@@ -773,7 +773,7 @@ func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {
 func TestBucketStorePruneFloorsAreIndependent(t *testing.T) {
 	first := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
 	second := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
-	require.NoError(t, first.PruneBelow(500))
+	require.NoError(t, first.PruneBelow(t.Context(), 500))
 	root := common.Hash{1}
 	sidecar := createTestDataColumnSidecar(499, 0)
 

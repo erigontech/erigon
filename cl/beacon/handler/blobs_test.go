@@ -412,7 +412,7 @@ func TestBlobSidecarsServesKeptHistoryBelowThePruneFloor(t *testing.T) {
 	end, err := f.handler.blobStoage.KeepHistory(t.Context(), floor, 0)
 	require.NoError(t, err)
 	require.Positive(t, end)
-	require.NoError(t, f.handler.blobStoage.PruneBelow(floor))
+	require.NoError(t, f.handler.blobStoage.PruneBelow(t.Context(), floor))
 
 	resp := requestBlobEndpoint(t, f, "blob_sidecars", "")
 	defer resp.Body.Close()

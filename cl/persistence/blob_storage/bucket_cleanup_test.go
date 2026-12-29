@@ -61,7 +61,7 @@ func TestPruneBelowDoesNotWaitForUnlink(t *testing.T) {
 		defer stop()
 		synctest.Wait() // let the startup scan finish
 		start := time.Now()
-		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+		require.NoError(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot))
 		require.Zero(t, time.Since(start), "physical deletion stalled the stage")
 		_, err := fs.Stat("1")
 		require.ErrorIs(t, err, os.ErrNotExist)
@@ -73,7 +73,7 @@ func TestPruneBelowDoesNotWaitForUnlink(t *testing.T) {
 		live := uint64((1 + rwLocksCount) * subdivisionSlot)
 		require.NoError(t, columns.WriteColumnSidecars(t.Context(), common.Hash{1}, 0, createTestDataColumnSidecar(live, 0)))
 		require.NoError(t, columns.WriteColumnSidecars(t.Context(), common.Hash{2}, 0, createTestDataColumnSidecar(subdivisionSlot, 0)))
-		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+		require.NoError(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot))
 		require.Zero(t, time.Since(start))
 		require.Equal(t, []string{retiredPrefix + "1", "2", strconv.FormatUint(live/subdivisionSlot, 10)}, rootEntryNames(t, fs))
 		stop()
@@ -91,7 +91,7 @@ func TestBucketCleanupInterruptedThenRestarted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		columns := NewDataColumnStore(fs, &clparams.MainnetBeaconConfig, nil)
 		stop := StartBucketCleanup(t.Context(), nil, columns, nil)
-		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+		require.NoError(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot))
 		synctest.Wait()
 		stop()
 		remaining, err := afero.ReadDir(fs, retiredPrefix+"1")
@@ -141,7 +141,7 @@ func TestBucketCleanupRetiresRecreatedBucket(t *testing.T) {
 	store.kind = "recreated-test"
 	store.wakeCleanup = make(chan struct{}, 1)
 
-	require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+	require.NoError(t, store.pruneBetween(t.Context(), 0, 2*subdivisionSlot))
 	require.Equal(t, []string{".pruning-1", ".pruning-1-1", ".pruning-1-2"}, rootEntryNames(t, fs))
 	cleanRetiredBuckets(t.Context(), store)
 	require.Equal(t, uint64(1), bucketsPending.WithLabelValues(store.kind).GetValueUint64())
@@ -155,11 +155,11 @@ func TestBucketCleanupRenameFailure(t *testing.T) {
 	var floors []uint64
 	stop := StartBucketCleanup(t.Context(), nil, columns, func(slot uint64) { floors = append(floors, slot) })
 	defer stop()
-	require.ErrorIs(t, columns.PruneBelow(2*subdivisionSlot), syscall.EIO)
+	require.ErrorIs(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot), syscall.EIO)
 	require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
 	fs.err = nil
 	// The clock moved back, and the caller may have lowered its own floors.
-	require.NoError(t, columns.PruneBelow(2*subdivisionSlot-32))
+	require.NoError(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot-32))
 	require.Equal(t, []uint64{2 * subdivisionSlot, 2 * subdivisionSlot}, floors)
 	_, err := fs.Stat("1")
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -177,11 +177,11 @@ func TestFullDiskDeletesBucketInPlace(t *testing.T) {
 			last := bucketLastSuccess.WithLabelValues(store.kind)
 			last.Set(0)
 			store.wakeCleanup = make(chan struct{}, 1)
-			require.ErrorIs(t, store.pruneBetween(0, 2*subdivisionSlot), syscall.EIO)
+			require.ErrorIs(t, store.pruneBetween(t.Context(), 0, 2*subdivisionSlot), syscall.EIO)
 			require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
 			require.Zero(t, last.GetValueUint64())
 			delete(removals.failOn, "1")
-			require.NoError(t, store.pruneBetween(0, 2*subdivisionSlot))
+			require.NoError(t, store.pruneBetween(t.Context(), 0, 2*subdivisionSlot))
 			require.Positive(t, last.GetValueUint64())
 			require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
 		})
@@ -196,10 +196,10 @@ func TestPendingBucketsIncludeRetirementsDuringADeletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		stop := StartBucketCleanup(t.Context(), nil, columns, nil)
 		defer stop()
-		require.NoError(t, columns.PruneBelow(2*subdivisionSlot))
+		require.NoError(t, columns.PruneBelow(t.Context(), 2*subdivisionSlot))
 		synctest.Wait()
 		require.Equal(t, uint64(1), pending.GetValueUint64())
-		require.NoError(t, columns.PruneBelow(4*subdivisionSlot))
+		require.NoError(t, columns.PruneBelow(t.Context(), 4*subdivisionSlot))
 		require.Equal(t, uint64(3), pending.GetValueUint64())
 		time.Sleep(3 * time.Minute)
 		synctest.Wait()
@@ -330,7 +330,7 @@ func TestBucketCleanupKeepsBlobHistoryAndDropsExpiredRows(t *testing.T) {
 		stop := StartBucketCleanup(t.Context(), blobs, nil, nil)
 		defer stop()
 		start := time.Now()
-		require.NoError(t, blobs.PruneBelow(5*subdivisionSlot))
+		require.NoError(t, blobs.PruneBelow(t.Context(), 5*subdivisionSlot))
 		require.Zero(t, time.Since(start), "blob deletion stalled the prune")
 		require.Equal(t, []string{retiredPrefix + "4", "1", "5"}, rootEntryNames(t, fs))
 		for _, bucket := range []byte{1, 4, 5} {
@@ -390,14 +390,27 @@ func TestBucketCleanupDeletesDirectoryWithInvalidUTF8Name(t *testing.T) {
 	require.Empty(t, rootEntryNames(t, fs))
 }
 
+func TestCanceledPrunePreservesFloor(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	makeBuckets(t, fs, "1")
+	store := newBucketStore(t, fs)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := store.pruneBetween(ctx, 0, 2*subdivisionSlot)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrPruneNotStarted)
+	require.Zero(t, store.pruneFloor.Load())
+	require.NoError(t, store.pruneBetween(t.Context(), 0, 2*subdivisionSlot))
+	require.Empty(t, rootEntryNames(t, fs))
+}
+
 func TestShutdownStopsPruneBeforeTheNextBucket(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	makeBuckets(t, fs, "1", "2")
 	ctx, cancel := context.WithCancel(t.Context())
 	store := newBucketStore(t, fs)
-	store.stopped = ctx.Err
 	store.onPrune = func(uint64) { cancel() }
-	require.ErrorIs(t, store.pruneBetween(0, 3*subdivisionSlot), context.Canceled)
+	require.ErrorIs(t, store.pruneBetween(ctx, 0, 3*subdivisionSlot), context.Canceled)
 	require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
 }
 
@@ -411,12 +424,11 @@ func TestShutdownStopsListingRootsBeforeRowsAreDropped(t *testing.T) {
 		}
 	})
 	store := newBucketStore(t, fs)
-	store.stopped = ctx.Err
 	store.dropRows = func([]common.Hash) error {
 		t.Error("dropped the rows of a partly listed bucket")
 		return nil
 	}
-	require.ErrorIs(t, store.pruneBetween(0, 2*subdivisionSlot), context.Canceled)
+	require.ErrorIs(t, store.pruneBetween(ctx, 0, 2*subdivisionSlot), context.Canceled)
 	require.Equal(t, []string{"1"}, rootEntryNames(t, fs))
 }
 
@@ -427,7 +439,6 @@ func TestShutdownStopsEarliestSlotScanWithoutWarning(t *testing.T) {
 		writeLoose(t, s, common.Hash{i + 1}, uint64(i+1)*subdivisionSlot)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	s.stopped = ctx.Err
 	var opened []string
 	fs.setOnOpen(func(name string) {
 		if name == "1" {
@@ -440,11 +451,15 @@ func TestShutdownStopsEarliestSlotScanWithoutWarning(t *testing.T) {
 	defer log.Root().SetHandler(previous)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlWarn, log.ChannelHandler(records)))
 
-	_, _, err := s.EarliestStoredSlot()
+	_, _, err := s.EarliestStoredSlot(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, records)
 	require.NotContains(t, opened, "1/"+common.Hash{1}.String()+"_0")
 	require.NotContains(t, opened, "2")
+	slot, found, err := s.EarliestStoredSlot(t.Context())
+	require.NoError(t, err, "cancellation must not leak into a later scan")
+	require.True(t, found)
+	require.EqualValues(t, subdivisionSlot, slot)
 }
 
 func TestBucketCleanupNetworks(t *testing.T) {
@@ -462,7 +477,7 @@ func TestBucketCleanupNetworks(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			stop := StartBucketCleanup(t.Context(), nil, s, nil)
 			defer stop()
-			require.NoError(t, s.PruneBelow(start))
+			require.NoError(t, s.PruneBelow(t.Context(), start))
 			require.Equal(t, []string{retiredPrefix + "1", "2"}, rootEntryNames(t, fs))
 			requireEarliest(t, s, start+1)
 			column, err := s.ReadColumnSidecarByColumnIndex(t.Context(), start+1, common.Hash{1}, last)
