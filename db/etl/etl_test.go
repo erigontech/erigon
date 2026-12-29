@@ -1593,3 +1593,27 @@ func TestMergeLoadInterleavesCollectors(t *testing.T) {
 	}, TransformArgs{}))
 	require.Equal(t, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, keys)
 }
+
+func TestMergeLoadDuplicateKeys(t *testing.T) {
+	logger := log.New()
+	tmp := t.TempDir()
+	first := NewCollector(t.Name(), tmp, NewSortableBuffer(1), logger)
+	defer first.Close()
+	second := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer second.Close()
+	third := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer third.Close()
+	for _, entry := range []struct{ key, value byte }{{1, 'a'}, {1, 'b'}, {3, 'c'}} {
+		require.NoError(t, first.Collect([]byte{entry.key}, []byte{entry.value}))
+	}
+	for _, entry := range []struct{ key, value byte }{{1, 'd'}, {2, 'e'}} {
+		require.NoError(t, second.Collect([]byte{entry.key}, []byte{entry.value}))
+	}
+	require.NoError(t, third.Collect([]byte{1}, []byte{'f'}))
+	var got []string
+	require.NoError(t, MergeLoad(t.Name(), []*Collector{first, second, third}, func(k, v []byte) error {
+		got = append(got, fmt.Sprintf("%d:%s", k[0], v))
+		return nil
+	}, TransformArgs{}))
+	require.Equal(t, []string{"1:a", "1:b", "1:d", "1:f", "2:e", "3:c"}, got)
+}
