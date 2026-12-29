@@ -100,6 +100,7 @@ func TestProposerPreferencesRateLimiterAdmitsLookaheadWindowFromOnePeer(t *testi
 				require.True(t, condition(pid, nil, clparams.GloasVersion), "preference %d", i)
 			}
 			require.False(t, condition(pid, nil, clparams.GloasVersion))
+			require.True(t, condition("other-peer", nil, clparams.GloasVersion))
 		})
 	}
 }
@@ -145,10 +146,8 @@ func TestSyncCommitteeMessageRateLimiterAdmitsEachSubnetsSlotFromOnePeer(t *test
 		{name: "minimal", cfg: minimal, perSubnet: 8},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			limiter := newSyncCommitteeMessageRateLimiter(&test.cfg)
-			now := time.Unix(1_700_000_000, 0)
-			limiter.now = func() time.Time { return now }
-			condition := syncCommitteeMessageCondition(limiter)
+			freezePeerLimiterClock(t)
+			condition := withSyncCommitteeMessageRateLimiter(&test.cfg)
 			pid := peer.ID("sync-committee-peer")
 			for subnet := range test.cfg.SyncCommitteeSubnetCount {
 				for i := range test.perSubnet {
@@ -156,6 +155,7 @@ func TestSyncCommitteeMessageRateLimiterAdmitsEachSubnetsSlotFromOnePeer(t *test
 				}
 			}
 			require.False(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion), "a subnet's next message in the same slot")
+			require.True(t, condition("other-peer", syncCommitteeGossipMessage(0), clparams.FuluVersion))
 		})
 	}
 }
@@ -166,10 +166,10 @@ func TestSyncCommitteeMessageRateLimiterRefillsOneMessageAtATime(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	perSubnet := cfg.SyncCommitteeSize / cfg.SyncCommitteeSubnetCount
 	refill := time.Duration(cfg.SecondsPerSlot) * time.Second / time.Duration(perSubnet)
-	limiter := newSyncCommitteeMessageRateLimiter(&cfg)
 	now := time.Unix(1_700_000_000, 0)
-	limiter.now = func() time.Time { return now }
-	condition := syncCommitteeMessageCondition(limiter)
+	peerLimiterNow = func() time.Time { return now }
+	t.Cleanup(func() { peerLimiterNow = time.Now })
+	condition := withSyncCommitteeMessageRateLimiter(&cfg)
 	pid := peer.ID("sync-committee-peer")
 	for range perSubnet {
 		require.True(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion))
