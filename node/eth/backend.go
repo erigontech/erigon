@@ -316,32 +316,34 @@ func WithRPCStateCacheDecorator(decorator func(kvcache.Cache) kvcache.Cache) New
 	}
 }
 
-// New creates a new Ethereum object (including the
-// initialisation of the common Ethereum object)
 // shutdownOnFatal builds the hook a component calls when it has died for good.
-// Cancelling the backend context stops the backend's goroutines, but the
-// process blocks in Node.Wait until the stack is closed, so a component that
-// gives up without this leaves a node that serves nothing and never exits.
-// The cause is queued on fatal first, so the caller of Serve learns why the
-// node stopped rather than only that it did.
-func shutdownOnFatal(cancel context.CancelFunc, stopNode func() error, fatal chan<- error, logger log.Logger) func(error) {
+// The cause is queued where the caller of Serve reads it, so the node reports
+// why it stopped and not only that it did; a component that exits without one
+// still has to end Serve, so a cause is invented rather than left absent.
+//
+// Closing the stack is left to Serve, which does it once the node has started.
+// A hook that closed it first would leave Serve unable to start the node at
+// all, and the cause would never be read.
+func shutdownOnFatal(cancel context.CancelFunc, fatal chan<- error, logger log.Logger) func(error) {
 	return func(cause error) {
-		if cause != nil && fatal != nil {
-			select {
-			case fatal <- cause:
-			default:
+		if !errors.Is(cause, context.Canceled) {
+			if cause == nil {
+				cause = errors.New("caplin exited without an error")
+			}
+			logger.Error("could not start caplin", "err", cause)
+			if fatal != nil {
+				select {
+				case fatal <- cause:
+				default:
+				}
 			}
 		}
 		cancel()
-		if stopNode == nil {
-			return
-		}
-		if err := stopNode(); err != nil {
-			logger.Error("[backend] stopping node after fatal component exit", "err", err)
-		}
 	}
 }
 
+// New creates a new Ethereum object (including the
+// initialisation of the common Ethereum object)
 func New(
 	ctx context.Context,
 	stack *node.Node,
@@ -2039,7 +2041,7 @@ func New(
 		}
 		launchCaplin := backend.caplinLaunchBuilder(chainConfig)
 		backend.caplinErr = make(chan error, 1)
-		backend.caplinService = caplincomp.NewCaplinService(ctx, dirs, launchCaplin, shutdownOnFatal(ctxCancel, backend.stopNode, backend.caplinErr, logger), logger)
+		backend.caplinService = caplincomp.NewCaplinService(ctx, dirs, launchCaplin, shutdownOnFatal(ctxCancel, backend.caplinErr, logger), logger)
 		caplinProvider.SetRestarter(backend.caplinService)
 		if err := backend.caplinService.Start(ctx); err != nil {
 			return nil, fmt.Errorf("caplin service start: %w", err)

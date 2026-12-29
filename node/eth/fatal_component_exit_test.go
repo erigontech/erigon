@@ -26,41 +26,42 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// A component that dies for good must take the process with it. Cancelling the
-// backend context stops the backend's own goroutines, but the process blocks in
-// Node.Wait until the stack is closed — so cancelling alone leaves a node with
-// no consensus layer, serving nothing, alive until something external kills it.
-func TestShutdownOnFatalStopsTheNode(t *testing.T) {
+// A component that dies for good must end Serve with its cause, not leave the
+// caller told only that the node stopped.
+func TestShutdownOnFatalQueuesTheCause(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	stopped := false
+	fatal := make(chan error, 1)
+	cause := errors.New("checkpoint sync failed")
 
-	shutdownOnFatal(cancel, func() error { stopped = true; return nil }, nil, log.New())(nil)
+	shutdownOnFatal(cancel, fatal, log.New())(cause)
 
+	require.ErrorIs(t, <-fatal, cause)
 	require.Error(t, ctx.Err(), "backend context must be cancelled")
-	require.True(t, stopped, "the node must be stopped, or the process never leaves Node.Wait")
 }
 
-// Stopping the node is not enough on its own: the caller of Serve is told the
-// node stopped, not why, unless the cause is queued where it can read it.
-func TestShutdownOnFatalQueuesTheCause(t *testing.T) {
+// An exit with no error of its own is still an exit: Serve waits on the queued
+// cause, so without one the node serves nothing and never returns.
+func TestShutdownOnFatalQueuesACauseForASilentExit(t *testing.T) {
 	t.Parallel()
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fatal := make(chan error, 1)
-	cause := errors.New("checkpoint sync failed")
 
-	shutdownOnFatal(cancel, func() error { return nil }, fatal, log.New())(cause)
+	shutdownOnFatal(cancel, fatal, log.New())(nil)
 
-	require.ErrorIs(t, <-fatal, cause)
+	require.Error(t, <-fatal)
 }
 
-// A stack that fails to close still cancelled the context, and the failure is
-// the last thing worth logging — it must not panic the dying node.
-func TestShutdownOnFatalSurvivesAFailedStop(t *testing.T) {
+// A cancelled launch is the shutdown the caller asked for, so Serve must end on
+// its own terms rather than report the cancellation as a failure.
+func TestShutdownOnFatalQueuesNothingForACancelledLaunch(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fatal := make(chan error, 1)
 
-	require.NotPanics(t, func() { shutdownOnFatal(cancel, func() error { return errors.New("close failed") }, nil, log.New())(nil) })
-	require.Error(t, ctx.Err())
+	shutdownOnFatal(cancel, fatal, log.New())(context.Canceled)
+
+	require.Empty(t, fatal)
 }
