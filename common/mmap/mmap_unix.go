@@ -74,4 +74,14 @@ func madvise(m []byte, advice int) error {
 func MadviseSequential(m []byte) error { return madvise(m, syscall.MADV_SEQUENTIAL) }
 func MadviseNormal(m []byte) error     { return madvise(m, syscall.MADV_NORMAL) }
 func MadviseWillNeed(m []byte) error   { return madvise(m, syscall.MADV_WILLNEED) }
-func MadviseRandom(m []byte) error     { return madvise(m, syscall.MADV_RANDOM) }
+
+// MMAP_NO_RANDOM=true keeps MADV_NORMAL: since Linux 6.3 page reclaim ignores accessed bits of VM_RAND_READ mappings.
+// Run it with read_ahead_kb=0 on the data device, or every fault reads around.
+var noRandomAdvice = os.Getenv("MMAP_NO_RANDOM") == "true"
+
+func MadviseRandom(m []byte) error {
+	if noRandomAdvice {
+		return madvise(m, syscall.MADV_NORMAL)
+	}
+	return madvise(m, syscall.MADV_RANDOM)
+}
