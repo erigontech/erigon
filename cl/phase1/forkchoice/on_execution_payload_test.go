@@ -978,7 +978,7 @@ func TestInvalidImportDropsItsGossipEnvelope(t *testing.T) {
 	requireGossipEnvelope(t, f, envelope.Message.BeaconBlockRoot, false)
 }
 
-func TestInvalidRetryDropsItsGossipEnvelope(t *testing.T) {
+func TestGossipEnvelopeWaitsForColumnsUntilARetryFindsItInvalid(t *testing.T) {
 	f, block, available, _ := newColumnWaitingEnvelopeStore(t, func(g dataAvailabilityForkGraph) fork_graph.ForkGraph {
 		return &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: g}
 	})
@@ -990,6 +990,8 @@ func TestInvalidRetryDropsItsGossipEnvelope(t *testing.T) {
 	envelope, ok := f.pendingEnvelopes.Peek(root)
 	require.True(t, ok)
 	f.RecordGossipEnvelope(envelope)
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, true, true), ErrEIP7594ColumnDataNotAvailable)
+	requireGossipEnvelope(t, f, root, true)
 	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
 	requireGossipEnvelope(t, f, root, true)
 
