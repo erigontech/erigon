@@ -541,7 +541,7 @@ func (t *Trie) verifyBranch(key []byte) ([]byte, kv.Step, error) {
 		t.verifyStats.PointLookups.Add(1)
 	}
 	data, step, err := t.ctx.Branch(key)
-	if t.verifyOnly {
+	if _, owned := t.ctx.(*phaseContext); !owned {
 		data = bytes.Clone(data)
 	}
 	return data, step, err

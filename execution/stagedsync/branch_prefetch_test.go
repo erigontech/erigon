@@ -71,6 +71,14 @@ func TestBranchPrefetchBudgetChargesCompleteLeafRefs(t *testing.T) {
 			want += 3*2 + 3*32 + len(refs.PBinInternal[i].Prefix)
 		}
 		require.Equal(t, int64(want), p.bytes.Load())
+		_, tx, doms := setupStepTest(t)
+		reader := commitmentdb.NewTrieContextRo(&asOfStateReader{sd: doms, roTx: tx, prefetched: p}, 16)
+		raw, _, err := reader.Branch([]byte(k))
+		require.NoError(t, err)
+		require.Equal(t, data, raw)
+		require.Equal(t, refs, reader.LeafRefs([]byte(k), raw))
+		raw[len(raw)-1] ^= 1
+		require.Nil(t, reader.LeafRefs([]byte(k), raw))
 		return
 	}
 	t.Fatal("no internal references in binary records")

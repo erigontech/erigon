@@ -88,7 +88,7 @@ func (t *Trie) bucketRecordPrevious(key []byte) ([]byte, error) {
 	if data, ok := t.roundPrev[string(key)]; ok {
 		return data, nil
 	}
-	data, _, err := t.ctx.Branch(key)
+	data, _, err := t.verifyBranch(key)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,7 @@ func (t *Trie) bucketRecordPrevious(key []byte) ([]byte, error) {
 }
 
 func (t *Trie) bucketKeysFromRecord(key []byte) ([][]byte, error) {
-	data, _, err := t.ctx.Branch(key)
+	data, _, err := t.verifyBranch(key)
 	if err != nil {
 		return nil, err
 	}

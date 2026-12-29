@@ -85,13 +85,14 @@ func (c *phaseContext) Branch(key []byte) ([]byte, kv.Step, error) {
 		return nil, 0, err
 	}
 	if data, ok := c.records[string(key)]; ok {
-		return bytes.Clone(data), 0, nil
+		return data, 0, nil
 	}
 	data, step, err := c.base.Branch(key)
+	data = bytes.Clone(data)
 	if err == nil {
-		c.records[string(key)] = bytes.Clone(data)
+		c.records[string(key)] = data
 	}
-	return bytes.Clone(data), step, err
+	return data, step, err
 }
 
 func (c *phaseContext) PutBranch(key, data, prev []byte) error {
@@ -208,12 +209,8 @@ func (t *Trie) runSubtreeTask(workerCtx context.Context, workerContext commitmen
 		return phaseBucketResult{}, fmt.Errorf("process subtree %x: %w", []byte(task.key), err)
 	}
 	deltas := subtreeTrie.takeDeltaPart()
-	if task.kind == phaseBucket {
-		if len(deltas) == 0 {
-			return phaseBucketResult{prefix: prefix, unchanged: true}, workerCtx.Err()
-		}
-	} else {
-		deltas = ownedDeltas(deltas, &prefix)
+	if task.kind == phaseBucket && len(deltas) == 0 {
+		return phaseBucketResult{prefix: prefix, unchanged: true}, workerCtx.Err()
 	}
 	descriptor, present, err := subtreeTrie.descriptorFromRoot()
 	if task.kind != phaseBucket {
@@ -223,18 +220,6 @@ func (t *Trie) runSubtreeTask(workerCtx context.Context, workerContext commitmen
 		return phaseBucketResult{}, err
 	}
 	return phaseBucketResult{prefix: prefix, deltas: deltas, descriptor: descriptor, present: present}, workerCtx.Err()
-}
-
-func ownedDeltas(deltas []commitment.BranchDelta, prefix *eip8297.Bitpath) []commitment.BranchDelta {
-	result := make([]commitment.BranchDelta, 0, len(deltas))
-	for _, delta := range deltas {
-		path, err := eip8297.DecodeBitPath(delta.Key)
-		if err != nil || !pathHasPrefix(&path, prefix) {
-			continue
-		}
-		result = append(result, delta)
-	}
-	return result
 }
 
 //nolint:gocritic
@@ -352,8 +337,7 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 		return common.Hash{}, err
 	}
 	t.ctx = base
-	var deltas []commitment.BranchDelta
-	var parts [][]commitment.BranchDelta
+	parts := make([][]commitment.BranchDelta, 0, len(results))
 	for index := range plan.tasks {
 		if plan.tasks[index].kind == phaseBucketSubtask {
 			continue
@@ -362,19 +346,20 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 			if len(results[r].deltas) == 0 {
 				continue
 			}
-			if t.deferUpdates {
-				parts = append(parts, results[r].deltas)
-			} else {
+			parts = append(parts, results[r].deltas)
+			if !t.deferUpdates {
 				for _, delta := range results[r].deltas {
 					if err := base.PutBranch(delta.Key, delta.Data, delta.Prev); err != nil {
 						return common.Hash{}, err
 					}
 				}
 			}
-			deltas = append(deltas, results[r].deltas...)
 		}
 	}
-	t.deltas = deltas
+	t.deltas = slices.Concat(parts...)
+	if !t.deferUpdates || len(parts) == 0 {
+		parts = nil
+	}
 	t.keepDeferred(parts)
 	return finalRoot, nil
 }
@@ -457,7 +442,7 @@ func (t *Trie) runChainTask(workerCtx context.Context, workerContext commitment.
 			return phaseBucketResult{}, err
 		}
 	}
-	deltas := ownedDeltas(chainTrie.takeDeltaPart(), &task.prefix)
+	deltas := chainTrie.takeDeltaPart()
 	descriptor, present, err := chainTrie.descriptorFromRoot()
 	descriptor, present, err = descriptorWithFallback(descriptor, present, err, deltas, &task.initial)
 	if err != nil {

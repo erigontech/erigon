@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/erigontech/erigon/common"
@@ -165,8 +164,8 @@ func newSubtreeTrie(ctx commitment.PatriciaContext, prefix eip8297.Bitpath, desc
 		row := t.rowFromRecord(prefix, key, descriptor.row.raw, &record)
 		t.root.form = RowRoot
 		t.root.row = row
-		t.root.raw = bytes.Clone(descriptor.row.raw)
-		t.root.prev = bytes.Clone(descriptor.row.raw)
+		t.root.raw = row.raw
+		t.root.prev = row.raw
 		t.rows[string(key)] = row
 	default:
 		return nil, fmt.Errorf("unknown subtree descriptor form %d", descriptor.form)
@@ -479,13 +478,16 @@ func (t *Trie) write() error {
 		}
 		final[key] = recordChange{data, prev}
 	}
-	keys := slices.AppendSeq(make([]string, 0, len(final)), maps.Keys(final))
+	keys := make([]string, 0, len(final))
+	for key, change := range final {
+		if !bytes.Equal(change.data, change.prev) {
+			keys = append(keys, key)
+		}
+	}
 	slices.Sort(keys)
+	t.deltas = slices.Grow(t.deltas, len(keys))
 	for _, key := range keys {
 		change := final[key]
-		if bytes.Equal(change.data, change.prev) {
-			continue
-		}
 		delta := commitment.BranchDelta{Key: []byte(key), Data: change.data, Prev: change.prev}
 		if !t.deferBaseWrites() {
 			if err := t.ctx.PutBranch(delta.Key, delta.Data, delta.Prev); err != nil {
@@ -561,7 +563,7 @@ func (t *Trie) rememberPrevName(name string, data []byte) {
 		return
 	}
 	if _, ok := t.roundPrev[name]; !ok {
-		t.roundPrev[name] = bytes.Clone(data)
+		t.roundPrev[name] = data
 	}
 }
 
@@ -586,9 +588,9 @@ func validateOps(ops []Op) error {
 
 func (t *Trie) previousRecord(key, fallback []byte) []byte {
 	if data, ok := t.roundPrev[string(key)]; ok {
-		return bytes.Clone(data)
+		return data
 	}
-	return bytes.Clone(fallback)
+	return fallback
 }
 
 func (t *Trie) markDirty(row *rowNode) {

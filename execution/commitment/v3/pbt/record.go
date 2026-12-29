@@ -190,6 +190,8 @@ func DecodeRecord(key, data []byte) (Record, error) {
 
 func encodeRow(k recordKey, record *Record) ([]byte, error) {
 	var childMask, leafMask, extMask uint16
+	var suffixes [maxCells]eip8297.Bitpath
+	size := 5
 	for slot := range record.Cells {
 		cell := &record.Cells[slot]
 		if cell.Kind == EmptyCell {
@@ -202,15 +204,20 @@ func encodeRow(k recordKey, record *Record) ([]byte, error) {
 		childMask |= bit
 		if cell.Kind == LeafCell {
 			leafMask |= bit
-			if _, err := rowLeafSuffix(k.path, slot, cell.Key); err != nil {
+			suffix, err := rowLeafSuffix(k.path, slot, cell.Key)
+			if err != nil {
 				return nil, err
 			}
+			suffixes[slot] = suffix
+			size += packedLen(suffix.BitLen) + 1 + len(cell.Value)
 		} else {
 			if err := validateBranchCell(&k.path, slot, &cell.Prefix); err != nil {
 				return nil, err
 			}
+			size += len(cell.Left) + len(cell.Right)
 			if cell.Prefix.BitLen != 0 {
 				extMask |= bit
+				size += 2 + packedLen(cell.Prefix.BitLen)
 			}
 		}
 	}
@@ -221,7 +228,11 @@ func encodeRow(k recordKey, record *Record) ([]byte, error) {
 		return nil, recordError(CellCountError, "row must contain at least two cells")
 	}
 
-	out := []byte{recordFormat}
+	if extMask != 0 {
+		size += 2
+	}
+	out := make([]byte, 1, size)
+	out[0] = recordFormat
 	if extMask != 0 {
 		out[0] |= hdrHasExt
 	}
@@ -251,11 +262,8 @@ func encodeRow(k recordKey, record *Record) ([]byte, error) {
 		if cell.Kind != LeafCell {
 			continue
 		}
-		suffix, err := rowLeafSuffix(k.path, slot, cell.Key)
-		if err != nil {
-			return nil, err
-		}
-		out, err = appendLeaf(out, &suffix, cell.Key, &cell.Value)
+		var err error
+		out, err = appendLeaf(out, &suffixes[slot], cell.Key, &cell.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -291,17 +299,9 @@ func encodeLeafRoot(k recordKey, record *Record) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := eip8297.EncodeLeafValue(cell.Key, &cell.Value)
-	if err != nil {
-		return nil, recordError(CompactValueError, err.Error())
-	}
-	if len(encoded) > 255 {
-		return nil, recordError(CompactValueError, "compact value exceeds one-byte length")
-	}
-	out := []byte{recordFormat | hdrIsLeafRoot}
-	out = suffix.AppendPackedBits(out)
-	out = append(out, byte(len(encoded)))
-	return append(out, encoded...), nil
+	out := make([]byte, 1, 2+packedLen(suffix.BitLen)+len(cell.Value))
+	out[0] = recordFormat | hdrIsLeafRoot
+	return appendLeaf(out, &suffix, cell.Key, &cell.Value)
 }
 
 func appendLeaf(out []byte, suffix *eip8297.Bitpath, key []byte, value *[eip8297.ValueLength]byte) ([]byte, error) {
@@ -424,6 +424,9 @@ func validateBranchCell(path *eip8297.Bitpath, slot int, prefix *eip8297.Bitpath
 	keyLen, err := rowKeyLength(path, slot)
 	if err != nil {
 		return err
+	}
+	if prefix.BitLen < 0 {
+		return recordError(ExtensionLengthError, "negative branch prefix length")
 	}
 	if int(prefix.BitLen)+int(path.BitLen)+4 >= keyLen*8 {
 		return recordError(ExtensionLengthError, "branch prefix exceeds the key length")

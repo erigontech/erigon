@@ -17,6 +17,7 @@
 package eip8297
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -52,11 +53,16 @@ func PathFromBits(b []byte, bitLen int16) Bitpath {
 	}
 	var p Bitpath
 	n := min((int(bitLen)+7)/8, len(b))
-	for i := range n {
+	for i := range n / 8 {
+		p.Words[i] = binary.BigEndian.Uint64(b[i*8:])
+	}
+	for i := n / 8 * 8; i < n; i++ {
 		p.Words[i/8] |= uint64(b[i]) << (56 - 8*uint(i%8))
 	}
 	p.BitLen = bitLen
-	p.MaskTail()
+	if used := bitLen % 8; used != 0 {
+		p.Words[bitLen/64] &= ^uint64(0) << (64 - uint(bitLen%64))
+	}
 	return p
 }
 
@@ -180,7 +186,11 @@ func CommonPrefixBitsAt(key *Bitpath, from int16, prefix *Bitpath) int16 {
 // appendPackedBits appends the path's bits MSB-first, zero-padded to a byte
 // boundary.
 func (p *Bitpath) AppendPackedBits(dst []byte) []byte {
-	for i := range (int(p.BitLen) + 7) / 8 {
+	n := (int(p.BitLen) + 7) / 8
+	for i := range n / 8 {
+		dst = binary.BigEndian.AppendUint64(dst, p.Words[i])
+	}
+	for i := n / 8 * 8; i < n; i++ {
 		dst = append(dst, byte(p.Words[i/8]>>(56-8*uint(i%8))))
 	}
 	if used := p.BitLen % 8; used != 0 {

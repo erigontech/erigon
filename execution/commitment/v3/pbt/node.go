@@ -79,8 +79,7 @@ type treeRoot struct {
 }
 
 func initRowOwned(row *rowNode, path eip8297.Bitpath, key, raw []byte) {
-	rawCopy := bytes.Clone(raw)
-	*row = rowNode{path: path, key: key, name: string(key), raw: rawCopy, prev: rawCopy}
+	*row = rowNode{path: path, key: key, name: string(key), raw: raw, prev: raw}
 }
 
 func (n *rowNode) record() Record {

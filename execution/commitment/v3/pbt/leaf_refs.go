@@ -38,8 +38,11 @@ func leafRefsOf(ctx commitment.PatriciaContext, key, data []byte) *commitment.Le
 }
 
 func ComputeLeafRefs(key, data []byte) *commitment.LeafRefs {
+	if len(data) == 0 {
+		return nil
+	}
 	parsed, err := decodeRecordKey(key)
-	if err != nil || len(data) == 0 {
+	if err != nil {
 		return nil
 	}
 	record, err := DecodeRecord(key, data)
@@ -68,15 +71,42 @@ func ComputeLeafRefs(key, data []byte) *commitment.LeafRefs {
 }
 
 func PrefetchPath(read func([]byte) []byte, key []byte) {
-	read(GlobalRootKey())
-	for bitLen := int16(4); bitLen <= int16(len(key)*8); bitLen += 4 {
-		path := eip8297.PathFromBits(key, bitLen)
-		rowKey, err := EncodeRowKey(&path)
+	path, err := keyPath(key)
+	if err != nil {
+		return
+	}
+	for depth := int16(0); depth <= path.BitLen; {
+		row := path.Slice(0, depth)
+		rowKey, err := rowKeyForPath(&row)
 		if err != nil {
 			return
 		}
-		read(rowKey)
+		next := nextPrefetchDepth(&path, depth, rowKey, read(rowKey))
+		if key[0] == eip8297.StorageZone && depth < 264 {
+			next = min(next, 264)
+		}
+		depth = next
 	}
+}
+
+func nextPrefetchDepth(path *eip8297.Bitpath, depth int16, key, data []byte) int16 {
+	if len(data) == 0 || depth == path.BitLen {
+		return depth + 4
+	}
+	record, err := DecodeRecord(key, data)
+	if err != nil {
+		return depth + 4
+	}
+	switch record.Form {
+	case ExtRoot:
+		return depth + record.SelfExt.BitLen/4*4
+	case RowRoot:
+		cell := &record.Cells[slotAt(path, depth)]
+		if cell.Kind == BranchCell {
+			return depth + 4 + cell.Prefix.BitLen/4*4
+		}
+	}
+	return path.BitLen + 4
 }
 
 func computeCellRefs(path eip8297.Bitpath, record *Record, slots []int, from, to int, parentSplit int16, root bool, hashes *[maxCells]common.Hash, prefixes *[maxCells][]byte, mask *uint16, internal *[]commitment.PBinInternalRef) (foldNode, error) {

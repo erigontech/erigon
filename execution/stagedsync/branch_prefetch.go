@@ -201,7 +201,10 @@ func (p *branchPrefetcher) get(key []byte) ([]byte, kv.Step, bool) {
 
 func (p *branchPrefetcher) leafRefs(key, data []byte) *commitment.LeafRefs {
 	r, ok := p.lookup(key)
-	if !ok || len(r.data) != len(data) || &r.data[0] != &data[0] {
+	if !ok || r.refs == nil || len(data) == 0 || len(r.data) != len(data) {
+		return nil
+	}
+	if &r.data[0] != &data[0] && (len(r.refs.PBinInternal) == 0 || !bytes.Equal(r.data, data)) {
 		return nil
 	}
 	return r.refs

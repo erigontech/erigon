@@ -54,6 +54,20 @@ func (c *leafRefTestContext) LeafRefs(key, data []byte) *commitment.LeafRefs {
 	return ComputeLeafRefs(key, data)
 }
 
+func TestPBinPrefetchStoredRows(t *testing.T) {
+	corpus := newParallelRoundCorpus(t, parallelRoundShape{accounts: 16, code: 8, storage: 32, buckets: 8})
+	seen := make(map[string]struct{})
+	for _, key := range corpus.keys {
+		PrefetchPath(func(row []byte) []byte {
+			data := corpus.snapshot[string(row)]
+			require.NotEmpty(t, data, "absent row %x for %x", row, key)
+			seen[string(row)] = struct{}{}
+			return data
+		}, key)
+	}
+	require.Len(t, seen, len(corpus.snapshot))
+}
+
 func TestPBinLeafRefsRejectChangedRecordBytes(t *testing.T) {
 	first := trieCodeKey(0, 0, 1)
 	second := trieCodeKey(0, 2, 2)

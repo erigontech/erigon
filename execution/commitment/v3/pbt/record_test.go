@@ -220,10 +220,10 @@ func TestRecordRejectsOldFormatBeforeKeyValidation(t *testing.T) {
 }
 
 func TestRecordRejectsExtensionsPastZoneKeyLength(t *testing.T) {
-	for _, bitLen := range []int16{260, 261} {
-		t.Run(string(rune('a'+bitLen-260)), func(t *testing.T) {
+	for _, bitLen := range []int16{-32768, -1, 260, 261} {
+		t.Run(fmt.Sprintf("branch-%d", bitLen), func(t *testing.T) {
 			record := Record{Form: RowRoot, Cells: [16]Cell{
-				0: {Kind: BranchCell, Prefix: eip8297.PathFromBits(make([]byte, (int(bitLen)+7)/8), bitLen), Left: hash(1), Right: hash(2)},
+				0: {Kind: BranchCell, Prefix: eip8297.Bitpath{BitLen: bitLen}, Left: hash(1), Right: hash(2)},
 				1: {Kind: BranchCell, Left: hash(3), Right: hash(4)},
 			}}
 			_, err := EncodeRecord(rowKey(8), &record)
