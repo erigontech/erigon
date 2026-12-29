@@ -274,8 +274,8 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
 	if err != nil {
-		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 		if errors.Is(err, ssz_snappy.ErrDecode) {
+			log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 			return nil, os.ErrNotExist
 		}
 		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)

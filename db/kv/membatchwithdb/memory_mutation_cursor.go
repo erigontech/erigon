@@ -314,6 +314,11 @@ func (m *memoryMutationCursor) Delete(k []byte) error {
 }
 
 func (m *memoryMutationCursor) DeleteCurrent() error {
+	if m.isTableCleared() {
+		m.mutation.mu.Lock()
+		defer m.mutation.mu.Unlock()
+		return m.memCursor.DeleteCurrent()
+	}
 	if !m.pureDupSort {
 		return m.mutation.Delete(m.table, m.currentPair.key)
 	}
