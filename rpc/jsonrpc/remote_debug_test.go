@@ -426,6 +426,8 @@ func TestRemoteDBMethodsNeedingDomainsReturnError(t *testing.T) {
 		{"eth_getTransactionReceipt", []any{blocks.Blocks[1].Transactions()[0].Hash()}},
 		{"debug_intermediateRoots", []any{blocks.Blocks[1].Hash()}},
 		{"debug_executionWitness", []any{"0x2"}},
+		{"debug_executionWitness", []any{"0x2", nil, "mpt"}},
+		{"debug_executionWitness", []any{"0x2", nil, "pbt"}},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			var result any

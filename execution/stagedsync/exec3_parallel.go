@@ -420,9 +420,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// stopCause. Separating them lets a clean-stop cancel signal the calculator
 	// without aborting an in-flight commitment.
 	commitDomainReader := state.NewLayeredDomainReader(pe.rs.Domains(), nil, pe.prevBlocks)
-	// committedTransactions=0: handleCommitResult already stored the absolute
-	// lastCommittedTxNum, so the commit log must not re-add a delta.
-	logCommit := func(p commitment.CommitProgress) { pe.LogCommitments(0, stepsInDb, p) }
+	logCommit := func(p commitment.CommitProgress, domain kv.Domain) {
+		pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, p, domain)
+		pe.logDomainMetrics("domain reads")
+	}
 	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit)
 	if err != nil {
 		return nil, nil, err
@@ -867,12 +868,6 @@ func (pe *parallelExecutor) logDomainMetrics(msg string) {
 			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 		}
 	}
-}
-
-func (pe *parallelExecutor) LogCommitments(committedTransactions uint64, stepsInDb float64, lastProgress commitment.CommitProgress) {
-	pe.txExecutor.lastCommittedTxNum.Add(committedTransactions)
-	pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, lastProgress)
-	pe.logDomainMetrics("domain reads")
 }
 
 // triggerBatchCommitment queues the final commitment request before the exec loop

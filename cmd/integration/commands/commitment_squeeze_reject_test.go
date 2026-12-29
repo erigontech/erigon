@@ -62,6 +62,7 @@ func TestCommitmentRebuildRefusesHexBinSourceBeforeAnyWork(t *testing.T) {
 }
 
 func TestCommitmentRebuildRunRefusesHexBinSource(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	src := hexBinSourceDatadirFixture(t)
 	for _, output := range []bool{false, true} {
 		t.Run(fmt.Sprintf("output=%t", output), func(t *testing.T) {

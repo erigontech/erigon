@@ -828,15 +828,15 @@ func TestPBTAttachRemedyHelperProcess(t *testing.T) {
 	commitmentflags.Restore(t)
 	fixture, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
 	require.NoError(t, err)
-	fixture.Genesis.Config.ChainName = "test"
 	genesisHash := fixture.Tester.Genesis.Hash()
+	fixture.Tester.Close()
+	fixture.Genesis.Config.ChainName = "test"
 	chainspec.RegisterChainSpec("pbt-remedy", chainspec.Spec{
 		Name:        "pbt-remedy",
 		GenesisHash: genesisHash,
 		Config:      fixture.Genesis.Config,
 		Genesis:     func() *types.Genesis { return fixture.Genesis },
 	})
-	fixture.Tester.Close()
 	previousDatadir, previousChaindata, previousChain := datadirCli, chaindata, chain
 	previousReset, previousUnwind, previousBlock := reset, unwind, block
 	t.Cleanup(func() {
@@ -860,15 +860,15 @@ func newPBTAttachRemedyFixture(t *testing.T, stepSize, sourceTx, nodeFileTx uint
 	node, err := execmoduletester.NewPBTAcceptanceChainWithStepSize(t, false, false, stepSize)
 	require.NoError(t, err)
 	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	node.Tester.ChainConfig.ChainName = "test"
-	node.Genesis.Config.ChainName = "test"
+	cfg := node.Tester.ChainConfig.Copy()
+	cfg.ChainName = "test"
 	rawDB := node.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
 		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
 		if err != nil {
 			return err
 		}
-		return rawdb.WriteChainConfig(tx, genesisHash, node.Tester.ChainConfig)
+		return rawdb.WriteChainConfig(tx, genesisHash, cfg)
 	}))
 	require.NoError(t, rawDB.View(t.Context(), func(tx kv.Tx) error {
 		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
@@ -914,6 +914,7 @@ func newPBTAttachRemedyFixture(t *testing.T, stepSize, sourceTx, nodeFileTx uint
 }
 
 func TestPBTAttachPrintedRemediesRunInFreshProcesses(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	commitmentflags.Restore(t)
 	erigonBinary := buildPBTTestErigon(t)
 	t.Run("block end", func(t *testing.T) {

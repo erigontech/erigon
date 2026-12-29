@@ -52,6 +52,7 @@ import (
 )
 
 func TestCommitmentRebuildRunResetOnExecutedHexBinDatadir(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	fixture := newExecutedHexBinRebuildFixture(t, commitment.PBinHashKeccak)
 	fixture.close()
 	beforeFiles := snapshotTree(t, fixture.dirs.Snap)

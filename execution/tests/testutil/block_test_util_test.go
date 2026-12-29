@@ -49,7 +49,9 @@ import (
 // edit changes its JSON.
 func runEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) error {
 	t.Helper()
-	return loadEditedBlockTest(t, edit).RunCLI()
+	bt := loadEditedBlockTest(t, edit)
+	t.Cleanup(releaseCommitmentVariant)
+	return bt.RunCLI()
 }
 
 func loadEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) *BlockTest {
@@ -272,6 +274,7 @@ func TestBlockTestChecksTipHeaderWithoutPostState(t *testing.T) {
 	bt.wrapBlockReader = func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
 		return tipGasLimitReader{br, common.Hash(bt.json.BestBlock)}
 	}
+	t.Cleanup(releaseCommitmentVariant)
 	require.ErrorContains(t, bt.RunCLI(), "gasLimit")
 }
 
@@ -395,6 +398,8 @@ func TestExecModuleTesterCloseReleasesRetainedFork(t *testing.T) {
 	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {})
 	m, err := bt.newTester(nil, false)
 	require.NoError(t, err)
+	t.Cleanup(releaseCommitmentVariant)
+	t.Cleanup(m.Close)
 	require.NoError(t, bt.runCLI(m))
 	_, _, sd := m.ForkValidator.ExtendingFork()
 	require.NotNil(t, sd, "validation retains the fork")

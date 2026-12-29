@@ -1253,6 +1253,10 @@ type witnessAvailability struct {
 }
 
 func (api *DebugAPIImpl) checkWitnessAvailability(ctx context.Context, tx kv.TemporalTx, info *witnessBlockInfo, trie witnessTrie, chainConfig *chain.Config, skipHistory bool) (witnessAvailability, error) {
+	agg := tx.AggTx()
+	if agg == nil {
+		return witnessAvailability{}, execctx.ErrRemoteDB
+	}
 	trieName := witnessTrieName(trie)
 	variant := dbstate.TrieVariantHex
 	settings, err := dbstate.ReadErigonDBSettings(api.dirs)
@@ -1269,7 +1273,7 @@ func (api *DebugAPIImpl) checkWitnessAvailability(ctx context.Context, tx kv.Tem
 	if (trie == witnessTrieMPT && variant == dbstate.TrieVariantBin) || (trie == witnessTriePBT && variant == dbstate.TrieVariantHex) {
 		return witnessAvailability{}, fmt.Errorf("%s commitment domain is missing from datadir", trieName)
 	}
-	provider, ok := tx.AggTx().(interface{ CommitmentDomains() []kv.Domain })
+	provider, ok := agg.(interface{ CommitmentDomains() []kv.Domain })
 	if !ok {
 		return witnessAvailability{}, fmt.Errorf("%s commitment domain is unavailable", trieName)
 	}
@@ -1284,7 +1288,7 @@ func (api *DebugAPIImpl) checkWitnessAvailability(ctx context.Context, tx kv.Tem
 			return witnessAvailability{}, err
 		}
 	}
-	lifecycle, hasLifecycle := tx.AggTx().(interface {
+	lifecycle, hasLifecycle := agg.(interface {
 		IsDomainFrozen(kv.Domain) (uint64, bool)
 		CommitmentDomainStopped(kv.Domain) bool
 	})

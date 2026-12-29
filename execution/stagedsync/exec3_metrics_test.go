@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
 )
@@ -127,14 +128,21 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 }
 
 func TestUpdateExecDomainMetricsUsesCanonicalCommitmentDomain(t *testing.T) {
-	metrics := kvmetrics.NewDomainMetrics()
+	_, tx, doms := dualCalculatorTest(t)
+	logger := log.New()
+	pe := &parallelExecutor{txExecutor: txExecutor{doms: doms}}
+	progress := NewProgress(0, 0, 0, "test", logger)
+	rs := state.NewStateV3(doms, false, logger)
+	metrics := doms.Metrics()
 	metrics.Domains[kv.CommitmentDomain] = &kvmetrics.DomainIOMetrics{DbReadCount: 1}
 	metrics.Domains[kv.CommitmentBinDomain] = &kvmetrics.DomainIOMetrics{DbReadCount: 2}
 
-	prev := updateExecDomainMetrics(metrics, nil, time.Second, false, kv.CommitmentDomain)
-	require.Equal(t, int64(1), prev.Domains[kv.CommitmentDomain].DbReadCount)
-	require.NotContains(t, prev.Domains, kv.CommitmentBinDomain)
+	progress.LogCommitments(rs, pe, 0, commitment.CommitProgress{}, canonicalCommitmentDomain(tx))
+	require.Equal(t, int64(1), progress.prevDomainMetrics.Domains[kv.CommitmentDomain].DbReadCount)
+	require.NotContains(t, progress.prevDomainMetrics.Domains, kv.CommitmentBinDomain)
 
-	prev = updateExecDomainMetrics(metrics, prev, time.Second, false, kv.CommitmentBinDomain)
-	require.Equal(t, int64(2), prev.Domains[kv.CommitmentBinDomain].DbReadCount)
+	tx.AggTx().(interface{ SetCanonicalCommitmentDomain(kv.Domain) }).SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	progress.LogCommitments(rs, pe, 0, commitment.CommitProgress{}, canonicalCommitmentDomain(tx))
+	require.Contains(t, progress.prevDomainMetrics.Domains, kv.CommitmentBinDomain)
+	require.Equal(t, int64(2), progress.prevDomainMetrics.Domains[kv.CommitmentBinDomain].DbReadCount)
 }

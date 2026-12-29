@@ -103,7 +103,7 @@ type commitmentCalculator struct {
 	// logCommit emits the periodic commit log/gauges for the executor; nil disables
 	// it. Called on this calculator's goroutine, serialized against the exec
 	// goroutine's LogExecution by Progress.logMu.
-	logCommit func(commitment.CommitProgress)
+	logCommit func(commitment.CommitProgress, kv.Domain)
 
 	// lastCommitProgress is the trie's most recent per-round counters, captured by
 	// recordProgress during compute; touched only on this calculator's goroutine.
@@ -261,7 +261,7 @@ func newCommitmentCalculator(
 	blockRequests chan *blockRequest,
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
-	logCommit func(commitment.CommitProgress),
+	logCommit func(commitment.CommitProgress, kv.Domain),
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
 	// trie reads leaf values from the as-of reader and v3 owns its own collected
@@ -413,7 +413,7 @@ func (cc *commitmentCalculator) loop(ctx context.Context) {
 			reqs = cc.acceptBlockRequest(ctx, reqs, req, ok)
 		case <-logEvery.C:
 			if cc.logCommit != nil {
-				cc.logCommit(cc.lastCommitProgress)
+				cc.logCommit(cc.lastCommitProgress, canonicalCommitmentDomain(cc.roTx))
 			}
 		}
 	}

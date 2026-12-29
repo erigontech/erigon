@@ -301,6 +301,7 @@ func TestDoExportPreimagesUsesFrozenBlockFiles(t *testing.T) {
 }
 
 func TestDoExportPBTHexOnlyDefaultsToBlake3(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "true")
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = false
 	statecfg.ExperimentalHexBinCommitment = false
@@ -377,6 +378,7 @@ func TestConfigurePBTExportHashRejectsDatadirMismatch(t *testing.T) {
 
 func buildFrozenPBTExportDatadir(t *testing.T) datadir.Dirs {
 	t.Helper()
+	t.Setenv("COMMITMENT_V3", "true")
 	fixture, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
 	require.NoError(t, err)
 	require.NoError(t, fixture.Tester.InsertChain(fixture.Chain))

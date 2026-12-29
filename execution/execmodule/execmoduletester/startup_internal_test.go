@@ -44,7 +44,7 @@ func TestNilTBStartupTimeoutClosesTester(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "tester")
 	require.NoError(t, os.Mkdir(dir, 0o755))
 	db := new(startupTrackingDB)
-	m := &ExecModuleTester{Ctx: ctx, Cancel: cancel, DB: db, Dirs: datadir.New(dir), TxPool: new(txpool.TxPool)}
+	m := &ExecModuleTester{Ctx: ctx, Cancel: cancel, DB: db, Dirs: datadir.New(dir), ownsDataDir: true, TxPool: new(txpool.TxPool)}
 	stopped := make(chan struct{})
 	m.bgComponentsEg.Go(func() error {
 		defer close(stopped)

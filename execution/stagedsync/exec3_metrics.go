@@ -415,13 +415,6 @@ func updateExecDomainMetrics(metrics *kvmetrics.DomainMetrics, prevMetrics *kvme
 	return prevMetrics
 }
 
-func executorCanonicalCommitmentDomain(te *txExecutor) kv.Domain {
-	if te.applyTx == nil {
-		return kv.CommitmentDomain
-	}
-	return canonicalCommitmentDomain(te.applyTx)
-}
-
 func NewProgress(initialBlockNum, initialTxNum, commitThreshold uint64, logPrefix string, logger log.Logger) *Progress {
 	now := time.Now()
 	return &Progress{
@@ -689,7 +682,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	p.log("executed", suffix, te, rs, interval, uint64(te.lastExecutedBlockNum.Load()), executedDiffBlocks,
 		executedDiffTxs, executedTxSec, executedGasSec, uncommitedGas, 0, execVals)
 
-	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, true, executorCanonicalCommitmentDomain(te))
+	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, true, kv.CommitmentDomain)
 
 	p.prevExecTime = currentTime
 
@@ -700,7 +693,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	}
 }
 
-func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64, lastProgress commitment.CommitProgress) {
+func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64, lastProgress commitment.CommitProgress, domain kv.Domain) {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
 	te := &pe.txExecutor
@@ -737,7 +730,7 @@ func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, steps
 	p.log("committed", suffix, te, rs, interval, te.lastCommittedBlockNum.Load(), committedDiffBlocks,
 		te.lastCommittedTxNum.Load()-p.prevCommittedTxNum, committedTxSec, gasSec, 0, stepsInDb, commitVals)
 
-	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, false, executorCanonicalCommitmentDomain(te))
+	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, false, domain)
 
 	p.prevCommitTime = currentTime
 

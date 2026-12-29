@@ -1672,7 +1672,9 @@ func (a *Aggregator) DomainTables(names ...kv.Domain) (tables []string) {
 
 func (at *AggregatorRoTx) DomainFiles(domains ...kv.Domain) (files VisibleFiles) {
 	for _, domain := range domains {
-		files = append(files, at.d[domain].Files()...)
+		if d := at.d[domain]; d != nil {
+			files = append(files, d.Files()...)
+		}
 	}
 	return files
 }
@@ -1718,10 +1720,10 @@ func (at *AggregatorRoTx) TxNumsInFiles(entitySet ...kv.Domain) (minTxNum uint64
 	}
 	minTxNum = math.MaxUint64
 	for _, domain := range entitySet {
-		domainEnd := at.d[domain].files.EndTxNum()
-		if domainEnd < minTxNum {
-			minTxNum = domainEnd
+		if at.d[domain] == nil {
+			return 0
 		}
+		minTxNum = min(minTxNum, at.d[domain].files.EndTxNum())
 	}
 	return minTxNum
 }
