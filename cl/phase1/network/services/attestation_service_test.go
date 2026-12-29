@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -100,8 +101,9 @@ type attestationTestSuite struct {
 
 func (t *attestationTestSuite) SetupTest() {
 	t.setupWithConfig(&clparams.BeaconChainConfig{
-		SlotsPerEpoch:    mockSlotsPerEpoch,
-		ElectraForkEpoch: 100000,
+		SlotsPerEpoch:        mockSlotsPerEpoch,
+		MaxCommitteesPerSlot: 64,
+		ElectraForkEpoch:     100000,
 	})
 }
 
@@ -1144,6 +1146,163 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 	})
 }
 
+// data.index and MAX_COMMITTEES_PER_SLOT need no beacon state, so a vote that breaks them is rejected before the
+// slot window and the head state can ignore it.
+func TestAttestationIndexRejectsBeforeIgnores(t *testing.T) {
+	const (
+		inWindow = iota
+		tooOld
+		fromFuture
+		beyondHeadHorizon
+		noHeadState
+	)
+	const (
+		limit             = 4
+		aboveLimit        = 1 << 63
+		nonZeroDataIndex  = "committee index must be 0"
+		dataIndexTooHigh  = "attestation data index must be less than 2"
+		committeeTooHigh  = "committee index out of range"
+		outsideSlotWindow = "not in propagation range"
+		noTargetAncestor  = "target block ancestor is unknown"
+	)
+	alreadySeen, blockNotSeen := ErrAttestationAlreadySeen.Error(), ErrBlockNotSeen.Error()
+	type testCase struct {
+		name         string
+		when         int
+		committee    uint64
+		dataIndex    uint64 // the committee index is in this field before Electra
+		wrongTarget  bool
+		unknownBlock bool
+		badPayload   bool // no header, recorded as invalid by the execution client
+		lateBlock    bool // imported while the service reads the head state
+		seen         bool
+		api          bool
+		queued       int
+		reject       string
+		ignore       string
+	}
+	for version, cases := range map[clparams.StateVersion][]testCase{
+		clparams.DenebVersion: {
+			{name: "too old, index at the limit", when: tooOld, dataIndex: limit, reject: committeeTooHigh},
+		},
+		clparams.ElectraVersion: {
+			{name: "too old, committee below the limit", when: tooOld, committee: limit - 1, ignore: outsideSlotWindow},
+			{name: "too old, committee above the limit, unknown block", when: tooOld, committee: aboveLimit, unknownBlock: true, ignore: outsideSlotWindow},
+			{name: "too old, committee at the limit, invalid payload", when: tooOld, committee: limit, unknownBlock: true, badPayload: true, ignore: outsideSlotWindow},
+			{name: "too old, committee above the limit, vote already seen", when: tooOld, committee: aboveLimit, seen: true, ignore: alreadySeen},
+			{name: "too old, data index 1, vote already seen", when: tooOld, dataIndex: 1, seen: true, ignore: alreadySeen},
+			{name: "in window, committee at the limit, unknown block", when: inWindow, committee: limit, unknownBlock: true, queued: 1, ignore: blockNotSeen},
+			{name: "API, in window, committee at the limit, unknown block", when: inWindow, committee: limit, unknownBlock: true, api: true, ignore: blockNotSeen},
+			{name: "in window, committee below the limit, late block", when: inWindow, committee: limit - 1, lateBlock: true, ignore: noTargetAncestor},
+			{name: "too old, committee above the limit", when: tooOld, committee: aboveLimit, reject: committeeTooHigh},
+			{name: "from the future, committee at the limit", when: fromFuture, committee: limit, reject: committeeTooHigh},
+			{name: "beyond head horizon, committee at the limit", when: beyondHeadHorizon, committee: limit, reject: committeeTooHigh},
+			{name: "no head state, committee at the limit", when: noHeadState, committee: limit, reject: committeeTooHigh},
+			{name: "too old, committee at the limit, wrong target", when: tooOld, committee: limit, wrongTarget: true, reject: committeeTooHigh},
+			{name: "API, too old, committee at the limit", when: tooOld, committee: limit, api: true, reject: committeeTooHigh},
+			{name: "in window, committee at the limit, late block", when: inWindow, committee: limit, lateBlock: true, reject: committeeTooHigh},
+			{name: "API, in window, committee above the limit, late block", when: inWindow, committee: aboveLimit, lateBlock: true, api: true, reject: committeeTooHigh},
+			{name: "from the future, data index 1", when: fromFuture, dataIndex: 1, reject: nonZeroDataIndex},
+			{name: "too old, large data index, unknown block", when: tooOld, dataIndex: aboveLimit, unknownBlock: true, reject: nonZeroDataIndex},
+			{name: "too old, data index 1, wrong target", when: tooOld, dataIndex: 1, wrongTarget: true, reject: nonZeroDataIndex},
+			{name: "API, beyond head horizon, data index 1", when: beyondHeadHorizon, dataIndex: 1, api: true, reject: nonZeroDataIndex},
+			{name: "API, no head state, data index 1", when: noHeadState, dataIndex: 1, api: true, reject: nonZeroDataIndex},
+		},
+		clparams.FuluVersion: {
+			{name: "too old, committee at the limit", when: tooOld, committee: limit, reject: committeeTooHigh},
+			{name: "too old, data index 1", when: tooOld, dataIndex: 1, reject: nonZeroDataIndex},
+		},
+		clparams.GloasVersion: {
+			{name: "too old, data index 1", when: tooOld, dataIndex: 1, ignore: outsideSlotWindow},
+			{name: "from the future, data index 1", when: fromFuture, dataIndex: 1, ignore: outsideSlotWindow},
+			{name: "too old, data index 1, wrong target", when: tooOld, dataIndex: 1, wrongTarget: true, ignore: outsideSlotWindow},
+			{name: "too old, data index 3, vote already seen", when: tooOld, dataIndex: 3, seen: true, ignore: alreadySeen},
+			{name: "too old, committee at the limit, data index 1", when: tooOld, committee: limit, dataIndex: 1, reject: committeeTooHigh},
+			{name: "too old, data index 2", when: tooOld, dataIndex: 2, reject: dataIndexTooHigh},
+			{name: "from the future, large data index", when: fromFuture, dataIndex: aboveLimit, reject: dataIndexTooHigh},
+		},
+	} {
+		cfg := forkBoundaryConfig(version)
+		cfg.MaxCommitteesPerSlot = limit
+		head := state.New(&cfg)
+		require.NoError(t, head.SetSlot(mockSlot))
+		withHead := synced_data.NewSyncedDataManager(&cfg, true)
+		require.NoError(t, withHead.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
+
+		for _, tc := range cases {
+			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
+				data := *attData
+				data.CommitteeIndex = tc.dataIndex
+				now, sd := mockSlot, synced_data.SyncedData(withHead)
+				switch tc.when {
+				case tooOld:
+					now += 3 * cfg.SlotsPerEpoch
+				case fromFuture:
+					now -= cfg.SlotsPerEpoch
+				case beyondHeadHorizon:
+					now += 2 * cfg.SlotsPerEpoch
+					data.Slot = now
+					data.Target.Epoch = now / cfg.SlotsPerEpoch
+				case noHeadState:
+					sd = synced_data.NewSyncedDataManager(&cfg, true)
+				}
+				if tc.wrongTarget {
+					data.Target.Epoch-- // the epoch of the previous fork
+				}
+				mock := &mock_services.ForkChoiceStorageMock{HighestSeenVal: now, HeadLacksTargetShuffling: true}
+				if !tc.unknownBlock {
+					mock.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{data.BeaconBlockRoot: {Slot: data.Slot}}
+				}
+				if tc.badPayload {
+					mock.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+					mock.PayloadStatusByRootMap = map[common.Hash]execution_client.PayloadStatus{data.BeaconBlockRoot: execution_client.PayloadStatusInvalidated}
+				}
+				late := &headViewArrivalForkChoice{lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: mock, root: data.BeaconBlockRoot}}
+				var fc forkchoice.ForkChoiceStorage = mock
+				if tc.lateBlock {
+					fc = late
+				}
+				clock := clockAtSlot(&cfg, now, 0)
+				svc := NewAttestationService(cancelledContext(t), fc, nil, clock, sd, &cfg,
+					aggregateTestNetworkConfig, nil, nil, false).(*attestationService)
+				if tc.seen {
+					require.True(t, svc.validatorVotes.claim(1, data.Target.Epoch))
+				}
+				digest, err := clock.ComputeForkDigest(data.Slot / cfg.SlotsPerEpoch)
+				require.NoError(t, err)
+				msg := &AttestationForGossip{ImmediateProcess: tc.api, TopicForkDigest: &digest}
+				if version >= clparams.ElectraVersion {
+					msg.SingleAttestation = &solid.SingleAttestation{CommitteeIndex: tc.committee, AttesterIndex: 1, Data: &data}
+				} else {
+					msg.Attestation = &solid.Attestation{AggregationBits: att.AggregationBits, Data: &data}
+				}
+				subnet := common.NewUint64(1)
+				if tc.api {
+					subnet = nil
+				}
+
+				err = svc.ProcessMessage(t.Context(), subnet, msg)
+
+				require.Len(t, svc.awaitingBlock.byRoot, tc.queued)
+				require.Equal(t, tc.queued, svc.awaitingBlock.replays)
+				require.Equal(t, tc.seen, svc.validatorVotes.seen(1, data.Target.Epoch))
+				require.Equal(t, tc.lateBlock, late.arrived.Load())
+				require.Equal(t, tc.lateBlock && tc.reject == "", late.committeeComputed)
+				for _, sentinel := range []error{ErrAttestationAlreadySeen, ErrBlockNotSeen} {
+					require.Equal(t, tc.ignore == sentinel.Error(), errors.Is(err, sentinel), sentinel)
+				}
+				if tc.reject != "" {
+					require.ErrorContains(t, err, tc.reject)
+					require.False(t, serviceinterface.IsIgnore(err), err)
+					return
+				}
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, tc.ignore)
+			})
+		}
+	}
+}
+
 func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommitteeChecks() {
 	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
@@ -2005,42 +2164,6 @@ func (t *attestationTestSuite) TestAttestationProcessMessageRejectsBeyondNextEpo
 	t.Require().Contains(err.Error(), "too far from attestation epoch")
 }
 
-func (t *attestationTestSuite) TestElectraAttestationChecksEpochRangeBeforeStructuralIndex() {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 0
-	cfg.FuluForkEpoch = cfg.FarFutureEpoch
-	cfg.GloasForkEpoch = cfg.FarFutureEpoch
-	t.beaconConfig = &cfg
-	ctx, cancel := context.WithCancel(context.Background())
-	t.T().Cleanup(cancel)
-	verifier := NewBatchSignatureVerifier(ctx, nil)
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier, false)
-
-	slot := mockSlot + 2*mockSlotsPerEpoch
-	epoch := slot / mockSlotsPerEpoch
-	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
-	t.ethClock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
-	t.mockForkChoice.HighestSeenVal = slot
-
-	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
-		SingleAttestation: &solid.SingleAttestation{
-			CommitteeIndex: 0,
-			Data: &solid.AttestationData{
-				Slot:           slot,
-				CommitteeIndex: 1,
-				Target:         solid.Checkpoint{Epoch: epoch},
-			},
-		},
-		ImmediateProcess: true,
-	})
-	t.Require().ErrorIs(err, ErrIgnore)
-	t.Require().ErrorContains(err, "too far from attestation epoch")
-}
-
 func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 	// Override beacon config to enable Gloas version
 	gloasConfig := &clparams.BeaconChainConfig{
@@ -2076,7 +2199,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 					return 1
 				}
 				t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-				t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot).Times(1)
+				t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot).MaxTimes(1)
 			},
 			args: args{
 				ctx:    context.Background(),
@@ -2198,7 +2321,7 @@ func TestAttestation(t *testing.T) {
 
 func newLateBlockAttestationService(t *testing.T, ctx context.Context, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
 	t.Helper()
-	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, MaxCommitteesPerSlot: 64, ElectraForkEpoch: 100000}
 	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
 }
 
@@ -2513,7 +2636,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	t.Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
-	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, MaxCommitteesPerSlot: 64, ElectraForkEpoch: 100000}
 	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att}))
@@ -2565,6 +2688,7 @@ func (t *attestationTestSuite) TestAttestationGossipSlotWindow() {
 			data.Target.Epoch = tc.slot / cfg.SlotsPerEpoch
 			msg := &AttestationForGossip{ImmediateProcess: true}
 			if tc.electra {
+				data.CommitteeIndex = 0
 				msg.SingleAttestation = &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: 1, Data: &data}
 			} else {
 				attestation := *att
