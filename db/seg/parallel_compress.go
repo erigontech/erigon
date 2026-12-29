@@ -811,27 +811,14 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	return nil
 }
 
-// compressNoWordPatterns is a fast path for Compress when no words were submitted to the
-// pattern-dictionary pipeline (superstringCount == 0). This happens for history .v files
-// that use CompressNone. Instead of building a dictionary and writing/reading an intermediate
-// file, it makes two sequential passes over the raw words file and writes directly to cf.
 func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, lvl log.Lvl, logger log.Logger) error {
 	var numBuf [binary.MaxVarintLen64]byte
 
-	// Pass 1: collect word counts and position-length frequencies for the Huffman tree.
-	var inCount, emptyWordsCount uint64
-	posMap := make(map[uint64]uint64)
-	if err := uncompressedFile.ForEach(func(v []byte, _ bool) error {
-		inCount++
-		l := uint64(len(v))
-		posMap[l+1]++
-		posMap[0]++
-		if l == 0 {
-			emptyWordsCount++
-		}
-		return nil
-	}); err != nil {
-		return err
+	inCount := uncompressedFile.count
+	posMap := uncompressedFile.posMap
+	emptyWordsCount := posMap[1]
+	if inCount != 0 {
+		posMap[0] = inCount
 	}
 
 	cw := bufiopool.Writer(cf)
@@ -858,7 +845,6 @@ func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *Raw
 		logger.Log(lvl, fmt.Sprintf("[%s] Positional dictionary (no-pattern fast path)", logPrefix), "posSize", common.ByteCount(posSize))
 	}
 
-	// Pass 2: Huffman-encode position codes and copy raw word bytes to output.
 	var hc BitWriter
 	hc.w = cw
 	if err := uncompressedFile.ForEach(func(v []byte, _ bool) error {
