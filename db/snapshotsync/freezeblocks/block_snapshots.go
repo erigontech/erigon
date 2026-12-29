@@ -548,26 +548,10 @@ func (br *BlockRetire) buildFiles(
 		if notifier != nil && !reflect.ValueOf(notifier).IsNil() { // notify about new snapshots of any size
 			notifier.OnNewSnapshot()
 		}
-		// Two-arm announcement to handle both lifecycle modes:
-		//
-		//   - LifecycleDrivenByStorage=ON: the lifecycle driver runs
-		//     async validation; new files land at LifecycleIndexed and
-		//     advance to Advertisable once their accessor + cross-file
-		//     bindings verify. The Advertisable-transition hook
-		//     (lifecycle.BuildOnBatchValidationWithHook in provider.go)
-		//     fires NotifyOnFilesChange then.
-		//
-		//   - LifecycleDrivenByStorage=OFF (legacy / soak default):
-		//     no async validation path exists. retireBlocks just
-		//     completed BuildMissedIndicesIfNeed inline (see end of
-		//     RetireBlocks); by the time we get here the .seg + .idx
-		//     pair is on disk. Fire the notify directly so the OnFiles-
-		//     Change callback's inv.AddFile / seeder.Seed / chain.toml
-		//     republish path picks the files up.
-		//
-		// OnFilesChange is idempotent on duplicate names (it checks
-		// inv.LifecycleState before AddFile), so both arms firing for
-		// the same file is harmless.
+		// Fires unconditionally, so a file the storage lifecycle also
+		// announces when it reaches Advertisable is notified twice. The
+		// callback only advances a name it already knows and never
+		// re-adds it, so the duplicate is a no-op.
 		if br.filesNotifier != nil && len(producedFiles) > 0 {
 			br.filesNotifier.NotifyOnFilesChange(producedFiles)
 		}
