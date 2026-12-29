@@ -171,6 +171,12 @@ func ClStagesCfg(
 		blobDownloader.SetBlobEndpoints(caplinConfig.BlobsBackfillEndpoints, caplinConfig.BlobsBackfillEndpointWorkers)
 	}
 
+	onHeadVerdict := func(executionHash common.Hash, valid bool, err error) {
+		if forkchoice.GloasActive(beaconCfg, forkChoice) {
+			forkChoice.ApplyGloasHeadVerdict(executionHash, valid, err)
+		}
+	}
+
 	return &Cfg{
 		rpc:                     rpc,
 		antiquary:               antiquary,
@@ -189,7 +195,7 @@ func ClStagesCfg(
 		syncedData:              syncedData,
 		emitter:                 emitters,
 		blobStore:               blobStore,
-		blockCollector:          block_collector.NewPersistentBlockCollector(log.Root(), executionClient, beaconCfg, dirs.CaplinHistory),
+		blockCollector:          block_collector.NewPersistentBlockCollector(log.Root(), executionClient, beaconCfg, dirs.CaplinHistory, onHeadVerdict),
 		gloasPayloadValidator:   forkChoice,
 		attestationDataProducer: attestationDataProducer,
 		chainTipRejections:      newChainTipRejections(chainTipRejectionLogInterval, nil),

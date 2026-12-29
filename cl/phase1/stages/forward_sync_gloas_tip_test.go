@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/ssz"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -499,6 +500,80 @@ func TestForwardSyncMarkerHoldsWhenHighestSeenIsAboveTip(t *testing.T) {
 		require.True(t, args.atForwardSyncTip)
 		require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, args, nil))
 	})
+}
+
+func newProductionStagesCfg(t *testing.T, f *forwardSyncTipFixture) *Cfg {
+	t.Helper()
+	return ClStagesCfg(t.Context(), f.cfg.rpc, nil, f.cfg.ethClock, f.cfg.beaconCfg, nil, f.cfg.executionClient,
+		f.cfg.forkChoice, f.cfg.indiciesDB, nil, nil, datadir.Dirs{CaplinHistory: t.TempDir()},
+		clparams.CaplinConfig{}, f.cfg.syncedData.(*synced_data.SyncedDataManager), f.cfg.emitter, nil, nil, nil)
+}
+
+// The collector outlives the Gloas fork, so whether a verdict applies depends on the store's slot when the reply arrives.
+func TestBlockCollectorVerdictStartsAtGloasFork(t *testing.T) {
+	f := newForwardSyncTipFixture(t, 0, false)
+	f.cfg.executionClient.(*testExecutionEngine).forkChoiceValid = true
+	store := f.cfg.forkChoice
+	// A copy: the fixture's goroutines read the shared config.
+	beaconCfg := *f.cfg.beaconCfg
+	beaconCfg.GloasForkEpoch = store.Slot()/beaconCfg.SlotsPerEpoch + 1
+	f.cfg.beaconCfg = &beaconCfg
+	forkSlot := f.cfg.beaconCfg.GloasForkEpoch * f.cfg.beaconCfg.SlotsPerEpoch
+	production := newProductionStagesCfg(t, f)
+	defer func() { require.NoError(t, production.Close()) }()
+	hash := f.envelope.Message.Payload.BlockHash
+	for _, slot := range []uint64{forkSlot - 1, forkSlot} {
+		store.OnTick(slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+		require.NoError(t, production.blockCollector.AddGloasBlock(f.tip.Block, f.envelope))
+		require.NoError(t, production.blockCollector.Flush(t.Context()))
+		_, applied := store.GetRecentExecutionPayloadStatus(hash)
+		require.Equal(t, slot == forkSlot, applied, "slot %d", slot)
+	}
+	require.Equal(t, []common.Hash{hash, hash}, f.cfg.executionClient.(*testExecutionEngine).forkChoiceHeads)
+}
+
+// ForwardSync inserts payloads without newPayload, so the block collector's FCU gives the first EL verdict on them.
+func TestForwardSyncAppliesCollectorVerdict(t *testing.T) {
+	for name, valid := range map[string]bool{"valid": true, "invalid": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newForwardSyncTipFixture(t, 0, false)
+			engine := f.cfg.executionClient.(*testExecutionEngine)
+			engine.supportInsertion = true
+			payload := f.envelope.Message.Payload
+			engine.forkChoiceValid = valid
+			if !valid {
+				engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: payload.ParentHash}
+			}
+			production := newProductionStagesCfg(t, f)
+			f.cfg.blockCollector = production.blockCollector
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := forwardSync(ctx, log.Root(), f.cfg, Args{})
+			// Released at once: the collector's large mmap can overlap the race detector's heap.
+			require.NoError(t, production.Close())
+			require.NoError(t, err)
+			require.Equal(t, []common.Hash{payload.BlockHash}, engine.forkChoiceHeads)
+			require.Zero(t, engine.newPayloadCalls)
+			require.NotEqual(t, payload.BlockHash, f.cfg.forkChoice.LastExecutionHead())
+
+			// The canonical FCU gets no verdict, so the head shows what the collector's reply left behind.
+			engine.forkChoiceValid, engine.forkChoiceErr = false, nil
+			head, slot, err := f.cfg.forkChoice.GetHeadNode()
+			require.NoError(t, err)
+			require.NoError(t, notifyServicesOfHeadErr(ctx, log.Root(), f.cfg, head, slot))
+			head, _, err = f.cfg.forkChoice.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, f.tipRoot, head.Root)
+			if valid {
+				require.Equal(t, cltypes.PayloadStatusFull, head.PayloadStatus)
+				require.False(t, f.cfg.forkChoice.IsNodeOptimistic(head))
+				return
+			}
+			require.Equal(t, cltypes.PayloadStatusEmpty, head.PayloadStatus)
+			require.Equal(t, []common.Hash{payload.BlockHash, payload.ParentHash}, engine.forkChoiceHeads)
+		})
+	}
 }
 
 type steppedClock struct {

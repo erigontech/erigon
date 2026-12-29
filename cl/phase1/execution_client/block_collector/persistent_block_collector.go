@@ -54,6 +54,8 @@ type PersistentBlockCollector struct {
 	beaconChainCfg *clparams.BeaconChainConfig
 	logger         log.Logger
 	engine         execution_client.ExecutionEngine
+	// onHeadVerdict gets every FCU reply while mu is held, so it must not call the collector.
+	onHeadVerdict func(executionHash common.Hash, valid bool, err error)
 
 	mu sync.Mutex
 	// encodeBlock scratch buffers; guarded by mu.
@@ -81,6 +83,7 @@ func NewPersistentBlockCollector(
 	engine execution_client.ExecutionEngine,
 	beaconChainCfg *clparams.BeaconChainConfig,
 	persistDir string,
+	onHeadVerdict func(executionHash common.Hash, valid bool, err error),
 ) *PersistentBlockCollector {
 	db, err := openPersistentDB(context.Background(), logger, persistDir)
 	if err != nil {
@@ -94,6 +97,7 @@ func NewPersistentBlockCollector(
 		beaconChainCfg: beaconChainCfg,
 		logger:         logger,
 		engine:         engine,
+		onHeadVerdict:  onHeadVerdict,
 	}
 }
 
@@ -504,8 +508,12 @@ func (p *PersistentBlockCollector) doForkChoiceUpdate(ctx context.Context, lastB
 		fcuVersion = clparams.GloasVersion
 	}
 	// Only consensus checkpoints may set safe and finalized; zero hashes leave the EL's markers unchanged.
-	if _, _, err := p.engine.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, lastBlockHash, nil, fcuVersion); err != nil {
+	_, valid, err := p.engine.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, lastBlockHash, nil, fcuVersion)
+	if err != nil {
 		p.logger.Warn("[BlockCollector] Failed to update fork choice", "err", err)
+	}
+	if p.onHeadVerdict != nil {
+		p.onHeadVerdict(lastBlockHash, valid, err)
 	}
 }
 
