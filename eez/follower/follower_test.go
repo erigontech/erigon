@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -199,11 +198,11 @@ func TestFollow(t *testing.T) {
 	require.NoError(t, c.L1.Finalize(l1First))
 	require.Eventually(t, func() bool {
 		fc, err := n.m.ExecModule.GetForkChoice(context.Background())
-		return err == nil && fc.FinalizedHash == first.Blocks[1].Hash() && fc.SafeHash == second.Blocks[0].Hash()
+		return err == nil && fc.FinalizedHash == first.Blocks[0].Hash() && fc.SafeHash == second.Blocks[0].Hash()
 	}, 10*time.Second, 5*time.Millisecond)
 	require.Eventually(t, func() bool {
 		s := n.follower.Status()
-		return s.Finalized == 2 && s.Safe == 3 && s.L1Finalized == l1First
+		return s.Finalized == 1 && s.Safe == 3 && s.L1Finalized == l1First
 	}, 10*time.Second, 5*time.Millisecond)
 	r, ok := n.follower.Deriver().Settlement(3)
 	require.True(t, ok)
@@ -215,11 +214,11 @@ func TestFollow(t *testing.T) {
 	again := n.restart(t, c.L1, n.chain.Chain)
 	require.NoError(t, again.follower.Boot(t.Context()))
 	s := again.follower.Status()
-	require.Equal(t, uint64(2), s.Finalized)
+	require.Equal(t, uint64(1), s.Finalized)
 	require.Equal(t, uint64(3), s.Safe)
 	fc, err := n.m.ExecModule.GetForkChoice(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, first.Blocks[1].Hash(), fc.FinalizedHash)
+	require.Equal(t, first.Blocks[0].Hash(), fc.FinalizedHash)
 }
 
 // failingForkChoice fails every fork choice with err.
@@ -280,8 +279,8 @@ func (o *observing) Logs(ctx context.Context, from, to uint64, address common.Ad
 }
 
 // TestStatusDuringCatchUp checks that the status and L1 finality follow
-// each scanned range of a catch-up, not only its end. Until the scan
-// reaches L1's finalized block, the latest settled block stays unfinalized.
+// each scanned range of a catch-up, not only its end. The latest settled
+// block stays unfinalized.
 func TestStatusDuringCatchUp(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	first := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)})
@@ -314,7 +313,7 @@ func TestStatusDuringCatchUp(t *testing.T) {
 	}
 	require.Equal(t, l1Third, f.Status().L1Scanned)
 	require.Equal(t, uint64(3), f.Status().Cursor)
-	require.Equal(t, uint64(3), f.Status().Finalized)
+	require.Equal(t, uint64(2), f.Status().Finalized)
 
 	// One range holding every batch: the status follows each L1 block.
 	_, l2 := derivertest.NewL2(t)
@@ -337,18 +336,9 @@ func TestStatusDuringCatchUp(t *testing.T) {
 // finalized L1 blocks, rewrites that block.
 func TestCatchUpResumesAcrossRanges(t *testing.T) {
 	c := derivertest.NewComposer(t)
-	inbound := func(to common.Address, value uint64) da.Action {
-		return da.Action{
-			SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.HexToAddress("0x11"), TargetAddress: to,
-			Value: *uint256.NewInt(value), Data: []byte{}, Success: true, ReturnData: []byte{},
-		}
-	}
-	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
-	)
+	rival := composeRival(c)
 	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
-	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+	resumed := resume(c, rival)
 	l1Resumed := c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}}).Header.Number
 	require.NoError(t, c.L1.Finalize(l1Resumed))
 
@@ -362,10 +352,10 @@ func TestCatchUpResumesAcrossRanges(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Boot(t.Context()))
 	derivertest.RequireChain(t, chain, rival.Blocks[0], resumed.Syncs[2])
-	require.Equal(t, uint64(2), f.Status().Finalized)
+	require.Equal(t, uint64(1), f.Status().Finalized)
 	fin, err := chain.Finalized(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, resumed.Syncs[2].Hash(), fin)
+	require.Equal(t, rival.Blocks[0].Hash(), fin)
 }
 
 // observingChain records the follower's status on every block it builds.
@@ -558,7 +548,10 @@ func TestResume(t *testing.T) {
 // restart resumed after seeds derivation again, keeping the finalized block.
 func TestReorgDropsResumePoint(t *testing.T) {
 	c := derivertest.NewComposer(t)
-	first := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)})
+	first := c.Compose(nil,
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
+	)
 	l1First := c.Post(derivertest.Posting{Batch: first}).Header.Number
 	second := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}})
 	c.Post(derivertest.Posting{Batch: second})
@@ -573,14 +566,14 @@ func TestReorgDropsResumePoint(t *testing.T) {
 	require.Equal(t, uint64(1), again.follower.Status().Finalized)
 
 	c.ReorgL1(l1First)
-	c.Rewind(first.Blocks[0].Header())
+	c.Rewind(first.Blocks[1].Header())
 	replacement := c.Compose(nil, derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{c.Transfer(alice, 2)}})
 	head := c.Post(derivertest.Posting{Batch: replacement}).Header
 	require.NoError(t, again.follower.Handle(t.Context(), l1.Reorg{Ancestor: l1.Header{Number: l1First}}))
 	require.NoError(t, again.follower.Handle(t.Context(), l1.NewHead{Head: head}))
 	again.requireBlocks(t, append(first.Blocks, replacement.Blocks...)...)
 	s := again.follower.Status()
-	require.Equal(t, uint64(2), s.Safe)
+	require.Equal(t, uint64(3), s.Safe)
 	require.Equal(t, uint64(1), s.Finalized)
 	require.Contains(t, again.logs.String(), `msg="[eez] L1 reorg dropped the resume point, resuming again"`)
 	require.Contains(t, again.logs.String(), `msg="[eez] resuming from local settled block"`)

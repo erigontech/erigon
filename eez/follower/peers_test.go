@@ -182,7 +182,7 @@ func TestBootFromPeers(t *testing.T) {
 	require.Equal(t, len(derived[0].Blocks), n.chain.Built(), "only the settlement above F is derived")
 	require.Equal(t, f.Number, reader.first())
 	status := n.follower.Status()
-	require.Equal(t, synced[1].Blocks[len(synced[1].Blocks)-1].NumberU64(), status.Finalized)
+	require.Equal(t, synced[1].Blocks[len(synced[1].Blocks)-1].NumberU64()-1, status.Finalized)
 	require.Equal(t, derived[0].Blocks[len(derived[0].Blocks)-1].NumberU64(), status.Safe)
 	require.True(t, n.logged("eez.node.sync.mode", "mode=peers"))
 	require.True(t, n.logged("eez.node.sync.seeded"))
@@ -257,7 +257,7 @@ func TestBootFromPeersRestart(t *testing.T) {
 	n, _, fcs := newPeersNode(t, c, c.L1, true)
 	require.NoError(t, n.follower.Boot(t.Context()))
 	n.requireBlocks(t, above[0].Blocks...)
-	finalized := first[0].Blocks[len(first[0].Blocks)-1]
+	finalized := first[0].Blocks[len(first[0].Blocks)-2]
 
 	more := composeBatches(t, c, 6, 200)
 	f2 := finalizeHead(t, c)
@@ -279,7 +279,7 @@ func TestBootFromPeersRestart(t *testing.T) {
 	}
 	require.Len(t, calls[1:at], 2, "a fork choice every 500 of 1,200 blocks")
 	again.requireBlocks(t, blocksOf(append(append(first, above...), more...)...)...)
-	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
+	require.Equal(t, root.NumberU64()-1, again.follower.Status().Finalized)
 	r, ok := again.follower.Deriver().Last()
 	require.True(t, ok)
 	require.Equal(t, f2.Number, r.L1Block)
@@ -309,7 +309,7 @@ func TestBootFromPeersRestartAboveFinalized(t *testing.T) {
 	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
 	require.NoError(t, again.follower.Boot(t.Context()))
 	again.requireBlocks(t, blocksOf(append(append(first, held...), more...)...)...)
-	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
+	require.Equal(t, root.NumberU64()-1, again.follower.Status().Finalized)
 	r, ok := again.follower.Deriver().Last()
 	require.True(t, ok)
 	require.Equal(t, f2.Number, r.L1Block)
@@ -477,9 +477,9 @@ func TestBootFromPeersResumedFinalized(t *testing.T) {
 	finalizeHead(t, c)
 	n, _, fcs := newPeersNode(t, c, c.L1, true)
 	require.NoError(t, n.follower.Boot(t.Context()))
-	fin, err := fcs.Chain.Finalized(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, rival.Syncs[1].Hash(), fin, "the partly applied Sync block is finalized")
+	// The state of a datadir that finalized the latest settled block.
+	sync := rival.Syncs[1].Hash()
+	require.NoError(t, fcs.Chain.ForkChoice(t.Context(), sync, sync, sync))
 
 	c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
 	finalizeHead(t, c)
@@ -511,6 +511,69 @@ func testBootFromPeersResumedAboveFinality(t *testing.T, limit uint64) {
 		func(cfg *follower.Config) { cfg.LoopBlockLimit = limit })
 	require.NoError(t, n.follower.Boot(t.Context()))
 	n.requireBlocks(t, rival.Blocks[0], resumed.Syncs[2])
+}
+
+// syncMode configures a follower on chain in peers mode, its one peer
+// serving the composer's chain, or else in L1-only mode.
+func syncMode(t *testing.T, c *derivertest.Composer, chain deriver.Chain, peers bool) func(*follower.Config) {
+	if !peers {
+		return func(*follower.Config) {}
+	}
+	return peersMode(newFetcher(t, newPeerSentry(c.L2, true), chain))
+}
+
+func modeName(peers bool) string {
+	if peers {
+		return "peers"
+	}
+	return "l1only"
+}
+
+// TestResumedAfterCatchUp: a batch resuming the settlement L1 finalized,
+// posted after a follower derived that settlement, rewrites its Sync block
+// once the follower restarts.
+func TestResumedAfterCatchUp(t *testing.T) {
+	for _, peers := range []bool{false, true} {
+		t.Run(modeName(peers), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			rival := composeRival(c)
+			c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+			finalizeHead(t, c)
+			m, chain := derivertest.NewL2(t)
+			n := (&node{m: m, dir: t.TempDir()}).restart(t, c.L1, chain, syncMode(t, c, chain, peers))
+			require.NoError(t, n.follower.Boot(t.Context()))
+			n.requireBlocks(t, rival.Blocks[0], rival.Syncs[1])
+
+			resumed := resume(c, rival)
+			c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+			again := n.restart(t, c.L1, chain, syncMode(t, c, chain, peers))
+			require.NoError(t, again.follower.Boot(t.Context()))
+			again.requireBlocks(t, rival.Blocks[0], resumed.Syncs[2])
+		})
+	}
+}
+
+// TestResumedInLaterRange: a batch resuming the settlement L1 finalized,
+// in a later log range than the finalized L1 block, rewrites its Sync block.
+func TestResumedInLaterRange(t *testing.T) {
+	for _, peers := range []bool{false, true} {
+		for _, chunk := range []uint64{1, 2} {
+			t.Run(fmt.Sprintf("%s chunk %d", modeName(peers), chunk), func(t *testing.T) {
+				c := derivertest.NewComposer(t)
+				rival := composeRival(c)
+				c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+				finalizeHead(t, c)
+				c.Advance(2)
+				resumed := resume(c, rival)
+				c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+				m, chain := derivertest.NewL2(t)
+				n := (&node{m: m, dir: t.TempDir()}).restart(t, c.L1, chain, syncMode(t, c, chain, peers),
+					func(cfg *follower.Config) { cfg.LogChunk = chunk })
+				require.NoError(t, n.follower.Boot(t.Context()))
+				n.requireBlocks(t, rival.Blocks[0], resumed.Syncs[2])
+			})
+		}
+	}
 }
 
 // cancelAfterMove cancels its context after the first fork choice of a sync

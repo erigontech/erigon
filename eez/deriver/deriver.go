@@ -212,23 +212,23 @@ func (d *Deriver) Reconcile(ctx context.Context, batches []l1.ScannedBatch) (err
 	return nil
 }
 
-// OnFinalized finalizes the block settled by the L1 blocks up to
-// l1Finalized, bounded by the safe block. Short of l1Scanned reaching
-// l1Finalized, a settlement not yet read may resume the latest one, so the
-// block that one ended at stays unfinalized.
-func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized, l1Scanned uint64) error {
+// OnFinalized finalizes the parent of the block settled by the L1 blocks up
+// to l1Finalized, bounded by the safe block.
+func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized uint64) error {
 	n, ok := d.index.SettledAt(l1Finalized)
 	d.index.Prune(l1Finalized)
-	if l1Scanned < l1Finalized && n > 0 {
-		n = min(n, d.index.Cursor()-1)
-	}
-	if n = min(n, d.safe); !ok || n <= d.finalized {
+	if n = min(finalizable(n), d.safe); !ok || n <= d.finalized {
 		return nil
 	}
 	d.finalized = n
 	d.logger.Debug("[eez] finalized", "event", "eez.deriver.finalized.advanced", "l1Finalized", l1Finalized, "l2Finalized", n)
 	return d.forkChoice(ctx)
 }
+
+// finalizable is the highest block that may be finalized once L1 finalized
+// the settlement ending at L2 block n: a later batch resuming that
+// settlement may still rewrite n, until L1 finalizes a later settlement.
+func finalizable(n uint64) uint64 { return max(n, 1) - 1 }
 
 // Settles reports whether the index holds a settlement in the L1 blocks up
 // to l1Block.
@@ -237,12 +237,12 @@ func (d *Deriver) Settles(l1Block uint64) bool {
 	return ok
 }
 
-// RaiseFinalized finalizes L2 block n, which L1's finalized state names,
-// bounded by the safe block; it never lowers the finalized block. A restart
-// seeded above L1's finalized block needs it: the index holds no settlement
-// at or below that block for OnFinalized to find.
+// RaiseFinalized finalizes the parent of L2 block n, which L1's finalized
+// state names, bounded by the safe block; it never lowers the finalized
+// block. A restart seeded above L1's finalized block needs it: the index
+// holds no settlement at or below that block for OnFinalized to find.
 func (d *Deriver) RaiseFinalized(ctx context.Context, n uint64) error {
-	if n = min(n, d.safe); n <= d.finalized {
+	if n = min(finalizable(n), d.safe); n <= d.finalized {
 		return nil
 	}
 	d.finalized = n

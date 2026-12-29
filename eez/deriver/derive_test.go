@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/protocol/da"
@@ -577,7 +578,7 @@ func testResumedRoundTrip(t *testing.T, syncTx bool) {
 	}
 	finalized := newFollower(t)
 	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[:1]))
-	require.NoError(t, finalized.deriver.OnFinalized(t.Context(), batches[0].L1Block, batches[0].L1Block))
+	require.NoError(t, finalized.deriver.OnFinalized(t.Context(), batches[0].L1Block))
 	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[1:]))
 
 	next := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 3)}})
@@ -589,7 +590,7 @@ func testResumedRoundTrip(t *testing.T, syncTx bool) {
 		finalized common.Hash
 	}{
 		{"live", live, live.m.Genesis.Hash()},
-		{"first post finalized", finalized, sync},
+		{"first post finalized", finalized, b.Blocks[0].Hash()},
 	} {
 		t.Run(run.name, func(t *testing.T) {
 			f := run.f
@@ -607,28 +608,60 @@ func testResumedRoundTrip(t *testing.T, syncTx bool) {
 	}
 }
 
-// TestResumedBatchBelowFinalized refuses to rewrite a finalized block.
-func TestResumedBatchBelowFinalized(t *testing.T) {
-	c := derivertest.NewComposer(t)
+// resumable posts a batch applying two of its three entries and, in the
+// next L1 block, the batch resuming it, and returns them as scanned.
+func resumable(t *testing.T, c *derivertest.Composer) (resumed *derivertest.Batch, batches []l1.ScannedBatch) {
+	t.Helper()
 	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
 	)
-	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{}})
-	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}}, derivertest.Posting{Batch: resumed, Applied: []int{2}})
-	batches := c.Scan()
+	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+	resumed = c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{}})
+	c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+	batches = c.Scan()
+	require.Len(t, batches, 2)
+	return resumed, batches
+}
 
+// TestResumedBatchAfterFinality: L1 finalizing a settlement leaves its last
+// block unfinalized, so a batch resuming it rewrites that block.
+func TestResumedBatchAfterFinality(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	resumed, batches := resumable(t, c)
 	f := newFollower(t)
 	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[:1]))
-	require.NoError(t, f.deriver.OnFinalized(t.Context(), batches[0].L1Block, batches[0].L1Block))
-	require.Equal(t, uint64(1), f.deriver.Finalized())
-	err := f.deriver.Reconcile(t.Context(), batches[1:])
+	require.NoError(t, f.deriver.OnFinalized(t.Context(), batches[0].L1Block))
+	require.Zero(t, f.deriver.Finalized())
+	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[1:]))
+	derivertest.RequireChain(t, f.chain, resumed.Syncs[2])
+}
+
+// TestResumedBatchBelowFinalized refuses to rewrite a block the local chain
+// finalized, as one holds it that finalized the latest settled block.
+func TestResumedBatchBelowFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	_, batches := resumable(t, c)
+	f := newFollower(t)
+	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[:1]))
+	r, ok := f.deriver.Last()
+	require.True(t, ok)
+	sync, ok, err := f.chain.CanonicalHash(t.Context(), r.LastL2Block)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, f.chain.ForkChoice(t.Context(), sync, sync, sync))
+
+	g := followerOn(t, f.chain.Chain)
+	require.NoError(t, g.deriver.Seed(t.Context(), r))
+	require.Equal(t, uint64(1), g.deriver.Finalized())
+	err = g.deriver.Reconcile(t.Context(), batches[1:])
 	require.ErrorIs(t, err, deriver.ErrDiverged)
 	require.ErrorContains(t, err, "finalized")
 }
 
 // TestSafeAndFinalized is T-DRV-4: safe follows the settled blocks,
-// finalized the settlements of finalized L1 blocks, and an L1 reorg takes
-// the head and safe block back to what the surviving settlements settled.
+// finalized the parents of what finalized L1 blocks settled, and an L1
+// reorg takes the head and safe block back to what the surviving
+// settlements settled.
 func TestSafeAndFinalized(t *testing.T) {
 	ctx := t.Context()
 	c := derivertest.NewComposer(t)
@@ -646,20 +679,20 @@ func TestSafeAndFinalized(t *testing.T) {
 	require.Equal(t, uint64(3), f.deriver.Safe())
 	f.requireForkChoice(t, second.Blocks[0].Hash(), second.Blocks[0].Hash(), genesis)
 
-	// Finality of the first L1 block finalizes what it settled and nothing
-	// after.
-	require.NoError(t, f.deriver.OnFinalized(ctx, l1First-1, l1First+1))
+	// Finality of the first L1 block finalizes the parent of what it
+	// settled: a later batch may resume that settlement.
+	require.NoError(t, f.deriver.OnFinalized(ctx, l1First-1))
 	require.Zero(t, f.deriver.Finalized())
-	require.NoError(t, f.deriver.OnFinalized(ctx, l1First, l1First+1))
-	require.Equal(t, uint64(2), f.deriver.Finalized())
-	f.requireForkChoice(t, second.Blocks[0].Hash(), second.Blocks[0].Hash(), first.Blocks[1].Hash())
+	require.NoError(t, f.deriver.OnFinalized(ctx, l1First))
+	require.Equal(t, uint64(1), f.deriver.Finalized())
+	f.requireForkChoice(t, second.Blocks[0].Hash(), second.Blocks[0].Hash(), first.Blocks[0].Hash())
 
 	// L1 drops the second block: its settlement goes, and the head with it.
 	c.ReorgL1(l1First)
 	require.NoError(t, f.deriver.OnReorg(ctx, l1First))
 	require.Equal(t, uint64(2), f.deriver.Cursor())
 	require.Equal(t, uint64(2), f.deriver.Safe())
-	f.requireForkChoice(t, first.Blocks[1].Hash(), first.Blocks[1].Hash(), first.Blocks[1].Hash())
+	f.requireForkChoice(t, first.Blocks[1].Hash(), first.Blocks[1].Hash(), first.Blocks[0].Hash())
 	cp, err := deriver.LoadCheckpoint(f.dir)
 	require.NoError(t, err)
 	require.Equal(t, l1First, cp.L1Block)
@@ -671,7 +704,7 @@ func TestSafeAndFinalized(t *testing.T) {
 	c.Post(derivertest.Posting{Batch: replacement})
 	require.NoError(t, f.deriver.Reconcile(ctx, c.Scan()))
 	derivertest.RequireChain(t, f.chain, replacement.Blocks...)
-	f.requireForkChoice(t, replacement.Blocks[0].Hash(), replacement.Blocks[0].Hash(), first.Blocks[1].Hash())
+	f.requireForkChoice(t, replacement.Blocks[0].Hash(), replacement.Blocks[0].Hash(), first.Blocks[0].Hash())
 
 	// A reorg that drops a finalized settlement is refused.
 	require.ErrorIs(t, f.deriver.OnReorg(ctx, l1First-1), deriver.ErrFinalizedReorged)
