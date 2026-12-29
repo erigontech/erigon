@@ -606,6 +606,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
 
+Without `--witness.cache.head-capture`, the call fails with `4444` (`Pruned history unavailable`) when the commitment history of the block is not kept and its witness is not in the cache.
+
 ### debug\_intermediateRoots
 
 Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so sync it with:
