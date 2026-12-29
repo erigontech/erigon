@@ -1736,15 +1736,11 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			}
 			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocksFromZero, failFast, logger)
 		case integrity.CaplinState:
-			floors, err := loadCaplinFloors()
-			if err != nil {
-				return err
-			}
 			roots, err := loadGenesisRoots()
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, floors.statesFromZero, failFast, logger)
+			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
 		case integrity.CaplinStateReplay:
 			beaconBlocks := freezeblocks.NewBeaconSnapshotReader(res.CaplinSnaps, nil, res.BeaconConfig)
 			return integrity.CheckCaplinStateReplay(ctx, integrity.SamplerCfg{Seed: sc.Seed, SampleRatio: sc.SampleRatio / integrity.CaplinStateReplaySampleDivisor}, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)

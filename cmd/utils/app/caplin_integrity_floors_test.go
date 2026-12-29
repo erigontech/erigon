@@ -56,13 +56,13 @@ func TestCaplinFloorsAt(t *testing.T) {
 		{
 			name:      "keep-all",
 			retention: keepAll,
-			want:      caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobArchive: true},
+			want:      caplinIntegrityFloors{blocksFromZero: true, blobArchive: true},
 		},
 		{
 			name:          "keep-all with chain DB floor",
 			retention:     keepAll,
 			blobsFromSlot: archiveFrom,
-			want:          caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobs: archiveFrom, blobArchive: true},
+			want:          caplinIntegrityFloors{blocksFromZero: true, blobs: archiveFrom, blobArchive: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,7 +72,7 @@ func TestCaplinFloorsAt(t *testing.T) {
 
 	floors, err := readCaplinIntegrityFloors(t.Context(), nil, nil, nil, archiveFrom, log.New())
 	require.NoError(t, err)
-	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
+	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
 }
 
 func writeCaplinCheckSegment(t *testing.T, dirs datadir.Dirs, typ snaptype.Type, from uint64) {
@@ -229,7 +229,7 @@ func TestCaplinArchiveDoesNotNeedGenesisTime(t *testing.T) {
 		return nil, errors.New("unreadable genesis")
 	}, 0, log.New())
 	require.NoError(t, err)
-	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, statesFromZero: true, blobArchive: true}, floors)
+	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobArchive: true}, floors)
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {

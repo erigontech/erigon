@@ -108,13 +108,9 @@ func caplinStateDatadir(t *testing.T, slotsPerFile uint64, corruptStateEvents bo
 	return dirs
 }
 
-func TestCaplinStateFollowsStoredRetention(t *testing.T) {
+func TestCaplinStateRequiresSlotZeroWithOrWithoutStateArchive(t *testing.T) {
 	const firstSlot = snaptype.CaplinMergeLimit / 2
 	dirs := caplinStateDatadir(t, firstSlot, false)
-	typ := snaptype.BlockRoot
-	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.FileName(typ.Versions().Current, 0, firstSlot))))
-	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.IdxFileName(typ.Versions().Current, 0, firstSlot))))
-
 	check := func(states bool) error {
 		db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 		require.NoError(t, err)
@@ -127,7 +123,19 @@ func TestCaplinStateFollowsStoredRetention(t *testing.T) {
 		return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "CaplinState"})
 	}
 	require.NoError(t, check(false))
-	require.ErrorContains(t, check(true), fmt.Sprintf("table BlockRoot starts at slot %d, expected slot 0", firstSlot))
+	require.NoError(t, check(true))
+
+	typ := snaptype.BlockRoot
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.FileName(typ.Versions().Current, 0, firstSlot))))
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.IdxFileName(typ.Versions().Current, 0, firstSlot))))
+	wantErr := fmt.Sprintf("table BlockRoot starts at slot %d, expected slot 0", firstSlot)
+	require.ErrorContains(t, check(true), wantErr)
+	require.ErrorContains(t, check(false), wantErr)
+
+	require.NoError(t, dir.RemoveFilesByMask(filepath.Join(dirs.SnapCaplin, "*.idx")))
+	require.NoError(t, dir.RemoveFilesByMask(filepath.Join(dirs.SnapCaplin, "*.seg")))
+	require.NoError(t, check(false))
+	require.NoError(t, check(true))
 }
 
 func runCaplinStateReplay(t *testing.T, dirs datadir.Dirs, draw func(drawn []uint64) bool) error {

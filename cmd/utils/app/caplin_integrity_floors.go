@@ -31,7 +31,6 @@ import (
 
 type caplinIntegrityFloors struct {
 	blocksFromZero bool
-	statesFromZero bool
 	blobs          uint64
 	blobArchive    bool
 }
@@ -46,7 +45,6 @@ func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.Beac
 	}
 	return caplinIntegrityFloors{
 		blocksFromZero: retention.Blocks,
-		statesFromZero: retention.States,
 		blobs:          max(blobsFromSlot, blobFloor),
 		blobArchive:    retention.Sidecars.Archive,
 	}
