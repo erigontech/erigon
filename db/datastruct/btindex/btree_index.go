@@ -62,6 +62,8 @@ const (
 var (
 	BtInterp       = dbg.EnvBool("BT_INTERP", true)
 	BtInterpBudget = uint64(dbg.EnvInt("BT_INTERP_BUDGET", 8))
+	// BT_MADV_NORMAL keeps .bt mappings out of VM_RAND_READ, so page reclaim sees their accesses.
+	btMadvNormal = dbg.EnvBool("BT_MADV_NORMAL", false)
 )
 
 var BtPrefixSeed = dbg.EnvBool("BT_PREFIX_SEED", true)
@@ -524,7 +526,11 @@ func openBtreeIndex(indexPath string, kvGetter *seg.Reader, inMem bool) (bt *BtI
 		// Decoding below walks the whole node blob, so readahead pays off once. Lookups
 		// afterwards are scattered, hence OpenRo's MADV_RANDOM is restored on the way out.
 		_ = mmap.MadviseSequential(idx.m)
-		defer func() { _ = mmap.MadviseRandom(idx.m) }()
+		if btMadvNormal {
+			defer func() { _ = mmap.MadviseNormal(idx.m) }()
+		} else {
+			defer func() { _ = mmap.MadviseRandom(idx.m) }()
+		}
 		idx.data = idx.m[:idx.size]
 	}
 
