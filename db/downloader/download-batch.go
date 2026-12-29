@@ -101,11 +101,21 @@ func (me *downloadBatch) addAllItems(ctx context.Context, items []preverifiedSna
 			return context.Cause(ctx)
 		}
 		// Already held in full: adding it would reopen the data file for
-		// writing, truncating a file the aggregator may have mapped.
-		if haveCompletePayload(me.d.snapDir(), it.Name, it.InfoHash) {
+		// writing, truncating a file the aggregator may have mapped. Only once
+		// this node has established the name, though — until then the manifest
+		// outranks local data, and a sidecar beside bytes it does not hash is
+		// exactly what the download is there to correct.
+		established, err := me.d.nodeEstablished(it.Name)
+		if err != nil {
+			return err
+		}
+		if established && haveCompletePayload(me.d.snapDir(), it.Name, it.InfoHash) {
+			if err := me.d.dropIfPrivate(it.Name); err != nil {
+				return err
+			}
 			continue
 		}
-		err := me.addDownload(it)
+		err = me.addDownload(it)
 		if err != nil {
 			err = fmt.Errorf("downloading snapshot %s (infohash %s): %w", it.Name, it.InfoHash.HexString(), err)
 			return err

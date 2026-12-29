@@ -40,7 +40,10 @@ import (
 // generation's siblings.
 func haveCompletePayload(snapDir, name string, want metainfo.Hash) bool {
 	dataPath := snapshotinv.ResolveExistingPath(snapDir, name)
-	if _, err := os.Stat(dataPath); err != nil {
+	// Lstat, not Stat: a symlink is a refused path, and reporting its target as
+	// held would skip the item before anything gets to refuse it.
+	fi, err := os.Lstat(dataPath)
+	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
 	mi, err := metainfo.LoadFromFile(dataPath + ".torrent")

@@ -26,7 +26,6 @@ func TestLateMirrorsReachTorrentsAlreadyAdded(t *testing.T) {
 		torrentClient:  client,
 		torrentsByName: map[snapshotName]*torrent.Torrent{},
 	}
-	d.initWebSeeds()
 	require.Equal(t, []string{"https://first.example/"}, d.webSeedUrls())
 
 	dir := t.TempDir()
@@ -50,7 +49,6 @@ func TestAddingAKnownMirrorChangesNothing(t *testing.T) {
 		logger:         log.New(),
 		torrentsByName: map[snapshotName]*torrent.Torrent{},
 	}
-	d.initWebSeeds()
 	d.AddWebSeeds([]string{"https://first.example/"})
 	require.Equal(t, []string{"https://first.example/"}, d.webSeedUrls())
 }

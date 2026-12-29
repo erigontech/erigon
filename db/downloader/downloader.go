@@ -560,7 +560,6 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 	}
 
 	d.zeroActiveDownloadRequests.L = &d.activeDownloadRequestsLock
-	d.initWebSeeds()
 
 	d.logConfig()
 
@@ -2127,6 +2126,9 @@ func (d *Downloader) testStartSingleDownloadNoWait(
 // incomplete: after that the local files are what this node built or restored, and nothing may
 // remove them.
 func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(string(name))); err != nil {
+		return err
+	}
 	established, err := d.nodeEstablished(string(name))
 	if err != nil {
 		return err
@@ -2339,6 +2341,12 @@ func (d *Downloader) prepareLocalDataForDownload(
 	download bool,
 	err error,
 ) {
+	// A path that is not a regular file is refused before anything decides what
+	// to do with the bytes behind it: keeping, seeding and invalidating all act
+	// on the link's target.
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		return localMetainfo, false, err
+	}
 	// An unreadable metainfo is logged and then treated as missing: it says nothing about the data.
 	localMetainfo, loadErr := d.maybeLoadMetainfoFromDisk(name)
 	if loadErr != nil {
@@ -3466,6 +3474,23 @@ func (d *Downloader) Supersede(name string) error {
 // path and one registration key.
 func snapshotNameKey(name string) string {
 	return filepath.ToSlash(storagesnapshot.RelPathForName(filepath.ToSlash(name)))
+}
+
+// dropIfPrivate removes any registration for a name this node must not offer.
+// Holding the bytes in full says nothing about that: a private name is never
+// seeded whether or not its download would be skipped.
+func (d *Downloader) dropIfPrivate(name string) error {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return err
+	}
+	if !isPrivate(name) {
+		return nil
+	}
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.dropPrivateTorrentLocked(name)
+	return nil
 }
 
 func (d *Downloader) dropTorrent(name string) {

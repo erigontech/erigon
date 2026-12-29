@@ -10,18 +10,19 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 )
 
-// initWebSeeds seeds the mutable mirror set from config.
-func (d *Downloader) initWebSeeds() {
-	d.webSeedLock.Lock()
-	defer d.webSeedLock.Unlock()
-	d.webSeeds = slices.Clone(d.cfg.WebSeedUrls)
-}
-
-// webSeedUrls returns the mirrors currently on offer.
+// webSeedUrls returns the mirrors currently on offer: the configured ones plus
+// any that resolved later. Config is read on every call, not snapshotted at
+// construction, so a list supplied after the Downloader exists still counts.
 func (d *Downloader) webSeedUrls() []string {
 	d.webSeedLock.Lock()
 	defer d.webSeedLock.Unlock()
-	return slices.Clone(d.webSeeds)
+	urls := slices.Clone(d.cfg.WebSeedUrls)
+	for _, u := range d.webSeeds {
+		if !slices.Contains(urls, u) {
+			urls = append(urls, u)
+		}
+	}
+	return urls
 }
 
 // AddWebSeeds offers mirrors that were not known at startup, to this
@@ -32,7 +33,7 @@ func (d *Downloader) AddWebSeeds(urls []string) {
 	d.webSeedLock.Lock()
 	var added []string
 	for _, u := range urls {
-		if !slices.Contains(d.webSeeds, u) {
+		if !slices.Contains(d.cfg.WebSeedUrls, u) && !slices.Contains(d.webSeeds, u) {
 			d.webSeeds = append(d.webSeeds, u)
 			added = append(added, u)
 		}
