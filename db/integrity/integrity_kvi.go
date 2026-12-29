@@ -52,6 +52,10 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	start := time.Now()
 	aggTx := state.AggTx(tx)
 	files := aggTx.Files(domain)
+	if sc.SampleRatio != 0 && sc.SampleRatio != 1 {
+		cache = nil
+	}
+	cacheCheck := string(checkType) + ".offsets"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
 	var eg *errgroup.Group
 	if failFast {
@@ -95,7 +99,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			if err != nil {
 				return err
 			}
-			if cache.has(string(checkType), fps) {
+			if cache.has(cacheCheck, fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -127,7 +131,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		return err
 	}
 	for _, fps := range successFps {
-		cache.add(string(checkType), fps)
+		cache.add(cacheCheck, fps)
 	}
 	logger.Info("[integrity] "+string(checkType), "dur", time.Since(start), "files", len(files), "keys", keyCount.Load())
 	return nil
@@ -224,7 +228,7 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 					return err
 				}
 			}
-			if sampler.CanSkip() {
+			if sc.SampleRatio != 0 && sampler.CanSkip() {
 				kvReader.Skip()                // skip key (no decompression of bytes)
 				keyOffset, _ = kvReader.Skip() // skip value, advance to next key
 				keyCount++

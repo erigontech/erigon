@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,7 +54,10 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "integrity.cache")
 	cache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
 	require.NoError(t, err)
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 0.5}, db, cache, true, logger))
+	logBuffer.Reset()
 	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, cache, true, logger))
+	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 	require.NoError(t, cache.Save())
 
 	logBuffer.Reset()
@@ -64,6 +68,16 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	require.NoError(t, err)
 	logBuffer.Reset()
 	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, coldCache, true, logger))
+	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+
+	saved, err := os.ReadFile(cachePath)
+	require.NoError(t, err)
+	legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets\t"), []byte("CommitmentKvi\t"))
+	require.NoError(t, os.WriteFile(cachePath, legacy, 0o600))
+	legacyCache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
+	require.NoError(t, err)
+	logBuffer.Reset()
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, legacyCache, true, logger))
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 }
 

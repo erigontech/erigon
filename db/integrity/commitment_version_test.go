@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -36,6 +37,27 @@ type fakeVisibleFile struct {
 	path                 string
 	startTxNum, endTxNum uint64
 	version              version.Version
+}
+
+func TestCheckKviRejectsWrongOffsets(t *testing.T) {
+	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+	logger := log.New()
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 2, BucketSize: 10, LeafSize: 8, Salt: &salt,
+		TmpDir: t.TempDir(), IndexFile: path + "i",
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.NoError(t, idx.AddKey([]byte("a"), 0))
+	require.NoError(t, idx.AddKey([]byte("b"), 2))
+	require.NoError(t, idx.Build(t.Context()))
+
+	for _, ratio := range []float64{1, 0} {
+		_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: ratio}, true, logger)
+		require.ErrorIs(t, err, ErrIntegrity, "ratio %v", ratio)
+		require.ErrorContains(t, err, "offset mismatch")
+	}
 }
 
 func (f fakeVisibleFile) Fullpath() string         { return f.path }
