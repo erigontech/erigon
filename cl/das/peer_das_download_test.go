@@ -1721,6 +1721,9 @@ func TestRunDownloadPublishesColumnsFetchedByRoot(t *testing.T) {
 				store := newPublishTestStore(&cfg)
 				r := newByRootRound(t, &cfg, test.slot, store, []fetchedBlock{block}, block.columns[0], block.columns[1])
 
+				if block.gloas != nil {
+					r.d.blocksToCheckSync.add(block.root, &columnSyncBlock{version: clparams.GloasVersion, slot: block.slot, root: block.root}, time.Time{})
+				}
 				published := r.run(t)
 
 				require.Equal(t, map[common.Hash][]uint64{block.root: {0, 1}}, r.byRoot(t, published))
@@ -1915,7 +1918,7 @@ func TestRunDownloadLiveRequestJoinsFuluBackfill(t *testing.T) {
 			q := &r.d.blocksToCheckSync
 			q.add(root, backfill, time.Time{})
 			roots, blocks := q.due(time.Now(), 0)
-			q.start(roots)
+			q.startIfCurrent(roots[0], blocks[0])
 			req, err := initializeDownloadRequest(blocks, &cfg, r.store, map[cltypes.CustodyIndex]bool{0: true, 1: true})
 			require.NoError(t, err)
 			r.req = req

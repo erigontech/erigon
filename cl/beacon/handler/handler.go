@@ -462,15 +462,15 @@ func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(
 	return retry, true, true
 }
 
-func (a *ApiHandler) executionPayloadEnvelopeContentsRequired(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+func (a *ApiHandler) executionPayloadEnvelopeContentsRetry(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) (executionPayloadEnvelopeRetry, bool) {
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	retry, ok := a.executionPayloadEnvelopeRetries.Peek(key)
 	a.executionPayloadEnvelopeRetryMu.Unlock()
 	if !ok || !retry.ContentsRequired {
-		return false
+		return executionPayloadEnvelopeRetry{}, false
 	}
 	envelopeRoot, err := envelope.HashSSZ()
-	return err == nil && envelopeRoot == retry.EnvelopeRoot
+	return retry, err == nil && envelopeRoot == retry.EnvelopeRoot
 }
 
 func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {

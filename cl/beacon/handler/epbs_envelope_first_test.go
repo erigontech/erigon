@@ -932,13 +932,13 @@ func TestBusyImportAfterContentsOnlyRepair(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, f.postContents(t.Context(), body, query).Code)
 	f.requireContentsRequiredRecord(true)
 	f.failWrite = nil
-	f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
-	f.markSeenThroughGossip()
 	f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
 	repair := f.postContents(t.Context(), body, query)
 	require.Equal(t, http.StatusAccepted, repair.Code, repair.Body.String())
 
 	f.expirePendingLocal()
+	f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+	f.markSeenThroughGossip()
 	f.failImport(forkchoice.ErrIgnore)
 	resp := f.postAllBlobs(true, query)
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
@@ -2119,12 +2119,14 @@ func TestBusyPostCompletesGossipRetry(t *testing.T) {
 func TestConsensusPostFinalizedDuringInvalidationCheck(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
 	f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
+	events := f.subscribeOperations()
 	f.duringInvalidationCheck = func() {
 		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
 	}
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
 	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
 	require.Empty(t, f.eventsOf(eventEnvelopePublish))
+	require.Empty(t, drainEventCounts(events))
 }
 
 func TestConsensusPostKeepsOriginalArrival(t *testing.T) {
@@ -2166,15 +2168,19 @@ func TestConsensusPostEarlierThanStoredDuplicate(t *testing.T) {
 	}
 }
 
-func TestConsensusPostFinalizedDuringImport(t *testing.T) {
+func TestConsensusPostFinalizedAfterImport(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
 	events := f.subscribeOperations()
 	f.wrapImport(func(_ context.Context, next func() error) error {
+		err := next()
 		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
-		return next()
+		return err
 	})
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
-	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Empty(t, f.eventsOf(eventEnvelopePublish))
-	require.Empty(t, drainEventCounts(events))
+	require.Equal(t, map[beaconevents.EventTopic]int{
+		beaconevents.OpExecutionPayload:          1,
+		beaconevents.OpExecutionPayloadAvailable: 1,
+	}, drainEventCounts(events))
 }

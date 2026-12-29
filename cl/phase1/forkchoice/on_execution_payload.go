@@ -426,7 +426,7 @@ func (f *ForkChoiceStore) newPayloadWhileYieldingForkChoiceLock(
 	f.mu.Unlock()
 	defer f.mu.Lock()
 	return f.withPayloadValidationAdmission(ctx, func() (execution_client.PayloadStatus, error) {
-		// Consensus POST validation may have waited behind another payload.
+		// A consensus POST or parked envelope may have waited behind another payload.
 		if checkFinality {
 			if err := f.checkEnvelopeFinality(payload.SlotNumber); err != nil {
 				return execution_client.PayloadStatusNone, err
@@ -1249,6 +1249,11 @@ func (f *ForkChoiceStore) applyEnvelope(
 		admissionErr = err
 	}
 
+	if mode == consensusPost {
+		if err := f.checkEnvelopeFinality(signedEnvelope.Message.Payload.SlotNumber); err != nil {
+			return false, err
+		}
+	}
 	if signedEnvelope.Message.Payload != nil && !stored {
 		// Warm the payload root caches outside f.mu.
 		_, _ = signedEnvelope.Message.Payload.HashSSZ()
@@ -1831,6 +1836,11 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 				return false, fmt.Errorf("%w: OnExecutionPayload: envelope validation failed: %w", ErrInvalidExecutionPayloadEnvelope, err)
 			}
 		}
+		if mode != queueMissingEnvelope {
+			if err := f.checkEnvelopeFinality(block.Block.Slot); err != nil {
+				return false, err
+			}
+		}
 		f.recordExecutionPayloadArrival(beaconBlockRoot, block.Block.Slot, receivedAt)
 		if admissionErr == nil {
 			f.beginEnvelopeApply(beaconBlockRoot)
@@ -1874,7 +1884,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 
 	// Validate payload with EL
 	if validatePayload && f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), mode == consensusPost)
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), mode != queueMissingEnvelope)
 		if errors.Is(validationErr, errBeforeFinalizedSlot) {
 			return false, validationErr
 		}
@@ -2239,7 +2249,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, 
 // ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes built by this node.
 // The validator client holds the signing key, so a locally built envelope can carry
 // InfiniteSignature when the validator client supplies no signature. Received self-builds still require
-// signature verification via OnExecutionPayload or, for consensus POSTs, ImportConsensusEnvelope.
+// signature verification via OnExecutionPayloadAt for gossip or ImportConsensusEnvelope for consensus POSTs.
 //
 // Fork choice calls NewPayload when an EL is configured. Otherwise it verifies the
 // claimed block hash locally.

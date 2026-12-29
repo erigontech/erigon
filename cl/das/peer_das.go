@@ -2567,8 +2567,7 @@ func (d *peerdas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock,
 
 // deferredColumnSync is a block queued for the column sync worker, with its retry state.
 type deferredColumnSync struct {
-	// A stored payload can require backfill while its live round is still
-	// active. Only roots requested exclusively for backfill skip publication.
+	// Backfill alone never publishes. A mixed Fulu root still needs the live signature.
 	backfillOnly bool
 	block        cltypes.ColumnSyncableSignedBlock
 	attempts     int
@@ -2616,11 +2615,13 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 			firstAttempt = e.nextAttempt
 		}
 		*e = deferredColumnSync{block: e.block, nextAttempt: firstAttempt, inFlight: e.inFlight}
+	} else if !backfill && e.block.BlockSignature() == block.BlockSignature() {
+		// Repeated live requests for the same signed root share the running round.
+		return
 	}
 	// Keep the verified live signature and the backfill's evidence of a stored
 	// payload. A new snapshot invalidates scans of an earlier custody set.
 	_, hadBackfill := e.block.(*backfillColumnBlock)
-	e.backfillOnly = e.backfillOnly && backfill
 	if !e.backfillOnly && (hadBackfill || backfill) {
 		if backfill {
 			block = e.block
@@ -2630,11 +2631,11 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 	e.block = block
 }
 
-func (q *deferredColumnSyncs) startBeforeEnvelope(root common.Hash) (*deferredColumnSync, time.Time) {
+func (q *deferredColumnSyncs) startIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) (*deferredColumnSync, time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	if e == nil || e.expires.IsZero() {
+	if e == nil || e.block != block || e.inFlight {
 		return nil, time.Time{}
 	}
 	e.inFlight = true
@@ -2672,16 +2673,6 @@ func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]comm
 		}
 	}
 	return roots, blocks
-}
-
-func (q *deferredColumnSyncs) start(roots []common.Hash) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, root := range roots {
-		if e := q.entries[root]; e != nil {
-			e.inFlight = true
-		}
-	}
 }
 
 // failed records a round that left columns missing and grows the backoff, capped at
@@ -2972,7 +2963,11 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 					log.Trace("[syncColumnDataWorker] column data is already available, removing from sync queue", "slot", block.GetSlot(), "blockRoot", root)
 				}
 			default:
-				if e, expires := d.blocksToCheckSync.startBeforeEnvelope(root); e != nil {
+				e, expires := d.blocksToCheckSync.startIfCurrent(root, block)
+				if e == nil {
+					continue
+				}
+				if !expires.IsZero() {
 					early, earlyBlocks, slotEnd = append(early, e), append(earlyBlocks, block), expires
 					continue
 				}
@@ -2986,7 +2981,6 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		if len(blocks) == 0 {
 			continue
 		}
-		d.blocksToCheckSync.start(roots)
 		log.Debug("[syncColumnDataWorker] syncing column data", "blocks_count", len(blocks))
 		go func() {
 			roundCtx, cancel := context.WithTimeout(ctx, d.slotDuration())

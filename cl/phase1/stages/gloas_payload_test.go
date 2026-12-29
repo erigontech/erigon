@@ -1056,7 +1056,7 @@ func TestProcessDownloadedGloasEnvelopeCollectorReconciliation(t *testing.T) {
 	t.Run("busy tip is already queued for retry", func(t *testing.T) {
 		store := &envelopeReadTestStore{onErr: fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)}
 		collector := &gloasCollectorTest{}
-		require.NoError(t, processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, true, true, true))
+		require.NoError(t, processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, false, true, true))
 		require.Zero(t, collector.calls)
 	})
 	t.Run("exact persisted duplicate", func(t *testing.T) {

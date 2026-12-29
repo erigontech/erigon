@@ -1167,7 +1167,7 @@ func (f *ForkChoiceStore) applyAdmittedPendingEnvelope(ctx context.Context, bloc
 }
 
 func (f *ForkChoiceStore) retryPendingEnvelopeError(err error, pending *cltypes.SignedExecutionPayloadEnvelope) bool {
-	if errors.Is(err, ErrInvalidExecutionPayloadEnvelope) {
+	if errors.Is(err, ErrInvalidExecutionPayloadEnvelope) || errors.Is(err, errBeforeFinalizedSlot) {
 		return false
 	}
 	if pending == nil {

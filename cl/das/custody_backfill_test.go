@@ -393,7 +393,7 @@ func TestColumnSyncSideBranchReplacementAtCap(t *testing.T) {
 	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
 		f.d.columnSyncRoundFailed(t.Context(), root, old, now)
 	}
-	q.start([]common.Hash{root})
+	q.startIfCurrent(root, old)
 	q.add(root, side, now)
 	require.False(t, isDue(q, root, now.Add(time.Hour)), "the old round still owns the download")
 	require.Zero(t, q.entries[root].attempts)

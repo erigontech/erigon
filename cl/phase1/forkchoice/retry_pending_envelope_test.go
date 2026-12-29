@@ -914,27 +914,36 @@ func TestPendingReplacementSurvivesEarlierRetry(t *testing.T) {
 }
 
 func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
-	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
-	synctest.Test(t, func(t *testing.T) {
-		f, _ := newRetryPendingStore(t, nil)
-		f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
-		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-		f.engine = engine
-		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil).Times(0)
-		holder, err := f.claimEnvelopeApply(t.Context(), envelope.Message.BeaconBlockRoot)
-		require.NoError(t, err)
-		done := make(chan error, 1)
-		go func() { done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false) }()
-		synctest.Wait()
-		f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
-		f.envelopeApplyAdmissions.Finish(holder, false)
-		require.ErrorContains(t, <-done, "before finalized slot")
-		require.Zero(t, state.PeekPreviousStateRoot(), "finalized envelope must not enter the state transition")
-	})
+	for _, importing := range []bool{false, true} {
+		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+		synctest.Test(t, func(t *testing.T) {
+			f, _ := newRetryPendingStore(t, nil)
+			f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			f.engine = engine
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil).Times(0)
+			holder, err := f.claimEnvelopeApply(t.Context(), envelope.Message.BeaconBlockRoot)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				if importing {
+					done <- f.ImportConsensusEnvelope(t.Context(), envelope, time.Now())
+					return
+				}
+				done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
+			}()
+			synctest.Wait()
+			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+			f.envelopeApplyAdmissions.Finish(holder, false)
+			require.ErrorContains(t, <-done, "before finalized slot")
+			require.False(t, f.ExecutionPayloadReceivedBefore(envelope.Message.BeaconBlockRoot, time.Now().Add(time.Second)))
+			require.Zero(t, state.PeekPreviousStateRoot(), "finalized envelope must not enter the state transition")
+		})
+	}
 }
 
 func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
-	for _, importing := range []bool{false, true} {
+	for _, mode := range []string{"validate", "import", "retry"} {
 		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 		synctest.Test(t, func(t *testing.T) {
 			f, _ := newRetryPendingStore(t, nil)
@@ -947,9 +956,13 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				defer close(done)
-				if importing {
+				switch mode {
+				case "retry":
+					_, err := f.applyEnvelope(t.Context(), envelope, true, true, false, retryQueuedEnvelope, time.Now())
+					done <- err
+				case "import":
 					done <- f.ImportConsensusEnvelope(t.Context(), envelope, time.Now())
-				} else {
+				default:
 					done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
 				}
 			}()

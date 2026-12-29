@@ -1212,9 +1212,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		defer func() {
 			a.forkchoiceStore.FinishExecutionPayloadEnvelopeForGossip(admissionToken, accepted)
 		}()
+		retry, retrying = a.executionPayloadEnvelopeContentsRetry(gossipKey, signedEnvelope)
 	}
-	contentsRequired := a.executionPayloadEnvelopeContentsRequired(gossipKey, signedEnvelope)
-	if contents == nil && contentsRequired {
+	if contents == nil && retrying && retry.ContentsRequired {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadEnvelopeContentsRequired).WriteTo(w)
 		return
 	}
@@ -1330,22 +1330,17 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 	}
 	consensus := validation != BlockPublishingValidationGossip
-	rejectFinalized := func() bool {
-		if !consensus {
-			return false
-		}
-		slot := signedEnvelope.Message.Payload.SlotNumber
-		finalizedSlot := a.forkchoiceStore.FinalizedCheckpoint().Epoch * a.beaconChainCfg.SlotsPerEpoch
-		if slot >= finalizedSlot {
-			return false
-		}
-		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("envelope slot %d is before finalized slot %d", slot, finalizedSlot)).WriteTo(w)
-		return true
+	finalizedSlot := func() uint64 { return a.forkchoiceStore.FinalizedCheckpoint().Epoch * a.beaconChainCfg.SlotsPerEpoch }
+	finalized := func() bool {
+		return consensus && signedEnvelope.Message.Payload.SlotNumber < finalizedSlot()
 	}
-	if rejectFinalized() {
+	rejectFinalized := func() {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("envelope slot %d is before finalized slot %d", signedEnvelope.Message.Payload.SlotNumber, finalizedSlot())).WriteTo(w)
+	}
+	if finalized() {
+		rejectFinalized()
 		return
 	}
-
 	status := http.StatusOK
 	if contentsIntegrationFailed {
 		status = http.StatusAccepted
@@ -1358,7 +1353,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	// published. The claim is then not marked as seen.
 	integrationPending := false
 	err = a.processExecutionPayloadEnvelope(workCtx, signedEnvelope, receivedAt, consensus)
-	if rejectFinalized() {
+	imported := err == nil
+	if !imported && finalized() {
+		rejectFinalized()
 		return
 	}
 	if err != nil {
@@ -1396,12 +1393,15 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			if sameEnvelope && !a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash) {
 				a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
 			}
-			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {
+			if canonical && validation != BlockPublishingValidationGossip && !retrying {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return
 			}
 			if !sameEnvelope {
-				if canonical && !envelopeFirst {
+				if gossipWithContents && retrying && !gossipRequired {
+					// This exact envelope was already published. Only the import is outstanding.
+					integrationPending = true
+				} else if canonical && !envelopeFirst {
 					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 					return
 				}
@@ -1460,7 +1460,43 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	if emitGossipEvent && (canonical || a.sentinel != nil) && a.emitters != nil && signedEnvelope.Message.Payload != nil {
+	var publishErr error
+	published := envelopeFirst
+	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && gossipRequired {
+		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
+		}
+		// A completed import remains successful if finality advances during indexing.
+		if finalized() {
+			if !imported {
+				rejectFinalized()
+				return
+			}
+		} else {
+			// The client may give up while the EL validates; the envelope is still published, within a slot.
+			publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
+			if a.gossipManager == nil {
+				err = errors.New("gossip publisher unavailable")
+			} else {
+				err = a.gossipManager.PublishToForkDigest(publishCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
+			}
+			cancelPublish()
+			if err != nil {
+				if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
+					a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{
+						EnvelopeRoot: envelopeRoot, GossipRequired: true, ContentsRequired: contentsIntegrationFailed,
+					})
+				}
+				publishErr = err
+			} else {
+				published = true
+				a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
+			}
+		}
+	}
+	if emitGossipEvent && (published || publishErr != nil) && a.emitters != nil && signedEnvelope.Message.Payload != nil {
 		block, ok := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot)
 		if ok && block != nil && block.Block != nil {
 			a.emitters.Operation().SendExecutionPayloadGossip(&beaconevents.ExecutionPayloadGossipData{
@@ -1489,36 +1525,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			a.emitFullHeadV2(block, signedEnvelope.Message.BeaconBlockRoot)
 		}
 	}
-	published := envelopeFirst
-	if !envelopeFirst && gossipValidated && (canonical || a.sentinel != nil) && gossipRequired {
-		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
-		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			return
-		}
-		// Invalidation and event lookups can wait for fork choice after import.
-		if rejectFinalized() {
-			return
-		}
-		// The client may give up while the EL validates; the envelope is still published, within a slot.
-		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
-		if a.gossipManager == nil {
-			err = errors.New("gossip publisher unavailable")
-		} else {
-			err = a.gossipManager.PublishToForkDigest(publishCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
-		}
-		cancelPublish()
-		if err != nil {
-			if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
-				a.recordExecutionPayloadEnvelopeRetry(gossipKey, executionPayloadEnvelopeRetry{
-					EnvelopeRoot: envelopeRoot, GossipRequired: true, ContentsRequired: contentsIntegrationFailed,
-				})
-			}
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			return
-		}
-		published = true
-		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
+	if publishErr != nil {
+		beaconhttp.NewEndpointError(http.StatusInternalServerError, publishErr).WriteTo(w)
+		return
 	}
 	switch {
 	case contentsIntegrationFailed:
