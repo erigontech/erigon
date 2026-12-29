@@ -220,7 +220,7 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 			}
 			width := uint64(10_000)
 			if op == "merge" {
-				width = 1_000_000
+				width = 100_000
 			}
 			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, width)
 			name := "caplin/" + f.Name()
@@ -234,7 +234,7 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 
 			root[0] = 1
 			if op == "merge" {
-				dump(width, 100_000)
+				dump(width, 50_000)
 				require.NoError(t, s.MergeCaplinState(ctx, func(paths []string) error {
 					return client.Seed(ctx, paths)
 				}, client.Delete))
@@ -1995,6 +1995,12 @@ func TestSeedableBareCaplinStateRange(t *testing.T) {
 		name := typ.FileName(snaptype.Version{}, 0, 50_000)
 		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "caplin-node", name, false, nil) })
 	}
+	for _, width := range []uint64{100_000, 1_000_000} {
+		name := snaptype.BlockRoot.FileName(snaptype.Version{}, 0, width)
+		checkSeedableFile(t, "caplin-node", name, false, []string{name})
+	}
+	name := snaptype.BlockRoot.FileName(snaptype.Version{}, 0, 10_500_000)
+	checkSeedableFile(t, "caplin-node", name, false, nil)
 }
 
 func TestSeedableAllRootFiles(t *testing.T) {
