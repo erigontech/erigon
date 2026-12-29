@@ -2390,7 +2390,7 @@ These flags are mainly for dev networks, testing, or specialized block-productio
 - `--dev-validator-count value`: Number of validators for PoS dev mode (`--chain dev`).
   - Default: `64`
 
-- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). Values below `2` are silently raised to `2`.
+- `--dev.slot-time value`: Slot duration in seconds for PoS dev mode (`--chain dev`). `0` and `1` are raised to `2`. The maximum is `3600`.
   - Default: `6`
 
 - `--miner.gaslimit value`: Target gas limit for mined blocks.
@@ -3162,7 +3162,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
-- `--caplin.custom-config value`: Sets a custom config for Caplin. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`.
+- `--caplin.custom-config value`: Sets a custom config for Caplin. It has no default bootnodes: set them with `--sentinel.bootnodes`. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a multiple of `1000` from `1000` to `3600000`, and it must agree with `SECONDS_PER_SLOT` if both are set. `SLOTS_PER_HISTORICAL_ROOT` must be 2 or more whole epochs.
 - `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
@@ -5777,7 +5777,7 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
-`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block.
+`eth_getWitness requires commitment history` means the node lacks commitment history. A node without commitment history that runs the head-capture witness cache (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports `requested block is outside the head-capture witness cache window` instead, for every block above genesis. `commitment history pruned` gives the start of commitment history and the first transaction number of the requested block. `commitment trie for block ... is at block ...` means the commitment history does not reach the parent block. These errors, except the cache window one, have the code `4444` (`Pruned history unavailable`).
 
 ### eth_fillTransaction
 
@@ -6557,6 +6557,30 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountAt","params":["0x123456.
 | --- | --- |
 | Object | `balance`, `nonce`, `code` and `codeHash` of the account; zero values for an account that does not exist. `null` if the block hash is not known; an error if the block is not canonical |
 
+### debug_accountInfoAt
+
+Returns the balance, nonce and code of an account immediately after a transaction, before any end-of-block rewards. `debug_accountAt` reads the state before the transaction.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
+| txIndex | Integer or QUANTITY | Zero-based index of a transaction in the block. An out-of-range index returns `-32602`. |
+| address | DATA, 20 Bytes | Account address |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_accountInfoAt","params":["0x123456","0x0","0x0000000000000000000000000000000000000001"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Object | `balance` and `nonce` as hex quantities and `code` as hex bytes. A missing account returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. Pruned history returns error `4444`. |
+
 ### debug_getModifiedAccountsByNumber
 
 Returns the accounts modified in a block, or in a range of blocks, selected by number. With one parameter, the accounts modified in that block. With two, the accounts modified in the blocks after `startNumber` up to and including `endNumber`, as in Geth. `startNumber` must be lower than `endNumber`, and neither can be above the latest executed block.
@@ -6871,6 +6895,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_executionWitness","params":["la
 | Object | `state`: RLP-encoded trie nodes. `codes`: bytecodes read during execution. `keys`: the accessed addresses and storage slots. `headers`: RLP-encoded headers from the oldest ancestor read by `BLOCKHASH` up to the parent |
 
 With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes the witness of each new block over WebSocket.
+
+Without `--witness.cache.head-capture`, the call fails with `4444` (`Pruned history unavailable`) when the commitment history of the block is not kept and its witness is not in the cache.
 
 ### debug_intermediateRoots
 

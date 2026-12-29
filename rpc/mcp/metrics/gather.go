@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"math"
 	"path"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -74,11 +75,11 @@ func GatherMetricsFiltered(pattern string) (map[string]any, error) {
 			switch *mf.Type {
 			case dto.MetricType_COUNTER:
 				if m.Counter != nil && m.Counter.Value != nil {
-					metricData["value"] = *m.Counter.Value
+					metricData["value"] = jsonMetricValue(*m.Counter.Value)
 				}
 			case dto.MetricType_GAUGE:
 				if m.Gauge != nil && m.Gauge.Value != nil {
-					metricData["value"] = *m.Gauge.Value
+					metricData["value"] = jsonMetricValue(*m.Gauge.Value)
 				}
 			case dto.MetricType_HISTOGRAM:
 				if m.Histogram != nil {
@@ -87,14 +88,14 @@ func GatherMetricsFiltered(pattern string) (map[string]any, error) {
 						histData["sample_count"] = *m.Histogram.SampleCount
 					}
 					if m.Histogram.SampleSum != nil {
-						histData["sample_sum"] = *m.Histogram.SampleSum
+						histData["sample_sum"] = jsonMetricValue(*m.Histogram.SampleSum)
 					}
 					if len(m.Histogram.Bucket) > 0 {
 						buckets := make([]map[string]any, 0, len(m.Histogram.Bucket))
 						for _, bucket := range m.Histogram.Bucket {
 							b := make(map[string]any)
 							if bucket.UpperBound != nil {
-								b["upper_bound"] = *bucket.UpperBound
+								b["upper_bound"] = jsonMetricValue(*bucket.UpperBound)
 							}
 							if bucket.CumulativeCount != nil {
 								b["cumulative_count"] = *bucket.CumulativeCount
@@ -112,17 +113,17 @@ func GatherMetricsFiltered(pattern string) (map[string]any, error) {
 						summaryData["sample_count"] = *m.Summary.SampleCount
 					}
 					if m.Summary.SampleSum != nil {
-						summaryData["sample_sum"] = *m.Summary.SampleSum
+						summaryData["sample_sum"] = jsonMetricValue(*m.Summary.SampleSum)
 					}
 					if len(m.Summary.Quantile) > 0 {
 						quantiles := make([]map[string]any, 0, len(m.Summary.Quantile))
 						for _, quantile := range m.Summary.Quantile {
 							q := make(map[string]any)
 							if quantile.Quantile != nil {
-								q["quantile"] = *quantile.Quantile
+								q["quantile"] = jsonMetricValue(*quantile.Quantile)
 							}
 							if quantile.Value != nil {
-								q["value"] = *quantile.Value
+								q["value"] = jsonMetricValue(*quantile.Value)
 							}
 							quantiles = append(quantiles, q)
 						}
@@ -132,7 +133,7 @@ func GatherMetricsFiltered(pattern string) (map[string]any, error) {
 				}
 			case dto.MetricType_UNTYPED:
 				if m.Untyped != nil && m.Untyped.Value != nil {
-					metricData["value"] = *m.Untyped.Value
+					metricData["value"] = jsonMetricValue(*m.Untyped.Value)
 				}
 			}
 
@@ -152,6 +153,13 @@ func GatherMetricsFiltered(pattern string) (map[string]any, error) {
 	}
 
 	return result, nil
+}
+
+func jsonMetricValue(v float64) any {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return v
 }
 
 // matchPattern reports whether a metric name matches a glob pattern. Prometheus

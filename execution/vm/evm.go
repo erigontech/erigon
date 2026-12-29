@@ -44,6 +44,13 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+// IsPurePrecompile reports whether addr is an active precompile that reads no state.
+func (evm *EVM) IsPurePrecompile(addr accounts.Address) bool {
+	p, active := evm.precompile(addr)
+	_, stateful := p.(StatefulPrecompiledContract)
+	return active && !stateful
+}
+
 // IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
 func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
@@ -190,8 +197,12 @@ type EVM struct {
 	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
-	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
+	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	callStack  *callStack   // active call frames and their operand stacks, from callStackPool
+	// loopCall is set by a call or create opcode right before it calls the EVM. Only such a call
+	// leaves its callee to the running loop; a call from a hook runs the callee in a loop of its own.
+	loopCall bool
+	loop     frameLoop // the loop that runs the frames, see runFrames
 	// jumpDests keeps the shared-cache bitmaps of finished nested frames, so a later frame with
 	// the same code skips the shared cache. At most maxJumpDests entries, emptied when the block changes.
 	jumpDests map[accounts.CodeHash]bitvec
@@ -397,6 +408,8 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 
 // call is Call for opCall, which passes its frame's memo of the last callee.
 func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -410,12 +423,16 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	var (
 		snapshot      int
 		snapshotTaken bool
+		entered       bool // the loop runs the callee and ends the call
 	)
 
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	// One defer, so the compiler can open-code it despite the many returns.
 	defer func() {
+		if entered {
+			return
+		}
 		if depth == 0 {
 			evm.txOutput = nil
 		}
@@ -438,7 +455,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 		if memo != nil && memo.addr == addr {
 			memo.code = code
@@ -480,7 +497,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 
 	exist, err := evm.intraBlockState.Exist(addr)
 	if err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 	}
 	if !exist {
 		// Under EIP-161, a zero-value CALL to a non-existent
@@ -492,7 +509,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 			return nil, gasRemaining, mdgas.MdGasUsage{}, nil
 		}
 		if err := evm.intraBlockState.CreateAccount(addr, false); err != nil {
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 	// System calls skip Transfer (and, outside AuRa, TouchAccount) to avoid
@@ -502,13 +519,13 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	if syscall && value.IsZero() {
 		if evm.chainRules.IsAura {
 			if err := evm.intraBlockState.TouchAccount(caller); err != nil {
-				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 			}
 		}
 	} else if !value.IsZero() || code.Len() == 0 {
 		// The Transfer of a zero-value call to an account with code is a no-op: such an account is not EIP-161 empty.
 		if err := evm.Context.Transfer(evm.intraBlockState, caller, addr, value, bailout, evm.chainRules); err != nil {
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 
@@ -519,7 +536,13 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		// The contract is a scoped environment for this execution context only.
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
-		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
+		entered = true
+		loop := evm.pickLoop()
+		evm.pushFrame(CALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+		if loopCall && loop == evm.loop {
+			return nil, gasRemaining, gasUsed, errEnterFrame
+		}
+		return evm.runFrames(loop)
 	}
 	if err == nil && depth == 0 {
 		err = evm.commitPendingDelegations()
@@ -541,6 +564,8 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -550,7 +575,18 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
+	var (
+		snapshot      int
+		snapshotTaken bool
+		entered       bool // the loop runs the callee and ends the call
+	)
 	defer func() {
+		if entered {
+			return
+		}
+		if snapshotTaken {
+			evm.intraBlockState.PopSnapshot(snapshot)
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, CALLCODE, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -563,7 +599,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 	evm.enterFrame(gasTracing, depth, CALLCODE, caller, addr, isPrecompile, input, gas, value, code.Bytes)
@@ -588,15 +624,21 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	if evm.IsProtocolVerifier(addr) {
 		return nil, evm.burnFailedCallGas(gas), gasUsed, ErrProtocolVerifierCall
 	}
-	snapshot := evm.intraBlockState.PushSnapshot()
-	defer evm.intraBlockState.PopSnapshot(snapshot)
+	snapshot = evm.intraBlockState.PushSnapshot()
+	snapshotTaken = true
 
 	switch {
 	case isPrecompile:
 		ret, gasRemaining, err = evm.runPrecompile(p, input, gasRemaining, tracer)
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
-		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
+		entered = true
+		loop := evm.pickLoop()
+		evm.pushFrame(CALLCODE, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+		if loopCall && loop == evm.loop {
+			return nil, gasRemaining, gasUsed, errEnterFrame
+		}
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -610,6 +652,8 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -619,7 +663,18 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
+	var (
+		snapshot      int
+		snapshotTaken bool
+		entered       bool // the loop runs the callee and ends the call
+	)
 	defer func() {
+		if entered {
+			return
+		}
+		if snapshotTaken {
+			evm.intraBlockState.PopSnapshot(snapshot)
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, DELEGATECALL, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -632,7 +687,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 	evm.enterFrame(gasTracing, depth, DELEGATECALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
@@ -648,15 +703,21 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	if evm.IsProtocolVerifier(addr) {
 		return nil, evm.burnFailedCallGas(gas), gasUsed, ErrProtocolVerifierCall
 	}
-	snapshot := evm.intraBlockState.PushSnapshot()
-	defer evm.intraBlockState.PopSnapshot(snapshot)
+	snapshot = evm.intraBlockState.PushSnapshot()
+	snapshotTaken = true
 
 	switch {
 	case isPrecompile:
 		ret, gasRemaining, err = evm.runPrecompile(p, input, gasRemaining, tracer)
 	case code.Len() > 0:
 		contract := Contract{caller: callerAddress, addr: caller, value: value, Code: code.Bytes, CodeHash: code.Hash}
-		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
+		entered = true
+		loop := evm.pickLoop()
+		evm.pushFrame(DELEGATECALL, caller, addr, gas, snapshot, gasTracing, &contract, input, false)
+		if loopCall && loop == evm.loop {
+			return nil, gasRemaining, gasUsed, errEnterFrame
+		}
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
@@ -669,6 +730,8 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -678,7 +741,18 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
+	var (
+		snapshot      int
+		snapshotTaken bool
+		entered       bool // the loop runs the callee and ends the call
+	)
 	defer func() {
+		if entered {
+			return
+		}
+		if snapshotTaken {
+			evm.intraBlockState.PopSnapshot(snapshot)
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, STATICCALL, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -691,7 +765,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 	evm.enterFrame(gasTracing, depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)
@@ -707,8 +781,8 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	if evm.IsProtocolVerifier(addr) {
 		return nil, evm.burnFailedCallGas(gas), gasUsed, ErrProtocolVerifierCall
 	}
-	snapshot := evm.intraBlockState.PushSnapshot()
-	defer evm.intraBlockState.PopSnapshot(snapshot)
+	snapshot = evm.intraBlockState.PushSnapshot()
+	snapshotTaken = true
 
 	// Trigger a touch on the callee so EIP-161 state clearing applies to
 	// empty accounts (matters on test networks; on Mainnet all empties are
@@ -720,8 +794,18 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// the touch never reaches state-clearing — diverging from
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
-	if err := evm.intraBlockState.TouchAccount(addr); err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	// The touch of an absent account that EIP-161 would remove again is a no-op,
+	// and an account with code is never empty.
+	touch := isPrecompile || code.Len() == 0
+	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
+		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+		}
+	}
+	if touch {
+		if err := evm.intraBlockState.TouchAccount(addr); err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+		}
 	}
 
 	switch {
@@ -729,12 +813,52 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		ret, gasRemaining, err = evm.runPrecompile(p, input, gasRemaining, tracer)
 	case code.Len() > 0:
 		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
-		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, true)
+		entered = true
+		loop := evm.pickLoop()
+		evm.pushFrame(STATICCALL, caller, addr, gas, snapshot, gasTracing, &contract, input, true)
+		if loopCall && loop == evm.loop {
+			return nil, gasRemaining, gasUsed, errEnterFrame
+		}
+		return evm.runFrames(loop)
 	}
 	if err != nil || evm.config.RestoreState {
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
 	}
 	return ret, gasRemaining, gasUsed, err
+}
+
+// callFrame is code the loop runs: a call, a create or a Run. The frame below it is its caller.
+type callFrame struct {
+	typ             OpCode // STOP for the frame Run pushes: code without a call around it
+	caller          accounts.Address
+	addr            accounts.Address
+	gas             mdgas.MdGas
+	snapshot        int
+	gasTracing      bool
+	restoreReadonly bool
+	child           *CallContext
+	retOffset       uint64
+	retSize         uint64
+	// chargeNewAccount is the create's preparation.chargeNewAccount, for createReturned.
+	chargeNewAccount bool
+}
+
+// pushFrame enters the code of contract in a new frame.
+func (evm *EVM) pushFrame(typ OpCode, caller, addr accounts.Address, gas mdgas.MdGas, snapshot int, gasTracing bool, contract *Contract, input []byte, readOnly bool) {
+	child := evm.getCallContext(contract, input, gas)
+	_, child.slots.on = evm.intraBlockState.ReadStamp()
+	child.slots.misses = 0
+	restoreReadonly := readOnly && !evm.readOnly
+	evm.callStack.frames = append(evm.callStack.frames, callFrame{
+		typ: typ, caller: caller, addr: addr, gas: gas, snapshot: snapshot, gasTracing: gasTracing,
+		restoreReadonly: restoreReadonly, child: child,
+	})
+	// Every returning call sets new return data, so the old buffer need not be kept.
+	evm.returnData = nil
+	if restoreReadonly {
+		evm.readOnly = true
+	}
+	evm.depth++
 }
 
 type codeAndHash struct {
@@ -780,7 +904,7 @@ func (evm *EVM) prepareCreate(caller accounts.Address, address accounts.Address,
 	if incrementNonce {
 		preparation.callerNonce, err = evm.intraBlockState.GetNonce(caller)
 		if err != nil {
-			return preparation, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return preparation, stateFailed(err)
 		}
 		if preparation.callerNonce+1 < preparation.callerNonce {
 			return preparation, ErrNonceUintOverflow
@@ -788,7 +912,7 @@ func (evm *EVM) prepareCreate(caller accounts.Address, address accounts.Address,
 		if nested {
 			preparation.incrementCallerNonce = true
 		} else if err := evm.intraBlockState.SetNonce(caller, preparation.callerNonce+1, tracing.NonceChangeContractCreator); err != nil {
-			return preparation, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return preparation, stateFailed(err)
 		}
 	}
 	if evm.chainRules.IsBerlin {
@@ -798,7 +922,7 @@ func (evm *EVM) prepareCreate(caller accounts.Address, address accounts.Address,
 	if evm.chainRules.IsAmsterdam && nested {
 		preparation.chargeNewAccount, err = evm.intraBlockState.Empty(address)
 		if err != nil {
-			return preparation, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return preparation, stateFailed(err)
 		}
 	}
 	return preparation, nil
@@ -830,6 +954,8 @@ func (evm *EVM) createPrepared(caller accounts.Address, codeAndHash *codeAndHash
 }
 
 func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *codeAndHash, gas mdgas.MdGas, value uint256.Int, address accounts.Address, typ OpCode, incrementNonce bool, bailout bool, preparation *createPreparation) (ret []byte, createAddress accounts.Address, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	loopCall := evm.loopCall
+	evm.loopCall = false
 	gasRemaining = gas
 	// With EIP-3860, nested creations select the replacement when calculating
 	// the initcode charge, before gas is forwarded to the constructor.
@@ -845,13 +971,16 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
 	}
 	inputTotal := gas.Total()
-	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	var (
 		snapshot      int
 		snapshotTaken bool
+		entered       bool
 	)
 	defer func() {
+		if entered {
+			return
+		}
 		if depth == 0 {
 			evm.txOutput = nil
 		}
@@ -880,7 +1009,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	if preparation.incrementCallerNonce {
 		if err = evm.intraBlockState.SetNonce(caller, preparation.callerNonce+1, tracing.NonceChangeContractCreator); err != nil {
 			gasRemaining = mdgas.MdGas{}
-			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			err = stateFailed(err)
 			return
 		}
 	}
@@ -888,7 +1017,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	collision, err = evm.hasCreateCollision(address)
 	if err != nil {
 		gasRemaining = mdgas.MdGas{}
-		err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		err = stateFailed(err)
 		return
 	}
 	if collision {
@@ -901,15 +1030,15 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	snapshotTaken = true
 
 	if err := evm.intraBlockState.CreateAccount(address, true); err != nil {
-		return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 	}
 	if evm.chainRules.IsEIP161Enabled() {
 		if err := evm.intraBlockState.SetNonce(address, 1, tracing.NonceChangeNewContract); err != nil {
-			return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}
 	if err := evm.Context.Transfer(evm.intraBlockState, caller, address, value, bailout, evm.chainRules); err != nil {
-		return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 	}
 
 	// Initialise a new contract and set the code that is to be used by the EVM.
@@ -927,51 +1056,68 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		return nil, address, gasRemaining, mdgas.MdGasUsage{}, nil
 	}
 
-	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
+	if len(contract.Code) == 0 {
+		evm.depositCode(address, depth, snapshot, gas.State, &ret, &gasRemaining, &gasUsed, &err)
+		return ret, address, gasRemaining, gasUsed, err
+	}
+	entered = true
+	loop := evm.pickLoop()
+	evm.pushFrame(typ, caller, address, gas, snapshot, gasTracing, &contract, nil, false)
+	if loopCall && loop == evm.loop {
+		return nil, address, gasRemaining, gasUsed, errEnterFrame
+	}
+	ret, gasRemaining, gasUsed, err = evm.runFrames(loop)
+	return ret, address, gasRemaining, gasUsed, err
+}
 
+// depositCode stores the code a constructor returned and charges for it, or reverts the creation when it failed.
+// It updates the caller's results in place, so a hook that panics leaves the exit trace with the error.
+func (evm *EVM) depositCode(address accounts.Address, depth, snapshot int, gasState uint64, ret *[]byte, gasRemaining *mdgas.MdGas, gasUsed *mdgas.MdGasUsage, err *error) {
+	tracer := evm.Config().Tracer
 	// EIP-170: Contract code size limit
-	if err == nil {
-		err = CheckMaxCodeSize(len(ret), evm.chainRules)
+	if *err == nil {
+		*err = CheckMaxCodeSize(len(*ret), evm.chainRules)
 	}
 	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if err == nil && evm.chainRules.IsLondon && len(ret) >= 1 && ret[0] == 0xEF {
-		err = ErrInvalidCode
+	if *err == nil && evm.chainRules.IsLondon && len(*ret) >= 1 && (*ret)[0] == 0xEF {
+		*err = ErrInvalidCode
 	}
 	// If the contract creation ran successfully and no errors were returned,
 	// calculate the gas required to store the code. If the code could not
 	// be stored due to not enough gas, set an error when we're in Homestead and let it be handled
 	// by the error checking condition below.
-	if err == nil {
+	if *err == nil {
 		// EIP-8037: GAS_CODE_DEPOSIT = cpsb/byte (state) + 6*ceil(len/32) (execution)
 		// Pre-Amsterdam: GAS_CODE_DEPOSIT = 200/byte (execution only)
 		var executionGas uint64
 		if evm.chainRules.IsAmsterdam {
-			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
+			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(*ret)))
 		} else {
-			executionGas = uint64(len(ret)) * params.CreateDataGas
+			executionGas = uint64(len(*ret)) * params.CreateDataGas
 		}
 		var gasOK bool
-		gasRemaining, _, gasOK = useMdGas(gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+		*gasRemaining, _, gasOK = useMdGas(*gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
 
 		var stateGas uint64
 		var depositStateSpill uint64
 		if gasOK && evm.chainRules.IsAmsterdam {
-			stateGas = uint64(len(ret)) * params.CostPerStateByte
+			stateGas = uint64(len(*ret)) * params.CostPerStateByte
 			if evm.FrameContext != nil {
-				old := gasRemaining
+				old := *gasRemaining
 				gasOK = evm.FrameContext.ChargeStateGas(stateGas)
 				gasRemaining.State = evm.FrameContext.StateGasLeft()
 				if gasOK && tracer.HasGasChangeHook() {
-					tracer.EmitGasChange(old, gasRemaining, tracing.GasChangeCallCodeStorage)
+					tracer.EmitGasChange(old, *gasRemaining, tracing.GasChangeCallCodeStorage)
 				}
 			} else {
-				gasRemaining, depositStateSpill, gasOK = useMdGas(gasRemaining, stateGas, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+				*gasRemaining, depositStateSpill, gasOK = useMdGas(*gasRemaining, stateGas, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
 			}
 		}
 
 		if gasOK {
-			if err := evm.intraBlockState.SetCode(address, slices.Clone(ret), tracing.CodeChangeContractCreation); err != nil {
-				return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			if setErr := evm.intraBlockState.SetCode(address, slices.Clone(*ret), tracing.CodeChangeContractCreation); setErr != nil {
+				*ret, *gasRemaining, *gasUsed, *err = nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(setErr)
+				return
 			}
 			// EIP-8037: post-Run code-deposit state charge counts toward this
 			// frame's state-gas usage; its spilled portion propagates so an
@@ -980,24 +1126,22 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 			gasUsed.StateSpill += depositStateSpill
 		} else {
 			// If we run out of gas, we do not store the code: the returned code must be empty.
-			ret = []byte{}
+			*ret = []byte{}
 			if evm.chainRules.IsHomestead {
-				err = ErrCodeStoreOutOfGas
+				*err = ErrCodeStoreOutOfGas
 			}
 		}
 	}
 
-	if err == nil && depth == 0 {
-		err = evm.commitPendingDelegations()
+	if *err == nil && depth == 0 {
+		*err = evm.commitPendingDelegations()
 	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above, we revert to the snapshot and consume any gas remaining. Additionally,
 	// when we're in Homestead, this also counts for code storage gas errors.
-	if err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas) { //nolint:errorlint // intentional bare sentinel check
-		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
+	if *err != nil && (evm.chainRules.IsHomestead || *err != ErrCodeStoreOutOfGas) { //nolint:errorlint // intentional bare sentinel check
+		evm.handleFrameRevert(gasRemaining, gasUsed, *err, snapshot, gasState)
 	}
-
-	return ret, address, gasRemaining, gasUsed, err
 }
 
 // Pending delegations become visible when an ordinary transaction, an EIP-8141 frame,
@@ -1005,7 +1149,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 func (evm *EVM) commitPendingDelegations() error {
 	if evm.chainRules.IsBogota {
 		if err := evm.intraBlockState.CommitPendingDelegations(); err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return stateFailed(err)
 		}
 	}
 	return nil

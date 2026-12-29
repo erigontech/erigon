@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
@@ -93,6 +94,7 @@ type ForkChoiceStorageMock struct {
 	IsRootOptimisticVal bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
+	BlockRewardsVal                                    map[common.Hash]*eth2.BlockRewardsCollector
 	StateAtSlotVal                                     map[uint64]*state.CachingBeaconState
 	GetSyncCommitteesVal                               map[uint64][2]*solid.SyncCommittee
 	GetFinalityCheckpointsVal                          map[common.Hash][3]solid.Checkpoint
@@ -748,7 +750,8 @@ func (f *ForkChoiceStorageMock) OnTick(timeMs uint64) {
 }
 
 func (f *ForkChoiceStorageMock) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {
-	panic("implement me")
+	rewards, ok := f.BlockRewardsVal[root]
+	return rewards, ok
 }
 
 func (f *ForkChoiceStorageMock) TotalActiveBalance(root common.Hash) (uint64, bool) {
@@ -989,7 +992,11 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 }
 
 func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.Balances(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
@@ -1001,7 +1008,11 @@ func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
 func (f *ForkChoiceStorageMock) GetValidatorSet(
 	blockRoot common.Hash,
 ) (*solid.ValidatorSet, error) {
-	panic("implement me")
+	st := f.StateAtBlockRootVal[blockRoot]
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st.ValidatorSet(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetCurrentParticipationIndicies(

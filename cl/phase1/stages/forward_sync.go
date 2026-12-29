@@ -604,7 +604,7 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 		log.Debug("[ensureAnchorEnvelopeOnce] anchor state not available, skipping", "err", err)
 		return nil
 	}
-	if anchorBlockPredatesGloas(anchorState) {
+	if anchorHasNoEnvelope(anchorState) {
 		return nil
 	}
 	bid := anchorState.GetLatestExecutionPayloadBid()

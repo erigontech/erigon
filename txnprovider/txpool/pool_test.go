@@ -4681,7 +4681,7 @@ func TestBlobNonceRetryFrameBypass(t *testing.T) {
 			if parked {
 				pool.chainConfig.BogotaTime = common.NewUint64(0)
 				pool.bogotaTime = pool.chainConfig.BogotaTime
-				pool.ethBackend = &frameValidationBackend{payer: sender, balance: common.Ether, valid: true}
+				pool.ethBackend = &frameValidationBackend{balance: common.Ether, valid: true}
 				var frames TxnSlots
 				frames.Append(frame, sender[:], true)
 				reasons, err = pool.AddLocalTxns(t.Context(), frames)
