@@ -750,8 +750,6 @@ type DomainRoTx struct {
 	d *Domain
 
 	dataReaders []*seg.Reader
-	btReaders   []*btindex.BtIndex
-	mapReaders  []*recsplit.IndexReader
 
 	lookupFullKey []byte // scratch buffer for lookupByShortenedKey
 
@@ -776,7 +774,7 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
 		g := dt.reusableReader(i)
 		g.SetProbe(dt.probe)
-		_, v, offset, ok, err = dt.statelessBtree(i).Get(filekey, buf, g)
+		_, v, offset, ok, err = dt.files[i].src.bindex.Get(filekey, buf, g)
 		if err != nil || !ok {
 			return nil, false, 0, err
 		}
@@ -784,7 +782,7 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 		return v, true, offset, nil
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		reader := dt.statelessIdxReader(i)
+		reader := dt.files[i].reader
 		if reader.Empty() {
 			return nil, false, 0, nil
 		}
@@ -810,10 +808,10 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 		defer domainReadMetric(dt.name, i).ObserveDuration(time.Now())
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
-		return dt.statelessBtree(i).GetValSize(filekey, dt.reusableReader(i))
+		return dt.files[i].src.bindex.GetValSize(filekey, dt.reusableReader(i))
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		reader := dt.statelessIdxReader(i)
+		reader := dt.files[i].reader
 		if reader.Empty() {
 			return 0, false, nil
 		}
@@ -1745,10 +1743,6 @@ func (dt *DomainRoTx) Close() {
 	}
 	dt.closeValsCursor()
 	dt.files = nil
-	for _, r := range dt.mapReaders {
-		r.Close()
-	}
-	dt.mapReaders = nil
 	dt.ht.Close()
 }
 
@@ -1790,26 +1784,6 @@ func (d *Domain) dataWriter(f *seg.Compressor, forceNoCompress bool) *seg.Writer
 func (dt *DomainRoTx) dataReader(f *seg.Decompressor) *seg.Reader { return dt.d.dataReader(f) }
 func (dt *DomainRoTx) dataWriter(f *seg.Compressor, forceNoCompress bool) *seg.Writer {
 	return dt.d.dataWriter(f, forceNoCompress)
-}
-
-func (dt *DomainRoTx) statelessIdxReader(i int) *recsplit.IndexReader {
-	if dt.mapReaders == nil {
-		dt.mapReaders = make([]*recsplit.IndexReader, len(dt.files))
-	}
-	if dt.mapReaders[i] == nil {
-		dt.mapReaders[i] = dt.files[i].src.index.Reader()
-	}
-	return dt.mapReaders[i]
-}
-
-func (dt *DomainRoTx) statelessBtree(i int) *btindex.BtIndex {
-	if dt.btReaders == nil {
-		dt.btReaders = make([]*btindex.BtIndex, len(dt.files))
-	}
-	if dt.btReaders[i] == nil {
-		dt.btReaders[i] = dt.files[i].src.bindex
-	}
-	return dt.btReaders[i]
 }
 
 var errSdTxImmutabilityInvariant = errors.New("tx passed into ShredDomains is immutable")
