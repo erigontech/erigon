@@ -58,3 +58,43 @@ func BenchmarkEmitTouched(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkTouchedSlots(b *testing.B) {
+	const slots = 4096
+	addr := accounts.InternAddress([20]byte{1})
+	writes := newWS().nonce(addr, state.Version{}, 1)
+	for i := range slots {
+		var key [32]byte
+		binary.BigEndian.PutUint64(key[24:], uint64(i))
+		writes.stor(addr, accounts.InternKey(key), state.Version{}, uint256.Int{uint64(i + 1)})
+	}
+	vm := state.NewVersionMap(nil)
+	ws := writes.build()
+	vm.FlushWrites(ws, true)
+	b.Run("feed", func(b *testing.B) {
+		cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords(), balBlock: true}
+		b.ReportAllocs()
+		for b.Loop() {
+			cc.clearTouched()
+			cc.accumulateTouched(ws, nil)
+			if err := cc.emitTouchedFeed(vm.View(1, nil)); err != nil || cc.feed.Keys != slots+1 {
+				b.Fatal(cc.feed.Keys, err)
+			}
+		}
+	})
+	b.Run("prefetch", func(b *testing.B) {
+		p := newPrefetchRecords()
+		p.work = make(chan prefetchItem, slots+1)
+		cc := &commitmentCalculator{branchPrefetch: p}
+		b.ReportAllocs()
+		for b.Loop() {
+			cc.prefetchWrites(ws)
+			if len(p.work) != slots+1 {
+				b.Fatal(len(p.work))
+			}
+			for len(p.work) != 0 {
+				<-p.work
+			}
+		}
+	})
+}

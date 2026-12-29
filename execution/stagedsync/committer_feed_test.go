@@ -229,3 +229,19 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	}
 	return rh
 }
+
+func TestPrefetchWritesSlotHashes(t *testing.T) {
+	var addr common.Address
+	addr[0] = 1
+	var slot common.Hash
+	slot[0], slot[31] = 2, 3
+	ws := newWS().stor(accounts.InternAddress(addr), accounts.InternKey(slot), state.Version{}, uint256.Int{1}).build()
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 2)
+	cc := &commitmentCalculator{branchPrefetch: p}
+	cc.prefetchWrites(ws)
+	require.Len(t, p.work, 2)
+	hash := crypto.Keccak256Hash(addr[:])
+	require.Equal(t, prefetchItem{account: hash}, <-p.work)
+	require.Equal(t, prefetchItem{account: hash, slot: crypto.Keccak256Hash(slot[:]), storage: true}, <-p.work)
+}

@@ -49,10 +49,9 @@ func (cc *commitmentCalculator) prefetchWrites(writes state.WriteSetView) {
 	}
 	for a, slots := range writes.StorageChanges() {
 		hash := account(a)
-		address := a.Value()
 		for k := range slots {
 			slot := k.Value()
-			cc.queueBranch(hash, cc.touchHash(slices.Concat(address[:], slot[:])))
+			cc.queueBranch(hash, cc.touchHash(slot[:]))
 		}
 	}
 }

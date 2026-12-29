@@ -457,6 +457,7 @@ func TestEmitTouched_UnionOrder(t *testing.T) {
 	reset := newWS().createContract(a, v2, true).stor(a, k, v2, uint256.Int{11}).build()
 	vm.FlushWrites(reset, true)
 	third := state.NewVersionMapWriteView(reset, vm, 2)
+	require.True(t, emitTouchedUpdates(t, vm, 3, nil, third)[acctPlainKey(a)].DeleteStorageSubtree)
 	wiped := emitTouchedUpdates(t, vm, 3, nil, first, second, third)
 	require.True(t, wiped[acctPlainKey(a)].DeleteStorageSubtree)
 	require.Equal(t, storVal(11), wiped[storPlainKey(a, k)])
