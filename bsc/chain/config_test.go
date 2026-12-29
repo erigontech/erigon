@@ -38,20 +38,14 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-// TestChapelForkPrecompiles pins that Chapel's fork schedule actually reaches the
-// EVM. A fork block parsed into the config but never gated resolves to the previous
-// fork's precompile set, which under-charges gas and diverges the state root.
-func TestChapelForkPrecompiles(t *testing.T) {
+func TestParliaForkPrecompiles(t *testing.T) {
 	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
-	require.NoError(t, err)
 
 	addr := func(b ...byte) accounts.Address { return accounts.InternAddress(common.BytesToAddress(b)) }
 	blsVerify, cometBFT, doubleSign, secp256k1Recover := addr(102), addr(103), addr(104), addr(105)
 	pointEvaluation, p256Verify, blsG1Add := addr(0x0a), addr(0x01, 0x00), addr(0x0b)
 
-	for _, tc := range []struct {
+	type row struct {
 		name       string
 		block      uint64
 		time       uint64
@@ -61,56 +55,81 @@ func TestChapelForkPrecompiles(t *testing.T) {
 		cancun     bool
 		haber      bool
 		prague     bool
-	}{
-		{"planck", 28196022, 1679276104, false, "", false, false, false, false},
-		{"luban", 29613785, 1683534184, true, "CometBFTLightBlockValidate", false, false, false, false},
-		{"plato", 29861024, 1684276126, true, "CometBFTLightBlockValidate", false, false, false, false},
-		{"hertz", 31103030, 1688004519, true, "CometBFTLightBlockValidateHertz", false, false, false, false},
-		{"feynman", 39000000, 1711712272, true, "CometBFTLightBlockValidateHertz", true, false, false, false},
-		{"cancun", 40000000, 1714713485, true, "CometBFTLightBlockValidateHertz", true, true, false, false},
-		{"haber", 42000000, 1720719209, true, "CometBFTLightBlockValidateHertz", true, true, true, false},
-		{"prague", 49000000, 1741722894, true, "CometBFTLightBlockValidateHertz", true, true, true, true},
+	}
+	for network, rows := range map[string][]row{
+		networkname.Chapel: {
+			{"planck", 28196022, 1679276104, false, "", false, false, false, false},
+			{"luban", 29613785, 1683534184, true, "CometBFTLightBlockValidate", false, false, false, false},
+			{"plato", 29861024, 1684276126, true, "CometBFTLightBlockValidate", false, false, false, false},
+			{"hertz", 31103030, 1688004519, true, "CometBFTLightBlockValidateHertz", false, false, false, false},
+			{"feynman", 39000000, 1711712272, true, "CometBFTLightBlockValidateHertz", true, false, false, false},
+			{"cancun", 40000000, 1714713485, true, "CometBFTLightBlockValidateHertz", true, true, false, false},
+			{"haber", 42000000, 1720719209, true, "CometBFTLightBlockValidateHertz", true, true, true, false},
+			{"prague", 49000000, 1741722894, true, "CometBFTLightBlockValidateHertz", true, true, true, true},
+		},
+		networkname.BSC: {
+			{"planck", 27281024, 1681259000, false, "", false, false, false, false},
+			{"luban", 29020050, 1686460000, true, "CometBFTLightBlockValidate", false, false, false, false},
+			{"plato", 30720096, 1691600000, true, "CometBFTLightBlockValidate", false, false, false, false},
+			{"hertz", 31302048, 1693350000, true, "CometBFTLightBlockValidateHertz", false, false, false, false},
+			{"feynman", 37500000, 1713419340, true, "CometBFTLightBlockValidateHertz", true, false, false, false},
+			{"cancun", 39500000, 1718863500, true, "CometBFTLightBlockValidateHertz", true, true, true, false},
+			{"prague", 47500000, 1742436600, true, "CometBFTLightBlockValidateHertz", true, true, true, true},
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
-			set := vm.Precompiles(blockContext.Rules(spec.Config))
-			assert.Equal(t, tc.doubleSign, set[doubleSign] != nil)
-			assert.Equal(t, tc.doubleSign, set[secp256k1Recover] != nil)
-			assert.Equal(t, tc.cancun, set[pointEvaluation] != nil)
-			assert.Equal(t, tc.prague, set[blsG1Add] != nil)
-			if tc.haber {
-				require.Contains(t, set, p256Verify)
-				assert.Equal(t, params.P256VerifyGas, set[p256Verify].RequiredGas(nil))
-			} else {
-				assert.NotContains(t, set, p256Verify)
+		t.Run(network, func(t *testing.T) {
+			spec, err := chainspec.ChainSpecByName(network)
+			require.NoError(t, err)
+
+			for _, tc := range rows {
+				t.Run(tc.name, func(t *testing.T) {
+					blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
+					set := vm.Precompiles(blockContext.Rules(spec.Config))
+					assert.Equal(t, tc.doubleSign, set[doubleSign] != nil)
+					assert.Equal(t, tc.doubleSign, set[secp256k1Recover] != nil)
+					assert.Equal(t, tc.cancun, set[pointEvaluation] != nil)
+					assert.Equal(t, tc.prague, set[blsG1Add] != nil)
+					if tc.haber {
+						require.Contains(t, set, p256Verify)
+						assert.Equal(t, params.P256VerifyGas, set[p256Verify].RequiredGas(nil))
+					} else {
+						assert.NotContains(t, set, p256Verify)
+					}
+					if !tc.bls {
+						require.NotContains(t, set, blsVerify)
+						return
+					}
+					require.Contains(t, set, blsVerify)
+					require.Contains(t, set, cometBFT)
+					assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
+				})
 			}
-			if !tc.bls {
-				require.NotContains(t, set, blsVerify)
-				return
-			}
-			require.Contains(t, set, blsVerify)
-			require.Contains(t, set, cometBFT)
-			assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
 		})
 	}
 }
 
-// TestChapelMendelActivatesOsaka pins that Mendel is BSC's Osaka: without
-// osakaTime the Mendel blocks run under Prague rules.
-func TestChapelMendelActivatesOsaka(t *testing.T) {
+func TestParliaMendelActivatesOsaka(t *testing.T) {
 	t.Parallel()
 
-	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
-	require.NoError(t, err)
-	cfg := spec.Config
+	for network, mendelTime := range map[string]uint64{
+		networkname.Chapel: 1774319400,
+		networkname.BSC:    1777343400,
+	} {
+		t.Run(network, func(t *testing.T) {
+			spec, err := chainspec.ChainSpecByName(network)
+			require.NoError(t, err)
+			cfg := spec.Config
 
-	require.NotNil(t, cfg.MendelTime)
-	require.NotNil(t, cfg.OsakaTime)
-	assert.Equal(t, *cfg.MendelTime, *cfg.OsakaTime)
-	assert.False(t, cfg.IsOsaka(*cfg.MendelTime-1))
-	assert.True(t, cfg.IsOsaka(*cfg.MendelTime))
+			require.NotNil(t, cfg.MendelTime)
+			require.NotNil(t, cfg.OsakaTime)
+			assert.Equal(t, mendelTime, *cfg.MendelTime)
+			assert.Equal(t, *cfg.MendelTime, *cfg.OsakaTime)
+			assert.False(t, cfg.IsOsaka(*cfg.MendelTime-1))
+			assert.True(t, cfg.IsOsaka(*cfg.MendelTime))
 
-	assert.Equal(t, &params.BlobConfig{Target: 3, Max: 6, BaseFeeUpdateFraction: 3338477}, cfg.GetBlobConfig(*cfg.MendelTime))
+			assert.Equal(t, &params.BlobConfig{Target: 3, Max: 6, BaseFeeUpdateFraction: 3338477}, cfg.GetBlobConfig(*cfg.MendelTime))
+		})
+	}
 }
 
 // TestChapelMendelPrecompiles pins BSC's Osaka precompile set: the Prague BSC set
@@ -157,34 +176,38 @@ func TestChapelMendelPrecompiles(t *testing.T) {
 	}
 }
 
-func TestChapelIsPasteur(t *testing.T) {
+func TestParliaIsPasteur(t *testing.T) {
 	t.Parallel()
 
-	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
-	require.NoError(t, err)
-	cfg := spec.Config
+	for network, tc := range map[string]struct {
+		block uint64
+		time  uint64
+	}{
+		networkname.Chapel: {120346349, 1784601000},
+		networkname.BSC:    {66000001, 1787625000},
+	} {
+		t.Run(network, func(t *testing.T) {
+			spec, err := chainspec.ChainSpecByName(network)
+			require.NoError(t, err)
+			cfg := spec.Config
 
-	require.NotNil(t, cfg.PasteurTime)
-	assert.Equal(t, uint64(1784601000), *cfg.PasteurTime)
-	assert.False(t, cfg.IsPasteur(120346348, 1784600999))
-	assert.True(t, cfg.IsPasteur(120346349, 1784601000))
-	assert.False(t, cfg.IsPasteur(*cfg.LondonBlock-1, *cfg.PasteurTime))
+			require.NotNil(t, cfg.PasteurTime)
+			assert.Equal(t, tc.time, *cfg.PasteurTime)
+			assert.False(t, cfg.IsPasteur(tc.block-1, tc.time-1))
+			assert.True(t, cfg.IsPasteur(tc.block, tc.time))
+			assert.False(t, cfg.IsPasteur(*cfg.LondonBlock-1, *cfg.PasteurTime))
+		})
+	}
 }
 
-// TestChapelPasteurPrecompiles pins the Pasteur precompile set on the first Pasteur
-// block: the legacy Tendermint precompiles are deprecated and the CometBFT light-block
-// precompile is priced per input byte.
-func TestChapelPasteurPrecompiles(t *testing.T) {
+func TestParliaPasteurPrecompiles(t *testing.T) {
 	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
-	require.NoError(t, err)
 
 	addr := func(b ...byte) accounts.Address { return accounts.InternAddress(common.BytesToAddress(b)) }
 	tmHeader, iavlProof, cometBFT := addr(0x64), addr(0x65), addr(0x67)
 	input := make([]byte, 1000)
 
-	for _, tc := range []struct {
+	type row struct {
 		name        string
 		block       uint64
 		time        uint64
@@ -192,23 +215,37 @@ func TestChapelPasteurPrecompiles(t *testing.T) {
 		iavlProof   string
 		cometBFT    string
 		cometBFTGas uint64
-	}{
-		{"mendel", 120346348, 1784600999, "TMHeaderValidate", "IAVLMerkleProofValidatePlato", "CometBFTLightBlockValidateHertz", 3000},
-		{"pasteur", 120346349, 1784601000, "TMHeaderValidateDeprecated", "IAVLMerkleProofValidateDeprecated", "CometBFTLightBlockValidatePasteur", 3000 + 16*1000},
+	}
+	for network, rows := range map[string][]row{
+		networkname.Chapel: {
+			{"mendel", 120346348, 1784600999, "TMHeaderValidate", "IAVLMerkleProofValidatePlato", "CometBFTLightBlockValidateHertz", 3000},
+			{"pasteur", 120346349, 1784601000, "TMHeaderValidateDeprecated", "IAVLMerkleProofValidateDeprecated", "CometBFTLightBlockValidatePasteur", 3000 + 16*1000},
+		},
+		networkname.BSC: {
+			{"mendel", 66000000, 1787624999, "TMHeaderValidate", "IAVLMerkleProofValidatePlato", "CometBFTLightBlockValidateHertz", 3000},
+			{"pasteur", 66000001, 1787625000, "TMHeaderValidateDeprecated", "IAVLMerkleProofValidateDeprecated", "CometBFTLightBlockValidatePasteur", 3000 + 16*1000},
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
-			rules := blockContext.Rules(spec.Config)
-			set := vm.Precompiles(rules)
-			assert.ElementsMatch(t, slices.Collect(maps.Keys(set)), vm.ActivePrecompiles(rules))
-			assert.ElementsMatch(t, slices.Collect(maps.Keys(vm.PrecompiledContractsOsakaForBSC)), vm.ActivePrecompiles(rules))
+		t.Run(network, func(t *testing.T) {
+			spec, err := chainspec.ChainSpecByName(network)
+			require.NoError(t, err)
 
-			assert.Equal(t, tc.tmHeader, set[tmHeader].Name())
-			assert.Equal(t, tc.iavlProof, set[iavlProof].Name())
-			assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
-			assert.Equal(t, params.TendermintHeaderValidateGas, set[tmHeader].RequiredGas(input))
-			assert.Equal(t, params.IAVLMerkleProofValidateGas, set[iavlProof].RequiredGas(input))
-			assert.Equal(t, tc.cometBFTGas, set[cometBFT].RequiredGas(input))
+			for _, tc := range rows {
+				t.Run(tc.name, func(t *testing.T) {
+					blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
+					rules := blockContext.Rules(spec.Config)
+					set := vm.Precompiles(rules)
+					assert.ElementsMatch(t, slices.Collect(maps.Keys(set)), vm.ActivePrecompiles(rules))
+					assert.ElementsMatch(t, slices.Collect(maps.Keys(vm.PrecompiledContractsOsakaForBSC)), vm.ActivePrecompiles(rules))
+
+					assert.Equal(t, tc.tmHeader, set[tmHeader].Name())
+					assert.Equal(t, tc.iavlProof, set[iavlProof].Name())
+					assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
+					assert.Equal(t, params.TendermintHeaderValidateGas, set[tmHeader].RequiredGas(input))
+					assert.Equal(t, params.IAVLMerkleProofValidateGas, set[iavlProof].RequiredGas(input))
+					assert.Equal(t, tc.cometBFTGas, set[cometBFT].RequiredGas(input))
+				})
+			}
 		})
 	}
 }
@@ -300,129 +337,6 @@ func TestBSCStaticPeers(t *testing.T) {
 	require.Len(t, nodes, 12)
 	for _, n := range nodes {
 		assert.Equal(t, 30311, n.TCP())
-	}
-}
-
-// TestBSCForkPrecompiles is the mainnet counterpart of TestChapelForkPrecompiles.
-// Haber shares Cancun's timestamp on mainnet, so P256VERIFY arrives with Cancun.
-func TestBSCForkPrecompiles(t *testing.T) {
-	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.BSC)
-	require.NoError(t, err)
-
-	addr := func(b ...byte) accounts.Address { return accounts.InternAddress(common.BytesToAddress(b)) }
-	blsVerify, cometBFT, doubleSign, secp256k1Recover := addr(102), addr(103), addr(104), addr(105)
-	pointEvaluation, p256Verify, blsG1Add := addr(0x0a), addr(0x01, 0x00), addr(0x0b)
-
-	for _, tc := range []struct {
-		name       string
-		block      uint64
-		time       uint64
-		bls        bool
-		cometBFT   string
-		doubleSign bool
-		cancun     bool
-		haber      bool
-		prague     bool
-	}{
-		{"planck", 27281024, 1681259000, false, "", false, false, false, false},
-		{"luban", 29020050, 1686460000, true, "CometBFTLightBlockValidate", false, false, false, false},
-		{"plato", 30720096, 1691600000, true, "CometBFTLightBlockValidate", false, false, false, false},
-		{"hertz", 31302048, 1693350000, true, "CometBFTLightBlockValidateHertz", false, false, false, false},
-		{"feynman", 37500000, 1713419340, true, "CometBFTLightBlockValidateHertz", true, false, false, false},
-		{"cancun", 39500000, 1718863500, true, "CometBFTLightBlockValidateHertz", true, true, true, false},
-		{"prague", 47500000, 1742436600, true, "CometBFTLightBlockValidateHertz", true, true, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
-			set := vm.Precompiles(blockContext.Rules(spec.Config))
-			assert.Equal(t, tc.doubleSign, set[doubleSign] != nil)
-			assert.Equal(t, tc.doubleSign, set[secp256k1Recover] != nil)
-			assert.Equal(t, tc.cancun, set[pointEvaluation] != nil)
-			assert.Equal(t, tc.prague, set[blsG1Add] != nil)
-			if tc.haber {
-				require.Contains(t, set, p256Verify)
-				assert.Equal(t, params.P256VerifyGas, set[p256Verify].RequiredGas(nil))
-			} else {
-				assert.NotContains(t, set, p256Verify)
-			}
-			if !tc.bls {
-				require.NotContains(t, set, blsVerify)
-				return
-			}
-			require.Contains(t, set, blsVerify)
-			require.Contains(t, set, cometBFT)
-			assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
-		})
-	}
-}
-
-func TestBSCMendelActivatesOsaka(t *testing.T) {
-	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.BSC)
-	require.NoError(t, err)
-	cfg := spec.Config
-
-	require.NotNil(t, cfg.MendelTime)
-	require.NotNil(t, cfg.OsakaTime)
-	assert.Equal(t, uint64(1777343400), *cfg.MendelTime)
-	assert.Equal(t, *cfg.MendelTime, *cfg.OsakaTime)
-	assert.False(t, cfg.IsOsaka(*cfg.MendelTime-1))
-	assert.True(t, cfg.IsOsaka(*cfg.MendelTime))
-
-	assert.Equal(t, &params.BlobConfig{Target: 3, Max: 6, BaseFeeUpdateFraction: 3338477}, cfg.GetBlobConfig(*cfg.MendelTime))
-}
-
-func TestBSCIsPasteur(t *testing.T) {
-	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.BSC)
-	require.NoError(t, err)
-	cfg := spec.Config
-
-	require.NotNil(t, cfg.PasteurTime)
-	assert.Equal(t, uint64(1787625000), *cfg.PasteurTime)
-	assert.False(t, cfg.IsPasteur(66000000, 1787624999))
-	assert.True(t, cfg.IsPasteur(66000001, 1787625000))
-	assert.False(t, cfg.IsPasteur(*cfg.LondonBlock-1, *cfg.PasteurTime))
-}
-
-func TestBSCPasteurPrecompiles(t *testing.T) {
-	t.Parallel()
-
-	spec, err := chainspec.ChainSpecByName(networkname.BSC)
-	require.NoError(t, err)
-
-	addr := func(b ...byte) accounts.Address { return accounts.InternAddress(common.BytesToAddress(b)) }
-	tmHeader, iavlProof, cometBFT := addr(0x64), addr(0x65), addr(0x67)
-	input := make([]byte, 1000)
-
-	for _, tc := range []struct {
-		name        string
-		block       uint64
-		time        uint64
-		tmHeader    string
-		iavlProof   string
-		cometBFT    string
-		cometBFTGas uint64
-	}{
-		{"mendel", 66000000, 1787624999, "TMHeaderValidate", "IAVLMerkleProofValidatePlato", "CometBFTLightBlockValidateHertz", 3000},
-		{"pasteur", 66000001, 1787625000, "TMHeaderValidateDeprecated", "IAVLMerkleProofValidateDeprecated", "CometBFTLightBlockValidatePasteur", 3000 + 16*1000},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blockContext := evmtypes.BlockContext{BlockNumber: tc.block, Time: tc.time}
-			rules := blockContext.Rules(spec.Config)
-			set := vm.Precompiles(rules)
-			assert.ElementsMatch(t, slices.Collect(maps.Keys(set)), vm.ActivePrecompiles(rules))
-			assert.ElementsMatch(t, slices.Collect(maps.Keys(vm.PrecompiledContractsOsakaForBSC)), vm.ActivePrecompiles(rules))
-
-			assert.Equal(t, tc.tmHeader, set[tmHeader].Name())
-			assert.Equal(t, tc.iavlProof, set[iavlProof].Name())
-			assert.Equal(t, tc.cometBFT, set[cometBFT].Name())
-			assert.Equal(t, tc.cometBFTGas, set[cometBFT].RequiredGas(input))
-		})
 	}
 }
 
