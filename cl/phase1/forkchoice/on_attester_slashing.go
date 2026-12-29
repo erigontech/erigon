@@ -55,11 +55,7 @@ func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
-	err := f.onAttesterSlashing(attesterSlashing, test, false)
-	if errors.Is(err, ErrIgnore) && f.RejectsAttesterSlashings(f.Slot()) {
-		return ErrAttesterSlashingsDisabled
-	}
-	return err
+	return f.onAttesterSlashing(attesterSlashing, test, false)
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashingFromAPI(slashing *cltypes.AttesterSlashing) error {

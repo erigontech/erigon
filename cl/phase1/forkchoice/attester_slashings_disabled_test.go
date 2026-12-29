@@ -209,13 +209,13 @@ func TestAttesterSlashingWhenStoreReachesDisabledEpoch(t *testing.T) {
 	}
 }
 
-func TestKnownAttesterSlashingFromDisabledEpochIsDisabled(t *testing.T) {
+func TestKnownAttesterSlashingFromDisabledEpochIsIgnored(t *testing.T) {
 	store := newAttesterSlashingsDisabledTestStore(t, 1, 0)
 	store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
 	slashing := newTestAttesterSlashing()
 	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
 
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrAttesterSlashingsDisabled)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrIgnore)
 	store.markAttesterSlashingIndicesSeen([]uint64{1})
 	store.mu.Lock()
 	err := store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)
