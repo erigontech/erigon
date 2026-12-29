@@ -99,6 +99,13 @@ type attestationTestSuite struct {
 }
 
 func (t *attestationTestSuite) SetupTest() {
+	t.setupWithConfig(&clparams.BeaconChainConfig{
+		SlotsPerEpoch:    mockSlotsPerEpoch,
+		ElectraForkEpoch: 100000,
+	})
+}
+
+func (t *attestationTestSuite) setupWithConfig(cfg *clparams.BeaconChainConfig) {
 	saveSignatureGlobals(t.T())
 	saveCommitteeGlobals(t.T())
 	t.gomockCtrl = gomock.NewController(t.T())
@@ -111,10 +118,7 @@ func (t *attestationTestSuite) SetupTest() {
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.latestSlot = math.MaxUint64
 	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
-	t.beaconConfig = &clparams.BeaconChainConfig{
-		SlotsPerEpoch:    mockSlotsPerEpoch,
-		ElectraForkEpoch: 100000,
-	}
+	t.beaconConfig = cfg
 	netConfig := &clparams.NetworkConfig{}
 	emitters := beaconevents.NewEventEmitter()
 	t.emitters = emitters
@@ -2161,16 +2165,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 
 	for _, tt := range tests {
 		log.Printf("test case: %s", tt.name)
-		t.SetupTest()
-		t.beaconConfig = gloasConfig
-		netConfig := &clparams.NetworkConfig{}
-		emitters := beaconevents.NewEventEmitter()
-		computeSigningRoot = func(obj ssz.HashableSSZ, domain []byte) ([32]byte, error) { return [32]byte{}, nil }
-		batchSignatureVerifier := NewBatchSignatureVerifier(t.T().Context(), nil)
-		batchSignatureVerifier.Start()
-		ctx, cn := context.WithCancel(context.Background())
-		cn()
-		t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, gloasConfig, netConfig, emitters, batchSignatureVerifier, false)
+		t.setupWithConfig(gloasConfig)
 
 		tt.mock()
 		err := t.attService.ProcessMessage(tt.args.ctx, tt.args.subnet, &AttestationForGossip{
