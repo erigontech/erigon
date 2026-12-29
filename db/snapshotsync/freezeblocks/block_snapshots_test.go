@@ -73,9 +73,8 @@ func TestBlockRetireUsesRetireToBlock(t *testing.T) {
 	require.False(t, can)
 }
 
-func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
-	logger := log.New()
-	d := t.TempDir()
+func createTestSegmentsUnderALargerHeadersFile(t *testing.T, d string, logger log.Logger) {
+	t.Helper()
 	createTestSegmentFile(t, 0, 200_000, snaptype2.Enums.Headers, d, version.V1_0, logger)
 	createTestSegmentFile(t, 0, 165_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
 	createTestSegmentFile(t, 0, 100_000, snaptype2.Enums.Transactions, d, version.V1_0, logger)
@@ -88,6 +87,12 @@ func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
 		}
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+}
+
+func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentsUnderALargerHeadersFile(t, d, logger)
 	s := blocksnapshots.NewRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, logger)
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
@@ -101,6 +106,41 @@ func TestMergeIndexesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
 	defer v.Close()
 	require.Len(t, v.Txs(), 74)
 	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path)
+}
+
+func TestReindexSmallerRangesUnderALargerHeadersFile(t *testing.T) {
+	logger := log.New()
+	dirs := datadir.Dirs{Snap: t.TempDir(), Tmp: t.TempDir()}
+	createTestSegmentsUnderALargerHeadersFile(t, dirs.Snap, logger)
+	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet, ProduceE2: true}
+	s := blocksnapshots.NewRoSnapshots(cfg, dirs.Snap, logger)
+	require.NoError(t, s.OpenFolder())
+	m := snapshotsync.NewMerger(dirs.Tmp, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	err := m.Merge(t.Context(), &s.BaseRoSnapshots, s.Types(), ranges, dirs.Snap, false, nil, nil)
+	s.Close()
+	require.NoError(t, err)
+	require.FileExists(t, snaptype2.Transactions.FileInfo(dirs.Snap, 190_000, 200_000).Path)
+	for _, name := range snaptype2.Transactions.IdxFileNames(190_000, 200_000) {
+		require.NoFileExists(t, filepath.Join(dirs.Snap, name))
+	}
+
+	s = blocksnapshots.NewRoSnapshots(cfg, dirs.Snap, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.BuildMissedIndices(t.Context(), "reindex", nil, dirs, chainspec.Mainnet.Config, logger))
+	require.NoError(t, s.OpenFolder())
+	v := s.View()
+	defer v.Close()
+	for _, typ := range s.Types() {
+		var end uint64
+		for _, sn := range v.Segments(typ) {
+			require.Equal(t, end, sn.From(), typ.Name())
+			end = sn.To()
+		}
+		require.Equal(t, uint64(200_000), end, typ.Name())
+	}
 }
 
 func createTestBodiesAndTransactions(t *testing.T, d string, start, end uint64, logger log.Logger) {

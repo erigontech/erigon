@@ -2969,12 +2969,14 @@ func TestMergeSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 		bodies       []uint64
 		transactions []uint64
 		doIndex      bool
-		wantMerge    bool
+		exactBodies  bool
 	}{
 		{"no base file without indexing", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}, false, false},
 		{"no base file with indexing", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}, true, false},
-		{"larger bodies file without indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, false, true},
+		{"larger bodies file without indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, false, false},
 		{"larger bodies file with indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, true, false},
+		{"covered matching bodies file without indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, false, true},
+		{"covered matching bodies file with indexing", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := log.New()
@@ -2982,9 +2984,16 @@ func TestMergeSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 180_000}, logger)
 			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, tc.bodies, logger)
 			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, tc.transactions, logger)
+			if tc.exactBodies {
+				createTestSegmentFile(t, 180_000, 190_000, snaptype2.Enums.Bodies, d, version.V1_0, logger)
+			}
 			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
 			defer s.Close()
 			require.NoError(t, s.OpenFolder())
+			if tc.exactBodies && tc.doIndex {
+				require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+				setOneKeyIndexBuilders(s)
+			}
 			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 			m.DisableFsync()
 			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
@@ -2992,15 +3001,21 @@ func TestMergeSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 
 			before := fileNames(t, d)
 			require.NoError(t, m.Merge(t.Context(), s, s.Types(), ranges, d, tc.doIndex, nil, nil))
-			if tc.wantMerge {
+			after := fileNames(t, d)
+			if tc.exactBodies {
 				require.FileExists(t, snaptype2.Transactions.FileInfo(d, 180_000, 190_000).Path)
 				require.FileExists(t, snaptype2.Headers.FileInfo(d, 180_000, 190_000).Path)
 				require.FileExists(t, filepath.Join(d, snaptype2.Bodies.FileName(version.V1_0, 0, 195_000)))
+				require.FileExists(t, filepath.Join(d, snaptype2.Bodies.FileName(version.V1_0, 180_000, 190_000)))
 				require.NoFileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path)
+				for _, name := range snaptype2.Transactions.IdxFileNames(180_000, 190_000) {
+					require.Equal(t, tc.doIndex, slices.Contains(after, name), name)
+				}
 				return
 			}
 			require.NoFileExists(t, snaptype2.Headers.FileInfo(d, 180_000, 190_000).Path)
-			require.Equal(t, before, fileNames(t, d))
+			require.NoFileExists(t, snaptype2.Transactions.FileInfo(d, 180_000, 190_000).Path)
+			require.Equal(t, before, after)
 		})
 	}
 }

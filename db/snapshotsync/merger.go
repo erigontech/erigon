@@ -138,7 +138,7 @@ func (m *Merger) smallerRanges(v *View, snapTypes []snaptype.Type, r Range) (out
 			unmerged = unmerged || len(files) > 1
 		}
 		switch {
-		case !tiled:
+		case !tiled || unmerged && v.missingBodiesForTxIndex(sub, toMerge):
 			out = append(out, m.smallerRanges(v, snapTypes, sub)...)
 		case unmerged:
 			out = append(out, sub)
