@@ -544,7 +544,7 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 }
 
 // The committees come from the state of the attested block, so neither the stall signal nor the selected head decides
-// how far a vote may be past the head state.
+// how far a vote may be past the head state. The gossip topics check both before a vote reaches the service.
 func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {

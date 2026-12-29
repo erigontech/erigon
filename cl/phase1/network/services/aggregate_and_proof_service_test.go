@@ -246,6 +246,57 @@ func TestAggregateAndProofRejectsCommitteeRangeBeforeFinalizedAncestor(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofRejectsImpossibleCommitteeIndexBeforeTargetCommittee(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.HeadLacksTargetShuffling = true
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	data.CommitteeIndex = clparams.MainnetBeaconConfig.MaxCommitteesPerSlot
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+
+	err := aggService.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorIs(t, err, errCommitteeIndexOutOfRange)
+}
+
+func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsOlder(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return true, nil })
+	for _, missingAggregator := range []bool{true, false} {
+		for _, epochDelta := range []uint64{0, 1} {
+			t.Run(fmt.Sprintf("missingAggregator=%v epochDelta=%d", missingAggregator, epochDelta), func(t *testing.T) {
+				agg, s := getAggregateAndProofAndState()
+				cfg := &clparams.MainnetBeaconConfig
+				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, cfg)
+				message := agg.SignedAggregateAndProof.Message
+				data := message.Aggregate.Data
+				data.Slot += epochDelta * cfg.SlotsPerEpoch
+				data.Target.Epoch += epochDelta
+				service.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(cfg, data.Slot, 0)
+				require.NoError(t, sd.OnHeadState(s))
+				fcu.HeadLacksTargetShuffling = true
+				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+				fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+				fcu.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+				fcu.Ancestors[data.Target.Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+				missing := uint32(s.ValidatorLength())
+				message.AggregatorIndex = 0
+				if missingAggregator {
+					message.AggregatorIndex = uint64(missing)
+				}
+				message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+				fcu.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+					return []uint32{0, missing}, 1, nil
+				}
+
+				err := service.ProcessMessage(t.Context(), nil, agg)
+				require.Error(t, err)
+				require.Equal(t, epochDelta > 0, errors.Is(err, ErrIgnore), "%v", err)
+			})
+		}
+	}
+}
+
 func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

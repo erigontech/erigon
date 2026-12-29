@@ -237,15 +237,16 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
+	targetEpoch := signedAggregate.Message.Aggregate.Data.Target.Epoch
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return err
+			return ignoreIfHeadStateIsOlder(headState, targetEpoch, err)
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
-		return err
+		return ignoreIfHeadStateIsOlder(headState, targetEpoch, err)
 	}); err != nil {
 		return err
 	}
@@ -361,6 +362,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
 	}
+	// [REJECT] The committee index is within the expected range. An index past the limit for every state needs no committee.
+	if committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
+		return errCommitteeIndexOutOfRange
+	}
 	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
 	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot
 	// This means: when same slot, index MUST be 0 (reject if not 0)
@@ -454,7 +459,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return err
+		return ignoreIfHeadStateIsOlder(headState, target.Epoch, err)
 	}); err != nil {
 		return err
 	}

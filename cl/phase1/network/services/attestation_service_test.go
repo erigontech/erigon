@@ -970,6 +970,30 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
+func (t *attestationTestSuite) TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsOlder() {
+	for _, tc := range []struct {
+		name       string
+		slotOffset uint64
+		ignored    bool
+	}{
+		{name: "head state in the target epoch"},
+		{name: "head state older than the target epoch", slotOffset: mockSlotsPerEpoch, ignored: true},
+	} {
+		t.Run(tc.name, func() {
+			headState, slot, epoch := t.setupTargetShufflingAttestationAt(clparams.ElectraVersion, tc.slotOffset)
+			t.latestSlot = slot
+			data := t.targetShufflingAttestationData(slot, epoch)
+			t.addTargetShufflingAncestors(data)
+
+			err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+				SingleAttestation: &solid.SingleAttestation{AttesterIndex: uint64(headState.ValidatorLength()), Data: data},
+			})
+			t.Require().ErrorContains(err, "unable to get public key")
+			t.Require().Equal(tc.ignored, errors.Is(err, ErrIgnore))
+		})
+	}
+}
+
 func (t *attestationTestSuite) TestAttestationRejectsWrongTargetEpochBeforeFinalizedAncestor() {
 	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
