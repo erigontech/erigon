@@ -2785,16 +2785,17 @@ func (q *deferredColumnSyncs) canPublish(root common.Hash, sidecar *cltypes.Data
 	return sidecar.Version() >= clparams.GloasVersion || sidecar.SignedBlockHeader.Signature == e.block.BlockSignature()
 }
 
-// A live request may join a backfill after the round fails. Check the
-// policy and remove the entry under the same lock.
-func (q *deferredColumnSyncs) forgetBackfillAtCap(root common.Hash, block cltypes.ColumnSyncableSignedBlock) bool {
+// failed already released this round. A newer download may own the root
+// by the time the canonical check finishes, even for the same snapshot.
+func (q *deferredColumnSyncs) forgetAtCap(root common.Hash, block cltypes.ColumnSyncableSignedBlock, nonCanonical bool) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if e := q.entries[root]; e != nil && e.block == block && e.backfillOnly && e.atMaxBackoff {
-		delete(q.entries, root)
-		return true
+	e := q.entries[root]
+	if e == nil || e.inFlight || e.block != block || !e.atMaxBackoff || (!e.backfillOnly && !nonCanonical) {
+		return false
 	}
-	return false
+	delete(q.entries, root)
+	return true
 }
 
 func (q *deferredColumnSyncs) forgetIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) bool {
@@ -2885,9 +2886,9 @@ func (d *peerdas) columnSyncRoundFailed(ctx context.Context, root common.Hash, b
 	}
 	slot := block.GetSlot()
 	switch {
-	case d.blocksToCheckSync.forgetBackfillAtCap(root, block):
+	case d.blocksToCheckSync.forgetAtCap(root, block, false):
 		log.Warn("[custodyBackfill] peers did not serve the custody columns, giving up the block", "slot", slot, "blockRoot", root)
-	case !d.stillCanonical(ctx, slot, root) && d.blocksToCheckSync.forgetIfCurrent(root, block):
+	case !d.stillCanonical(ctx, slot, root) && d.blocksToCheckSync.forgetAtCap(root, block, true):
 		log.Debug("[syncColumnDataWorker] column data still missing for a non-canonical block, removing from sync queue", "slot", slot, "blockRoot", root)
 	}
 }

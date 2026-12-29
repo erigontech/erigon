@@ -1054,6 +1054,30 @@ func TestFinalizedEmptySnapshotKeepsBackfill(t *testing.T) {
 	}
 }
 
+func TestStaleCanonicalCheckKeepsNextDownload(t *testing.T) {
+	for _, replace := range []bool{true, false} {
+		d, root := unservedRootWorker(t, func(common.Hash) common.Hash { return common.Hash{0xaa} })
+		q := &d.blocksToCheckSync
+		old := q.entries[root].block.(*columnSyncBlock)
+		now := time.Now()
+		next := now.Add(d.slotDuration())
+		q.start([]common.Hash{root})
+		d.indiciesDB = &countingDB{RwDB: d.indiciesDB, onView: func() {
+			// The failed round released the root before reading the canonical chain.
+			if replace {
+				live := *old
+				q.add(root, &live, now)
+			}
+			roots, _ := q.due(next, 0)
+			require.Equal(t, []common.Hash{root}, roots)
+			q.start(roots)
+		}}
+		d.columnSyncRoundFailed(t.Context(), root, old, now)
+		require.True(t, queued(q, root))
+		require.False(t, isDue(q, root, next), "the new round still owns the download")
+	}
+}
+
 func TestBackfillKeepsLiveRound(t *testing.T) {
 	d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
 	q := &d.blocksToCheckSync
@@ -1068,7 +1092,7 @@ func TestBackfillKeepsLiveRound(t *testing.T) {
 	require.Equal(t, now.Add(time.Second), entry.nextAttempt)
 	require.True(t, entry.atMaxBackoff)
 	require.False(t, q.isBackfill(root))
-	require.False(t, q.forgetBackfillAtCap(root, entry.block))
+	require.False(t, q.forgetAtCap(root, entry.block, false))
 	d.columnSyncRoundFailed(t.Context(), root, entry.block, now)
 	require.True(t, queued(q, root))
 }
@@ -1127,7 +1151,7 @@ func TestMixedColumnSyncHoldsBeforeFirstAttempt(t *testing.T) {
 			q.add(root, &live, time.Time{})
 		}
 		q.add(root, backfill, time.Time{})
-		require.False(t, q.forgetBackfillAtCap(root, q.entries[root].block))
+		require.False(t, q.forgetAtCap(root, q.entries[root].block, false))
 		if !liveFirst {
 			require.False(t, q.holdable(root))
 			q.add(root, &live, time.Time{})
