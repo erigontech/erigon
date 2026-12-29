@@ -1163,13 +1163,21 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					if wall > 0 && pe.workerCount > 0 {
 						occ = float64(busy) / (float64(pe.workerCount) * float64(wall))
 					}
+					cnp := blockExecutor.coord
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
 						"wait", npWait, "process", npProc,
+						"record", cnp.record, "validate", cnp.validate, "finalize", cnp.finalize, "publish", cnp.publish,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec.Load(),
+						"kept", blockExecutor.cntKept.Load(),
+						"reruns", blockExecutor.cntExec.Load()-blockExecutor.cntKept.Load(),
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
 						"finReval", blockExecutor.cntFinalizeReval,
+						"shClean", blockExecutor.shadowClean,
+						"shValUnch", blockExecutor.shadowValUnchanged,
+						"shValChg", blockExecutor.shadowValChanged,
+						"shMissed", blockExecutor.shadowMissed,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec.Load()))/1e3))
 					npWait, npProc = 0, 0
 				}
@@ -2366,6 +2374,29 @@ func (be *blockExecutor) ioCounts() (reads, writes int64) {
 	return
 }
 
+// coordTiming splits the exec-loop serial spine (npProc) by sub-phase.
+type coordTiming struct {
+	record   time.Duration // record reads/writes into the versionMap
+	validate time.Duration // OCC conflict detection (validateNow sweep)
+	finalize time.Duration // in-order tail: charge-sender, resolve, seal, receipts/fees
+	publish  time.Duration // build applyResult + send to consumers (apply backpressure)
+}
+
+// coordNow returns a start timestamp only while np-phase logging is on, so the
+// serial spine pays nothing when uninstrumented.
+func coordNow() time.Time {
+	if logNpPhases {
+		return time.Now()
+	}
+	return time.Time{}
+}
+
+func coordAdd(dst *time.Duration, start time.Time) {
+	if logNpPhases {
+		*dst += time.Since(start)
+	}
+}
+
 type blockExecutor struct {
 	sync.Mutex
 	blockNum   uint64
@@ -2434,6 +2465,19 @@ type blockExecutor struct {
 	// execCpuNanos sums exec CPU across ALL incarnations (NEWPAYLOAD_PHASES only)
 	// for worker-occupancy attribution vs the npWait/npProc wall.
 	execCpuNanos atomic.Int64
+
+	// coord splits the exec-loop serial spine (npProc) into its sub-phases for this
+	// block (NEWPAYLOAD_PHASES only); accumulated exec-loop-single-threaded, logged
+	// at block end. publish doubles as the apply-backpressure signal: a blocking
+	// send to applyResults is charged here.
+	coord coordTiming
+
+	// shadow* classify every floor-walk validateNow against a version-only dependency
+	// check (NEWPAYLOAD_PHASES only, non-authoritative): clean = no lower write touched
+	// the tx's reads (floor walk avoidable); valUnchanged/valChanged = of touched txs,
+	// how many the floor walk still passed (value-check payoff) vs genuinely re-exec;
+	// missed = dep-check said clean but the floor walk rejected (the tx-level residue).
+	shadowClean, shadowMissed, shadowValUnchanged, shadowValChanged int
 
 	// coinbase is the block's fee recipient, cached from the first tx result so
 	// dependency-ordered validation can gate coinbase readers.
@@ -3007,10 +3051,68 @@ func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
 	if !scanned || blocker < 0 {
 		blocker = be.taskIndexOf(txIdx) - 1
 	}
+	if logNpPhases {
+		be.classifyShadow(txIdx, !stale)
+	}
 	return !stale, blocker
 }
 
+// shadowDepTouched reports whether any read of txIdx now resolves to a different
+// writer than it recorded — the version-only dependency signal (LatestTxIndex, no
+// floor walk). Measurement-only: tx-index granularity, so a same-tx reincarnation
+// reads as untouched and surfaces as a shadowMissed when the floor walk disagrees.
+func (be *blockExecutor) shadowDepTouched(txIdx int) bool {
+	rs := be.slotReads(txIdx)
+	if rs == nil {
+		return false
+	}
+	vm := be.blockState.VersionMap
+	touched := false
+	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, k accounts.StorageKey, hdr state.ReadHeader) bool {
+		rec := hdr.Version.TxIndex
+		if rec == txIdx {
+			return true // self-read: not a dependency
+		}
+		if hi, ok := vm.LatestTxIndex(a, p, k, txIdx-1); ok {
+			if hi != rec {
+				touched = true
+				return false
+			}
+		} else if rec >= 0 {
+			touched = true
+			return false
+		}
+		return true
+	})
+	return touched
+}
+
+// classifyShadow buckets one floor-walk validateNow against the version-only
+// dependency verdict, for the Step-0 shadow measurement.
+func (be *blockExecutor) classifyShadow(txIdx int, floorValid bool) {
+	touched := be.shadowDepTouched(txIdx)
+	switch {
+	case !touched && floorValid:
+		be.shadowClean++
+	case !touched && !floorValid:
+		be.shadowMissed++
+	case touched && floorValid:
+		be.shadowValUnchanged++
+	default:
+		be.shadowValChanged++
+	}
+}
+
 func (be *blockExecutor) validateNow(txIdx int) bool {
+	if logNpPhases {
+		valid := be.validateNowFloor(txIdx)
+		be.classifyShadow(txIdx, valid)
+		return valid
+	}
+	return be.validateNowFloor(txIdx)
+}
+
+func (be *blockExecutor) validateNowFloor(txIdx int) bool {
 	rs := be.slotReads(txIdx)
 	if rs == nil {
 		return true
@@ -3037,10 +3139,13 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 	// and the frontier is stable.
 	for {
 		beforeCb := be.coinbaseFlushedUpTo
+		finStart := coordNow()
 		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
+		coordAdd(&be.coord.finalize, finStart)
 
+		valStart := coordNow()
 		toValidate := be.validateTasks.takePendingWhere(func(t int) bool {
 			return be.readyForDepOrderValidation(t)
 		})
@@ -3087,10 +3192,13 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			// without going through the dispatch path.
 			be.signalSelfLoopReexec(tx, blocker)
 		}
+		coordAdd(&be.coord.validate, valStart)
 
+		finStart2 := coordNow()
 		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
+		coordAdd(&be.coord.finalize, finStart2)
 		// Fixpoint reached: this pass validated nothing and the frontier did not
 		// advance, so no further validation can proceed without a fresh worker result.
 		if len(toValidate) == 0 && be.coinbaseFlushedUpTo == beforeCb {
@@ -3127,6 +3235,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	txVersion := res.Version()
 
+	recStart := coordNow()
 	be.recordReads(txVersion, res.TxIn)
 	be.indexReads(tx, *res.TxIn)
 
@@ -3148,6 +3257,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 		}
 	}
+	coordAdd(&be.coord.record, recStart)
 
 	if dbg.TraceTransactionIO && dbg.TraceTx(be.blockNum, txVersion.TxIndex) {
 		tracePrefix := fmt.Sprintf("%d (%d.%d)", be.blockNum, txVersion.TxIndex, txVersion.Incarnation)
@@ -3177,6 +3287,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	maxValidated := be.validateTasks.maxComplete()
 	be.scheduleExecution(pe)
 
+	pubStart := coordNow()
 	if be.publishTasks.minPending() != -1 {
 		toPublish := make(sort.IntSlice, 0, 2)
 
@@ -3244,6 +3355,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 		}
 	}
+	coordAdd(&be.coord.publish, pubStart)
 
 	if be.publishTasks.countComplete() == len(be.tasks) && be.execTasks.countComplete() == len(be.tasks) {
 		var allDeps map[int]map[int]bool
