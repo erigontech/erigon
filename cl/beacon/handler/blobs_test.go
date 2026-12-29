@@ -19,6 +19,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -29,9 +30,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
+	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -48,7 +52,9 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/p2p/enode"
 )
 
 type frozenBlobSnapshotReader struct {
@@ -580,6 +586,24 @@ func setupBlobsTestOfVersion(t *testing.T, version clparams.StateVersion, commit
 		header:          block.SignedBeaconBlockHeader(),
 		versionedHashes: versionedHashes,
 	}
+}
+
+func TestBlobsOfAFuluBlockAreNotRefusedUnderAnExplicitSidecarRetention(t *testing.T) {
+	f := setupBlobsTestOfVersion(t, clparams.FuluVersion, []cltypes.KZGCommitment{{69}, {1}, {2}})
+	cfg := f.handler.beaconChainCfg
+	cfg.FuluForkEpoch = 1
+	require.GreaterOrEqual(t, f.slot/cfg.SlotsPerEpoch, uint64(1))
+
+	caplinConfig := &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: cfg.MinSlotsForBlobsSidecarsRequest()}}}
+	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, beaconevents.NewEventEmitter())
+	f.handler.peerDas = das.NewPeerDas(nil, cfg, caplinConfig, columns, nil, nil, enode.ID{}, f.handler.ethClock, peerdasstate.NewPeerDasState(cfg, &networkConfig), nil, nil, f.handler.indiciesDB)
+
+	resp := requestBlobEndpoint(t, f, "blobs", "")
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
 }
 
 // blobSidecarsEnvelope captures the full response shape for blob_sidecars.
