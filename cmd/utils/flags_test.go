@@ -26,12 +26,15 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 )
 
@@ -134,6 +137,43 @@ func TestResolveChainName(t *testing.T) {
 			app.Flags = []cli.Flag{&chainFlag, &networkIdFlag}
 			app.Action = func(_ context.Context, ctx *cli.Command) error {
 				require.Equal(t, tt.want, resolveChainName(ctx))
+				return nil
+			}
+			require.NoError(t, app.Run(context.Background(), append([]string{"test"}, tt.args...)))
+		})
+	}
+}
+
+func TestSetP2PConfig_ChainFromNetworkID(t *testing.T) {
+	bsc := []uint{direct.ETH70, direct.ETH68}
+	other := nodecfg.DefaultConfig.P2P.ProtocolVersion
+	tests := []struct {
+		name     string
+		args     []string
+		protocol []uint
+		v4, v5   bool
+	}{
+		{"--chain=bsc", []string{"--chain=bsc"}, bsc, true, false},
+		{"--networkid=56", []string{"--networkid=56"}, bsc, true, false},
+		{"--networkid=97", []string{"--networkid=97"}, bsc, true, false},
+		{"--networkid=56 with explicit overrides", []string{"--networkid=56", "--p2p.protocol=69", "--discovery.v4=false", "--discovery.v5=true"}, []uint{direct.ETH69}, false, true},
+		{"--networkid=56 --chain=mainnet", []string{"--networkid=56", "--chain=mainnet"}, other, nodecfg.DefaultConfig.P2P.DiscoveryV4, nodecfg.DefaultConfig.P2P.DiscoveryV5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chainFlag := ChainFlag
+			networkIdFlag := NetworkIdFlag
+			protocolFlag := P2pProtocolVersionFlag
+			v4Flag := DiscoveryV4Flag
+			v5Flag := DiscoveryV5Flag
+			app := &cli.Command{Flags: []cli.Flag{&chainFlag, &networkIdFlag, &protocolFlag, &v4Flag, &v5Flag}}
+			app.Action = func(_ context.Context, ctx *cli.Command) error {
+				cfg := nodecfg.DefaultConfig.P2P
+				dir := t.TempDir()
+				SetP2PConfig(ctx, &cfg, "test", dir, log.New())
+				assert.Equal(t, tt.protocol, cfg.ProtocolVersion)
+				assert.Equal(t, tt.v4, cfg.DiscoveryV4)
+				assert.Equal(t, tt.v5, cfg.DiscoveryV5)
 				return nil
 			}
 			require.NoError(t, app.Run(context.Background(), append([]string{"test"}, tt.args...)))
