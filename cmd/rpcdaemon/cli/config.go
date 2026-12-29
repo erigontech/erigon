@@ -480,6 +480,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			if err := temporalDB.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
 				temporalDB.Close()
 				allSnapshots.Close()
+				_ = conn.Close()
 				return nil, nil, nil, nil, nil, nil, nil, nil, err
 			}
 

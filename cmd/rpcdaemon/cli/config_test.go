@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -48,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -57,6 +59,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/privateapi"
@@ -112,6 +115,44 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 			require.Equal(t, tc.v3, statecfg.ExperimentalCommitmentV3)
 		})
 	}
+}
+
+func TestRemoteServicesRefusesUnsupportedCommitmentFile(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
+	}
+	const name = "v4.0-commitment.0-1.kv"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	require.NoError(t, checkDatadirCompatibility(dirs))
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := stages.SaveStageProgress(tx, stages.Snapshots, 1); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, common.Hash{}, &chain.Config{ChainName: "test"})
+	}))
+	db.Close()
+	cfg := &httpcfg.HttpCfg{WithDatadir: true, Dirs: dirs, DBReadConcurrency: 2, PrivateApiAddr: "127.0.0.1:0"}
+	_, _, _, _, _, _, _, _, err := RemoteServices(t.Context(), cfg, log.New(), func() {})
+	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+	require.ErrorContains(t, err, name)
+}
+
+func TestReopenSnapshotsKeepsRunningOnReadError(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
+	t.Cleanup(blocks.Close)
+	var opened, stopped, logged bool
+	reopenSnapshots(t.Context(), dirs, blocks, func(context.Context) error {
+		opened = true
+		return os.ErrPermission
+	}, func() { logged = true }, log.New(), func() { stopped = true })
+	require.True(t, opened)
+	require.False(t, stopped)
+	require.False(t, logged)
 }
 
 func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
