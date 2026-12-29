@@ -253,10 +253,12 @@ func BenchmarkHistoryDump(b *testing.B) {
 	defer ht.Close()
 	requirePagedHistoryFiles(b, ht)
 	key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
+	last := []byte{1, 0, 0, 0, 0, 0, 0, 31}
+	absent := []byte{1, 0, 0, 0, 0, 0, 0, 32}
 	for _, tc := range []struct {
 		name string
 		key  *[]byte
-	}{{"all", nil}, {"key", &key}} {
+	}{{"all", nil}, {"key", &key}, {"last", &last}, {"absent", &absent}} {
 		b.Run(tc.name, func(b *testing.B) {
 			count := 0
 			visit := func([]byte, uint64, []byte) error {

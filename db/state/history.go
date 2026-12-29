@@ -1563,17 +1563,29 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 			return fmt.Errorf("HistoryDump: no .v file paired with %s", item.src.decompressor.FileName())
 		}
 
+		var offset, keyOrdinal uint64
+		indexed := keyToDump != nil && item.src.index != nil && item.src.index.Enums()
+		if indexed {
+			idx := item.src.index.Reader()
+			offset, keyOrdinal, ok = idx.TwoLayerLookupByHashWithOrdinal(idx.Sum(*keyToDump))
+			if !ok {
+				continue
+			}
+		}
 		paged := ht.h.valuesPerPage(viFile.src.decompressor) > 1
 		reader := ht.statelessGetter(viFile.i)
 		pageOffset := uint64(math.MaxUint64)
 		efGetter := ht.iit.dataReader(item.src.decompressor)
-		efGetter.Reset(0)
+		efGetter.Reset(offset)
 
-		for keyOrdinal := uint64(0); efGetter.HasNext(); keyOrdinal++ {
+		for ; efGetter.HasNext(); keyOrdinal++ {
 			key, _ := efGetter.Next(nil)
 			val, _ := efGetter.Next(nil) // encoded EF sequence
 
 			if keyToDump != nil && !bytes.Equal(key, *keyToDump) {
+				if indexed {
+					break
+				}
 				continue
 			}
 
@@ -1606,6 +1618,9 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 				if err := dumpTo(key, txNum, slices.Clip(val)); err != nil {
 					return err
 				}
+			}
+			if indexed {
+				break
 			}
 		}
 	}

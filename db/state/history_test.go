@@ -403,11 +403,13 @@ func TestHistoryDump(t *testing.T) {
 			}
 			require.Equal(t, uint64(pageSize), largest)
 			key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
-			for _, filter := range []*[]byte{nil, &key} {
+			last := []byte{1, 0, 0, 0, 0, 0, 0, 31}
+			absent := []byte{1, 0, 0, 0, 0, 0, 0, 32}
+			for _, filter := range []*[]byte{nil, &key, &last, &absent} {
 				var seen [32]uint64
 				err := ht.HistoryDump(-1, -1, filter, func(k []byte, txNum uint64, v []byte) error {
 					if filter != nil {
-						require.Equal(t, key, k)
+						require.Equal(t, *filter, k)
 					}
 					n := binary.BigEndian.Uint64(k) & 0xff
 					require.Equal(t, (seen[n]+1)*n, txNum)
@@ -424,8 +426,10 @@ func TestHistoryDump(t *testing.T) {
 				})
 				require.NoError(t, err)
 				for n := uint64(1); n <= 31; n++ {
-					if filter == nil || n == 1 {
+					if filter == nil || n == uint64((*filter)[7]) {
 						require.Equal(t, (ht.files.EndTxNum()-1)/n, seen[n])
+					} else {
+						require.Zero(t, seen[n])
 					}
 				}
 			}
