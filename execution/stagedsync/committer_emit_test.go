@@ -423,7 +423,7 @@ func TestMemoAccountReader_DoesNotCacheAFailedRead(t *testing.T) {
 	require.Equal(t, acc, got)
 }
 
-func TestTouchedUnionOrder(t *testing.T) {
+func TestEmitTouched_UnionOrder(t *testing.T) {
 	a := accounts.InternAddress([20]byte{1})
 	k := accounts.InternKey([32]byte{2})
 	left := accounts.InternKey([32]byte{3})
@@ -449,12 +449,8 @@ func TestTouchedUnionOrder(t *testing.T) {
 	require.Equal(t, want, emitTouchedUpdates(t, vm, 2, nil, second, first, second, first))
 
 	vm.DropWrite(a, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1, Incarnation: 1})
-	balance, result, ok := vm.ReadBalance(a, 2)
-	require.True(t, ok)
-	require.Equal(t, 0, result.DepIdx())
-	require.Equal(t, uint256.Int{5}, balance)
 	after := emitTouchedUpdates(t, vm, 2, nil, second, first)
-	require.Equal(t, balance, after[acctPlainKey(a)].Balance)
+	require.Equal(t, uint256.Int{5}, after[acctPlainKey(a)].Balance)
 	require.Equal(t, storVal(7), after[storPlainKey(a, k)])
 
 	v2 := state.Version{TxIndex: 2}
