@@ -40,9 +40,11 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 		return nil
 	}
 
-	if cost := int(count) - 1; !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, waited, err := c.startDBRequest(s, int(count)-1)
+	if err != nil {
+		return err
 	}
+	start = start.Add(waited)
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
 	if err != nil {
@@ -50,9 +52,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 	}
 	defer tx.Rollback()
 
+	encoder := ssz_snappy.NewEncoder(s)
 	currentRoot := req.BeaconRoot
-	for sent := range count {
-		if c.responseBudgetSpent(start, int(sent)) {
+	for sent := range limit {
+		if c.responseBudgetSpent(start, sent) {
 			break
 		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
@@ -70,18 +73,10 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			break
 		}
 
-		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return err
-		}
-
-		if c.responseBudgetSpent(start, int(sent)) {
+		if c.responseBudgetSpent(start, sent) {
 			break
 		}
-		if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
-			return err
-		}
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
+		if err := c.writeBlockChunk(s, start, encoder, block); err != nil {
 			return err
 		}
 

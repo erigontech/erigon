@@ -2124,13 +2124,13 @@ const (
 )
 
 func wipedByDestruct(path AccountPath) bool {
-	return path == AddressPath || path == BalancePath || path == NoncePath || path == CodeSizePath || path == StoragePath
+	return path == AddressPath || path == BalancePath || path == StoragePath
 }
 
 // liveStorageValue is the validator's storage reader. Storage is the one path that needs a
 // dedicated live reader: a slot's wipe after a destruct or a creation is a lifecycle verdict
 // ReadStorage alone does not carry. wipe reports whether a destruct or a creation below the
-// read replaced the slot's value. Every other path validates on the plain ReadStatus result.
+// read replaced the slot's value.
 func liveStorageValue(vm *VersionMap, a accounts.Address, k accounts.StorageKey, tx int) (val uint256.Int, res ReadResult, ok bool, wipe slotWipe) {
 	val, res, ok, life := vm.ReadStorageLife(a, k, tx)
 	// Wipe-aware: a slot of a destructed account reads zero unless a post-destruct write
@@ -2185,16 +2185,6 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		// stays valid while that destruct holds and no later write revives the field.
 		if destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex); ok && sdRR.resolved() && destructed &&
 			version.TxIndex == sdRR.DepIdx() && version.Incarnation == sdRR.Incarnation() {
-			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
-				return VersionInvalid
-			}
-			return VersionValid
-		}
-	}
-	if !recursive && source == MapRead && (path == CodePath || path == CodeSizePath) {
-		// A wiped code read is recorded at an in-block destruct, which a later revival
-		// may hide from the latest SelfDestruct cell; only a code write above it ends it.
-		if sdVer, ok := vm.selfDestructInRange(addr, version.TxIndex, version.TxIndex+1, true); ok && sdVer == version {
 			if hi, ok := vm.LatestTxIndex(addr, path, key, txIndex-1); ok && hi > version.TxIndex {
 				return VersionInvalid
 			}
@@ -2438,11 +2428,25 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 		return v == VersionValid || v == VersionStale
 	}
-	// validatePath validates any non-storage path on the plain ReadStatus result:
-	// validation never compares the recorded value, so version + status is the
-	// authoritative basis for every path except storage, which needs the wipe-aware
-	// liveStorageValue reader.
+	// A cleared field depends on the original wipe even if a revival replaced the marker.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		if hdr.wiped {
+			state, _, at, inc := vm.AccountLifecycleAt(addr, txIdx)
+			if state == LifecycleLive {
+				return VersionInvalid
+			}
+			if v := checkVersion(hdr.Version, Version{TxIndex: at, Incarnation: inc}); v != VersionValid {
+				return v
+			}
+			// A balance-only revival changes the hash from nil to empty without a hash write.
+			if path == CodeHashPath && (state == LifecycleRevived) != (rs.codeHash[addr].Val == accounts.EmptyCodeHash) {
+				return VersionInvalid
+			}
+			if hi, ok := vm.LatestTxIndex(addr, path, accounts.NilKey, txIdx-1); ok && hi > at {
+				return VersionInvalid
+			}
+			return VersionValid
+		}
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCellsBelow(addr, path, txIdx) {
 			return VersionValid
 		}

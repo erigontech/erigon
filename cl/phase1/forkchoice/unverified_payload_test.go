@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -28,10 +29,17 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
 type pruneAfterVerdictGraph struct {
@@ -49,6 +57,12 @@ func (g pruneAfterVerdictGraph) PayloadAccepted(root common.Hash) (verified, ok 
 		}
 	}
 	return verified, ok
+}
+
+type failingPruneGraph struct{ *optimisticTestGraph }
+
+func (g failingPruneGraph) Prune(slot uint64) error {
+	return errors.Join(g.optimisticTestGraph.Prune(slot), errors.New("remove pruned file"))
 }
 
 func importUnverifiedBlocks(t *testing.T, store *ForkChoiceStore, blocks []*cltypes.SignedBeaconBlock) []common.Hash {
@@ -76,6 +90,27 @@ func addNotValidatedBlock(t *testing.T, store *ForkChoiceStore, graph *optimisti
 	store.MarkPayloadStatus(root, payload.BlockHash, execution_client.PayloadStatusNotValidated)
 	store.trackOptimisticPayloadLocked(root, payload, payloadInBeaconBlock)
 	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+}
+
+func writeBlockSlots(t *testing.T, store *ForkChoiceStore, slots map[common.Hash]uint64) {
+	t.Helper()
+	if store.db == nil {
+		store.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	}
+	require.NoError(t, store.db.Update(t.Context(), func(tx kv.RwTx) error {
+		for root, slot := range slots {
+			require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, root, slot))
+			require.NoError(t, beacon_indicies.WriteExecutionBlockHash(tx, root, common.Hash{0xe}))
+		}
+		return nil
+	}))
+}
+
+func writeExecutionHash(t *testing.T, store *ForkChoiceStore, root, hash common.Hash) {
+	t.Helper()
+	require.NoError(t, store.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteExecutionBlockHash(tx, root, hash)
+	}))
 }
 
 func TestBlockWithoutEngineVerdictIsOptimistic(t *testing.T) {
@@ -239,12 +274,13 @@ func TestValidHeadCoversFinalizedAndOlderBlocks(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
 	roots := importUnverifiedBlocks(t, store, blocks[:4])
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: state.Epoch(anchor), Root: roots[2]})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: state.Epoch(anchor) + 1, Root: roots[2]})
 
 	store.OnHeadPayloadValidated(roots[3], blocks[3].Block.Body.ExecutionPayload.BlockHash)
 
 	requireOptimistic(t, store, false, roots...)
 	require.Equal(t, roots[3], store.validatedHead)
+	require.Equal(t, blocks[2].Block.Slot, store.verifiedFinalizedSlot.Load())
 }
 
 func TestValidHeadKeepsExecutionHashesCached(t *testing.T) {
@@ -264,74 +300,193 @@ func TestValidHeadKeepsExecutionHashesCached(t *testing.T) {
 }
 
 func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		verdict func(*ForkChoiceStore, common.Hash, common.Hash)
-	}{
-		{"new payload", (*ForkChoiceStore).MarkPayloadVerified},
-		{"forkchoice update", (*ForkChoiceStore).OnHeadPayloadValidated},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			blocks, anchor, _ := tests.GetBellatrixRandom()
-			store := newBlockTestStore(t, anchor)
-			blocks = blocks[:40]
-			verifiedRoots := importUnverifiedBlocks(t, store, blocks[:1])
-			store.OnHeadPayloadValidated(verifiedRoots[0], blocks[0].Block.Body.ExecutionPayload.BlockHash)
-			roots := importUnverifiedBlocks(t, store, blocks[1:])
-			head := roots[len(roots)-1]
-			headState, err := store.GetStateAtBlockRoot(head)
-			require.NoError(t, err)
-			require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
-
-			store.mu.Lock()
-			store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: head})
-			store.mu.Unlock()
-			tc.verdict(store, roots[0], blocks[1].Block.Body.ExecutionPayload.BlockHash)
-			store.drainQueuedWork()
-			store.payloadStatusByRoot.Purge()
-
-			_, retained := store.forkGraph.GetHeader(roots[1])
-			require.False(t, retained)
-			requireOptimistic(t, store, true, roots[1:]...)
-			requireOptimistic(t, store, false, roots[0], verifiedRoots[0], store.AnchorRoot())
-
-			store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
-			requireOptimistic(t, store, false, roots...)
-		})
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	blocks = blocks[:40]
+	validate := func(block *cltypes.SignedBeaconBlock) {
+		store.OnHeadPayloadValidated(mustRoot(t, block), block.Block.Body.ExecutionPayload.BlockHash)
 	}
+	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot()}
+	for _, block := range blocks {
+		slots[mustRoot(t, block)] = block.Block.Slot
+	}
+	writeBlockSlots(t, store, slots)
+	verifiedRoots := importUnverifiedBlocks(t, store, blocks[:1])
+	validate(blocks[0])
+	roots := importUnverifiedBlocks(t, store, blocks[1:])
+	head := roots[len(roots)-1]
+	headState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(head, headState, true))
+
+	store.mu.Lock()
+	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: head})
+	store.mu.Unlock()
+	requireOptimistic(t, store, false, verifiedRoots[0], store.AnchorRoot())
+	requireOptimistic(t, store, true, roots...)
+	validate(blocks[1])
+	store.drainQueuedWork()
+	store.payloadStatusByRoot.Purge()
+
+	_, retained := store.forkGraph.GetHeader(roots[1])
+	require.False(t, retained)
+	requireOptimistic(t, store, true, roots[1:]...)
+	requireOptimistic(t, store, false, roots[0], verifiedRoots[0], store.AnchorRoot(), common.Hash{0xff})
+
+	validate(blocks[len(blocks)-1])
+	requireOptimistic(t, store, false, roots...)
+}
+
+func TestPruneDropsOptimisticRootsWithoutValidAnswer(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	blocks = blocks[:40]
+	slots := map[common.Hash]uint64{store.AnchorRoot(): anchor.Slot()}
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		roots[i] = mustRoot(t, block)
+		slots[roots[i]] = block.Block.Slot
+	}
+	writeBlockSlots(t, store, slots)
+	for _, block := range blocks {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	head := roots[len(roots)-1]
+	finalizeAndPrune(t, store, head, head)
+
+	var pruned []common.Hash
+	for _, root := range roots {
+		if _, retained := store.forkGraph.GetHeader(root); !retained {
+			pruned = append(pruned, root)
+		}
+	}
+	require.NotEmpty(t, pruned)
+
+	outsideForkGraph := 0
+	store.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		if _, retained := store.forkGraph.GetHeader(root); !retained {
+			outsideForkGraph++
+		}
+		return false
+	})
+	require.Zero(t, outsideForkGraph)
+
+	requireOptimistic(t, store, true, pruned...)
+
+	store.OnHeadPayloadValidated(head, blocks[len(blocks)-1].Block.Body.ExecutionPayload.BlockHash)
+	requireOptimistic(t, store, false, pruned...)
+}
+
+func TestFailedFileRemovalStillDropsPrunedOptimisticRoots(t *testing.T) {
+	prunedRoot, retainedRoot := common.Hash{2}, common.Hash{35}
+	store := newGloasPayloadTestStore(t)
+	store.beaconCfg.GloasForkEpoch = 1
+	graph := newOptimisticTestGraph(store)
+	addNotValidatedBlock(t, store, graph, prunedRoot, newInvalidAncestorsBlock(store.beaconCfg, 2))
+	addNotValidatedBlock(t, store, graph, retainedRoot, newInvalidAncestorsBlock(store.beaconCfg, 35))
+	store.forkGraph = failingPruneGraph{graph}
+
+	store.queuePrune(32)
+	store.drainQueuedWork()
+
+	require.NotContains(t, graph.blocks, prunedRoot)
+	require.False(t, store.optimisticStore.IsOptimistic(prunedRoot))
+	require.True(t, store.optimisticStore.IsOptimistic(retainedRoot))
+}
+
+func finalizeAndPrune(t *testing.T, store *ForkChoiceStore, finalizedRoot, headRoot common.Hash) {
+	t.Helper()
+	headState, err := store.GetStateAtBlockRoot(headRoot)
+	require.NoError(t, err)
+	require.NoError(t, store.forkGraph.DumpBeaconStateOnDisk(headRoot, headState, true))
+	store.mu.Lock()
+	store.updateCheckpoints(store.justifiedCheckpoint.Load().(solid.Checkpoint), solid.Checkpoint{Epoch: 6, Root: finalizedRoot})
+	store.mu.Unlock()
+	store.drainQueuedWork()
+	store.payloadStatusByRoot.Purge()
+}
+
+func TestPrunedBlockAfterVerifiedFinalizedBlockIsOptimistic(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	roots := importUnverifiedBlocks(t, store, blocks[:40])
+	writeBlockSlots(t, store, map[common.Hash]uint64{roots[3]: blocks[3].Block.Slot, roots[4]: blocks[4].Block.Slot})
+	store.OnHeadPayloadValidated(roots[3], blocks[3].Block.Body.ExecutionPayload.BlockHash)
+	finalizeAndPrune(t, store, roots[3], roots[39])
+	require.NoError(t, store.forkGraph.Prune(blocks[5].Block.Slot))
+	_, retained := store.forkGraph.GetHeader(roots[4])
+	require.False(t, retained)
+
+	requireOptimistic(t, store, false, roots[3])
+	requireOptimistic(t, store, true, roots[4])
+}
+
+func TestStoredBlockOutsideForkGraphIsOptimistic(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	storedRoot := common.Hash{0xaf}
+	writeBlockSlots(t, store, map[common.Hash]uint64{storedRoot: anchor.Slot() + 1})
+	requireOptimistic(t, store, true, storedRoot)
+
+	roots := importUnverifiedBlocks(t, store, blocks[:40])
+	store.OnHeadPayloadValidated(roots[39], blocks[39].Block.Body.ExecutionPayload.BlockHash)
+	finalizeAndPrune(t, store, roots[39], roots[39])
+	requireOptimistic(t, store, false, storedRoot)
+}
+
+func TestBlocksOutsideForkGraphWhenDatabaseHasNoFreeReader(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.db = mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	t.Cleanup(store.db.Close)
+	belowAnchorRoot, aboveAnchorRoot := common.Hash{0xbe}, common.Hash{0xaf}
+	writeBlockSlots(t, store, map[common.Hash]uint64{belowAnchorRoot: anchor.Slot() - 1, aboveAnchorRoot: anchor.Slot() + 1})
+	requireOptimistic(t, store, false, belowAnchorRoot)
+
+	tx, err := store.db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	requireOptimistic(t, store, true, aboveAnchorRoot, belowAnchorRoot)
+	requireOptimistic(t, store, false, store.AnchorRoot())
 }
 
 func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {
-	notValidatedRoot, unverifiedRoot, finalizedRoot, sideRoot, headRoot, retainedRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}, common.Hash{6}
+	notValidatedRoot, unverifiedRoot, finalizedRoot, sideRoot, headRoot, retainedRoot, prunedGloasRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}, common.Hash{6}, common.Hash{7}
 	for _, pruneDuringWalk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prune during the walk=%t", pruneDuringWalk), func(t *testing.T) {
 			store := newGloasPayloadTestStore(t)
-			store.anchorExecutionPayloadBid = nil
+			store.beaconCfg.GloasForkEpoch = 1
 			graph := newOptimisticTestGraph(store)
-			unverified, retained := newInvalidAncestorsBlock(store.beaconCfg, 2), newInvalidAncestorsBlock(store.beaconCfg, 6)
-			addNotValidatedBlock(t, store, graph, notValidatedRoot, newInvalidAncestorsBlock(store.beaconCfg, 1))
+			notValidated, unverified, retained := newInvalidAncestorsBlock(store.beaconCfg, 2), newInvalidAncestorsBlock(store.beaconCfg, 3), newInvalidAncestorsBlock(store.beaconCfg, 35)
+			addNotValidatedBlock(t, store, graph, notValidatedRoot, notValidated)
+			notValidated.Block.ParentRoot, unverified.Block.ParentRoot = common.Hash{}, notValidatedRoot
 			graph.blocks[unverifiedRoot], graph.blocks[retainedRoot] = unverified, retained
-			side := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 4}, ParentHash: common.Hash{0xf}, SlotNumber: 4}
-			head := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 5}, ParentHash: common.Hash{0xe, 3}, SlotNumber: 5}
-			graph.addBlock(finalizedRoot, &cltypes.Eth1Block{BlockHash: head.ParentHash, ParentHash: unverified.Block.Body.ExecutionPayload.BlockHash, SlotNumber: 3}).Block.ParentRoot = unverifiedRoot
+			side := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 4}, ParentHash: common.Hash{0xf}, SlotNumber: 33}
+			head := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 5}, ParentHash: common.Hash{0xf, 3}, SlotNumber: 34}
+			graph.addBlock(finalizedRoot, &cltypes.Eth1Block{BlockHash: head.ParentHash, ParentHash: unverified.Block.Body.ExecutionPayload.BlockHash, SlotNumber: 32}).Block.ParentRoot = unverifiedRoot
 			graph.addBlock(sideRoot, side).Block.ParentRoot = common.Hash{0xff}
 			graph.addBlock(headRoot, head).Block.ParentRoot = finalizedRoot
+			writeBlockSlots(t, store, map[common.Hash]uint64{notValidatedRoot: 2, unverifiedRoot: 3, prunedGloasRoot: 32})
 			finalized := solid.Checkpoint{Epoch: 1, Root: finalizedRoot}
 			store.finalizedCheckpoint.Store(finalized)
 			store.onNewFinalized(finalized)
 			require.NoError(t, store.optimisticStore.AddOptimisticCandidate(retainedRoot, retained.Block))
 			if !pruneDuringWalk {
-				require.NoError(t, graph.Prune(3))
+				require.NoError(t, graph.Prune(32))
 				store.pruneOptimisticPayloads()
 			}
 
 			store.RecordGloasPayloadResult(sideRoot, side, execution_client.PayloadStatusValidated, nil)
 			requireOptimistic(t, store, true, notValidatedRoot, unverifiedRoot)
+			requireOptimistic(t, store, false, prunedGloasRoot)
 
 			if pruneDuringWalk {
-				store.forkGraph = pruneAfterVerdictGraph{ForkGraph: graph, retainedBlockGuard: graph, root: unverifiedRoot, slot: 2}
+				store.forkGraph = pruneAfterVerdictGraph{ForkGraph: graph, retainedBlockGuard: graph, root: unverifiedRoot, slot: 3}
 			}
 			store.RecordGloasPayloadResult(headRoot, head, execution_client.PayloadStatusValidated, nil)
+			store.pruneOptimisticPayloads()
 			require.NotContains(t, graph.blocks, notValidatedRoot)
 			requireOptimistic(t, store, false, notValidatedRoot, unverifiedRoot)
 			require.True(t, store.optimisticStore.IsOptimistic(retainedRoot))
@@ -342,22 +497,100 @@ func TestValidHeadCoversPrunedBlocksOnlyOnFinalizedChain(t *testing.T) {
 func TestValidPayloadCoversPrunedParentPayload(t *testing.T) {
 	notValidatedRoot, finalizedRoot, sideRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
 	store := newGloasPayloadTestStore(t)
+	store.beaconCfg.GloasForkEpoch = 1
 	store.anchorExecutionPayloadBid = nil
 	graph := newOptimisticTestGraph(store)
-	notValidated := newInvalidAncestorsBlock(store.beaconCfg, 1)
+	notValidated := newInvalidAncestorsBlock(store.beaconCfg, 2)
+	notValidated.Block.ParentRoot = common.Hash{}
 	addNotValidatedBlock(t, store, graph, notValidatedRoot, notValidated)
-	side := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 3}, ParentHash: notValidated.Block.Body.ExecutionPayload.BlockHash, SlotNumber: 3}
-	graph.addBlock(finalizedRoot, &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 2}, ParentHash: side.ParentHash, SlotNumber: 2}).Block.ParentRoot = notValidatedRoot
+	side := &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 4}, ParentHash: notValidated.Block.Body.ExecutionPayload.BlockHash, SlotNumber: 33}
+	graph.addBlock(finalizedRoot, &cltypes.Eth1Block{BlockHash: common.Hash{0xe, 3}, ParentHash: side.ParentHash, SlotNumber: 32}).Block.ParentRoot = notValidatedRoot
 	graph.addBlock(sideRoot, side).Block.ParentRoot = common.Hash{0xff}
+	writeBlockSlots(t, store, map[common.Hash]uint64{notValidatedRoot: notValidated.Block.Slot})
+	writeExecutionHash(t, store, notValidatedRoot, notValidated.Block.Body.ExecutionPayload.BlockHash)
 	finalized := solid.Checkpoint{Epoch: 1, Root: finalizedRoot}
 	store.finalizedCheckpoint.Store(finalized)
 	store.onNewFinalized(finalized)
-	require.NoError(t, graph.Prune(2))
+	require.NoError(t, graph.Prune(32))
+	store.pruneOptimisticPayloads()
+	require.NotContains(t, graph.blocks, notValidatedRoot)
+	require.Less(t, store.verifiedFinalizedSlot.Load(), notValidated.Block.Slot)
 	requireOptimistic(t, store, true, notValidatedRoot)
 
 	store.RecordGloasPayloadResult(sideRoot, side, execution_client.PayloadStatusValidated, nil)
+	store.payloadStatusByRoot.Purge()
 
 	requireOptimistic(t, store, false, notValidatedRoot)
+}
+
+func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
+	sideRoot, finalizedRoot := common.Hash{9}, common.Hash{3}
+	for _, tc := range []struct {
+		name                 string
+		sideSlot             uint64
+		optimistic           bool
+		optimisticAfterPrune bool
+		prepare              func(*ForkChoiceStore, *optimisticTestGraph)
+	}{
+		{"unverified", 2, true, true, func(*ForkChoiceStore, *optimisticTestGraph) {}},
+		{"finalized block verified, side block loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.OnHeadPayloadValidated(finalizedRoot, graph.blocks[finalizedRoot].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"finalized chain verified up to its slot, side block loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.OnHeadPayloadValidated(common.Hash{2}, graph.blocks[common.Hash{2}].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"verified below its slot, finalized block after skipped slots", 2, true, true, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			graph.blocks[common.Hash{2}].Block.Slot, graph.blocks[finalizedRoot].Block.Slot = 4, 5
+			store.OnHeadPayloadValidated(common.Hash{1}, graph.blocks[common.Hash{1}].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"verified below its slot, checkpoint after skipped slots", 32, true, true, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.OnHeadPayloadValidated(finalizedRoot, graph.blocks[finalizedRoot].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"before the merge", 2, false, false, func(_ *ForkChoiceStore, graph *optimisticTestGraph) {
+			for _, block := range graph.blocks {
+				block.Block.Body.ExecutionPayload.BlockHash = common.Hash{}
+			}
+		}},
+		{"side fork before the merge", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			for _, root := range []common.Hash{{1}, sideRoot} {
+				graph.blocks[root].Block.Body.ExecutionPayload.BlockHash = common.Hash{}
+			}
+			writeExecutionHash(t, store, sideRoot, common.Hash{})
+		}},
+		{"side block with a NOT_VALIDATED answer, finalized block verified, loses the flag with the prune", 2, true, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			addNotValidatedBlock(t, store, graph, sideRoot, graph.blocks[sideRoot])
+			store.OnHeadPayloadValidated(finalizedRoot, graph.blocks[finalizedRoot].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"side block with a NOT_VALIDATED answer, nothing verified", 2, true, true, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			addNotValidatedBlock(t, store, graph, sideRoot, graph.blocks[sideRoot])
+		}},
+		{"side block verified", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.MarkPayloadStatus(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newGloasPayloadTestStore(t)
+			store.beaconCfg.GloasForkEpoch = 2
+			graph := newOptimisticTestGraph(store)
+			for n := byte(1); n <= 3; n++ {
+				graph.blocks[common.Hash{n}] = newInvalidAncestorsBlock(store.beaconCfg, n)
+			}
+			side := newInvalidAncestorsBlock(store.beaconCfg, 9)
+			side.Block.Slot, side.Block.ParentRoot = tc.sideSlot, common.Hash{1}
+			graph.blocks[sideRoot] = side
+			writeBlockSlots(t, store, map[common.Hash]uint64{sideRoot: tc.sideSlot})
+			writeExecutionHash(t, store, sideRoot, side.Block.Body.ExecutionPayload.BlockHash)
+			tc.prepare(store, graph)
+			finalized := solid.Checkpoint{Epoch: 1, Root: finalizedRoot}
+			store.finalizedCheckpoint.Store(finalized)
+			store.onNewFinalized(finalized)
+
+			requireOptimistic(t, store, tc.optimistic, sideRoot)
+			require.NoError(t, graph.Prune(max(3, tc.sideSlot+1)))
+			require.NotContains(t, graph.blocks, sideRoot)
+			requireOptimistic(t, store, tc.optimisticAfterPrune, sideRoot)
+		})
+	}
 }
 
 func TestFinalizedEventReportsUnverifiedBlock(t *testing.T) {

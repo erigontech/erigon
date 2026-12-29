@@ -736,7 +736,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
@@ -767,7 +767,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if firstTxNumInBlock < commitmentStartingTxNum {
-		return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
+		return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
 	}
 
 	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
@@ -1068,10 +1068,12 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	rules := blockCtx.Rules(chainConfig)
 	precompiles := vm.ActivePrecompiles(rules)
 	excl := make(map[common.Address]struct{})
-	// Exclude 'from' and precompiles — they are pre-warmed by EIP-2929.
-	// 'to' is intentionally not excluded: its storage slots must appear in the
-	// access list so they are warmed (EIP-2929 warms the address, not its slots).
+	// EIP-2929 pre-warms 'from', 'to' and the precompiles. The tracer leaves an excluded address
+	// out of the list but still records its storage slots, so it appears only with slots.
 	excl[*args.From] = struct{}{}
+	if args.To != nil {
+		excl[*args.To] = struct{}{}
+	}
 	for _, pc := range precompiles {
 		excl[pc.Value()] = struct{}{}
 	}
@@ -1085,12 +1087,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		if err := excludeAuthorities(msg, rules, excl); err != nil {
 			return nil, err
 		}
-	}
-
-	// Create an initial tracer
-	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
-	if args.AccessList != nil {
-		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
 	// State, code and balance overrides are read through the base view; only a
@@ -1111,6 +1107,22 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
 	ts := state.NewPooled(reader)
 	defer state.ReleasePooled(ts)
+
+	// EIP-2929 also pre-warms the created contract, whose address the EVM derives from the
+	// sender's nonce in the state, not from the request.
+	if args.To == nil {
+		nonce, err := ts.GetNonce(accounts.InternAddress(*args.From))
+		if err != nil {
+			return nil, err
+		}
+		excl[types.CreateAddress(*args.From, nonce)] = struct{}{}
+	}
+
+	// Create an initial tracer
+	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
+	if args.AccessList != nil {
+		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
+	}
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
@@ -1159,9 +1171,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			errString = res.Err.Error()
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
-		if args.To != nil {
-			optimizeWarmAddrAndAdjustGas(result, *args.To)
-		}
 		if optimizeGas != nil && *optimizeGas {
 			optimizeWarmAddrInAccessList(result, header.Coinbase)
 			for addr := range tracer.CreatedContracts() {
@@ -1220,23 +1229,4 @@ func optimizeWarmAddrInAccessList(accessList *accessListResult, addr common.Addr
 
 func removeIndex(s types.AccessList, index int) types.AccessList {
 	return append(s[:index], s[index+1:]...)
-}
-
-// optimizeWarmAddrAndAdjustGas removes a zero-slot entry for addr from the access list
-// and subtracts TxAccessListAddressGas from GasUsed. Use for the recipient address:
-// EIP-2929 pre-warms it for free, so an address-only entry is pure intrinsic-gas overhead
-// with no EVM benefit. Entries with storage keys are left untouched.
-func optimizeWarmAddrAndAdjustGas(accessList *accessListResult, addr common.Address) {
-	for i, entry := range *accessList.Accesslist {
-		if entry.Address != addr {
-			continue
-		}
-		if len(entry.StorageKeys) == 0 {
-			if uint64(accessList.GasUsed) >= params.TxAccessListAddressGas {
-				accessList.GasUsed -= hexutil.Uint64(params.TxAccessListAddressGas)
-			}
-			*accessList.Accesslist = removeIndex(*accessList.Accesslist, i)
-		}
-		return
-	}
 }

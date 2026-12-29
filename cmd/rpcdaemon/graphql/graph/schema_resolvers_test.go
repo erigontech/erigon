@@ -75,7 +75,7 @@ func TestBlockResolver_Account_InvalidAddress(t *testing.T) {
 
 // TestNewAccountAtBlock verifies that the constructor sets BlockNum correctly.
 func TestNewAccountAtBlock(t *testing.T) {
-	acc := model.NewAccountAtBlock(42)
+	acc := model.NewAccountAtBlock(42, "")
 	if acc == nil {
 		t.Fatal("expected non-nil Account")
 	}
@@ -349,15 +349,15 @@ type mockGraphQLAPI struct {
 	getLogsResult types.Logs
 	getLogsErr    error
 
-	callBlockNum rpc.BlockNumber
-	callArgs     ethapi.CallArgs
-	callResult   *jsonrpc.GraphQLCallResult
-	callErr      error
+	callBlock  rpc.BlockNumberOrHash
+	callArgs   ethapi.CallArgs
+	callResult *jsonrpc.GraphQLCallResult
+	callErr    error
 
-	estimateGasBlockNum rpc.BlockNumber
-	estimateGasArgs     ethapi.CallArgs
-	estimateGasResult   uint64
-	estimateGasErr      error
+	estimateGasBlock  rpc.BlockNumberOrHash
+	estimateGasArgs   ethapi.CallArgs
+	estimateGasResult uint64
+	estimateGasErr    error
 
 	gasPriceResult string
 	gasPriceErr    error
@@ -372,12 +372,13 @@ type mockGraphQLAPI struct {
 	pendingTxns []types.Transaction
 	pendingErr  error
 
-	accountInfoAddr     common.Address
-	accountInfoBlockNum rpc.BlockNumber
-	accountBalance      string
-	accountNonce        uint64
-	accountCode         string
-	accountInfoErr      error
+	accountInfoAddr  common.Address
+	accountInfoBlock rpc.BlockNumberOrHash
+	storageBlock     rpc.BlockNumberOrHash
+	accountBalance   string
+	accountNonce     uint64
+	accountCode      string
+	accountInfoErr   error
 
 	blockDetails map[string]any
 	withTxs      *bool
@@ -396,13 +397,14 @@ func (m *mockGraphQLAPI) GetBlockDetailsByHash(_ context.Context, _ common.Hash,
 }
 func (m *mockGraphQLAPI) GetLatestBlockNumber(_ context.Context) (uint64, error) { return 0, nil }
 func (m *mockGraphQLAPI) GetChainID(_ context.Context) (*uint256.Int, error)     { return nil, nil }
-func (m *mockGraphQLAPI) GetAccountInfo(_ context.Context, addr common.Address, blockNum rpc.BlockNumber) (string, uint64, string, error) {
+func (m *mockGraphQLAPI) GetAccountInfo(_ context.Context, addr common.Address, block rpc.BlockNumberOrHash) (string, uint64, string, error) {
 	m.accountInfoAddr = addr
-	m.accountInfoBlockNum = blockNum
+	m.accountInfoBlock = block
 	return m.accountBalance, m.accountNonce, m.accountCode, m.accountInfoErr
 }
 
-func (m *mockGraphQLAPI) GetAccountStorage(_ context.Context, _ common.Address, _ string, _ rpc.BlockNumber) (string, error) {
+func (m *mockGraphQLAPI) GetAccountStorage(_ context.Context, _ common.Address, _ string, block rpc.BlockNumberOrHash) (string, error) {
+	m.storageBlock = block
 	return "", nil
 }
 
@@ -415,14 +417,14 @@ func (m *mockGraphQLAPI) SendRawTransaction(_ context.Context, data hexutil.Byte
 	return m.sendRawResult, m.sendRawErr
 }
 
-func (m *mockGraphQLAPI) Call(_ context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (*jsonrpc.GraphQLCallResult, error) {
-	m.callBlockNum = blockNumber
+func (m *mockGraphQLAPI) Call(_ context.Context, block rpc.BlockNumberOrHash, args ethapi.CallArgs) (*jsonrpc.GraphQLCallResult, error) {
+	m.callBlock = block
 	m.callArgs = args
 	return m.callResult, m.callErr
 }
 
-func (m *mockGraphQLAPI) EstimateGas(_ context.Context, blockNumber rpc.BlockNumber, args ethapi.CallArgs) (uint64, error) {
-	m.estimateGasBlockNum = blockNumber
+func (m *mockGraphQLAPI) EstimateGas(_ context.Context, block rpc.BlockNumberOrHash, args ethapi.CallArgs) (uint64, error) {
+	m.estimateGasBlock = block
 	m.estimateGasArgs = args
 	return m.estimateGasResult, m.estimateGasErr
 }
@@ -442,6 +444,15 @@ func (m *mockGraphQLAPI) GetLogs(_ context.Context, crit filters.FilterCriteria)
 
 func (m *mockGraphQLAPI) GetPendingTransactions(_ context.Context) ([]types.Transaction, error) {
 	return m.pendingTxns, m.pendingErr
+}
+
+func (m *mockGraphQLAPI) GetPoolTransaction(_ context.Context, hash common.Hash) (types.Transaction, bool, error) {
+	for _, txn := range m.pendingTxns {
+		if txn.Hash() == hash {
+			return txn, true, nil
+		}
+	}
+	return nil, false, m.pendingErr
 }
 
 func TestBlockResolver_Logs(t *testing.T) {
@@ -534,9 +545,7 @@ func TestBlockResolver_Call(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if mock.callBlockNum != 5 {
-			t.Errorf("block number not forwarded: got %d", mock.callBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.callBlock)
 		if mock.callArgs.To == nil || *mock.callArgs.To != common.HexToAddress(toAddr) {
 			t.Errorf("To address not set: %v", mock.callArgs.To)
 		}
@@ -693,9 +702,7 @@ func TestBlockResolver_EstimateGas(t *testing.T) {
 		if got != 42000 {
 			t.Errorf("gas: want 42000, got %d", got)
 		}
-		if mock.estimateGasBlockNum != 7 {
-			t.Errorf("block number not forwarded: got %d", mock.estimateGasBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(7), mock.estimateGasBlock)
 		if mock.estimateGasArgs.To == nil || *mock.estimateGasArgs.To != common.HexToAddress(toAddr) {
 			t.Errorf("To address not forwarded: %v", mock.estimateGasArgs.To)
 		}
@@ -718,9 +725,7 @@ func TestBlockResolver_EstimateGas(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for invalid to address, got nil")
 		}
-		if mock.estimateGasBlockNum != 0 {
-			t.Error("API should not be called when calldata is invalid")
-		}
+		require.Zero(t, mock.estimateGasBlock, "API should not be called when calldata is invalid")
 	})
 }
 
@@ -830,18 +835,26 @@ func TestQueryResolver_Transaction_InvalidHash(t *testing.T) {
 	}
 }
 
-func TestQueryResolver_Pending(t *testing.T) {
-	requesting := func(field string) context.Context {
-		ctx := graphql.WithOperationContext(t.Context(), &graphql.OperationContext{})
-		return graphql.WithFieldContext(ctx, &graphql.FieldContext{Field: graphql.CollectedField{
-			Selections: ast.SelectionSet{&ast.Field{Name: field, Alias: field}},
-		}})
-	}
+func TestQueryResolver_TransactionPoolError(t *testing.T) {
+	mock := &mockGraphQLAPI{pendingErr: errors.New("pool error")}
+	r := &queryResolver{&Resolver{GraphQLAPI: mock}}
+	_, err := r.Transaction(t.Context(), common.Hash{0x01}.Hex())
+	require.ErrorIs(t, err, mock.pendingErr)
+}
 
+// requesting is the context of a resolver whose query selects field.
+func requesting(t *testing.T, field string) context.Context {
+	ctx := graphql.WithOperationContext(t.Context(), &graphql.OperationContext{})
+	return graphql.WithFieldContext(ctx, &graphql.FieldContext{Field: graphql.CollectedField{
+		Selections: ast.SelectionSet{&ast.Field{Name: field, Alias: field}},
+	}})
+}
+
+func TestQueryResolver_Pending(t *testing.T) {
 	t.Run("empty pool — zero count and empty slice", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(requesting("transactions"))
+		got, err := r.Pending(requesting(t, "transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -860,7 +873,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 		tx := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 50, GasLimit: 1048575, V: *uint256.NewInt(27), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}}
 		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{tx}}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(requesting("transactions"))
+		got, err := r.Pending(requesting(t, "transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -884,7 +897,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 	t.Run("only the count requested — transactions are not built", func(t *testing.T) {
 		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{&types.LegacyTx{}}}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(requesting("transactionCount"))
+		got, err := r.Pending(requesting(t, "transactionCount"))
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), got.TransactionCount)
 		require.Nil(t, got.Transactions)
@@ -893,7 +906,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 	t.Run("error from GetPendingTransactions propagates", func(t *testing.T) {
 		mock := &mockGraphQLAPI{pendingErr: errors.New("pool unavailable")}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		_, err := r.Pending(requesting("transactions"))
+		_, err := r.Pending(requesting(t, "transactions"))
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
@@ -925,12 +938,19 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 	v, r, s := blobTxn.RawSignatureValues()
 	pooledBlobTxn := blobTxn.WithSidecar(&types.BlobTxWrapper{WrapperVersion: 1})
 	creation := sign(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 53000}, GasPrice: *uint256.NewInt(60)}, *types.MakeFrontierSigner())
+	setCode := sign(&types.SetCodeTransaction{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{GasLimit: 60000, To: &to},
+			ChainID:  *uint256.NewInt(1337), TipCap: *uint256.NewInt(2), FeeCap: *uint256.NewInt(100),
+		},
+		Authorizations: []types.Authorization{{ChainID: *uint256.NewInt(1337), Address: to}},
+	}, signer)
 
-	query := func(txn types.Transaction, fields string) (string, *mockGraphQLAPI) {
+	post := func(txn types.Transaction, query string) (string, *mockGraphQLAPI) {
 		mock := &mockGraphQLAPI{accountBalance: "0x1", accountCode: "0x", pendingTxns: []types.Transaction{txn}}
 		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
 		srv.AddTransport(transport.POST{})
-		body, err := json.Marshal(map[string]string{"query": "{pending{transactions{" + fields + "}}}"})
+		body, err := json.Marshal(map[string]string{"query": query})
 		require.NoError(t, err)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -939,6 +959,15 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		return rec.Body.String(), mock
 	}
 	want := func(txn string) string { return `{"data":{"pending":{"transactions":[` + txn + `]}}}` }
+	// query also looks the transaction up by hash: both queries must give the same fields.
+	query := func(txn types.Transaction, fields string) (string, *mockGraphQLAPI) {
+		pending, mock := post(txn, "{pending{transactions{"+fields+"}}}")
+		byHash, byHashMock := post(txn, `{transaction(hash:"`+txn.Hash().Hex()+`"){`+fields+`}}`)
+		byHash = strings.TrimSuffix(strings.TrimPrefix(byHash, `{"data":{"transaction":`), `}}`)
+		require.JSONEq(t, pending, want(byHash))
+		require.Equal(t, mock.accountInfoBlock, byHashMock.accountInfoBlock)
+		return pending, mock
+	}
 
 	got, _ := query(pooledBlobTxn, `hash nonce gas type value gasPrice maxFeePerGas maxPriorityFeePerGas maxFeePerBlobGas inputData v r s accessList{address storageKeys}`)
 	require.JSONEq(t, want(`{"hash":"`+blobTxn.Hash().Hex()+`","nonce":"0x3","gas":"0x5208","type":"0x3","value":"0x5",
@@ -948,20 +977,24 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 
 	got, mock := query(pooledBlobTxn, `from{address balance}`)
 	require.JSONEq(t, want(`{"from":{"address":"`+sender+`","balance":"0x1"}}`), got)
-	require.Equal(t, rpc.LatestBlockNumber, mock.accountInfoBlockNum)
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), mock.accountInfoBlock)
 
 	got, mock = query(pooledBlobTxn, `to{address balance}`)
 	require.JSONEq(t, want(`{"to":{"address":"0xabcdef0123456789abcdef0123456789abcdef04","balance":"0x1"}}`), got)
-	require.Equal(t, rpc.LatestBlockNumber, mock.accountInfoBlockNum)
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), mock.accountInfoBlock)
 
-	_, mock = query(pooledBlobTxn, `from(block:7){address}`)
-	require.Equal(t, rpc.BlockNumber(7), mock.accountInfoBlockNum)
+	_, mock = query(pooledBlobTxn, `from(block:7){balance}`)
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(7), mock.accountInfoBlock)
 
 	got, _ = query(creation, `from{address} to{address} value gasPrice maxFeePerGas maxPriorityFeePerGas inputData accessList{address}
 		block{number} index status gasUsed cumulativeGasUsed effectiveGasPrice createdContract{address} logs{index}`)
 	require.JSONEq(t, want(`{"from":{"address":"`+sender+`"},"to":null,"value":"0x0","gasPrice":"0x3c","maxFeePerGas":null,
 		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
+
+	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas from{address} accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2",
+		"from":{"address":"`+sender+`"},"accessList":[]}`), got)
 
 	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
 	frame.SetSender(accounts.InternAddress(frame.SenderAddress))
@@ -984,9 +1017,7 @@ func TestPendingResolver_Call_ForwardsPendingBlockNumber(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if mock.callBlockNum != rpc.PendingBlockNumber {
-		t.Errorf("expected PendingBlockNumber, got %d", mock.callBlockNum)
-	}
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), mock.callBlock)
 }
 
 func TestPendingResolver_EstimateGas_ForwardsPendingBlockNumber(t *testing.T) {
@@ -999,9 +1030,7 @@ func TestPendingResolver_EstimateGas_ForwardsPendingBlockNumber(t *testing.T) {
 	if got != 21000 {
 		t.Errorf("gas: want 21000, got %d", got)
 	}
-	if mock.estimateGasBlockNum != rpc.PendingBlockNumber {
-		t.Errorf("expected PendingBlockNumber, got %d", mock.estimateGasBlockNum)
-	}
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), mock.estimateGasBlock)
 }
 
 func TestBlockResolver_Miner(t *testing.T) {
@@ -1011,16 +1040,14 @@ func TestBlockResolver_Miner(t *testing.T) {
 	t.Run("populates account state at the block", func(t *testing.T) {
 		mock := &mockGraphQLAPI{accountBalance: "0x64", accountNonce: 7, accountCode: "0xabcd"}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Miner(context.Background(), obj, nil)
+		got, err := r.Miner(requesting(t, "balance"), obj, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if got.Balance != "0x64" || got.TransactionCount != 7 || got.Code != "0xabcd" {
 			t.Errorf("miner account not populated: %+v", got)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(10) {
-			t.Errorf("expected block 10, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(10), mock.accountInfoBlock)
 		if mock.accountInfoAddr != common.HexToAddress(minerAddr) {
 			t.Errorf("wrong address queried: %s", mock.accountInfoAddr)
 		}
@@ -1030,15 +1057,13 @@ func TestBlockResolver_Miner(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
 		override := uint64(5)
-		if _, err := r.Miner(context.Background(), obj, &override); err != nil {
+		if _, err := r.Miner(requesting(t, "balance"), obj, &override); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(5) {
-			t.Errorf("expected override block 5, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.accountInfoBlock)
 	})
 
-	t.Run("nil miner (ommer stub) returns an error without a state read", func(t *testing.T) {
+	t.Run("nil miner returns an error without a state read", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
 		got, err := r.Miner(context.Background(), &model.Block{Number: 10}, nil)
@@ -1051,7 +1076,7 @@ func TestBlockResolver_Miner(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
 		obj := &model.Block{Number: 10, Miner: &model.Account{BlockNum: 10}}
-		got, err := r.Miner(context.Background(), obj, nil)
+		got, err := r.Miner(requesting(t, "balance"), obj, nil)
 		if err == nil || got != nil {
 			t.Fatalf("expected (nil, error), got (%v, %v)", got, err)
 		}
@@ -1060,7 +1085,7 @@ func TestBlockResolver_Miner(t *testing.T) {
 	t.Run("GetAccountInfo error propagates", func(t *testing.T) {
 		mock := &mockGraphQLAPI{accountInfoErr: errors.New("state pruned")}
 		r := &blockResolver{&Resolver{GraphQLAPI: mock}}
-		if _, err := r.Miner(context.Background(), obj, nil); err == nil {
+		if _, err := r.Miner(requesting(t, "balance"), obj, nil); err == nil {
 			t.Fatal("expected error, got nil")
 		}
 	})
@@ -1076,23 +1101,21 @@ func TestTransactionResolver_CreatedContract(t *testing.T) {
 			Block:           &model.Block{Number: 42},
 			CreatedContract: &model.Account{Address: contractAddr, BlockNum: 42},
 		}
-		got, err := r.CreatedContract(context.Background(), obj, nil)
+		got, err := r.CreatedContract(requesting(t, "balance"), obj, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if got.Balance != "0x1" || got.TransactionCount != 1 || got.Code != "0xdead" {
 			t.Errorf("createdContract account not populated: %+v", got)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(42) {
-			t.Errorf("expected block 42, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(42), mock.accountInfoBlock)
 	})
 
 	t.Run("nil for non-contract-creating tx", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &transactionResolver{&Resolver{GraphQLAPI: mock}}
 		obj := &model.Transaction{Block: &model.Block{Number: 42}}
-		got, err := r.CreatedContract(context.Background(), obj, nil)
+		got, err := r.CreatedContract(requesting(t, "balance"), obj, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1109,12 +1132,10 @@ func TestTransactionResolver_CreatedContract(t *testing.T) {
 			CreatedContract: &model.Account{Address: contractAddr, BlockNum: 42},
 		}
 		override := uint64(7)
-		if _, err := r.CreatedContract(context.Background(), obj, &override); err != nil {
+		if _, err := r.CreatedContract(requesting(t, "balance"), obj, &override); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(7) {
-			t.Errorf("expected override block 7, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(7), mock.accountInfoBlock)
 	})
 }
 
@@ -1125,28 +1146,24 @@ func TestLogResolver_Account(t *testing.T) {
 	t.Run("populates emitting account at the log's block", func(t *testing.T) {
 		mock := &mockGraphQLAPI{accountBalance: "0x2", accountNonce: 3, accountCode: "0xbeef"}
 		r := &logResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Account(context.Background(), obj, nil)
+		got, err := r.Account(requesting(t, "balance"), obj, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if got.Balance != "0x2" || got.TransactionCount != 3 || got.Code != "0xbeef" {
 			t.Errorf("log account not populated: %+v", got)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(10) {
-			t.Errorf("expected block 10, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(10), mock.accountInfoBlock)
 	})
 
 	t.Run("honors the block argument", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &logResolver{&Resolver{GraphQLAPI: mock}}
 		override := uint64(99)
-		if _, err := r.Account(context.Background(), obj, &override); err != nil {
+		if _, err := r.Account(requesting(t, "balance"), obj, &override); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if mock.accountInfoBlockNum != rpc.BlockNumber(99) {
-			t.Errorf("expected override block 99, got %d", mock.accountInfoBlockNum)
-		}
+		require.Equal(t, rpc.BlockNumberOrHashWithNumber(99), mock.accountInfoBlock)
 	})
 
 	t.Run("nil account returns an error", func(t *testing.T) {
@@ -1204,6 +1221,76 @@ func TestQueryResolver_BlockTransactionsBySelection(t *testing.T) {
 	}
 }
 
+// State is read at the hash of the loaded block, unless the query names another block.
+func TestStateIsReadAtTheLoadedBlock(t *testing.T) {
+	t.Parallel()
+
+	addr := common.HexToAddress("0xabcdef0123456789abcdef0123456789abcdef04")
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50)}
+	txn := &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21000, To: &addr}, GasPrice: *uint256.NewInt(60)}
+	txn.SetSender(accounts.InternAddress(addr))
+	ommer := &types.Header{Number: *uint256.NewInt(6)}
+	block := types.NewBlockFromStorage(header.Hash(), header, []types.Transaction{txn}, []*types.Header{ommer}, nil, nil)
+	hash, ommerHash := block.Hash(), ommer.Hash()
+	logs := types.Logs{{Address: addr, BlockNumber: 7, BlockHash: hash, TxHash: txn.Hash()}}
+	receipt := &types.Receipt{TxHash: txn.Hash(), BlockNumber: uint256.NewInt(7), ContractAddress: addr, Logs: logs}
+	query := func(t *testing.T, q string) *mockGraphQLAPI {
+		mock := &mockGraphQLAPI{
+			accountBalance: "0x1",
+			callResult:     &jsonrpc.GraphQLCallResult{},
+			getLogsResult:  logs,
+			blockDetails: map[string]any{
+				"block":    ethapi.RPCMarshalBlock(block, false, false),
+				"ommers":   []*ethapi.RPCBlock{ethapi.RPCMarshalBlock(types.NewBlockWithHeader(ommer, nil), false, false)},
+				"receipts": []*jsonrpc.GraphQLReceipt{jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header)},
+			},
+		}
+		require.NotContains(t, queryBlocks(t, mock, q), "errors")
+		return mock
+	}
+	storage := `{storage(slot:"` + common.Hash{}.Hex() + `")}`
+
+	for name, path := range map[string]string{
+		"account":         `account(address:"` + addr.Hex() + `")%s`,
+		"miner":           `miner%s`,
+		"from":            `transactions{from%s}`,
+		"to":              `transactions{to%s}`,
+		"createdContract": `transactions{createdContract%s}`,
+		"txnLogAccount":   `transactions{logs{account%s}}`,
+		"logAccount":      `logs(filter:{}){account%s}`,
+		"transactionAt":   `transactionAt(index:0){from%s}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, selector := range []string{`hash:"` + hash.Hex() + `"`, `number:7`} {
+				at := func(fields string) *mockGraphQLAPI {
+					return query(t, `{block(`+selector+`){`+strings.Replace(path, "%s", fields, 1)+`}}`)
+				}
+				require.Equal(t, rpc.BlockNumberOrHashWithHash(hash, true), at("{balance}").accountInfoBlock)
+				mock := at(storage)
+				require.Equal(t, rpc.BlockNumberOrHashWithHash(hash, true), mock.storageBlock)
+				require.Zero(t, mock.accountInfoAddr, "storage alone must not read the account")
+				require.Zero(t, at("{address}").accountInfoAddr, "the address alone must not read the state")
+			}
+		})
+	}
+
+	mock := query(t, `{block(hash:"`+hash.Hex()+`"){transactions{from(block:5){balance `+storage[1:]+`}}}`)
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.accountInfoBlock)
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(5), mock.storageBlock)
+
+	account := `account(address:"` + addr.Hex() + `")`
+	for _, ommerAccount := range []string{account, "miner"} {
+		require.Equal(t, rpc.BlockNumberOrHashWithHash(ommerHash, true), query(t, `{block(number:7){ommers{`+ommerAccount+`{balance}}}}`).accountInfoBlock)
+	}
+	require.Equal(t, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), query(t, `{pending{`+account+`{balance}}}`).accountInfoBlock)
+	require.Zero(t, query(t, `{pending{`+account+`{address}}}`).accountInfoAddr)
+
+	mock = query(t, `{block(number:7){call(data:{}){status} estimateGas(data:{})}}`)
+	require.Equal(t, rpc.BlockNumberOrHashWithHash(hash, true), mock.callBlock)
+	require.Equal(t, rpc.BlockNumberOrHashWithHash(hash, true), mock.estimateGasBlock)
+}
+
 type countingBlocksAPI struct {
 	mockGraphQLAPI
 	readLimit   int
@@ -1226,9 +1313,9 @@ func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockN
 	return map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false)}, nil
 }
 
-func queryBlocks(t *testing.T, mock *countingBlocksAPI, query string) string {
+func queryBlocks(t *testing.T, api jsonrpc.GraphQLAPI, query string) string {
 	t.Helper()
-	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: api}}))
 	srv.AddTransport(transport.POST{})
 	body, err := json.Marshal(map[string]string{"query": query})
 	require.NoError(t, err)
@@ -1255,9 +1342,9 @@ func TestQueryResolver_Block_Bounds(t *testing.T) {
 
 func TestBlockResolver_MinerRejectsInvalidOverride(t *testing.T) {
 	mock := &countingBlocksAPI{readLimit: 1}
-	body := queryBlocks(t, mock, `{block(number:7){miner(block:"0xffffffffffffffff"){address}}}`)
+	body := queryBlocks(t, mock, `{block(number:7){miner(block:"0xffffffffffffffff"){balance}}}`)
 	require.Contains(t, body, "invalid block number")
-	require.Zero(t, mock.accountInfoBlockNum)
+	require.Zero(t, mock.accountInfoBlock)
 }
 
 func TestQueryResolver_Blocks_Bounds(t *testing.T) {

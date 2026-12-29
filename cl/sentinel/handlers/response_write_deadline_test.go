@@ -21,11 +21,14 @@ import (
 	"context"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -33,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -59,6 +63,8 @@ type slowLinkStream struct {
 	failRenewalAt int
 	reset         bool
 	closed        bool
+	ended         time.Duration
+	streamEnd     time.Duration
 }
 
 func (s *slowLinkStream) Read(p []byte) (int, error) {
@@ -79,6 +85,7 @@ func (s *slowLinkStream) Write(p []byte) (int, error) {
 
 func (s *slowLinkStream) SetDeadline(t time.Time) error {
 	s.deadline = t
+	s.streamEnd = t.Sub(s.start)
 	return nil
 }
 
@@ -92,8 +99,9 @@ func (s *slowLinkStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *slowLinkStream) Reset() error { s.reset = true; return nil }
-func (s *slowLinkStream) Close() error { s.closed = true; return nil }
+func (s *slowLinkStream) Stat() network.Stats { return network.Stats{Opened: s.start} }
+func (s *slowLinkStream) Reset() error        { s.reset = true; return nil }
+func (s *slowLinkStream) Close() error        { s.closed = true; return nil }
 
 type slowLinkFixture struct {
 	handlers  *ConsensusHandlers
@@ -101,6 +109,9 @@ type slowLinkFixture struct {
 	fc        *mock_services.ForkChoiceStorageMock
 	roots     []common.Hash
 	envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	columns   solid.Uint64ListSSZ
+	tokens    float64
+	refill    float64
 }
 
 func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
@@ -108,6 +119,10 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	_, indiciesDB := setupStore(t)
 	store := tests.NewMockBlockReader()
 	_, cfg := getGloasEthClockAndConfig(t)
+	if clparams.GetBeaconConfig() == nil {
+		_, mainnetCfg := clparams.GetConfigsByNetwork(1)
+		clparams.InitGlobalStaticConfig(mainnetCfg)
+	}
 	tx, err := indiciesDB.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -127,11 +142,12 @@ func newSlowLinkFixture(t *testing.T) *slowLinkFixture {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
 	return &slowLinkFixture{
-		handlers:  NewConsensusHandlers(t.Context(), store, indiciesDB, h, &clparams.NetworkConfig{}, nil, cfg, nil, nil, fc, nil, nil, nil, true, nil),
+		handlers:  NewConsensusHandlers(t.Context(), store, indiciesDB, h, &clparams.NetworkConfig{}, nil, cfg, nil, nil, fc, nil, nil, nil, nil, true, nil),
 		blocks:    store,
 		fc:        fc,
 		roots:     roots,
 		envelopes: envelopes,
+		columns:   solid.NewUint64ListSSZFromSlice(int(cfg.NumberOfColumns), []uint64{0}),
 	}
 }
 
@@ -164,18 +180,50 @@ func (f *slowLinkFixture) envelopeCases() []slowLinkCase {
 	}
 }
 
+func (f *slowLinkFixture) rangeCases(startSlot uint64) []slowLinkCase {
+	return []slowLinkCase{
+		{"columns", communication.DataColumnSidecarsByRangeProtocolV1, &cltypes.ColumnSidecarsByRangeRequest{StartSlot: startSlot, Count: 1, Columns: f.columns}},
+		{"envelopes", communication.ExecutionPayloadEnvelopesByRangeProtocolV1, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: startSlot, Count: 1}},
+	}
+}
+
 func (f *slowLinkFixture) cases() []slowLinkCase {
 	return append(f.blockCases(), f.envelopeCases()...)
+}
+
+func (f *slowLinkFixture) reset(t *testing.T) {
+	cfg := f.handlers.beaconConfig
+	f.handlers.ctx = t.Context()
+	f.handlers.rateLimiter = newPeerRateLimiter()
+	f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
+}
+
+func newPeerTestStream(t *testing.T, tc slowLinkCase, peerID peer.ID) *envelopeHandlerStream {
+	t.Helper()
+	stream := newHandlerTestStream(t, tc.protocol, tc.request)
+	stream.conn = &remotePeerConn{peerID: peerID}
+	return stream
+}
+
+func (f *slowLinkFixture) start(t *testing.T, wg *sync.WaitGroup, tc slowLinkCase, peerID peer.ID, chunkTime time.Duration) *slowLinkStream {
+	t.Helper()
+	stream := &slowLinkStream{envelopeHandlerStream: *newPeerTestStream(t, tc, peerID), start: time.Now(), chunkTime: chunkTime}
+	wg.Go(func() {
+		f.handlers.handlers[stream.Protocol()](stream)
+		stream.ended = time.Since(stream.start)
+	})
+	synctest.Wait()
+	return stream
 }
 
 func (f *slowLinkFixture) serve(t *testing.T, tc slowLinkCase, stream *slowLinkStream) (elapsed time.Duration) {
 	t.Helper()
 	stream.envelopeHandlerStream = *newHandlerTestStream(t, tc.protocol, tc.request)
 	synctest.Test(t, func(t *testing.T) {
-		cfg := f.handlers.beaconConfig
-		f.handlers.ctx = t.Context()
-		f.handlers.rateLimiter = newPeerRateLimiter()
-		f.handlers.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-1000*cfg.SecondsPerSlot, common.Hash{}, cfg)
+		f.reset(t)
+		if f.refill > 0 {
+			setTokens(f.handlers.rateLimiter, stream, f.tokens, f.refill)
+		}
 		stream.start = time.Now()
 		f.handlers.handlers[stream.Protocol()](stream)
 		elapsed = time.Since(stream.start)
@@ -255,6 +303,23 @@ func TestBlockAndEnvelopeResponsesStopBetweenChunksOnceTheBudgetIsSpent(t *testi
 	}
 }
 
+func TestBlockRangeOfForkChoiceStopsOnceTheBudgetIsSpent(t *testing.T) {
+	f := newSlowLinkFixture(t)
+	f.handlers.beaconDB = tests.NewMockBlockReader()
+	for root, block := range f.fc.Blocks {
+		f.fc.Headers[root] = block.SignedBeaconBlockHeader().Header
+	}
+	f.fc.Ancestors[slowLinkStartSlot+slowLinkChunks-1] = forkchoice.ForkChoiceNode{Root: f.roots[slowLinkChunks-1]}
+	stream := &slowLinkStream{chunkTime: 9 * time.Second}
+
+	f.serve(t, f.blockCases()[0], stream)
+
+	require.Len(t, responseChunkEnds(t, stream.response.Bytes()), 4)
+	require.Len(t, stream.renewals, 4)
+	require.True(t, stream.closed)
+	require.False(t, stream.reset)
+}
+
 func TestBlockAndEnvelopeResponsesAreCutAtTheHardStop(t *testing.T) {
 	f := newSlowLinkFixture(t)
 	for _, timing := range []struct {
@@ -305,9 +370,9 @@ type hookedBlockReader struct {
 	onRead func()
 }
 
-func (r hookedBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r hookedBlockReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
 	r.onRead()
-	return r.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
+	return r.MockBlockReader.ReadBlockBySlotWithCoverage(ctx, tx, slot)
 }
 
 func (r hookedBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
