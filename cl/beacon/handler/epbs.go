@@ -1113,8 +1113,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	block, knownBlock := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot)
-	if knownBlock && block != nil {
+	if block, ok := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot); ok && block != nil {
 		if err := cltypes.ValidateExecutionPayloadEnvelopeBuilderIndex(block, signedEnvelope); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
@@ -1436,10 +1435,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		// A stored duplicate or failed custody lookup can bypass the import's
 		// column check. Busy and interrupted imports already checked custody.
 		if validation == BlockPublishingValidationGossip && contents == nil && gossipValidated && !integrationPending {
-			if !knownBlock || block == nil {
-				block, _ = a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
-			}
-			if (block != nil || errors.Is(err, forkchoice.ErrIgnore)) && !a.envelopeCustodyAvailable(block, gossipKey.BeaconBlockRoot) {
+			_, known := a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
+			if (known || errors.Is(err, forkchoice.ErrIgnore)) && !a.forkchoiceStore.IsBlobDataAvailable(gossipKey.BeaconBlockRoot) {
 				// A stored duplicate will fail normal admission on the retry. Allow
 				// only the matching signed envelope to resume its missing publication.
 				if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
@@ -1822,20 +1819,6 @@ func (a *ApiHandler) publishEnvelopeColumns(ctx context.Context, forkDigest comm
 	}
 	a.logger.Warn("failed to publish execution payload data columns", "slot", slot, "blockRoot", blockRoot, "columns", failed, "err", firstErr)
 	return fmt.Errorf("%w: %v: %w", errExecutionPayloadColumnPublish, failed, firstErr)
-}
-
-func (a *ApiHandler) envelopeCustodyAvailable(block *cltypes.SignedBeaconBlock, root common.Hash) bool {
-	if block == nil || block.Block == nil || block.Block.Body == nil {
-		return false
-	}
-	if columns := block.GetBlobKzgCommitments(); columns == nil || columns.Len() == 0 {
-		return true
-	}
-	if a.peerDas == nil {
-		return false
-	}
-	available, err := a.peerDas.IsDataAvailable(block.Block.Slot, root)
-	return err == nil && available
 }
 
 func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, consensus bool) error {

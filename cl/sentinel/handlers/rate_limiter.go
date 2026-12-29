@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/common"
 )
@@ -126,9 +128,14 @@ type peerRateLimiter struct {
 	buckets sync.Map // map[peerProtocolKey]*tokenBucket
 
 	concurrencyMu sync.Mutex
-	concurrency   map[peerProtocolKey]int // an idle peer has no entry
+	concurrency   map[peerProtocolKey]*openStreams // an idle peer has no entry
 
 	now func() time.Time
+}
+
+type openStreams struct {
+	count   int
+	running *semaphore.Weighted
 }
 
 const envelopeRebuildKey = "envelope_rebuild"
@@ -139,7 +146,7 @@ const blockRateBurst = 256
 func newPeerRateLimiter() *peerRateLimiter {
 	rl := &peerRateLimiter{
 		protocolLimits: make(map[string]protocolRateConfig),
-		concurrency:    make(map[peerProtocolKey]int),
+		concurrency:    make(map[peerProtocolKey]*openStreams),
 		now:            time.Now,
 	}
 
@@ -232,14 +239,31 @@ func (rl *peerRateLimiter) waitForTokens(ctx context.Context, peerID string, pro
 	}
 }
 
+func (rl *peerRateLimiter) startRequest(ctx context.Context, peerID string, protocol string) (running *semaphore.Weighted, waited time.Duration, err error) {
+	rl.concurrencyMu.Lock()
+	running = rl.concurrency[peerProtocolKey{peerID: peerID, protocol: protocol}].running
+	rl.concurrencyMu.Unlock()
+	if running.TryAcquire(1) {
+		return running, 0, nil
+	}
+	start := time.Now()
+	err = running.Acquire(ctx, 1)
+	return running, time.Since(start), err
+}
+
 func (rl *peerRateLimiter) acquireConcurrency(peerID string, protocol string) bool {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	if rl.concurrency[key] >= maxStreamsPerProtocol {
+	streams := rl.concurrency[key]
+	if streams == nil {
+		streams = &openStreams{running: semaphore.NewWeighted(maxConcurrentRequests)}
+		rl.concurrency[key] = streams
+	}
+	if streams.count >= maxStreamsPerProtocol {
 		return false
 	}
-	rl.concurrency[key]++
+	streams.count++
 	return true
 }
 
@@ -247,11 +271,11 @@ func (rl *peerRateLimiter) releaseConcurrency(peerID string, protocol string) {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 	rl.concurrencyMu.Lock()
 	defer rl.concurrencyMu.Unlock()
-	if rl.concurrency[key] <= 1 {
+	streams := rl.concurrency[key]
+	streams.count--
+	if streams.count == 0 {
 		delete(rl.concurrency, key)
-		return
 	}
-	rl.concurrency[key]--
 }
 
 // startCleanup runs a background goroutine that periodically evicts stale

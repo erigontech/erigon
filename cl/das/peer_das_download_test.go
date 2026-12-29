@@ -1881,18 +1881,21 @@ func TestRunDownloadDoesNotPublishOnAnArchiveNode(t *testing.T) {
 }
 
 func TestRunDownloadPublishesLiveRootWithBackfill(t *testing.T) {
-	for _, liveFirst := range []bool{false, true} {
+	for _, order := range []string{"backfill first", "live first", "before envelope"} {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := publishTestConfig()
 			block := fuluFetchedBlock(t, &cfg, 40)
 			r := newByRootRound(t, &cfg, 40, newPublishTestStore(&cfg), []fetchedBlock{block}, block.columns[0], block.columns[1])
 			live := &columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}
 			q := &r.d.blocksToCheckSync
-			if liveFirst {
+			switch order {
+			case "live first":
 				q.add(block.root, live, time.Time{})
+			case "before envelope":
+				q.addUntil(block.root, live, time.Time{}, time.Now().Add(time.Second))
 			}
 			q.add(block.root, &backfillColumnBlock{*live}, time.Time{})
-			if !liveFirst {
+			if order == "backfill first" {
 				q.add(block.root, live, time.Time{})
 			}
 			published := r.run(t)

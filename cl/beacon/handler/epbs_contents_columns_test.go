@@ -282,6 +282,13 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 	store := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, columnEmitter)
 	handler.columnStorage = &loggingColumnStorage{DataColumnStorage: store, f: f}
 	handler.peerDas = (&publishedColumnsFixture{handler: handler, columns: &hookedColumnStorage{DataColumnStorage: store}}).newPeerDas(t, clparams.CaplinConfig{})
+	f.forkchoice.IsBlobDataAvailableFn = func(root common.Hash) bool {
+		if blobCount == 0 {
+			return true
+		}
+		available, err := handler.peerDas.IsDataAvailable(slot, root)
+		return err == nil && available
+	}
 	custody, err := handler.peerDas.StateReader().GetMyCustodyColumns()
 	require.NoError(t, err)
 	require.Len(t, custody, 8, "the custody must be smaller than the column set, or storing only custody could not be told from storing all")

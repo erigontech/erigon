@@ -1022,6 +1022,78 @@ func countCheckpointRequests(t *testing.T, cfg *Cfg) *atomic.Int32 {
 	return &hits
 }
 
+func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
+	for _, test := range []struct {
+		name                            string
+		blockSlot, stateSlot, forkEpoch uint64
+	}{
+		{name: "genesis"},
+		{name: "genesis after empty slots", stateSlot: 3},
+		{name: "last block before the fork", blockSlot: 64, stateSlot: 72, forkEpoch: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, store, _ := newAnchorGateFixture(t)
+			hits := countCheckpointRequests(t, f.cfg)
+			anchorCfg := *f.cfg.beaconCfg
+			anchorCfg.GloasForkEpoch = test.forkEpoch
+			anchorState := state.New(&anchorCfg)
+			require.NoError(t, f.graph.parentState.CopyInto(anchorState))
+			f.graph.parentState = anchorState
+			header := f.graph.parentState.LatestBlockHeader()
+			header.Slot = test.blockSlot
+			f.graph.parentState.SetLatestBlockHeader(&header)
+			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
+			bid.Slot = test.blockSlot
+			if test.blockSlot == 0 {
+				bid.BlockHash = common.Hash{}
+				f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
+			}
+			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
+			require.NoError(t, f.graph.parentState.SetSlot(test.stateSlot))
+			f.graph.current = store.AnchorRoot()
+			anchor, err := store.GetStateAtBlockRoot(store.AnchorRoot())
+			require.NoError(t, err)
+			require.Equal(t, test.stateSlot, anchor.Slot())
+			require.Equal(t, test.blockSlot, anchor.LatestBlockHeader().Slot)
+			require.Equal(t, test.blockSlot, anchor.GetLatestExecutionPayloadBid().Slot)
+			require.Equal(t, bid.BlockHash, f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash)
+
+			recover := func(context.Context) error {
+				t.Error("the anchor has no envelope to recover")
+				return nil
+			}
+			for _, child := range []*cltypes.SignedBeaconBlock{f.empty, f.full} {
+				require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, child))
+			}
+			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
+
+			require.Zero(t, f.sentinel.calls)
+			require.Zero(t, hits.Load())
+		})
+	}
+}
+
+func TestFirstBlockWithMissingParentSkipsKnownBlock(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	known := f.childOf(f.full, f.full.Block.Slot+1, false)
+	f.graph.parents[rootOf(t, known)] = known
+	missing := f.childOf(known, known.Block.Slot+1, false)
+	orphan := f.childOf(missing, missing.Block.Slot+1, false)
+
+	require.Nil(t, firstBlockWithMissingParent(f.cfg, []*cltypes.SignedBeaconBlock{known}, nil))
+	require.Same(t, orphan, firstBlockWithMissingParent(f.cfg, []*cltypes.SignedBeaconBlock{known, orphan}, nil))
+}
+
+func TestChainTipBatchDoesNotRejectKnownBlockWithUnknownParent(t *testing.T) {
+	f := newEnvelopeGateFixture(t, true)
+	known := f.childOf(f.full, f.full.Block.Slot+1, false)
+	f.graph.parents[rootOf(t, known)] = known
+
+	_, rejected := f.run(t, 5*time.Second, known)
+
+	require.Empty(t, rejected)
+}
+
 func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
 	hits := countCheckpointRequests(t, f.cfg)

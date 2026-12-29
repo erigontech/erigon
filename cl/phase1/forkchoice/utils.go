@@ -94,7 +94,6 @@ func (f *ForkChoiceStore) runQueuedWork(work queuedWork) {
 	for _, pruneSlot := range work.prunes {
 		if err := f.forkGraph.Prune(pruneSlot); err != nil {
 			log.Warn("Failed to prune fork graph", "pruneSlot", pruneSlot, "err", err)
-			continue
 		}
 		f.pruneOptimisticPayloads()
 		f.pruneExecutionPayloadFirstSeen(pruneSlot)

@@ -2057,6 +2057,21 @@ func TestStoredDuplicateNeedsCustodyBeforePublication(t *testing.T) {
 	}
 }
 
+func TestEnvelopePublicationPreservesDifferentRetry(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	key := executionPayloadEnvelopeGossipKey{BeaconBlockRoot: f.root, BuilderIndex: f.signedEnvelope.Message.BuilderIndex}
+	other := *f.signedEnvelope
+	other.Signature[0] ^= 1
+	root, err := other.HashSSZ()
+	require.NoError(t, err)
+	retry := executionPayloadEnvelopeRetry{EnvelopeRoot: root, GossipRequired: true}
+	f.handler.recordExecutionPayloadEnvelopeRetry(key, retry)
+	f.handler.finishExecutionPayloadEnvelopePublication(key, f.signedEnvelope)
+	got, ok := f.handler.executionPayloadEnvelopeRetries.Peek(key)
+	require.True(t, ok)
+	require.Equal(t, retry, got)
+}
+
 func TestBusyPostCompletesGossipRetry(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 2)
 	f.expirePendingLocal()

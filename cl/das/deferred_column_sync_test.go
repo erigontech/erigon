@@ -176,7 +176,7 @@ func TestDeferredColumnSyncQueueRetryLaterAfterForgetLeavesNoEntry(t *testing.T)
 	queue, root := queuedRoot(t)
 	queue.start([]common.Hash{root})
 	block := queue.entries[root].block
-	queue.forget(root)
+	require.True(t, queue.forgetIfCurrent(root, queue.entries[root].block))
 
 	queue.retryLater(root, block, time.Unix(1000, 0), 12*time.Second)
 
@@ -189,7 +189,7 @@ func TestDeferredColumnSyncQueueFailedAfterForgetLeavesNoEntry(t *testing.T) {
 	queue, root := queuedRoot(t)
 	now := time.Unix(1000, 0)
 	queue.start([]common.Hash{root})
-	queue.forget(root)
+	require.True(t, queue.forgetIfCurrent(root, queue.entries[root].block))
 
 	queue.failed(root, now, 12*time.Second, 32)
 
@@ -361,16 +361,20 @@ func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testin
 	}
 }
 
-func TestDeferredColumnSyncQueueBackfillReplacesTheEntryQueuedBeforeTheEnvelope(t *testing.T) {
+func TestDeferredColumnSyncQueueBackfillKeepsTheLiveEntryQueuedBeforeTheEnvelope(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	block, root := fuluColumnBlock(t, &cfg, 1)
 	queue := &deferredColumnSyncs{}
 	first := time.Unix(1000, 0)
 	queue.addUntil(root, block, first, first.Add(time.Second))
 
-	queue.add(root, &backfillColumnBlock{newColumnSyncBlock(block, root)}, first)
+	stored := newColumnSyncBlock(block, root)
+	stored.signature[0] ^= 1
+	queue.add(root, &backfillColumnBlock{stored}, first.Add(time.Minute))
 
-	require.True(t, queue.isBackfill(root))
+	require.False(t, queue.isBackfill(root))
+	require.Equal(t, first, nextAttempt(queue, root))
+	require.Equal(t, block.BlockSignature(), queue.entries[root].block.BlockSignature())
 	require.Zero(t, queue.entries[root].expires)
 }
 
@@ -417,7 +421,9 @@ func TestDeferredColumnSyncQueueKeepsTheEntryOfAnEnvelopeThatCameFirst(t *testin
 	first := time.Unix(1000, 0)
 	queue.add(root, block, first)
 
-	queue.addUntil(root, block, first.Add(-time.Second), first.Add(time.Second))
+	other := newColumnSyncBlock(block, root)
+	queue.addUntil(root, &other, first.Add(-time.Second), first.Add(time.Second))
+	require.Same(t, block, queue.entries[root].block)
 
 	require.Equal(t, first, nextAttempt(queue, root))
 	require.Zero(t, queue.entries[root].expires)
@@ -784,7 +790,7 @@ func TestDeferredColumnSyncPrioritiseFirstAttemptHoldsOncePerQueuedRoot(t *testi
 	require.False(t, moved)
 	require.Empty(t, queue.wake)
 
-	queue.forget(root)
+	require.True(t, queue.forgetIfCurrent(root, queue.entries[root].block))
 	block, _ := fuluColumnBlockWithBlobs(t, &clparams.MainnetBeaconConfig, 1, 9)
 	queue.add(root, block, now.Add(time.Hour))
 	hold, _, _ = queue.prioritiseFirstAttempt(root, now)

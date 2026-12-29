@@ -542,7 +542,8 @@ func TestBackfillCustodyColumnsSideBranchBlocksDoNotStallCanonicalBlocks(t *test
 		for _, root := range f.queuedRoots() {
 			if _, isSide := sideSlots[root]; !isSide {
 				served[root] = true
-				f.d.blocksToCheckSync.forget(root)
+				q := &f.d.blocksToCheckSync
+				require.True(t, q.forgetIfCurrent(root, q.entries[root].block))
 			}
 		}
 	}

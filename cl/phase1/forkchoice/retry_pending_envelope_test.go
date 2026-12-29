@@ -36,6 +36,7 @@ import (
 	das_mock "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/hashicorp/golang-lru/v2"
 )
 
@@ -502,6 +503,37 @@ func envelopeApplyBusy(f *ForkChoiceStore, root common.Hash) bool {
 	return busy
 }
 
+func TestBusyEnvelopeKeepsHolderInFlight(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, _ := newRetryPendingStore(t, nil)
+	f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	f.engine = engine
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+			close(started)
+			<-ctx.Done()
+			return execution_client.PayloadStatusNone, ctx.Err()
+		})
+	done := make(chan error, 1)
+	go func() { done <- f.OnExecutionPayload(ctx, envelope, false, true) }()
+	awaitSignal(t, started, "holder in NewPayload")
+	waitCtx, stop := context.WithCancel(t.Context())
+	defer stop()
+	waiting := applyWaitingWithContext(t, waitCtx, f, root)
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	require.True(t, f.ExecutionPayloadApplyInFlight(root))
+	stop()
+	awaitSignal(t, waiting, "canceled waiter")
+	cancel()
+	require.Error(t, <-done)
+	require.False(t, f.ExecutionPayloadApplyInFlight(root))
+}
+
 func TestEnvelopeApplyBoundsWaitersAcrossOrigins(t *testing.T) {
 	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
@@ -626,12 +658,21 @@ func TestPersistedEnvelopeOnlySkipsAdmissionForDuplicateImport(t *testing.T) {
 	case <-signal.waiting:
 		t.Fatal("stored duplicate waited for admission")
 	}
+	go func() { _, err := f.applyLocalSelfBuildEnvelope(signal, envelope, queueMissingEnvelope); done <- err }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-signal.waiting:
+		t.Fatal("stored local duplicate waited for admission")
+	}
 	waiting := applyWaitingAtTheGate(t, f, root)
 	defer func() {
 		f.envelopeApplyAdmissions.Finish(holder, false)
 		awaitSignal(t, waiting, "the admitted waiter")
 	}()
 	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), errBeforeFinalizedSlot)
 }
 
 func TestBusyPendingEnvelopeKeepsProbeInterval(t *testing.T) {
@@ -975,13 +1016,12 @@ func TestBusyEnvelopeDoesNotParkSettledRoots(t *testing.T) {
 	for _, rejected := range []bool{false, true} {
 		f, pending := newRetryPendingStore(t, nil)
 		f.forkGraph = payloadVoteForkGraph{hasEnvelope: !rejected, rejectedEnvelopes: map[common.Hash]bool{root: rejected}}
-		applied, err := f.deferEnvelopeApplyLocked(envelope, ErrExecutionPayloadEnvelopeAdmissionBusy, f.addPendingEnvelope)
+		err := f.deferEnvelopeApplyLocked(envelope, ErrExecutionPayloadEnvelopeAdmissionBusy, f.addPendingEnvelope)
 		if rejected {
 			require.ErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
 		} else {
 			require.NoError(t, err)
 		}
-		require.False(t, applied)
 		require.False(t, pending.Contains(root))
 		require.Empty(t, f.PendingEnvelopeRetryWake())
 	}

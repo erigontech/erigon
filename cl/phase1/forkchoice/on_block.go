@@ -1024,16 +1024,16 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 	}
 }
 
-func (f *ForkChoiceStore) addPendingEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+func (f *ForkChoiceStore) addPendingEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	f.pendingEnvelopeMu.Lock()
 	defer f.pendingEnvelopeMu.Unlock()
-	return f.pendingEnvelopes.Add(root, envelope)
+	f.pendingEnvelopes.Add(root, envelope)
 }
 
-func (f *ForkChoiceStore) addPendingLocalEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+func (f *ForkChoiceStore) addPendingLocalEnvelope(root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	f.pendingEnvelopeMu.Lock()
 	defer f.pendingEnvelopeMu.Unlock()
-	return f.pendingLocalSelfBuildEnvelopes.Add(root, envelope)
+	f.pendingLocalSelfBuildEnvelopes.Add(root, envelope)
 }
 
 // A retry can finish after a replacement was parked for the same root.
@@ -1056,6 +1056,7 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 		return
 	}
 	if !local {
+		f.dropInvalidGossipEnvelope(blockRoot, pending, err)
 		f.forgetPendingEnvelopeArrival(pending)
 	}
 	f.removePendingEnvelope(blockRoot, pending, local)

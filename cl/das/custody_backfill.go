@@ -34,7 +34,8 @@ const maxBackfillQueued = 32
 
 type slotRange struct{ from, to uint64 }
 
-// Keep the backfill origin distinct for retry limits and blob recovery holds.
+// A stored payload takes precedence over a later EMPTY check. A mixed request
+// keeps this evidence even though it still publishes columns for its live caller.
 type backfillColumnBlock struct{ columnSyncBlock }
 
 // BackfillCustodyColumns queues the custody columns that the stored blocks between fromSlot and
