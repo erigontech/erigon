@@ -9,14 +9,13 @@ is needed.
 
 ```bash
 make erigon
-./build/bin/erigon --chain=dev --datadir=dev \
-  --beacon.api=beacon,validator,node,config
+./build/bin/erigon --chain=dev --datadir=dev
 ```
 
 This starts a node that:
 
 - Creates a PoS genesis with 64 validators (Deneb fork from genesis)
-- Runs the embedded Caplin consensus layer
+- Runs Caplin with the `beacon,node,validator,config,events` API namespaces enabled
 - Proposes a block every 6 seconds (one per slot)
 - Executes blocks through the standard EL pipeline
 
@@ -25,7 +24,6 @@ This starts a node that:
 | Flag                                        | Default  | Description                                                                      |
 |---------------------------------------------|----------|----------------------------------------------------------------------------------|
 | `--chain=dev`                               | —        | **Required.** Enables dev mode with PoS genesis.                                 |
-| `--beacon.api=beacon,validator,node,config` | —        | **Required.** Enables the Beacon API endpoints used by the embedded validator.   |
 | `--dev-validator-seed`                      | `devnet` | Deterministic seed for BLS key derivation. Change to run independent dev chains. |
 | `--dev-validator-count`                     | `64`     | Number of genesis validators.                                                    |
 | `--dev.slot-time`                           | `6`      | Seconds per slot (2 to 3600). Lower values produce blocks faster.                |
@@ -45,7 +43,6 @@ For faster iteration during development, set a 2-second slot time:
 
 ```bash
 ./build/bin/erigon --chain=dev --datadir=dev \
-  --beacon.api=beacon,validator,node,config \
   --dev.slot-time=2 \
   --http.api=eth,erigon,web3,net,debug,trace,txpool
 ```

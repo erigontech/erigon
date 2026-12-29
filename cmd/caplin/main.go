@@ -76,8 +76,8 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	if _, err := debug.SetupSimple(ctx, cliCtx, true /* root logger */); err != nil {
 		return err
 	}
-	config := newCaplinConfig(cliCtx, cfg)
-	if err := config.BeaconAPIRouter.UnwrapEndpointsList(cfg.AllowedEndpoints); err != nil {
+	config, err := newCaplinConfig(cliCtx, cfg)
+	if err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cfg.LogLvl), log.StderrHandler))
@@ -109,8 +109,8 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 
-func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
-	return clparams.CaplinConfig{
+func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) (clparams.CaplinConfig, error) {
+	config := clparams.CaplinConfig{
 		BeaconAPIRouter: beacon_router_configuration.RouterConfiguration{
 			Protocol:                  cfg.BeaconProtocol,
 			Address:                   cfg.BeaconAddr,
@@ -148,4 +148,6 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.
 		BootstrapNodes:            cfg.Bootnodes,
 		StaticPeers:               cfg.StaticPeers,
 	}
+	err := config.BeaconAPIRouter.UnwrapEndpointsList(cfg.AllowedEndpoints)
+	return config, err
 }

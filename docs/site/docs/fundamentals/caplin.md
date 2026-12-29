@@ -103,7 +103,7 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 |------|---------|-------------|
 | `--beacon.api.addr` | `localhost` | Listening address for the Beacon API |
 | `--beacon.api.port` | `5555` | Listening port for the Beacon API |
-| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports, such as a proxy or container service name. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
+| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports. Use the ASCII (Punycode) form for internationalized names. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
 | `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Every cross-origin POST requires an exact origin such as `https://dashboard.example` and an allowed method, even for queries such as `validator_balances`. For credentialed requests, list exact origins only. |
 | `--beacon.api.cors.allow-methods` | `GET, POST, PUT, DELETE, OPTIONS` | CORS allowed methods |
 | `--beacon.api.cors.allow-credentials` | `false` | Allow credentials in CORS requests |
@@ -113,9 +113,11 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 | `--beacon.api.idle.timeout` | `25` | Idle timeout in seconds for embedded Caplin. Standalone Caplin uses the write timeout. |
 | `--beacon.api.preserve-graffiti` | `false` | Use validator-supplied graffiti exactly as given, without prefixing the EL+CL client identification segment |
 
-For JSON POST requests, set `Content-Type: application/json` (for example, `curl -H 'Content-Type: application/json' -d '[]'`). For SSZ, use `application/octet-stream` on endpoints that support it. The default form encoding from `curl -d` returns HTTP 415.
+For JSON POST requests, set `Content-Type: application/json` (for example, `curl -H 'Content-Type: application/json' -d '[]'`). For SSZ, use `application/octet-stream` on endpoints that support it. The default form encoding from `curl -d` returns HTTP 415 for non-empty POST bodies.
 
-The API is not served until you enable it with `--beacon.api=<namespaces>`; see [Caplin for staking](../staking/caplin) for the full namespace list.
+Behind a reverse proxy, preserve the original `Host` header (in nginx, `proxy_set_header Host $http_host;`) and add the public hostname to `--beacon.api.vhosts`. Rewriting the host can cause browser POST requests to return HTTP 403.
+
+Enable the API with `--beacon.api=<namespaces>`. In dev mode, `--chain=dev` enables `beacon,node,validator,config,events` automatically. See [Caplin for staking](../staking/caplin) for the full namespace list.
 
 By default, block-production requests that include a `graffiti` value have the [client-version graffiti standard](https://github.com/ethereum/execution-apis/blob/main/src/engine/identification.md)'s identification segment (execution and consensus client codes and commit prefixes, e.g. `EGab48CN5c2c`) prefixed to them, truncating the supplied graffiti to fit the 32-byte field if needed. Set `--beacon.api.preserve-graffiti` to use the supplied graffiti as decoded instead, with no prefix or truncation. A supplied `graffiti` value shorter than 32 bytes is right-padded (its bytes come first, zero bytes fill the rest) under both settings.
 

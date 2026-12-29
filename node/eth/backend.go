@@ -978,7 +978,7 @@ func New(
 		// Start embedded dev validator if configured.
 		if caplinConfig.DevValidatorSeed != "" {
 			go func() {
-				beaconURL := devBeaconURL(caplinConfig.BeaconAPIRouter.Address)
+				beaconURL := devBeaconURL(caplinConfig.BeaconAPIRouter.Address, caplinConfig.BeaconAPIRouter.Protocol)
 				validatorCount := caplinConfig.DevValidatorCount
 				if validatorCount == 0 {
 					validatorCount = 64
@@ -1686,11 +1686,16 @@ func newMCPRPCServer(apis []rpc.API, cfg *httpcfg.HttpCfg, logger log.Logger) (*
 	return srv, nil
 }
 
-func devBeaconURL(addr string) string {
+func devBeaconURL(addr, protocol string) string {
 	if addr == "" {
-		addr = "127.0.0.1:5555"
-	} else if host, port, err := net.SplitHostPort(addr); err == nil && host == "" {
-		addr = net.JoinHostPort("127.0.0.1", port)
+		addr = ":5555"
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil && host == "" {
+		host = "127.0.0.1"
+		if protocol == "tcp6" {
+			host = "::1"
+		}
+		addr = net.JoinHostPort(host, port)
 	}
 	return "http://" + addr
 }

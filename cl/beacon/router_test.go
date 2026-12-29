@@ -112,34 +112,41 @@ func TestBeaconHTTPPreflight(t *testing.T) {
 			router.ServeHTTP(w, r)
 			if tc.want == "" {
 				require.Equal(t, http.StatusForbidden, w.Code)
-			}
-			require.Equal(t, tc.want, w.Header().Get("Access-Control-Allow-Origin"))
-			if tc.want != "" {
+				require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+				require.JSONEq(t, `{"code":403,"message":"origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods"}`, w.Body.String())
+			} else {
+				require.Equal(t, http.StatusOK, w.Code)
 				require.Equal(t, tc.method, w.Header().Get("Access-Control-Allow-Methods"))
 				require.Equal(t, "Content-Type", w.Header().Get("Access-Control-Allow-Headers"))
 			}
+			require.Equal(t, tc.want, w.Header().Get("Access-Control-Allow-Origin"))
 		})
 	}
 }
 
-func TestBeaconHTTPHealth(t *testing.T) {
+func TestBeaconHTTPHostCheck(t *testing.T) {
 	router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), beacon_router_configuration.RouterConfiguration{})
+	}), beacon_router_configuration.RouterConfiguration{VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example"}})
 	for _, tc := range []struct {
-		method, host  string
-		minor, status int
+		method, host, origin string
+		minor, status        int
 	}{
-		{"GET", "", 0, 204},
-		{"HEAD", "", 0, 204},
-		{"GET", "", 1, 403},
-		{"GET", ":5555", 0, 403},
-		{"GET", "other.example", 0, 403},
-		{"GET", "localhost", 1, 204},
+		{"GET", "", "", 0, 204},
+		{"HEAD", "", "", 0, 204},
+		{"POST", "", "", 0, 403},
+		{"GET", "", "", 1, 403},
+		{"GET", ":5555", "", 0, 403},
+		{"GET", "other.example", "", 0, 403},
+		{"GET", "bücher.example", "", 1, 403},
+		{"GET", "xn--bcher-kva.example", "", 1, 204},
+		{"GET", "localhost", "https://dashboard.example", 1, 204},
 	} {
-		r := httptest.NewRequestWithContext(t.Context(), tc.method, "/eth/v1/node/health", nil)
+		r := httptest.NewRequestWithContext(t.Context(), tc.method, "/", nil)
 		r.Host, r.ProtoMinor = tc.host, tc.minor
-		r.Header.Set("Origin", "https://dashboard.example")
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
 		require.Equal(t, tc.status, w.Code, "%+v", tc)
@@ -147,21 +154,38 @@ func TestBeaconHTTPHealth(t *testing.T) {
 	}
 }
 
-func TestBeaconHTTPChunkedBody(t *testing.T) {
-	router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}), beacon_router_configuration.RouterConfiguration{})
+func TestBeaconHTTPBody(t *testing.T) {
 	for _, tc := range []struct {
-		body   string
-		status int
-	}{{"", 204}, {"[]", 415}} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost/", io.NopCloser(strings.NewReader(tc.body)))
-		r.TransferEncoding = []string{"chunked"}
-		r.Header.Set("Content-Type", "text/plain")
-		require.EqualValues(t, -1, r.ContentLength)
+		method, media, body string
+		chunked             bool
+		status              int
+	}{
+		{"POST", "text/plain", "", false, 204},
+		{"POST", "text/plain", "", true, 204},
+		{"POST", "text/plain", "[]", true, 415},
+		{"POST", "application/json", "[]", true, 204},
+		{"POST", "application/octet-stream", "\x00\x01", true, 204},
+		{"GET", "text/plain", "body", false, 204},
+	} {
+		var body []byte
+		var err error
+		router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusNoContent)
+		}), beacon_router_configuration.RouterConfiguration{})
+		r := httptest.NewRequestWithContext(t.Context(), tc.method, "http://localhost/", strings.NewReader(tc.body))
+		if tc.chunked {
+			r.TransferEncoding = []string{"chunked"}
+			r.ContentLength = -1
+		}
+		r.Header.Set("Content-Type", tc.media)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
-		require.Equal(t, tc.status, w.Code)
+		require.Equal(t, tc.status, w.Code, "%+v", tc)
+		require.NoError(t, err)
+		if tc.status == http.StatusNoContent {
+			require.Equal(t, tc.body, string(body))
+		}
 	}
 }
 
@@ -181,7 +205,8 @@ func TestBeaconHTTPServiceName(t *testing.T) {
 		beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), cfg).ServeHTTP(w, r)
 		require.Equal(t, tc.status, w.Code)
 		if tc.status == 403 {
-			require.Contains(t, w.Body.String(), "--beacon.api.vhosts")
+			require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			require.JSONEq(t, `{"code":403,"message":"host not allowed, check --beacon.api.vhosts"}`, w.Body.String())
 		}
 	}
 }

@@ -624,6 +624,7 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
 * `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 * `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   * Default: `false`
+* `--beacon.api.vhosts value` accepts a comma-separated list of additional exact hostnames without ports, such as `consensus,proxy.local`. By default, Caplin accepts localhost, IP addresses and the configured listen name.
 * `--beacon.api.read.timeout value`: HTTP read timeout for the Beacon API server, in seconds.
   * Default: `5`
 * `--beacon.api.write.timeout value`: HTTP write timeout for the Beacon API server, in seconds.

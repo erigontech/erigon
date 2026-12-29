@@ -31,6 +31,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -74,7 +75,7 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	hosts := []string{"localhost", bind}
 	for _, name := range routerCfg.VirtualHosts {
 		name = strings.TrimSpace(name)
-		if name == "" || strings.ContainsAny(name, "*/: \t") {
+		if name == "" || strings.ContainsAny(name, "*:") || !httpguts.ValidHostHeader(name) {
 			log.Warn("[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "host", name)
 			continue
 		}
@@ -83,11 +84,11 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	protection := http.NewCrossOriginProtection()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !allowedHost(r, hosts) {
-			http.Error(w, "host not allowed, check --beacon.api.vhosts", http.StatusForbidden)
+			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("host not allowed, check --beacon.api.vhosts")).WriteTo(w)
 			return
 		}
 		if !allowOrigin(protection, routerCfg, r) {
-			http.Error(w, "origin not allowed", http.StatusForbidden)
+			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods")).WriteTo(w)
 			return
 		}
 		mux.ServeHTTP(w, r)
