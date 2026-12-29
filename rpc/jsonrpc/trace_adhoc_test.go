@@ -3997,11 +3997,36 @@ func TestTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 	block := &rpc.BlockNumberOrHash{BlockNumber: &latest}
 
 	t.Run("budget used up", func(t *testing.T) {
-		// The second call gets the 50,000 left, so the third finds the budget used up.
+		// The second call spends more than the 50,000 left, so the third finds the budget used up.
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: 150_000})
 		_, err := api.CallMany(t.Context(), calls, block, callConfig, nil)
 		require.ErrorContains(t, err, "--rpc.gascap")
 		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+	})
+	t.Run("a started call keeps its gas limit", func(t *testing.T) {
+		writer := common.HexToAddress("0x00000000000000000000000000000000000000ad")
+		writeTwoSlots := hexutil.Bytes(hexutil.MustDecode("0x60016000556001600155"))
+		overrides := ethapi.StateOverrides{
+			accounts.InternAddress(burner): {Code: &code},
+			accounts.InternAddress(writer): {Code: &writeTwoSlots},
+		}
+		write := `[{"to":"0x00000000000000000000000000000000000000ad","gas":"0x186a0"},["trace"]]`
+		callMany := func(gasCap uint64, calls string) []*TraceCallResult {
+			api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: gasCap})
+			results, err := api.CallMany(t.Context(), json.RawMessage(calls), block, &TraceCallConfig{StateOverrides: &overrides}, nil)
+			require.NoError(t, err)
+			return results
+		}
+		alone := callMany(150_000, "["+write+"]")
+		require.Empty(t, alone[0].Trace[0].Error)
+		// The burner leaves less than the write needs, then less than its intrinsic gas.
+		for _, gasCap := range []uint64{150_000, 100_001} {
+			results := callMany(gasCap, "["+burn+","+write+"]")
+			require.Len(t, results, 2)
+			require.Equal(t, alone[0].Trace[0].Action, results[1].Trace[0].Action)
+			require.Equal(t, alone[0].Trace[0].Result, results[1].Trace[0].Result)
+			require.Empty(t, results[1].Trace[0].Error)
+		}
 	})
 	t.Run("no gas cap", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})

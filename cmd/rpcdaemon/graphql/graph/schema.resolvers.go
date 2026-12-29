@@ -52,6 +52,14 @@ func (r *blockResolver) Miner(ctx context.Context, obj *model.Block, block *uint
 	return r.resolveAccount(ctx, obj.Miner.Address, obj.Miner.BlockNum, obj.Miner.BlockHash, block)
 }
 
+// OmmerAt is the resolver for the ommerAt field.
+func (r *blockResolver) OmmerAt(ctx context.Context, obj *model.Block, index int) (*model.Block, error) {
+	if index < 0 || index >= len(obj.Ommers) {
+		return nil, nil
+	}
+	return obj.Ommers[index], nil
+}
+
 // TransactionAt is the resolver for the transactionAt field.
 func (r *blockResolver) TransactionAt(ctx context.Context, obj *model.Block, index int) (*model.Transaction, error) {
 	if index < 0 || index >= len(obj.Transactions) {

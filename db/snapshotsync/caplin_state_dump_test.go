@@ -339,6 +339,20 @@ func TestDumpCaplinStateWritesFilesAfterIncompleteRange(t *testing.T) {
 	require.Equal(t, []Range{{from: 0, to: 5_000}, {from: 10_000, to: 20_000}, {from: 20_000, to: 30_000}, {from: 30_000, to: 40_000}, {from: 40_000, to: 50_000}}, snapshots.coveredRangesForType(kv.BlockRoot))
 }
 
+func TestDumpCaplinStateRefusesARangeItsFileNameCannotHold(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
+	dumpAndReopen(t, snapshots, dirs, 500, 500)
+
+	dumpErr := snapshots.DumpCaplinState(context.Background(), 10_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New())
+	require.NoError(t, snapshots.OpenFolder())
+
+	root, err := snapshots.Get(kv.BlockRoot, 0)
+	require.NoError(t, err)
+	require.Zero(t, binary.BigEndian.Uint64(root), "slot 0 returns its own root")
+	require.NoError(t, dumpErr)
+	require.Equal(t, []Range{{0, 500}}, snapshots.coveredRangesForType(kv.BlockRoot))
+}
+
 func TestMissingRanges(t *testing.T) {
 	require.Equal(t, []Range(nil), missingRanges([]Range{{from: 0, to: 100}}, 100), "fully covered → nothing missing")
 	require.Equal(t, []Range{{from: 0, to: 100}}, missingRanges(nil, 100), "empty → all missing")

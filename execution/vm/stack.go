@@ -232,12 +232,13 @@ func (st stackView) len() int {
 	return st.s.top
 }
 
-// frameStacks holds the operand stacks of an EVM's active frames. A frame is suspended
-// while its callee runs, so the callee's stack starts right above the caller's top and
-// memory grows with the items the frames hold, not with the call depth.
-type frameStacks struct {
+// callStack holds an EVM's active call frames and their operand stacks. A frame is
+// suspended while its callee runs, so the callee's operand stack starts right above the
+// caller's top and memory grows with the items the frames hold, not with the call depth.
+type callStack struct {
 	chunks []*stackChunk
 	spans  []stackSpan
+	frames []callFrame
 }
 
 const stackChunkLen = 2 * stackLimit
@@ -249,9 +250,9 @@ type stackSpan struct {
 	stack       *Stack
 }
 
-var frameStacksPool = sync.Pool{New: func() any { return new(frameStacks) }}
+var callStackPool = sync.Pool{New: func() any { return new(callStack) }}
 
-func (f *frameStacks) push(st *Stack) {
+func (f *callStack) push(st *Stack) {
 	chunk, base := 0, 0
 	if n := len(f.spans); n > 0 {
 		caller := f.spans[n-1]
@@ -267,8 +268,8 @@ func (f *frameStacks) push(st *Stack) {
 	f.spans = append(f.spans, stackSpan{chunk: chunk, base: base, stack: st})
 }
 
-// pop releases the newest frame's stack and reports whether no frame is left.
-func (f *frameStacks) pop() bool {
+// pop releases the newest frame's operand stack and reports whether no frame is left.
+func (f *callStack) pop() bool {
 	n := len(f.spans) - 1
 	f.spans[n].stack.data = nil
 	f.spans[n] = stackSpan{}
