@@ -96,6 +96,8 @@ type pruneGatingAPIs struct {
 	trace   *TraceAPIImpl
 	// rwDB lets a test remove data the stored prune mode only claims is gone.
 	rwDB kv.TemporalRwDB
+	// tester builds more APIs over the same node, with empty caches.
+	tester *execmoduletester.ExecModuleTester
 }
 
 type pruneGatingRef struct {
@@ -824,6 +826,7 @@ func newPruneGatingAPIs(m *execmoduletester.ExecModuleTester) pruneGatingAPIs {
 	apis.overlay = NewOverlayAPI(otsBase, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, apis.ots)
 	apis.trace = NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	apis.rwDB = m.DB
+	apis.tester = m
 	return apis
 }
 
@@ -916,9 +919,13 @@ func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneG
 	require.NoError(t, tx.Commit())
 
 	old := c.Blocks[prunedHistoryOldBlockIdx]
-	requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
-	if cfg.receiptCache {
-		requirePersistedReceipts(t, m, old)
+	if cfg.mode.History.PruneTo(prunedHistoryChainLen) > 0 {
+		requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
+		if cfg.receiptCache {
+			requirePersistedReceipts(t, m, old)
+		}
+	} else {
+		requireRetiredAbove(t, m, kv.RCacheDomain, old.NumberU64())
 	}
 
 	ref := func(b *types.Block) pruneGatingRef {

@@ -1336,8 +1336,22 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	}), nil
 }
 
+// seekReceiptCache returns the encoded receipt of txNum. A txNum below the retained cache is a miss, not an error:
+// state history can reach further back than the cache, and the caller can re-execute the transaction.
+func seekReceiptCache(tx kv.TemporalTx, txNum uint64) ([]byte, bool, error) {
+	afterTx := txNum + 1 // history stores the value before the change
+	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, afterTx)
+	if err != nil {
+		if start, startErr := tx.Debug().HistoryStartFrom(kv.RCacheDomain); startErr == nil && afterTx < start {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return v, ok, nil
+}
+
 func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
-	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
+	v, ok, err := seekReceiptCache(tx, query.TxNum)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1435,7 +1449,7 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, txNum+1)
+		v, ok, err := seekReceiptCache(tx, txNum)
 		if err != nil {
 			return nil, err
 		}
