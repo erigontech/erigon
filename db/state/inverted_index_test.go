@@ -1990,6 +1990,20 @@ func TestInvertedIndexChunks(t *testing.T) {
 		require.Greater(t, n, uint64(4))
 		requireIIChunks(t, tx, table, m)
 	})
+	t.Run("append_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 6)
+		first, err := tx.GetOne(table, []byte{})
+		require.NoError(t, err)
+		require.Equal(t, binary.BigEndian.AppendUint64(nil, 5), first)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_middle_chunk", func(t *testing.T) {
+		tx, table, m := setup(t)
+		txNums := m["k"]
+		iiChunkAdd(t, tx, table, m, "k", txNums[1500], txNums[1500]+1)
+		requireIIChunks(t, tx, table, m)
+	})
 	t.Run("merge_below_last_chunk", func(t *testing.T) {
 		tx, table, m := setup(t)
 		txNums := m["k"]
@@ -2018,6 +2032,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 			require.NoError(t, tx.Put(ii.ValuesTable, []byte("k"), binary.BigEndian.AppendUint64(nil, n)))
 			m.add("k", n)
 		}
+		requireIIChunks(t, tx, ii.ValuesTable, m)
+		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 12, 13)
 		requireIIChunks(t, tx, ii.ValuesTable, m)
 		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 15, 20)
 		iiChunkDelete(t, tx, ii.ValuesTable, m, "k", 9, 16)
