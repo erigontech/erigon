@@ -1685,8 +1685,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	// cleanAfterMerge: recalc's reclaim skips the generation it holds, and v.Close drops
 	// the pin so the actual unlink (of each segment's .seg + indexes) happens off-lock —
 	// or defers to the true watermark if another reader still holds the generation.
+	v := s.View()
 	func() {
-		v := s.View()
 		defer v.Close()
 		s.dirtyLock.Lock()
 		defer s.dirtyLock.Unlock()
