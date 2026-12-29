@@ -128,6 +128,10 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			m.dataColumnSidecar.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.DataColumnSidecar]).AnyTimes()
 			m.dataColumnSidecar.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.DataColumnSidecar](processed)).AnyTimes()
 		}},
+		{clgossip.TopicNameExecutionPayload, func(m *registryServiceMocks, processed *int) {
+			m.executionPayload.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.SignedExecutionPayloadEnvelope]).AnyTimes()
+			m.executionPayload.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.SignedExecutionPayloadEnvelope](processed)).AnyTimes()
+		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
 			gm, m := newGossipManagerWithOneService(t, tc.topic)
@@ -193,7 +197,7 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	m.attestation.EXPECT().Names().Return(nil)
 	m.blob.EXPECT().Names().Return(nil)
 	m.dataColumnSidecar.EXPECT().Names().Return(names(clgossip.TopicNameDataColumnSidecar(0)))
-	m.executionPayload.EXPECT().Names().Return(nil)
+	m.executionPayload.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayload))
 	m.payloadAttestation.EXPECT().Names().Return(nil)
 	m.proposerPreferences.EXPECT().Names().Return(nil)
 	m.executionPayloadBid.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayloadBid))

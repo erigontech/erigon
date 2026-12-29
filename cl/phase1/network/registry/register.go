@@ -69,7 +69,7 @@ func RegisterGossipServices(
 	// fulu
 	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, withBeginVersion(clparams.FuluVersion)))
 	// gloas
-	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(2, 4)))
+	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, withBeginVersion(clparams.GloasVersion)))
 	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, withBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
 	add(gossip.RegisterGossipService(gm, proposerPreferencesService, waitReady, withProposerPreferencesRateLimiter(beaconCfg)))
 	// Bids keep a per-peer limiter: a local proposer decodes and verifies bids past the forwarding limit.
@@ -156,7 +156,8 @@ func syncCommitteeMessageCondition(limiter *tokenBucketRateLimiter) gossip.Condi
 // validated, so a message ignored here is also dropped when other peers relay it: the burst must cover all
 // honest messages that one peer can relay at once. Messages that the service ignores use tokens too, so a peer
 // can use up any burst and then relay the real message first. Topics registered without a limiter rely on the
-// service's cheap IGNORE checks and the score penalty for a REJECT instead.
+// service's cheap IGNORE checks and the score penalty for a REJECT instead. Execution payload envelopes are
+// limited by the RPC inspector in cl/p2p.
 func withRateLimiterByPeer(ratePerSecond float64, burst int) gossip.ConditionFunc {
 	limiter := newTokenBucketRateLimiter(ratePerSecond, burst)
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
