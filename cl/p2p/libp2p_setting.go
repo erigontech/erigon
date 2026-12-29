@@ -21,7 +21,7 @@ const (
 	gossipSubMcacheLen    = 6 // number of windows to retain full messages in cache for `IWANT` responses
 	gossipSubMcacheGossip = 3 // number of windows to gossip about
 	// heartbeat interval
-	gossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
+	GossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
 )
 
 // determines the decay rate from the provided time period till
@@ -63,7 +63,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		BehaviourPenaltyDecay:       scoreDecay(10*oneEpochDuration, beaconConfig), // 10 epochs
 		DecayInterval:               oneSlotDuration,
 		DecayToZero:                 gossip.DecayToZero,
-		RetainScore:                 100 * oneEpochDuration, // Retain for 100 epochs
+		RetainScore:                 clparams.MaxEpochsPerTimer * oneEpochDuration,
 		SeenMsgTTL:                  seenTTL,
 	}
 	pubsubQueueSize := 600
@@ -79,6 +79,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithAppSpecificRpcInspector(newEnvelopeInspector(forkDigests)),
 		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil
@@ -179,7 +180,7 @@ func pubsubGossipParam() pubsub.GossipSubParams {
 	gParams.D = gossip.GossipSubD
 	gParams.Dout = gossipSubDout
 
-	gParams.HeartbeatInterval = gossipSubHeartbeatInterval
+	gParams.HeartbeatInterval = GossipSubHeartbeatInterval
 	gParams.HistoryLength = gossipSubMcacheLen
 	gParams.HistoryGossip = gossipSubMcacheGossip
 	return gParams

@@ -84,6 +84,8 @@ models:
     fields:
       parent:
         resolver: true
+      ommerAt:
+        resolver: true
       transactionAt:
         resolver: true
       account:

@@ -122,17 +122,10 @@ func TestDebugTraceBlockHashReadsCanonicalHashOnce(t *testing.T) {
 		t.Run("missing hash/"+tc.name, func(t *testing.T) {
 			api := newDebugApiForTest(m)
 			api._blockReader = &blockHashReader{FullBlockReader: api._blockReader, missing: 1}
-			var got struct {
-				Failed     bool
-				StructLogs []struct{ Op, Error string }
-			}
-			readGasTrace(t, &got, func(stream *jsonstream.Stream) error {
+			_, err := streamedResult(func(stream *jsonstream.Stream) error {
 				return api.TraceTransaction(t.Context(), txHash, config, stream)
 			})
-			require.True(t, got.Failed)
-			last := got.StructLogs[len(got.StructLogs)-1]
-			require.Equal(t, "BLOCKHASH", last.Op)
-			require.Equal(t, "canonical hash of block 1 not found", last.Error)
+			require.EqualError(t, err, "tracing failed: canonical hash of block 1 not found")
 		})
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			var got []struct{ Result ethapi.ExecutionResult }
