@@ -578,7 +578,6 @@ func (br *BlockRetire) MergeBlocks(
 		//}
 		return false, nil
 	}
-	merged = true
 	// Every merged-file name is captured so NotifyOnFilesChange can fire after
 	// the merge: without it the merged entry never reaches the Inventory and
 	// the unwind's rebuild loop finds nothing to replace the wider file with.
