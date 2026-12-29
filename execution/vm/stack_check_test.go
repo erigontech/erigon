@@ -27,7 +27,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -201,19 +203,36 @@ func TestRunIsGenerated(t *testing.T) {
 	require.NoError(t, err, string(out))
 }
 
-// TestRunHasNoJumpTable fails when Go compiles run's opcode switch to a jump
-// table, which it does once the cases are dense enough. The indirect jump made
-// the fast path slower than the compare tree.
-func TestRunHasNoJumpTable(t *testing.T) {
+// TestRunHasOnlyColdJumpTable fails when Go compiles run's hot opcode switch to a
+// jump table, which it does once the cases are dense enough: the indirect jump made
+// the fast path slower than the compare tree. The cold switch is a jump table by design
+// on the targets where Go makes them.
+func TestRunHasOnlyColdJumpTable(t *testing.T) {
+	src, err := os.ReadFile("vm_run_gen.go")
+	require.NoError(t, err)
+	coldLine := slices.IndexFunc(strings.Split(string(src), "\n"), func(l string) bool {
+		return strings.TrimSpace(l) == "switch coldCase[op] {"
+	}) + 1
+	require.Positive(t, coldLine)
 	// The test binary has no symbol table; the package archive keeps it.
 	pkg := filepath.Join(t.TempDir(), "vm.a")
-	out, err := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".").CombinedOutput()
+	// Flags such as -gcflags=-N or -spectre=ret turn jump tables off, from GOFLAGS or the go env file.
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".")
+	build.Env = append(os.Environ(), "GOFLAGS=", "GOENV=off")
+	out, err := build.CombinedOutput()
 	require.NoError(t, err, string(out))
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
 	require.NoError(t, err)
 	require.Contains(t, string(out), "vm_run_gen.go")
-	tableJump := regexp.MustCompile(`(?m)\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
-	require.Empty(t, tableJump.FindString(string(out)), "run dispatches through a jump table")
+	tableJump := regexp.MustCompile(`(?m)^\s*vm_run_gen\.go:(\d+)\s.*\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
+	jumps := tableJump.FindAllStringSubmatch(string(out), -1)
+	for _, j := range jumps {
+		require.Equal(t, strconv.Itoa(coldLine), j[1], "a jump table other than the cold switch")
+	}
+	// The targets where Go makes jump tables; the pattern above matches them.
+	if slices.Contains([]string{"amd64", "arm64", "loong64"}, runtime.GOARCH) {
+		require.Len(t, jumps, 1, "the cold switch is not a jump table")
+	}
 }
 
 // TestRunLoopHeadStoresNothing fails when Go spills run's loop-carried registers at

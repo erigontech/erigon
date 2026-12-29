@@ -73,9 +73,13 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
+	if startSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
 	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
 	cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars)
-	limit, waited, err := c.consumeRateLimit(s, cost)
+	limit, waited, err := c.startDBRequest(s, cost)
 	if err != nil {
 		return err
 	}
@@ -217,7 +221,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	if totalColumns == 0 {
 		return nil
 	}
-	limit, waited, err := c.consumeRateLimit(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
+	limit, waited, err := c.startDBRequest(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
 	if err != nil {
 		return err
 	}

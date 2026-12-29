@@ -856,15 +856,12 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
-		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
-		// applies after the block or its cached status is pruned.
 		if source != payloadInBeaconBlock {
 			continue
 		}
 		switch status {
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.ValidateChain(root)
-			f.unverifiedFinalized.Delete(root)
 		case execution_client.PayloadStatusInvalidated:
 			f.optimisticStore.InvalidateSubtree(root)
 		}
@@ -881,6 +878,11 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		_, retained := f.forkGraph.GetHeader(root)
+		return !retained
+	})
 
 	linksToPrune := make(map[common.Hash]*optimisticPayload)
 	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})

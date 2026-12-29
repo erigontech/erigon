@@ -117,19 +117,10 @@ func (api *OverlayAPIImpl) applyGasBudget(msg *types.Message) {
 }
 
 func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.Address, code hexutil.Bytes) (*CreationCode, error) {
-	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	chainConfig, err := api.chainConfig(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
 	defer func(start time.Time) { log.Trace("CallConstructor finished", "runtime", time.Since(start)) }(time.Now())
 
 	var originalCreate2InitCode *vm.Create2InitCode
+	// The lookup opens its own tx, so it comes before this one (see kv.WithRequestAcquire).
 	lookupCtx := context.WithValue(ctx, create2InputHookKey{}, func(input []byte) {
 		originalCreate2InitCode = vm.NewCreate2InitCode(input)
 	})
@@ -139,6 +130,16 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	}
 	if creationData == nil {
 		return nil, fmt.Errorf("no contract at %x", address)
+	}
+
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 
 	blockNum, txNum, ok, err := api.txnLookup(ctx, tx, creationData.Tx)
@@ -317,17 +318,16 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 		pend    sync.WaitGroup
 	)
 
-	threads := min(runtime.NumCPU(), int(numBlocks))
-	jobs := make(chan *blockReplayTask, threads)
-	for range threads {
+	workerTxs, err := beginReplayReadTxs(ctx, api.db, min(runtime.NumCPU(), int(numBlocks)))
+	if errors.Is(err, errNoReplayReadTx) {
+		workerTxs, err = []kv.TemporalTx{tx}, nil // only the worker reads it from here on
+	}
+	if err != nil {
+		return nil, err
+	}
+	jobs := make(chan *blockReplayTask, len(workerTxs))
+	for _, tx := range workerTxs {
 		pend.Go(func() {
-			tx, err := api.db.BeginTemporalRo(ctx)
-			if err != nil {
-				for task := range jobs {
-					results[task.idx] = &blockReplayResult{BlockNumber: task.BlockNumber, Error: err.Error()}
-				}
-				return
-			}
 			defer tx.Rollback()
 			for task := range jobs {
 				blockNumber := task.BlockNumber

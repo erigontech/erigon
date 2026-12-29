@@ -19,14 +19,11 @@ package txpool
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
-
-	"google.golang.org/grpc"
+	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
-	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
 
 // Send - does send concrete P2P messages to Sentry. Same as Fetch but for outbound traffic
@@ -52,6 +49,9 @@ const (
 	// p2pTxPacketLimit is the target size for outbound transaction and announcement
 	// packets. Adding the last transaction can push a batch over the target.
 	p2pTxPacketLimit = 100 * 1024
+
+	// Bound each sentry RPC like a transaction fetch, regardless of batch size.
+	sentrySendTimeout = 5 * time.Second
 )
 
 func (f *Send) notifyTests() {
@@ -60,157 +60,136 @@ func (f *Send) notifyTests() {
 	}
 }
 
-// Broadcast given RLPs to random peers
-func (f *Send) BroadcastPooledTxns(rlps [][]byte, maxPeers uint64) (txnSentTo []int) {
-	defer f.notifyTests()
-	if len(rlps) == 0 {
-		return
-	}
-	txnSentTo = make([]int, len(rlps))
-	var prev, size int
-	for i, l := 0, len(rlps); i < len(rlps); i++ {
-		size += len(rlps[i])
-		// Wait till the combined size of rlps so far is greater than a threshold and
-		// send them all at once. Then wait till end of array or this threshold hits again
-		if i == l-1 || size >= p2pTxPacketLimit || i-prev+1 >= maxTransactionsPerPacket {
-			txnsData := EncodeTransactions(rlps[prev:i+1], nil)
-			var txns66 *sentryproto.SendMessageToRandomPeersRequest
-			for _, sentryClient := range f.sentryClients {
-				if ready, ok := sentryClient.(interface{ Ready() bool }); ok && !ready.Ready() {
-					continue
-				}
-				if txns66 == nil {
-					txns66 = &sentryproto.SendMessageToRandomPeersRequest{
-						Data: &sentryproto.OutboundMessageData{
-							Id:   sentryproto.MessageId_TRANSACTIONS_66,
-							Data: txnsData,
-						},
-						MaxPeers: maxPeers,
-					}
-				}
-				peers, err := sentryClient.SendMessageToRandomPeers(f.ctx, txns66)
-				if err != nil {
-					f.logger.Debug("[txpool.send] BroadcastPooledTxns", "err", err)
-				}
-				if peers != nil {
-					for j := prev; j <= i; j++ {
-						txnSentTo[j] = len(peers.Peers)
-					}
-				}
-			}
-			prev = i + 1
-			size = 0
+func (f *Send) forEachSentry(send func(int, sentryproto.SentryClient)) {
+	var wg sync.WaitGroup
+	for i, client := range f.sentryClients {
+		if ready, ok := client.(interface{ Ready() bool }); ok && !ready.Ready() {
+			continue
 		}
+		wg.Go(func() { send(i, client) })
 	}
-	return
+	wg.Wait()
 }
 
-func (f *Send) AnnouncePooledTxns(types []byte, sizes []uint32, hashes Hashes, maxPeers uint64) (hashSentTo []int) {
+type txPacket struct {
+	data []byte
+	end  int
+}
+
+func (f *Send) BroadcastPooledTxns(rlps [][]byte, maxPeers uint64) []int {
 	defer f.notifyTests()
-	hashSentTo = make([]int, len(types))
+	if len(rlps) == 0 {
+		return nil
+	}
+	var packets []txPacket
+	var start, size int
+	for i, txn := range rlps {
+		size += len(txn)
+		if i+1 == len(rlps) || size >= p2pTxPacketLimit || i+1-start >= maxTransactionsPerPacket {
+			packets = append(packets, txPacket{data: EncodeTransactions(rlps[start:i+1], nil), end: i + 1})
+			start, size = i+1, 0
+		}
+	}
+	return f.sendToRandomPeers(sentryproto.MessageId_TRANSACTIONS_66, packets, maxPeers)
+}
+
+func announcementPackets(types []byte, sizes []uint32, hashes []byte) []txPacket {
+	var packets []txPacket
+	for start := 0; start < len(types); {
+		end := start + 1
+		for end < len(types) && announcementsLen(types[start:end+1], sizes[start:end+1], hashes[32*start:32*(end+1)]) < p2pTxPacketLimit {
+			end++
+		}
+		size := announcementsLen(types[start:end], sizes[start:end], hashes[32*start:32*end])
+		data := make([]byte, size)
+		if n := encodeAnnouncements(types[start:end], sizes[start:end], hashes[32*start:32*end], data); n != size {
+			panic(fmt.Sprintf("Serialised announcements encoding len mismatch, expected %d, got %d", size, n))
+		}
+		packets = append(packets, txPacket{data: data, end: end})
+		start = end
+	}
+	return packets
+}
+
+func (f *Send) AnnouncePooledTxns(types []byte, sizes []uint32, hashes Hashes, maxPeers uint64) []int {
+	defer f.notifyTests()
 	if len(types) == 0 {
-		return
+		return nil
 	}
-	prevJ := 0
-	for prevJ < len(types) {
-		j := prevJ
-		for j < len(types) && announcementsLen(types[prevJ:j+1], sizes[prevJ:j+1], hashes[32*prevJ:32*j+32]) < p2pTxPacketLimit {
-			j++
-		}
-		jSize := announcementsLen(types[prevJ:j], sizes[prevJ:j], hashes[32*prevJ:32*j])
-		jData := make([]byte, jSize)
-		if s := encodeAnnouncements(types[prevJ:j], sizes[prevJ:j], hashes[32*prevJ:32*j], jData); s != jSize {
-			panic(fmt.Sprintf("Serialised announcements encoding len mismatch, expected %d, got %d", jSize, s))
-		}
-		for _, sentryClient := range f.sentryClients {
-			if ready, ok := sentryClient.(interface{ Ready() bool }); ok && !ready.Ready() {
-				continue
-			}
+	return f.sendToRandomPeers(sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, announcementPackets(types, sizes, hashes), maxPeers)
+}
 
-			protocols := libsentry.Protocols(sentryClient)
-
-			if len(protocols) == 0 {
-				continue
-			}
-
-			protocol := slices.Max(protocols)
-			if protocol < 68 {
-				continue
-			}
-			if j > prevJ {
-				req := &sentryproto.SendMessageToRandomPeersRequest{
-					Data: &sentryproto.OutboundMessageData{
-						Id:   sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68,
-						Data: jData,
-					},
-					MaxPeers: maxPeers,
-				}
-				peers, err := sentryClient.SendMessageToRandomPeers(f.ctx, req)
-				if err != nil {
-					f.logger.Debug("[txpool.send] AnnouncePooledTxns", "protocol", protocol, "err", err)
-				}
-				if peers != nil {
-					for k := prevJ; k < j; k++ {
-						hashSentTo[k] += len(peers.Peers)
-					}
-				}
-			}
-		}
-		prevJ = j
+func (f *Send) sendToRandomPeers(id sentryproto.MessageId, packets []txPacket, maxPeers uint64) []int {
+	replies := make([][]int, len(packets))
+	for j := range packets {
+		replies[j] = make([]int, len(f.sentryClients))
 	}
-	return
+	f.forEachSentry(func(i int, client sentryproto.SentryClient) {
+		for j, packet := range packets {
+			if f.ctx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(f.ctx, sentrySendTimeout)
+			peers, err := client.SendMessageToRandomPeers(ctx, &sentryproto.SendMessageToRandomPeersRequest{
+				Data:     &sentryproto.OutboundMessageData{Id: id, Data: packet.data},
+				MaxPeers: maxPeers,
+			})
+			cancel()
+			if err != nil {
+				if ctx.Err() == context.DeadlineExceeded {
+					f.logger.Warn("[txpool.send] sentry timed out, stopping batch", "sentry", i, "id", id)
+					return
+				}
+				f.logger.Debug("[txpool.send] SendMessageToRandomPeers", "id", id, "err", err)
+			}
+			if peers != nil {
+				replies[j][i] = len(peers.Peers)
+			}
+		}
+	})
+
+	sentTo := make([]int, packets[len(packets)-1].end)
+	start := 0
+	for j, packet := range packets {
+		count := 0
+		for _, sent := range replies[j] {
+			count += sent
+		}
+		for ; start < packet.end; start++ {
+			sentTo[start] = count
+		}
+	}
+	return sentTo
 }
 
 func (f *Send) PropagatePooledTxnsToPeersList(peers []PeerID, types []byte, sizes []uint32, hashes []byte) {
 	defer f.notifyTests()
-
-	if len(types) == 0 {
+	if len(types) == 0 || len(peers) == 0 {
 		return
 	}
 
-	prevJ := 0
-	for prevJ < len(types) {
-		// Prepare two versions of the annoucement message, one for pre-eth/68 peers, another for post-eth/68 peers
-		j := prevJ
-		for j < len(types) && announcementsLen(types[prevJ:j+1], sizes[prevJ:j+1], hashes[32*prevJ:32*j+32]) < p2pTxPacketLimit {
-			j++
-		}
-
-		jSize := announcementsLen(types[prevJ:j], sizes[prevJ:j], hashes[32*prevJ:32*j])
-		jData := make([]byte, jSize)
-		if s := encodeAnnouncements(types[prevJ:j], sizes[prevJ:j], hashes[32*prevJ:32*j], jData); s != jSize {
-			panic(fmt.Sprintf("Serialised annoucements encoding len mismatch, expected %d, got %d", jSize, s))
-		}
-
-		for _, sentryClient := range f.sentryClients {
-			if ready, ok := sentryClient.(interface{ Ready() bool }); ok && !ready.Ready() {
-				continue
-			}
-
+	packets := announcementPackets(types, sizes, hashes)
+	f.forEachSentry(func(i int, client sentryproto.SentryClient) {
+		for _, packet := range packets {
 			for _, peer := range peers {
-				protocols := libsentry.PeerProtocols(sentryClient, peer)
-				if len(protocols) == 0 {
-					continue
+				if f.ctx.Err() != nil {
+					return
 				}
-
-				protocol := slices.Max(protocols)
-				if protocol < 68 {
-					continue
-				}
-				if j > prevJ {
-					req := &sentryproto.SendMessageByIdRequest{
-						PeerId: peer,
-						Data: &sentryproto.OutboundMessageData{
-							Id:   sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68,
-							Data: jData,
-						},
+				// The sentry checks both the destination and the negotiated protocol.
+				ctx, cancel := context.WithTimeout(f.ctx, sentrySendTimeout)
+				_, err := client.SendMessageById(ctx, &sentryproto.SendMessageByIdRequest{
+					PeerId: peer,
+					Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, Data: packet.data},
+				})
+				cancel()
+				if err != nil {
+					if ctx.Err() == context.DeadlineExceeded {
+						f.logger.Warn("[txpool.send] sentry timed out, stopping batch", "sentry", i, "id", sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68)
+						return
 					}
-					if _, err := sentryClient.SendMessageById(f.ctx, req, &grpc.EmptyCallOption{}); err != nil {
-						f.logger.Debug("[txpool.send] PropagatePooledTxnsToPeersList", "protocol", protocol, "err", err)
-					}
+					f.logger.Debug("[txpool.send] PropagatePooledTxnsToPeersList", "err", err)
 				}
 			}
 		}
-		prevJ = j
-	}
+	})
 }

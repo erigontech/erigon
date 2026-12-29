@@ -159,7 +159,7 @@ func TestPostStateValidatorIdentities(t *testing.T) {
 		}
 	}
 	tooLarge := `[` + strings.Repeat(" ", maxValidatorListRequestSize) + `]`
-	for i, body := range []string{`["abc"]`, `[1]`, `{}`, `["0x01"]`, tooLarge} {
+	for i, body := range []string{`["abc"]`, `[1]`, `{}`, `["0x01"]`, "\f", tooLarge} {
 		t.Run("bad/"+strconv.Itoa(i), func(t *testing.T) {
 			code, _ := postValidatorIdentities(t, server, "head", body)
 			require.Equal(t, http.StatusBadRequest, code)
