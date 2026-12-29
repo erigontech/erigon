@@ -1,5 +1,5 @@
 {
-  "ci_last_updated": "2026-12-28",
+  "ci_last_updated": "2026-12-29",
   "networks": {
     "chiado": {
       "archive": {
@@ -36,10 +36,11 @@
         "method": "seg-du"
       },
       "minimal": {
-        "bytes": 311747514368,
-        "display": "311.75 GB",
-        "measured_at": "2026-09-19",
-        "source": "manual"
+        "bytes": 183578466919,
+        "display": "183.58 GB",
+        "measured_at": "2026-12-29",
+        "source": "ci",
+        "method": "seg-du"
       }
     },
     "hoodi": {
@@ -77,10 +78,11 @@
         "method": "seg-du"
       },
       "minimal": {
-        "bytes": 524452724736,
-        "display": "524.45 GB",
-        "measured_at": "2026-10-19",
-        "source": "ci"
+        "bytes": 487686378385,
+        "display": "487.69 GB",
+        "measured_at": "2026-12-29",
+        "source": "ci",
+        "method": "seg-du"
       }
     },
     "sepolia": {
