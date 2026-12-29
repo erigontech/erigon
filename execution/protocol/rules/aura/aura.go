@@ -418,7 +418,7 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 // and epochs kept in memory, which it rebuilds from history before its first block. The copy has no database and must
 // not be closed.
 func (c *AuRa) ForReplay(history ChainHistory) rules.Engine {
-	sim := &AuRa{
+	return &AuRa{
 		e:            newMemoryEpochReader(),
 		step:         PermissionedStep{inner: c.step.inner},
 		cfg:          c.cfg,
@@ -426,8 +426,6 @@ func (c *AuRa) ForReplay(history ChainHistory) rules.Engine {
 		history:      history,
 		shared:       c.shared,
 	}
-	sim.certifier.Store(c.certifier.Load())
-	return sim
 }
 
 // A helper accumulator function mapping a step duration and a step duration transition timestamp

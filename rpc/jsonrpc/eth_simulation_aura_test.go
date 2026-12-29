@@ -775,6 +775,28 @@ func TestExecutionWitnessAuRa(t *testing.T) {
 	require.Empty(t, epochRows(db))
 }
 
+// TestExecutionWitnessAuRaRegistrar checks that a witness holds the registrar contract that a verifier reads the
+// certifier from, also when the engine serving the request knows the certifier from the blocks it imported.
+func TestExecutionWitnessAuRaRegistrar(t *testing.T) {
+	a, registrar := common.Address{0x11}, common.Address{0xbb}
+	genesis := newAuRaChain(t, []common.Address{a}).genesis
+	cfg := genesis.Config
+	for _, fork := range []**uint64{&cfg.ConstantinopleBlock, &cfg.PetersburgBlock, &cfg.IstanbulBlock, &cfg.BerlinBlock, &cfg.LondonBlock} {
+		*fork = common.NewUint64(3)
+	}
+	cfg.Aura.Registrar = &registrar
+	code := hexutil.MustDecode("0x60cc60005260206000f3") // returns address 0xcc
+	genesis.Alloc[registrar] = types.GenesisAccount{Code: code, Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, a, a, a, a, a)
+	want, err := c.witness(c.newEngine(t), 5)
+	require.NoError(t, err)
+	require.Contains(t, want, hexutil.Encode(code))
+	got, err := c.witness(c.engine, 5)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // TestExecutionWitnessAuRaGenesis checks that genesis, which has no epochs before it, gets a witness of its own state.
 func TestExecutionWitnessAuRaGenesis(t *testing.T) {
 	a := common.Address{0x11}
