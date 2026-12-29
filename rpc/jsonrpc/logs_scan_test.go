@@ -152,8 +152,10 @@ func TestGetLogsParallelScanUnderReadTxLimit(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
 	var begins atomic.Int64
 	db := &countTemporalBeginsDB{TemporalRoDB: newReadTxLimitDB(m.DB, 1), begins: &begins}
-	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(readTxLimitCtx(t, m.Ctx), crit))
+	ctx := readTxLimitCtx(t, m.Ctx)
+	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(ctx, crit))
 	require.NoError(t, err)
+	require.NoError(t, ctx.Err(), "a helper waited for a read tx")
 	requireManyLogs(t, logs, manyLogsTxsPerBlock)
 	require.Greater(t, begins.Load(), int64(1), "no helper asked for a read tx")
 }
