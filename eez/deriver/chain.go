@@ -53,6 +53,9 @@ var (
 	// ErrBadBlock reports a fork choice to a chain holding a block that
 	// fails validation.
 	ErrBadBlock = errors.New("bad block")
+	// ErrUnwindTooDeep reports a fork choice that unwinds a block the
+	// execution module keeps no changeset for.
+	ErrUnwindTooDeep = errors.New("unwind below the blocks the local chain can undo")
 )
 
 // Chain is the local L2 chain that derivation reads and extends.
@@ -603,6 +606,8 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 	case execmodule.ExecutionStatusSuccess:
 	case execmodule.ExecutionStatusBadBlock:
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
+	case execmodule.ExecutionStatusReorgTooDeep:
+		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrUnwindTooDeep, head, r.Status)
 	default:
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
 	}

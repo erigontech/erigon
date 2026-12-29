@@ -315,6 +315,43 @@ func TestBootFromPeersRestartAboveFinalized(t *testing.T) {
 	require.Equal(t, f2.Number, r.L1Block)
 }
 
+// TestBootFromPeersRestartForkAboveFinalized: a follower restarted with a
+// chain that L1 did not settle above its finalized block replaces it with
+// the settled one from its peers while the fork is within the blocks the
+// execution module can unwind, and otherwise stops, saying so.
+func TestBootFromPeersRestartForkAboveFinalized(t *testing.T) {
+	for _, held := range []int{20, 120} {
+		t.Run(strconv.Itoa(held), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			first := composeBatches(t, c, 1, 3)
+			finalizeHead(t, c)
+			n, _, fcs := newPeersNode(t, c, c.L1, true)
+			require.NoError(t, n.follower.Boot(t.Context()))
+			f := first[0].Blocks[len(first[0].Blocks)-1]
+
+			// Settled first: the composer cannot unwind the longer chain.
+			settled := c.Compose(nil, derivertest.Block{Coinbase: bob, Extra: []byte("settled"), Txs: [][]byte{c.Transfer(alice, 2)}})
+			c.Rewind(f.Header())
+			unsettled := composeBatch(c, held)
+			tip := unsettled.Blocks[len(unsettled.Blocks)-1]
+			require.NoError(t, fcs.Chain.Insert(t.Context(), unsettled.Blocks))
+			require.NoError(t, fcs.Chain.ForkChoice(t.Context(), tip.Hash(), tip.Hash(), f.Hash()))
+
+			c.Post(derivertest.Posting{Batch: settled})
+			finalizeHead(t, c)
+			again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+			err := again.follower.Boot(t.Context())
+			if held <= 96 {
+				require.NoError(t, err)
+				again.requireBlocks(t, blocksOf(append(first, settled)...)...)
+				return
+			}
+			require.ErrorIs(t, err, follower.ErrPeerHistoryRefused)
+			require.ErrorIs(t, err, deriver.ErrUnwindTooDeep)
+		})
+	}
+}
+
 // TestBootFromPeersUnresponsiveSentry: a sentry that never answers a peer
 // count holds neither a boot waiting for L2 peers nor its cancellation.
 func TestBootFromPeersUnresponsiveSentry(t *testing.T) {

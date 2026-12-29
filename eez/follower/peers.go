@@ -140,7 +140,12 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 // refused marks a fork choice the execution module refused during a sync
 // from peers as ErrPeerHistoryRefused: no peer can mend it.
 func refused(err error) error {
-	if errors.Is(err, deriver.ErrForkChoiceRefused) {
+	switch {
+	case errors.Is(err, deriver.ErrUnwindTooDeep):
+		// The module writes changesets only for the last MAX_REORG_DEPTH
+		// blocks of each execution batch.
+		return fmt.Errorf("%w: the root's chain leaves the local chain below the blocks it can unwind, sync a new datadir: %w", ErrPeerHistoryRefused, err)
+	case errors.Is(err, deriver.ErrForkChoiceRefused):
 		return fmt.Errorf("%w: %w", ErrPeerHistoryRefused, err)
 	}
 	return err
@@ -191,7 +196,8 @@ func (f *Follower) checkExtends(ctx context.Context, hash common.Hash, bound *ty
 // so that a block L1 settled in that block's place may replace it, and
 // returns the block a sync from peers must keep: that parent, or genesis
 // before any finalized block. The head stays: the execution module cannot
-// unwind far below it.
+// unwind far below it. For the same reason a replacement forking more than
+// MAX_REORG_DEPTH blocks below a head executed in one batch is refused.
 func (f *Follower) lowerFinalized(ctx context.Context) (*types.Header, error) {
 	hash, err := f.chain.Finalized(ctx)
 	if err != nil {
