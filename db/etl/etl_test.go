@@ -740,6 +740,18 @@ func drainBuffer(b Buffer) []sortableBufferEntry {
 	}
 }
 
+func TestSortableBufferMixedWidths(t *testing.T) {
+	buf := NewSortableBuffer(BufferOptimalSize)
+	defer buf.Reset()
+	buf.Put([]byte("abcdefgh"), []byte{1})
+	buf.Put([]byte("a"), []byte{2})
+	buf.Sort()
+	require.Equal(t, []sortableBufferEntry{
+		{key: []byte("a"), value: []byte{2}},
+		{key: []byte("abcdefgh"), value: []byte{1}},
+	}, drainBuffer(buf))
+}
+
 func TestSortableBufferFixedWidth(t *testing.T) {
 	keys := []string{"\xff12345678", "abcd\xff0000", "abcdefgh2", "abcdefgh1", "abcdefgh1", "abcd\x000000", "\x0012345678"}
 	buf := NewSortableBuffer(BufferOptimalSize)
