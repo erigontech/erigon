@@ -2558,3 +2558,51 @@ func TestHistoryValueAtRejectsAKeyMissingFromItsPage(t *testing.T) {
 	_, _, err := hc.historyValueAt([]byte("not in the file"), iiSeekResult{txNum: txNum}, txNum)
 	require.ErrorContains(t, err, "page of")
 }
+
+func TestHistoryDump(t *testing.T) {
+	for _, pageSize := range []int{1, 16, 64} {
+		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
+			db, h, txs := filledHistory(t, true)
+			h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(pageSize)
+			h.HistoryValuesOnCompressedPage = pageSize
+			collateAndMergeHistory(t, db, h, txs, true)
+			ht := h.beginForTests()
+			defer ht.Close()
+			require.NotEmpty(t, ht.files)
+			var largest uint64
+			for _, file := range ht.files {
+				largest = max(largest, h.valuesPerPage(file.src.decompressor))
+			}
+			require.Equal(t, uint64(pageSize), largest)
+			key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
+			for _, filter := range []*[]byte{nil, &key} {
+				var seen [32]uint64
+				err := ht.HistoryDump(-1, -1, filter, func(k []byte, txNum uint64, v []byte) error {
+					if filter != nil {
+						require.Equal(t, key, k)
+					}
+					n := binary.BigEndian.Uint64(k) & 0xff
+					require.Equal(t, (seen[n]+1)*n, txNum)
+					if seen[n] == 0 {
+						require.Empty(t, v)
+					} else {
+						require.Equal(t, uint64(255)<<56|seen[n], binary.BigEndian.Uint64(v))
+					}
+					seen[n]++
+					if pageSize > 1 {
+						require.Equal(t, byte(0x42), append(v, 0x42)[len(v)])
+					}
+					return nil
+				})
+				require.NoError(t, err)
+				for n := uint64(1); n <= 31; n++ {
+					if filter == nil || n == 1 {
+						require.Equal(t, (ht.files.EndTxNum()-1)/n, seen[n])
+					}
+				}
+			}
+			err := ht.HistoryDump(-1, -1, nil, func([]byte, uint64, []byte) error { return context.Canceled })
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
