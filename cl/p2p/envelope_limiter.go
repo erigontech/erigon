@@ -20,48 +20,23 @@ import (
 	"slices"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"golang.org/x/time/rate"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 )
 
-// Junk envelopes for an unknown block are costly to check and carry no score penalty. They are limited here and not
-// in the validator because gossipsub marks a message as seen before validation: a message dropped in the validator
-// stays seen, and the copies from other peers are dropped too. An honest peer normally sends one envelope per slot,
-// but delayed relays and IWANT replies can come in a short burst.
-const (
-	envelopesPerSecond  = 2
-	envelopeBurst       = 4
-	envelopeLimiterSize = 1024 // peers
-)
-
-// newEnvelopeInspector removes the execution payload envelopes over the sender's budget from an incoming RPC.
-func newEnvelopeInspector(forkDigests map[string]clparams.StateVersion) func(peer.ID, *pubsub.RPC) error {
-	topics := make(map[string]struct{}, len(forkDigests))
-	for digest := range forkDigests {
-		topics["/eth2/"+digest+"/"+gossip.TopicNameExecutionPayload+"/"+gossip.SSZSnappyCodec] = struct{}{}
-	}
-	limiters, err := lru.New[peer.ID, *rate.Limiter](envelopeLimiterSize)
-	if err != nil {
-		panic(err) // only for a size below 1
-	}
+// newEnvelopeInspector removes the execution payload envelopes over the sender's budget from an incoming RPC. Junk
+// envelopes for an unknown block are costly to check and carry no score penalty. They are limited here and not in the
+// validator because gossipsub marks a message as seen before validation: a message dropped in the validator stays
+// seen, and the copies from other peers are dropped too. An honest peer normally sends one envelope per slot, but
+// delayed relays and IWANT replies can come in a short burst.
+func newEnvelopeInspector() func(peer.ID, *pubsub.RPC) error {
+	limiter := gossip.NewPeerLimiter(2, 4, time.Now)
 	return func(from peer.ID, rpc *pubsub.RPC) error {
-		now := time.Now()
 		rpc.Publish = slices.DeleteFunc(rpc.Publish, func(msg *pb.Message) bool {
-			if _, ok := topics[msg.GetTopic()]; !ok {
-				return false
-			}
-			limiter, ok := limiters.Get(from)
-			if !ok {
-				limiter = rate.NewLimiter(envelopesPerSecond, envelopeBurst)
-				limiters.Add(from, limiter)
-			}
-			return !limiter.AllowN(now, 1)
+			return gossip.ExtractTopicName(msg.GetTopic()) == gossip.TopicNameExecutionPayload && !limiter.Allow(string(from))
 		})
 		// An error would drop the whole RPC, with its control messages and other topics.
 		return nil
