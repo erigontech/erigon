@@ -297,9 +297,13 @@ func TestCaplinStateOpensSeparateIndexVersion(t *testing.T) {
 	typ := snaptype.BalancesDump
 	path := filepath.Join(dirs.SnapCaplin, typ.FileName(version.V1_0, 0, 1000))
 	writeCaplinStateSegment(t, path, 1000)
+	subSeg := filepath.Join(dirs.SnapCaplin, typ.FileName(version.V1_0, 0, 500))
+	subIdx := filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_0, 0, 500))
+	writeCaplinStateSegment(t, subSeg, 500)
 	s := openTestCaplinStateSnapshots(t, dirs, typ.Name(), log.New())
 	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
 	s.Close()
+	require.FileExists(t, subIdx)
 	oldIdx := filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_0, 0, 1000))
 	newIdx := filepath.Join(dirs.SnapCaplin, typ.IdxFileName(version.V1_1, 0, 1000))
 	require.NoError(t, os.Rename(oldIdx, newIdx))
@@ -308,6 +312,12 @@ func TestCaplinStateOpensSeparateIndexVersion(t *testing.T) {
 	got, err := s.Get(typ.Name(), 700)
 	require.NoError(t, err)
 	require.Equal(t, "old700", string(got))
+
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoFileExists(t, subSeg)
+	require.NoFileExists(t, subIdx)
+	require.FileExists(t, path)
+	require.FileExists(t, newIdx)
 }
 
 func TestCaplinStateBuildMissingIndicesSkipsShortVersion(t *testing.T) {

@@ -1580,13 +1580,13 @@ func supersededEqualRangeVersions(list []snaptype.FileInfo) (kept, superseded []
 // keepUnindexedlyCovered moves back any removal whose covering superset has no index on
 // disk. buildVisibleSegments requires IsIndexed, so unlinking an indexed subset for an
 // unindexed superset leaves the range unreadable until someone rebuilds indexes.
-func keepUnindexedlyCovered(dirPath string, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
+func keepUnindexedlyCovered(s *BaseRoSnapshots, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
 	if len(remove) == 0 {
 		return keep, remove
 	}
 	indexed := make([]snaptype.FileInfo, 0, len(keep))
 	for i := range keep {
-		if isIndexedOnDisk(dirPath, keep[i]) {
+		if s.isIndexedOnDisk(keep[i]) {
 			indexed = append(indexed, keep[i])
 		}
 	}
@@ -1614,13 +1614,15 @@ func hasIndexedKeeper(indexed []snaptype.FileInfo, rm *snaptype.FileInfo) bool {
 	return false
 }
 
-func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
-	if f.Type == nil {
+func (s *BaseRoSnapshots) isIndexedOnDisk(f snaptype.FileInfo) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	sn, ok := s.dirty[f.Type.Enum()].Get(NewDirtySegment(f.Type, f.Version, f.From, f.To, false))
+	if !ok || !sn.IsIndexed() {
 		return false
 	}
-	for _, index := range f.Type.Indexes() {
-		name := f.Type.IdxFileName(f.Version, f.From, f.To, index)
-		ok, err := dir.FileExist(filepath.Join(dirPath, name))
+	for _, index := range sn.indexes {
+		ok, err := dir.FileExist(index.FilePath())
 		if err != nil || !ok {
 			return false
 		}
@@ -1643,7 +1645,7 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	keepSegments = append(keepSegments, keepHidden...)
 	segmentsToRemove = append(segmentsToRemove, superseded...)
 	if s.keepUnindexedlyCovered {
-		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s.dir, keepSegments, segmentsToRemove)
+		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s, keepSegments, segmentsToRemove)
 	}
 
 	keepNames := make([]string, 0, len(keepSegments))
