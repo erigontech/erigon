@@ -74,6 +74,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
@@ -2999,9 +3000,14 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 	if version >= clparams.GloasVersion {
 		return a.parseGloasRequestBeaconBlock(version, r)
 	}
-	block := cltypes.NewDenebSignedBeaconBlock(a.beaconChainCfg, version)
-	if block == nil {
-		return nil, errors.New("failed to create block")
+	var block *cltypes.DenebSignedBeaconBlock
+	var request ssz.Unmarshaler
+	if version < clparams.DenebVersion {
+		block = &cltypes.DenebSignedBeaconBlock{SignedBlock: cltypes.NewSignedBeaconBlock(a.beaconChainCfg, version)}
+		request = block.SignedBlock
+	} else {
+		block = cltypes.NewDenebSignedBeaconBlock(a.beaconChainCfg, version)
+		request = block
 	}
 	contentType, err := publishedBlockContentType(r)
 	if err != nil {
@@ -3016,11 +3022,15 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		if err = json.Unmarshal(body, block); err == nil {
-			err = requireSignedBlock(body)
+		if err = json.Unmarshal(body, request); err == nil {
+			if version < clparams.DenebVersion {
+				err = requireMessage(body)
+			} else {
+				err = requireSignedBlock(body)
+			}
 		}
 	} else {
-		err = block.DecodeSSZ(body, int(version))
+		err = request.DecodeSSZ(body, int(version))
 	}
 	if err != nil {
 		return nil, err
@@ -3039,6 +3049,20 @@ func requireSignedBlock(body []byte) error {
 	}
 	if request.SignedBlock == nil {
 		return errors.New("signed_block is missing or null")
+	}
+	return nil
+}
+
+// requireMessage is requireSignedBlock for the forks before Deneb, which have no signed_block wrapper.
+func requireMessage(body []byte) error {
+	var request struct {
+		Message *struct{} `json:"message"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.Message == nil {
+		return errors.New("message is missing or null")
 	}
 	return nil
 }

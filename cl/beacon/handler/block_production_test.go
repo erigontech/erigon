@@ -3826,6 +3826,61 @@ func TestPublishBlockContentType(t *testing.T) {
 	}
 }
 
+func TestPublishBlocksPreDeneb(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion, clparams.BellatrixVersion, clparams.CapellaVersion} {
+		block := cltypes.NewSignedBeaconBlock(cfg, version)
+		block.Block.Slot = 7
+		block.Block.Body.Graffiti = common.Hash{1}
+		block.Signature = common.Bytes96{2}
+		want, err := block.HashSSZ()
+		require.NoError(t, err)
+		jsonBody, err := json.Marshal(block)
+		require.NoError(t, err)
+		sszBody, err := block.EncodeSSZ(nil)
+		require.NoError(t, err)
+		for contentType, body := range map[string][]byte{"application/json": jsonBody, "application/octet-stream": sszBody} {
+			for apiVersion := 1; apiVersion <= 2; apiVersion++ {
+				t.Run(fmt.Sprintf("%s/v%d/%s", version, apiVersion, contentType), func(t *testing.T) {
+					reached := errors.New("decoded block reached gossip validation")
+					service := network_services_mock.NewMockBlockService(gomock.NewController(t))
+					service.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
+						require.Equal(t, version, got.Version())
+						root, err := got.HashSSZ()
+						require.NoError(t, err)
+						require.Equal(t, want, root)
+						return reached
+					})
+					h := &ApiHandler{beaconChainCfg: cfg, blockService: service}
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+					req.Header.Set("Content-Type", contentType)
+					req.Header.Set("Eth-Consensus-Version", version.String())
+
+					_, err := h.postBeaconBlocks(req, apiVersion)
+					require.ErrorIs(t, err, reached)
+				})
+			}
+		}
+	}
+}
+
+func TestPublishBlocksPreDenebRequiresMessage(t *testing.T) {
+	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	for _, body := range []string{`{}`, `{"message":null}`, `{"signed_block":{"message":{}}}`} {
+		t.Run(body, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", clparams.CapellaVersion.String())
+
+			_, err := h.postBeaconBlocks(req, 2)
+			require.ErrorContains(t, err, "message is missing or null")
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+		})
+	}
+}
+
 func TestPublishBlindedBlocksPreDeneb(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
 		t.Run(version.String(), func(t *testing.T) {
