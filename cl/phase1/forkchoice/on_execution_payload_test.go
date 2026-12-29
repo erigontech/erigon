@@ -995,10 +995,7 @@ func TestGossipEnvelopeWaitsForColumnsUntilARetryFindsItInvalid(t *testing.T) {
 	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
 	requireGossipEnvelope(t, f, root, true)
 
-	badSignature := *envelope
-	badSignature.Signature[0] ^= 1
-	f.pendingEnvelopes.Add(root, &badSignature)
-	f.RecordGossipEnvelope(&badSignature)
+	envelope.Signature[0] ^= 1
 	*available = true
 	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
 	require.False(t, f.pendingEnvelopes.Contains(root))
