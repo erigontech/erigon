@@ -17,8 +17,10 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -112,4 +114,18 @@ func TestMsgIDAllocatesOnlyTheID(t *testing.T) {
 	// The returned string is the only allocation a warm call needs; the bound leaves room for a sync.Pool miss.
 	allocs := testing.AllocsPerRun(100, func() { MsgID(msg, &clparams.MainnetBeaconConfig, &n) })
 	require.LessOrEqual(t, allocs, 2.0)
+}
+
+func TestMsgIDInvalidSnappyDoesNotCopyData(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	msg := &pubsubpb.Message{Data: bytes.Repeat([]byte{0xff}, 4<<20), Topic: &topic}
+	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 10 {
+		MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(msg.Data)))
 }

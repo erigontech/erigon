@@ -28,10 +28,13 @@ func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networ
 	defer putMsgIDBuffer(buf)
 	preimage := appendMsgIDPrefix((*buf)[:0], networkCfg.MessageDomainValidSnappy, topic)
 	preimage, err := gossip.AppendDecompressedMessage(preimage, gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg)
-	if err != nil {
-		preimage = append(appendMsgIDPrefix(preimage[:0], networkCfg.MessageDomainInvalidSnappy, topic), pmsg.Data...)
-	}
 	*buf = preimage
+	if err != nil {
+		h := sha256.New()
+		h.Write(appendMsgIDPrefix(preimage[:0], networkCfg.MessageDomainInvalidSnappy, topic))
+		h.Write(pmsg.Data)
+		return string(h.Sum(nil)[:20])
+	}
 	sum := sha256.Sum256(preimage)
 	return string(sum[:20])
 }
