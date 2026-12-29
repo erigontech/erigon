@@ -333,7 +333,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block, versionedHashes); err != nil {
 					// The block root commits to both sides of a mismatch, so no other block with this root can be valid.
 					if errors.Is(err, misc.ErrMismatchBlobHashes) {
-						f.forkGraph.MarkFailedStateTransition(blockRoot, block.Block.Slot)
+						f.forkGraph.MarkBlobHashMismatch(blockRoot, block.Block.Slot)
 					}
 					unlocked = true
 					f.mu.Unlock()

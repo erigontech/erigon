@@ -59,9 +59,9 @@ type ForkGraph interface {
 	GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Checkpoint, bool)
 	GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
-	// MarkFailedStateTransition records a block that is invalid before its state transition runs.
-	// It does nothing for a block with a stored header.
-	MarkFailedStateTransition(blockRoot common.Hash, slot uint64)
+	// MarkBlobHashMismatch records a block whose blob commitments do not match its transactions: the block is invalid,
+	// and so is its payload, because every EL must reject it. It does nothing for a block with a stored header.
+	MarkBlobHashMismatch(blockRoot common.Hash, slot uint64)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool

@@ -655,11 +655,13 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	f.badBlocks.Store(blockRoot, bad)
 }
 
-func (f *forkGraphDisk) MarkFailedStateTransition(blockRoot common.Hash, slot uint64) {
+func (f *forkGraphDisk) MarkBlobHashMismatch(blockRoot common.Hash, slot uint64) {
 	if _, ok := f.GetHeader(blockRoot); ok {
 		return
 	}
-	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true})
+	f.badBlocksMu.Lock()
+	defer f.badBlocksMu.Unlock()
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true, payloadInvalidated: true})
 }
 
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
