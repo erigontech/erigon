@@ -284,3 +284,18 @@ func TestBlockAccessListFieldOwnership(t *testing.T) {
 	clear(code)
 	require.Equal(t, want, got)
 }
+
+func TestBlockAccessListNetZeroFields(t *testing.T) {
+	b := NewBlockAccessListBuilder()
+	account := ensureAccountState(b.ac, accounts.InternAddress(common.Address{1}))
+	account.updateReadBalance(uint256.Int{7})
+	account.applyWriteBalance(uint256.Int{9}, 1)
+	account.applyWriteBalance(uint256.Int{7}, 1)
+	account.initialCodeEmpty = true
+	account.applyWriteCode(accounts.Code{Bytes: []byte{1}}, 1)
+	account.applyWriteCode(accounts.Code{}, 1)
+	got := b.Build()
+	require.Len(t, got, 1)
+	require.Nil(t, got[0].BalanceChanges)
+	require.Nil(t, got[0].CodeChanges)
+}

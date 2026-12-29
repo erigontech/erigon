@@ -2894,9 +2894,6 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 			continue
 		}
 		account := ensureAccountState(ac, addr)
-		// A pre-block-empty code hash marks the baseline empty so applyToCode
-		// drops a net-zero same-tx set-then-clear. Only an empty read seen
-		// before any code change is the pre-block value.
 		if tr.Val.IsEmpty() && (account.pending == nil || len(account.pending.code) == 0) {
 			account.initialCodeEmpty = true
 		}
@@ -2964,8 +2961,6 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes *WriteSet) 
 				continue
 			}
 			account := ensureAccountState(ac, addr)
-			// A contract created this block has empty pre-block code; applyToCode
-			// uses this to drop a net-zero empty code change.
 			if w.Val {
 				account.initialCodeEmpty = true
 			}
