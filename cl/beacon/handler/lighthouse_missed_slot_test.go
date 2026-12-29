@@ -31,8 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -185,32 +183,10 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 	}
 }
 
-type votedForkChoice struct {
-	*mock_services.ForkChoiceStorageMock
-	validators        *solid.ValidatorSet
-	current, previous *solid.ParticipationBitList
-}
-
-func (f *votedForkChoice) TotalActiveBalance(common.Hash) (uint64, bool) {
-	return 224, true
-}
-
-func (f *votedForkChoice) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
-	return f.validators, nil
-}
-
-func (f *votedForkChoice) GetCurrentParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return f.current, nil
-}
-
-func (f *votedForkChoice) GetPreviousParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return f.previous, nil
-}
-
 func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), false)
 	fcu.LowestAvailableSlotVal = new(uint64)
-	store := &votedForkChoice{fcu, solid.NewValidatorSet(3), solid.NewParticipationBitList(3, 3), solid.NewParticipationBitList(3, 3)}
+	store := &participationForkChoice{fcu, solid.NewValidatorSet(3), solid.NewParticipationBitList(3, 3), solid.NewParticipationBitList(3, 3)}
 	votes := byte(1<<handler.beaconChainCfg.TimelyTargetFlagIndex | 1<<handler.beaconChainCfg.TimelyHeadFlagIndex)
 	for i, test := range []struct {
 		balance           uint64
