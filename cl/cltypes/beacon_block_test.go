@@ -734,8 +734,16 @@ func TestBeaconBodyJSONRequiresFieldsOfItsFork(t *testing.T) {
 
 func requireBodyFields(t *testing.T, kind string, newBody func() any, required []string) {
 	t.Helper()
-	encoded := bodyJSONWith(t, newBody(), `{}`)
-	require.NoError(t, json.Unmarshal(encoded, newBody()), kind)
+	type hashable interface{ HashSSZ() ([32]byte, error) }
+	source, decoded := newBody(), newBody()
+	// HashSSZ fills in nil fields, so the source is encoded before it is hashed.
+	encoded := bodyJSONWith(t, source, `{}`)
+	require.NoError(t, json.Unmarshal(encoded, decoded), kind)
+	want, err := source.(hashable).HashSSZ()
+	require.NoError(t, err)
+	got, err := decoded.(hashable).HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got, kind)
 	var fields map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(encoded, &fields))
 	require.ElementsMatch(t, required, slices.Collect(maps.Keys(fields)), kind)
