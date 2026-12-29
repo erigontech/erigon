@@ -450,6 +450,7 @@ func localStartNetworking(t *testing.T, cfg *ethconfig.Config, dl *downloadercfg
 	cfg.CaplinConfig.StaticPeers = []string{}
 	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
 	dl.ClientConfig.NoDHT = true
+	dl.ClientConfig.DisableUTP = true
 	dl.ClientConfig.DisableTrackers = true
 	dl.ClientConfig.NoDefaultPortForwarding = true
 	dl.ClientConfig.DialForPeerConns = false
@@ -1122,6 +1123,9 @@ func TestEmbeddedCaplinStoredIdentityStartupErrorEndsServeWithCause(t *testing.T
 			select {
 			case err := <-stopped:
 				require.ErrorContains(t, err, want, "embedded Caplin failure must reach the erigon caller")
+				unlock, lockErr := cfg.Dirs.TryFlock()
+				require.NoError(t, lockErr, "datadir stays locked after the node failed")
+				unlock()
 			case <-time.After(10 * time.Second):
 				cancel()
 				select {
@@ -1316,6 +1320,7 @@ func TestPrivateSnapshotRestartCreatesMissingSalts(t *testing.T) {
 			require.False(t, cfg.Snapshot.NoDownloader)
 			dl.ClientConfig.DisableTrackers = true
 			dl.ClientConfig.NoDHT = true
+			dl.ClientConfig.DisableUTP = true
 			dl.ClientConfig.NoDefaultPortForwarding = true
 			dl.ClientConfig.DisableIPv6 = true
 			dl.ClientConfig.ListenHost = func(string) string { return "127.0.0.1" }

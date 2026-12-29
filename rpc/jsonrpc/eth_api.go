@@ -742,11 +742,6 @@ func (api *BaseAPI) checkPruneState(ctx context.Context, tx kv.Tx, block uint64)
 	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.postState })
 }
 
-// checkPruneStateAfterSystemTx matches state readers opened at Min(block+1)+1.
-func (api *BaseAPI) checkPruneStateAfterSystemTx(ctx context.Context, tx kv.Tx, block uint64) error {
-	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.stateAfterSystemTx })
-}
-
 func (api *BaseAPI) checkHistoryFloor(ctx context.Context, tx kv.Tx, block uint64, pick func(historyPruneFloors) uint64) error {
 	return api.checkPruneField(tx, block, func(p *prune.Mode) prune.BlockAmount { return p.History }, "history is available", func(head uint64) (uint64, error) {
 		floors, err := api.historyStartBlocks(ctx, tx, head)
@@ -845,11 +840,10 @@ func (api *BaseAPI) blocksAvailableFrom(ctx context.Context, tx kv.Tx, head uint
 }
 
 type historyPruneFloors struct {
-	startTxNum         uint64
-	postState          uint64
-	stateAfterSystemTx uint64
-	wholeBlock         uint64
-	replay             uint64
+	startTxNum uint64
+	postState  uint64
+	wholeBlock uint64
+	replay     uint64
 }
 
 var errHistoryViewChanged = errors.New("history view changed during availability lookup")
@@ -963,11 +957,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	if !ok {
 		// No historical block can be proven available; the current state remains readable.
 		return historyPruneFloors{
-			startTxNum:         startTxNum,
-			postState:          head,
-			stateAfterSystemTx: head,
-			wholeBlock:         head,
-			replay:             head,
+			startTxNum: startTxNum,
+			postState:  head,
+			wholeBlock: head,
+			replay:     head,
 		}, nil
 	}
 	// Genesis writes its state at a system txNum inside block 0, and nothing precedes
@@ -982,11 +975,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	// State queries read at the next block's start, while whole-block history
 	// reads need this block's start. Transaction replay skips the initial system tx.
 	floors := historyPruneFloors{
-		startTxNum:         startTxNum,
-		postState:          containingBlock,
-		stateAfterSystemTx: containingBlock,
-		wholeBlock:         containingBlock,
-		replay:             containingBlock,
+		startTxNum: startTxNum,
+		postState:  containingBlock,
+		wholeBlock: containingBlock,
+		replay:     containingBlock,
 	}
 	if !hasStart || startTxNum > blockStartTxNum {
 		floors.wholeBlock = min(containingBlock+1, head)
@@ -995,8 +987,6 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	}
 	if !hasStart || startTxNum > blockStartTxNum+1 {
 		floors.replay = min(containingBlock+1, head)
-	} else {
-		floors.stateAfterSystemTx = containingBlock - 1
 	}
 	return floors, nil
 }

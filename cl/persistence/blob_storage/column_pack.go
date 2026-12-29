@@ -182,9 +182,7 @@ func (s *dataColumnStorageImpl) dropFromPack(slot uint64, root common.Hash, drop
 	if !slices.Contains(drop, true) {
 		return false, nil
 	}
-	l := s.forBucket(slot / subdivisionSlot)
-	l.RLock()
-	defer l.RUnlock()
+	defer s.bucketLocks.rlock(slot / subdivisionSlot).runlock()
 	pk, err := s.openPack(slot, root)
 	if err != nil || pk == nil {
 		return false, err
@@ -404,16 +402,16 @@ func (c *earliestCache) removalFailed() {
 	}
 }
 
-// lowestColumnSlot returns the lowest slot of a column the bucket can serve. A root's loose files and its
-// pack share one slot, so one file per root is peeked. A file that cannot be opened or read is skipped, which
-// marks the scan incomplete, and its error is returned only when no other column is found; one that cannot be
-// decoded holds nothing.
+// Inspect both loose files and the pack. Compaction can move a column
+// between listing its loose file and opening it. I/O errors mark the scan
+// incomplete. Return the first only if no column was found. Missing files,
+// decode failures and corrupt packs are skipped.
 func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
 	lowest := uint64(math.MaxUint64)
 	var firstErr error
 	bucketNum, _ := strconv.ParseUint(bucket, 10, 64)
 	peek := func(r io.Reader) bool {
-		slot, err := peekColumnSlot(r)
+		slot, _, err := peekColumnHeader(r)
 		if err != nil {
 			if !isDecodeError(err) {
 				s.earliest.markIncomplete()
@@ -439,12 +437,10 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-	loose := map[string]struct{}{}
 	err = s.eachEntry(bucket, func(f os.FileInfo) {
 		if !isStoredSidecar(f) {
 			return
 		}
-		loose[f.Name()] = struct{}{}
 		root, _, _ := strings.Cut(f.Name(), "_")
 		if _, done := peeked[root]; done {
 			return
@@ -482,8 +478,15 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 		defer pk.Close()
 		for idx, fr := range pk.frames {
+			if fr.n == 0 {
+				continue
+			}
 			// A loose file of the same column is read instead of its frame.
-			if _, shadowed := loose[root.String()+"_"+strconv.Itoa(idx)]; shadowed || fr.n == 0 {
+			shadowed, err := s.exists(bucketNum*subdivisionSlot, root, uint64(idx))
+			if err != nil {
+				noteOpenErr(err)
+			}
+			if shadowed || err != nil {
 				continue
 			}
 			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
@@ -530,25 +533,26 @@ func (s *dataColumnStorageImpl) eachEntry(dir string, fn func(os.FileInfo)) erro
 	}
 }
 
-// peekColumnSlot reads the slot of a stored sidecar from the first bytes of its ssz_snappy encoding. The
+// peekColumnHeader reads the slot and index of a stored sidecar from the first bytes of its ssz_snappy encoding. The
 // layouts differ in where the slot sits, and the first offset, which equals the fixed part's size, tells them apart.
-func peekColumnSlot(r io.Reader) (uint64, error) {
+func peekColumnHeader(r io.Reader) (slot, index uint64, err error) {
 	if _, err := ssz_snappy.ReadUvarint(r); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	sr := snappypool.Reader(r)
 	defer snappypool.PutReader(sr)
 	var head [28]byte
 	if _, err := io.ReadFull(sr, head[:]); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
+	index = binary.LittleEndian.Uint64(head[:8])
 	switch binary.LittleEndian.Uint32(head[8:12]) {
 	case gloasColumnSidecarFixedSize:
-		return binary.LittleEndian.Uint64(head[16:24]), nil
+		return binary.LittleEndian.Uint64(head[16:24]), index, nil
 	case fuluColumnSidecarFixedSize, legacyDataColumnSidecarFixedSize:
-		return binary.LittleEndian.Uint64(head[20:28]), nil
+		return binary.LittleEndian.Uint64(head[20:28]), index, nil
 	}
-	return 0, errUnknownColumnLayout
+	return 0, 0, errUnknownColumnLayout
 }
 
 func packNameRoot(name string) (common.Hash, bool) {

@@ -32,14 +32,12 @@ const (
 type frameSignerShare struct {
 	address   common.Address
 	canonical bool
-	paymaster bool
 }
 
 func frameSignerShareFor(signer protocol.FrameSignerDependency) frameSignerShare {
 	return frameSignerShare{
 		address:   signer.Address,
 		canonical: signer.Canonical,
-		paymaster: signer.Paymaster,
 	}
 }
 
@@ -67,9 +65,8 @@ func (p *TxPool) checkFrameSignerLimits(v *protocol.FrameValidation, previous *m
 	return txpoolcfg.NotSet
 }
 
-// The pool admits at most one frame transaction per sender and per coded paymaster.
-// Counting transactions once per signer share therefore also counts distinct senders
-// or paymasters.
+// The pool admits at most one frame transaction per sender. Counting transactions
+// once per signer share therefore also counts distinct senders.
 func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 	if len(v.Signers) == 0 {
 		return

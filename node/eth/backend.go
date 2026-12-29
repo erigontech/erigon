@@ -251,6 +251,10 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 	return nil
 }
 
+type DevnetConfigError struct{ error }
+
+func (e DevnetConfigError) Unwrap() error { return e.error }
+
 type newOptions struct {
 	stateTransitionObserver execmodule.StateTransitionObserver
 	rpcStateCacheDecorator  func(kvcache.Cache) kvcache.Cache
@@ -291,7 +295,7 @@ func New(
 		var err error
 		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
 		if err != nil {
-			return nil, err
+			return nil, DevnetConfigError{err}
 		}
 	}
 

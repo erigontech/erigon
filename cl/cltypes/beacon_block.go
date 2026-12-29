@@ -837,6 +837,63 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	return nil
 }
 
+// jsonPresence is true when the field is in the JSON, even as null. It does not copy the value.
+type jsonPresence bool
+
+func (p *jsonPresence) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
+// rejectFieldsOfOtherBodies rejects the fields of another fork, and the payload field of the other body kind.
+// It checks presence, because a null value would leave a typed field unchanged.
+func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinded bool) error {
+	var body struct {
+		Eth1Data                  jsonPresence `json:"eth1_data"`
+		Deposits                  jsonPresence `json:"deposits"`
+		SyncAggregate             jsonPresence `json:"sync_aggregate"`
+		ExecutionPayload          jsonPresence `json:"execution_payload"`
+		ExecutionPayloadHeader    jsonPresence `json:"execution_payload_header"`
+		ExecutionChanges          jsonPresence `json:"bls_to_execution_changes"`
+		BlobKzgCommitments        jsonPresence `json:"blob_kzg_commitments"`
+		ExecutionRequests         jsonPresence `json:"execution_requests"`
+		SignedExecutionPayloadBid jsonPresence `json:"signed_execution_payload_bid"`
+		PayloadAttestations       jsonPresence `json:"payload_attestations"`
+		ParentExecutionRequests   jsonPresence `json:"parent_execution_requests"`
+	}
+	if err := json.Unmarshal(buf, &body); err != nil {
+		return err
+	}
+	isHeze, isGloas := version.IsHezeLineage(), version >= clparams.GloasVersion
+	hasPayload := version >= clparams.BellatrixVersion && !isGloas
+	for _, field := range []struct {
+		name    string
+		present jsonPresence
+		inBody  bool
+	}{
+		{"eth1_data", body.Eth1Data, !isHeze},
+		{"deposits", body.Deposits, !isHeze},
+		{"sync_aggregate", body.SyncAggregate, version.HasSyncCommittee()},
+		{"execution_payload", body.ExecutionPayload, hasPayload && !blinded},
+		{"execution_payload_header", body.ExecutionPayloadHeader, hasPayload && blinded},
+		{"bls_to_execution_changes", body.ExecutionChanges, version >= clparams.CapellaVersion},
+		{"blob_kzg_commitments", body.BlobKzgCommitments, version >= clparams.DenebVersion && !isGloas},
+		{"execution_requests", body.ExecutionRequests, version >= clparams.ElectraVersion && !isGloas},
+		{"signed_execution_payload_bid", body.SignedExecutionPayloadBid, isGloas},
+		{"payload_attestations", body.PayloadAttestations, isGloas},
+		{"parent_execution_requests", body.ParentExecutionRequests, isGloas},
+	} {
+		if bool(field.present) && !field.inBody {
+			kind := "beacon body"
+			if blinded {
+				kind = "blinded beacon body"
+			}
+			return fmt.Errorf("%s %s contains %s, which is not part of it", version, kind, field.name)
+		}
+	}
+	return nil
+}
+
 // MarshalJSON omits fields unavailable before Bellatrix or removed in Heze.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	body := *b
@@ -868,6 +925,9 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
+	if err := rejectFieldsOfOtherBodies(buf, b.Version, false); err != nil {
+		return err
+	}
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
 	if b.beaconCfg != nil && b.beaconCfg.PtcSize > 0 {
@@ -927,21 +987,16 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	isHeze := b.Version.IsHezeLineage()
-	if isHeze {
-		// A presence check, because a null value would leave a typed field unchanged.
-		var removed struct {
-			Eth1Data json.RawMessage `json:"eth1_data"`
-			Deposits json.RawMessage `json:"deposits"`
-		}
-		if err := json.Unmarshal(buf, &removed); err != nil {
-			return err
-		}
-		if removed.Eth1Data != nil || removed.Deposits != nil {
-			return errors.New("heze beacon body contains removed field eth1_data or deposits")
-		}
+	var err error
+	if b.Version < clparams.GloasVersion {
+		err = json.Unmarshal(buf, &tmp)
+	} else {
+		// DisallowUnknownFields on the calling decoder has no effect in this method.
+		decoder := json.NewDecoder(bytes.NewReader(buf))
+		decoder.DisallowUnknownFields()
+		err = decoder.Decode(&tmp)
 	}
-
-	if err := json.Unmarshal(buf, &tmp); err != nil {
+	if err != nil {
 		return err
 	}
 	if err := rejectNullBodyFields("beacon body",
