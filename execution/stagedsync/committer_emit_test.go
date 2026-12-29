@@ -422,3 +422,38 @@ func TestMemoAccountReader_DoesNotCacheAFailedRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, acc, got)
 }
+
+func TestTouchedUnionOrder(t *testing.T) {
+	a := accounts.InternAddress([20]byte{1})
+	k := accounts.InternKey([32]byte{2})
+	left := accounts.InternKey([32]byte{3})
+	right := accounts.InternKey([32]byte{4})
+	vm := state.NewVersionMap(nil)
+	v0, v1 := state.Version{TxIndex: 0}, state.Version{TxIndex: 1}
+	ws0 := newWS().createContract(a, v0, true).bal(a, v0, uint256.Int{5}).
+		stor(a, k, v0, uint256.Int{1}).stor(a, left, v0, uint256.Int{2}).build()
+	ws1 := newWS().bal(a, v1, uint256.Int{9}).
+		stor(a, k, v1, uint256.Int{7}).stor(a, right, v1, uint256.Int{3}).build()
+	vm.FlushWrites(ws0, true)
+	vm.FlushWrites(ws1, true)
+	first := state.NewVersionMapWriteView(ws0, vm, 0)
+	second := state.NewVersionMapWriteView(ws1, vm, 1)
+	want := emitTouchedUpdates(t, vm, 2, nil, first, second)
+	require.Len(t, want, 4)
+	require.Equal(t, uint256.Int{9}, want[acctPlainKey(a)].Balance)
+	require.True(t, want[acctPlainKey(a)].DeleteStorageSubtree)
+	require.Equal(t, storVal(7), want[storPlainKey(a, k)])
+	require.Equal(t, storVal(2), want[storPlainKey(a, left)])
+	require.Equal(t, storVal(3), want[storPlainKey(a, right)])
+	require.Equal(t, want, emitTouchedUpdates(t, vm, 2, nil, second, first))
+	require.Equal(t, want, emitTouchedUpdates(t, vm, 2, nil, second, first, second, first))
+
+	vm.DropWrite(a, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1, Incarnation: 1})
+	balance, result, ok := vm.ReadBalance(a, 2)
+	require.True(t, ok)
+	require.Equal(t, 0, result.DepIdx())
+	require.Equal(t, uint256.Int{5}, balance)
+	after := emitTouchedUpdates(t, vm, 2, nil, second, first)
+	require.Equal(t, balance, after[acctPlainKey(a)].Balance)
+	require.Equal(t, storVal(7), after[storPlainKey(a, k)])
+}
