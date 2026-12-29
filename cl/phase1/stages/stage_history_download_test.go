@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -738,4 +739,188 @@ func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
 	finished, err = d.onBlock(below, nil)
 	require.NoError(t, err)
 	require.True(t, finished, "history callback below the segment tip at slot %d", slot-1)
+}
+
+type chainHistoryDownloader struct {
+	failingHistoryDownloader
+	blocks   []*cltypes.SignedBeaconBlock
+	onBlock  network.OnNewBlock
+	progress uint64
+}
+
+func (d *chainHistoryDownloader) SetOnNewBlock(onBlock network.OnNewBlock) { d.onBlock = onBlock }
+func (d *chainHistoryDownloader) SetSlotToDownload(slot uint64)            { d.progress = slot }
+func (d *chainHistoryDownloader) Progress() uint64                         { return d.progress }
+
+func (d *chainHistoryDownloader) RequestMore(context.Context) error {
+	for _, block := range d.blocks {
+		if _, err := d.onBlock(block, nil); err != nil {
+			return err
+		}
+		d.progress = block.Block.Slot - 1
+	}
+	return d.err
+}
+
+func TestHistoryDownloadClearsOldCanonicalRootsAtSlotsTheChainSkipped(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	newBlock := func(slot uint64, parentRoot common.Hash) (*cltypes.SignedBeaconBlock, common.Hash) {
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+		block.Block.Slot = slot
+		block.Block.ParentRoot = parentRoot
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		return block, root
+	}
+	grandparent, grandparentRoot := newBlock(9_990, common.Hash{})
+	parent, parentRoot := newBlock(9_998, grandparentRoot)
+	oldSibling, _ := newBlock(9_995, grandparentRoot)
+	oldChild, _ := newBlock(9_999, parentRoot)
+	anchor, anchorRoot := newBlock(10_000, parentRoot)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range []*cltypes.SignedBeaconBlock{oldSibling, oldChild} {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	stop := errors.New("stop after the backfilled blocks")
+	downloader := &chainHistoryDownloader{
+		failingHistoryDownloader: failingHistoryDownloader{err: stop},
+		blocks:                   []*cltypes.SignedBeaconBlock{anchor, parent, grandparent},
+	}
+
+	err := SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+		beaconCfg:    &cfg,
+		downloader:   downloader,
+		startingRoot: anchorRoot,
+		startingSlot: anchor.Block.Slot,
+		indiciesDB:   db,
+		sn:           snapshots,
+		caplinConfig: clparams.CaplinConfig{ArchiveBlocks: true},
+		logger:       log.New(),
+	}, t.Context(), log.New())
+	require.ErrorIs(t, err, stop)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		want := map[uint64]common.Hash{9_990: grandparentRoot, 9_998: parentRoot, 10_000: anchorRoot}
+		for slot := uint64(9_990); slot <= 10_000; slot++ {
+			got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, want[slot], got, "canonical root at slot %d", slot)
+		}
+		return nil
+	}))
+}
+
+func TestHistoryDownloadKeepsTheStoredProposerSignature(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		version       clparams.StateVersion
+		initialAnchor bool
+	}{
+		{name: "downloaded block", version: clparams.DenebVersion},
+		{name: "initial Gloas anchor", version: clparams.GloasVersion, initialAnchor: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			block := cltypes.NewSignedBeaconBlock(cfg, test.version)
+			block.Block.Slot = 100
+			block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			block.Signature = common.Bytes96{1}
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+					return err
+				}
+				return beacon_indicies.PruneBlocks(tx, block.Block.Slot+1)
+			}))
+
+			peerCopy := &cltypes.SignedBeaconBlock{Block: block.Block, Signature: common.Bytes96{2}}
+			stop := errors.New("stop after downloaded block")
+			failing := failingHistoryDownloader{err: stop}
+			var downloader historyDownloader = &oneBlockHistoryDownloader{failingHistoryDownloader: failing, block: peerCopy}
+			if test.initialAnchor {
+				downloader = &initialGloasHistoryDownloader{failingHistoryDownloader: failing, block: peerCopy}
+			}
+			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(snapshots.Close)
+			err = SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg:    cfg,
+				downloader:   downloader,
+				startingRoot: root,
+				startingSlot: block.Block.Slot,
+				indiciesDB:   db,
+				sn:           snapshots,
+				logger:       log.New(),
+			}, t.Context(), log.New())
+			require.ErrorIs(t, err, stop)
+
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+				require.NoError(t, err)
+				assert.Equal(t, block.Signature, header.Signature, "header signature")
+				stored, err := freezeblocks.NewBeaconSnapshotReader(snapshots, nil, cfg).ReadBeaconBlockBodyBySlot(t.Context(), tx, block.Block.Slot)
+				require.NoError(t, err)
+				require.NotNil(t, stored)
+				assert.Equal(t, block.Signature, stored.Signature, "stored block signature")
+				return nil
+			}))
+		})
+	}
+}
+
+func TestWriteDownloadedBlockDeletesStaleCanonicalRootsAboveTheParent(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		parentSlot uint64
+	}{
+		{name: "parent above slot 0", parentSlot: 5000},
+		{name: "parent at slot 0"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			newBlock := func(slot uint64, parentRoot common.Hash) (*cltypes.SignedBeaconBlock, common.Hash) {
+				block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+				block.Block.Slot = slot
+				block.Block.ParentRoot = parentRoot
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				return block, root
+			}
+			orphanSlot, childSlot := test.parentSlot+20, test.parentSlot+50
+			parent, parentRoot := newBlock(test.parentSlot, common.Hash{})
+			orphan, _ := newBlock(orphanSlot, parentRoot)
+			child, childRoot := newBlock(childSlot, parentRoot)
+
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range []*cltypes.SignedBeaconBlock{parent, orphan, child} {
+					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+						return err
+					}
+				}
+				return beacon_indicies.PruneBlocks(tx, childSlot+1)
+			}))
+			for _, block := range []*cltypes.SignedBeaconBlock{child, parent} {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return writeDownloadedBlock(tx, block, nil, false, false)
+				}))
+			}
+
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				for slot, want := range map[uint64]common.Hash{test.parentSlot: parentRoot, orphanSlot: {}, childSlot: childRoot} {
+					got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+					require.NoError(t, err)
+					require.Equal(t, want, got, "slot %d", slot)
+				}
+				return nil
+			}))
+		})
+	}
 }

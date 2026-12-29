@@ -371,6 +371,22 @@ func DeleteCanonicalBlockRoot(tx kv.RwTx, slot uint64) error {
 	return tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot))
 }
 
+func DeleteCanonicalRootsBetween(tx kv.RwTx, parentSlot, childSlot uint64) error {
+	if childSlot <= parentSlot+1 {
+		return nil
+	}
+	_, err := tx.DeleteRange(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1), base_encoding.Encode64ToBytes4(childSlot))
+	return err
+}
+
+func DeleteCanonicalRootsAboveParent(tx kv.RwTx, parentRoot common.Hash, slot uint64) error {
+	parentSlot, err := ReadBlockSlotByBlockRoot(tx, parentRoot)
+	if err != nil || parentSlot == nil {
+		return err
+	}
+	return DeleteCanonicalRootsBetween(tx, *parentSlot, slot)
+}
+
 func RangeBlockRoots(tx kv.Tx, fromSlot, toSlot uint64, fn func(slot uint64, beaconBlockRoot common.Hash) bool) error {
 	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
 	if err != nil {
