@@ -268,7 +268,7 @@ func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-		require.NoError(t, writeDownloadedBlock(tx, block, nil, false, false))
+		require.NoError(t, writeDownloadedBlock(tx, block, nil, false, false, false))
 		_, canonical, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 		require.NoError(t, err)
 		require.True(t, canonical)
