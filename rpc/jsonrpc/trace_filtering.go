@@ -966,6 +966,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
+			ot.gasOnFailure = api.gasOnFailure
 			ot.r = traceResult
 			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
 			ot.traceAddr = []int{}

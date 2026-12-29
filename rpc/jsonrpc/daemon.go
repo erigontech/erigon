@@ -132,6 +132,11 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 				Public:    true,
 				Service:   NewEthSyncingSubscriptionAPI(filters, logger),
 				Version:   "1.0",
+			}, rpc.API{
+				Namespace: "eth",
+				Public:    true,
+				Service:   NewQueryAPI(base, db, traceImpl, cfg.GetLogsMaxResults),
+				Version:   "1.0",
 			})
 		case "debug":
 			list = append(list, rpc.API{

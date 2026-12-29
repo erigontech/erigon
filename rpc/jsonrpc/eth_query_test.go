@@ -1,0 +1,781 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package jsonrpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math/big"
+	"slices"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/filters"
+	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/erigontech/erigon/rpc/rpccfg"
+)
+
+type queryChain struct {
+	m        *execmoduletester.ExecModuleTester
+	eth      *APIImpl
+	query    *QueryAPIImpl
+	emitters []common.Address
+	topics   []common.Hash
+}
+
+// Four of every five blocks carry three transactions. Each emits LOG2 and calls the identity precompile with zero value.
+func newQueryChain(t *testing.T) *queryChain {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	emitterCode := common.FromHex("0x60203560003560006000a26000600060006000600060045af15000")
+	emitters := []common.Address{{0xe1}, {0xe2}, {0xe3}}
+	alloc := types.GenesisAlloc{sender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)}}
+	for _, e := range emitters {
+		alloc[e] = types.GenesisAccount{Code: emitterCode, Balance: new(big.Int)}
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc}), execmoduletester.WithKey(key))
+	topics := []common.Hash{{0x0a}, {0x0b}, {0x0c}}
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	gasPrice := uint256.NewInt(100 * common.GWei)
+	nonce := uint64(0)
+	pack, err := m.GenerateChain(20, func(i int, b *blockgen.BlockGen) {
+		if i%5 == 3 {
+			return
+		}
+		for j := range 3 {
+			t0, t1 := topics[i%3], topics[(2*i+j)%3]
+			txn, err := types.SignTx(types.NewTransaction(nonce, emitters[(i+j)%3], uint256.NewInt(uint64(j)), 100_000, gasPrice, slices.Concat(t0[:], t1[:])), *signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+			nonce++
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	base := newBaseApiForTest(m)
+	return &queryChain{
+		m:        m,
+		eth:      newEthApiForTest(base, m.DB, nil, nil),
+		query:    NewQueryAPI(base, m.DB, NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{}), 0),
+		emitters: emitters,
+		topics:   topics,
+	}
+}
+
+type queryCall func(req json.RawMessage) (*QueryResponse, error)
+
+// wireResponse is a QueryResponse as a client receives it.
+type wireResponse struct {
+	Data        map[string][]json.RawMessage `json:"data"`
+	FromBlock   QueryBlockRef                `json:"fromBlock"`
+	ToBlock     QueryBlockRef                `json:"toBlock"`
+	CursorBlock QueryBlockRef                `json:"cursorBlock"`
+}
+
+func wire(t *testing.T, res *QueryResponse) wireResponse {
+	t.Helper()
+	var buf bytes.Buffer
+	s := jsonstream.New(&buf)
+	require.NoError(t, res.MarshalFastJSONTo(s))
+	require.NoError(t, s.Flush())
+	var w wireResponse
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &w))
+	return w
+}
+
+// queryAll follows cursorBlock from page to page and returns every primary object, checking that no
+// page splits a block.
+func queryAll(t *testing.T, call queryCall, req map[string]any, primary string) []map[string]json.RawMessage {
+	t.Helper()
+	var all []map[string]json.RawMessage
+	desc := req["order"] == "desc"
+	blockKey := "blockNumber"
+	if primary == "blocks" {
+		blockKey = "number"
+	}
+	for {
+		raw, err := json.Marshal(req)
+		require.NoError(t, err)
+		got, err := call(raw)
+		require.NoError(t, err)
+		res := wire(t, got)
+		page := decodeObjects(t, res.Data[primary])
+		if len(all) > 0 && len(page) > 0 {
+			require.NotEqual(t, string(all[len(all)-1][blockKey]), string(page[0][blockKey]), "page split a block")
+		}
+		all = append(all, page...)
+		cursor := uint64(res.CursorBlock.Number)
+		if cursor == uint64(res.ToBlock.Number) {
+			return all
+		}
+		if desc {
+			req["fromBlock"] = hexutil.Uint64(cursor - 1)
+		} else {
+			req["fromBlock"] = hexutil.Uint64(cursor + 1)
+		}
+	}
+}
+
+func decodeObjects(t *testing.T, raws []json.RawMessage) []map[string]json.RawMessage {
+	t.Helper()
+	out := make([]map[string]json.RawMessage, len(raws))
+	for i, r := range raws {
+		require.NoError(t, json.Unmarshal(r, &out[i]))
+	}
+	return out
+}
+
+func objectKeys(objs []map[string]json.RawMessage, fields ...string) []string {
+	if len(objs) == 0 {
+		return nil
+	}
+	keys := make([]string, len(objs))
+	for i, o := range objs {
+		for _, f := range fields {
+			keys[i] += string(o[f]) + " "
+		}
+	}
+	return keys
+}
+
+func TestQueryLogsPagesMatchGetLogs(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	all, err := logsOf(c.eth.GetLogs(c.m.Ctx, filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(20)}))
+	require.NoError(t, err)
+	addrSets := [][]common.Address{nil, {c.emitters[0]}, {c.emitters[1], {0xff}}}
+	topicSets := [][][]common.Hash{nil, {{c.topics[0]}}, {{}, {c.topics[2]}}, {{c.topics[0], c.topics[1]}, {c.topics[1]}}}
+	for _, r := range [][2]int64{{1, 20}, {6, 13}} {
+		for ai, addrs := range addrSets {
+			for ti, tops := range topicSets {
+				for _, order := range []string{"asc", "desc"} {
+					for _, target := range []uint64{1, 2, 1000} {
+						t.Run(fmt.Sprintf("%d-%d/a%d/t%d/%s/%d", r[0], r[1], ai, ti, order, target), func(t *testing.T) {
+							var want []string
+							for _, l := range all {
+								if uint64(l.BlockNumber) >= uint64(r[0]) && uint64(l.BlockNumber) <= uint64(r[1]) && logMatches(l, addrs, tops) {
+									want = append(want, fmt.Sprintf("%q %q ", l.BlockNumber, l.Index))
+								}
+							}
+							if order == "desc" {
+								slices.Reverse(want)
+							}
+							from, to := hexutil.Uint64(r[0]), hexutil.Uint64(r[1])
+							if order == "desc" {
+								from, to = to, from
+							}
+							req := map[string]any{"fromBlock": from, "toBlock": to, "order": order, "target": hexutil.Uint64(target)}
+							filter := map[string]any{}
+							if addrs != nil {
+								filter["address"] = addrs
+							}
+							if tops != nil {
+								entries := make([]any, len(tops))
+								for i, alt := range tops {
+									if len(alt) > 0 {
+										entries[i] = alt
+									}
+								}
+								filter["topics"] = entries
+							}
+							if len(filter) > 0 {
+								req["filter"] = filter
+							}
+							got := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryLogs(c.m.Ctx, b) }, req, "logs")
+							require.Equal(t, want, objectKeys(got, "blockNumber", "logIndex"))
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestQueryBlocksPagesMatchHeaders(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	var want []string
+	for n := uint64(1); n <= 20; n++ {
+		h, err := c.m.BlockReader.HeaderByNumber(c.m.Ctx, tx, n)
+		require.NoError(t, err)
+		hash, err := json.Marshal(h.Hash())
+		require.NoError(t, err)
+		want = append(want, fmt.Sprintf("%q %s ", hexutil.Uint64(n), hash))
+	}
+	for _, order := range []string{"asc", "desc"} {
+		for _, target := range []uint64{1, 7, 100} {
+			from, to := hexutil.Uint64(1), hexutil.Uint64(20)
+			exp := slices.Clone(want)
+			if order == "desc" {
+				from, to = to, from
+				slices.Reverse(exp)
+			}
+			req := map[string]any{"fromBlock": from, "toBlock": to, "order": order, "target": hexutil.Uint64(target), "fields": map[string]any{"blocks": []string{"number", "hash"}}}
+			got := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryBlocks(c.m.Ctx, b) }, req, "blocks")
+			require.Equal(t, exp, objectKeys(got, "number", "hash"), "%s/%d", order, target)
+			for _, o := range got {
+				require.Len(t, o, 2)
+			}
+		}
+	}
+}
+
+// The objects of eth_queryBlocks and eth_queryTransactions are those of eth_getBlockByNumber and
+// eth_getBlockReceipts: blocks without transactions, uncles and withdrawals, transactions merged with the
+// receipt fields they lack, without logs.
+func TestQueryObjectsMatchExistingMethods(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	jsonObject := func(v any) map[string]json.RawMessage {
+		raw, err := json.Marshal(v)
+		require.NoError(t, err)
+		var obj map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &obj))
+		return obj
+	}
+	var blocks, txs []map[string]json.RawMessage
+	for n := rpc.BlockNumber(1); n <= 20; n++ {
+		block, err := c.eth.GetBlockByNumber(c.m.Ctx, n, false)
+		require.NoError(t, err)
+		obj := jsonObject(block)
+		delete(obj, "transactions")
+		delete(obj, "uncles")
+		delete(obj, "withdrawals")
+		blocks = append(blocks, obj)
+
+		full, err := c.eth.GetBlockByNumber(c.m.Ctx, n, true)
+		require.NoError(t, err)
+		receipts, err := c.eth.GetBlockReceipts(c.m.Ctx, rpc.BlockNumberOrHashWithNumber(n))
+		require.NoError(t, err)
+		var bodyTxs []map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(jsonObject(full)["transactions"], &bodyTxs))
+		for i, txn := range bodyTxs {
+			for name, v := range jsonObject(receipts[i]) {
+				if _, ok := txn[name]; !ok && name != "logs" && name != "transactionHash" {
+					txn[name] = v
+				}
+			}
+			txs = append(txs, txn)
+		}
+	}
+	readable := func(objs []map[string]json.RawMessage) []map[string]string {
+		out := make([]map[string]string, len(objs))
+		for i, obj := range objs {
+			out[i] = map[string]string{}
+			for name, v := range obj {
+				out[i][name] = string(v)
+			}
+		}
+		return out
+	}
+	all := map[string]any{"fromBlock": hexutil.Uint64(1), "toBlock": hexutil.Uint64(20), "target": hexutil.Uint64(1000)}
+	require.Equal(t, readable(blocks), readable(queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryBlocks(c.m.Ctx, b) }, all, "blocks")))
+	require.Equal(t, readable(txs), readable(queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryTransactions(c.m.Ctx, b) }, all, "transactions")))
+}
+
+func TestQueryRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	invalid := []string{
+		`{"foo":1}`,
+		`{"order":"up"}`,
+		`{"target":"0x0"}`,
+		`{"fromBlock":null}`,
+		`{"toBlock":"null"}`,
+		`{"fromBlock":1}`,
+		`{"toBlock":"latestExecuted"}`,
+		`{"fromBlock":"0x01"}`,
+		`{"toBlock":"0X1"}`,
+		`{"target":"0X1"}`,
+		`{"filter":{"miner":null}}`,
+		`{"filter":{"miner":"0X0000000000000000000000000000000000000000"}}`,
+		`{"filter":{"miner":[]}}`,
+		`{"filter":{"bar":"0x01"}}`,
+		`{"fields":{}}`,
+		`{"fields":{"blocks":[]}}`,
+		`{"fields":{"blocks":["nope"]}}`,
+		`{"fields":{"blocks":"all","transactions":"all"}}`,
+		`{"fromBlock":"0x5","toBlock":"0x2"}`,
+		`{"fromBlock":"0x2","toBlock":"0x5","order":"desc"}`,
+	}
+	for _, req := range invalid {
+		_, err := c.query.QueryBlocks(c.m.Ctx, json.RawMessage(req))
+		var invalidParams *rpc.InvalidParamsError
+		require.ErrorAs(t, err, &invalidParams, req)
+	}
+	for _, req := range []string{`{"filter":{"topics":[]}}`, `{"filter":{"topics":[[]]}}`, `{"filter":{"topics":[null,null,null,null,null]}}`} {
+		_, err := c.query.QueryLogs(c.m.Ctx, json.RawMessage(req))
+		var invalidParams *rpc.InvalidParamsError
+		require.ErrorAs(t, err, &invalidParams, req)
+	}
+	for _, bound := range []string{"0x99", "0x8000000000000000", "0xffffffffffffffff"} {
+		req, err := json.Marshal(map[string]string{"fromBlock": "0x1", "toBlock": bound})
+		require.NoError(t, err)
+		_, err = c.query.QueryBlocks(c.m.Ctx, req)
+		var notFound *rpc.ResourceNotFoundError
+		require.ErrorAs(t, err, &notFound)
+	}
+}
+
+func TestQueryPrunedHistory(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	for _, blocks := range []prune.BlockAmount{prune.KeepAllBlocksPruneMode, prune.Distance(2)} {
+		c.query._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: blocks})
+		for _, test := range []struct {
+			call   func(context.Context, json.RawMessage) (*QueryResponse, error)
+			fields string
+			count  int
+		}{
+			{c.query.QueryBlocks, `"blocks":["number"]`, 1},
+			{c.query.QueryTransactions, `"transactions":["hash"]`, 3},
+			{c.query.QueryTraces, `"traces":["type"]`, 0},
+		} {
+			req := fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x1","fields":{%s}}`, test.fields)
+			got, err := test.call(c.m.Ctx, json.RawMessage(req))
+			if blocks == prune.KeepAllBlocksPruneMode && test.count != 0 {
+				require.NoError(t, err)
+				for _, rows := range wire(t, got).Data {
+					require.Len(t, rows, test.count)
+				}
+			} else {
+				var missing *rpc.ResourceNotFoundError
+				require.ErrorAs(t, err, &missing)
+			}
+		}
+	}
+}
+
+func TestQueryTransactionsPagesMatchBodies(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	type txRow struct {
+		key      string
+		to       common.Address
+		selector string
+	}
+	var rows []txRow
+	for n := uint64(1); n <= 20; n++ {
+		b, err := c.m.BlockReader.BlockByNumber(c.m.Ctx, tx, n)
+		require.NoError(t, err)
+		for i, txn := range b.Transactions() {
+			rows = append(rows, txRow{fmt.Sprintf("%q %q ", hexutil.Uint64(n), hexutil.Uint64(i)), *txn.GetTo(), hexutil.Encode(txn.GetData()[:4])})
+		}
+	}
+	sender := common.Address(c.m.Address)
+	filterSets := []map[string]any{
+		nil,
+		{"from": sender},
+		{"to": c.emitters[0]},
+		{"to": []common.Address{c.emitters[1], c.emitters[2]}},
+		{"selector": "0x0a000000"},
+		{"from": []common.Address{{0xff}}},
+		{"from": sender, "to": c.emitters[2], "selector": []string{"0x0b000000", "0x0c000000"}},
+	}
+	for fi, filter := range filterSets {
+		var want []string
+		for _, r := range rows {
+			if to, ok := filter["to"]; ok && !slices.Contains(oneOrManyAddrs(to), r.to) {
+				continue
+			}
+			if from, ok := filter["from"]; ok && !slices.Contains(oneOrManyAddrs(from), sender) {
+				continue
+			}
+			if sel, ok := filter["selector"]; ok && !slices.Contains(oneOrManyStrings(sel), r.selector) {
+				continue
+			}
+			want = append(want, r.key)
+		}
+		for _, order := range []string{"asc", "desc"} {
+			for _, target := range []uint64{1, 4, 1000} {
+				exp := slices.Clone(want)
+				from, to := hexutil.Uint64(1), hexutil.Uint64(20)
+				if order == "desc" {
+					from, to = to, from
+					slices.Reverse(exp)
+				}
+				req := map[string]any{"fromBlock": from, "toBlock": to, "order": order, "target": hexutil.Uint64(target)}
+				if filter != nil {
+					req["filter"] = filter
+				}
+				got := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryTransactions(c.m.Ctx, b) }, req, "transactions")
+				require.Equal(t, exp, objectKeys(got, "blockNumber", "transactionIndex"), "filter %d %s %d", fi, order, target)
+				for _, o := range got {
+					require.Contains(t, o, "status")
+					require.NotContains(t, o, "logs")
+				}
+			}
+		}
+	}
+}
+
+func oneOrManyAddrs(v any) []common.Address {
+	if a, ok := v.(common.Address); ok {
+		return []common.Address{a}
+	}
+	return v.([]common.Address)
+}
+
+func oneOrManyStrings(v any) []string {
+	if s, ok := v.(string); ok {
+		return []string{s}
+	}
+	return v.([]string)
+}
+
+// Protected legacy transactions have a body hash and index. Erigon's two extra
+// txNums per block are execution boundaries, not additional transactions.
+func TestQueryTraceTransactionPositions(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	fields := []string{"blockNumber", "blockHash", "transactionIndex", "transactionHash", "traceAddress"}
+	var roots, nested, traces, transfers []map[string]json.RawMessage
+	for n := uint64(1); n <= 20; n++ {
+		block, err := c.m.BlockReader.BlockByNumber(c.m.Ctx, tx, n)
+		require.NoError(t, err)
+		first, err := c.query._txNumReader.Min(c.m.Ctx, tx, n)
+		require.NoError(t, err)
+		last, err := c.query._txNumReader.Max(c.m.Ctx, tx, n)
+		require.NoError(t, err)
+		require.Equal(t, uint64(len(block.Transactions())+2), last-first+1)
+		for i, txn := range block.Transactions() {
+			require.Equal(t, byte(types.LegacyTxType), txn.Type())
+			require.True(t, txn.Protected())
+			raw, err := json.Marshal(map[string]any{
+				"blockNumber": hexutil.Uint64(n), "blockHash": block.Hash(),
+				"transactionIndex": hexutil.Uint64(i), "transactionHash": txn.Hash(), "traceAddress": []int{},
+			})
+			require.NoError(t, err)
+			root := decodeObjects(t, []json.RawMessage{raw})[0]
+			child := maps.Clone(root)
+			child["traceAddress"] = json.RawMessage("[0]")
+			roots = append(roots, root)
+			nested = append(nested, child)
+			traces = append(traces, root, child)
+			if !txn.GetValue().IsZero() {
+				transfers = append(transfers, root)
+			}
+		}
+	}
+	for _, test := range []struct {
+		primary string
+		filter  map[string]any
+		want    []map[string]json.RawMessage
+	}{
+		{"traces", nil, traces},
+		{"traces", map[string]any{"from": common.Address(c.m.Address)}, roots},
+		{"traces", map[string]any{"to": common.HexToAddress("0x04")}, nested},
+		{"transfers", nil, transfers},
+		{"transfers", map[string]any{"to": c.emitters}, transfers},
+	} {
+		method := c.query.QueryTraces
+		if test.primary == "transfers" {
+			method = c.query.QueryTransfers
+		}
+		call := func(b json.RawMessage) (*QueryResponse, error) { return method(c.m.Ctx, b) }
+		for _, order := range []string{"asc", "desc"} {
+			req := map[string]any{"fromBlock": "0x1", "toBlock": "0x14", "target": "0x5", "order": order, "fields": map[string]any{test.primary: fields}}
+			if test.filter != nil {
+				req["filter"] = test.filter
+			}
+			want := slices.Clone(test.want)
+			if order == "desc" {
+				req["fromBlock"], req["toBlock"] = req["toBlock"], req["fromBlock"]
+				slices.Reverse(want)
+			}
+			require.Equal(t, want, queryAll(t, call, req, test.primary))
+		}
+	}
+}
+
+func TestQueryTracesAndTransfersMatchUnfiltered(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	call := func(method func(context.Context, json.RawMessage) (*QueryResponse, error)) queryCall {
+		return func(b json.RawMessage) (*QueryResponse, error) { return method(c.m.Ctx, b) }
+	}
+	base := map[string]any{"fromBlock": hexutil.Uint64(1), "toBlock": hexutil.Uint64(20), "target": hexutil.Uint64(3)}
+	withFilter := func(filter map[string]any) map[string]any {
+		req := maps.Clone(base)
+		if filter != nil {
+			req["filter"] = filter
+		}
+		return req
+	}
+	all := queryAll(t, call(c.query.QueryTraces), withFilter(nil), "traces")
+	require.NotEmpty(t, all)
+	var transfers []map[string]json.RawMessage
+	for _, tr := range all {
+		require.Equal(t, `"CALL"`, string(tr["type"]))
+		require.Equal(t, "false", string(tr["reverted"]))
+		if string(tr["value"]) != `"0x0"` {
+			transfers = append(transfers, tr)
+		}
+	}
+	keys := []string{"blockNumber", "transactionIndex", "traceAddress"}
+	require.Equal(t, objectKeys(transfers, keys...), objectKeys(queryAll(t, call(c.query.QueryTransfers), withFilter(nil), "transfers"), keys...))
+	for _, to := range c.emitters[:2] {
+		var want []map[string]json.RawMessage
+		for _, tr := range all {
+			var addr common.Address
+			require.NoError(t, json.Unmarshal(tr["to"], &addr))
+			if addr == to {
+				want = append(want, tr)
+			}
+		}
+		got := queryAll(t, call(c.query.QueryTraces), withFilter(map[string]any{"to": to, "from": common.Address(c.m.Address)}), "traces")
+		require.Equal(t, objectKeys(want, keys...), objectKeys(got, keys...))
+	}
+}
+
+func TestQueryLogsJoinTransactions(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	req := map[string]any{
+		"fromBlock": hexutil.Uint64(1), "toBlock": hexutil.Uint64(20), "filter": map[string]any{"address": c.emitters[0]},
+		"fields": map[string]any{"logs": []string{"blockNumber", "transactionIndex"}, "transactions": []string{"blockNumber", "transactionIndex", "from"}, "blocks": []string{"number"}},
+	}
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+	got, err := c.query.QueryLogs(c.m.Ctx, raw)
+	require.NoError(t, err)
+	res := wire(t, got)
+	logs, txs, blocks := decodeObjects(t, res.Data["logs"]), decodeObjects(t, res.Data["transactions"]), decodeObjects(t, res.Data["blocks"])
+	require.Equal(t, slices.Compact(objectKeys(logs, "blockNumber", "transactionIndex")), objectKeys(txs, "blockNumber", "transactionIndex"))
+	require.Equal(t, slices.Compact(objectKeys(logs, "blockNumber")), objectKeys(blocks, "number"))
+	for _, tx := range txs {
+		var from common.Address
+		require.NoError(t, json.Unmarshal(tx["from"], &from))
+		require.Equal(t, common.Address(c.m.Address), from)
+	}
+}
+
+func TestQueryResponseWritesMembersInOrder(t *testing.T) {
+	t.Parallel()
+	ref := func(n uint64) QueryBlockRef {
+		return QueryBlockRef{Number: hexutil.Uint64(n), Hash: common.Hash{byte(n)}, ParentHash: common.Hash{byte(n - 1)}}
+	}
+	res := &QueryResponse{Data: map[string]queryList{"logs": {}, "blocks": {}}, FromBlock: ref(1), ToBlock: ref(3), CursorBlock: ref(2)}
+	block := func(n byte) string {
+		return fmt.Sprintf(`{"number":"0x%x","hash":%q,"parentHash":%q}`, n, common.Hash{n}.Hex(), common.Hash{n - 1}.Hex())
+	}
+	want := `{"data":{"blocks":[],"logs":[]},"fromBlock":` + block(1) + `,"toBlock":` + block(3) + `,"cursorBlock":` + block(2) + `}`
+	for range 20 {
+		var buf bytes.Buffer
+		s := jsonstream.New(&buf)
+		require.NoError(t, res.MarshalFastJSONTo(s))
+		require.NoError(t, s.Flush())
+		require.Equal(t, want, buf.String())
+	}
+}
+
+func TestQueryPartialFieldsMatchFull(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	call := func(method func(context.Context, json.RawMessage) (*QueryResponse, error)) queryCall {
+		return func(b json.RawMessage) (*QueryResponse, error) { return method(c.m.Ctx, b) }
+	}
+	check := func(method func(context.Context, json.RawMessage) (*QueryResponse, error), primary string, filter map[string]any, subsets [][]string) {
+		base := map[string]any{"fromBlock": hexutil.Uint64(1), "toBlock": hexutil.Uint64(20), "target": hexutil.Uint64(1000)}
+		if filter != nil {
+			base["filter"] = filter
+		}
+		full := queryAll(t, call(method), maps.Clone(base), primary)
+		require.NotEmpty(t, full)
+		for _, sub := range subsets {
+			req := maps.Clone(base)
+			req["fields"] = map[string]any{primary: sub}
+			got := queryAll(t, call(method), req, primary)
+			want := make([]map[string]json.RawMessage, len(full))
+			for i, o := range full {
+				want[i] = map[string]json.RawMessage{}
+				for _, k := range sub {
+					if v, ok := o[k]; ok {
+						want[i][k] = v
+					}
+				}
+			}
+			require.Equal(t, want, got, "%s fields %v", primary, sub)
+		}
+	}
+	check(c.query.QueryBlocks, "blocks", nil, [][]string{
+		{"number", "hash", "miner", "timestamp"},
+		{"number", "hash", "size"},
+	})
+	check(c.query.QueryTransactions, "transactions", nil, [][]string{
+		{"hash", "from", "to", "input"},
+		{"status", "gasUsed", "transactionIndex", "blockNumber"},
+	})
+	check(c.query.QueryLogs, "logs", map[string]any{"address": c.emitters[0]}, [][]string{
+		{"blockNumber", "transactionIndex", "transactionHash", "topics"},
+		{"address", "data", "logIndex", "removed", "blockHash", "blockTimestamp"},
+	})
+	check(c.query.QueryTraces, "traces", map[string]any{"to": c.emitters[0]}, [][]string{
+		{"blockNumber", "transactionIndex", "transactionHash"},
+		{"type", "from", "to", "value", "traceAddress", "reverted"},
+		{"gas", "gasUsed", "input", "output", "error", "blockHash"},
+	})
+}
+
+func TestQueryExceptionalHalt(t *testing.T) {
+	t.Parallel()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.AmsterdamTime = nil
+	genesis := &types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{sender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		tx := types.NewContractCreation(0, uint256.NewInt(1), 100_000, uint256.NewInt(100*common.GWei), []byte{0xfe})
+		signed, err := types.SignTx(tx, *types.LatestSignerForChainID(cfg.ChainID), key)
+		require.NoError(t, err)
+		b.AddTx(signed)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	base := newBaseApiForTest(m)
+	trace := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{Compatibility: true})
+	query := NewQueryAPI(base, m.DB, trace, 0)
+	for _, filter := range []string{"", fmt.Sprintf(`,"from":%q`, sender.Hex())} {
+		req := fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x1","filter":{"includeReverted":true%s},"fields":{"traces":["gas","gasUsed","reverted","to","error"]}}`, filter)
+		page, err := query.QueryTraces(m.Ctx, json.RawMessage(req))
+		require.NoError(t, err)
+		rows := wire(t, page).Data["traces"]
+		require.Len(t, rows, 1)
+		row := decodeObjects(t, rows)[0]
+		require.JSONEq(t, fmt.Sprintf(`{"gas":%s,"gasUsed":%s,"reverted":true,"to":null,"error":"Bad instruction"}`, row["gas"], row["gas"]), string(rows[0]))
+		page, err = query.QueryTransfers(m.Ctx, json.RawMessage(fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x1","filter":{"includeReverted":false%s}}`, filter)))
+		require.NoError(t, err)
+		require.Empty(t, wire(t, page).Data["transfers"])
+	}
+	require.True(t, trace.compatibility)
+}
+
+func TestQueryRevertedCreation(t *testing.T) {
+	t.Parallel()
+	result := &TraceResult{GasUsed: &hexutil.U256{7}, Output: hexutil.Bytes{0xab}}
+	trace := &ParityTrace{Action: &CreateTraceAction{}, Result: result, Error: "Reverted"}
+	from, to, selector, err := callFilters(&queryRequest{})
+	require.NoError(t, err)
+	got := filterTraceFrames(common.Hash{}, 1, common.Hash{}, 0, []*ParityTrace{trace}, false, true, from, to, selector, func(*queryFrame) bool { return true })
+	require.Equal(t, []queryFrame{{typ: "CREATE", blockNumber: 1, reverted: true, err: trace.Error, output: []byte{0xab}, gasUsed: *result.GasUsed}}, got)
+}
+
+func TestQueryTracesParallelAscDesc(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	call := func(method func(context.Context, json.RawMessage) (*QueryResponse, error)) queryCall {
+		return func(b json.RawMessage) (*QueryResponse, error) { return method(c.m.Ctx, b) }
+	}
+	all := queryAll(t, call(c.query.QueryTraces), map[string]any{"fromBlock": hexutil.Uint64(1), "toBlock": hexutil.Uint64(20), "target": hexutil.Uint64(1000)}, "traces")
+	require.NotEmpty(t, all)
+	for _, to := range []common.Address{c.emitters[0], c.emitters[1], {19: 4}} {
+		var want []map[string]json.RawMessage
+		for _, tr := range all {
+			var addr common.Address
+			require.NoError(t, json.Unmarshal(tr["to"], &addr))
+			if addr == to {
+				want = append(want, tr)
+			}
+		}
+		require.NotEmpty(t, want)
+		for _, ord := range []string{"asc", "desc"} {
+			for _, target := range []uint64{1, 3, 1000} {
+				exp := slices.Clone(want)
+				from, end := hexutil.Uint64(1), hexutil.Uint64(20)
+				if ord == "desc" {
+					from, end = end, from
+					slices.Reverse(exp)
+				}
+				got := queryAll(t, call(c.query.QueryTraces), map[string]any{
+					"fromBlock": from, "toBlock": end, "order": ord, "target": hexutil.Uint64(target),
+					"filter": map[string]any{"to": to},
+				}, "traces")
+				require.Equal(t, exp, got, "to %s %s target %d", to, ord, target)
+			}
+		}
+	}
+}
+
+func TestQueryTraceWorkerBudget(t *testing.T) {
+	// Reset global counter on exit.
+	queryTraceWorkersInUse.Store(0)
+	defer queryTraceWorkersInUse.Store(0)
+
+	// Small machines (maxTotal <= 1) or want <= 1 stay sequential.
+	require.Equal(t, 0, acquireQueryTraceWorkers(1, 8))
+	require.Equal(t, 0, acquireQueryTraceWorkers(4, 1))
+
+	// Total budget of 6 serves first caller 4, second caller 2, third caller falls back to sequential (0).
+	c1 := acquireQueryTraceWorkers(4, 6)
+	c2 := acquireQueryTraceWorkers(4, 6)
+	c3 := acquireQueryTraceWorkers(4, 6)
+	require.Equal(t, 4, c1)
+	require.Equal(t, 2, c2)
+	require.Equal(t, 0, c3)
+
+	// Releasing restores capacity cleanly.
+	releaseQueryTraceWorkers(c1)
+	c4 := acquireQueryTraceWorkers(4, 6)
+	require.Equal(t, 4, c4)
+	releaseQueryTraceWorkers(c2)
+	releaseQueryTraceWorkers(c4)
+	require.Equal(t, int64(0), queryTraceWorkersInUse.Load())
+}
+
+func TestQueryContextCancellation(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	ctx, cancel := context.WithCancel(c.m.Ctx)
+	cancel()
+	req, err := json.Marshal(map[string]any{"fromBlock": hexutil.Uint64(0), "toBlock": hexutil.Uint64(20)})
+	require.NoError(t, err)
+	for _, fn := range []func(context.Context, json.RawMessage) (*QueryResponse, error){
+		c.query.QueryBlocks,
+		c.query.QueryTransactions,
+		c.query.QueryLogs,
+		c.query.QueryTraces,
+	} {
+		_, err := fn(ctx, req)
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}

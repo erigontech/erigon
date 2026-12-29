@@ -350,6 +350,7 @@ type OeTracer struct {
 	precompile   bool // Whether the last CaptureStart was called with `precompile = true`
 	builtin      bool // Whether the last frame entered is a precompile; it has no subframes, so its exit comes next
 	compat       bool // Bug for bug compatibility mode
+	gasOnFailure bool
 	isAmsterdam  bool
 	frameTx      *types.FrameTransaction
 	frameHasCode bool
@@ -708,11 +709,14 @@ func (ot *OeTracer) captureEndOrExit(deep bool, output []byte, gasUsed mdgas.MdG
 		topTrace.Error = parityTraceError(err, builtin)
 		// Frame checks can report a revert before execution, with no EVM result.
 		unexecutedFrame := ot.frameTx != nil && len(topTrace.TraceAddress) == 1 && !ot.frameHasCode
-		if errors.Is(err, vm.ErrExecutionReverted) && !unexecutedFrame {
+		switch {
+		case errors.Is(err, vm.ErrExecutionReverted) && !unexecutedFrame:
 			// A reverted CREATE deploys nothing, so it reports its revert data as a call does,
 			// without the address it would have occupied.
 			topTrace.Result = &TraceResult{GasUsed: (*hexutil.U256)(uint256.NewInt(gasUsed.Execution)), Output: bytes.Clone(output)}
-		} else {
+		case ot.gasOnFailure:
+			topTrace.Result = &TraceResult{GasUsed: (*hexutil.U256)(uint256.NewInt(gasUsed.Execution))}
+		default:
 			topTrace.Result = nil
 		}
 	} else {
@@ -1713,6 +1717,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
+			ot.gasOnFailure = api.gasOnFailure
 			ot.r = traceResult
 			if traceTypeTrace {
 				ot.traceAddr = []int{}

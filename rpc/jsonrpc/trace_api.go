@@ -56,6 +56,7 @@ type TraceAPIImpl struct {
 	kv            kv.TemporalRoDB
 	gasCap        uint64
 	compatibility bool // Bug for bug compatiblity with OpenEthereum
+	gasOnFailure  bool // Query frames report gas even when Parity would omit the result.
 }
 
 // NewTraceAPI returns NewTraceAPI instance
