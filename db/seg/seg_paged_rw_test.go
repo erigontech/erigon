@@ -164,6 +164,30 @@ func TestPagedWriterAddRejectsPageAfterWriteError(t *testing.T) {
 	}
 }
 
+type sendWinsAfterWriteError struct {
+	context.Context
+	release chan struct{}
+}
+
+func (c sendWinsAfterWriteError) Done() <-chan struct{} {
+	close(c.release)
+	<-c.Context.Done()
+	return nil
+}
+
+func TestPagedWriterAddReportsWriteErrorDuringEnqueue(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		errWrite := errors.New("no space left on device")
+		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+		synctest.Wait()
+		require.NoError(t, w.Add([]byte("k"), []byte("v")))
+		w.egCtx = sendWinsAfterWriteError{w.egCtx, parent.release}
+		err := w.Add([]byte("k"), []byte("v"))
+		require.ErrorIs(t, context.Cause(w.egCtx), errWrite)
+		require.ErrorIs(t, err, errWrite)
+	})
+}
+
 func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 	testPagedWriter(t, func(t *testing.T) {
 		errWrite := errors.New("no space left on device")

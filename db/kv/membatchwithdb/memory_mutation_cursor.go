@@ -263,7 +263,7 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) Seek(seek []byte) (k, v []byte, err error) {
-	defer func() { m.seekMiss = k == nil }()
+	defer func() { m.seekMiss = k == nil || err != nil }()
 	if m.isTableCleared() {
 		return m.memCursor.Seek(seek)
 	}
@@ -360,7 +360,7 @@ func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) SeekBothRange(key, value []byte) (v []byte, err error) {
-	defer func() { m.seekMiss = v == nil }()
+	defer func() { m.seekMiss = v == nil || err != nil }()
 	if m.isTableCleared() {
 		return m.memCursor.SeekBothRange(key, value)
 	}
@@ -529,7 +529,7 @@ func (m *memoryMutationCursor) CountDuplicates() (uint64, error) {
 }
 
 func (m *memoryMutationCursor) SeekBothExact(key, value []byte) (k, v []byte, err error) {
-	defer func() { m.seekMiss = k == nil }()
+	defer func() { m.seekMiss = k == nil || err != nil }()
 	memKey, memValue, err := m.memCursor.SeekBothExact(key, value)
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err

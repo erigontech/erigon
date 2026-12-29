@@ -469,11 +469,13 @@ func (c *PagedWriter) writePage() error {
 
 	select {
 	case c.workCh <- item:
-		return nil
+		if c.egCtx.Err() == nil {
+			return nil
+		}
 	case <-c.egCtx.Done():
 		putPageWorkItem(item)
-		return context.Cause(c.egCtx)
 	}
+	return context.Cause(c.egCtx)
 }
 
 func (c *PagedWriter) Add(k, v []byte) (err error) {
