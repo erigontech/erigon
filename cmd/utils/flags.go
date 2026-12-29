@@ -1098,7 +1098,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. Pending and stored settings both prevent increases. A plain start while pending stores minimal. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin reuses the stored setting. In a new data directory, deprecated overrides without --caplin.prune.* leave the active retention pending. A plain start stores the pending setting. Only --caplin.prune.* flags can reduce retention. After Caplin runs, it refuses increases to pending or stored settings. In an older data directory without either setting, only --caplin.prune.* flags store a setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1124,12 +1124,12 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. Switching from a bounded archive to a full blob archive requires a reset. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. If Caplin has run with a stored or pending bounded archive, reset before switching to a full blob archive. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored or pending slot. If Caplin has run with that setting, reset before lowering the slot or switching to a full blob archive.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{

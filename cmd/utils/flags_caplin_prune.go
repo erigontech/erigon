@@ -162,7 +162,7 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config)
 			warning = " is deprecated and goes away in the next release"
 		}
 		deferAdvice := (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || ctx.Uint64(CaplinColumnKeepSlotsFlag.Name) > 0 ||
-			ctx.Bool(CaplinDisableBlobPruningFlag.Name)) && !caplinPruneFlagsSet(ctx)
+			ctx.Bool(CaplinDisableBlobPruningFlag.Name)) && !cfg.CaplinConfig.PruneFlagsSet
 		if cfg.CaplinConfig.EnableEngineAPI {
 			var ignored strings.Builder
 			ignored.WriteString("the --caplin.prune.* flags are ignored when engine API is enabled")

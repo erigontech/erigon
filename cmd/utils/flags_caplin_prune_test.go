@@ -342,7 +342,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"--caplin.columns-keep-slots, --caplin.blobs-immediate-backfill" + plural + "; " + engineAPINoForm + engineColumns + engineImmediate,
 			engineAPINoForm + engineColumns + engineImmediate,
 		},
-		{"--caplin.use-engine-api --caplin.prune.mode=archive --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, ""},
+		{"--caplin.use-engine-api --caplin.prune.mode=archive --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, engineAPINoForm},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			cfg, logs := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(tc.args)...)

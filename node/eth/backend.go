@@ -301,17 +301,16 @@ func New(
 		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, logger); err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
-		if caplinConfig.EnableEngineAPI && caplinConfig.Retention != (clparams.CaplinRetention{}) {
-			return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
-				caplinConfig.Retention.Flags())
-		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		if caplinConfig.RetentionAdvice != "" {
 			engineOverride := caplinConfig.EnableEngineAPI && (caplinConfig.ColumnKeepSlots > 0 || caplinConfig.ImmediateBlobsBackfilling)
 			switch {
 			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
 				!caplinConfig.Retention.MayChangeTo(caplinConfig.AdvisedRetention, beaconCfg.DefaultSidecarWindowSlots()):
-				logger.Warn("Deprecated Caplin flags: the replacement flags " + caplinConfig.AdvisedRetention.Flags() + " need a new Caplin database")
+				advised := caplinConfig.AdvisedRetention
+				advised.Blocks = advised.Blocks || caplinConfig.Retention.Blocks
+				advised.States = advised.States || caplinConfig.Retention.States
+				logger.Warn("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database")
 			case caplinConfig.RetentionStored && !engineOverride:
 				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
 			case !caplinConfig.EnableEngineAPI:

@@ -597,7 +597,8 @@ func TestAntiquateBlobsReportsBlobSnapshotsItCannotExtend(t *testing.T) {
 		require.ErrorContains(t, err, "blob snapshots end at slot 10000")
 		require.ErrorContains(t, err, "the blobs of slot 12000 are missing")
 		require.ErrorContains(t, err, "remove the blob snapshot files")
-		require.ErrorContains(t, err, "follow the reset steps in the Caplin retention docs before you lower the start slot from 45000 to 10000 or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>)")
+		require.ErrorContains(t, err, "lower the start slot from 45000 to 10000 or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>)")
+		require.ErrorContains(t, err, "If Caplin retention is stored or pending, follow the reset steps in the Caplin retention docs before you lower the start slot")
 	}
 	require.Equal(t, []uint64{0}, blobSegmentStarts(b.sn))
 }
