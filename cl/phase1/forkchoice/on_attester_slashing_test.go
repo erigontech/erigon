@@ -96,6 +96,46 @@ func signedAttesterSlashingFixture(t testing.TB) (*ForkChoiceStore, *state.Cachi
 	return store, s, slashing
 }
 
+func TestAttesterSlashingFromAPIValidatesKnownSlashings(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			require.NoError(t, store.OnAttesterSlashingFromAPI(slashing))
+			if !pooled {
+				slashing = swappedAttesterSlashing(slashing)
+			}
+			p := store.operationsPool.AttesterSlashingsPool
+			require.Equal(t, pooled, p.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+			require.ErrorIs(t, store.OnAttesterSlashingFromAPI(slashing), ErrIgnore)
+
+			bad := *slashing.Attestation_2
+			data := *bad.Data
+			data.Slot++
+			bad.Data = &data
+			invalid := &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_1, Attestation_2: &bad}
+			require.Equal(t, pooled, p.Has(pool.ComputeKeyForAttesterSlashing(invalid)))
+			require.ErrorIs(t, store.OnAttesterSlashing(invalid, false), ErrIgnore)
+			require.EqualError(t, store.OnAttesterSlashingFromAPI(invalid), "invalid aggregate signature")
+
+			require.NoError(t, s.SetValidatorSlashed(1, true))
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+			require.ErrorIs(t, store.OnAttesterSlashingFromAPI(slashing), errAttesterSlashingNotSlashable)
+			require.Equal(t, 1, p.Len())
+		})
+	}
+}
+
+func TestAttesterSlashingChecksBothIndexSetsBeforeSignatures(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+	slashing.Attestation_1.Signature = slashing.Attestation_2.Signature
+	require.EqualError(t, store.OnAttesterSlashingFromAPI(slashing), "invalid aggregate signature")
+	slashing.Attestation_2.AttestingIndices.Append(2)
+	require.ErrorIs(t, store.OnAttesterSlashingFromAPI(slashing), raw.ErrInvalidValidatorIndex)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, true), raw.ErrInvalidValidatorIndex)
+}
+
 type blockSlashingFixture struct {
 	name       string
 	load       func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)

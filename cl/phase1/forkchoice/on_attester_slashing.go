@@ -174,23 +174,31 @@ func verifyAttesterSlashing(s *state.CachingBeaconState, slashing *cltypes.Attes
 		}
 		return fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
 	}
-	for _, att := range [2]*cltypes.IndexedAttestation{attestation1, attestation2} {
-		keys, err := getIndexedAttestationPublicKeys(s, att, max(s.Version(), blockVersion))
+	attestations := [2]*cltypes.IndexedAttestation{attestation1, attestation2}
+	var keys [2][][]byte
+	var domains [2][]byte
+	var err error
+	for i, att := range attestations {
+		keys[i], err = getIndexedAttestationPublicKeys(s, att, max(s.Version(), blockVersion))
 		if err != nil {
 			return err
 		}
-		domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
+	}
+	for i, att := range attestations {
+		domains[i], err = s.GetDomain(s.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
 		if err != nil {
 			return fmt.Errorf("unable to get the domain: %w", err)
 		}
-		if test {
-			continue
-		}
-		root, err := fork.ComputeSigningRoot(att.Data, domain)
+	}
+	if test {
+		return nil
+	}
+	for i, att := range attestations {
+		root, err := fork.ComputeSigningRoot(att.Data, domains[i])
 		if err != nil {
 			return fmt.Errorf("unable to get signing root: %w", err)
 		}
-		valid, err := bls.VerifyAggregate(att.Signature[:], root[:], keys)
+		valid, err := bls.VerifyAggregate(att.Signature[:], root[:], keys[i])
 		if err != nil {
 			return fmt.Errorf("error while validating signature: %w", err)
 		}
