@@ -27,17 +27,21 @@
 	lookupAccount: function(addr, db) {
 		var acc = toHex(addr);
 		if (this.prestate[acc] === undefined) {
-			var code = db.getCode(addr);
 			this.prestate[acc] = {
 				balance: '0x' + db.getBalance(addr).toString(16),
 				nonce: db.getNonce(addr),
-				code: toHex(code),
+				code: toHex(db.getCode(addr)),
 				storage: {}
 			};
-			// A call to an EIP-7702 delegation runs the delegate's code.
-			if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] <= 0x01) {
-				this.lookupAccount(code.slice(3), db);
-			}
+		}
+	},
+
+	// lookupDelegate injects the delegate of an EIP-7702 delegation: a call to it runs the
+	// delegate's code. The EVM follows one hop, so the delegate's own delegation is not read.
+	lookupDelegate: function(addr, db) {
+		var code = db.getCode(addr);
+		if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] <= 0x01) {
+			this.lookupAccount(code.slice(3), db);
 		}
 	},
 
@@ -56,6 +60,7 @@
 	txStart: function(addrs, db) {
 		for (var i = 0; i < addrs.length; i++) {
 			this.lookupAccount(addrs[i], db);
+			this.lookupDelegate(addrs[i], db);
 		}
 	},
 
@@ -101,7 +106,9 @@
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
-				this.lookupAccount(toAddress(log.stack.peek(1).toString(16)), db);
+				var callee = toAddress(log.stack.peek(1).toString(16));
+				this.lookupAccount(callee, db);
+				this.lookupDelegate(callee, db);
 				break;
 			case 'SSTORE': case 'SLOAD':
 				this.lookupStorage(log.contract.getAddress(), toWord(log.stack.peek(0).toString(16)), db);

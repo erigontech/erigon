@@ -855,7 +855,7 @@ func TestTxStartReceivesTheAccountsTheTxNames(t *testing.T) {
 	})
 	t.Run("authorizations skip an invalid signature", func(t *testing.T) {
 		tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}}, Authorizations: []types.Authorization{badAuth, auth}}
-		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey))}, run(t, tx, from))
+		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey)), hex(common.HexToAddress("0x3000"))}, run(t, tx, from))
 	})
 	t.Run("frames", func(t *testing.T) {
 		tx := &types.FrameTransaction{SenderAddress: sender, Frames: []types.Frame{{Mode: types.FrameVerify}, {Mode: types.FrameSender, Target: &target}}}

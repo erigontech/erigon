@@ -84,12 +84,13 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 5))
 
 	for _, tt := range []struct {
-		name  string
-		code  []byte // the code of contract
-		setup func(t *testing.T, ts *state.TransactionState)
-		tx    func(t *testing.T) types.Transaction
-		read  []accounts.Address
-		fails bool
+		name   string
+		code   []byte // the code of contract
+		setup  func(t *testing.T, ts *state.TransactionState)
+		tx     func(t *testing.T) types.Transaction
+		read   []accounts.Address
+		absent []accounts.Address
+		fails  bool
 	}{
 		{
 			name:  "a call with value reverts",
@@ -153,6 +154,26 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			},
 			read: []accounts.Address{sender, created},
 		},
+		{
+			name: "the recipient signs an authorization and runs the new delegate",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
+				require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			},
+			tx:   func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
+			read: []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+		},
+		{
+			name: "a delegation to a delegation is followed one hop",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				delegateRecipient(t, ts)
+				require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), types.AddressToDelegation(contract), tracing.CodeChangeUnspecified))
+			},
+			tx:     func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
+			read:   []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+			absent: []accounts.Address{contract},
+			fails:  true, // the EVM runs the delegate's designator as code
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ts := state.New(state.NewNoopReader())
@@ -181,6 +202,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 
 			var pre prestateTrace
 			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), tt.fails), &pre))
+			for _, addr := range tt.absent {
+				require.NotContains(t, pre, addr)
+			}
 			for addr, want := range before {
 				got := pre[addr]
 				require.NotNil(t, got, "%x", addr)
