@@ -6,13 +6,13 @@ the upstream Ethereum consensus specifications, not only against local tests.
 Primary references:
 
 - Consensus specs repository: https://github.com/ethereum/consensus-specs
-- Phase0 fork choice: https://ethereum.github.io/consensus-specs/phase0/fork-choice/
-- Bellatrix fork choice: https://ethereum.github.io/consensus-specs/bellatrix/fork-choice/
-- Deneb fork choice: https://ethereum.github.io/consensus-specs/deneb/fork-choice/
+- Phase0 fork choice: https://ethereum.github.io/consensus-specs/specs/phase0/fork-choice/
+- Bellatrix fork choice: https://ethereum.github.io/consensus-specs/specs/bellatrix/fork-choice/
+- Deneb fork choice: https://ethereum.github.io/consensus-specs/specs/deneb/fork-choice/
 - Electra fork choice changes are inherited through Bellatrix/Deneb `on_block`
   execution-request plumbing and beacon-chain state transition rules.
-- Fulu fork choice: https://ethereum.github.io/consensus-specs/fulu/fork-choice/
-- Gloas fork choice: https://ethereum.github.io/consensus-specs/gloas/fork-choice/
+- Fulu fork choice: https://ethereum.github.io/consensus-specs/specs/fulu/fork-choice/
+- Gloas fork choice: https://ethereum.github.io/consensus-specs/specs/gloas/fork-choice/
 
 ## Forkchoice Spec Map
 
