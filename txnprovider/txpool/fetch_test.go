@@ -115,18 +115,6 @@ func TestSendTxnPropagate(t *testing.T) {
 			}).
 			Times(times)
 
-		sentryServer.EXPECT().PeerById(gomock.Any(), gomock.Any()).
-			DoAndReturn(
-				func(_ context.Context, r *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
-					return &sentryproto.PeerByIdReply{
-						Peer: &typesproto.PeerInfo{
-							Id:   r.PeerId.String(),
-							Caps: []string{"eth/68"},
-						},
-					}, nil
-				},
-			).AnyTimes()
-
 		m := NewMockSentry(ctx, sentryServer)
 		sentryClient, err := direct.NewSentryClientDirect(direct.ETH68, m)
 		require.NoError(t, err)
@@ -230,18 +218,6 @@ func TestSendTxnPropagate(t *testing.T) {
 				return nil, nil
 			}).
 			Times(times)
-
-		sentryServer.EXPECT().PeerById(gomock.Any(), gomock.Any()).
-			DoAndReturn(
-				func(_ context.Context, r *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
-					return &sentryproto.PeerByIdReply{
-						Peer: &typesproto.PeerInfo{
-							Id:   r.PeerId.String(),
-							Caps: []string{"eth/68"},
-						},
-					}, nil
-				},
-			).AnyTimes()
 
 		m := NewMockSentry(ctx, sentryServer)
 		sentryClient, err := direct.NewSentryClientDirect(direct.ETH68, m)
