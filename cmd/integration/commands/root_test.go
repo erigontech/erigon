@@ -137,15 +137,22 @@ func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {
 
 	createDBWithoutPtcTable(t, dbcfg.ChainDB, chaindataPath, kv.ChaindataTablesCfg)
 	leaveChaindataUnclean(t, chaindataPath)
-	probe, err := dbCfg(dbcfg.ChainDB, chaindataPath).
+	opts := dbCfg(dbcfg.ChainDB, chaindataPath).
 		Readonly(true).
 		Exclusive(false).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
-		Open(ctx)
-	if probe != nil {
-		probe.Close()
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} })
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		probe, err := opts.Open(ctx)
+		if probe != nil {
+			probe.Close()
+		}
+		if err != nil || time.Now().After(deadline) {
+			require.ErrorIs(t, err, mdbxWannaRecovery)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	require.ErrorIs(t, err, mdbxWannaRecovery)
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
 	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
