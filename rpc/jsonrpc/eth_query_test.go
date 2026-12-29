@@ -27,6 +27,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -37,11 +38,15 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
@@ -699,7 +704,7 @@ func TestQueryRevertedCreation(t *testing.T) {
 	trace := &ParityTrace{Action: &CreateTraceAction{}, Result: result, Error: "Reverted"}
 	from, to, selector, err := callFilters(&queryRequest{})
 	require.NoError(t, err)
-	got := filterTraceFrames(common.Hash{}, 1, common.Hash{}, 0, []*ParityTrace{trace}, false, true, from, to, selector, func(*queryFrame) bool { return true })
+	got := filterTraceFrames(common.Hash{}, 1, common.Hash{}, 0, []*ParityTrace{trace}, nil, false, true, from, to, selector, func(*queryFrame) bool { return true })
 	require.Equal(t, []queryFrame{{typ: "CREATE", blockNumber: 1, reverted: true, err: trace.Error, output: []byte{0xab}, gasUsed: *result.GasUsed}}, got)
 }
 
@@ -1051,4 +1056,211 @@ func TestQueryUnfilteredTracesRespectWorkerBudget(t *testing.T) {
 		require.LessOrEqual(t, limit-db.left.Load(), int32(1+maxQueryTraceWorkers), "unfiltered query must cap worker read txs at maxQueryTraceWorkers")
 		require.Equal(t, int64(0), queryTraceWorkersInUse.Load())
 	})
+}
+
+func TestQueryRejectsLatestAboveExecuted(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	h21 := &types.Header{Number: *uint256.NewInt(21)}
+	require.NoError(t, c.m.DB.Update(c.m.Ctx, func(rwTx kv.RwTx) error {
+		if err := rawdb.WriteHeader(rwTx, h21); err != nil {
+			return err
+		}
+		if err := rawdb.WriteCanonicalHash(rwTx, h21.Hash(), 21); err != nil {
+			return err
+		}
+		rawdb.WriteForkchoiceHead(rwTx, h21.Hash())
+		return nil
+	}))
+	for _, fn := range []func(context.Context, json.RawMessage) (*QueryResponse, error){
+		c.query.QueryBlocks,
+		c.query.QueryTransactions,
+		c.query.QueryLogs,
+		c.query.QueryTraces,
+	} {
+		_, err := fn(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"latest"}`))
+		var notFound *rpc.ResourceNotFoundError
+		require.ErrorAs(t, err, &notFound)
+	}
+}
+
+func TestQueryLogsEnforcesLogQueryLimit(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	c.query.logQueryLimit = 2
+
+	reqManyAddrs, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x5",
+		"filter": map[string]any{"address": c.emitters},
+	})
+	require.NoError(t, err)
+	_, err = c.query.QueryLogs(c.m.Ctx, reqManyAddrs)
+	var customErr *rpc.CustomError
+	require.ErrorAs(t, err, &customErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, customErr.Code)
+
+	reqManyTopics, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x5",
+		"filter": map[string]any{"topics": [][]common.Hash{c.topics}},
+	})
+	require.NoError(t, err)
+	_, err = c.query.QueryLogs(c.m.Ctx, reqManyTopics)
+	require.ErrorAs(t, err, &customErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, customErr.Code)
+
+	reqWithinLimit, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x5",
+		"filter": map[string]any{"address": c.emitters[:2], "topics": [][]common.Hash{c.topics[:2]}},
+	})
+	require.NoError(t, err)
+	_, err = c.query.QueryLogs(c.m.Ctx, reqWithinLimit)
+	require.NoError(t, err)
+}
+
+func TestQueryTransactionsGasPriceWithoutReceipts(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	c.query._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
+
+	res, err := c.query.QueryTransactions(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1","fields":{"transactions":["hash","gasPrice"]}}`))
+	require.NoError(t, err)
+	txs := decodeObjects(t, wire(t, res).Data["transactions"])
+	require.Len(t, txs, 3)
+	for _, o := range txs {
+		var gp hexutil.U256
+		require.NoError(t, json.Unmarshal(o["gasPrice"], &gp))
+		require.Equal(t, uint64(100*common.GWei), (*uint256.Int)(&gp).Uint64())
+	}
+
+	// Selecting an actual receipt field still fails when receipts/history are pruned.
+	_, err = c.query.QueryTransactions(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1","fields":{"transactions":["hash","status"]}}`))
+	var notFound *rpc.ResourceNotFoundError
+	require.ErrorAs(t, err, &notFound)
+}
+
+func TestQueryFrameTransactionRevertBoundaries(t *testing.T) {
+	t.Parallel()
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	sender := common.HexToAddress("0x1000")
+	reverter := common.HexToAddress("0x2000")
+	recipient1 := common.HexToAddress("0x3001")
+	rolledBack := common.HexToAddress("0x3002")
+	recipient2 := common.HexToAddress("0x3003")
+
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
+		Alloc: types.GenesisAlloc{
+			sender: {
+				Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil),
+				Code:    program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(),
+			},
+			reverter: {
+				Code: program.New().Push0().Push0().Op(vm.REVERT).Bytes(),
+			},
+		},
+	}))
+
+	// Tx 0: independent failed frame followed by a committed value transfer.
+	tx0 := &types.FrameTransaction{
+		ChainID: *cfg.ChainID, SenderAddress: sender,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
+			{Mode: types.FrameSender, Target: &reverter, Limits: mdgas.MdGas{Execution: 10_000}},
+			{Mode: types.FrameSender, Target: &recipient1, Value: *uint256.NewInt(1_000), Limits: mdgas.MdGas{Execution: 50_000, State: 200_000}},
+		},
+	}
+	tx0.Fees.MaxFee.SetUint64(2 * tx0.GetGasLimit())
+
+	// Tx 1: atomic batch where frame 1 transfers value and succeeds, frame 2 reverts (rolling back frame 1),
+	// and independent frame 3 commits a value transfer.
+	tx1 := &types.FrameTransaction{
+		ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: 1,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
+			{Mode: types.FrameSender, Flags: types.FrameAtomicBatch, Target: &rolledBack, Value: *uint256.NewInt(2_000), Limits: mdgas.MdGas{Execution: 50_000, State: 200_000}},
+			{Mode: types.FrameSender, Target: &reverter, Limits: mdgas.MdGas{Execution: 10_000}},
+			{Mode: types.FrameSender, Target: &recipient2, Value: *uint256.NewInt(3_000), Limits: mdgas.MdGas{Execution: 50_000, State: 200_000}},
+		},
+	}
+	tx1.Fees.MaxFee.SetUint64(2 * tx1.GetGasLimit())
+
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		b.AddTx(tx0)
+		b.AddTx(tx1)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	require.Equal(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].FrameReceipts[2].Status)
+	require.Equal(t, types.ReceiptStatusSuccessful, pack.Receipts[0][1].FrameReceipts[3].Status)
+
+	base := newBaseApiForTest(m)
+	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
+	query := NewQueryAPI(base, m.DB, 0)
+
+	// Default eth_queryTransfers (includeReverted=false) must include committed transfers (recipient1, recipient2)
+	// and exclude the rolled-back batch transfer (rolledBack).
+	res, err := query.QueryTransfers(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+	require.NoError(t, err)
+	transfers := decodeObjects(t, wire(t, res).Data["transfers"])
+	require.Len(t, transfers, 2)
+	var to0, to1 common.Address
+	require.NoError(t, json.Unmarshal(transfers[0]["to"], &to0))
+	require.NoError(t, json.Unmarshal(transfers[1]["to"], &to1))
+	require.Equal(t, recipient1, to0)
+	require.Equal(t, recipient2, to1)
+
+	// With includeReverted=true, check reverted flags per frame/batch boundary.
+	res, err = query.QueryTraces(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1","filter":{"includeReverted":true},"fields":{"traces":["transactionIndex","traceAddress","to","reverted"]}}`))
+	require.NoError(t, err)
+	traces := decodeObjects(t, wire(t, res).Data["traces"])
+	revertedByKey := map[string]bool{}
+	for _, tr := range traces {
+		var reverted bool
+		require.NoError(t, json.Unmarshal(tr["reverted"], &reverted))
+		revertedByKey[string(tr["transactionIndex"])+":"+string(tr["traceAddress"])] = reverted
+	}
+	// Tx 0: frame 0 ok, frame 1 reverted, frame 2 ok.
+	require.False(t, revertedByKey[`"0x0":[0]`])
+	require.True(t, revertedByKey[`"0x0":[1]`])
+	require.False(t, revertedByKey[`"0x0":[2]`])
+	// Tx 1: frame 0 ok, frame 1 rolled back with atomic batch, frame 2 reverted, frame 3 ok.
+	require.False(t, revertedByKey[`"0x1":[0]`])
+	require.True(t, revertedByKey[`"0x1":[1]`])
+	require.True(t, revertedByKey[`"0x1":[2]`])
+	require.False(t, revertedByKey[`"0x1":[3]`])
+
+	// Also confirm FrameTransaction gasPrice selection still matches eth_getTransactionByHash.
+	txRes, err := query.QueryTransactions(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1","fields":{"transactions":["hash","gasPrice"]}}`))
+	require.NoError(t, err)
+	gotTxs := decodeObjects(t, wire(t, txRes).Data["transactions"])
+	require.Len(t, gotTxs, 2)
+	for i, wantTx := range []*types.FrameTransaction{tx0, tx1} {
+		ethTx, err := ethAPI.GetTransactionByHash(m.Ctx, wantTx.Hash())
+		require.NoError(t, err)
+		require.NotNil(t, ethTx.GasPrice)
+		var gp hexutil.U256
+		require.NoError(t, json.Unmarshal(gotTxs[i]["gasPrice"], &gp))
+		require.Equal(t, *ethTx.GasPrice, gp)
+	}
+}
+
+func TestQueryScanBudgetWithoutContextDeadline(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	require.Greater(t, c.query.scanBudget, time.Duration(0))
+	c.query.scanBudget = time.Nanosecond
+
+	// Without a context deadline, a non-matching selector scan must still stop early with a block-aligned cursor.
+	res, err := c.query.QueryTraces(context.Background(), json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x14","target":"0x1","filter":{"selector":"0xdeadbeef"}}`))
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Less(t, uint64(w.CursorBlock.Number), uint64(20))
+	require.GreaterOrEqual(t, uint64(w.CursorBlock.Number), uint64(1))
+
+	// Following cursorBlock across budget-truncated pages must return every block without gaps or duplicates.
+	got := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return c.query.QueryBlocks(context.Background(), b) }, map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x14", "target": "0x1000", "fields": map[string]any{"blocks": []string{"number"}},
+	}, "blocks")
+	require.Len(t, got, 20)
 }

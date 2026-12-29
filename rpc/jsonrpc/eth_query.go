@@ -60,15 +60,18 @@ import (
 	"github.com/erigontech/erigon/rpc/transactions"
 )
 
+const defaultQueryScanBudget = 10 * time.Second
+
 // QueryAPIImpl serves the MIP-16 eth_query* methods: block-aligned, paginated history queries.
 type QueryAPIImpl struct {
 	*BaseAPI
 	db         kv.TemporalRoDB
 	maxObjects int
+	scanBudget time.Duration
 }
 
 func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, maxObjects int) *QueryAPIImpl {
-	return &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects}
+	return &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects, scanBudget: defaultQueryScanBudget}
 }
 
 type QueryBlockRef struct {
@@ -472,7 +475,13 @@ func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx
 			return 0, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d is beyond the latest executed block %d", bn, latest)}
 		}
 		n, _, _, err := rpchelper.GetCanonicalBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(bn), tx, api.viewReader())
-		return n, unknownBlockAsResourceNotFound(err)
+		if err != nil {
+			return 0, unknownBlockAsResourceNotFound(err)
+		}
+		if n > latest {
+			return 0, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d is beyond the latest executed block %d", n, latest)}
+		}
+		return n, nil
 	}
 	first, last := rpc.EarliestBlockNumber, rpc.LatestExecutedBlockNumber
 	if r.desc {
@@ -584,16 +593,24 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return nil, err
 		}
 	}
-	var deadline time.Time
-	if d, ok := ctx.Deadline(); ok {
-		start := time.Now()
-		deadline = start.Add(d.Sub(start) / 2)
+	start := time.Now()
+	budget := api.scanBudget
+	if budget <= 0 {
+		budget = defaultQueryScanBudget
 	}
+	if api.evmCallTimeout > 0 && api.evmCallTimeout < budget {
+		budget = api.evmCallTimeout
+	}
+	if d, ok := ctx.Deadline(); ok {
+		if half := d.Sub(start) / 2; half < budget {
+			budget = half
+		}
+	}
+	deadline := start.Add(budget)
 	var page []queryObject
 	cursor, done := to, false
 	err = scan(ctx, tx, r, from, to, func(block uint64, objs []queryObject) (bool, error) {
-		overBudget := (api.maxObjects > 0 && len(objs) > api.maxObjects) || (!deadline.IsZero() && time.Now().After(deadline))
-		if overBudget {
+		if api.maxObjects > 0 && len(objs) > api.maxObjects {
 			if block == from {
 				return true, &rpc.CustomError{Code: -32005, Message: "query exceeds the server budget within its first block"}
 			}
@@ -604,7 +621,7 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return true, nil
 		}
 		page = objs
-		if r.target > 0 && uint64(len(page)) >= r.target {
+		if (r.target > 0 && uint64(len(page)) >= r.target) || time.Now().After(deadline) {
 			cursor, done = block, true
 		}
 		return done, nil
@@ -638,6 +655,7 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return nil, err
 		}
 		needReceipt := needsReceiptFields(sel)
+		needGasPrice := sel == nil || sel["gasPrice"]
 		var commitmentHistory bool
 		if needReceipt {
 			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
@@ -685,7 +703,7 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 				if err != nil {
 					return nil, err
 				}
-				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, cacheable, postState)
+				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, needGasPrice, cacheable, postState)
 				if err != nil {
 					return nil, err
 				}
@@ -823,6 +841,9 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 			if crit.Topics, err = parseTopicsFilter(v); err != nil {
 				return err
 			}
+		}
+		if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+			return err
 		}
 		if err := api.checkLogsAvailable(ctx, tx, min(from, to), max(from, to), crit); err != nil {
 			return err
@@ -990,7 +1011,7 @@ func callTreeTxNums(ctx context.Context, txNumsReader rawdbv3.TxNumsReader, tx k
 var queryReceiptFields = queryJSONFieldNames(reflect.TypeFor[ethutils.RPCReceipt](), "logs", "transactionHash", "blockHash", "blockNumber", "transactionIndex", "from", "to", "type")
 
 func needsReceiptFields(sel map[string]bool) bool {
-	if sel == nil || sel["gasPrice"] {
+	if sel == nil {
 		return true
 	}
 	for name := range sel {
@@ -1003,18 +1024,23 @@ func needsReceiptFields(sel map[string]bool) bool {
 
 // txObjectsFromHeader returns a transaction and its receipt as eth_getBlockByNumber and
 // eth_getBlockReceipts give them, without copying or marshaling receipt logs.
-func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt, cacheable bool, postState *receipts.PostStateInfo) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
-	blobFee, err := api.frameBlobBaseFee(ctx, tx, header, txn)
-	if err != nil {
-		return nil, nil, err
-	}
+func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt, needGasPrice, cacheable bool, postState *receipts.PostStateInfo) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
+	var blobFee *uint256.Int
 	var gasUsed uint64
 	var r *types.Receipt
+	var err error
 	if needReceipt {
+		if blobFee, err = api.frameBlobBaseFee(ctx, tx, header, txn); err != nil {
+			return nil, nil, err
+		}
 		if r, err = api.queryTxReceipt(ctx, tx, cfg, header, txn, i, txNum, cacheable, postState); err != nil {
 			return nil, nil, err
 		}
 		gasUsed = r.GasUsed
+	} else if needGasPrice {
+		if blobFee, gasUsed, err = api.canonicalFrameGasPriceInputs(ctx, tx, header, txn, i); err != nil {
+			return nil, nil, err
+		}
 	}
 	rpcTx := ethapi.NewRPCTransaction(txn, blockHash, header.Time, header.Number.Uint64(), uint64(i), header.BaseFee, blobFee, gasUsed)
 	if r == nil {
@@ -1073,7 +1099,9 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				return err
 			}
 		}
-		needReceipt := needsReceiptFields(r.fields["transactions"])
+		sel := r.fields["transactions"]
+		needReceipt := needsReceiptFields(sel)
+		needGasPrice := sel == nil || sel["gasPrice"]
 		var commitmentHistory bool
 		if needReceipt {
 			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
@@ -1100,7 +1128,7 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 					return nil
 				}
 			}
-			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt, cacheable, postState)
+			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt, needGasPrice, cacheable, postState)
 			if err != nil {
 				return err
 			}
@@ -1300,21 +1328,60 @@ func (f *queryFrame) MarshalSelectedJSONTo(s *jsonstream.Stream, names map[strin
 	return nil
 }
 
+// revertedFrameIndexes returns, for each frame of a frame transaction, whether that frame's
+// state changes were rolled back—either by its own error or by a failure in its atomic batch.
+func revertedFrameIndexes(frameTx *types.FrameTransaction, traces []*ParityTrace) []bool {
+	n := len(frameTx.Frames)
+	failed := make([]bool, n)
+	for _, t := range traces {
+		if len(t.TraceAddress) == 1 && t.Error != "" {
+			if i := t.TraceAddress[0]; i >= 0 && i < n {
+				failed[i] = true
+			}
+		}
+	}
+	for i := 0; i < n; i++ {
+		if frameTx.Frames[i].Flags&types.FrameAtomicBatch == 0 {
+			continue
+		}
+		end := i
+		for end+1 < n && frameTx.Frames[end].Flags&types.FrameAtomicBatch != 0 {
+			end++
+		}
+		if slices.Contains(failed[i:end+1], true) {
+			for j := i; j <= end; j++ {
+				failed[j] = true
+			}
+		}
+		i = end
+	}
+	return failed
+}
+
 // filterTraceFrames converts the DFS pre-order Parity traces of one transaction into matching MIP-16
 // frames, tracking ancestor reverts with a single depth cursor instead of string keys.
 func filterTraceFrames(
 	blockHash common.Hash, blockNum uint64, txHash common.Hash, txIndex int,
-	traces []*ParityTrace, desc, includeReverted bool,
+	traces []*ParityTrace, frameTx *types.FrameTransaction, desc, includeReverted bool,
 	fromOK func(common.Address) bool, toOK func(*common.Address) bool, selectorOK func([]byte) bool, keep func(*queryFrame) bool,
 ) []queryFrame {
 	var out []queryFrame
+	var frameReverted []bool
+	if frameTx != nil {
+		frameReverted = revertedFrameIndexes(frameTx, traces)
+	}
 	revertedDepth := -1
 	for _, t := range traces {
 		if revertedDepth >= 0 && len(t.TraceAddress) <= revertedDepth {
 			revertedDepth = -1
 		}
 		reverted := revertedDepth >= 0 || t.Error != ""
-		if revertedDepth < 0 && t.Error != "" {
+		if frameTx != nil && len(t.TraceAddress) == 1 {
+			if i := t.TraceAddress[0]; i >= 0 && i < len(frameReverted) && frameReverted[i] {
+				reverted = true
+			}
+		}
+		if revertedDepth < 0 && reverted && !(frameTx != nil && len(t.TraceAddress) == 0) {
 			revertedDepth = len(t.TraceAddress)
 		}
 		if reverted && !includeReverted {
@@ -1503,7 +1570,11 @@ func (api *QueryAPIImpl) traceBatch(
 			if err != nil {
 				return err
 			}
-			out[idx] = filterTraceFrames(lastHash, j.blockNum, txn.Hash(), j.index, tr.Trace, desc, includeReverted, fromOK, toOK, selectorOK, keep)
+			var frameTx *types.FrameTransaction
+			if txn.Type() == types.FrameTxType {
+				frameTx, _ = txn.Unwrap().(*types.FrameTransaction)
+			}
+			out[idx] = filterTraceFrames(lastHash, j.blockNum, txn.Hash(), j.index, tr.Trace, frameTx, desc, includeReverted, fromOK, toOK, selectorOK, keep)
 		}
 		return nil
 	}
