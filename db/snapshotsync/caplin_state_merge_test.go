@@ -359,6 +359,12 @@ func TestMergeCaplinStateMergesOnlyDumpsAboveTheMillionSlotFile(t *testing.T) {
 	merged := snaptype.BlockRoot.FileInfo(s.Dir(), 1_000_000, 1_100_000).Path
 	require.ElementsMatch(t, []string{wide, merged}, s.SegFileNames(0, 1_100_000))
 	requireStateRows(t, s, kv.BlockRoot, 0, 1_100_000, 1)
+
+	view := s.View()
+	defer view.Close()
+	segment, ok := view.VisibleSegment(0, kv.BlockRoot)
+	require.True(t, ok)
+	require.True(t, segment.Src().frozen)
 }
 
 func TestMergeCaplinStateMergesTwoFiftyThousandSlotFiles(t *testing.T) {

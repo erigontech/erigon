@@ -1264,9 +1264,23 @@ func (d *Downloader) testStartSingleDownloadAndWait(ctx context.Context, infoHas
 // torrentsByName, so allActiveSnapshots and PublishLocalChainToml never see it, and a seedbox
 // silently stops serving a file it holds.
 func TestKeptLocalSnapshotIsSeeded(t *testing.T) {
+	for _, name := range []string{
+		"domain/v2.0-accounts.0-1024.kv",
+		"caplin/v1.1-000000-000100-BlockRoot.seg",
+		"caplin/v1.1-000000-001000-BlockRoot.seg",
+	} {
+		t.Run(name, func(t *testing.T) { checkKeptLocalSnapshot(t, name) })
+	}
+}
+
+func checkKeptLocalSnapshot(t *testing.T, name string) {
+	t.Helper()
 	require := require.New(t)
-	d, _, name, path := newLocalSnapshotTest(t)
-	markInitialDownloadComplete(t, d)
+	d := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) {
+		require.NoError(os.WriteFile(filepath.Join(cfg.Dirs.Snap, name), []byte("locally rebuilt"), 0o644))
+		require.NoError(os.WriteFile(cfg.Dirs.PreverifiedPath(), nil, 0o644))
+	}).downloader
+	path := d.filePathForName(name)
 
 	require.NoError(d.testStartSingleDownloadAndWait(t.Context(), snaptype.Hex2InfoHash("aa"), name))
 
